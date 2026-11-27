@@ -15,6 +15,7 @@ telemetry = []
 scripting = []
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 cookie_store.workspace = true
 flate2.workspace = true
@@ -25,6 +26,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 jsonschema.workspace = true
+percent-encoding.workspace = true
 rand.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

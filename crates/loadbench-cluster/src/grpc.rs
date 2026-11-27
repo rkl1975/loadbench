@@ -1,12 +1,14 @@
 //! `tonic` gRPC coordinator server and worker client with mandatory mTLS,
 //! CA-pinned join tokens, `3x` heartbeat dead-man lease, and separate control RPCs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hdrhistogram::Histogram;
+use loadbench_core::thresholds::AbortOnEvaluator;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -14,12 +16,17 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::coordinator::{
+    ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop, StartSchedule, WorkerDropAction,
+    WorkerSlice,
+};
+use crate::merge::{ClusterMetricsMerger, MergeOutcome};
 use crate::pb::cluster_service_client::ClusterServiceClient;
 use crate::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::pb::{
-    ControlAck, ControlCommand, ControlSubscribeRequest, HeartbeatRequest, HeartbeatResponse,
-    MetricsAck, MetricsDeltaMsg, RegisterWorkerRequest, RegisterWorkerResponse, ScaleRateCommand,
-    ScaleRateRequest, StartRunCommand, StopCommand, StopRequest, control_command,
+    ControlAck, ControlCommand, ControlSubscribeRequest, HeartbeatPingCommand, HeartbeatRequest,
+    HeartbeatResponse, MetricsAck, MetricsDeltaMsg, RegisterWorkerRequest, RegisterWorkerResponse,
+    ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand, StopRequest, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -56,29 +63,57 @@ pub struct CoordinatorState {
     pub heartbeat_interval: Duration,
     expected_token: Option<String>,
     stopped: AtomicBool,
+    abort_reason: std::sync::Mutex<Option<String>>,
     command_seq: AtomicU64,
     workers: RwLock<HashMap<String, RegisteredWorker>>,
-    seen_buckets: Mutex<HashSet<(String, u64)>>,
+    planner: Mutex<CoordinatorClusterPlanner>,
+    merger: Mutex<ClusterMetricsMerger>,
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
 }
 
 impl CoordinatorState {
-    /// Create new coordinator state.
+    /// Create new coordinator state with default `--on-worker-drop abort`.
     #[must_use]
     pub fn new(
         run_id: impl Into<String>,
         heartbeat_interval: Duration,
         expected_token: Option<String>,
     ) -> Self {
+        Self::with_options(
+            run_id,
+            heartbeat_interval,
+            expected_token,
+            OnWorkerDrop::Abort,
+            None,
+        )
+    }
+
+    /// Create new coordinator state with explicit `--on-worker-drop` and optional global `abort_on`.
+    #[must_use]
+    pub fn with_options(
+        run_id: impl Into<String>,
+        heartbeat_interval: Duration,
+        expected_token: Option<String>,
+        on_worker_drop: OnWorkerDrop,
+        global_abort_on: Option<AbortOnEvaluator>,
+    ) -> Self {
+        let mut planner =
+            CoordinatorClusterPlanner::new(ClusterWorkload::default(), on_worker_drop);
+        if let Some(eval) = global_abort_on {
+            planner.set_abort_on(eval);
+        }
+        let merger = ClusterMetricsMerger::new().expect("fixed-bound histogram creation");
         Self {
             run_id: run_id.into(),
             heartbeat_interval,
             expected_token,
             stopped: AtomicBool::new(false),
+            abort_reason: std::sync::Mutex::new(None),
             command_seq: AtomicU64::new(1),
             workers: RwLock::new(HashMap::new()),
-            seen_buckets: Mutex::new(HashSet::new()),
+            planner: Mutex::new(planner),
+            merger: Mutex::new(merger),
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
         }
@@ -89,30 +124,219 @@ impl CoordinatorState {
         self.workers.read().await.len()
     }
 
+    /// Number of registered workers with an active `ControlStream` subscription.
+    pub async fn connected_control_count(&self) -> usize {
+        self.workers
+            .read()
+            .await
+            .values()
+            .filter(|w| w.control_tx.is_some())
+            .count()
+    }
+
     /// Total deduplicated HTTP requests reported across workers.
     #[must_use]
     pub fn total_http_reqs(&self) -> u64 {
         self.total_http_reqs.load(Ordering::Relaxed)
     }
 
-    /// Broadcast a `StartRunCommand` to all connected workers over `ControlStream`.
+    /// Total deduplicated failed HTTP requests reported across workers.
+    #[must_use]
+    pub fn total_http_failed(&self) -> u64 {
+        self.total_http_failed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the coordinator has stopped/aborted the run.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Clone of the merged `Histogram<u64>` run-total aggregate.
+    pub async fn merged_histogram(&self) -> Histogram<u64> {
+        self.merger.lock().await.histogram_clone()
+    }
+
+    /// Number of duplicate `(worker_id, bucket_seq)` packets ignored idempotently.
+    pub async fn duplicate_bucket_count(&self) -> u64 {
+        self.merger.lock().await.duplicate_bucket_count()
+    }
+
+    /// Record an RTT probe sample for `worker_id` during `READY`.
+    pub async fn record_worker_rtt_probe(&self, worker_id: &str, rtt: Duration) {
+        self.planner.lock().await.record_rtt_probe(worker_id, rtt);
+    }
+
+    /// Send `count` `HeartbeatPingCommand` probes to all connected workers during `READY`.
+    pub async fn send_rtt_probes(&self, count: usize) -> u32 {
+        let mut delivered = 0u32;
+        for seq in 1..=count as u64 {
+            delivered = self
+                .broadcast_control(control_command::Payload::Ping(HeartbeatPingCommand {
+                    seq,
+                    server_time_unix_ms: unix_ms_now(),
+                }))
+                .await;
+        }
+        delivered
+    }
+
+    /// Broadcast a `StartRunCommand` sharded (`N / W` + remainder) across active workers.
+    ///
+    /// If `cmd.start_at_unix_ms == 0`, starts immediately; otherwise preserves the provided
+    /// `start_at_unix_ms`. Use [`Self::broadcast_start_run_scheduled`] to compute
+    /// RTT-compensated `T_lead = max(500ms, max_rtt / 2 + 100ms)`.
     pub async fn broadcast_start_run(&self, cmd: StartRunCommand) -> u32 {
-        self.broadcast_control(control_command::Payload::StartRun(cmd))
+        let slices = {
+            let mut planner = self.planner.lock().await;
+            planner.set_workload(ClusterWorkload {
+                rate_per_sec: cmd.rate_per_sec,
+                vus: cmd.vus,
+                max_in_flight: cmd.max_in_flight,
+                max_rps: cmd.max_rps,
+            });
+            planner.compute_slices()
+        };
+        self.send_sharded_start(&cmd, &slices, cmd.start_at_unix_ms)
             .await
     }
 
-    /// Broadcast a `ScaleRateCommand` to all connected workers over `ControlStream`.
+    /// Shard `rate`, `vus`, `max_in_flight`, and `max_rps` across active workers and
+    /// schedule a synchronized RTT-compensated start (`T_lead = max(500ms, max_rtt / 2 + 100ms)`).
+    pub async fn broadcast_start_run_scheduled(
+        &self,
+        cmd: StartRunCommand,
+    ) -> (u32, StartSchedule) {
+        let now_ms = unix_ms_now();
+        let (slices, schedule) = {
+            let mut planner = self.planner.lock().await;
+            planner.set_workload(ClusterWorkload {
+                rate_per_sec: cmd.rate_per_sec,
+                vus: cmd.vus,
+                max_in_flight: cmd.max_in_flight,
+                max_rps: cmd.max_rps,
+            });
+            let slices = planner.compute_slices();
+            let schedule = planner.compute_start_schedule(now_ms);
+            (slices, schedule)
+        };
+        let delivered = self
+            .send_sharded_start(&cmd, &slices, schedule.start_at_unix_ms)
+            .await;
+        (delivered, schedule)
+    }
+
+    async fn send_sharded_start(
+        &self,
+        template: &StartRunCommand,
+        slices: &[WorkerSlice],
+        start_at_unix_ms: u64,
+    ) -> u32 {
+        let targets: Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)> = {
+            let guard = self.workers.read().await;
+            slices
+                .iter()
+                .filter_map(|slice| {
+                    guard
+                        .get(&slice.worker_id)
+                        .and_then(|w| w.control_tx.clone())
+                        .map(|tx| (tx, slice.clone()))
+                })
+                .collect()
+        };
+        let mut delivered = 0u32;
+        for (tx, slice) in targets {
+            let seq = self.command_seq.fetch_add(1, Ordering::SeqCst);
+            let cmd = ControlCommand {
+                command_seq: seq,
+                payload: Some(control_command::Payload::StartRun(StartRunCommand {
+                    run_id: template.run_id.clone(),
+                    target_url: template.target_url.clone(),
+                    rate_per_sec: slice.rate_per_sec,
+                    vus: slice.vus,
+                    max_in_flight: slice.max_in_flight,
+                    max_rps: slice.max_rps,
+                    duration_ms: template.duration_ms,
+                    start_at_unix_ms,
+                })),
+            };
+            if tx.send(Ok(cmd)).await.is_ok() {
+                delivered = delivered.saturating_add(1);
+            }
+        }
+        delivered
+    }
+
+    /// Recompute `N / W` + remainder rate slices for `new_rate_per_sec` and push
+    /// per-worker `ScaleRateCommand`s over `ControlStream`.
     pub async fn broadcast_scale_rate(&self, run_id: &str, new_rate_per_sec: u64) -> u32 {
-        self.broadcast_control(control_command::Payload::ScaleRate(ScaleRateCommand {
-            run_id: run_id.to_string(),
-            new_rate_per_sec,
-        }))
-        .await
+        let slices = {
+            let mut planner = self.planner.lock().await;
+            planner.scale_rate(new_rate_per_sec)
+        };
+        self.send_sharded_scale_rate(run_id, &slices).await
+    }
+
+    async fn send_sharded_scale_rate(&self, run_id: &str, slices: &[WorkerSlice]) -> u32 {
+        let targets: Vec<(mpsc::Sender<Result<ControlCommand, Status>>, u64)> = {
+            let guard = self.workers.read().await;
+            slices
+                .iter()
+                .filter_map(|slice| {
+                    guard
+                        .get(&slice.worker_id)
+                        .and_then(|w| w.control_tx.clone())
+                        .map(|tx| (tx, slice.rate_per_sec))
+                })
+                .collect()
+        };
+        let mut delivered = 0u32;
+        for (tx, worker_rate) in targets {
+            let seq = self.command_seq.fetch_add(1, Ordering::SeqCst);
+            let cmd = ControlCommand {
+                command_seq: seq,
+                payload: Some(control_command::Payload::ScaleRate(ScaleRateCommand {
+                    run_id: run_id.to_string(),
+                    new_rate_per_sec: worker_rate,
+                })),
+            };
+            if tx.send(Ok(cmd)).await.is_ok() {
+                delivered = delivered.saturating_add(1);
+            }
+        }
+        delivered
+    }
+
+    /// Handle a dropped worker according to `--on-worker-drop abort|continue|rebalance`.
+    pub async fn handle_worker_drop(&self, worker_id: &str) -> WorkerDropAction {
+        {
+            let mut workers = self.workers.write().await;
+            workers.remove(worker_id);
+        }
+        let action = {
+            let mut planner = self.planner.lock().await;
+            planner.handle_worker_drop(worker_id)
+        };
+        match &action {
+            WorkerDropAction::Abort { reason } => {
+                let _ = self.broadcast_stop(&self.run_id, reason).await;
+            }
+            WorkerDropAction::Continue { .. } => {}
+            WorkerDropAction::Rebalance { updated_slices } => {
+                let _ = self
+                    .send_sharded_scale_rate(&self.run_id, updated_slices)
+                    .await;
+            }
+        }
+        action
     }
 
     /// Broadcast a `StopCommand` to all connected workers over `ControlStream`.
     pub async fn broadcast_stop(&self, run_id: &str, reason: &str) -> u32 {
         self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.abort_reason.lock() {
+            *guard = Some(reason.to_string());
+        }
         self.broadcast_control(control_command::Payload::Stop(StopCommand {
             run_id: run_id.to_string(),
             reason: reason.to_string(),
@@ -188,7 +412,7 @@ impl ClusterService for CoordinatorService {
 
         let mut workers = self.state.workers.write().await;
         workers
-            .entry(req.worker_id)
+            .entry(req.worker_id.clone())
             .and_modify(|w| {
                 w.last_heartbeat_unix_ms = unix_ms_now();
             })
@@ -198,6 +422,13 @@ impl ClusterService for CoordinatorService {
                 active_vus: 0,
                 sent_requests: 0,
             });
+        drop(workers);
+
+        self.state
+            .planner
+            .lock()
+            .await
+            .register_worker(req.worker_id);
 
         Ok(Response::new(RegisterWorkerResponse {
             accepted: true,
@@ -274,14 +505,34 @@ impl ClusterService for CoordinatorService {
 
         while let Some(msg) = stream.message().await? {
             last_seq = msg.bucket_seq;
-            let mut seen = self.state.seen_buckets.lock().await;
-            if seen.insert((msg.worker_id, msg.bucket_seq)) {
+            let outcome = {
+                let mut merger = self.state.merger.lock().await;
+                merger
+                    .merge_delta(&msg)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?
+            };
+            if outcome == MergeOutcome::Merged {
                 self.state
                     .total_http_reqs
                     .fetch_add(msg.http_reqs, Ordering::Relaxed);
                 self.state
                     .total_http_failed
                     .fetch_add(msg.http_req_failed, Ordering::Relaxed);
+
+                let maybe_abort_reason = {
+                    let mut planner = self.state.planner.lock().await;
+                    let decision = planner.evaluate_global_abort_on(
+                        Instant::now(),
+                        msg.http_reqs,
+                        msg.http_req_failed,
+                    );
+                    decision
+                        .filter(|d| d.tripped)
+                        .and_then(|_| planner.abort_reason().map(str::to_string))
+                };
+                if let Some(reason) = maybe_abort_reason {
+                    let _ = self.state.broadcast_stop(&self.state.run_id, &reason).await;
+                }
             }
         }
 
@@ -383,7 +634,12 @@ pub async fn spawn_coordinator_server(
 pub struct WorkerRuntimeState {
     pub worker_id: String,
     pub effective_rate_per_sec: AtomicU64,
+    pub effective_vus: AtomicU64,
     pub effective_max_in_flight: AtomicU64,
+    pub effective_max_rps: AtomicU64,
+    pub scheduled_start_at_unix_ms: AtomicU64,
+    pub partitioned: AtomicBool,
+    pub local_abort_tripped: AtomicBool,
     pub aborted: AtomicBool,
     pub lease_expired: AtomicBool,
     pub stop_reason: std::sync::Mutex<Option<String>>,
@@ -395,7 +651,12 @@ impl WorkerRuntimeState {
         Self {
             worker_id: worker_id.into(),
             effective_rate_per_sec: AtomicU64::new(0),
+            effective_vus: AtomicU64::new(0),
             effective_max_in_flight: AtomicU64::new(0),
+            effective_max_rps: AtomicU64::new(0),
+            scheduled_start_at_unix_ms: AtomicU64::new(0),
+            partitioned: AtomicBool::new(false),
+            local_abort_tripped: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
             stop_reason: std::sync::Mutex::new(None),
@@ -516,15 +777,21 @@ pub async fn run_worker_session(
                         sent_requests: 0,
                     }).await;
                     seq = seq.saturating_add(1);
-                    if let Ok(r) = resp {
-                        let inner = r.into_inner();
-                        if inner.abort {
-                            hb_state.set_stopped(inner.abort_reason, false);
-                            let _ = hb_abort_tx.send(true);
-                            break;
+                    match resp {
+                        Ok(r) => {
+                            hb_state.partitioned.store(false, Ordering::SeqCst);
+                            let inner = r.into_inner();
+                            if inner.abort {
+                                hb_state.set_stopped(inner.abort_reason, false);
+                                let _ = hb_abort_tx.send(true);
+                                break;
+                            }
+                            if inner.ok && inner.lease_extended {
+                                hb_lease.renew();
+                            }
                         }
-                        if inner.ok && inner.lease_extended {
-                            hb_lease.renew();
+                        Err(_) => {
+                            hb_state.partitioned.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -582,8 +849,12 @@ pub async fn run_worker_session(
                                 }
                                 let clamped_rate = policy_ceiling.clamp_rate(start.rate_per_sec);
                                 let clamped_in_flight = policy_ceiling.clamp_in_flight(start.max_in_flight);
+                                let clamped_max_rps = policy_ceiling.clamp_rate(start.max_rps);
                                 runtime_state.effective_rate_per_sec.store(clamped_rate, Ordering::SeqCst);
+                                runtime_state.effective_vus.store(start.vus, Ordering::SeqCst);
                                 runtime_state.effective_max_in_flight.store(clamped_in_flight, Ordering::SeqCst);
+                                runtime_state.effective_max_rps.store(clamped_max_rps, Ordering::SeqCst);
+                                runtime_state.scheduled_start_at_unix_ms.store(start.start_at_unix_ms, Ordering::SeqCst);
                             }
                             Some(control_command::Payload::ScaleRate(scale)) => {
                                 let clamped = policy_ceiling.clamp_rate(scale.new_rate_per_sec);

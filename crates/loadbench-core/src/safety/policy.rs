@@ -1,0 +1,705 @@
+//! Immutable operator safety policy (`operator_policy ∩ spec`) and non-blocking
+//! `governor::RateLimiter::check()` `max_rps` ceiling enforcement.
+
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+use thiserror::Error;
+
+use crate::config::{AbortOnConfig, MAX_YAML_BYTES, MAX_YAML_DEPTH, SafetyConfig};
+use crate::metrics::CounterDelta;
+
+/// Errors raised when loading, intersecting, or evaluating operator safety policies.
+#[derive(Debug, Error)]
+pub enum SafetyPolicyError {
+    #[error("failed to read operator policy file '{path}': {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "operator policy YAML exceeds maximum size of {max_bytes} bytes (got {actual_bytes} bytes)"
+    )]
+    InputTooLarge {
+        max_bytes: usize,
+        actual_bytes: usize,
+    },
+    #[error("operator policy YAML parse error: {0}")]
+    YamlParse(String),
+    #[error("operator policy YAML must contain exactly one document (found {0})")]
+    DocumentCount(usize),
+    #[error("operator policy YAML nesting depth exceeded maximum of {max_depth}")]
+    MaxDepthExceeded { max_depth: usize },
+    #[error("unsupported operator policy YAML construct: {0}")]
+    UnsupportedYaml(&'static str),
+    #[error("failed to deserialize operator policy: {0}")]
+    Deserialize(String),
+    #[error("invalid policy threshold expression '{0}'")]
+    InvalidThreshold(String),
+}
+
+/// Granular CIDR / network opt-in permissions.
+///
+/// By default every sensitive network class is denied (`false`).
+/// Spec YAML can never enable any permission that the operator policy denies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CidrPermissions {
+    #[serde(default)]
+    pub allow_loopback: bool,
+    /// Optional port allowlist when `allow_loopback` is `true` (empty = all ports allowed).
+    #[serde(default)]
+    pub allow_loopback_ports: Vec<u16>,
+    #[serde(default)]
+    pub allow_private_cidrs: bool,
+    #[serde(default)]
+    pub allow_metadata: bool,
+    #[serde(default)]
+    pub allow_proxy_env: bool,
+}
+
+impl CidrPermissions {
+    /// Intersect two [`CidrPermissions`] values so neither can widen the other.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Self {
+        let allow_loopback = self.allow_loopback && other.allow_loopback;
+        let allow_loopback_ports = if !allow_loopback {
+            Vec::new()
+        } else {
+            intersect_u16_lists(&self.allow_loopback_ports, &other.allow_loopback_ports)
+        };
+
+        Self {
+            allow_loopback,
+            allow_loopback_ports,
+            allow_private_cidrs: self.allow_private_cidrs && other.allow_private_cidrs,
+            allow_metadata: self.allow_metadata && other.allow_metadata,
+            allow_proxy_env: self.allow_proxy_env && other.allow_proxy_env,
+        }
+    }
+}
+
+/// CLI safety flags provided at invocation time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorCliOverrides {
+    pub allow_hosts: Option<Vec<String>>,
+    pub max_rps: Option<u64>,
+    pub max_in_flight: Option<u64>,
+    pub allow_loopback: Option<bool>,
+    pub allow_loopback_ports: Option<Vec<u16>>,
+    pub allow_private_cidrs: Option<bool>,
+    pub allow_metadata: Option<bool>,
+    pub allow_proxy_env: Option<bool>,
+}
+
+/// Immutable operator safety policy loaded from a read-only `--policy` YAML file
+/// and/or CLI flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorPolicy {
+    #[serde(default)]
+    pub allow_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_rps: Option<u64>,
+    #[serde(default)]
+    pub max_in_flight: Option<u64>,
+    #[serde(default)]
+    pub cidrs: CidrPermissions,
+}
+
+impl OperatorPolicy {
+    /// Parse an [`OperatorPolicy`] from a YAML 1.2 string using `saphyr`.
+    pub fn from_yaml_str(yaml: &str) -> Result<Self, SafetyPolicyError> {
+        if yaml.len() > MAX_YAML_BYTES {
+            return Err(SafetyPolicyError::InputTooLarge {
+                max_bytes: MAX_YAML_BYTES,
+                actual_bytes: yaml.len(),
+            });
+        }
+
+        let docs = MarkedYaml::load_from_str(yaml)
+            .map_err(|e| SafetyPolicyError::YamlParse(e.to_string()))?;
+        if docs.len() != 1 {
+            return Err(SafetyPolicyError::DocumentCount(docs.len()));
+        }
+
+        let json = marked_to_json(&docs[0], 0)?;
+        let mut policy: Self = serde_json::from_value(json)
+            .map_err(|e| SafetyPolicyError::Deserialize(e.to_string()))?;
+        if let Some(hosts) = &mut policy.allow_hosts {
+            *hosts = normalize_host_list(hosts);
+        }
+        Ok(policy)
+    }
+
+    /// Read and parse an [`OperatorPolicy`] from a read-only `--policy` YAML file.
+    pub fn from_file(path: &Path) -> Result<Self, SafetyPolicyError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| SafetyPolicyError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::from_yaml_str(&raw)
+    }
+
+    /// Construct an [`OperatorPolicy`] purely from CLI flags (default-deny CIDRs).
+    #[must_use]
+    pub fn from_cli(cli: &OperatorCliOverrides) -> Self {
+        Self {
+            allow_hosts: cli.allow_hosts.as_deref().map(normalize_host_list),
+            max_rps: cli.max_rps,
+            max_in_flight: cli.max_in_flight,
+            cidrs: CidrPermissions {
+                allow_loopback: cli.allow_loopback.unwrap_or(false),
+                allow_loopback_ports: cli
+                    .allow_loopback_ports
+                    .clone()
+                    .filter(|_| cli.allow_loopback.unwrap_or(false))
+                    .unwrap_or_default(),
+                allow_private_cidrs: cli.allow_private_cidrs.unwrap_or(false),
+                allow_metadata: cli.allow_metadata.unwrap_or(false),
+                allow_proxy_env: cli.allow_proxy_env.unwrap_or(false),
+            },
+        }
+    }
+
+    /// Narrow an existing `--policy` file policy with CLI flags.
+    ///
+    /// CLI flags can further restrict the policy file, but can never widen
+    /// `allow_hosts`, `max_rps`, `max_in_flight`, or CIDR permissions already
+    /// denied by the policy file.
+    #[must_use]
+    pub fn intersect_cli(&self, cli: &OperatorCliOverrides) -> Self {
+        let allow_hosts = match (&self.allow_hosts, &cli.allow_hosts) {
+            (Some(file_hosts), Some(cli_hosts)) => {
+                Some(intersect_host_lists(file_hosts, cli_hosts))
+            }
+            (Some(file_hosts), None) => Some(normalize_host_list(file_hosts)),
+            (None, Some(cli_hosts)) => Some(normalize_host_list(cli_hosts)),
+            (None, None) => None,
+        };
+
+        let cli_cidrs = CidrPermissions {
+            allow_loopback: cli.allow_loopback.unwrap_or(self.cidrs.allow_loopback),
+            allow_loopback_ports: cli
+                .allow_loopback_ports
+                .clone()
+                .unwrap_or_else(|| self.cidrs.allow_loopback_ports.clone()),
+            allow_private_cidrs: cli
+                .allow_private_cidrs
+                .unwrap_or(self.cidrs.allow_private_cidrs),
+            allow_metadata: cli.allow_metadata.unwrap_or(self.cidrs.allow_metadata),
+            allow_proxy_env: cli.allow_proxy_env.unwrap_or(self.cidrs.allow_proxy_env),
+        };
+
+        Self {
+            allow_hosts,
+            max_rps: min_option(self.max_rps, cli.max_rps),
+            max_in_flight: min_option(self.max_in_flight, cli.max_in_flight),
+            cidrs: self.cidrs.intersect(&cli_cidrs),
+        }
+    }
+
+    /// Compute `effective = operator_policy ∩ spec`.
+    ///
+    /// Spec YAML can narrow `allow_hosts`, `max_rps`, and `max_in_flight`,
+    /// but can never widen any bound or CIDR permission set by the operator.
+    #[must_use]
+    pub fn intersect(&self, spec: &SafetyConfig) -> EffectivePolicy {
+        let allow_hosts =
+            intersect_operator_and_spec_hosts(self.allow_hosts.as_deref(), &spec.allow_hosts);
+
+        EffectivePolicy {
+            allow_hosts,
+            max_rps: min_option(self.max_rps, spec.max_rps),
+            max_in_flight: min_option(self.max_in_flight, spec.max_in_flight),
+            cidrs: self.cidrs.clone(),
+            abort_on: spec.abort_on.clone(),
+        }
+    }
+}
+
+/// Effective safety policy computed as `operator_policy ∩ spec`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectivePolicy {
+    pub allow_hosts: Vec<String>,
+    pub max_rps: Option<u64>,
+    pub max_in_flight: Option<u64>,
+    pub cidrs: CidrPermissions,
+    pub abort_on: Option<AbortOnConfig>,
+}
+
+impl EffectivePolicy {
+    /// Returns `true` if `host` matches at least one entry in `self.allow_hosts`.
+    #[must_use]
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        self.allow_hosts
+            .iter()
+            .any(|pattern| host_pattern_matches(pattern, &normalized))
+    }
+
+    /// Build a non-blocking `governor` `max_rps` ceiling guard for this effective policy.
+    #[must_use]
+    pub fn limiter(&self) -> MaxRpsLimiter {
+        MaxRpsLimiter::new(self.max_rps)
+    }
+}
+
+/// Error returned when a request is shed immediately by [`MaxRpsLimiter::check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("request shed immediately by non-blocking max_rps safety ceiling")]
+pub struct PolicyThrottled;
+
+/// Non-blocking `governor::RateLimiter::check()` guard for `effective.max_rps`.
+///
+/// Over-ceiling requests are shed immediately, increment `policy_throttled_total`,
+/// and never sleep or queue.
+pub struct MaxRpsLimiter {
+    max_rps: Option<u64>,
+    zero_ceiling: bool,
+    limiter: Option<DefaultDirectRateLimiter>,
+    throttled_total: AtomicU64,
+}
+
+impl MaxRpsLimiter {
+    /// Construct a non-blocking `max_rps` ceiling guard.
+    #[must_use]
+    pub fn new(max_rps: Option<u64>) -> Self {
+        match max_rps {
+            None => Self {
+                max_rps: None,
+                zero_ceiling: false,
+                limiter: None,
+                throttled_total: AtomicU64::new(0),
+            },
+            Some(0) => Self {
+                max_rps: Some(0),
+                zero_ceiling: true,
+                limiter: None,
+                throttled_total: AtomicU64::new(0),
+            },
+            Some(rps) => {
+                let capped = u32::try_from(rps).unwrap_or(u32::MAX);
+                // `capped >= 1` is guaranteed because `0` is handled above.
+                let nz = NonZeroU32::new(capped).unwrap_or(NonZeroU32::MIN);
+                let quota = Quota::per_second(nz);
+                Self {
+                    max_rps: Some(rps),
+                    zero_ceiling: false,
+                    limiter: Some(RateLimiter::direct(quota)),
+                    throttled_total: AtomicU64::new(0),
+                }
+            }
+        }
+    }
+
+    /// Configured `max_rps` ceiling (`None` = unlimited).
+    #[must_use]
+    pub const fn max_rps(&self) -> Option<u64> {
+        self.max_rps
+    }
+
+    /// Total number of requests shed by this limiter.
+    #[must_use]
+    pub fn policy_throttled_total(&self) -> u64 {
+        self.throttled_total.load(Ordering::Relaxed)
+    }
+
+    /// Perform a non-blocking `governor::RateLimiter::check()`.
+    ///
+    /// Returns `Ok(())` when within ceiling, or `Err(PolicyThrottled)` immediately
+    /// without sleeping/queueing while incrementing `policy_throttled_total`.
+    pub fn check(&self) -> Result<(), PolicyThrottled> {
+        if self.zero_ceiling {
+            self.throttled_total.fetch_add(1, Ordering::Relaxed);
+            return Err(PolicyThrottled);
+        }
+
+        let Some(limiter) = &self.limiter else {
+            return Ok(());
+        };
+
+        match limiter.check() {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.throttled_total.fetch_add(1, Ordering::Relaxed);
+                Err(PolicyThrottled)
+            }
+        }
+    }
+
+    /// Perform [`Self::check`] and record any shed request into `delta.policy_throttled_total`
+    /// without touching `delta.http_req_failed`.
+    pub fn check_with_delta(&self, delta: &mut CounterDelta) -> Result<(), PolicyThrottled> {
+        match self.check() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                delta.policy_throttled_total = delta.policy_throttled_total.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Evaluate a CI gate threshold expression on `policy_throttled_total`
+/// (for example `"policy_throttled_total == 0"` or `"policy_throttled_total <= 5"`).
+pub fn evaluate_policy_throttled_threshold(
+    expr: &str,
+    counters: &CounterDelta,
+) -> Result<bool, SafetyPolicyError> {
+    let trimmed = expr.trim();
+    let Some(rest) = trimmed.strip_prefix("policy_throttled_total") else {
+        return Err(SafetyPolicyError::InvalidThreshold(expr.to_string()));
+    };
+    let rest = rest.trim();
+
+    let (op, rhs_str) = if let Some(v) = rest.strip_prefix("==") {
+        ("==", v)
+    } else if let Some(v) = rest.strip_prefix("!=") {
+        ("!=", v)
+    } else if let Some(v) = rest.strip_prefix("<=") {
+        ("<=", v)
+    } else if let Some(v) = rest.strip_prefix(">=") {
+        (">=", v)
+    } else if let Some(v) = rest.strip_prefix('<') {
+        ("<", v)
+    } else if let Some(v) = rest.strip_prefix('>') {
+        (">", v)
+    } else {
+        return Err(SafetyPolicyError::InvalidThreshold(expr.to_string()));
+    };
+
+    let rhs: u64 = rhs_str
+        .trim()
+        .parse()
+        .map_err(|_| SafetyPolicyError::InvalidThreshold(expr.to_string()))?;
+    let lhs = counters.policy_throttled_total;
+
+    Ok(match op {
+        "==" => lhs == rhs,
+        "!=" => lhs != rhs,
+        "<=" => lhs <= rhs,
+        ">=" => lhs >= rhs,
+        "<" => lhs < rhs,
+        ">" => lhs > rhs,
+        _ => unreachable!(),
+    })
+}
+
+fn min_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn normalize_host_list(hosts: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let norm = host.trim().to_ascii_lowercase();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn intersect_operator_and_spec_hosts(operator: Option<&[String]>, spec: &[String]) -> Vec<String> {
+    let spec_norm = normalize_host_list(spec);
+    let Some(op_raw) = operator else {
+        return spec_norm;
+    };
+    let op_norm = normalize_host_list(op_raw);
+    if spec_norm.is_empty() {
+        return op_norm;
+    }
+    intersect_host_lists(&op_norm, &spec_norm)
+}
+
+fn intersect_host_lists(a: &[String], b: &[String]) -> Vec<String> {
+    let a_norm = normalize_host_list(a);
+    let b_norm = normalize_host_list(b);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for cand in &b_norm {
+        if a_norm.iter().any(|allowed| pattern_covers(allowed, cand)) && seen.insert(cand.clone()) {
+            out.push(cand.clone());
+        }
+    }
+    for cand in &a_norm {
+        if b_norm.iter().any(|allowed| pattern_covers(allowed, cand)) && seen.insert(cand.clone()) {
+            out.push(cand.clone());
+        }
+    }
+    out
+}
+
+fn pattern_covers(general: &str, specific: &str) -> bool {
+    if general == specific {
+        return true;
+    }
+    host_pattern_matches(general, specific)
+}
+
+fn host_pattern_matches(pattern: &str, host: &str) -> bool {
+    if pattern == host {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        // `*.example.com` matches `a.example.com` and `x.y.example.com`,
+        // but not bare `example.com` or `evil-example.com`.
+        return host.len() > suffix.len() + 1
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.';
+    }
+    false
+}
+
+fn intersect_u16_lists(a: &[u16], b: &[u16]) -> Vec<u16> {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Vec::new(),
+        (true, false) => b.to_vec(),
+        (false, true) => a.to_vec(),
+        (false, false) => {
+            let set: HashSet<u16> = b.iter().copied().collect();
+            a.iter().copied().filter(|p| set.contains(p)).collect()
+        }
+    }
+}
+
+fn marked_to_json(node: &MarkedYaml<'_>, depth: usize) -> Result<Value, SafetyPolicyError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(SafetyPolicyError::MaxDepthExceeded {
+            max_depth: MAX_YAML_DEPTH,
+        });
+    }
+
+    match &node.data {
+        YamlData::Value(scalar) => scalar_to_json(scalar),
+        YamlData::Sequence(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items {
+                arr.push(marked_to_json(item, depth + 1)?);
+            }
+            Ok(Value::Array(arr))
+        }
+        YamlData::Mapping(entries) => {
+            let mut map = Map::new();
+            for (k, v) in entries {
+                let key = match &k.data {
+                    YamlData::Value(Scalar::String(s)) => s.to_string(),
+                    _ => return Err(SafetyPolicyError::UnsupportedYaml("non-string mapping key")),
+                };
+                map.insert(key, marked_to_json(v, depth + 1)?);
+            }
+            Ok(Value::Object(map))
+        }
+        YamlData::Alias(_) => Err(SafetyPolicyError::UnsupportedYaml("YAML aliases")),
+        YamlData::BadValue => Err(SafetyPolicyError::UnsupportedYaml("invalid YAML value")),
+        YamlData::Representation(_, _, _) => Err(SafetyPolicyError::UnsupportedYaml(
+            "raw YAML representation",
+        )),
+        YamlData::Tagged(_, inner) => marked_to_json(inner, depth + 1),
+    }
+}
+
+fn scalar_to_json(scalar: &Scalar<'_>) -> Result<Value, SafetyPolicyError> {
+    match scalar {
+        Scalar::Null => Ok(Value::Null),
+        Scalar::Boolean(b) => Ok(Value::Bool(*b)),
+        Scalar::Integer(i) => Ok(Value::Number(Number::from(*i))),
+        Scalar::FloatingPoint(f) => Number::from_f64(f.into_inner())
+            .map(Value::Number)
+            .ok_or(SafetyPolicyError::UnsupportedYaml("non-finite float")),
+        Scalar::String(s) => Ok(Value::String(s.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn ac1_operator_policy_intersection_clamps_max_rps_and_allow_hosts() {
+        let op_yaml = r#"
+allow_hosts:
+  - "a.example.com"
+max_rps: 100
+"#;
+        let op = OperatorPolicy::from_yaml_str(op_yaml).expect("parse operator policy");
+
+        let spec_safety = SafetyConfig {
+            allow_hosts: vec!["a.example.com".to_string(), "b.example.com".to_string()],
+            max_rps: Some(5000),
+            max_in_flight: Some(200),
+            abort_on: None,
+        };
+
+        let effective = op.intersect(&spec_safety);
+        assert_eq!(effective.max_rps, Some(100));
+        assert_eq!(effective.allow_hosts, vec!["a.example.com".to_string()]);
+        assert_eq!(effective.max_in_flight, Some(200));
+        assert!(effective.is_host_allowed("a.example.com"));
+        assert!(!effective.is_host_allowed("b.example.com"));
+    }
+
+    #[test]
+    fn spec_cannot_widen_operator_max_in_flight_or_cidrs() {
+        let op = OperatorPolicy {
+            allow_hosts: Some(vec!["*.staging.example.com".to_string()]),
+            max_rps: Some(500),
+            max_in_flight: Some(50),
+            cidrs: CidrPermissions {
+                allow_loopback: false,
+                allow_loopback_ports: vec![],
+                allow_private_cidrs: false,
+                allow_metadata: false,
+                allow_proxy_env: false,
+            },
+        };
+
+        let spec_safety = SafetyConfig {
+            allow_hosts: vec![
+                "api.staging.example.com".to_string(),
+                "prod.example.com".to_string(),
+            ],
+            max_rps: Some(2000),
+            max_in_flight: Some(1000),
+            abort_on: None,
+        };
+
+        let effective = op.intersect(&spec_safety);
+        assert_eq!(effective.max_rps, Some(500));
+        assert_eq!(effective.max_in_flight, Some(50));
+        assert_eq!(
+            effective.allow_hosts,
+            vec!["api.staging.example.com".to_string()]
+        );
+        assert!(!effective.cidrs.allow_loopback);
+        assert!(!effective.cidrs.allow_private_cidrs);
+        assert!(!effective.cidrs.allow_metadata);
+        assert!(!effective.cidrs.allow_proxy_env);
+    }
+
+    #[test]
+    fn cli_overrides_can_narrow_policy_file_but_never_widen() {
+        let op_file = OperatorPolicy::from_yaml_str(
+            r#"
+allow_hosts: ["a.example.com", "b.example.com"]
+max_rps: 200
+max_in_flight: 100
+cidrs:
+  allow_loopback: false
+  allow_private_cidrs: true
+"#,
+        )
+        .expect("parse");
+
+        let cli = OperatorCliOverrides {
+            allow_hosts: Some(vec![
+                "a.example.com".to_string(),
+                "c.example.com".to_string(),
+            ]),
+            max_rps: Some(500),               // Attempted widen -> must stay 200
+            max_in_flight: Some(40),          // Narrow -> becomes 40
+            allow_loopback: Some(true),       // Attempted widen -> must stay false
+            allow_private_cidrs: Some(false), // Narrow -> becomes false
+            ..Default::default()
+        };
+
+        let combined = op_file.intersect_cli(&cli);
+        assert_eq!(combined.max_rps, Some(200));
+        assert_eq!(combined.max_in_flight, Some(40));
+        assert_eq!(
+            combined.allow_hosts,
+            Some(vec!["a.example.com".to_string()])
+        );
+        assert!(!combined.cidrs.allow_loopback);
+        assert!(!combined.cidrs.allow_private_cidrs);
+    }
+
+    #[test]
+    fn ac2_non_blocking_governor_sheds_burst_immediately_and_fails_ci_threshold() {
+        let effective = EffectivePolicy {
+            allow_hosts: vec!["a.example.com".to_string()],
+            max_rps: Some(10),
+            max_in_flight: None,
+            cidrs: CidrPermissions::default(),
+            abort_on: None,
+        };
+
+        let limiter = effective.limiter();
+        let mut delta = CounterDelta::default();
+        let mut allowed = 0u64;
+
+        let started = Instant::now();
+        for _ in 0..25 {
+            if limiter.check_with_delta(&mut delta).is_ok() {
+                allowed += 1;
+                delta.http_reqs_total += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+
+        // Must never sleep or queue.
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "non-blocking check took too long: {elapsed:?}"
+        );
+        assert_eq!(allowed, 10);
+        assert_eq!(delta.http_reqs_total, 10);
+        assert_eq!(delta.policy_throttled_total, 15);
+        assert_eq!(limiter.policy_throttled_total(), 15);
+        assert_eq!(delta.http_req_failed, 0);
+
+        // First-class CI gate threshold on `policy_throttled_total`.
+        assert!(
+            !evaluate_policy_throttled_threshold("policy_throttled_total == 0", &delta)
+                .expect("valid threshold")
+        );
+        assert!(
+            evaluate_policy_throttled_threshold("policy_throttled_total <= 15", &delta)
+                .expect("valid threshold")
+        );
+    }
+
+    #[test]
+    fn zero_max_rps_sheds_all_and_none_allows_all() {
+        let zero_limiter = MaxRpsLimiter::new(Some(0));
+        let mut delta = CounterDelta::default();
+        for _ in 0..5 {
+            assert!(zero_limiter.check_with_delta(&mut delta).is_err());
+        }
+        assert_eq!(delta.policy_throttled_total, 5);
+        assert_eq!(delta.http_req_failed, 0);
+
+        let unlimited = MaxRpsLimiter::new(None);
+        for _ in 0..50 {
+            assert!(unlimited.check().is_ok());
+        }
+        assert_eq!(unlimited.policy_throttled_total(), 0);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_operator_policy_yaml() {
+        let err = OperatorPolicy::from_yaml_str("unknown_field: 123\n")
+            .expect_err("unknown field must fail");
+        assert!(matches!(err, SafetyPolicyError::Deserialize(_)));
+    }
+}

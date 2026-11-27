@@ -76,6 +76,7 @@ pub struct CounterDelta {
     pub http_reqs_total: u64,
     pub retries_total: u64,
     pub http_req_failed: u64,
+    pub policy_throttled_total: u64,
 }
 
 impl CounterDelta {
@@ -84,6 +85,9 @@ impl CounterDelta {
         self.http_reqs_total = self.http_reqs_total.saturating_add(other.http_reqs_total);
         self.retries_total = self.retries_total.saturating_add(other.retries_total);
         self.http_req_failed = self.http_req_failed.saturating_add(other.http_req_failed);
+        self.policy_throttled_total = self
+            .policy_throttled_total
+            .saturating_add(other.policy_throttled_total);
     }
 }
 

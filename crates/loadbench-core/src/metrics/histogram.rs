@@ -467,6 +467,7 @@ mod tests {
                 http_reqs_total: 1,
                 retries_total: 0,
                 http_req_failed: 0,
+                policy_throttled_total: 0,
             },
         );
 
@@ -480,6 +481,7 @@ mod tests {
                 http_reqs_total: 1,
                 retries_total: 0,
                 http_req_failed: 0,
+                policy_throttled_total: 0,
             },
         );
 

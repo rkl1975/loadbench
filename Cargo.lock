@@ -115,8 +115,6 @@ name = "loadbench-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "loadbench-core",
- "loadbench-report",
 ]
 
 [[package]]
@@ -126,9 +124,6 @@ version = "0.1.0"
 [[package]]
 name = "loadbench-report"
 version = "0.1.0"
-dependencies = [
- "loadbench-core",
-]
 
 [[package]]
 name = "once_cell_polyfill"

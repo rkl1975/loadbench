@@ -4,6 +4,7 @@
 pub mod dns;
 pub mod pool;
 pub mod redirect;
+pub mod trace;
 
 pub use dns::{DnsError, DnsMode, DnsResolver, ResolvedAddress, SharedDnsResolver};
 pub use pool::{
@@ -13,3 +14,7 @@ pub use pool::{
     install_rustls_ring_provider,
 };
 pub use redirect::execute_with_redirects;
+pub use trace::{
+    TRACEPARENT_HEADER, TraceContext, X_REQUEST_ID_HEADER, generate_request_id,
+    generate_traceparent, inject_trace_headers, is_valid_traceparent,
+};

@@ -8,4 +8,5 @@ pub mod feeders;
 pub mod importers;
 pub mod metrics;
 pub mod safety;
+pub mod thresholds;
 pub mod transport;

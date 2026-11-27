@@ -3,6 +3,8 @@ name = "loadbench-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "loadbench"
@@ -10,5 +12,3 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-loadbench-core = { path = "../loadbench-core" }
-loadbench-report = { path = "../loadbench-report" }

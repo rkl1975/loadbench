@@ -48,10 +48,20 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { spec } => println!("loadbench run ({spec}) — v0.1 engine pending implementation"),
-        Commands::Validate { spec } => println!("loadbench validate ({spec}) — v0.1 schema check pending implementation"),
-        Commands::Diff { current, baseline } => println!("loadbench diff ({current} vs {baseline}) — pending implementation"),
-        Commands::Init { from_curl } => println!("loadbench init ({from_curl:?}) — pending implementation"),
-        Commands::Report { input } => println!("loadbench report ({input}) — pending implementation"),
+        Commands::Run { spec } => {
+            println!("loadbench run ({spec}) — v0.1 engine pending implementation")
+        }
+        Commands::Validate { spec } => {
+            println!("loadbench validate ({spec}) — v0.1 schema check pending implementation")
+        }
+        Commands::Diff { current, baseline } => {
+            println!("loadbench diff ({current} vs {baseline}) — pending implementation")
+        }
+        Commands::Init { from_curl } => {
+            println!("loadbench init ({from_curl:?}) — pending implementation")
+        }
+        Commands::Report { input } => {
+            println!("loadbench report ({input}) — pending implementation")
+        }
     }
 }

@@ -79,6 +79,7 @@ fn run_validate(path: &std::path::Path) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    loadbench_core::transport::install_rustls_ring_provider();
     let _ = (loadbench_core::CRATE_NAME, loadbench_report::CRATE_NAME);
     let cli = Cli::parse();
     match cli.command {

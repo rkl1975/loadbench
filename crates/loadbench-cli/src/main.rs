@@ -63,6 +63,9 @@ enum Commands {
         /// Run JSON path
         input: String,
     },
+    /// Run the sandboxed MCP server (stdio or Streamable HTTP)
+    #[cfg(feature = "mcp")]
+    Mcp(commands::mcp::McpArgs),
 }
 
 fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode {
@@ -184,6 +187,8 @@ fn main() -> ExitCode {
             println!("loadbench report ({input}) — pending implementation");
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "mcp")]
+        Commands::Mcp(args) => commands::mcp::execute_mcp(&args),
     }
 }
 

@@ -1,0 +1,30 @@
+[package]
+name = "loadbench-mcp"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = "0.8"
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+loadbench-core = { path = "../loadbench-core" }
+rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+rcgen.workspace = true

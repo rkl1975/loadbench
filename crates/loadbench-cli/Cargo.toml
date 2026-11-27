@@ -26,3 +26,5 @@ scripting = ["loadbench-core/scripting"]
 clap.workspace = true
 loadbench-core = { path = "../loadbench-core" }
 loadbench-report = { path = "../loadbench-report" }
+serde_json.workspace = true
+tokio.workspace = true

@@ -14,6 +14,7 @@ homepage = "https://loadbench.dev"
 repository = "https://github.com/rkl1975/loadbench"
 
 [workspace.dependencies]
+arc-swap = "1.7"
 base64 = "0.22"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }

@@ -15,6 +15,7 @@ telemetry = []
 scripting = []
 
 [dependencies]
+arc-swap.workspace = true
 base64.workspace = true
 bytes.workspace = true
 cookie_store.workspace = true

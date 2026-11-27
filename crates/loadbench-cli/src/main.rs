@@ -1,7 +1,10 @@
+mod commands;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use commands::run::{RunArgs, execute_run};
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
 
@@ -19,11 +22,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Execute a loadbench.yaml scenario
-    Run {
-        /// Path to loadbench.yaml
-        #[arg(default_value = "loadbench.yaml")]
-        spec: String,
-    },
+    Run(RunArgs),
     /// Validate a loadbench.yaml scenario against the embedded v1 JSON Schema
     Validate {
         /// Path to loadbench.yaml
@@ -156,10 +155,7 @@ fn main() -> ExitCode {
     let _ = (loadbench_core::CRATE_NAME, loadbench_report::CRATE_NAME);
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { spec } => {
-            println!("loadbench run ({spec}) — v0.1 engine pending implementation");
-            ExitCode::SUCCESS
-        }
+        Commands::Run(args) => execute_run(&args),
         Commands::Validate {
             spec,
             allow_unresolved_env,

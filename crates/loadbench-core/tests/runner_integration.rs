@@ -1,0 +1,644 @@
+//! Local mock-server integration tests for ScenarioRunner, lifecycle (setup/teardown/auth/SIGINT),
+//! bounded redacted error ring, --dry-run, and --smoke (Issue #35).
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use tokio::net::TcpListener;
+
+use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+use loadbench_core::engine::ScenarioRunner;
+use loadbench_core::safety::{
+    OperatorCliOverrides, OperatorPolicy, REDACTED, Redactor, SsrfPolicy,
+};
+use loadbench_core::transport::{
+    DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
+};
+
+#[derive(Default)]
+struct MockState {
+    setup_hits: AtomicUsize,
+    auth_hits: AtomicUsize,
+    teardown_hits: AtomicUsize,
+    teardown_delay: Mutex<Duration>,
+    scenario_a_hits: AtomicUsize,
+    scenario_b_hits: AtomicUsize,
+    step2_hits: AtomicUsize,
+    seen_tokens: Mutex<Vec<String>>,
+    cookies_by_vu: Mutex<HashMap<String, HashSet<String>>>,
+    total_hits: AtomicUsize,
+}
+
+async fn start_mock_server(state: Arc<MockState>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let io = hyper_util_compat_io(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let state = Arc::clone(&state);
+                    async move { handle_request(req, state).await }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    addr
+}
+
+// Minimal tokio AsyncRead/AsyncWrite -> hyper::rt::{Read, Write} adapter.
+struct TokioIo<T>(T);
+
+impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TokioIo<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        let n = unsafe {
+            let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
+            match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.0), cx, &mut tbuf) {
+                std::task::Poll::Ready(Ok(())) => tbuf.filled().len(),
+                other => return other,
+            }
+        };
+        unsafe {
+            buf.advance(n);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
+    }
+}
+
+fn hyper_util_compat_io<T>(io: T) -> TokioIo<T> {
+    TokioIo(io)
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<MockState>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    state.total_hits.fetch_add(1, Ordering::SeqCst);
+    let path = req.uri().path().to_string();
+
+    if path == "/setup" {
+        state.setup_hits.fetch_add(1, Ordering::SeqCst);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"setup_id":"setup_secret_val_123"}"#,
+            )))
+            .unwrap());
+    }
+
+    if path == "/auth" {
+        let n = state.auth_hits.fetch_add(1, Ordering::SeqCst) + 1;
+        let body = format!(r#"{{"access_token":"auth_tok_gen_{n}_secret"}}"#);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap());
+    }
+
+    if path == "/teardown" {
+        let delay = *state.teardown_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        state.teardown_hits.fetch_add(1, Ordering::SeqCst);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"ok")))
+            .unwrap());
+    }
+
+    if path == "/work" {
+        if let Some(auth) = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+        {
+            state.seen_tokens.lock().unwrap().push(auth.to_string());
+        }
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap());
+    }
+
+    if path == "/a" {
+        state.scenario_a_hits.fetch_add(1, Ordering::SeqCst);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap());
+    }
+
+    if path == "/b" {
+        state.scenario_b_hits.fetch_add(1, Ordering::SeqCst);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap());
+    }
+
+    if let Some(vu_tag) = path.strip_prefix("/login/") {
+        let cookie_val = format!("sid=cookie_for_{vu_tag}; Path=/");
+        let body = format!(r#"{{"step_token":"step_tok_{vu_tag}_secret"}}"#);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Set-Cookie", cookie_val)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap());
+    }
+
+    if let Some(vu_tag) = path.strip_prefix("/profile/") {
+        let cookie = req
+            .headers()
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        state
+            .cookies_by_vu
+            .lock()
+            .unwrap()
+            .entry(vu_tag.to_string())
+            .or_default()
+            .insert(cookie);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"profile\":true}")))
+            .unwrap());
+    }
+
+    if path == "/extract-fail" {
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"other\":1}")))
+            .unwrap());
+    }
+
+    if path == "/step2" {
+        state.step2_hits.fetch_add(1, Ordering::SeqCst);
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"ok")))
+            .unwrap());
+    }
+
+    if path == "/fail" {
+        return Ok(Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header("Set-Cookie", "session=resp_cookie_secret_999")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":"invalid token","leaked":"extracted_secret_val_888"}"#,
+            )))
+            .unwrap());
+    }
+
+    Ok(Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(Full::new(Bytes::new()))
+        .unwrap())
+}
+
+async fn build_runner(yaml: &str, ring_cap: usize) -> ScenarioRunner {
+    let validated = validate_str_with_env(
+        yaml,
+        &ProcessEnv,
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .expect("valid yaml");
+    let spec = validated.spec.expect("spec");
+
+    let op = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    });
+    let effective = op.intersect(&spec.safety);
+    let ssrf = SsrfPolicy {
+        allow_hosts: effective.allow_hosts.clone(),
+        allow_loopback: Some(vec![]),
+        ..Default::default()
+    };
+    let transport_cfg = TransportConfig {
+        pool_mode: PoolMode::PerVu,
+        timeouts: TransportTimeouts {
+            connect: Duration::from_secs(2),
+            tls: Duration::from_secs(2),
+            request: Duration::from_secs(2),
+            graceful_stop: spec.timeouts.graceful_stop_duration().unwrap(),
+        },
+        ..Default::default()
+    };
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    ScenarioRunner::new(
+        spec,
+        effective,
+        Some(ssrf),
+        Redactor::new(),
+        transport_cfg,
+        dns,
+        ring_cap,
+    )
+    .await
+    .expect("build runner")
+}
+
+#[tokio::test]
+async fn weighted_scenarios_extract_chaining_and_per_vu_cookie_isolation() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "w"
+    executor: "constant-vus"
+    vus: 2
+    duration: "250ms"
+scenarios:
+  - name: "heavy"
+    weight: 90
+    steps:
+      - get: "/a"
+  - name: "light"
+    weight: 10
+    steps:
+      - get: "/b"
+"#
+    );
+
+    let runner = build_runner(&yaml, 16).await;
+    let summary = runner.run(false).await.expect("run");
+    assert!(summary.http_reqs_total > 10);
+    let a = state.scenario_a_hits.load(Ordering::SeqCst);
+    let b = state.scenario_b_hits.load(Ordering::SeqCst);
+    assert!(a > b, "expected weight 90 ({a}) > weight 10 ({b})");
+
+    // Per-VU cookie isolation with 2 VUs hitting /login/user -> /profile/user
+    // Using a CSV feeder with per_vu or 2 VUs with distinct cookies via /login/{{vu}}
+    let state2 = Arc::new(MockState::default());
+    let addr2 = start_mock_server(Arc::clone(&state2)).await;
+    let csv_path = std::env::temp_dir().join("lb_s2_4_vu_cookies.csv");
+    std::fs::write(&csv_path, "tag\nalpha\nbeta\n").unwrap();
+
+    let yaml2 = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr2}"
+feeders:
+  users:
+    path: "{}"
+    mode: "per_vu"
+    on_exhausted: "wrap"
+phases:
+  - name: "cookies"
+    executor: "constant-vus"
+    vus: 2
+    duration: "150ms"
+scenarios:
+  - name: "session"
+    steps:
+      - get: "/login/{{{{users.tag}}}}"
+        extract:
+          tok: "$.step_token"
+      - get: "/profile/{{{{users.tag}}}}"
+        headers:
+          Authorization: "Bearer {{{{tok}}}}"
+        think_time: "uniform(1ms, 5ms)"
+"#,
+        csv_path.display()
+    );
+
+    let runner2 = build_runner(&yaml2, 16).await;
+    let summary2 = runner2.run(false).await.expect("run2");
+    assert_eq!(summary2.http_req_failed, 0);
+
+    let map = state2.cookies_by_vu.lock().unwrap();
+    if let Some(alpha_cookies) = map.get("alpha") {
+        assert!(alpha_cookies.iter().all(|c| !c.contains("cookie_for_beta")));
+    }
+    if let Some(beta_cookies) = map.get("beta") {
+        assert!(beta_cookies.iter().all(|c| !c.contains("cookie_for_alpha")));
+    }
+    let _ = std::fs::remove_file(csv_path);
+}
+
+#[tokio::test]
+async fn on_extract_failure_abort_iteration_skips_step2() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "100ms"
+scenarios:
+  - name: "abort_iter"
+    on_extract_failure: "abort_iteration"
+    steps:
+      - get: "/extract-fail"
+        extract:
+          missing_id: "$.nonexistent"
+      - get: "/step2"
+"#
+    );
+
+    let runner = build_runner(&yaml, 16).await;
+    let summary = runner.run(false).await.expect("run");
+    assert!(summary.extract_failures_total > 0);
+    assert_eq!(state.step2_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn setup_auth_refresh_and_teardown_lifecycle_and_sigint() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+timeouts:
+  graceful_stop: "500ms"
+setup:
+  - get: "/setup"
+    extract:
+      setup_id:
+        path: "$.setup_id"
+        secret: true
+auth:
+  refresh_interval: "80ms"
+  step:
+    get: "/auth"
+    extract:
+      access_token:
+        path: "$.access_token"
+        secret: true
+teardown:
+  - get: "/teardown"
+phases:
+  - name: "load"
+    executor: "constant-vus"
+    vus: 1
+    duration: "260ms"
+scenarios:
+  - name: "work"
+    steps:
+      - get: "/work"
+        headers:
+          Authorization: "Bearer {{{{access_token}}}}"
+          X-Setup: "{{{{setup_id}}}}"
+        think_time: "20ms"
+"#
+    );
+
+    let runner = build_runner(&yaml, 16).await;
+    let summary = runner.run(false).await.expect("run");
+
+    assert_eq!(state.setup_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        state.auth_hits.load(Ordering::SeqCst) >= 2,
+        "auth should refresh in background"
+    );
+    assert_eq!(state.teardown_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(summary.teardown.succeeded_steps, 1);
+
+    let tokens: HashSet<String> = state.seen_tokens.lock().unwrap().iter().cloned().collect();
+    assert!(
+        tokens.len() >= 2,
+        "expected multiple refreshed tokens, got {tokens:?}"
+    );
+
+    // Now test graceful_stop bounding a slow teardown + second SIGINT hard-stop.
+    let state_slow = Arc::new(MockState::default());
+    *state_slow.teardown_delay.lock().unwrap() = Duration::from_secs(5);
+    let addr_slow = start_mock_server(Arc::clone(&state_slow)).await;
+
+    let yaml_slow = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr_slow}"
+timeouts:
+  graceful_stop: "80ms"
+teardown:
+  - get: "/teardown"
+phases:
+  - name: "load"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "work"
+    steps:
+      - get: "/work"
+"#
+    );
+
+    let runner_slow = build_runner(&yaml_slow, 8).await;
+    let summary_slow = runner_slow.run(false).await.expect("run slow");
+    assert!(summary_slow.teardown.timed_out);
+    assert_eq!(state_slow.teardown_hits.load(Ordering::SeqCst), 0);
+
+    // Test 1st SIGINT -> graceful stop, 2nd SIGINT -> immediate hard-stop.
+    let state_sig = Arc::new(MockState::default());
+    *state_sig.teardown_delay.lock().unwrap() = Duration::from_secs(5);
+    let addr_sig = start_mock_server(Arc::clone(&state_sig)).await;
+    let yaml_sig = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr_sig}"
+timeouts:
+  graceful_stop: "5s"
+teardown:
+  - get: "/teardown"
+phases:
+  - name: "load"
+    executor: "constant-vus"
+    vus: 1
+    duration: "5s"
+scenarios:
+  - name: "work"
+    steps:
+      - get: "/work"
+        think_time: "50ms"
+"#
+    );
+
+    let runner_sig = Arc::new(build_runner(&yaml_sig, 8).await);
+    let sig = Arc::clone(runner_sig.shutdown_signal());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(sig.handle_sigint(), 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(sig.handle_sigint(), 2);
+    });
+    let summary_sig = runner_sig.run(false).await.expect("run sigint");
+    assert!(summary_sig.aborted_by_sigint);
+    assert!(summary_sig.teardown.hard_aborted);
+}
+
+#[tokio::test]
+async fn dry_run_sends_zero_traffic_and_smoke_prints_redacted_trace() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let csv_path = std::env::temp_dir().join("lb_s2_4_dry_run.csv");
+    std::fs::write(&csv_path, "id,secret_col\n42,my_super_secret_col\n").unwrap();
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+feeders:
+  items:
+    path: "{}"
+    mode: "shared"
+    sensitive_columns: ["secret_col"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "100ms"
+scenarios:
+  - name: "smoke_sc"
+    steps:
+      - get: "/work?api_key=query_secret_12345&id={{{{items.id}}}}"
+        headers:
+          Authorization: "Bearer header_secret_12345"
+"#,
+        csv_path.display()
+    );
+
+    let runner = build_runner(&yaml, 8).await;
+
+    let dry = runner.dry_run().await.expect("dry_run");
+    assert_eq!(
+        state.total_hits.load(Ordering::SeqCst),
+        0,
+        "dry_run must send zero traffic"
+    );
+    assert!(dry.rendered_preview_urls[0].contains("id=42"));
+    assert!(!dry.rendered_preview_urls[0].contains("query_secret_12345"));
+
+    let smoke = runner.run_smoke().await.expect("smoke");
+    assert!(smoke.passed);
+    assert_eq!(state.total_hits.load(Ordering::SeqCst), 1);
+    let trace_json = serde_json::to_string(&smoke).unwrap();
+    assert!(!trace_json.contains("header_secret_12345"));
+    assert!(!trace_json.contains("query_secret_12345"));
+    assert!(trace_json.contains(REDACTED));
+
+    let _ = std::fs::remove_file(csv_path);
+}
+
+#[tokio::test]
+async fn error_ring_is_bounded_and_redacted_and_abort_on_trips() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+safety:
+  abort_on:
+    error_rate: 0.5
+    window: "10s"
+    min_samples: 5
+phases:
+  - name: "fail_phase"
+    executor: "constant-vus"
+    vus: 1
+    duration: "2s"
+scenarios:
+  - name: "failing"
+    steps:
+      - get: "/fail?token=url_token_secret_777"
+        headers:
+          Authorization: "Bearer auth_header_secret_777"
+"#,
+    );
+
+    let runner = build_runner(&yaml, 3).await;
+    let summary = runner.run(false).await.expect("run");
+
+    assert!(summary.aborted_by_circuit_breaker);
+    assert!(
+        summary.errors.len() <= 3,
+        "error ring must be strictly bounded to 3"
+    );
+    let json = serde_json::to_string(&summary.errors).unwrap();
+    assert!(!json.contains("url_token_secret_777"));
+    assert!(!json.contains("auth_header_secret_777"));
+    assert!(!json.contains("resp_cookie_secret_999"));
+    assert!(json.contains(REDACTED));
+}

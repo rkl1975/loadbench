@@ -18,6 +18,7 @@ scripting = []
 bytes.workspace = true
 cookie_store.workspace = true
 flate2.workspace = true
+governor.workspace = true
 hdrhistogram.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true

@@ -10,7 +10,18 @@ repository.workspace = true
 [features]
 default = []
 object-store = []
-protocols = ["dep:tokio-tungstenite", "dep:futures-util"]
+protocols = [
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:prost",
+    "dep:prost-reflect",
+    "dep:prost-types",
+    "dep:protox",
+    "dep:tokio-stream",
+    "dep:tonic",
+    "dep:tonic-reflection",
+    "dep:tower-service",
+]
 telemetry = []
 scripting = ["dep:rhai"]
 
@@ -32,6 +43,10 @@ hyper.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
 percent-encoding.workspace = true
+prost = { version = "0.13", optional = true }
+prost-reflect = { version = "0.14", default-features = false, features = ["serde"], optional = true }
+prost-types = { version = "0.13", optional = true }
+protox = { version = "0.8", optional = true }
 rand.workspace = true
 rhai = { workspace = true, optional = true }
 ring.workspace = true
@@ -44,7 +59,11 @@ serde_json_path.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-stream = { version = "0.1", optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
+tonic = { version = "0.13", default-features = false, features = ["tls-ring", "transport", "codegen", "prost"], optional = true }
+tonic-reflection = { version = "0.13", default-features = false, optional = true }
+tower-service = { version = "0.3", optional = true }
 url.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
@@ -52,3 +71,5 @@ webpki-roots.workspace = true
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 rcgen.workspace = true
+tonic = { version = "0.13", default-features = false, features = ["tls-ring", "transport", "router", "codegen", "prost"] }
+tonic-reflection = { version = "0.13", default-features = false, features = ["server"] }

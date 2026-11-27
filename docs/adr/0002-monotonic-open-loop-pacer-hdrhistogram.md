@@ -1,9 +1,9 @@
-# ADR-0002: Use Monotonic `Instant` Open-Loop Pacer, Indexed VU Slots, and Sharded `Histogram<u32>` Metrics
+# ADR-0002: Use Monotonic `Instant` Open-Loop Pacer, Indexed VU Slots, and Sharded `Histogram<u32>` / `Histogram<u64>` Metrics
 
-- **Status:** `Accepted`
+- **Status:** `Proposed`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
-- **Related Issues / PRs:** #5 (F2), #13 (F4)
+- **Related Issues / PRs:** #5 (F2), #13 (F4), #35 (S2.4)
 - **Affected Subsystems:** `loadbench-core` (scheduler, metrics, feeders), `loadbench-report`
 
 ---
@@ -36,7 +36,7 @@ In addition, naive per-VU `Histogram<u64>` allocation causes multi-gigabyte memo
   - Exact `t_k` calculation via analytical ramp integration eliminates coordinated omission; `iteration_co_duration = iter_done - t_k` and per-step `co_corrected_latency = service_latency_s + max(0, iter_start - t_k)` isolate Step 2+ from Step 1 and `think_time`.
   - Fixed indexed VU slot pool (`vu_id: 0..max_in_flight`) immediately counts `dropped_iterations` when all slots are busy without spawning unbounded tasks.
   - Requests are stamped `(phase_id, record_metrics)` at **dispatch**; `retry_on` increments `http_reqs_total`/`retries_total` per attempt while evaluating `http_req_failed` and `abort_on` only on the final exhausted outcome.
-  - Lazy per-runtime-thread `Histogram<u32>` shards reset after each flush, keeping memory tiny and supporting lossless `V2DeflateSerializer` (`flate2` `rust_backend`) for cluster merging.
+  - Lazy per-runtime-thread `Histogram<u32>` shards reset after each flush, keeping hot-path memory tiny and supporting lossless `V2DeflateSerializer` (`flate2` `rust_backend`); run-total and coordinator-level aggregates merge into `Histogram<u64>` to prevent `u32` bucket counter overflow on high-volume or long-running tests.
 - **Negative / Trade-offs:**
   - Custom scheduler requires careful unit testing of analytical ramp integrals and `>= 5,000` iter/s staggered shard handoffs.
   - Capping histogram range at `1µs..=3_600_000_000µs` (1 hour) requires clamping outliers above 1 hour.

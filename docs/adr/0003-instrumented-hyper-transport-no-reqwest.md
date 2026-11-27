@@ -1,6 +1,6 @@
 # ADR-0003: Build Explicit `hyper` 1.x Transport Pool (Reject `reqwest` and `hyper-util` Auto-Pool on Hot Path)
 
-- **Status:** `Accepted`
+- **Status:** `Proposed`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #5 (F2)
@@ -16,7 +16,7 @@ High-level HTTP clients like `reqwest` hide connection reuse, do not expose gran
 
 ## 2. Decision Drivers
 
-- **Driver 1 (FinOps / Performance):** Zero-overhead hot-path HTTP/1.1 & HTTP/2 execution sharing a single `Arc<rustls::ClientConfig>` and avoiding redundant allocations or double-buffering.
+- **Driver 1 (FinOps / Performance):** Zero-overhead hot-path HTTP/1.1 & HTTP/2 execution sharing a single `Arc<rustls::ClientConfig>` (initialized with `rustls::crypto::ring::default_provider().install_default()`) and avoiding redundant allocations or double-buffering.
 - **Driver 2 (Security / SSRF Pinning):** Dial only the SSRF-validated pinned `SocketAddr` while explicitly passing the original DNS `ServerName` and ALPN `["h2", "http/1.1"]` to `tokio-rustls`.
 - **Driver 3 (Reliability / Telemetry):** Record DNS/TCP/TLS `Instant` deltas strictly on cold handshakes, track `conn_reused`, and enforce mandatory `connect` (5s), `tls` (5s), and `request` (30s) timeouts.
 
@@ -41,7 +41,7 @@ High-level HTTP clients like `reqwest` hide connection reuse, do not expose gran
   - More boilerplate than `reqwest` for HTTP/1.1 & HTTP/2 connection lifecycle, keepalive, and cookie jar management (`cookie_store`).
 - **Security & FinOps Impact:**
   - **Tenant Isolation / Auth Impact:** `per-vu` pools prevent cross-VU connection/TLS-session/cookie leakage; dialing pinned IPs defeats DNS rebinding TOCTOU attacks.
-  - **Monthly Cloud / AI Cost Impact:** `$0`; reduces binary size and memory by avoiding `reqwest` + `hyper-util` duplication.
+  - **Monthly Cloud / AI Cost Impact:** `$0`; reduces binary size and memory by eliminating `reqwest` from the dependency tree.
 
 ## 5. Pros and Cons of the Options
 

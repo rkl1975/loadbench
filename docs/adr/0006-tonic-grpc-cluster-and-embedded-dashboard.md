@@ -1,9 +1,9 @@
 # ADR-0006: Adopt `tonic` gRPC Distributed Cluster Mode and Embedded `axum` + `rust-embed` Web Dashboard
 
-- **Status:** `Accepted`
+- **Status:** `Proposed`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
-- **Related Issues / PRs:** #23 (F6), #27 (F7)
+- **Related Issues / PRs:** #23 (F6), #27 (F7), #32 (S7.5), #36 (S6.4)
 - **Affected Subsystems:** `loadbench-cluster`, `loadbench-cli`, `loadbench-report`, `loadbench-core`
 
 ---
@@ -22,6 +22,12 @@ Single-node load generation eventually hits host CPU, NIC, or ephemeral port (`T
 - **Driver 2 (Security / Cluster Auth & Dead-Man Switch):** Require mandatory mTLS (`loadbench certs` / CA-pinned join token; refusing `--token` over plaintext unless `--insecure-plaintext`), enforce worker-local `--policy` caps, and auto-abort workers on `3 × heartbeat_interval` (default `5s`) lease expiry.
 - **Driver 3 (Reliability / Lossless Merging):** Separate control RPCs from metric streams, compensate for per-worker RTT (`T_lead`), and merge `(worker_id, bucket_seq)`-tagged `hdrhistogram` deltas (`V2DeflateSerializer`) idempotently.
 
+## 3. Considered Options
+
+1. **Option 1 (Chosen):** Single-binary `tonic` (`tls-ring`, `protox` + `tonic-build`) gRPC bidirectional streaming + embedded `axum` / `rust-embed` dashboard (`127.0.0.1` with `Host`/`Origin` + ephemeral session token CSRF protection).
+2. **Option 2:** External message broker (Redis/NATS) for worker coordination + separate Node.js/React control plane.
+3. **Option 3:** `reqwest` / JSON polling for cluster coordination and histogram aggregation, with unauthenticated localhost UI controls.
+
 ## 4. Decision Outcome
 
 **Chosen option:** **Option 1 — Single-binary `tonic` (`tls-ring`) gRPC bidirectional streaming + embedded `axum` / `rust-embed` dashboard**, because it keeps distributed execution, cluster data sharding, and live/historical UI inside the same pure-Rust binary with strong security and exact histogram math.
@@ -32,12 +38,12 @@ Single-node load generation eventually hits host CPU, NIC, or ephemeral port (`T
   - **Cluster Coordination & Safety:** Mandatory mTLS, `3 × heartbeat_interval` dead-man lease, dedicated control RPC (preventing metric backpressure from delaying heartbeats/aborts), and `--on-worker-drop` (`abort` | `continue` | `rebalance`).
   - **Accurate Global Execution:** Coordinator partitions `rate`/`vus`/`max_in_flight`/`max_rps` (`N / W` + remainder), measures 3-probe $\text{RTT}_i$ for `T_lead = max(500ms, max_rtt / 2 + 100ms)` synchronized start, and idempotently merges `(worker_id, bucket_seq)` `hdrhistogram` deltas.
   - **Cluster Data & Secrets:** `setup`/`teardown` and `auth.refresh_interval` run once on coordinator and push `SecretSet` updates into worker `arc-swap` taint sets; local feeders `<= 50 MB` stream in `<= 1 MB` gRPC chunks; remote S3/GCS/HTTP datasets use `object_store` (`*-base` routed through `loadbench-core`'s SSRF-enforcing `hyper` connector) with indexless `\n`-aligned Range GETs (`shared`/`unique`) or `.idx` (`loadbench index`) for `zipf`/`random`/`per_vu`, explicitly rejecting compressed `.gz`/`.zst` byte-range splits (exit `3`).
-  - **Embedded Web UI (`loadbench ui`):** Served via `axum` + `rust-embed` bound to `127.0.0.1` by default (bearer auth required if exposed), streaming live SSE metrics/controls and storing historical runs in `~/.loadbench/runs/` (or `/data` in Docker).
+  - **Embedded Web UI (`loadbench ui`):** Served via `axum` + `rust-embed` bound to `127.0.0.1` by default, enforcing `Host`/`Origin` validation and an ephemeral session token on all mutating endpoints (`SCALE_RATE`, `STOP`, clamped to `--policy`) to prevent loopback CSRF/DNS-rebinding (plus bearer auth when exposed beyond loopback), streaming live SSE metrics/controls and storing historical runs in `~/.loadbench/runs/` (or `/data` in Docker).
 - **Negative / Trade-offs:**
   - Local files `> 50 MB` without shared/object storage fail pre-flight (exit `3`) to avoid overloading coordinator gRPC memory.
   - Embedding frontend assets via `rust-embed` adds ~1–2 MB to the full `v0.2` binary (mitigated by gating behind the `dashboard` Cargo feature).
 - **Security & FinOps Impact:**
-  - **Tenant Isolation / Auth Impact:** Mandatory mTLS + dead-man lease prevents rogue workers and zombie traffic; `SecretSet` propagates taint rules to every worker; `loadbench ui` binds `127.0.0.1` and requires bearer auth when exposed.
+  - **Tenant Isolation / Auth Impact:** Mandatory mTLS + dead-man lease prevents rogue workers and zombie traffic; `SecretSet` propagates taint rules to every worker; `loadbench ui` enforces `Host`/`Origin` + ephemeral session token CSRF protection even on `127.0.0.1` and requires bearer auth when exposed.
   - **Monthly Cloud / AI Cost Impact:** `$0` control-plane SaaS fees; ephemeral K8s `Job` pods terminate cleanly on completion or `3 × heartbeat` lease timeout.
 
 ## 5. Pros and Cons of the Options

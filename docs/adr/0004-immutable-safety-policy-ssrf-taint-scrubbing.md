@@ -1,9 +1,9 @@
 # ADR-0004: Enforce Immutable Operator Safety Policy, Canonical SSRF Pinning, and Ephemeral Secret Taint Scrubbing
 
-- **Status:** `Accepted`
+- **Status:** `Proposed`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
-- **Related Issues / PRs:** #9 (F3)
+- **Related Issues / PRs:** #9 (F3), #12 (S3.3), #14 (S4.1)
 - **Affected Subsystems:** `loadbench-core` (safety policy, SSRF/CIDR validator, secret taint scrubber), `loadbench-cli`, `loadbench-report`, `loadbench-cluster`
 
 ---
@@ -36,7 +36,8 @@ Spec-level `safety:` blocks alone are insufficient because an untrusted spec aut
   - CLI flags and read-only `--policy` file always win (`operator_policy ∩ spec`).
   - `IpAddr::to_canonical()` normalizes `::ffff:127.0.0.1` and `::ffff:169.254.169.254` before checking the default-deny CIDR list (loopback, link-local/metadata, RFC1918, ULA, CGNAT, unspecified, multicast/broadcast).
   - Granular opt-in flags (`--allow-loopback[=ports]`, `--allow-private-cidrs`, `--allow-metadata` never implied by private CIDRs); `HTTP(S)_PROXY` env vars ignored by default unless explicitly CIDR-checked.
-  - Global taint set covers `${ENV_VAR}` secrets and `setup`/`auth` values (`>= 6` chars + URL/JSON/base64 variants); per-iteration ephemeral taint set scrubs `extract` secrets (`secret: true` or matching `token|jwt|secret|password|key|cookie`) only on that iteration's failure capture.
+  - Global taint set covers `${ENV_VAR}` secrets and `setup`/`auth` values (`>= 6` chars + URL/JSON/base64 variants); per-iteration ephemeral taint set scrubs `extract` secrets (`secret: true` or matching `token|jwt|secret|password|key|cookie`) and feeder `sensitive_columns` values only on that iteration's failure capture.
+  - All output and error paths (`stderr`, JSON, NDJSON, JUnit XML, Markdown, HTML reports, and the bounded error ring buffer) pass through a single `Redactor` choke-point before serialization.
 - **Negative / Trade-offs:**
   - Legitimate local development against `localhost` requires passing `--allow-loopback` explicitly even if `localhost` is in `allow_hosts`.
   - Value-based taint matching on very short secrets (`< 6` chars) is skipped to avoid corrupting normal text; mitigated by header-key redaction.

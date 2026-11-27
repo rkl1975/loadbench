@@ -1,18 +1,18 @@
 # ADR-0001: Adopt Unified Rust Cargo Workspace with `ring` TLS, Static `musl` Builds, and Single-Pass YAML 1.2 Schema
 
-- **Status:** `Accepted`
+- **Status:** `Proposed`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
-- **Related Issues / PRs:** #1 (F1), #27 (F7)
+- **Related Issues / PRs:** #1 (F1), #27 (F7), #34 (S0.1)
 - **Affected Subsystems:** `Cargo.toml`, `loadbench-core`, `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`, `loadbench-report`, `schemas/`
 
 ---
 
 ## 1. Context and Problem Statement
 
-`loadbench` targets local developer workstations, CI/CD pipelines, and distributed Kubernetes/container clusters across Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`). Delivering a zero-compile, single static binary (~10–14 MB for `v0.1` slim `musl`; ~15–22 MB for `v0.2` full) requires eliminating external C/C++ system library dependencies (`openssl-sys`, `libcurl`, `onig`, `aws-lc-sys`) that break static `musl` cross-compilation and bloat container images.
+`loadbench` targets local developer workstations, CI/CD pipelines, and distributed Kubernetes/container clusters across Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`). Delivering a zero-compile, single static binary (~10–14 MB for `v0.1` slim `musl`; ~15–22 MB for `v0.2` full) requires eliminating external system C/C++ library dependencies (`openssl-sys`, `libcurl`, `onig_sys`, `aws-lc-sys`, `libz-sys`) that break static `musl` cross-compilation and bloat container images. (`ring` compiles its own vendored C/assembly via `cc` with zero external system C libraries, requiring only `build-base musl-dev` in the native `musl` builder image.)
 
-At the same time, `v0.2` introduces heavy optional capabilities (`mcp`, `cluster`, `tui`, `dashboard`, `protocols`, `telemetry`, `scripting`) that must not bloat `v0.1` builds or introduce duplicate workspace dependencies. Finally, declarative `loadbench.yaml` parsing must avoid YAML 1.1/1.2 dual-parser drift (e.g., Norway problem `NO` -> `false`, unquoted octal/sexagesimal coercion) and must work offline in air-gapped CI runners.
+At the same time, `v0.2` introduces heavy optional capabilities (`mcp`, `cluster`, `object-store`, `tui`, `dashboard`, `protocols`, `telemetry`, `scripting`) that must not bloat `v0.1` builds or introduce duplicate workspace dependencies. Finally, declarative `loadbench.yaml` parsing must avoid YAML 1.1/1.2 dual-parser drift (e.g., Norway problem `NO` -> `false`, unquoted octal/sexagesimal coercion), handle `${ENV_VAR}` placeholders cleanly during schema validation, and work offline in air-gapped CI runners.
 
 ## 2. Decision Drivers
 
@@ -33,10 +33,10 @@ At the same time, `v0.2` introduces heavy optional capabilities (`mcp`, `cluster
 ### Consequences
 
 - **Positive:**
-  - Zero external C/C++ system dependencies; static `x86_64`/`aarch64` `musl` binaries build cleanly and run on `distroless/static-debian12:nonroot`.
-  - Workspace-wide `rustls` `ring` pinning (`ring::default_provider().install_default()` in `main()`) prevents crypto provider panics when multiple crates pull `rustls`.
-  - Single-pass `saphyr` (`MarkedYaml` -> `serde_json::Value` + span map -> `jsonschema` without `resolve-http` -> `serde_json::from_value`) eliminates YAML 1.1/1.2 drift and enables offline `loadbench validate` via `include_str!("../../schemas/loadbench-spec.v1.json")`.
-  - Feature-gating `v0.2` (`mcp`, `cluster`, `tui`, `dashboard`, `protocols`, `telemetry`, `scripting`) keeps `v0.1` slim.
+  - Zero external system C/C++ library dependencies (`ring` uses vendored C/asm with zero external system C libraries); static `x86_64`/`aarch64` `musl` binaries build cleanly via native `rust:1.100-alpine` (`build-base musl-dev`) and run on `distroless/static-debian12:nonroot`.
+  - Workspace-wide `rustls` `ring` pinning (`rustls::crypto::ring::default_provider().install_default()` in `main()`) prevents crypto provider panics when multiple crates pull `rustls`.
+  - Single-pass `saphyr` (`MarkedYaml` -> `serde_json::Value` + span map) with `jsonschema` (`default-features = false`, `resolve-http`/`resolve-file`/`tls-aws-lc-rs` disabled) and two-pass validation: Pass 1 validates structural/placeholder `oneOf [type, ${ENV}]` schema (`loadbench validate --allow-unresolved-env` supported in CI without runtime secrets); Pass 2 interpolates `${ENV_VAR}` and coerces typed scalars, then re-validates resolved types before `serde_json::from_value`.
+  - Feature-gating all 8 `v0.2` capabilities (`mcp`, `cluster`, `object-store`, `tui`, `dashboard`, `protocols`, `telemetry`, `scripting`) keeps `v0.1` slim.
 - **Negative / Trade-offs:**
   - `ring` lacks FIPS-validated crypto compared to `aws-lc-sys`; mitigated by keeping `rustls` abstracted behind workspace dependency configuration if a future enterprise FIPS build is ever required.
   - `saphyr` requires explicit post-parse `${ENV_VAR}` interpolation and scalar coercion logic on typed fields.

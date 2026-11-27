@@ -1,6 +1,5 @@
 //! MCP server handler and `stdio` / Streamable HTTP transport runners.
 
-use std::borrow::Cow;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,17 +10,15 @@ use axum::http::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
-use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -31,6 +28,8 @@ use tower::ServiceExt as _;
 use crate::http_auth::{
     HttpAuthConfig, HttpAuthError, HttpAuthLayer, MtlsConfig, MtlsPeerVerified,
 };
+use crate::sandbox::{McpSandbox, McpSandboxConfig, SandboxError};
+use crate::tools::{RunRegistry, all_tools, dispatch_tool, get_tool_by_name};
 
 /// Errors returned by the MCP server runner.
 #[derive(Debug, Error)]
@@ -41,6 +40,8 @@ pub enum McpServerError {
     Io(#[from] std::io::Error),
     #[error("MCP transport/protocol error: {0}")]
     Protocol(String),
+    #[error("sandbox initialization error: {0}")]
+    Sandbox(#[from] SandboxError),
 }
 
 /// Configuration for Streamable HTTP MCP transport.
@@ -52,48 +53,47 @@ pub struct HttpServerConfig {
 }
 
 /// Sandboxed MCP server handler for `loadbench`.
-#[derive(Clone, Default)]
-pub struct LoadbenchMcpServer;
+#[derive(Clone)]
+pub struct LoadbenchMcpServer {
+    sandbox: Arc<McpSandbox>,
+    registry: RunRegistry,
+}
 
-impl LoadbenchMcpServer {
-    pub fn new() -> Self {
-        Self
+impl Default for LoadbenchMcpServer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ValidateSpecParams {
-    spec_yaml: String,
-    #[serde(default)]
-    allow_unresolved_env: bool,
-}
+impl LoadbenchMcpServer {
+    /// Construct a [`LoadbenchMcpServer`] with default [`McpSandboxConfig`] (`workspace_root = "."`).
+    pub fn new() -> Self {
+        Self::with_sandbox(
+            McpSandbox::new(McpSandboxConfig::default())
+                .expect("default workspace root '.' must be openable"),
+        )
+    }
 
-fn validate_spec_tool() -> Tool {
-    let schema: JsonObject = serde_json::from_value(serde_json::json!({
-        "type": "object",
-        "properties": {
-            "spec_yaml": {
-                "type": "string",
-                "description": "YAML contents of a loadbench v1 scenario specification."
-            },
-            "allow_unresolved_env": {
-                "type": "boolean",
-                "description": "Allow unresolved ${ENV_VAR} placeholders without failing validation.",
-                "default": false
-            }
-        },
-        "required": ["spec_yaml"],
-        "additionalProperties": false
-    }))
-    .expect("valid static JSON schema");
+    /// Construct a [`LoadbenchMcpServer`] with an explicit [`McpSandbox`].
+    #[must_use]
+    pub fn with_sandbox(sandbox: McpSandbox) -> Self {
+        Self {
+            sandbox: Arc::new(sandbox),
+            registry: RunRegistry::new(),
+        }
+    }
 
-    Tool::new(
-        Cow::Borrowed("validate_spec"),
-        Cow::Borrowed(
-            "Validate an inline loadbench.yaml string against the embedded v1 JSON Schema.",
-        ),
-        Arc::new(schema),
-    )
+    /// Access the server's [`McpSandbox`].
+    #[must_use]
+    pub fn sandbox(&self) -> &McpSandbox {
+        &self.sandbox
+    }
+
+    /// Access the server's async [`RunRegistry`].
+    #[must_use]
+    pub fn registry(&self) -> &RunRegistry {
+        &self.registry
+    }
 }
 
 impl ServerHandler for LoadbenchMcpServer {
@@ -113,11 +113,11 @@ impl ServerHandler for LoadbenchMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![validate_spec_tool()]))
+        Ok(ListToolsResult::with_all_items(all_tools()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        (name == "validate_spec").then(validate_spec_tool)
+        get_tool_by_name(name)
     }
 
     async fn call_tool(
@@ -125,67 +125,14 @@ impl ServerHandler for LoadbenchMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        if request.name != "validate_spec" {
-            return Err(McpError::invalid_params(
-                format!("unknown tool: {}", request.name),
-                None,
-            ));
-        }
-
-        let args_value = serde_json::Value::Object(request.arguments.unwrap_or_default());
-        let params: ValidateSpecParams = serde_json::from_value(args_value)
-            .map_err(|err| McpError::invalid_params(format!("invalid arguments: {err}"), None))?;
-
-        let result = config::validate_str_with_env(
-            &params.spec_yaml,
-            &ProcessEnv,
-            EnvOptions {
-                allow_unresolved_env: params.allow_unresolved_env,
-            },
-        );
-
-        let payload = match result {
-            Ok(_) => serde_json::json!({
-                "valid": true,
-                "violations": [],
-            }),
-            Err(ConfigError::SchemaValidation(violations)) => {
-                let items: Vec<_> = violations
-                    .into_iter()
-                    .map(|v| {
-                        serde_json::json!({
-                            "path": v.instance_path,
-                            "message": v.message,
-                        })
-                    })
-                    .collect();
-                serde_json::json!({
-                    "valid": false,
-                    "violations": items,
-                })
-            }
-            Err(ConfigError::EnvResolution(violations)) => {
-                let items: Vec<_> = violations
-                    .into_iter()
-                    .map(|v| {
-                        serde_json::json!({
-                            "path": v.instance_path,
-                            "message": v.message,
-                        })
-                    })
-                    .collect();
-                serde_json::json!({
-                    "valid": false,
-                    "violations": items,
-                })
-            }
-            Err(err) => serde_json::json!({
-                "valid": false,
-                "error": err.to_string(),
-            }),
-        };
-
-        Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]).into())
+        let result = dispatch_tool(
+            &request.name,
+            request.arguments,
+            &self.sandbox,
+            &self.registry,
+        )
+        .await?;
+        Ok(result.into())
     }
 }
 

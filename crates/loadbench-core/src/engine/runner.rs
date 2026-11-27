@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use hdrhistogram::Histogram;
 use http::HeaderMap;
 use rand::Rng;
@@ -290,6 +291,25 @@ impl AbortOnTracker {
     }
 }
 
+/// Live metrics snapshot from a running or completed [`ScenarioRunner`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveMetricsSnapshot {
+    pub http_reqs_total: u64,
+    pub http_req_failed: u64,
+    pub error_rate: f64,
+    pub retries_total: u64,
+    pub check_failures_total: u64,
+    pub extract_failures_total: u64,
+    pub policy_throttled_total: u64,
+    pub completed_iterations: u64,
+    pub p50_service_ms: f64,
+    pub p95_service_ms: f64,
+    pub p99_service_ms: f64,
+    pub max_rps: Option<u64>,
+    pub aborted_by_circuit_breaker: bool,
+    pub aborted_by_sigint: bool,
+}
+
 /// Summary metrics produced by a [`ScenarioRunner`] execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
@@ -381,7 +401,8 @@ struct RunnerRuntime {
     shared_vars: SharedVars,
     cookies: CookieJarPool,
     feeders: Vec<(String, Arc<Feeder>)>,
-    limiter: MaxRpsLimiter,
+    limiter: ArcSwap<MaxRpsLimiter>,
+    policy_throttled_total: AtomicU64,
     abort_on: Option<AbortOnTracker>,
     shutdown_signal: Arc<ShutdownSignal>,
     error_ring: ErrorRingBuffer,
@@ -415,6 +436,36 @@ impl ScenarioRunner {
         dns: crate::transport::SharedDnsResolver,
         error_ring_capacity: usize,
     ) -> Result<Self, RunnerError> {
+        let mut feeders = Vec::with_capacity(spec.feeders.len());
+        for (name, cfg) in &spec.feeders {
+            let feeder = Feeder::open(name.clone(), cfg.clone()).await?;
+            feeders.push((name.clone(), Arc::new(feeder)));
+        }
+        Self::new_with_feeders(
+            spec,
+            effective_policy,
+            ssrf_policy,
+            redactor,
+            transport_config,
+            dns,
+            error_ring_capacity,
+            feeders,
+        )
+        .await
+    }
+
+    /// Construct a [`ScenarioRunner`] using pre-opened [`Feeder`] instances (e.g. opened via `cap-std`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_feeders(
+        spec: Spec,
+        effective_policy: EffectivePolicy,
+        ssrf_policy: Option<SsrfPolicy>,
+        redactor: Redactor,
+        transport_config: TransportConfig,
+        dns: crate::transport::SharedDnsResolver,
+        error_ring_capacity: usize,
+        feeders: Vec<(String, Arc<Feeder>)>,
+    ) -> Result<Self, RunnerError> {
         let mut compiled_scenarios = Vec::with_capacity(spec.scenarios.len());
         for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
             let mut steps = Vec::with_capacity(sc.steps.len());
@@ -441,12 +492,6 @@ impl ScenarioRunner {
         }
 
         let selector = WeightedSelector::from_scenarios(&compiled_scenarios)?;
-
-        let mut feeders = Vec::with_capacity(spec.feeders.len());
-        for (name, cfg) in &spec.feeders {
-            let feeder = Feeder::open(name.clone(), cfg.clone()).await?;
-            feeders.push((name.clone(), Arc::new(feeder)));
-        }
 
         let workload_shutdown = ShutdownController::new();
         let teardown_shutdown = ShutdownController::new();
@@ -482,7 +527,8 @@ impl ScenarioRunner {
             shared_vars: new_shared_vars(BTreeMap::new()),
             cookies: CookieJarPool::default(),
             feeders,
-            limiter: effective_policy.limiter(),
+            limiter: ArcSwap::from_pointee(effective_policy.limiter()),
+            policy_throttled_total: AtomicU64::new(0),
             abort_on,
             shutdown_signal,
             error_ring: ErrorRingBuffer::new(error_ring_capacity),
@@ -508,6 +554,57 @@ impl ScenarioRunner {
     #[must_use]
     pub fn shutdown_signal(&self) -> &Arc<ShutdownSignal> {
         &self.runtime.shutdown_signal
+    }
+
+    /// Dynamically update the `max_rps` rate ceiling at runtime (e.g. via MCP `scale_load`).
+    pub fn set_max_rps(&self, max_rps: Option<u64>) {
+        self.runtime
+            .limiter
+            .store(Arc::new(MaxRpsLimiter::new(max_rps)));
+    }
+
+    /// Read a live snapshot of counters and service latency percentiles.
+    #[must_use]
+    pub fn live_metrics(&self) -> LiveMetricsSnapshot {
+        let total_reqs = self.runtime.http_reqs_total.load(Ordering::Relaxed);
+        let failed_reqs = self.runtime.http_req_failed.load(Ordering::Relaxed);
+        let error_rate = if total_reqs > 0 {
+            failed_reqs as f64 / total_reqs as f64
+        } else {
+            0.0
+        };
+        let (p50, p95, p99) = {
+            let h = self
+                .runtime
+                .service_hist
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                h.value_at_quantile(0.50) as f64 / 1000.0,
+                h.value_at_quantile(0.95) as f64 / 1000.0,
+                h.value_at_quantile(0.99) as f64 / 1000.0,
+            )
+        };
+        LiveMetricsSnapshot {
+            http_reqs_total: total_reqs,
+            http_req_failed: failed_reqs,
+            error_rate,
+            retries_total: self.runtime.retries_total.load(Ordering::Relaxed),
+            check_failures_total: self.runtime.check_failures_total.load(Ordering::Relaxed),
+            extract_failures_total: self.runtime.extract_failures_total.load(Ordering::Relaxed),
+            policy_throttled_total: self.runtime.policy_throttled_total.load(Ordering::Relaxed),
+            completed_iterations: self.runtime.completed_iterations.load(Ordering::Relaxed),
+            p50_service_ms: p50,
+            p95_service_ms: p95,
+            p99_service_ms: p99,
+            max_rps: self.runtime.limiter.load().max_rps(),
+            aborted_by_circuit_breaker: self
+                .runtime
+                .abort_on
+                .as_ref()
+                .is_some_and(AbortOnTracker::is_tripped),
+            aborted_by_sigint: self.runtime.shutdown_signal.stage() >= 1,
+        }
     }
 
     /// Execute `--dry-run`: compile everything, pull 1 preview row from each feeder,
@@ -855,7 +952,7 @@ impl ScenarioRunner {
             retries_total: self.runtime.retries_total.load(Ordering::Relaxed),
             check_failures_total: self.runtime.check_failures_total.load(Ordering::Relaxed),
             extract_failures_total: self.runtime.extract_failures_total.load(Ordering::Relaxed),
-            policy_throttled_total: self.runtime.limiter.policy_throttled_total(),
+            policy_throttled_total: self.runtime.policy_throttled_total.load(Ordering::Relaxed),
             dropped_iterations: total_dropped,
             interrupted_iterations: self.runtime.pool.shutdown().interrupted_iterations(),
             completed_iterations: self.runtime.completed_iterations.load(Ordering::Relaxed),
@@ -936,7 +1033,8 @@ async fn execute_iteration(
         if rt.shutdown_signal.stage() >= 1 {
             break;
         }
-        if rt.limiter.check().is_err() {
+        if rt.limiter.load().check().is_err() {
+            rt.policy_throttled_total.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 

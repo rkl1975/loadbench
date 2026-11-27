@@ -14,9 +14,9 @@ use crate::config::{FeederConfig, FeederMode, OnExhausted};
 use rand::Rng;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 #[cfg(not(unix))]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -196,6 +196,66 @@ impl Feeder {
         Self::open_with_options(name, config, FeederOptions::default()).await
     }
 
+    /// Open a feeder from a pre-opened [`std::fs::File`] (e.g. opened via `cap-std`).
+    pub async fn open_std_file(
+        name: impl Into<String>,
+        config: FeederConfig,
+        file: File,
+    ) -> Result<Self, FeederError> {
+        Self::open_std_file_with_options(name, config, file, FeederOptions::default()).await
+    }
+
+    /// Open a feeder from a pre-opened [`std::fs::File`] with explicit [`FeederOptions`].
+    pub async fn open_std_file_with_options(
+        name: impl Into<String>,
+        config: FeederConfig,
+        file: File,
+        options: FeederOptions,
+    ) -> Result<Self, FeederError> {
+        let name = name.into();
+        if options.channel_capacity == 0 {
+            return Err(FeederError::InvalidConfig(
+                "channel_capacity must be greater than 0".to_string(),
+            ));
+        }
+        if !options.zipf_exponent.is_finite() || options.zipf_exponent <= 0.0 {
+            return Err(FeederError::InvalidConfig(
+                "zipf_exponent must be a finite number > 0".to_string(),
+            ));
+        }
+
+        let path = PathBuf::from(&config.path);
+        let format = match options.format {
+            Some(fmt) => fmt,
+            None => FeederFormat::from_path(&path)?,
+        };
+
+        match config.mode {
+            FeederMode::Shared | FeederMode::Unique => {
+                Self::open_stream(
+                    name,
+                    config,
+                    path,
+                    format,
+                    options.channel_capacity,
+                    Some(file),
+                )
+                .await
+            }
+            FeederMode::PerVu | FeederMode::Random | FeederMode::Zipf => {
+                Self::open_indexed(
+                    name,
+                    config,
+                    path,
+                    format,
+                    options.zipf_exponent,
+                    Some(file),
+                )
+                .await
+            }
+        }
+    }
+
     /// Open a feeder with explicit [`FeederOptions`].
     pub async fn open_with_options(
         name: impl Into<String>,
@@ -222,10 +282,10 @@ impl Feeder {
 
         match config.mode {
             FeederMode::Shared | FeederMode::Unique => {
-                Self::open_stream(name, config, path, format, options.channel_capacity).await
+                Self::open_stream(name, config, path, format, options.channel_capacity, None).await
             }
             FeederMode::PerVu | FeederMode::Random | FeederMode::Zipf => {
-                Self::open_indexed(name, config, path, format, options.zipf_exponent).await
+                Self::open_indexed(name, config, path, format, options.zipf_exponent, None).await
             }
         }
     }
@@ -236,12 +296,21 @@ impl Feeder {
         path: PathBuf,
         format: FeederFormat,
         channel_capacity: usize,
+        preopened: Option<File>,
     ) -> Result<Self, FeederError> {
         let path_clone = path.clone();
-        let headers =
-            tokio::task::spawn_blocking(move || read_initial_headers(&path_clone, format))
-                .await
-                .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
+        let header_file = match &preopened {
+            Some(f) => Some(f.try_clone().map_err(|source| FeederError::Io {
+                path: path.clone(),
+                source,
+            })?),
+            None => None,
+        };
+        let headers = tokio::task::spawn_blocking(move || {
+            read_initial_headers(&path_clone, format, header_file)
+        })
+        .await
+        .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
 
         let (tx, rx) = mpsc::channel(channel_capacity);
         let thread_name = format!("loadbench-feeder-{name}");
@@ -252,7 +321,15 @@ impl Feeder {
         let handle = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                run_stream_reader(path, format, mode, on_exhausted, sensitive_columns, tx);
+                run_stream_reader(
+                    path,
+                    format,
+                    mode,
+                    on_exhausted,
+                    sensitive_columns,
+                    tx,
+                    preopened,
+                );
             })
             .map_err(|source| FeederError::Io {
                 path: PathBuf::from(&config.path),
@@ -278,6 +355,7 @@ impl Feeder {
         path: PathBuf,
         format: FeederFormat,
         zipf_exponent: f64,
+        preopened: Option<File>,
     ) -> Result<Self, FeederError> {
         let mode = config.mode;
         let on_exhausted = config.on_exhausted;
@@ -291,6 +369,7 @@ impl Feeder {
                 on_exhausted,
                 sensitive_columns,
                 zipf_exponent,
+                preopened,
             )
         })
         .await
@@ -517,11 +596,23 @@ fn exhausted_outcome(on_exhausted: OnExhausted) -> FeederOutcome {
     }
 }
 
-fn read_initial_headers(path: &Path, format: FeederFormat) -> Result<Vec<String>, FeederError> {
-    let file = File::open(path).map_err(|source| FeederError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+fn read_initial_headers(
+    path: &Path,
+    format: FeederFormat,
+    preopened: Option<File>,
+) -> Result<Vec<String>, FeederError> {
+    let mut file = match preopened {
+        Some(f) => f,
+        None => File::open(path).map_err(|source| FeederError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?,
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| FeederError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     match format {
         FeederFormat::Csv => {
             let mut rdr = csv::Reader::from_reader(BufReader::new(file));
@@ -548,18 +639,31 @@ fn run_stream_reader(
     on_exhausted: OnExhausted,
     sensitive_columns: Vec<String>,
     tx: mpsc::Sender<Result<FeederOutcome, FeederError>>,
+    preopened: Option<File>,
 ) {
     let should_wrap =
         matches!(mode, FeederMode::Shared) || matches!(on_exhausted, OnExhausted::Wrap);
     let mut row_index: u64 = 0;
 
     loop {
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(source) => {
-                let _ = tx.blocking_send(Err(FeederError::Io { path, source }));
-                return;
-            }
+        let file = match &preopened {
+            Some(f) => match f.try_clone().and_then(|mut cloned| {
+                cloned.seek(SeekFrom::Start(0))?;
+                Ok(cloned)
+            }) {
+                Ok(cloned) => cloned,
+                Err(source) => {
+                    let _ = tx.blocking_send(Err(FeederError::Io { path, source }));
+                    return;
+                }
+            },
+            None => match File::open(&path) {
+                Ok(f) => f,
+                Err(source) => {
+                    let _ = tx.blocking_send(Err(FeederError::Io { path, source }));
+                    return;
+                }
+            },
         };
 
         let delivered_in_pass = match format {
@@ -672,11 +776,24 @@ fn build_indexed_feeder(
     on_exhausted: OnExhausted,
     sensitive_columns: Vec<String>,
     zipf_exponent: f64,
+    preopened: Option<File>,
 ) -> Result<IndexedFeeder, FeederError> {
-    let index_file = File::open(&path).map_err(|source| FeederError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    let mut index_file = match &preopened {
+        Some(f) => f.try_clone().map_err(|source| FeederError::Io {
+            path: path.clone(),
+            source,
+        })?,
+        None => File::open(&path).map_err(|source| FeederError::Io {
+            path: path.clone(),
+            source,
+        })?,
+    };
+    index_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|source| FeederError::Io {
+            path: path.clone(),
+            source,
+        })?;
     let file_len = index_file
         .metadata()
         .map_err(|source| FeederError::Io {
@@ -699,10 +816,13 @@ fn build_indexed_feeder(
         None
     };
 
-    let read_file = File::open(&path).map_err(|source| FeederError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    let read_file = match preopened {
+        Some(f) => f,
+        None => File::open(&path).map_err(|source| FeederError::Io {
+            path: path.clone(),
+            source,
+        })?,
+    };
 
     Ok(IndexedFeeder {
         path,

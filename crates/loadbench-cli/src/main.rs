@@ -1,4 +1,8 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
 use clap::{Parser, Subcommand};
+use loadbench_core::config::{self, ConfigError};
 
 #[derive(Parser)]
 #[command(
@@ -23,7 +27,7 @@ enum Commands {
     Validate {
         /// Path to loadbench.yaml
         #[arg(default_value = "loadbench.yaml")]
-        spec: String,
+        spec: PathBuf,
     },
     /// Compare a run JSON report against a baseline
     Diff {
@@ -45,28 +49,84 @@ enum Commands {
     },
 }
 
-fn main() {
-    let _ = (
-        std::any::type_name::<fn()>(),
-        loadbench_core::CRATE_NAME,
-        loadbench_report::CRATE_NAME,
-    );
+fn run_validate(path: &std::path::Path) -> ExitCode {
+    match config::validate_file(path) {
+        Ok(_) => {
+            println!("valid: {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(ConfigError::SchemaValidation(violations)) => {
+            for v in violations {
+                match v.span {
+                    Some(span) => eprintln!(
+                        "{}:{}:{}: [{}] {}",
+                        path.display(),
+                        span.line,
+                        span.col,
+                        v.instance_path,
+                        v.message
+                    ),
+                    None => eprintln!("{}: [{}] {}", path.display(), v.instance_path, v.message),
+                }
+            }
+            ExitCode::from(3)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let _ = (loadbench_core::CRATE_NAME, loadbench_report::CRATE_NAME);
     let cli = Cli::parse();
     match cli.command {
         Commands::Run { spec } => {
-            println!("loadbench run ({spec}) — v0.1 engine pending implementation")
+            println!("loadbench run ({spec}) — v0.1 engine pending implementation");
+            ExitCode::SUCCESS
         }
-        Commands::Validate { spec } => {
-            println!("loadbench validate ({spec}) — v0.1 schema check pending implementation")
-        }
+        Commands::Validate { spec } => run_validate(&spec),
         Commands::Diff { current, baseline } => {
-            println!("loadbench diff ({current} vs {baseline}) — pending implementation")
+            println!("loadbench diff ({current} vs {baseline}) — pending implementation");
+            ExitCode::SUCCESS
         }
         Commands::Init { from_curl } => {
-            println!("loadbench init ({from_curl:?}) — pending implementation")
+            println!("loadbench init ({from_curl:?}) — pending implementation");
+            ExitCode::SUCCESS
         }
         Commands::Report { input } => {
-            println!("loadbench report ({input}) — pending implementation")
+            println!("loadbench report ({input}) — pending implementation");
+            ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn cli_validate_returns_0_for_valid_and_3_for_invalid() {
+        let dir = std::env::temp_dir();
+        let valid_path = dir.join("loadbench_test_valid.yaml");
+        let invalid_path = dir.join("loadbench_test_invalid.yaml");
+
+        let mut f1 = std::fs::File::create(&valid_path).unwrap();
+        writeln!(
+            f1,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\""
+        )
+        .unwrap();
+
+        let mut f2 = std::fs::File::create(&invalid_path).unwrap();
+        writeln!(f2, "version: \"1\"\nkind: \"http\"").unwrap();
+
+        assert_eq!(run_validate(&valid_path), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&invalid_path), ExitCode::from(3));
+
+        let _ = std::fs::remove_file(valid_path);
+        let _ = std::fs::remove_file(invalid_path);
     }
 }

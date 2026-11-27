@@ -4,6 +4,7 @@ members = [
     "crates/loadbench-core",
     "crates/loadbench-report",
     "crates/loadbench-mcp",
+    "crates/loadbench-cluster",
     "crates/loadbench-cli",
 ]
 

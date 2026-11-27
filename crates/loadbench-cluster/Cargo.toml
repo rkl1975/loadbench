@@ -1,0 +1,28 @@
+[package]
+name = "loadbench-cluster"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+loadbench-core = { path = "../loadbench-core" }
+prost = "0.13"
+rcgen.workspace = true
+ring = "0.17"
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream = "0.1"
+tonic = { version = "0.13", default-features = false, features = ["tls-ring", "transport", "router", "codegen", "prost"] }
+url.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+protox = "0.8"
+tonic-build = "0.13"

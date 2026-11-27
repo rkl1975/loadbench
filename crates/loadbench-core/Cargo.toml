@@ -12,7 +12,7 @@ default = []
 object-store = []
 protocols = []
 telemetry = []
-scripting = []
+scripting = ["dep:rhai"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -32,6 +32,8 @@ ipnet.workspace = true
 jsonschema.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
+rhai = { workspace = true, optional = true }
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 saphyr.workspace = true

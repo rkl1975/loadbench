@@ -1,6 +1,12 @@
 //! Per-thread sharded metrics, dispatch-time phase stamping, and label cardinality validation.
 
+pub mod error_ring;
 pub mod histogram;
+
+pub use error_ring::{
+    DEFAULT_ERROR_RING_CAPACITY, DEFAULT_SNIPPET_MAX_BYTES, ErrorRecord, ErrorRingBuffer,
+    RawErrorSample,
+};
 
 use serde_json::Value;
 use thiserror::Error;

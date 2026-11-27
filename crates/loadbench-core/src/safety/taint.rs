@@ -1,0 +1,720 @@
+//! Bounded global and per-iteration ephemeral secret-value taint `Redactor` choke-point.
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, RwLock};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use http::{HeaderMap, HeaderValue};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::Value;
+
+/// Replacement token emitted for all scrubbed secrets, headers, and query parameters.
+pub const REDACTED: &str = "[REDACTED]";
+
+/// Minimum secret length (in Unicode scalar values) required to enter a taint set.
+pub const MIN_TAINT_LEN: usize = 6;
+
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+];
+
+const SENSITIVE_QUERY_PARAMS: &[&str] = &["key", "api_key", "token", "sig"];
+
+const SENSITIVE_FIELD_SUBSTRINGS: &[&str] =
+    &["token", "jwt", "secret", "password", "key", "cookie"];
+
+/// Returns `true` if `name` is a sensitive HTTP header whose value must always be scrubbed.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    SENSITIVE_HEADERS.contains(&lower.as_str())
+}
+
+/// Returns `true` if `name` is a sensitive URL query parameter whose value must be scrubbed.
+pub fn is_sensitive_query_param(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
+}
+
+/// Returns `true` if an extracted field name matches a sensitive pattern
+/// (`token|jwt|secret|password|key|cookie`, case-insensitive).
+pub fn is_sensitive_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_FIELD_SUBSTRINGS
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
+#[derive(Debug, Default, Clone)]
+struct TaintSet {
+    /// Variants sorted by descending byte length (then lexicographically) so longest matches win.
+    variants: Vec<String>,
+    seen: BTreeSet<String>,
+}
+
+impl TaintSet {
+    fn insert(&mut self, raw: &str) -> bool {
+        if raw.chars().count() < MIN_TAINT_LEN {
+            return false;
+        }
+        let mut added = false;
+        for variant in expand_variants(raw) {
+            if !variant.is_empty() && variant != REDACTED && self.seen.insert(variant.clone()) {
+                self.variants.push(variant);
+                added = true;
+            }
+        }
+        if added {
+            self.variants
+                .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        }
+        added
+    }
+
+    fn contains_raw(&self, raw: &str) -> bool {
+        self.seen.contains(raw)
+    }
+
+    fn variants(&self) -> &[String] {
+        &self.variants
+    }
+
+    fn clear(&mut self) {
+        self.variants.clear();
+        self.seen.clear();
+    }
+}
+
+/// Expand a secret value into raw, URL-encoded, JSON-escaped, and base64 variants.
+fn expand_variants(raw: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    out.insert(raw.to_string());
+
+    // URL-encoded variants (percent-encoding NON_ALPHANUMERIC + form-urlencoded).
+    out.insert(utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string());
+    let form_encoded: String = url::form_urlencoded::byte_serialize(raw.as_bytes()).collect();
+    out.insert(form_encoded);
+
+    // JSON-escaped variant (strip surrounding quotes from serde_json::to_string).
+    if let Ok(json_quoted) = serde_json::to_string(raw)
+        && let Some(inner) = json_quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+    {
+        out.insert(inner.to_string());
+    }
+
+    // Base64 variants (standard and URL-safe, padded and unpadded).
+    let bytes = raw.as_bytes();
+    out.insert(STANDARD.encode(bytes));
+    out.insert(STANDARD_NO_PAD.encode(bytes));
+    out.insert(URL_SAFE.encode(bytes));
+    out.insert(URL_SAFE_NO_PAD.encode(bytes));
+
+    out
+}
+
+/// Single choke-point redactor for global secret taints, sensitive headers, and query params.
+///
+/// Cloning [`Redactor`] shares the underlying global taint set so coordinator `setup`/`auth`
+/// secret updates propagate to all sinks and workers.
+#[derive(Debug, Clone)]
+pub struct Redactor {
+    public_env: Arc<HashSet<String>>,
+    global: Arc<RwLock<TaintSet>>,
+}
+
+impl Default for Redactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Redactor {
+    /// Create a [`Redactor`] with an empty `public_env` allowlist and empty global taint set.
+    pub fn new() -> Self {
+        Self {
+            public_env: Arc::new(HashSet::new()),
+            global: Arc::new(RwLock::new(TaintSet::default())),
+        }
+    }
+
+    /// Create a [`Redactor`] with an explicit `public_env` allowlist of env var names
+    /// that will never be added to the global taint set.
+    pub fn with_public_env<I, S>(public_env: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            public_env: Arc::new(public_env.into_iter().map(Into::into).collect()),
+            global: Arc::new(RwLock::new(TaintSet::default())),
+        }
+    }
+
+    /// Add a resolved `${ENV_VAR}` value to the global taint set unless `name` is in
+    /// `public_env` or `value` is shorter than [`MIN_TAINT_LEN`] characters.
+    pub fn add_env_secret(&self, name: &str, value: &str) -> bool {
+        if self.public_env.contains(name) {
+            return false;
+        }
+        self.add_global_secret(value)
+    }
+
+    /// Add multiple `(name, value)` environment variable pairs to the global taint set.
+    pub fn add_env_secrets<I, K, V>(&self, vars: I)
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut guard = self.global.write().expect("redactor lock poisoned");
+        for (name, value) in vars {
+            if !self.public_env.contains(name.as_ref()) {
+                guard.insert(value.as_ref());
+            }
+        }
+    }
+
+    /// Add a `setup` or `auth` secret (`>= 6` chars) to the global taint set.
+    pub fn add_global_secret(&self, value: &str) -> bool {
+        let mut guard = self.global.write().expect("redactor lock poisoned");
+        guard.insert(value)
+    }
+
+    /// Returns `true` if `raw` is currently in the global taint set.
+    pub fn is_globally_tainted(&self, raw: &str) -> bool {
+        let guard = self.global.read().expect("redactor lock poisoned");
+        guard.contains_raw(raw)
+    }
+
+    /// Create a per-iteration [`EphemeralTaintGuard`] that drops its iteration-scoped taints
+    /// when dropped.
+    pub fn ephemeral_guard(&self) -> EphemeralTaintGuard<'_> {
+        EphemeralTaintGuard {
+            redactor: self,
+            ephemeral: TaintSet::default(),
+        }
+    }
+
+    /// Scrub all global taints, sensitive inline header lines, and sensitive URL query params
+    /// from an arbitrary text payload (JSON, NDJSON, JUnit, Markdown, HTML, stderr, error ring).
+    pub fn scrub_str(&self, input: &str) -> String {
+        let guard = self.global.read().expect("redactor lock poisoned");
+        scrub_text_with_variants(input, guard.variants(), &[])
+    }
+
+    /// Scrub a URL string: redacts sensitive query parameters (`key`, `api_key`, `token`, `sig`)
+    /// and any globally tainted values.
+    pub fn scrub_url(&self, url: &str) -> String {
+        self.scrub_str(url)
+    }
+
+    /// Scrub a list of `(name, value)` HTTP headers.
+    ///
+    /// Sensitive header names (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`,
+    /// `X-Auth-Token`, case-insensitive) have their entire value replaced with `[REDACTED]`.
+    /// All other header values are scrubbed for tainted substrings.
+    pub fn scrub_headers(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
+        let guard = self.global.read().expect("redactor lock poisoned");
+        scrub_headers_with_variants(headers, guard.variants(), &[])
+    }
+
+    /// Scrub an [`http::HeaderMap`] in-place.
+    pub fn scrub_http_headers(&self, headers: &mut HeaderMap) {
+        let guard = self.global.read().expect("redactor lock poisoned");
+        scrub_http_headers_with_variants(headers, guard.variants(), &[]);
+    }
+
+    /// Recursively scrub a [`serde_json::Value`] in-place or cloned, redacting sensitive header
+    /// object keys and scrubbing all string values.
+    pub fn scrub_json(&self, value: &Value) -> Value {
+        let guard = self.global.read().expect("redactor lock poisoned");
+        scrub_json_with_variants(value, guard.variants(), &[])
+    }
+}
+
+/// Per-iteration scoped taint guard for `extract` secrets and feeder `sensitive_columns`.
+///
+/// Ephemeral taints are stored only for the lifetime of this guard and are automatically
+/// dropped at the end of the iteration, preventing unbounded memory growth.
+#[derive(Debug)]
+pub struct EphemeralTaintGuard<'a> {
+    redactor: &'a Redactor,
+    ephemeral: TaintSet,
+}
+
+impl<'a> EphemeralTaintGuard<'a> {
+    /// Taint an extracted variable if `is_secret` is `true` or `name` matches
+    /// `token|jwt|secret|password|key|cookie` (case-insensitive).
+    pub fn taint_extract(&mut self, name: &str, value: &str, is_secret: bool) -> bool {
+        if is_secret || is_sensitive_field_name(name) {
+            self.ephemeral.insert(value)
+        } else {
+            false
+        }
+    }
+
+    /// Taint a feeder column value if `column` is listed in `sensitive_columns`.
+    pub fn taint_feeder_column(
+        &mut self,
+        column: &str,
+        value: &str,
+        sensitive_columns: &[String],
+    ) -> bool {
+        if sensitive_columns.iter().any(|c| c == column) {
+            self.ephemeral.insert(value)
+        } else {
+            false
+        }
+    }
+
+    /// Unconditionally add an ephemeral secret (`>= 6` chars) for this iteration.
+    pub fn add_ephemeral_secret(&mut self, value: &str) -> bool {
+        self.ephemeral.insert(value)
+    }
+
+    /// Scrub arbitrary text using both global and ephemeral taints, sensitive inline headers,
+    /// and sensitive URL query parameters.
+    pub fn scrub_str(&self, input: &str) -> String {
+        let guard = self.redactor.global.read().expect("redactor lock poisoned");
+        scrub_text_with_variants(input, guard.variants(), self.ephemeral.variants())
+    }
+
+    /// Scrub a URL string using both global and ephemeral taints plus query-param scrubbing.
+    pub fn scrub_url(&self, url: &str) -> String {
+        self.scrub_str(url)
+    }
+
+    /// Scrub `(name, value)` HTTP headers using both global and ephemeral taints.
+    pub fn scrub_headers(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
+        let guard = self.redactor.global.read().expect("redactor lock poisoned");
+        scrub_headers_with_variants(headers, guard.variants(), self.ephemeral.variants())
+    }
+
+    /// Scrub an [`http::HeaderMap`] using both global and ephemeral taints.
+    pub fn scrub_http_headers(&self, headers: &mut HeaderMap) {
+        let guard = self.redactor.global.read().expect("redactor lock poisoned");
+        scrub_http_headers_with_variants(headers, guard.variants(), self.ephemeral.variants());
+    }
+
+    /// Recursively scrub a [`serde_json::Value`] using both global and ephemeral taints.
+    pub fn scrub_json(&self, value: &Value) -> Value {
+        let guard = self.redactor.global.read().expect("redactor lock poisoned");
+        scrub_json_with_variants(value, guard.variants(), self.ephemeral.variants())
+    }
+}
+
+impl Drop for EphemeralTaintGuard<'_> {
+    fn drop(&mut self) {
+        self.ephemeral.clear();
+    }
+}
+
+fn scrub_text_with_variants(input: &str, global: &[String], ephemeral: &[String]) -> String {
+    let mut out = apply_variants(input, global, ephemeral);
+    out = scrub_query_params_in_text(&out);
+    out = scrub_inline_headers_in_text(&out);
+    out
+}
+
+fn apply_variants(input: &str, global: &[String], ephemeral: &[String]) -> String {
+    if global.is_empty() && ephemeral.is_empty() {
+        return input.to_string();
+    }
+
+    // Merge references and sort longest-first so longer encoded variants match before substrings.
+    let mut all: Vec<&str> = Vec::with_capacity(global.len() + ephemeral.len());
+    all.extend(global.iter().map(String::as_str));
+    all.extend(ephemeral.iter().map(String::as_str));
+    all.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    all.dedup();
+
+    let mut result = input.to_string();
+    for variant in all {
+        if result.contains(variant) {
+            result = result.replace(variant, REDACTED);
+        }
+    }
+    result
+}
+
+/// Scrub sensitive URL query parameters (`key`, `api_key`, `token`, `sig`) in arbitrary text.
+fn scrub_query_params_in_text(input: &str) -> String {
+    if !input.contains('?') && !input.contains('&') {
+        return input.to_string();
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if (ch == b'?' || ch == b'&')
+            && let Some((name_end, val_end)) = match_sensitive_query_param(input, i + 1)
+        {
+            out.push_str(&input[i..=name_end]);
+            out.push_str(REDACTED);
+            i = val_end;
+            continue;
+        }
+        let next_char_len = input[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&input[i..i + next_char_len]);
+        i += next_char_len;
+    }
+
+    out
+}
+
+/// If `input[start..]` begins with `<sensitive_param>=<value>`, returns `(eq_index, value_end)`.
+fn match_sensitive_query_param(input: &str, start: usize) -> Option<(usize, usize)> {
+    let rest = input.get(start..)?;
+    let eq_rel = rest.find('=')?;
+    let param_name = &rest[..eq_rel];
+    if param_name.is_empty()
+        || !param_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !is_sensitive_query_param(param_name)
+    {
+        return None;
+    }
+
+    let eq_idx = start + eq_rel;
+    let val_start = eq_idx + 1;
+    let val_end = input[val_start..]
+        .find(|c: char| {
+            c == '&'
+                || c == '#'
+                || c.is_whitespace()
+                || c == '"'
+                || c == '\''
+                || c == ')'
+                || c == '>'
+                || c == '<'
+        })
+        .map_or(input.len(), |rel| val_start + rel);
+
+    Some((eq_idx, val_end))
+}
+
+/// Scrub inline HTTP header lines (`Authorization: ...`, `Cookie: ...`, etc.) in multi-line text.
+fn scrub_inline_headers_in_text(input: &str) -> String {
+    if !input.contains(':') {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        let (content, newline) = if let Some(stripped) = line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (line, "")
+        };
+
+        if let Some(colon_idx) = content.find(':') {
+            let header_name = &content[..colon_idx];
+            if !header_name.trim().is_empty() && is_sensitive_header_name(header_name) {
+                out.push_str(header_name);
+                out.push_str(": ");
+                out.push_str(REDACTED);
+                out.push_str(newline);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn scrub_headers_with_variants(
+    headers: &[(String, String)],
+    global: &[String],
+    ephemeral: &[String],
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            if is_sensitive_header_name(name) {
+                (name.clone(), REDACTED.to_string())
+            } else {
+                (
+                    name.clone(),
+                    scrub_text_with_variants(value, global, ephemeral),
+                )
+            }
+        })
+        .collect()
+}
+
+fn scrub_http_headers_with_variants(
+    headers: &mut HeaderMap,
+    global: &[String],
+    ephemeral: &[String],
+) {
+    let keys: Vec<_> = headers.keys().cloned().collect();
+    for key in keys {
+        if is_sensitive_header_name(key.as_str()) {
+            if let http::header::Entry::Occupied(mut occ) = headers.entry(&key) {
+                occ.insert(HeaderValue::from_static(REDACTED));
+            }
+        } else if let http::header::Entry::Occupied(occ) = headers.entry(&key) {
+            let new_vals: Vec<HeaderValue> = occ
+                .iter()
+                .map(|val| match val.to_str() {
+                    Ok(s) => {
+                        let scrubbed = scrub_text_with_variants(s, global, ephemeral);
+                        HeaderValue::from_str(&scrubbed)
+                            .unwrap_or_else(|_| HeaderValue::from_static(REDACTED))
+                    }
+                    Err(_) => HeaderValue::from_static(REDACTED),
+                })
+                .collect();
+            occ.remove_entry();
+            for val in new_vals {
+                headers.append(key.clone(), val);
+            }
+        }
+    }
+}
+
+fn scrub_json_with_variants(value: &Value, global: &[String], ephemeral: &[String]) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub_text_with_variants(s, global, ephemeral)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_json_with_variants(item, global, ephemeral))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_header_name(k) {
+                    out.insert(k.clone(), Value::String(REDACTED.to_string()));
+                } else {
+                    out.insert(k.clone(), scrub_json_with_variants(v, global, ephemeral));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn short_and_public_env_vars_are_not_tainted() {
+        let redactor = Redactor::with_public_env(["PUBLIC_REGION", "LOG_LEVEL"]);
+
+        // Short < 6 chars is ignored even if not in public_env.
+        assert!(!redactor.add_env_secret("ENV", "dev"));
+        assert!(!redactor.add_env_secret("SHORT", "12345"));
+        // public_env keys are ignored even if >= 6 chars.
+        assert!(!redactor.add_env_secret("PUBLIC_REGION", "us-east-1"));
+        assert!(!redactor.add_env_secret("LOG_LEVEL", "verbose_debug"));
+        // Sensitive >= 6 chars is tainted.
+        assert!(redactor.add_env_secret("API_SECRET", "supersecret123"));
+
+        let payload = "env=dev region=us-east-1 level=verbose_debug secret=supersecret123";
+        let scrubbed = redactor.scrub_str(payload);
+        assert_eq!(
+            scrubbed,
+            "env=dev region=us-east-1 level=verbose_debug secret=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn raw_url_json_and_base64_variants_are_redacted() {
+        let redactor = Redactor::new();
+        let secret = "sec\"ret+val/123";
+        assert!(redactor.add_env_secret("API_SECRET", secret));
+
+        let url_encoded = utf8_percent_encode(secret, NON_ALPHANUMERIC).to_string();
+        let json_escaped = serde_json::to_string(secret)
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
+        let b64_std = STANDARD.encode(secret.as_bytes());
+        let b64_url = URL_SAFE_NO_PAD.encode(secret.as_bytes());
+
+        let input = format!(
+            "raw={secret} url={url_encoded} json={json_escaped} b64={b64_std} b64u={b64_url}"
+        );
+        let scrubbed = redactor.scrub_str(&input);
+        assert_eq!(
+            scrubbed,
+            "raw=[REDACTED] url=[REDACTED] json=[REDACTED] b64=[REDACTED] b64u=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn sensitive_headers_and_query_params_are_scrubbed() {
+        let redactor = Redactor::new();
+
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer abc123xyz".to_string()),
+            ("cookie".to_string(), "session=xyz".to_string()),
+            ("Set-Cookie".to_string(), "sid=999; HttpOnly".to_string()),
+            ("X-API-Key".to_string(), "key_123456".to_string()),
+            ("X-Auth-Token".to_string(), "tok_987654".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let scrubbed = redactor.scrub_headers(&headers);
+        assert_eq!(
+            scrubbed,
+            vec![
+                ("Authorization".to_string(), "[REDACTED]".to_string()),
+                ("cookie".to_string(), "[REDACTED]".to_string()),
+                ("Set-Cookie".to_string(), "[REDACTED]".to_string()),
+                ("X-API-Key".to_string(), "[REDACTED]".to_string()),
+                ("X-Auth-Token".to_string(), "[REDACTED]".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ]
+        );
+
+        let mut hmap = HeaderMap::new();
+        hmap.insert(
+            "Authorization",
+            HeaderValue::from_static("Bearer topsecret"),
+        );
+        hmap.insert("X-Request-Id", HeaderValue::from_static("req-42"));
+        redactor.scrub_http_headers(&mut hmap);
+        assert_eq!(hmap.get("Authorization").unwrap(), "[REDACTED]");
+        assert_eq!(hmap.get("X-Request-Id").unwrap(), "req-42");
+
+        let url = "https://api.example.com/v1/items?key=k123&api_key=ak456&token=t789&sig=s000&page=2#top";
+        assert_eq!(
+            redactor.scrub_url(url),
+            "https://api.example.com/v1/items?key=[REDACTED]&api_key=[REDACTED]&token=[REDACTED]&sig=[REDACTED]&page=2#top"
+        );
+    }
+
+    #[test]
+    fn ephemeral_guard_scrubs_extract_and_feeder_and_drops_on_scope_exit() {
+        let redactor = Redactor::new();
+        assert!(redactor.add_env_secret("API_SECRET", "supersecret123"));
+
+        {
+            let mut guard = redactor.ephemeral_guard();
+            // secret: true
+            assert!(guard.taint_extract("session_id", "jwt_abc987", true));
+            // secret: false, but sensitive name pattern
+            assert!(guard.taint_extract("refreshToken", "ref_tok_555666", false));
+            // non-secret extract
+            assert!(!guard.taint_extract("user_id", "user_424242", false));
+            // feeder sensitive column
+            let sensitive_cols = vec!["ssn".to_string()];
+            assert!(guard.taint_feeder_column("ssn", "123-45-6789", &sensitive_cols));
+            assert!(!guard.taint_feeder_column("email", "alice@example.com", &sensitive_cols));
+
+            let body = "api=supersecret123 jwt=jwt_abc987 ref=ref_tok_555666 uid=user_424242 ssn=123-45-6789";
+            assert_eq!(
+                guard.scrub_str(body),
+                "api=[REDACTED] jwt=[REDACTED] ref=[REDACTED] uid=user_424242 ssn=[REDACTED]"
+            );
+        }
+
+        // After EphemeralTaintGuard is dropped, ephemeral taints are gone, global remains.
+        let after = "api=supersecret123 jwt=jwt_abc987 ssn=123-45-6789";
+        assert_eq!(
+            redactor.scrub_str(after),
+            "api=[REDACTED] jwt=jwt_abc987 ssn=123-45-6789"
+        );
+        assert!(!redactor.is_globally_tainted("jwt_abc987"));
+    }
+
+    #[test]
+    fn ac_all_sinks_redacted_with_global_and_ephemeral_taints() {
+        let redactor = Redactor::with_public_env(["ENV"]);
+        assert!(!redactor.add_env_secret("ENV", "dev"));
+        assert!(redactor.add_env_secret("API_SECRET", "supersecret123"));
+        assert!(redactor.add_global_secret("auth_setup_secret_99"));
+
+        let mut guard = redactor.ephemeral_guard();
+        assert!(guard.taint_extract("auth_jwt", "jwt_abc987", true));
+
+        let b64_api = STANDARD.encode(b"supersecret123");
+        let b64_jwt = STANDARD.encode(b"jwt_abc987");
+
+        // 1. JSON sink
+        let json_payload = json!({
+            "headers": {
+                "Authorization": "Bearer jwt_abc987",
+                "Cookie": "session=supersecret123",
+                "Accept": "application/json"
+            },
+            "body": format!("leaked supersecret123 and {b64_jwt} and auth_setup_secret_99"),
+            "url": "https://target.example.com/login?token=jwt_abc987&ok=1"
+        });
+        let scrubbed_json = guard.scrub_json(&json_payload);
+        assert_eq!(scrubbed_json["headers"]["Authorization"], "[REDACTED]");
+        assert_eq!(scrubbed_json["headers"]["Cookie"], "[REDACTED]");
+        assert_eq!(scrubbed_json["headers"]["Accept"], "application/json");
+        assert_eq!(
+            scrubbed_json["body"],
+            "leaked [REDACTED] and [REDACTED] and [REDACTED]"
+        );
+        assert_eq!(
+            scrubbed_json["url"],
+            "https://target.example.com/login?token=[REDACTED]&ok=1"
+        );
+
+        // 2. NDJSON sink
+        let ndjson = format!(
+            "{{\"err\":\"supersecret123\",\"b64\":\"{b64_api}\"}}\n{{\"jwt\":\"jwt_abc987\"}}\n"
+        );
+        assert_eq!(
+            guard.scrub_str(&ndjson),
+            "{\"err\":\"[REDACTED]\",\"b64\":\"[REDACTED]\"}\n{\"jwt\":\"[REDACTED]\"}\n"
+        );
+
+        // 3. JUnit XML sink
+        let junit =
+            "<failure message=\"supersecret123\">Authorization: Bearer jwt_abc987</failure>";
+        assert_eq!(
+            guard.scrub_str(junit),
+            "<failure message=\"[REDACTED]\">Authorization: Bearer [REDACTED]</failure>"
+        );
+
+        // 4. Markdown sink
+        let markdown =
+            "| Error | `supersecret123` | `jwt_abc987` |\nAuthorization: Bearer raw_tok\n";
+        assert_eq!(
+            guard.scrub_str(markdown),
+            "| Error | `[REDACTED]` | `[REDACTED]` |\nAuthorization: [REDACTED]\n"
+        );
+
+        // 5. HTML sink
+        let html = format!("<pre>supersecret123 {b64_api} jwt_abc987</pre>");
+        assert_eq!(
+            guard.scrub_str(&html),
+            "<pre>[REDACTED] [REDACTED] [REDACTED]</pre>"
+        );
+
+        // 6. stderr sink
+        let stderr = "ERROR request failed: Cookie: session=abc; body=supersecret123 jwt_abc987";
+        assert_eq!(
+            guard.scrub_str(stderr),
+            "ERROR request failed: Cookie: session=abc; body=[REDACTED] [REDACTED]"
+        );
+
+        // 7. Error ring buffer sink
+        let ring_entry = "GET https://example.com/v1?api_key=supersecret123\nCookie: sid=jwt_abc987\nBody: jwt_abc987";
+        assert_eq!(
+            guard.scrub_str(ring_entry),
+            "GET https://example.com/v1?api_key=[REDACTED]\nCookie: [REDACTED]\nBody: [REDACTED]"
+        );
+    }
+}

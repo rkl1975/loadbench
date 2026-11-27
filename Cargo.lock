@@ -1101,6 +1101,7 @@ dependencies = [
 name = "loadbench-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "cookie_store",
  "flate2",
@@ -1110,6 +1111,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "jsonschema",
+ "percent-encoding",
  "rand 0.9.5",
  "rcgen",
  "rustls",

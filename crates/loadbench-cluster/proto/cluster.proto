@@ -1,0 +1,129 @@
+syntax = "proto3";
+
+package loadbench.cluster.v1;
+
+service ClusterService {
+  // Register a worker with the coordinator and negotiate lease parameters.
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+
+  // Periodic heartbeat for 3x heartbeat_interval dead-man lease renewal.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Dedicated control stream isolated from metric delta backpressure.
+  rpc ControlStream(ControlSubscribeRequest) returns (stream ControlCommand);
+
+  // Dedicated metric delta stream (lossless HdrHistogram V2Deflate payloads).
+  rpc StreamMetrics(stream MetricsDeltaMsg) returns (MetricsAck);
+
+  // Separate control RPCs to adjust rate or stop an active run immediately.
+  rpc ScaleRate(ScaleRateRequest) returns (ControlAck);
+  rpc Stop(StopRequest) returns (ControlAck);
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string join_token = 2;
+  uint64 max_rps_cap = 3;
+  uint64 max_in_flight_cap = 4;
+  uint64 client_time_unix_ms = 5;
+}
+
+message RegisterWorkerResponse {
+  bool accepted = 1;
+  string reason = 2;
+  string run_id = 3;
+  uint64 heartbeat_interval_ms = 4;
+  uint64 lease_timeout_ms = 5;
+  uint64 server_time_unix_ms = 6;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  string run_id = 2;
+  uint64 seq = 3;
+  uint64 active_vus = 4;
+  uint64 sent_requests = 5;
+}
+
+message HeartbeatResponse {
+  bool ok = 1;
+  uint64 server_time_unix_ms = 2;
+  bool lease_extended = 3;
+  bool abort = 4;
+  string abort_reason = 5;
+}
+
+message ControlSubscribeRequest {
+  string worker_id = 1;
+  string join_token = 2;
+}
+
+message ControlCommand {
+  uint64 command_seq = 1;
+  oneof payload {
+    StartRunCommand start_run = 2;
+    ScaleRateCommand scale_rate = 3;
+    StopCommand stop = 4;
+    HeartbeatPingCommand ping = 5;
+  }
+}
+
+message StartRunCommand {
+  string run_id = 1;
+  string target_url = 2;
+  uint64 rate_per_sec = 3;
+  uint64 vus = 4;
+  uint64 max_in_flight = 5;
+  uint64 max_rps = 6;
+  uint64 duration_ms = 7;
+  uint64 start_at_unix_ms = 8;
+}
+
+message ScaleRateCommand {
+  string run_id = 1;
+  uint64 new_rate_per_sec = 2;
+}
+
+message StopCommand {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message HeartbeatPingCommand {
+  uint64 seq = 1;
+  uint64 server_time_unix_ms = 2;
+}
+
+message MetricsDeltaMsg {
+  string worker_id = 1;
+  string run_id = 2;
+  uint64 bucket_seq = 3;
+  uint64 elapsed_ms = 4;
+  uint64 http_reqs = 5;
+  uint64 http_req_failed = 6;
+  uint64 policy_throttled_total = 7;
+  uint64 bytes_in = 8;
+  uint64 bytes_out = 9;
+  bytes hdr_histogram_v2_deflate = 10;
+}
+
+message MetricsAck {
+  uint64 last_bucket_seq = 1;
+  bool accepted = 2;
+}
+
+message ScaleRateRequest {
+  string run_id = 1;
+  uint64 new_rate_per_sec = 2;
+}
+
+message StopRequest {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message ControlAck {
+  bool ok = 1;
+  string message = 2;
+  uint32 delivered_workers = 3;
+}

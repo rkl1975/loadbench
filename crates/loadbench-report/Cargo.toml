@@ -2,8 +2,14 @@
 name = "loadbench-report"
 version.workspace = true
 edition.workspace = true
+publish = false
 license-file.workspace = true
 homepage.workspace = true
 repository.workspace = true
+
+[features]
+default = []
+tui = []
+dashboard = []
 
 [dependencies]

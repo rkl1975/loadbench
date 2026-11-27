@@ -1,5 +1,7 @@
 //! Core load-testing engine, monotonic open-loop pacing, hyper transport, and safety policy.
 
+pub const CRATE_NAME: &str = "loadbench-core";
+
 pub mod config {}
 pub mod engine {}
 pub mod metrics {}

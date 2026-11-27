@@ -46,6 +46,11 @@ enum Commands {
 }
 
 fn main() {
+    let _ = (
+        std::any::type_name::<fn()>(),
+        loadbench_core::CRATE_NAME,
+        loadbench_report::CRATE_NAME,
+    );
     let cli = Cli::parse();
     match cli.command {
         Commands::Run { spec } => {

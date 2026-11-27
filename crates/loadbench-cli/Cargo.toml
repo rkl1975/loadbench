@@ -2,6 +2,7 @@
 name = "loadbench-cli"
 version.workspace = true
 edition.workspace = true
+publish = false
 license-file.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -10,5 +11,18 @@ repository.workspace = true
 name = "loadbench"
 path = "src/main.rs"
 
+[features]
+default = []
+mcp = []
+cluster = []
+object-store = ["loadbench-core/object-store"]
+tui = ["loadbench-report/tui"]
+dashboard = ["loadbench-report/dashboard"]
+protocols = ["loadbench-core/protocols"]
+telemetry = ["loadbench-core/telemetry"]
+scripting = ["loadbench-core/scripting"]
+
 [dependencies]
 clap.workspace = true
+loadbench-core = { path = "../loadbench-core" }
+loadbench-report = { path = "../loadbench-report" }

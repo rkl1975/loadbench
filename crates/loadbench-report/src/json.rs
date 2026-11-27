@@ -1,0 +1,417 @@
+//! Versioned `RunReport` JSON schema (`schema_version: "1.0"`) with mandatory
+//! [`Redactor`] scrubbing before serialization.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+
+use loadbench_core::safety::Redactor;
+use serde::{Deserialize, Serialize};
+
+use crate::{ReportError, SCHEMA_VERSION};
+
+fn default_schema_version() -> String {
+    SCHEMA_VERSION.to_string()
+}
+
+/// Versioned JSON run report (`schema_version: "1.0"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunReport {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: String,
+    pub run_id: String,
+    pub timestamp: String,
+    pub target: String,
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub environment: EnvironmentFingerprint,
+    #[serde(default)]
+    pub generator_health: GeneratorHealth,
+    pub summary: RunSummary,
+    #[serde(default)]
+    pub thresholds: Vec<ThresholdOutcome>,
+    #[serde(default)]
+    pub errors: Vec<ErrorSample>,
+    #[serde(default)]
+    pub series: Vec<TimeSeriesBucket>,
+    #[serde(default)]
+    pub repeat_runs: Vec<RepeatRunSample>,
+}
+
+impl RunReport {
+    /// Return a cloned [`RunReport`] with all string fields, URLs, and error snippets
+    /// scrubbed through `redactor`.
+    #[must_use]
+    pub fn scrubbed(&self, redactor: &Redactor) -> Self {
+        let mut cloned = self.clone();
+        cloned.scrub_in_place(redactor);
+        cloned
+    }
+
+    /// Scrub all string fields, URLs, and error snippets in-place using `redactor`.
+    pub fn scrub_in_place(&mut self, redactor: &Redactor) {
+        self.run_id = redactor.scrub_str(&self.run_id);
+        self.target = redactor.scrub_url(&self.target);
+        self.environment.scrub_in_place(redactor);
+        for threshold in &mut self.thresholds {
+            threshold.expression = redactor.scrub_str(&threshold.expression);
+            threshold.actual = threshold.actual.as_deref().map(|s| redactor.scrub_str(s));
+            threshold.message = threshold.message.as_deref().map(|s| redactor.scrub_str(s));
+        }
+        for err in &mut self.errors {
+            err.scenario = redactor.scrub_str(&err.scenario);
+            err.step = redactor.scrub_str(&err.step);
+            err.message = redactor.scrub_str(&err.message);
+        }
+        for bucket in &mut self.series {
+            bucket.error_snippet = bucket
+                .error_snippet
+                .as_deref()
+                .map(|s| redactor.scrub_str(s));
+        }
+    }
+
+    /// Scrub through `redactor` and serialize as pretty-printed JSON.
+    pub fn to_json_string(&self, redactor: &Redactor) -> Result<String, ReportError> {
+        let scrubbed = self.scrubbed(redactor);
+        Ok(serde_json::to_string_pretty(&scrubbed)?)
+    }
+
+    /// Scrub through `redactor` and write pretty-printed JSON to `writer`.
+    pub fn write_json<W: Write>(
+        &self,
+        mut writer: W,
+        redactor: &Redactor,
+    ) -> Result<(), ReportError> {
+        let json = self.to_json_string(redactor)?;
+        writer.write_all(json.as_bytes())?;
+        writer.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// Parse a [`RunReport`] from a JSON string and validate `schema_version == "1.0"`.
+    pub fn from_json_str(input: &str) -> Result<Self, ReportError> {
+        let report: Self = serde_json::from_str(input)?;
+        if report.schema_version != SCHEMA_VERSION {
+            return Err(ReportError::UnsupportedSchemaVersion(report.schema_version));
+        }
+        Ok(report)
+    }
+
+    /// Load and validate a [`RunReport`] from a JSON file on disk.
+    pub fn from_json_file(path: &Path) -> Result<Self, ReportError> {
+        let contents = std::fs::read_to_string(path)?;
+        Self::from_json_str(&contents)
+    }
+
+    /// Look up a named metric's [`LatencyStats`], falling back to `summary.http_req_duration_ms`
+    /// when `metric == "http_req_duration"`.
+    #[must_use]
+    pub fn metric_stats(&self, metric: &str) -> Option<LatencyStats> {
+        if let Some(m) = self.summary.metrics.get(metric) {
+            return Some(m.stats.clone());
+        }
+        if metric == "http_req_duration" {
+            return Some(self.summary.http_req_duration_ms.clone());
+        }
+        None
+    }
+}
+
+/// Environment metadata used to detect apples-to-oranges baseline comparisons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentFingerprint {
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub cpu_cores: usize,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub loadbench_version: String,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+}
+
+impl EnvironmentFingerprint {
+    /// Capture the current host environment fingerprint.
+    #[must_use]
+    pub fn capture() -> Self {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            cpu_cores,
+            hostname: std::env::var("HOSTNAME").ok(),
+            loadbench_version: env!("CARGO_PKG_VERSION").to_string(),
+            target_host: None,
+            git_sha: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn scrub_in_place(&mut self, redactor: &Redactor) {
+        self.hostname = self.hostname.as_deref().map(|s| redactor.scrub_str(s));
+        self.target_host = self.target_host.as_deref().map(|s| redactor.scrub_str(s));
+        for val in self.extra.values_mut() {
+            *val = redactor.scrub_str(val);
+        }
+    }
+}
+
+/// Load-generator saturation and pacing health indicators.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GeneratorHealth {
+    /// Peak or average load-generator worker CPU utilization percentage (`0.0..=100.0`).
+    #[serde(default)]
+    pub worker_cpu_pct: f64,
+    /// Number of scheduled open-loop iterations dropped due to worker saturation.
+    #[serde(default)]
+    pub dropped_iterations: u64,
+    /// Number of requests throttled by safety policy (`max_rps`).
+    #[serde(default)]
+    pub policy_throttled_total: u64,
+    /// Number of latency samples clamped at the histogram ceiling.
+    #[serde(default)]
+    pub histogram_overflow_count: u64,
+}
+
+impl GeneratorHealth {
+    /// CPU utilization threshold above which generator-health warnings are emitted.
+    pub const CPU_WARN_THRESHOLD_PCT: f64 = 85.0;
+
+    /// Returns `true` if `worker_cpu_pct > 85.0` or `dropped_iterations > 0`.
+    #[must_use]
+    pub fn has_warnings(&self) -> bool {
+        self.worker_cpu_pct > Self::CPU_WARN_THRESHOLD_PCT || self.dropped_iterations > 0
+    }
+
+    /// Return explicit human-readable generator-health warnings.
+    #[must_use]
+    pub fn warnings(&self, label: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.worker_cpu_pct > Self::CPU_WARN_THRESHOLD_PCT {
+            out.push(format!(
+                "Generator health warning ({label}): worker_cpu_pct={:.1}% exceeds {:.1}% threshold; results may reflect generator saturation",
+                self.worker_cpu_pct,
+                Self::CPU_WARN_THRESHOLD_PCT
+            ));
+        }
+        if self.dropped_iterations > 0 {
+            out.push(format!(
+                "Generator health warning ({label}): dropped_iterations={} (> 0); open-loop pacing could not sustain target arrival rate",
+                self.dropped_iterations
+            ));
+        }
+        out
+    }
+}
+
+/// Aggregate run counters and latency distributions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub http_reqs_total: u64,
+    pub http_req_failed: u64,
+    pub error_rate: f64,
+    pub rps: f64,
+    #[serde(default)]
+    pub iterations_total: u64,
+    #[serde(default)]
+    pub retries_total: u64,
+    pub http_req_duration_ms: LatencyStats,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, MetricSummary>,
+}
+
+/// Latency distribution summary in milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencyStats {
+    pub samples: u64,
+    pub min: f64,
+    pub mean: f64,
+    pub p50: f64,
+    pub p90: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+impl LatencyStats {
+    /// Extract a quantile/stat value by canonical name (`min`, `mean`, `p50`, `p90`, `p95`, `p99`, `max`).
+    #[must_use]
+    pub fn quantile(&self, name: &str) -> Option<f64> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "min" => Some(self.min),
+            "mean" | "avg" => Some(self.mean),
+            "p50" | "med" | "median" => Some(self.p50),
+            "p90" => Some(self.p90),
+            "p95" => Some(self.p95),
+            "p99" => Some(self.p99),
+            "max" => Some(self.max),
+            _ => None,
+        }
+    }
+}
+
+/// Named metric summary with unit and latency stats.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricSummary {
+    #[serde(default = "default_ms_unit")]
+    pub unit: String,
+    #[serde(flatten)]
+    pub stats: LatencyStats,
+}
+
+fn default_ms_unit() -> String {
+    "ms".to_string()
+}
+
+/// Result of evaluating a spec threshold during a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThresholdOutcome {
+    pub expression: String,
+    pub passed: bool,
+    #[serde(default)]
+    pub actual: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Bounded error snippet recorded during a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorSample {
+    pub scenario: String,
+    pub step: String,
+    #[serde(default)]
+    pub status: Option<u16>,
+    pub count: u64,
+    pub message: String,
+}
+
+/// Single time-series bucket for NDJSON streaming or JSON embedding.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TimeSeriesBucket {
+    pub timestamp_ms: u64,
+    pub timestamp: String,
+    pub http_reqs: u64,
+    pub http_req_failed: u64,
+    pub rps: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub active_vus: u64,
+    #[serde(default)]
+    pub dropped_iterations: u64,
+    #[serde(default)]
+    pub worker_cpu_pct: Option<f64>,
+    #[serde(default)]
+    pub error_snippet: Option<String>,
+}
+
+/// Individual repeat-run sample used to compute bootstrap confidence intervals.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RepeatRunSample {
+    pub run_index: usize,
+    pub http_req_duration_ms: LatencyStats,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, MetricSummary>,
+}
+
+impl RepeatRunSample {
+    /// Look up a named metric's [`LatencyStats`] for this repeat run.
+    #[must_use]
+    pub fn metric_stats(&self, metric: &str) -> Option<LatencyStats> {
+        if let Some(m) = self.metrics.get(metric) {
+            return Some(m.stats.clone());
+        }
+        if metric == "http_req_duration" {
+            return Some(self.http_req_duration_ms.clone());
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> RunReport {
+        RunReport {
+            schema_version: SCHEMA_VERSION.to_string(),
+            run_id: "run-1".to_string(),
+            timestamp: "2026-11-27T23:00:00Z".to_string(),
+            target: "https://api.example.com/v1?token=secret_tok_999".to_string(),
+            duration_secs: 60.0,
+            environment: EnvironmentFingerprint::capture(),
+            generator_health: GeneratorHealth {
+                worker_cpu_pct: 42.0,
+                dropped_iterations: 0,
+                policy_throttled_total: 0,
+                histogram_overflow_count: 0,
+            },
+            summary: RunSummary {
+                http_reqs_total: 1000,
+                http_req_failed: 2,
+                error_rate: 0.002,
+                rps: 16.6,
+                iterations_total: 1000,
+                retries_total: 1,
+                http_req_duration_ms: LatencyStats {
+                    samples: 1000,
+                    min: 4.0,
+                    mean: 20.0,
+                    p50: 18.0,
+                    p90: 35.0,
+                    p95: 45.0,
+                    p99: 80.0,
+                    max: 120.0,
+                },
+                metrics: BTreeMap::new(),
+            },
+            thresholds: vec![ThresholdOutcome {
+                expression: "http_req_duration{p95} < 100ms".to_string(),
+                passed: true,
+                actual: Some("45.0ms".to_string()),
+                message: None,
+            }],
+            errors: vec![ErrorSample {
+                scenario: "checkout".to_string(),
+                step: "pay".to_string(),
+                status: Some(500),
+                count: 2,
+                message: "upstream failed with Bearer super_secret_token_xyz".to_string(),
+            }],
+            series: vec![],
+            repeat_runs: vec![],
+        }
+    }
+
+    #[test]
+    fn json_roundtrip_scrubs_secrets_and_validates_schema_version() {
+        let redactor = Redactor::new();
+        redactor.add_global_secret("super_secret_token_xyz");
+
+        let report = sample_report();
+        let json = report.to_json_string(&redactor).unwrap();
+        assert!(!json.contains("secret_tok_999"));
+        assert!(!json.contains("super_secret_token_xyz"));
+        assert!(json.contains("[REDACTED]"));
+        assert!(json.contains("\"schema_version\": \"1.0\""));
+
+        let parsed = RunReport::from_json_str(&json).unwrap();
+        assert_eq!(parsed.schema_version, "1.0");
+        assert_eq!(parsed.summary.http_req_duration_ms.p95, 45.0);
+
+        let bad_version = json.replace("\"1.0\"", "\"2.0\"");
+        let err = RunReport::from_json_str(&bad_version).unwrap_err();
+        assert!(matches!(err, ReportError::UnsupportedSchemaVersion(v) if v == "2.0"));
+    }
+}

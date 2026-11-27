@@ -86,6 +86,9 @@ jobs:
       - name: Build Docker image
         run: docker build -t loadbench:ci .
 
+      - name: Smoke test Docker image
+        run: docker run --rm loadbench:ci --help
+
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@0.28.0
         with:

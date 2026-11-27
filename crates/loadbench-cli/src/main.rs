@@ -152,6 +152,7 @@ fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>)
 }
 
 fn main() -> ExitCode {
+    loadbench_core::transport::install_rustls_ring_provider();
     let _ = (loadbench_core::CRATE_NAME, loadbench_report::CRATE_NAME);
     let cli = Cli::parse();
     match cli.command {
@@ -234,7 +235,7 @@ mod tests {
         assert!(!content.contains("tok_123"));
         assert!(!content.contains("sid=abc"));
         assert!(!content.contains("xyz"));
-        assert_eq!(run_validate(&out_path), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&out_path, true), ExitCode::SUCCESS);
 
         assert_eq!(run_init_from_curl(None, None), ExitCode::from(3));
         assert_eq!(run_init_from_curl(Some("curl"), None), ExitCode::from(3));

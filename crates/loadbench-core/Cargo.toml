@@ -15,7 +15,10 @@ telemetry = []
 scripting = []
 
 [dependencies]
+flate2.workspace = true
+hdrhistogram.workspace = true
 jsonschema.workspace = true
+rand.workspace = true
 saphyr.workspace = true
 serde.workspace = true
 serde_json.workspace = true

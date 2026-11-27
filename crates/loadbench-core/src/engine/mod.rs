@@ -1,6 +1,7 @@
-//! Workload execution engine: monotonic open-loop/closed-loop pacing and VU slot management.
+//! Workload execution engine: monotonic open-loop/closed-loop pacing, VU slot management, and bounded retry.
 
 pub mod pacer;
+pub mod retry;
 
 pub use pacer::{
     ArrivalSchedule, DEFAULT_SHARD_COUNT, IterationClock, IterationContext, IterationReport,

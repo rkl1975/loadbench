@@ -105,6 +105,8 @@ pub enum ConfigError {
     },
     #[error("failed to deserialize typed spec: {0}")]
     Deserialization(String),
+    #[error(transparent)]
+    LabelCardinality(#[from] crate::metrics::CardinalityError),
 }
 
 /// Read and validate a `loadbench.yaml` file from disk, including `${ENV_VAR}` resolution,
@@ -179,6 +181,15 @@ pub fn validate_str_with_env(
 
 /// Parse YAML 1.2 in a single pass with `saphyr` and validate against the embedded v1 JSON Schema.
 pub fn validate_str(yaml: &str) -> Result<ValidatedDocument, ConfigError> {
+    validate_str_with_options(yaml, false, crate::metrics::DEFAULT_MAX_LABEL_CARDINALITY)
+}
+
+/// Parse YAML 1.2, validate against the embedded v1 JSON Schema, and enforce label cardinality caps.
+pub fn validate_str_with_options(
+    yaml: &str,
+    include_phase_timings: bool,
+    max_label_cardinality: usize,
+) -> Result<ValidatedDocument, ConfigError> {
     if yaml.len() > MAX_YAML_BYTES {
         return Err(ConfigError::InputTooLarge {
             max_bytes: MAX_YAML_BYTES,
@@ -197,6 +208,11 @@ pub fn validate_str(yaml: &str) -> Result<ValidatedDocument, ConfigError> {
     let value = marked_to_json(&docs[0], "", 0, &mut node_count, &mut spans)?;
 
     validate_against_schema(&value, &spans, &[])?;
+    crate::metrics::validate_spec_json_cardinality(
+        &value,
+        include_phase_timings,
+        max_label_cardinality,
+    )?;
 
     Ok(ValidatedDocument { value, spans })
 }
@@ -826,5 +842,18 @@ scenarios:
             spec.scenarios[0].steps[0].extract["cart_id"].path,
             "$.cart.id"
         );
+    }
+
+    #[test]
+    fn over_cap_label_cardinality_fails_validation() {
+        let err = validate_str_with_options(VALID_SPEC, false, 4)
+            .expect_err("cardinality 6 > cap 4 must fail");
+        assert!(matches!(
+            err,
+            ConfigError::LabelCardinality(crate::metrics::CardinalityError {
+                estimated: 6,
+                max: 4
+            })
+        ));
     }
 }

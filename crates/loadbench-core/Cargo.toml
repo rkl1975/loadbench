@@ -11,7 +11,7 @@ repository.workspace = true
 default = []
 object-store = []
 protocols = ["dep:tokio-tungstenite", "dep:futures-util"]
-telemetry = []
+telemetry = ["dep:prost", "dep:snap", "hyper/server"]
 scripting = ["dep:rhai"]
 
 [dependencies]
@@ -32,6 +32,7 @@ hyper.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
 percent-encoding.workspace = true
+prost = { version = "0.13", optional = true }
 rand.workspace = true
 rhai = { workspace = true, optional = true }
 ring.workspace = true
@@ -41,6 +42,7 @@ saphyr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_json_path.workspace = true
+snap = { version = "1.1", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

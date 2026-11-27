@@ -12,5 +12,7 @@ pub mod protocols;
 pub mod safety;
 #[cfg(feature = "scripting")]
 pub mod scripting;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 pub mod thresholds;
 pub mod transport;

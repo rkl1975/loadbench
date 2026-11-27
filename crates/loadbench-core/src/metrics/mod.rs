@@ -1,0 +1,218 @@
+//! Per-thread sharded metrics, dispatch-time phase stamping, and label cardinality validation.
+
+pub mod histogram;
+
+use serde_json::Value;
+use thiserror::Error;
+
+/// Default maximum allowed `(scenario × step × status_class [× phase])` label cardinality.
+pub const DEFAULT_MAX_LABEL_CARDINALITY: usize = 4_096;
+
+/// Number of HTTP/transport status classes used in label cardinality estimation.
+pub const STATUS_CLASS_COUNT: usize = 6;
+
+/// Phase attribution stamped onto a request/iteration at **dispatch** time.
+///
+/// Stamping at dispatch guarantees that warmup requests (`record_metrics: false`)
+/// finishing after a phase boundary never pollute subsequent measurement phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhaseStamp {
+    pub phase_id: u32,
+    pub record_metrics: bool,
+}
+
+/// Bounded HTTP/transport outcome class for metric labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusClass {
+    Info1xx,
+    Success2xx,
+    Redirect3xx,
+    ClientError4xx,
+    ServerError5xx,
+    TransportError,
+}
+
+impl StatusClass {
+    /// Classify an optional HTTP status code into a bounded status class.
+    #[must_use]
+    pub const fn from_status(status: Option<u16>) -> Self {
+        match status {
+            Some(100..=199) => Self::Info1xx,
+            Some(200..=299) => Self::Success2xx,
+            Some(300..=399) => Self::Redirect3xx,
+            Some(400..=499) => Self::ClientError4xx,
+            Some(500..=599) => Self::ServerError5xx,
+            _ => Self::TransportError,
+        }
+    }
+
+    /// Return the canonical label value for this status class.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info1xx => "1xx",
+            Self::Success2xx => "2xx",
+            Self::Redirect3xx => "3xx",
+            Self::ClientError4xx => "4xx",
+            Self::ServerError5xx => "5xx",
+            Self::TransportError => "error",
+        }
+    }
+}
+
+/// Bounded metric series key (`scenario × step × status_class`, plus optional `phase_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MetricKey {
+    pub scenario: String,
+    pub step: String,
+    pub status_class: StatusClass,
+    /// Populated only when `--phase-timings` is enabled.
+    pub phase_id: Option<u32>,
+}
+
+/// Per-flush counter deltas attributed to a dispatch-time [`PhaseStamp`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CounterDelta {
+    pub http_reqs_total: u64,
+    pub retries_total: u64,
+    pub http_req_failed: u64,
+}
+
+impl CounterDelta {
+    /// Accumulate another delta into `self`.
+    pub fn add_assign(&mut self, other: Self) {
+        self.http_reqs_total = self.http_reqs_total.saturating_add(other.http_reqs_total);
+        self.retries_total = self.retries_total.saturating_add(other.retries_total);
+        self.http_req_failed = self.http_req_failed.saturating_add(other.http_req_failed);
+    }
+}
+
+/// Derive a step's metric label.
+///
+/// Named steps use their explicit non-empty name; unnamed steps derive labels
+/// strictly from `(step_idx, method, raw_template_path)` so dynamic path
+/// parameters never cause label cardinality explosions.
+#[must_use]
+pub fn derive_step_label(
+    explicit_name: Option<&str>,
+    step_idx: usize,
+    method: &str,
+    raw_template_path: &str,
+) -> String {
+    if let Some(name) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    format!(
+        "{step_idx}:{}:{raw_template_path}",
+        method.to_ascii_uppercase()
+    )
+}
+
+/// Error returned when estimated metric label cardinality exceeds the configured cap.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "metric label cardinality {estimated} exceeds maximum allowed cap of {max} \
+     (reduce scenarios/steps or disable --phase-timings)"
+)]
+pub struct CardinalityError {
+    pub estimated: usize,
+    pub max: usize,
+}
+
+/// Estimate total metric label series (`sum(steps_per_scenario) × status_class [× phases]`).
+#[must_use]
+pub fn estimate_label_cardinality(
+    steps_per_scenario: &[usize],
+    phase_count: usize,
+    include_phase_timings: bool,
+) -> usize {
+    let total_steps: usize = steps_per_scenario
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let base = total_steps.saturating_mul(STATUS_CLASS_COUNT);
+    if include_phase_timings {
+        base.saturating_mul(phase_count.max(1))
+    } else {
+        base
+    }
+}
+
+/// Validate that estimated label cardinality is within `max_cardinality`.
+pub fn validate_label_cardinality(
+    steps_per_scenario: &[usize],
+    phase_count: usize,
+    include_phase_timings: bool,
+    max_cardinality: usize,
+) -> Result<usize, CardinalityError> {
+    let estimated =
+        estimate_label_cardinality(steps_per_scenario, phase_count, include_phase_timings);
+    if estimated > max_cardinality {
+        return Err(CardinalityError {
+            estimated,
+            max: max_cardinality,
+        });
+    }
+    Ok(estimated)
+}
+
+/// Validate label cardinality directly from a parsed `loadbench.yaml` JSON value.
+pub fn validate_spec_json_cardinality(
+    spec: &Value,
+    include_phase_timings: bool,
+    max_cardinality: usize,
+) -> Result<usize, CardinalityError> {
+    let steps_per_scenario: Vec<usize> = spec
+        .get("scenarios")
+        .and_then(Value::as_array)
+        .map(|scenarios| {
+            scenarios
+                .iter()
+                .map(|s| s.get("steps").and_then(Value::as_array).map_or(0, Vec::len))
+                .collect()
+        })
+        .unwrap_or_default();
+    let phase_count = spec
+        .get("phases")
+        .and_then(Value::as_array)
+        .map_or(1, Vec::len);
+
+    validate_label_cardinality(
+        &steps_per_scenario,
+        phase_count,
+        include_phase_timings,
+        max_cardinality,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unnamed_step_label_uses_idx_method_and_raw_template_path() {
+        assert_eq!(
+            derive_step_label(None, 0, "get", "/v1/users/{{users.id}}"),
+            "0:GET:/v1/users/{{users.id}}"
+        );
+        assert_eq!(
+            derive_step_label(Some("  "), 2, "post", "/v1/orders/{{order_id}}/pay"),
+            "2:POST:/v1/orders/{{order_id}}/pay"
+        );
+        assert_eq!(
+            derive_step_label(Some("login"), 0, "post", "/v1/auth/login"),
+            "login"
+        );
+    }
+
+    #[test]
+    fn cardinality_cap_accounts_for_scenarios_steps_and_phase_timings() {
+        // 2 scenarios with 3 and 2 steps => 5 * 6 = 30
+        assert_eq!(validate_label_cardinality(&[3, 2], 4, false, 30), Ok(30));
+        // With --phase-timings and 4 phases => 30 * 4 = 120 > 100
+        let err = validate_label_cardinality(&[3, 2], 4, true, 100)
+            .expect_err("over-cap cardinality must fail");
+        assert_eq!(err.estimated, 120);
+        assert_eq!(err.max, 100);
+    }
+}

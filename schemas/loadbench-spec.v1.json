@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loadbench.dev/schemas/v1.json",
+  "title": "loadbench Specification v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "kind", "target", "phases", "scenarios"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "enum": ["1"]
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["http"]
+    },
+    "target": {
+      "$ref": "#/$defs/stringOrEnv"
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "connect": { "$ref": "#/$defs/durationOrEnv" },
+        "tls": { "$ref": "#/$defs/durationOrEnv" },
+        "request": { "$ref": "#/$defs/durationOrEnv" },
+        "graceful_stop": { "$ref": "#/$defs/durationOrEnv" }
+      }
+    },
+    "safety": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_hosts": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "max_rps": { "$ref": "#/$defs/intOrEnv" },
+        "max_in_flight": { "$ref": "#/$defs/intOrEnv" },
+        "abort_on": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["error_rate", "window"],
+          "properties": {
+            "error_rate": { "$ref": "#/$defs/numberOrEnv" },
+            "window": { "$ref": "#/$defs/durationOrEnv" },
+            "min_samples": { "$ref": "#/$defs/intOrEnv" }
+          }
+        }
+      }
+    },
+    "setup": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/step" }
+    },
+    "teardown": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/step" }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["refresh_interval", "step"],
+      "properties": {
+        "refresh_interval": { "$ref": "#/$defs/durationOrEnv" },
+        "step": { "$ref": "#/$defs/step" }
+      }
+    },
+    "feeders": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": { "$ref": "#/$defs/stringOrEnv" },
+          "mode": {
+            "type": "string",
+            "enum": ["shared", "unique", "per_vu", "random", "zipf"]
+          },
+          "on_exhausted": {
+            "type": "string",
+            "enum": ["stop", "error", "wrap"]
+          },
+          "sensitive_columns": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "phases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "executor", "duration"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "executor": {
+            "type": "string",
+            "enum": [
+              "constant-arrival-rate",
+              "ramping-arrival-rate",
+              "constant-vus",
+              "ramping-vus"
+            ]
+          },
+          "rate": { "$ref": "#/$defs/intOrEnv" },
+          "start_rate": { "$ref": "#/$defs/intOrEnv" },
+          "end_rate": { "$ref": "#/$defs/intOrEnv" },
+          "vus": { "$ref": "#/$defs/intOrEnv" },
+          "start_vus": { "$ref": "#/$defs/intOrEnv" },
+          "end_vus": { "$ref": "#/$defs/intOrEnv" },
+          "duration": { "$ref": "#/$defs/durationOrEnv" },
+          "max_in_flight": { "$ref": "#/$defs/intOrEnv" },
+          "record_metrics": { "$ref": "#/$defs/boolOrEnv" }
+        }
+      }
+    },
+    "thresholds": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "steps"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "weight": { "$ref": "#/$defs/intOrEnv" },
+          "on_extract_failure": {
+            "type": "string",
+            "enum": ["abort_iteration", "continue"]
+          },
+          "retry_on": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "statuses": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 100, "maximum": 599 }
+              },
+              "max_retries": { "$ref": "#/$defs/intOrEnv" },
+              "backoff": { "type": "string", "enum": ["exponential", "fixed"] }
+            }
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/$defs/step" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "envPlaceholder": {
+      "type": "string",
+      "pattern": "^\\$\\{[A-Z_][A-Z0-9_]*\\}$"
+    },
+    "stringOrEnv": {
+      "type": "string",
+      "minLength": 1
+    },
+    "durationOrEnv": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[0-9]+(ms|s|m|h)$" },
+        { "$ref": "#/$defs/envPlaceholder" }
+      ]
+    },
+    "intOrEnv": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "$ref": "#/$defs/envPlaceholder" }
+      ]
+    },
+    "numberOrEnv": {
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        { "$ref": "#/$defs/envPlaceholder" }
+      ]
+    },
+    "boolOrEnv": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "$ref": "#/$defs/envPlaceholder" }
+      ]
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "get": { "type": "string", "minLength": 1 },
+        "post": { "type": "string", "minLength": 1 },
+        "put": { "type": "string", "minLength": 1 },
+        "patch": { "type": "string", "minLength": 1 },
+        "delete": { "type": "string", "minLength": 1 },
+        "head": { "type": "string", "minLength": 1 },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "json": {},
+        "body": { "type": "string" },
+        "think_time": { "type": "string", "minLength": 1 },
+        "extract": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "secret": { "type": "boolean" }
+                }
+              }
+            ]
+          }
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+              "jsonpath": { "type": "string", "minLength": 1 },
+              "min_len": { "type": "integer", "minimum": 0 },
+              "max_len": { "type": "integer", "minimum": 0 },
+              "min_matches": { "type": "integer", "minimum": 0 },
+              "max_matches": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

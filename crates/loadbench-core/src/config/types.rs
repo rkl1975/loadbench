@@ -1,0 +1,399 @@
+//! Typed configuration structs for `loadbench.yaml` (v1).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use super::ConfigError;
+use super::lifecycle::{AuthConfig, Setup, Teardown};
+
+/// Top-level `loadbench.yaml` specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spec {
+    pub version: String,
+    pub kind: SpecKind,
+    pub target: String,
+    #[serde(default)]
+    pub timeouts: Timeouts,
+    #[serde(default)]
+    pub safety: SafetyConfig,
+    #[serde(default)]
+    pub setup: Setup,
+    #[serde(default)]
+    pub teardown: Teardown,
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+    #[serde(default)]
+    pub feeders: BTreeMap<String, FeederConfig>,
+    pub phases: Vec<PhaseConfig>,
+    #[serde(default)]
+    pub thresholds: Vec<String>,
+    pub scenarios: Vec<ScenarioConfig>,
+}
+
+/// Supported workload protocol kinds in v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpecKind {
+    Http,
+}
+
+/// Mandatory transport and shutdown timeouts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timeouts {
+    #[serde(default = "default_connect_timeout")]
+    pub connect: String,
+    #[serde(default = "default_tls_timeout")]
+    pub tls: String,
+    #[serde(default = "default_request_timeout")]
+    pub request: String,
+    #[serde(default = "default_graceful_stop_timeout")]
+    pub graceful_stop: String,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: default_connect_timeout(),
+            tls: default_tls_timeout(),
+            request: default_request_timeout(),
+            graceful_stop: default_graceful_stop_timeout(),
+        }
+    }
+}
+
+impl Timeouts {
+    /// Parse `connect` timeout as [`Duration`].
+    pub fn connect_duration(&self) -> Result<Duration, ConfigError> {
+        parse_duration(&self.connect, "/timeouts/connect")
+    }
+
+    /// Parse `tls` timeout as [`Duration`].
+    pub fn tls_duration(&self) -> Result<Duration, ConfigError> {
+        parse_duration(&self.tls, "/timeouts/tls")
+    }
+
+    /// Parse `request` timeout as [`Duration`].
+    pub fn request_duration(&self) -> Result<Duration, ConfigError> {
+        parse_duration(&self.request, "/timeouts/request")
+    }
+
+    /// Parse `graceful_stop` timeout as [`Duration`].
+    pub fn graceful_stop_duration(&self) -> Result<Duration, ConfigError> {
+        parse_duration(&self.graceful_stop, "/timeouts/graceful_stop")
+    }
+}
+
+fn default_connect_timeout() -> String {
+    "5s".to_string()
+}
+
+fn default_tls_timeout() -> String {
+    "5s".to_string()
+}
+
+fn default_request_timeout() -> String {
+    "30s".to_string()
+}
+
+fn default_graceful_stop_timeout() -> String {
+    "10s".to_string()
+}
+
+/// Spec-level safety ceilings and circuit breaker configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SafetyConfig {
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    #[serde(default)]
+    pub max_rps: Option<u64>,
+    #[serde(default)]
+    pub max_in_flight: Option<u64>,
+    #[serde(default)]
+    pub abort_on: Option<AbortOnConfig>,
+}
+
+/// Circuit-breaker threshold that aborts a run with exit code `2`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortOnConfig {
+    pub error_rate: f64,
+    pub window: String,
+    #[serde(default)]
+    pub min_samples: Option<u64>,
+}
+
+/// Test-data feeder configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeederConfig {
+    pub path: String,
+    #[serde(default)]
+    pub mode: FeederMode,
+    #[serde(default)]
+    pub on_exhausted: OnExhausted,
+    #[serde(default)]
+    pub sensitive_columns: Vec<String>,
+}
+
+/// Distribution mode for feeder rows across VUs and iterations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeederMode {
+    #[default]
+    Shared,
+    Unique,
+    PerVu,
+    Random,
+    Zipf,
+}
+
+/// Action taken when a finite feeder runs out of rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnExhausted {
+    #[default]
+    Stop,
+    Error,
+    Wrap,
+}
+
+/// Execution phase configuration (open-loop or closed-loop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseConfig {
+    pub name: String,
+    pub executor: ExecutorKind,
+    #[serde(default)]
+    pub rate: Option<u64>,
+    #[serde(default)]
+    pub start_rate: Option<u64>,
+    #[serde(default)]
+    pub end_rate: Option<u64>,
+    #[serde(default)]
+    pub vus: Option<u64>,
+    #[serde(default)]
+    pub start_vus: Option<u64>,
+    #[serde(default)]
+    pub end_vus: Option<u64>,
+    pub duration: String,
+    #[serde(default)]
+    pub max_in_flight: Option<u64>,
+    #[serde(default = "default_true")]
+    pub record_metrics: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Supported workload executor types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutorKind {
+    ConstantArrivalRate,
+    RampingArrivalRate,
+    ConstantVus,
+    RampingVus,
+}
+
+/// A named sequence of HTTP steps with selection weight and retry policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioConfig {
+    pub name: String,
+    #[serde(default)]
+    pub weight: Option<u64>,
+    #[serde(default)]
+    pub on_extract_failure: ExtractFailurePolicy,
+    #[serde(default)]
+    pub retry_on: Option<RetryConfig>,
+    pub steps: Vec<StepConfig>,
+}
+
+/// Behavior when variable extraction fails in a scenario step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractFailurePolicy {
+    #[default]
+    AbortIteration,
+    Continue,
+}
+
+/// Per-scenario HTTP retry configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryConfig {
+    #[serde(default)]
+    pub statuses: Vec<u16>,
+    #[serde(default)]
+    pub max_retries: Option<u64>,
+    #[serde(default)]
+    pub backoff: BackoffStrategy,
+}
+
+/// Retry backoff strategy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackoffStrategy {
+    #[default]
+    Exponential,
+    Fixed,
+}
+
+/// A single HTTP request step used in `scenarios`, `setup`, `teardown`, and `auth.step`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepConfig {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub get: Option<String>,
+    #[serde(default)]
+    pub post: Option<String>,
+    #[serde(default)]
+    pub put: Option<String>,
+    #[serde(default)]
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub delete: Option<String>,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub json: Option<Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub think_time: Option<String>,
+    #[serde(default)]
+    pub extract: BTreeMap<String, ExtractConfig>,
+    #[serde(default)]
+    pub checks: Vec<CheckConfig>,
+}
+
+impl StepConfig {
+    /// Return the single configured `(METHOD, path_template)` for this step.
+    pub fn http_method_and_path(
+        &self,
+        instance_path: &str,
+    ) -> Result<(&'static str, &str), ConfigError> {
+        let candidates = [
+            ("GET", self.get.as_deref()),
+            ("POST", self.post.as_deref()),
+            ("PUT", self.put.as_deref()),
+            ("PATCH", self.patch.as_deref()),
+            ("DELETE", self.delete.as_deref()),
+            ("HEAD", self.head.as_deref()),
+        ];
+
+        let mut found: Option<(&'static str, &str)> = None;
+        let mut count = 0usize;
+        for (method, value) in candidates {
+            if let Some(path) = value {
+                found = Some((method, path));
+                count += 1;
+            }
+        }
+
+        match (count, found) {
+            (1, Some(pair)) => Ok(pair),
+            (0, _) => Err(ConfigError::SemanticValidation {
+                instance_path: instance_path.to_string(),
+                message: "step must define exactly one HTTP method (get, post, put, patch, delete, or head)".to_string(),
+            }),
+            _ => Err(ConfigError::SemanticValidation {
+                instance_path: instance_path.to_string(),
+                message: "step must define only one HTTP method (found multiple)".to_string(),
+            }),
+        }
+    }
+}
+
+/// Variable extraction specification from a JSON response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtractConfig {
+    pub path: String,
+    pub secret: bool,
+}
+
+impl<'de> Deserialize<'de> for ExtractConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Shorthand(String),
+            Detailed {
+                path: String,
+                #[serde(default)]
+                secret: bool,
+            },
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::Shorthand(path) => Ok(Self {
+                path,
+                secret: false,
+            }),
+            Helper::Detailed { path, secret } => Ok(Self { path, secret }),
+        }
+    }
+}
+
+/// Typed response assertion (HTTP status code and/or RFC 9535 JSONPath check).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckConfig {
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub jsonpath: Option<String>,
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    #[serde(default)]
+    pub max_len: Option<usize>,
+    #[serde(default)]
+    pub min_matches: Option<usize>,
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+}
+
+/// Parse a `loadbench` duration string (`<digits>(ms|s|m|h)`) into a [`Duration`].
+pub fn parse_duration(raw: &str, instance_path: &str) -> Result<Duration, ConfigError> {
+    let (digits, multiplier_ms) = if let Some(v) = raw.strip_suffix("ms") {
+        (v, 1u64)
+    } else if let Some(v) = raw.strip_suffix('s') {
+        (v, 1_000u64)
+    } else if let Some(v) = raw.strip_suffix('m') {
+        (v, 60_000u64)
+    } else if let Some(v) = raw.strip_suffix('h') {
+        (v, 3_600_000u64)
+    } else {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("invalid duration '{raw}'; expected <integer>(ms|s|m|h)"),
+        });
+    };
+
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("invalid duration '{raw}'; expected <integer>(ms|s|m|h)"),
+        });
+    }
+
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("duration '{raw}' overflows 64-bit integer"),
+        })?;
+    let total_ms =
+        count
+            .checked_mul(multiplier_ms)
+            .ok_or_else(|| ConfigError::SemanticValidation {
+                instance_path: instance_path.to_string(),
+                message: format!("duration '{raw}' overflows milliseconds"),
+            })?;
+
+    Ok(Duration::from_millis(total_ms))
+}

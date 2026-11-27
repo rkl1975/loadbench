@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+#[cfg(feature = "cluster")]
+use commands::certs::{CertsArgs, execute_certs};
+#[cfg(feature = "cluster")]
+use commands::cluster::{CoordinatorArgs, WorkerArgs, execute_coordinator, execute_worker};
 use commands::run::{RunArgs, execute_run};
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
@@ -63,6 +67,15 @@ enum Commands {
         /// Run JSON path
         input: String,
     },
+    /// Generate CA, coordinator, and worker mTLS certificates
+    #[cfg(feature = "cluster")]
+    Certs(CertsArgs),
+    /// Run a distributed cluster coordinator
+    #[cfg(feature = "cluster")]
+    Coordinator(CoordinatorArgs),
+    /// Run a distributed cluster worker
+    #[cfg(feature = "cluster")]
+    Worker(WorkerArgs),
 }
 
 fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode {
@@ -184,6 +197,12 @@ fn main() -> ExitCode {
             println!("loadbench report ({input}) — pending implementation");
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "cluster")]
+        Commands::Certs(args) => execute_certs(&args),
+        #[cfg(feature = "cluster")]
+        Commands::Coordinator(args) => execute_coordinator(&args),
+        #[cfg(feature = "cluster")]
+        Commands::Worker(args) => execute_worker(&args),
     }
 }
 
@@ -250,5 +269,27 @@ mod tests {
         assert_eq!(run_init_from_curl(Some("curl"), None), ExitCode::from(3));
 
         let _ = std::fs::remove_file(out_path);
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn cli_worker_plaintext_token_exits_3() {
+        let args = WorkerArgs {
+            connect: "http://127.0.0.1:50051".to_string(),
+            ca: None,
+            cert: None,
+            key: None,
+            token: Some("secret".to_string()),
+            ca_pin: None,
+            worker_id: Some("w1".to_string()),
+            allow_insecure_http: false,
+            policy: None,
+            max_rps: None,
+            max_in_flight: None,
+            allow_hosts: None,
+            allow_loopback: false,
+            allow_private_cidrs: false,
+        };
+        assert_eq!(execute_worker(&args), ExitCode::from(3));
     }
 }

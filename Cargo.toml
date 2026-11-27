@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/loadbench-core",
     "crates/loadbench-report",
+    "crates/loadbench-mcp",
     "crates/loadbench-cli",
 ]
 

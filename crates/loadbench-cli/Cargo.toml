@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-mcp = []
+mcp = ["dep:loadbench-mcp"]
 cluster = []
 object-store = ["loadbench-core/object-store"]
 tui = ["loadbench-report/tui"]
@@ -25,6 +25,7 @@ scripting = ["loadbench-core/scripting"]
 [dependencies]
 clap.workspace = true
 loadbench-core = { path = "../loadbench-core" }
+loadbench-mcp = { path = "../loadbench-mcp", optional = true }
 loadbench-report = { path = "../loadbench-report" }
 serde_json.workspace = true
 tokio.workspace = true

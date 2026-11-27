@@ -7,6 +7,7 @@ yanked = "warn"
 
 [licenses]
 version = 2
+private = { ignore = true }
 allow = [
     "MIT",
     "Apache-2.0",
@@ -19,31 +20,16 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "Unicode-DFS-2016",
-    "LicenseRef-Proprietary",
 ]
 
 [[licenses.exceptions]]
 allow = ["OpenSSL"]
 crate = "ring"
 
-[[licenses.clarify]]
-crate = "loadbench-cli"
-expression = "LicenseRef-Proprietary"
-license-files = [{ path = "../../LICENSE", hash = 0x46f85853 }]
-
-[[licenses.clarify]]
-crate = "loadbench-core"
-expression = "LicenseRef-Proprietary"
-license-files = [{ path = "../../LICENSE", hash = 0x46f85853 }]
-
-[[licenses.clarify]]
-crate = "loadbench-report"
-expression = "LicenseRef-Proprietary"
-license-files = [{ path = "../../LICENSE", hash = 0x46f85853 }]
-
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { name = "openssl-sys" },
     { name = "aws-lc-sys" },

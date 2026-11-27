@@ -115,6 +115,8 @@ name = "loadbench-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "loadbench-core",
+ "loadbench-report",
 ]
 
 [[package]]

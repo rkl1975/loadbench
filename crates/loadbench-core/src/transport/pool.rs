@@ -929,7 +929,7 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, TransportError> {
+pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, TransportError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -978,7 +978,7 @@ fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, TransportError
 
 /// Minimal `hyper::rt::Executor` backed by `tokio::spawn`.
 #[derive(Debug, Clone, Copy, Default)]
-struct TokioExecutor;
+pub(crate) struct TokioExecutor;
 
 impl<F> Executor<F> for TokioExecutor
 where
@@ -991,12 +991,12 @@ where
 }
 
 /// Minimal `hyper::rt::{Read, Write}` adapter over `tokio::io::{AsyncRead, AsyncWrite}`.
-struct TokioIo<T> {
+pub(crate) struct TokioIo<T> {
     inner: T,
 }
 
 impl<T> TokioIo<T> {
-    fn new(inner: T) -> Self {
+    pub(crate) fn new(inner: T) -> Self {
         Self { inner }
     }
 }

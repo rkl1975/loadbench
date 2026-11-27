@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = []
 object-store = []
-protocols = []
+protocols = ["dep:tokio-tungstenite", "dep:futures-util"]
 telemetry = []
 scripting = []
 
@@ -22,6 +22,7 @@ cookie_store.workspace = true
 csv.workspace = true
 fake.workspace = true
 flate2.workspace = true
+futures-util = { workspace = true, optional = true }
 governor.workspace = true
 hdrhistogram.workspace = true
 hickory-resolver.workspace = true
@@ -41,6 +42,7 @@ serde_json_path.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true

@@ -1,0 +1,335 @@
+//! Protocol extensions behind the `protocols` Cargo feature:
+//! WebSockets (`ws`) via `tokio-tungstenite` and zero-copy General SSE (`sse`) over `hyper`,
+//! both routed through `loadbench-core`'s SSRF-pinned connector and `EffectivePolicy`.
+
+pub mod sse;
+pub mod ws;
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use http::Uri;
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+use crate::metrics::histogram::HistogramError;
+use crate::safety::{EffectivePolicy, MaxRpsLimiter, PolicyThrottled, SsrfError, SsrfPolicy};
+use crate::transport::pool::build_client_config;
+use crate::transport::{
+    DnsError, HandshakeTimings, SharedDnsResolver, TimeoutPhase, TlsOptions, TransportError,
+    TransportTimeouts, install_rustls_ring_provider,
+};
+
+pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
+pub use ws::{WsConfig, WsConnection, WsRunSummary, run_ws_scenario};
+
+/// Errors produced by `protocols` WebSocket and SSE clients.
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("invalid URI '{0}': missing scheme or authority")]
+    InvalidUri(String),
+    #[error("unsupported URI scheme '{0}'")]
+    UnsupportedScheme(String),
+    #[error("SSRF policy violation: {0}")]
+    Ssrf(#[from] SsrfError),
+    #[error("DNS error: {0}")]
+    Dns(#[from] DnsError),
+    #[error("transport error: {0}")]
+    Transport(#[from] TransportError),
+    #[error("operator policy throttled: {0}")]
+    PolicyThrottled(#[from] PolicyThrottled),
+    #[error("operator policy max_in_flight ceiling ({max}) reached")]
+    MaxInFlightExceeded { max: u64 },
+    #[error("error=timeout phase={phase} elapsed_ms={}", elapsed.as_millis())]
+    Timeout {
+        phase: TimeoutPhase,
+        elapsed: Duration,
+    },
+    #[error("WebSocket error: {0}")]
+    WebSocket(String),
+    #[error("HTTP error: {0}")]
+    Http(String),
+    #[error("SSE framing error: {0}")]
+    Sse(String),
+    #[error("histogram error: {0}")]
+    Histogram(#[from] HistogramError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Convert an [`EffectivePolicy`] (`operator_policy ∩ spec`) into an [`SsrfPolicy`].
+#[must_use]
+pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: policy.allow_hosts.clone(),
+        allow_loopback: if policy.cidrs.allow_loopback {
+            Some(policy.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: policy.cidrs.allow_private_cidrs,
+        allow_metadata: policy.cidrs.allow_metadata,
+        respect_proxy_env: policy.cidrs.allow_proxy_env,
+        max_redirects: 10,
+    }
+}
+
+/// Either a plain TCP stream or a `tokio-rustls` TLS stream over a pinned IP.
+pub enum PinnedStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for PinnedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PinnedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Result of a successful SSRF-validated, IP-pinned dial.
+pub struct PinnedDial {
+    pub stream: PinnedStream,
+    pub pinned_addr: SocketAddr,
+    pub negotiated_h2: bool,
+    pub handshake: HandshakeTimings,
+    pub _in_flight_permit: Option<OwnedSemaphorePermit>,
+}
+
+/// SSRF-pinned connector enforcing [`EffectivePolicy`] (`operator_policy ∩ spec`)
+/// for WebSocket and SSE dials.
+pub struct ProtocolConnector {
+    dns: SharedDnsResolver,
+    ssrf: SsrfPolicy,
+    limiter: MaxRpsLimiter,
+    max_in_flight: Option<(u64, Arc<Semaphore>)>,
+    timeouts: TransportTimeouts,
+    tls_config: Arc<ClientConfig>,
+}
+
+impl ProtocolConnector {
+    /// Construct a connector from an [`EffectivePolicy`], enforcing its host allowlist,
+    /// CIDR permissions, `max_rps` ceiling, and `max_in_flight` cap.
+    pub fn new(
+        dns: SharedDnsResolver,
+        policy: &EffectivePolicy,
+        timeouts: TransportTimeouts,
+        tls: &TlsOptions,
+    ) -> Result<Self, ProtocolError> {
+        install_rustls_ring_provider();
+        let tls_config = Arc::new(build_client_config(tls)?);
+        let max_in_flight = policy.max_in_flight.map(|max| {
+            let permits = usize::try_from(max).unwrap_or(usize::MAX);
+            (max, Arc::new(Semaphore::new(permits)))
+        });
+        Ok(Self {
+            dns,
+            ssrf: ssrf_policy_from_effective(policy),
+            limiter: policy.limiter(),
+            max_in_flight,
+            timeouts,
+            tls_config,
+        })
+    }
+
+    /// Construct a connector directly from an [`SsrfPolicy`] without rate/concurrency ceilings.
+    pub fn with_ssrf_policy(
+        dns: SharedDnsResolver,
+        ssrf: SsrfPolicy,
+        timeouts: TransportTimeouts,
+        tls: &TlsOptions,
+    ) -> Result<Self, ProtocolError> {
+        install_rustls_ring_provider();
+        let tls_config = Arc::new(build_client_config(tls)?);
+        Ok(Self {
+            dns,
+            ssrf,
+            limiter: MaxRpsLimiter::new(None),
+            max_in_flight: None,
+            timeouts,
+            tls_config,
+        })
+    }
+
+    /// Access the non-blocking `max_rps` limiter attached to this connector.
+    #[must_use]
+    pub const fn limiter(&self) -> &MaxRpsLimiter {
+        &self.limiter
+    }
+
+    /// Access the [`SsrfPolicy`] enforced by this connector.
+    #[must_use]
+    pub const fn ssrf_policy(&self) -> &SsrfPolicy {
+        &self.ssrf
+    }
+
+    /// Access the configured [`TransportTimeouts`].
+    #[must_use]
+    pub const fn timeouts(&self) -> TransportTimeouts {
+        self.timeouts
+    }
+
+    /// Dial `uri` through the SSRF-pinned connector:
+    /// 1. Enforce `max_rps` (when `enforce_rps` is `true`) and `max_in_flight`.
+    /// 2. Validate URI scheme against `allowed_schemes` (`(plain_scheme, tls_scheme)`).
+    /// 3. Pre-DNS `allow_hosts` and IP-literal CIDR validation.
+    /// 4. Resolve DNS via `SharedDnsResolver` and validate the resolved IP via `SsrfPolicy::validate_target`.
+    /// 5. Connect `TcpStream` directly to the pinned canonical `SocketAddr` and perform optional TLS.
+    pub async fn dial_pinned(
+        &self,
+        uri: &Uri,
+        allowed_schemes: (&str, &str),
+        vu_id: u64,
+        enforce_rps: bool,
+    ) -> Result<PinnedDial, ProtocolError> {
+        if enforce_rps {
+            self.limiter.check()?;
+        }
+
+        let permit = match &self.max_in_flight {
+            Some((max, sem)) => Some(
+                Arc::clone(sem)
+                    .try_acquire_owned()
+                    .map_err(|_| ProtocolError::MaxInFlightExceeded { max: *max })?,
+            ),
+            None => None,
+        };
+
+        let scheme = uri
+            .scheme_str()
+            .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+        let use_tls = if scheme.eq_ignore_ascii_case(allowed_schemes.0) {
+            false
+        } else if scheme.eq_ignore_ascii_case(allowed_schemes.1) {
+            true
+        } else {
+            return Err(ProtocolError::UnsupportedScheme(scheme.to_owned()));
+        };
+
+        let _authority = uri
+            .authority()
+            .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+        let host = uri
+            .host()
+            .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+        let port = uri.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
+
+        // Pre-DNS host & IP-literal validation.
+        self.ssrf.validate_host(host)?;
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            self.ssrf.validate_ip(ip, port)?;
+        }
+
+        // Resolve DNS and pin the canonicalized IP before dialing.
+        let resolved = self.dns.resolve(stripped, vu_id).await?;
+        let pinned_addr = self.ssrf.validate_target(host, port, resolved.ip)?;
+
+        let tcp_start = Instant::now();
+        let tcp_stream =
+            tokio::time::timeout(self.timeouts.connect, TcpStream::connect(pinned_addr))
+                .await
+                .map_err(|_| ProtocolError::Timeout {
+                    phase: TimeoutPhase::Connect,
+                    elapsed: tcp_start.elapsed().min(self.timeouts.connect),
+                })?
+                .map_err(|source| TransportError::Connect {
+                    addr: pinned_addr,
+                    source,
+                })?;
+        let tcp_duration = tcp_start.elapsed();
+
+        if !use_tls {
+            return Ok(PinnedDial {
+                stream: PinnedStream::Plain(tcp_stream),
+                pinned_addr,
+                negotiated_h2: false,
+                handshake: HandshakeTimings {
+                    dns: Some(resolved.duration),
+                    tcp: Some(tcp_duration),
+                    tls: None,
+                },
+                _in_flight_permit: permit,
+            });
+        }
+
+        let tls_start = Instant::now();
+        let server_name = ServerName::try_from(stripped.to_owned()).map_err(|e| {
+            TransportError::TlsHandshake {
+                host: host.to_owned(),
+                reason: e.to_string(),
+            }
+        })?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let tls_stream = tokio::time::timeout(
+            self.timeouts.tls,
+            connector.connect(server_name, tcp_stream),
+        )
+        .await
+        .map_err(|_| ProtocolError::Timeout {
+            phase: TimeoutPhase::Tls,
+            elapsed: tls_start.elapsed().min(self.timeouts.tls),
+        })?
+        .map_err(|e| TransportError::TlsHandshake {
+            host: host.to_owned(),
+            reason: e.to_string(),
+        })?;
+        let tls_duration = tls_start.elapsed();
+        let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+
+        Ok(PinnedDial {
+            stream: PinnedStream::Tls(Box::new(tls_stream)),
+            pinned_addr,
+            negotiated_h2,
+            handshake: HandshakeTimings {
+                dns: Some(resolved.duration),
+                tcp: Some(tcp_duration),
+                tls: Some(tls_duration),
+            },
+            _in_flight_permit: permit,
+        })
+    }
+}

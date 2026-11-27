@@ -1,8 +1,44 @@
-//! Report formatters (JSON, NDJSON, JUnit XML, Markdown PR summary, and offline HTML).
+//! Report formatters (versioned JSON, NDJSON time-series, JUnit XML, Markdown PR summary)
+//! and baseline diffing with `min_samples`, environment fingerprint comparison, bootstrap
+//! confidence intervals, and generator-health warnings.
+
+use thiserror::Error;
 
 pub const CRATE_NAME: &str = "loadbench-report";
 
-pub mod json {}
-pub mod ndjson {}
-pub mod junit {}
-pub mod markdown {}
+/// Current supported `RunReport` JSON schema version.
+pub const SCHEMA_VERSION: &str = "1.0";
+
+pub mod diff;
+pub mod json;
+pub mod junit;
+pub mod markdown;
+pub mod ndjson;
+
+pub use diff::{
+    BootstrapCi, DEFAULT_BOOTSTRAP_CONFIDENCE, DEFAULT_BOOTSTRAP_ITERATIONS, DEFAULT_MIN_SAMPLES,
+    DiffOptions, DiffReport, DiffThreshold, DiffThresholdResult, EnvMismatch, MetricComparison,
+    ThresholdOp, diff_reports, parse_diff_threshold,
+};
+pub use json::{
+    EnvironmentFingerprint, ErrorSample, GeneratorHealth, LatencyStats, MetricSummary,
+    RepeatRunSample, RunReport, RunSummary, ThresholdOutcome, TimeSeriesBucket,
+};
+pub use junit::{diff_to_junit_xml, report_to_junit_xml};
+pub use markdown::{render_diff_summary, render_run_summary};
+pub use ndjson::{NdjsonWriter, write_ndjson_buckets};
+
+/// Errors produced while serializing, parsing, or diffing loadbench reports.
+#[derive(Debug, Error)]
+pub enum ReportError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization/deserialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported report schema_version '{0}' (expected '{SCHEMA_VERSION}')")]
+    UnsupportedSchemaVersion(String),
+    #[error("invalid diff threshold expression '{0}'")]
+    InvalidThreshold(String),
+    #[error("metric '{0}' not found in report")]
+    MissingMetric(String),
+}

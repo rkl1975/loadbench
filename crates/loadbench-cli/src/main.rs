@@ -5,6 +5,8 @@ use clap::{Parser, Subcommand};
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
 
+mod commands;
+
 #[derive(Parser)]
 #[command(
     name = "loadbench",
@@ -35,10 +37,20 @@ enum Commands {
     },
     /// Compare a run JSON report against a baseline
     Diff {
-        /// Current run JSON path
-        current: String,
         /// Baseline run JSON path
-        baseline: String,
+        #[arg(long, value_name = "PATH")]
+        baseline: PathBuf,
+        /// Current run JSON path
+        current: PathBuf,
+        /// Regression threshold expression (e.g. "baseline_diff{metric:http_req_duration,quantile:p95} < +15%")
+        #[arg(short = 't', long = "threshold")]
+        thresholds: Vec<String>,
+        /// Minimum sample count required before evaluating regression thresholds
+        #[arg(long, default_value_t = 100)]
+        min_samples: u64,
+        /// Output format (markdown, json, junit)
+        #[arg(long, default_value = "markdown")]
+        format: String,
     },
     /// Scaffold a loadbench.yaml from cURL (v0.1) or HAR (v0.2)
     Init {
@@ -164,10 +176,13 @@ fn main() -> ExitCode {
             spec,
             allow_unresolved_env,
         } => run_validate(&spec, allow_unresolved_env),
-        Commands::Diff { current, baseline } => {
-            println!("loadbench diff ({current} vs {baseline}) — pending implementation");
-            ExitCode::SUCCESS
-        }
+        Commands::Diff {
+            baseline,
+            current,
+            thresholds,
+            min_samples,
+            format,
+        } => commands::diff::run_diff(&baseline, &current, thresholds, min_samples, &format),
         Commands::Init { from_curl, output } => {
             run_init_from_curl(from_curl.as_deref(), output.as_deref())
         }

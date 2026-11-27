@@ -363,6 +363,11 @@ impl HistogramAggregator {
         self.by_key.get(key)
     }
 
+    /// Iterate over all per-label `Histogram<u64>` entries.
+    pub fn iter_by_key(&self) -> impl Iterator<Item = (&MetricKey, &Histogram<u64>)> {
+        self.by_key.iter()
+    }
+
     /// Total clamped/overflowed samples for `record_metrics: true` requests.
     #[must_use]
     pub const fn overflow_count(&self) -> u64 {

@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 default = []
 mcp = ["dep:loadbench-mcp"]
-cluster = []
+cluster = ["dep:loadbench-cluster"]
 object-store = ["loadbench-core/object-store"]
 tui = ["loadbench-report/tui"]
 dashboard = ["loadbench-report/dashboard"]
@@ -24,6 +24,7 @@ scripting = ["loadbench-core/scripting"]
 
 [dependencies]
 clap.workspace = true
+loadbench-cluster = { path = "../loadbench-cluster", optional = true }
 loadbench-core = { path = "../loadbench-core" }
 loadbench-mcp = { path = "../loadbench-mcp", optional = true }
 loadbench-report = { path = "../loadbench-report" }

@@ -1209,6 +1209,13 @@ dependencies = [
 [[package]]
 name = "loadbench-report"
 version = "0.1.0"
+dependencies = [
+ "loadbench-core",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "lock_api"

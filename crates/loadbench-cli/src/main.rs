@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use loadbench_core::config::{self, ConfigError};
+use loadbench_core::importers::curl;
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +42,9 @@ enum Commands {
         /// Generate starter config from a cURL command
         #[arg(long)]
         from_curl: Option<String>,
+        /// Output file path (prints to stdout when omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Render reports from a saved run JSON file
     Report {
@@ -78,6 +82,50 @@ fn run_validate(path: &std::path::Path) -> ExitCode {
     }
 }
 
+fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>) -> ExitCode {
+    let Some(cmd) = from_curl else {
+        eprintln!(
+            "error: specify --from-curl <COMMAND> (e.g. loadbench init --from-curl 'curl https://example.com')"
+        );
+        return ExitCode::from(3);
+    };
+
+    let result = match curl::import_curl(cmd) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(3);
+        }
+    };
+
+    if let Err(err) = config::validate_str(&result.yaml) {
+        eprintln!("error: generated config failed schema validation: {err}");
+        return ExitCode::from(3);
+    }
+
+    if !result.required_env_vars.is_empty() {
+        eprintln!(
+            "warning: extracted secrets into placeholders; set required environment variables before running: {}",
+            result.required_env_vars.join(", ")
+        );
+    }
+
+    match output {
+        Some(path) => {
+            if let Err(err) = std::fs::write(path, &result.yaml) {
+                eprintln!("error: failed to write '{}': {err}", path.display());
+                return ExitCode::from(3);
+            }
+            println!("wrote: {}", path.display());
+        }
+        None => {
+            print!("{}", result.yaml);
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let _ = (loadbench_core::CRATE_NAME, loadbench_report::CRATE_NAME);
     let cli = Cli::parse();
@@ -91,9 +139,8 @@ fn main() -> ExitCode {
             println!("loadbench diff ({current} vs {baseline}) — pending implementation");
             ExitCode::SUCCESS
         }
-        Commands::Init { from_curl } => {
-            println!("loadbench init ({from_curl:?}) — pending implementation");
-            ExitCode::SUCCESS
+        Commands::Init { from_curl, output } => {
+            run_init_from_curl(from_curl.as_deref(), output.as_deref())
         }
         Commands::Report { input } => {
             println!("loadbench report ({input}) — pending implementation");
@@ -128,5 +175,30 @@ mod tests {
 
         let _ = std::fs::remove_file(valid_path);
         let _ = std::fs::remove_file(invalid_path);
+    }
+
+    #[test]
+    fn cli_init_from_curl_writes_valid_schema_file() {
+        let dir = std::env::temp_dir();
+        let out_path = dir.join("loadbench_test_from_curl.yaml");
+        let cmd = r#"curl -H "Authorization: Bearer tok_123" -H "Cookie: sid=abc" "https://api.example.com/v1/items?api_key=xyz""#;
+
+        assert_eq!(
+            run_init_from_curl(Some(cmd), Some(&out_path)),
+            ExitCode::SUCCESS
+        );
+        let content = std::fs::read_to_string(&out_path).unwrap();
+        assert!(content.contains("${AUTH_TOKEN}"));
+        assert!(content.contains("${COOKIE}"));
+        assert!(content.contains("${API_KEY}"));
+        assert!(!content.contains("tok_123"));
+        assert!(!content.contains("sid=abc"));
+        assert!(!content.contains("xyz"));
+        assert_eq!(run_validate(&out_path), ExitCode::SUCCESS);
+
+        assert_eq!(run_init_from_curl(None, None), ExitCode::from(3));
+        assert_eq!(run_init_from_curl(Some("curl"), None), ExitCode::from(3));
+
+        let _ = std::fs::remove_file(out_path);
     }
 }

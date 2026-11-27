@@ -15,8 +15,24 @@ telemetry = []
 scripting = []
 
 [dependencies]
+bytes.workspace = true
+cookie_store.workspace = true
+hickory-resolver.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 jsonschema.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 saphyr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+rcgen.workspace = true

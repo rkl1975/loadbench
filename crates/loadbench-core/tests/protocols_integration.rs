@@ -1,0 +1,555 @@
+#![cfg(feature = "protocols")]
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http::header::ACCEPT_ENCODING;
+use http::{Response, StatusCode, Uri};
+use http_body_util::StreamBody;
+use hyper::body::Frame;
+use loadbench_core::config::SafetyConfig;
+use loadbench_core::protocols::{
+    ProtocolConnector, ProtocolError, SseConfig, SseFramer, WsConfig, WsConnection, run_sse_stream,
+    run_ws_scenario,
+};
+use loadbench_core::safety::{
+    CidrPermissions, OperatorPolicy, SsrfBlockReason, SsrfError, SsrfPolicy,
+};
+use loadbench_core::transport::{
+    DnsMode, DnsResolver, TlsOptions, TransportTimeouts, install_rustls_ring_provider,
+};
+use rcgen::{CertificateParams, KeyPair};
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::Message;
+
+struct TestHyperIo<T>(T);
+
+impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TestHyperIo<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        let n = unsafe {
+            let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
+            match std::pin::Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
+                std::task::Poll::Ready(Ok(())) => tbuf.filled().len(),
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        };
+        unsafe {
+            buf.advance(n);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for TestHyperIo<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+async fn spawn_ws_echo_server() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_clone = Arc::clone(&conn_count);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let counter = Arc::clone(&conn_count_clone);
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                while let Some(Ok(msg)) = ws.next().await {
+                    match msg {
+                        Message::Text(_) | Message::Binary(_) => {
+                            if ws.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Ping(p) => {
+                            if ws.send(Message::Pong(p)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Close(_) => {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, conn_count, handle)
+}
+
+#[tokio::test]
+async fn ws_scaling_keepalive_and_frame_rtt_histograms() {
+    let (addr, conn_count, server) = spawn_ws_echo_server().await;
+
+    let mut records = HashMap::new();
+    records.insert(
+        "ws.loadbench.test".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, records));
+
+    let op_policy = OperatorPolicy {
+        allow_hosts: Some(vec!["ws.loadbench.test".to_owned()]),
+        max_rps: Some(100),
+        max_in_flight: Some(16),
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![addr.port()],
+            allow_private_cidrs: false,
+            allow_metadata: false,
+            allow_proxy_env: false,
+        },
+    };
+    let effective = op_policy.intersect(&SafetyConfig::default());
+    let connector = ProtocolConnector::new(
+        dns,
+        &effective,
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+
+    let uri: Uri = format!("ws://ws.loadbench.test:{}/chat", addr.port())
+        .parse()
+        .unwrap();
+    let mut cfg = WsConfig::new(uri);
+    cfg.connections = 4;
+    cfg.frames_per_connection = 5;
+    cfg.ping_interval = Some(Duration::from_millis(15));
+    cfg.send_interval = Some(Duration::from_millis(10));
+
+    let summary = run_ws_scenario(&connector, &cfg).await.unwrap();
+    assert_eq!(summary.connections_established, 4);
+    assert_eq!(summary.connections_failed, 0);
+    assert_eq!(summary.frames_sent, 20);
+    assert_eq!(summary.frames_received, 20);
+    assert!(summary.pings_sent >= 4, "expected keepalive pings to fire");
+    assert!(
+        summary.pongs_received >= 4,
+        "expected keepalive pongs to be received"
+    );
+    assert_eq!(summary.frame_rtt_u64.len(), 20);
+    assert_eq!(summary.aggregator.run_total().len(), 20);
+    assert!(summary.ping_rtt_u64.len() >= 4);
+    assert_eq!(conn_count.load(Ordering::SeqCst), 4);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn wss_tls_pinning_works_with_rustls_ring() {
+    install_rustls_ring_provider();
+    let key = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["wss.loadbench.test".to_owned()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let cert_pem = cert.pem().into_bytes();
+    let key_pem = key.serialize_pem().into_bytes();
+
+    let server_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .map(|c| c.unwrap())
+        .collect();
+    let server_key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+    let server_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(server_certs, server_key)
+            .unwrap(),
+    );
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await
+            && let Ok(tls) = acceptor.accept(tcp).await
+            && let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await
+        {
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && ws.send(msg).await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut records = HashMap::new();
+    records.insert(
+        "wss.loadbench.test".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, records));
+    let ssrf = SsrfPolicy {
+        allow_hosts: vec!["wss.loadbench.test".to_owned()],
+        allow_loopback: Some(vec![addr.port()]),
+        ..Default::default()
+    };
+    let tls_opts = TlsOptions {
+        custom_ca_pem: Some(cert_pem),
+        ..Default::default()
+    };
+    let connector =
+        ProtocolConnector::with_ssrf_policy(dns, ssrf, TransportTimeouts::default(), &tls_opts)
+            .unwrap();
+
+    let uri: Uri = format!("wss://wss.loadbench.test:{}/stream", addr.port())
+        .parse()
+        .unwrap();
+    let (mut conn, handshake) = WsConnection::connect(&connector, &uri, &Default::default(), 0)
+        .await
+        .unwrap();
+    assert!(handshake.tls.is_some());
+
+    conn.send_text("hello-wss").await.unwrap();
+    let msg = conn.recv_frame().await.unwrap().unwrap();
+    assert_eq!(msg.into_text().unwrap().as_str(), "hello-wss");
+    assert_eq!(conn.frame_rtt_shard().len(), 1);
+
+    let _ = conn.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn sse_framer_records_ttfe_inter_event_throughput_and_identity_encoding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_identity = Arc::new(AtomicUsize::new(0));
+    let saw_identity_clone = Arc::clone(&saw_identity);
+
+    let server = tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            let saw_id = Arc::clone(&saw_identity_clone);
+            let svc =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let saw_id = Arc::clone(&saw_id);
+                    async move {
+                        if req
+                            .headers()
+                            .get(ACCEPT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("identity")
+                        {
+                            saw_id.fetch_add(1, Ordering::SeqCst);
+                        }
+
+                        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            // Event 1 + partial Event 2 split across poll_frame boundaries
+                            let _ = tx
+                                .send(Ok(Frame::data(Bytes::from_static(
+                                    b": heartbeat\nid: 1\nevent: token\ndata: hel",
+                                ))))
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                            let _ = tx
+                                .send(Ok(Frame::data(Bytes::from_static(
+                                    b"lo\n\nid: 2\ndata: line1\ndata: line2\n\n",
+                                ))))
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                            let _ = tx
+                                .send(Ok(Frame::data(Bytes::from_static(
+                                    b"id: 3\nretry: 2500\ndata: done\n\n",
+                                ))))
+                                .await;
+                        });
+
+                        let stream = tokio_stream_wrapper(rx);
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(StreamBody::new(stream))
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TestHyperIo(tcp), svc)
+                .await;
+        }
+    });
+
+    let mut records = HashMap::new();
+    records.insert(
+        "sse.loadbench.test".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, records));
+    let ssrf = SsrfPolicy {
+        allow_hosts: vec!["sse.loadbench.test".to_owned()],
+        allow_loopback: Some(vec![addr.port()]),
+        ..Default::default()
+    };
+    let connector = ProtocolConnector::with_ssrf_policy(
+        dns,
+        ssrf,
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+
+    let uri: Uri = format!("http://sse.loadbench.test:{}/events", addr.port())
+        .parse()
+        .unwrap();
+    let cfg = SseConfig::new(uri);
+    let summary = run_sse_stream(&connector, &cfg, 0).await.unwrap();
+
+    assert_eq!(saw_identity.load(Ordering::SeqCst), 1);
+    assert_eq!(summary.status, StatusCode::OK);
+    assert!(summary.completed_cleanly);
+    assert_eq!(summary.events_total, 3);
+    assert!(summary.ttfe.unwrap() >= Duration::from_millis(10));
+    assert!(summary.events_per_sec > 0.0);
+    assert_eq!(summary.last_event_id, Some(Bytes::from_static(b"3")));
+
+    assert_eq!(summary.ttfe_shard.len(), 1);
+    assert_eq!(summary.ttfe_u64.len(), 1);
+    assert_eq!(summary.inter_event_shard.len(), 2);
+    assert_eq!(summary.inter_event_u64.len(), 2);
+    assert_eq!(summary.aggregator.run_total().len(), 3);
+
+    assert_eq!(
+        summary.events[0].event.as_deref(),
+        Some(b"token".as_slice())
+    );
+    assert_eq!(summary.events[0].data, Bytes::from_static(b"hello"));
+    assert_eq!(summary.events[1].data, Bytes::from_static(b"line1\nline2"));
+    assert_eq!(summary.events[2].retry_ms, Some(2500));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ssrf_denies_metadata_and_loopback_without_allowlist_before_dialing() {
+    let (addr, conn_count, server) = spawn_ws_echo_server().await;
+
+    let mut records = HashMap::new();
+    records.insert(
+        "rebind.example.test".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, records));
+
+    // Default EffectivePolicy denies loopback, private CIDRs, and metadata.
+    let connector = ProtocolConnector::with_ssrf_policy(
+        dns,
+        SsrfPolicy::default(),
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+
+    // 1. Metadata IP literal on WS
+    let meta_ws: Uri = "ws://169.254.169.254/latest/meta-data".parse().unwrap();
+    let err = WsConnection::connect(&connector, &meta_ws, &Default::default(), 0)
+        .await
+        .err()
+        .expect("metadata IP must be denied");
+    assert!(matches!(
+        err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::MetadataLinkLocal,
+            ..
+        })
+    ));
+
+    // 2. Loopback IP literal on WS without allowlist
+    let loopback_ws: Uri = format!("ws://127.0.0.1:{}/ws", addr.port())
+        .parse()
+        .unwrap();
+    let err = WsConnection::connect(&connector, &loopback_ws, &Default::default(), 0)
+        .await
+        .err()
+        .expect("loopback without allowlist must be denied");
+    assert!(matches!(
+        err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::Loopback,
+            ..
+        })
+    ));
+
+    // 3. Hostname resolving to 127.0.0.1 via DNS
+    let rebind_ws: Uri = format!("ws://rebind.example.test:{}/ws", addr.port())
+        .parse()
+        .unwrap();
+    let err = WsConnection::connect(&connector, &rebind_ws, &Default::default(), 0)
+        .await
+        .err()
+        .expect("DNS resolving to loopback must be denied");
+    assert!(matches!(
+        err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::Loopback,
+            ..
+        })
+    ));
+
+    // 4. Metadata & loopback on SSE
+    let meta_sse: Uri = "http://169.254.169.254/events".parse().unwrap();
+    let err = run_sse_stream(&connector, &SseConfig::new(meta_sse), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::MetadataLinkLocal,
+            ..
+        })
+    ));
+
+    let loopback_sse: Uri = format!("http://127.0.0.1:{}/events", addr.port())
+        .parse()
+        .unwrap();
+    let err = run_sse_stream(&connector, &SseConfig::new(loopback_sse), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::Loopback,
+            ..
+        })
+    ));
+
+    // Mock server must never have received a single connection.
+    assert_eq!(conn_count.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn operator_policy_enforces_allow_hosts_and_max_rps_for_protocols() {
+    let (addr, _conn_count, server) = spawn_ws_echo_server().await;
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::new(),
+    ));
+    let op_policy = OperatorPolicy {
+        allow_hosts: Some(vec!["allowed.example.test".to_owned()]),
+        max_rps: Some(1),
+        max_in_flight: Some(4),
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![addr.port()],
+            ..Default::default()
+        },
+    };
+    let effective = op_policy.intersect(&SafetyConfig::default());
+    let connector = ProtocolConnector::new(
+        dns,
+        &effective,
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+
+    // Disallowed host rejected before dialing
+    let disallowed: Uri = format!("ws://127.0.0.1:{}/ws", addr.port())
+        .parse()
+        .unwrap();
+    let err = WsConnection::connect(&connector, &disallowed, &Default::default(), 0)
+        .await
+        .err()
+        .expect("unlisted host must be denied");
+    assert!(matches!(
+        err,
+        ProtocolError::Ssrf(SsrfError::HostNotAllowed { .. })
+    ));
+
+    // max_rps=1 permits 1st dial attempt and sheds 2nd immediately
+    let allowed: Uri = "http://allowed.example.test/events".parse().unwrap();
+    let _ = connector
+        .dial_pinned(&allowed, ("http", "https"), 0, true)
+        .await;
+    let second = connector
+        .dial_pinned(&allowed, ("http", "https"), 0, true)
+        .await;
+    assert!(matches!(second, Err(ProtocolError::PolicyThrottled(_))));
+
+    server.abort();
+}
+
+#[test]
+fn sse_framer_zero_copy_handles_crlf_and_comments() {
+    let mut framer = SseFramer::new();
+    let t0 = std::time::Instant::now();
+    let events = framer.push_chunk(
+        Bytes::from_static(b": comment\r\nevent: update\r\ndata: {\"ok\":true}\r\n\r\n"),
+        t0,
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.as_deref(), Some(b"update".as_slice()));
+    assert_eq!(events[0].data, Bytes::from_static(b"{\"ok\":true}"));
+    assert_eq!(events[0].arrival, t0);
+}
+
+fn tokio_stream_wrapper<T: Send + 'static>(
+    mut rx: mpsc::Receiver<T>,
+) -> impl futures_util::Stream<Item = T> + Send + 'static {
+    async_stream_poll(move |cx| rx.poll_recv(cx))
+}
+
+fn async_stream_poll<T, F>(f: F) -> impl futures_util::Stream<Item = T>
+where
+    F: FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Option<T>> + Unpin,
+{
+    struct PollStream<F>(F);
+    impl<T, F> futures_util::Stream for PollStream<F>
+    where
+        F: FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Option<T>> + Unpin,
+    {
+        type Item = T;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            (self.0)(cx)
+        }
+    }
+    PollStream(f)
+}

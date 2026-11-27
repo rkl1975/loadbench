@@ -1,0 +1,8 @@
+[package]
+name = "loadbench-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+loadbench-core = { path = "../loadbench-core" }

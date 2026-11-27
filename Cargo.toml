@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/loadbench-core",
+    "crates/loadbench-report",
+    "crates/loadbench-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Proprietary"
+homepage = "https://loadbench.dev"
+repository = "https://github.com/rkl1975/loadbench"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -7,6 +7,8 @@ pub mod engine;
 pub mod feeders;
 pub mod importers;
 pub mod metrics;
+#[cfg(feature = "protocols")]
+pub mod protocols;
 pub mod safety;
 #[cfg(feature = "scripting")]
 pub mod scripting;

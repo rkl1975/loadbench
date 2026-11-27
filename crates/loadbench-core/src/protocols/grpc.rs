@@ -1,0 +1,1067 @@
+//! Zero-compile dynamic gRPC client via `protox`, `prost-reflect` (`DynamicMessage`),
+//! and `tonic-reflection` with a custom `tonic::codec::Codec` supporting unary and
+//! streaming RPCs, routed through `loadbench-core`'s SSRF-pinned `ProtocolConnector`
+//! and `EffectivePolicy`.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Buf;
+use futures_util::{Stream, StreamExt};
+use hdrhistogram::Histogram;
+use http::uri::PathAndQuery;
+use http::{HeaderMap, HeaderName, HeaderValue, Uri};
+use prost::Message as ProstMessage;
+use prost_reflect::prost_types::{FileDescriptorProto, FileDescriptorSet};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor, ReflectMessage,
+};
+use protox::file::{File, FileResolver, GoogleFileResolver};
+use serde::de::DeserializeSeed;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+use tonic::client::Grpc;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status, Streaming};
+use tonic_reflection::pb::v1::ServerReflectionRequest as V1ReflectionRequest;
+use tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient as V1ReflectionClient;
+use tonic_reflection::pb::v1::server_reflection_request::MessageRequest as V1MessageRequest;
+use tonic_reflection::pb::v1::server_reflection_response::MessageResponse as V1MessageResponse;
+use tonic_reflection::pb::v1alpha::ServerReflectionRequest as V1AlphaReflectionRequest;
+use tonic_reflection::pb::v1alpha::server_reflection_client::ServerReflectionClient as V1AlphaReflectionClient;
+use tonic_reflection::pb::v1alpha::server_reflection_request::MessageRequest as V1AlphaMessageRequest;
+use tonic_reflection::pb::v1alpha::server_reflection_response::MessageResponse as V1AlphaMessageResponse;
+use tower_service::Service;
+
+use super::{PinnedDial, PinnedStream, ProtocolConnector, ProtocolError};
+use crate::metrics::histogram::{
+    HistogramAggregator, LatencyShard, MetricsFlushPayload, WorkerMetricsBuffer,
+    collect_from_channel, merge_u32_into_u64, new_u64_aggregate,
+};
+use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
+use crate::transport::pool::TokioIo;
+
+/// Custom [`tonic::codec::Encoder`] for [`DynamicMessage`].
+#[derive(Debug, Clone)]
+pub struct DynamicEncoder {
+    desc: MessageDescriptor,
+}
+
+impl Encoder for DynamicEncoder {
+    type Item = DynamicMessage;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        if item.descriptor() != self.desc {
+            return Err(Status::internal(format!(
+                "request message descriptor mismatch: expected '{}', got '{}'",
+                self.desc.full_name(),
+                item.descriptor().full_name()
+            )));
+        }
+        item.encode(dst)
+            .map_err(|e| Status::internal(format!("failed to encode protobuf message: {e}")))
+    }
+}
+
+/// Custom [`tonic::codec::Decoder`] for [`DynamicMessage`].
+#[derive(Debug, Clone)]
+pub struct DynamicDecoder {
+    desc: MessageDescriptor,
+}
+
+impl Decoder for DynamicDecoder {
+    type Item = DynamicMessage;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        let len = src.remaining();
+        let bytes = src.copy_to_bytes(len);
+        let msg = DynamicMessage::decode(self.desc.clone(), bytes)
+            .map_err(|e| Status::internal(format!("failed to decode protobuf message: {e}")))?;
+        Ok(Some(msg))
+    }
+}
+
+/// Custom [`tonic::codec::Codec`] encoding and decoding [`DynamicMessage`] payloads
+/// without build-time `tonic-build` codegen.
+#[derive(Debug, Clone)]
+pub struct DynamicCodec {
+    input_desc: MessageDescriptor,
+    output_desc: MessageDescriptor,
+}
+
+impl DynamicCodec {
+    /// Create a [`DynamicCodec`] from a [`MethodDescriptor`].
+    #[must_use]
+    pub fn from_method(method: &MethodDescriptor) -> Self {
+        Self {
+            input_desc: method.input(),
+            output_desc: method.output(),
+        }
+    }
+
+    /// Create a [`DynamicCodec`] from explicit input and output [`MessageDescriptor`]s.
+    #[must_use]
+    pub fn new(input_desc: MessageDescriptor, output_desc: MessageDescriptor) -> Self {
+        Self {
+            input_desc,
+            output_desc,
+        }
+    }
+}
+
+impl Codec for DynamicCodec {
+    type Encode = DynamicMessage;
+    type Decode = DynamicMessage;
+    type Encoder = DynamicEncoder;
+    type Decoder = DynamicDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        DynamicEncoder {
+            desc: self.input_desc.clone(),
+        }
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        DynamicDecoder {
+            desc: self.output_desc.clone(),
+        }
+    }
+}
+
+/// Compile `.proto` files on disk into a [`DescriptorPool`] using `protox` (zero `protoc` binary).
+pub fn load_descriptor_pool_from_proto_files<P1: AsRef<Path>, P2: AsRef<Path>>(
+    files: &[P1],
+    includes: &[P2],
+) -> Result<DescriptorPool, ProtocolError> {
+    let mut compiler = protox::Compiler::new(includes)
+        .map_err(|e| ProtocolError::Proto(format!("failed to initialize protox compiler: {e}")))?;
+    compiler.include_source_info(false);
+    compiler
+        .open_files(files)
+        .map_err(|e| ProtocolError::Proto(format!("failed to compile .proto files: {e}")))?;
+    let fds = compiler.file_descriptor_set();
+    DescriptorPool::from_file_descriptor_set(fds)
+        .map_err(|e| ProtocolError::Proto(format!("invalid descriptor set: {e}")))
+}
+
+struct InMemoryFileResolver {
+    files: HashMap<String, String>,
+    fallback: GoogleFileResolver,
+}
+
+impl FileResolver for InMemoryFileResolver {
+    fn open_file(&self, name: &str) -> Result<File, protox::Error> {
+        if let Some(source) = self.files.get(name) {
+            return File::from_source(name, source);
+        }
+        self.fallback.open_file(name)
+    }
+}
+
+/// Compile an in-memory `.proto` source string into a [`DescriptorPool`] using `protox`.
+pub fn load_descriptor_pool_from_proto_source(
+    file_name: &str,
+    source: &str,
+) -> Result<DescriptorPool, ProtocolError> {
+    let mut files = HashMap::new();
+    files.insert(file_name.to_owned(), source.to_owned());
+    let resolver = InMemoryFileResolver {
+        files,
+        fallback: GoogleFileResolver::new(),
+    };
+    let mut compiler = protox::Compiler::with_file_resolver(resolver);
+    compiler.include_source_info(false);
+    compiler
+        .open_file(file_name)
+        .map_err(|e| ProtocolError::Proto(format!("failed to compile '{file_name}': {e}")))?;
+    let fds = compiler.file_descriptor_set();
+    DescriptorPool::from_file_descriptor_set(fds)
+        .map_err(|e| ProtocolError::Proto(format!("invalid descriptor set: {e}")))
+}
+
+/// Decode a serialized `FileDescriptorSet` protobuf payload into a [`DescriptorPool`].
+pub fn load_descriptor_pool_from_bytes(bytes: &[u8]) -> Result<DescriptorPool, ProtocolError> {
+    DescriptorPool::decode(bytes)
+        .map_err(|e| ProtocolError::Proto(format!("failed to decode FileDescriptorSet: {e}")))
+}
+
+/// Convert a [`serde_json::Value`] into a [`DynamicMessage`] matching `desc`.
+pub fn json_to_dynamic_message(
+    desc: &MessageDescriptor,
+    value: &serde_json::Value,
+) -> Result<DynamicMessage, ProtocolError> {
+    let json_str = serde_json::to_string(value)
+        .map_err(|e| ProtocolError::Proto(format!("failed to serialize JSON input: {e}")))?;
+    let mut deserializer = serde_json::Deserializer::from_str(&json_str);
+    let msg = desc.clone().deserialize(&mut deserializer).map_err(|e| {
+        ProtocolError::Proto(format!(
+            "JSON payload does not match message '{}': {e}",
+            desc.full_name()
+        ))
+    })?;
+    deserializer.end().map_err(|e| {
+        ProtocolError::Proto(format!(
+            "trailing data in JSON payload for '{}': {e}",
+            desc.full_name()
+        ))
+    })?;
+    Ok(msg)
+}
+
+/// Convert a [`DynamicMessage`] into a [`serde_json::Value`].
+pub fn dynamic_message_to_json(msg: &DynamicMessage) -> Result<serde_json::Value, ProtocolError> {
+    serde_json::to_value(msg)
+        .map_err(|e| ProtocolError::Proto(format!("failed to convert DynamicMessage to JSON: {e}")))
+}
+
+/// Wrapper around [`PinnedStream`] implementing `tokio::io::{AsyncRead, AsyncWrite}`
+/// for `tonic::transport::Endpoint::connect_with_connector`.
+struct PinnedGrpcStream {
+    inner: PinnedStream,
+}
+
+impl AsyncRead for PinnedGrpcStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PinnedGrpcStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Debug)]
+struct ConnectFailure {
+    message: String,
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl StdError for ConnectFailure {}
+
+/// Tower [`Service`] that routes `tonic` dials through [`ProtocolConnector::dial_pinned`].
+#[derive(Clone)]
+struct PinnedGrpcConnector {
+    connector: Arc<ProtocolConnector>,
+    target_uri: Uri,
+    vu_id: u64,
+    last_error: Arc<Mutex<Option<ProtocolError>>>,
+}
+
+impl Service<Uri> for PinnedGrpcConnector {
+    type Response = TokioIo<PinnedGrpcStream>;
+    type Error = ConnectFailure;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let connector = Arc::clone(&self.connector);
+        let target_uri = self.target_uri.clone();
+        let vu_id = self.vu_id;
+        let last_error = Arc::clone(&self.last_error);
+
+        Box::pin(async move {
+            match connector
+                .dial_pinned(&target_uri, ("http", "https"), vu_id, false)
+                .await
+            {
+                Ok(PinnedDial { stream, .. }) => {
+                    Ok(TokioIo::new(PinnedGrpcStream { inner: stream }))
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    if let Ok(mut guard) = last_error.lock() {
+                        *guard = Some(err);
+                    }
+                    Err(ConnectFailure { message })
+                }
+            }
+        })
+    }
+}
+
+fn normalize_grpc_uri(uri: &Uri) -> Result<Uri, ProtocolError> {
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+    let normalized_scheme =
+        if scheme.eq_ignore_ascii_case("grpc") || scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else if scheme.eq_ignore_ascii_case("grpcs") || scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            return Err(ProtocolError::UnsupportedScheme(scheme.to_owned()));
+        };
+
+    let authority = uri
+        .authority()
+        .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+    let path_and_query = uri
+        .path_and_query()
+        .map(PathAndQuery::as_str)
+        .unwrap_or("/");
+
+    Uri::builder()
+        .scheme(normalized_scheme)
+        .authority(authority.as_str())
+        .path_and_query(path_and_query)
+        .build()
+        .map_err(|_| ProtocolError::InvalidUri(uri.to_string()))
+}
+
+/// Response from a unary or client-streaming dynamic gRPC call.
+#[derive(Debug, Clone)]
+pub struct GrpcUnaryResponse {
+    pub message: DynamicMessage,
+    pub metadata: HeaderMap,
+    pub latency: Duration,
+}
+
+/// Streaming response handle for server-streaming and bidirectional-streaming dynamic gRPC calls.
+pub struct DynamicGrpcStream {
+    inner: Streaming<DynamicMessage>,
+    metadata: HeaderMap,
+    started_at: Instant,
+    first_message_at: Option<Instant>,
+    message_count: u64,
+}
+
+impl DynamicGrpcStream {
+    /// Initial response metadata headers returned by the gRPC server.
+    #[must_use]
+    pub fn metadata(&self) -> &HeaderMap {
+        &self.metadata
+    }
+
+    /// Receive the next [`DynamicMessage`] from the stream, returning `Ok(None)` on clean EOF.
+    pub async fn next_message(&mut self) -> Result<Option<DynamicMessage>, ProtocolError> {
+        match self.inner.message().await {
+            Ok(Some(msg)) => {
+                if self.first_message_at.is_none() {
+                    self.first_message_at = Some(Instant::now());
+                }
+                self.message_count += 1;
+                Ok(Some(msg))
+            }
+            Ok(None) => Ok(None),
+            Err(status) => Err(ProtocolError::GrpcStatus {
+                code: status.code() as i32,
+                message: status.message().to_owned(),
+            }),
+        }
+    }
+
+    /// Collect all remaining messages in the stream.
+    pub async fn collect_all(mut self) -> Result<Vec<DynamicMessage>, ProtocolError> {
+        let mut out = Vec::new();
+        while let Some(msg) = self.next_message().await? {
+            out.push(msg);
+        }
+        Ok(out)
+    }
+
+    /// Time to first received message, if at least one message arrived.
+    #[must_use]
+    pub fn time_to_first_message(&self) -> Option<Duration> {
+        self.first_message_at
+            .map(|t| t.saturating_duration_since(self.started_at))
+    }
+
+    /// Total number of messages received so far.
+    #[must_use]
+    pub const fn message_count(&self) -> u64 {
+        self.message_count
+    }
+}
+
+/// Dynamic gRPC client backed by a [`DescriptorPool`] and an SSRF-pinned [`ProtocolConnector`].
+#[derive(Clone)]
+pub struct DynamicGrpcClient {
+    channel: Channel,
+    connector: Arc<ProtocolConnector>,
+    pool: Arc<DescriptorPool>,
+}
+
+impl DynamicGrpcClient {
+    /// Connect to `uri` through `connector` (enforcing `EffectivePolicy` SSRF/DNS/TLS rules)
+    /// using a pre-loaded [`DescriptorPool`].
+    pub async fn connect(
+        connector: Arc<ProtocolConnector>,
+        uri: &Uri,
+        pool: DescriptorPool,
+        vu_id: u64,
+    ) -> Result<Self, ProtocolError> {
+        let channel = Self::connect_channel(Arc::clone(&connector), uri, vu_id).await?;
+        Ok(Self {
+            channel,
+            connector,
+            pool: Arc::new(pool),
+        })
+    }
+
+    /// Connect to `uri` through `connector` and discover service descriptors via
+    /// gRPC Server Reflection (`grpc.reflection.v1`, with fallback to `v1alpha`).
+    ///
+    /// If `services` is empty, all non-reflection services reported by `ListServices` are loaded.
+    pub async fn connect_with_reflection(
+        connector: Arc<ProtocolConnector>,
+        uri: &Uri,
+        services: &[&str],
+        vu_id: u64,
+    ) -> Result<Self, ProtocolError> {
+        let channel = Self::connect_channel(Arc::clone(&connector), uri, vu_id).await?;
+        let pool = fetch_descriptor_pool_via_reflection(channel.clone(), services).await?;
+        Ok(Self {
+            channel,
+            connector,
+            pool: Arc::new(pool),
+        })
+    }
+
+    async fn connect_channel(
+        connector: Arc<ProtocolConnector>,
+        uri: &Uri,
+        vu_id: u64,
+    ) -> Result<Channel, ProtocolError> {
+        let target_uri = normalize_grpc_uri(uri)?;
+        let timeouts = connector.timeouts();
+        let last_error = Arc::new(Mutex::new(None));
+        let grpc_connector = PinnedGrpcConnector {
+            connector,
+            target_uri: target_uri.clone(),
+            vu_id,
+            last_error: Arc::clone(&last_error),
+        };
+
+        let endpoint = Endpoint::from_shared(target_uri.to_string())
+            .map_err(|e| ProtocolError::InvalidUri(format!("{target_uri}: {e}")))?
+            .connect_timeout(timeouts.connect)
+            .timeout(timeouts.request);
+
+        endpoint
+            .connect_with_connector(grpc_connector)
+            .await
+            .map_err(|err| {
+                if let Ok(mut guard) = last_error.lock()
+                    && let Some(protocol_err) = guard.take()
+                {
+                    return protocol_err;
+                }
+                ProtocolError::Grpc(format!("gRPC connection failed: {err}"))
+            })
+    }
+
+    /// Access the underlying [`DescriptorPool`].
+    #[must_use]
+    pub fn descriptor_pool(&self) -> &DescriptorPool {
+        &self.pool
+    }
+
+    /// Access the [`ProtocolConnector`] used by this client.
+    #[must_use]
+    pub fn connector(&self) -> &ProtocolConnector {
+        &self.connector
+    }
+
+    /// Resolve a gRPC method by either `"package.Service/Method"`, `"/package.Service/Method"`,
+    /// or `"package.Service.Method"`.
+    pub fn resolve_method(&self, method: &str) -> Result<MethodDescriptor, ProtocolError> {
+        let trimmed = method.trim_start_matches('/');
+        let (service_name, method_name) = if let Some((svc, m)) = trimmed.split_once('/') {
+            (svc, m)
+        } else if let Some((svc, m)) = trimmed.rsplit_once('.') {
+            (svc, m)
+        } else {
+            return Err(ProtocolError::Proto(format!(
+                "invalid gRPC method identifier '{method}'; expected 'package.Service/Method'"
+            )));
+        };
+
+        let service = self.pool.get_service_by_name(service_name).ok_or_else(|| {
+            ProtocolError::Proto(format!(
+                "gRPC service '{service_name}' not found in descriptors"
+            ))
+        })?;
+        service
+            .methods()
+            .find(|m| m.name() == method_name)
+            .ok_or_else(|| {
+                ProtocolError::Proto(format!(
+                    "gRPC method '{method_name}' not found on service '{service_name}'"
+                ))
+            })
+    }
+
+    /// Invoke a unary gRPC call using a [`DynamicMessage`] request.
+    pub async fn unary(
+        &self,
+        method: &str,
+        payload: DynamicMessage,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<GrpcUnaryResponse, ProtocolError> {
+        self.connector.limiter().check()?;
+        let _permit = self.connector.acquire_in_flight_permit()?;
+
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let codec = DynamicCodec::from_method(&desc);
+        let req = build_tonic_request(payload, metadata)?;
+
+        let started = Instant::now();
+        let mut client = Grpc::new(self.channel.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
+
+        let response = client
+            .unary(req, path, codec)
+            .await
+            .map_err(status_to_protocol_error)?;
+
+        let latency = started.elapsed();
+        let resp_headers = metadata_to_headers(response.metadata());
+        Ok(GrpcUnaryResponse {
+            message: response.into_inner(),
+            metadata: resp_headers,
+            latency,
+        })
+    }
+
+    /// Invoke a unary gRPC call using a [`serde_json::Value`] request and returning JSON.
+    pub async fn unary_json(
+        &self,
+        method: &str,
+        request_json: &serde_json::Value,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<(serde_json::Value, HeaderMap, Duration), ProtocolError> {
+        let desc = self.resolve_method(method)?;
+        let payload = json_to_dynamic_message(&desc.input(), request_json)?;
+        let resp = self.unary(method, payload, metadata).await?;
+        let json = dynamic_message_to_json(&resp.message)?;
+        Ok((json, resp.metadata, resp.latency))
+    }
+
+    /// Invoke a server-streaming gRPC call.
+    pub async fn server_streaming(
+        &self,
+        method: &str,
+        payload: DynamicMessage,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<DynamicGrpcStream, ProtocolError> {
+        self.connector.limiter().check()?;
+        let _permit = self.connector.acquire_in_flight_permit()?;
+
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let codec = DynamicCodec::from_method(&desc);
+        let req = build_tonic_request(payload, metadata)?;
+
+        let started_at = Instant::now();
+        let mut client = Grpc::new(self.channel.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
+
+        let response = client
+            .server_streaming(req, path, codec)
+            .await
+            .map_err(status_to_protocol_error)?;
+
+        let resp_headers = metadata_to_headers(response.metadata());
+        Ok(DynamicGrpcStream {
+            inner: response.into_inner(),
+            metadata: resp_headers,
+            started_at,
+            first_message_at: None,
+            message_count: 0,
+        })
+    }
+
+    /// Invoke a client-streaming gRPC call.
+    pub async fn client_streaming<S>(
+        &self,
+        method: &str,
+        requests: S,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<GrpcUnaryResponse, ProtocolError>
+    where
+        S: Stream<Item = DynamicMessage> + Send + 'static,
+    {
+        self.connector.limiter().check()?;
+        let _permit = self.connector.acquire_in_flight_permit()?;
+
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let codec = DynamicCodec::from_method(&desc);
+        let req = build_tonic_request(requests, metadata)?;
+
+        let started = Instant::now();
+        let mut client = Grpc::new(self.channel.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
+
+        let response = client
+            .client_streaming(req, path, codec)
+            .await
+            .map_err(status_to_protocol_error)?;
+
+        let latency = started.elapsed();
+        let resp_headers = metadata_to_headers(response.metadata());
+        Ok(GrpcUnaryResponse {
+            message: response.into_inner(),
+            metadata: resp_headers,
+            latency,
+        })
+    }
+
+    /// Invoke a bidirectional-streaming gRPC call.
+    pub async fn bidi_streaming<S>(
+        &self,
+        method: &str,
+        requests: S,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<DynamicGrpcStream, ProtocolError>
+    where
+        S: Stream<Item = DynamicMessage> + Send + 'static,
+    {
+        self.connector.limiter().check()?;
+        let _permit = self.connector.acquire_in_flight_permit()?;
+
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let codec = DynamicCodec::from_method(&desc);
+        let req = build_tonic_request(requests, metadata)?;
+
+        let started_at = Instant::now();
+        let mut client = Grpc::new(self.channel.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
+
+        let response = client
+            .streaming(req, path, codec)
+            .await
+            .map_err(status_to_protocol_error)?;
+
+        let resp_headers = metadata_to_headers(response.metadata());
+        Ok(DynamicGrpcStream {
+            inner: response.into_inner(),
+            metadata: resp_headers,
+            started_at,
+            first_message_at: None,
+            message_count: 0,
+        })
+    }
+}
+
+fn method_path(desc: &MethodDescriptor) -> Result<PathAndQuery, ProtocolError> {
+    let raw = format!("/{}/{}", desc.parent_service().full_name(), desc.name());
+    raw.parse::<PathAndQuery>()
+        .map_err(|e| ProtocolError::Proto(format!("invalid gRPC method path '{raw}': {e}")))
+}
+
+fn build_tonic_request<T>(
+    inner: T,
+    metadata: Option<&HeaderMap>,
+) -> Result<Request<T>, ProtocolError> {
+    let mut req = Request::new(inner);
+    if let Some(headers) = metadata {
+        let meta = req.metadata_mut();
+        for (name, val) in headers {
+            if let Ok(key) = MetadataKey::from_bytes(name.as_str().as_bytes())
+                && let Ok(v) = MetadataValue::try_from(val.as_bytes())
+            {
+                meta.insert(key, v);
+            }
+        }
+    }
+    Ok(req)
+}
+
+fn metadata_to_headers(meta: &MetadataMap) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for kv in meta.iter() {
+        if let tonic::metadata::KeyAndValueRef::Ascii(key, val) = kv
+            && let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(key.as_str().as_bytes()),
+                HeaderValue::from_bytes(val.as_bytes()),
+            )
+        {
+            headers.insert(name, value);
+        }
+    }
+    headers
+}
+
+fn status_to_protocol_error(status: Status) -> ProtocolError {
+    ProtocolError::GrpcStatus {
+        code: status.code() as i32,
+        message: status.message().to_owned(),
+    }
+}
+
+async fn fetch_descriptor_pool_via_reflection(
+    channel: Channel,
+    services: &[&str],
+) -> Result<DescriptorPool, ProtocolError> {
+    match fetch_reflection_v1(channel.clone(), services).await {
+        Ok(pool) => Ok(pool),
+        Err(ProtocolError::GrpcStatus { code, .. }) if code == Code::Unimplemented as i32 => {
+            fetch_reflection_v1alpha(channel, services).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn fetch_reflection_v1(
+    channel: Channel,
+    services: &[&str],
+) -> Result<DescriptorPool, ProtocolError> {
+    let mut client = V1ReflectionClient::new(channel);
+
+    let target_services: Vec<String> = if services.is_empty() {
+        let req = futures_util::stream::iter([V1ReflectionRequest {
+            host: String::new(),
+            message_request: Some(V1MessageRequest::ListServices(String::new())),
+        }]);
+        let mut resp = client
+            .server_reflection_info(req)
+            .await
+            .map_err(status_to_protocol_error)?
+            .into_inner();
+        let mut names = Vec::new();
+        while let Some(msg) = resp.next().await {
+            let msg = msg.map_err(status_to_protocol_error)?;
+            match msg.message_response {
+                Some(V1MessageResponse::ListServicesResponse(list)) => {
+                    for svc in list.service {
+                        if !svc.name.starts_with("grpc.reflection.") {
+                            names.push(svc.name);
+                        }
+                    }
+                }
+                Some(V1MessageResponse::ErrorResponse(err)) => {
+                    return Err(ProtocolError::GrpcStatus {
+                        code: err.error_code,
+                        message: err.error_message,
+                    });
+                }
+                _ => {}
+            }
+        }
+        names
+    } else {
+        services.iter().map(|s| (*s).to_owned()).collect()
+    };
+
+    let reqs: Vec<V1ReflectionRequest> = target_services
+        .into_iter()
+        .map(|sym| V1ReflectionRequest {
+            host: String::new(),
+            message_request: Some(V1MessageRequest::FileContainingSymbol(sym)),
+        })
+        .collect();
+
+    let mut resp = client
+        .server_reflection_info(futures_util::stream::iter(reqs))
+        .await
+        .map_err(status_to_protocol_error)?
+        .into_inner();
+
+    let mut seen_names = HashSet::new();
+    let mut files = Vec::new();
+    while let Some(msg) = resp.next().await {
+        let msg = msg.map_err(status_to_protocol_error)?;
+        match msg.message_response {
+            Some(V1MessageResponse::FileDescriptorResponse(fd_resp)) => {
+                for raw in fd_resp.file_descriptor_proto {
+                    let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
+                        ProtocolError::Proto(format!("invalid reflection FileDescriptorProto: {e}"))
+                    })?;
+                    let name = fdp.name.clone().unwrap_or_default();
+                    if seen_names.insert(name) {
+                        files.push(fdp);
+                    }
+                }
+            }
+            Some(V1MessageResponse::ErrorResponse(err)) => {
+                return Err(ProtocolError::GrpcStatus {
+                    code: err.error_code,
+                    message: err.error_message,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: files })
+        .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+}
+
+async fn fetch_reflection_v1alpha(
+    channel: Channel,
+    services: &[&str],
+) -> Result<DescriptorPool, ProtocolError> {
+    let mut client = V1AlphaReflectionClient::new(channel);
+
+    let target_services: Vec<String> = if services.is_empty() {
+        let req = futures_util::stream::iter([V1AlphaReflectionRequest {
+            host: String::new(),
+            message_request: Some(V1AlphaMessageRequest::ListServices(String::new())),
+        }]);
+        let mut resp = client
+            .server_reflection_info(req)
+            .await
+            .map_err(status_to_protocol_error)?
+            .into_inner();
+        let mut names = Vec::new();
+        while let Some(msg) = resp.next().await {
+            let msg = msg.map_err(status_to_protocol_error)?;
+            match msg.message_response {
+                Some(V1AlphaMessageResponse::ListServicesResponse(list)) => {
+                    for svc in list.service {
+                        if !svc.name.starts_with("grpc.reflection.") {
+                            names.push(svc.name);
+                        }
+                    }
+                }
+                Some(V1AlphaMessageResponse::ErrorResponse(err)) => {
+                    return Err(ProtocolError::GrpcStatus {
+                        code: err.error_code,
+                        message: err.error_message,
+                    });
+                }
+                _ => {}
+            }
+        }
+        names
+    } else {
+        services.iter().map(|s| (*s).to_owned()).collect()
+    };
+
+    let reqs: Vec<V1AlphaReflectionRequest> = target_services
+        .into_iter()
+        .map(|sym| V1AlphaReflectionRequest {
+            host: String::new(),
+            message_request: Some(V1AlphaMessageRequest::FileContainingSymbol(sym)),
+        })
+        .collect();
+
+    let mut resp = client
+        .server_reflection_info(futures_util::stream::iter(reqs))
+        .await
+        .map_err(status_to_protocol_error)?
+        .into_inner();
+
+    let mut seen_names = HashSet::new();
+    let mut files = Vec::new();
+    while let Some(msg) = resp.next().await {
+        let msg = msg.map_err(status_to_protocol_error)?;
+        match msg.message_response {
+            Some(V1AlphaMessageResponse::FileDescriptorResponse(fd_resp)) => {
+                for raw in fd_resp.file_descriptor_proto {
+                    let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
+                        ProtocolError::Proto(format!("invalid reflection FileDescriptorProto: {e}"))
+                    })?;
+                    let name = fdp.name.clone().unwrap_or_default();
+                    if seen_names.insert(name) {
+                        files.push(fdp);
+                    }
+                }
+            }
+            Some(V1AlphaMessageResponse::ErrorResponse(err)) => {
+                return Err(ProtocolError::GrpcStatus {
+                    code: err.error_code,
+                    message: err.error_message,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: files })
+        .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+}
+
+/// Configuration for a dynamic gRPC unary load scenario.
+#[derive(Debug, Clone)]
+pub struct GrpcConfig {
+    pub uri: Uri,
+    pub method: String,
+    pub payload_json: serde_json::Value,
+    pub metadata: HeaderMap,
+    pub connections: usize,
+    pub calls_per_connection: usize,
+    pub scenario: String,
+    pub step: String,
+}
+
+impl GrpcConfig {
+    /// Create a default [`GrpcConfig`] targeting `uri` and `method` with a JSON payload.
+    #[must_use]
+    pub fn new(uri: Uri, method: impl Into<String>, payload_json: serde_json::Value) -> Self {
+        Self {
+            uri,
+            method: method.into(),
+            payload_json,
+            metadata: HeaderMap::new(),
+            connections: 1,
+            calls_per_connection: 1,
+            scenario: "grpc".to_owned(),
+            step: "grpc".to_owned(),
+        }
+    }
+}
+
+/// Summary of a dynamic gRPC scenario run.
+#[derive(Debug)]
+pub struct GrpcRunSummary {
+    pub connections_opened: usize,
+    pub calls_attempted: u64,
+    pub calls_succeeded: u64,
+    pub calls_failed: u64,
+    pub latency_us: Histogram<u64>,
+    pub aggregator: HistogramAggregator,
+    pub elapsed: Duration,
+}
+
+/// Run a concurrent dynamic gRPC unary scenario through [`ProtocolConnector`],
+/// recording per-RPC latency into `Histogram<u64>`.
+pub async fn run_grpc_scenario(
+    connector: Arc<ProtocolConnector>,
+    pool: DescriptorPool,
+    config: &GrpcConfig,
+) -> Result<GrpcRunSummary, ProtocolError> {
+    let run_start = Instant::now();
+    let (tx, rx) = mpsc::channel::<MetricsFlushPayload>(config.connections.max(1) * 4);
+    let stamp = PhaseStamp {
+        phase_id: 0,
+        record_metrics: true,
+    };
+    let metric_key = MetricKey {
+        scenario: config.scenario.clone(),
+        step: config.step.clone(),
+        status_class: StatusClass::Success2xx,
+        phase_id: None,
+    };
+
+    let mut handles = Vec::with_capacity(config.connections);
+    for worker_idx in 0..config.connections {
+        let connector = Arc::clone(&connector);
+        let pool = pool.clone();
+        let uri = config.uri.clone();
+        let method = config.method.clone();
+        let payload_json = config.payload_json.clone();
+        let metadata = config.metadata.clone();
+        let calls = config.calls_per_connection;
+        let metric_key = metric_key.clone();
+        let tx = tx.clone();
+
+        handles.push(tokio::spawn(async move {
+            let client =
+                DynamicGrpcClient::connect(connector, &uri, pool, worker_idx as u64).await?;
+            let mut latency_shard = LatencyShard::new()?;
+            let mut worker_buf = WorkerMetricsBuffer::new();
+            let mut succeeded = 0_u64;
+            let mut failed = 0_u64;
+
+            for _ in 0..calls {
+                match client
+                    .unary_json(&method, &payload_json, Some(&metadata))
+                    .await
+                {
+                    Ok((_resp, _hdrs, latency)) => {
+                        succeeded += 1;
+                        let us = u64::try_from(latency.as_micros().max(1)).unwrap_or(u64::MAX);
+                        latency_shard.record_us(us);
+                        let _ = worker_buf.record_latency(stamp, metric_key.clone(), us);
+                    }
+                    Err(_) => {
+                        failed += 1;
+                    }
+                }
+            }
+
+            worker_buf.record_counters(
+                stamp,
+                CounterDelta {
+                    http_reqs_total: succeeded + failed,
+                    retries_total: 0,
+                    http_req_failed: failed,
+                    policy_throttled_total: 0,
+                },
+            );
+            let _ = worker_buf.flush_to(&tx).await;
+
+            Ok::<(u64, u64, LatencyShard), ProtocolError>((succeeded, failed, latency_shard))
+        }));
+    }
+    drop(tx);
+
+    let mut connections_opened = 0usize;
+    let mut calls_succeeded = 0_u64;
+    let mut calls_failed = 0_u64;
+    let mut latency_us = new_u64_aggregate()?;
+    for handle in handles {
+        let res = handle
+            .await
+            .map_err(|e| ProtocolError::Grpc(format!("gRPC worker task panicked: {e}")))??;
+        connections_opened += 1;
+        calls_succeeded += res.0;
+        calls_failed += res.1;
+        merge_u32_into_u64(&mut latency_us, res.2.histogram())?;
+    }
+
+    let aggregator = collect_from_channel(rx).await?;
+
+    Ok(GrpcRunSummary {
+        connections_opened,
+        calls_attempted: calls_succeeded + calls_failed,
+        calls_succeeded,
+        calls_failed,
+        latency_us,
+        aggregator,
+        elapsed: run_start.elapsed(),
+    })
+}

@@ -14,17 +14,29 @@ homepage = "https://loadbench.dev"
 repository = "https://github.com/rkl1975/loadbench"
 
 [workspace.dependencies]
+bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }
+cookie_store = "0.21"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 hdrhistogram = { version = "7.5", default-features = false, features = ["serialization"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+http = "1.3"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["client", "http1", "http2"] }
 jsonschema = { version = "0.63", default-features = false }
 rand = "0.9"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1.11"
 saphyr = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_json_path = "0.7.2"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["sync", "time", "rt-multi-thread", "macros"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+url = "2.5"
+webpki-roots = "1.0"
 
 [profile.release]
 lto = "fat"

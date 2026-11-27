@@ -8,8 +8,6 @@ use commands::run::{RunArgs, execute_run};
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
 
-mod commands;
-
 #[derive(Parser)]
 #[command(
     name = "loadbench",

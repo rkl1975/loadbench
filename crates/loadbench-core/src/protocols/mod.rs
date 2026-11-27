@@ -2,6 +2,7 @@
 //! WebSockets (`ws`) via `tokio-tungstenite` and zero-copy General SSE (`sse`) over `hyper`,
 //! both routed through `loadbench-core`'s SSRF-pinned connector and `EffectivePolicy`.
 
+pub mod grpc;
 pub mod sse;
 pub mod ws;
 
@@ -30,6 +31,12 @@ use crate::transport::{
     TransportTimeouts, install_rustls_ring_provider,
 };
 
+pub use grpc::{
+    DynamicCodec, DynamicGrpcClient, DynamicGrpcStream, GrpcConfig, GrpcRunSummary,
+    GrpcUnaryResponse, dynamic_message_to_json, json_to_dynamic_message,
+    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files,
+    load_descriptor_pool_from_proto_source,
+};
 pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
 pub use ws::{WsConfig, WsConnection, WsRunSummary, run_ws_scenario};
 
@@ -61,6 +68,12 @@ pub enum ProtocolError {
     Http(String),
     #[error("SSE framing error: {0}")]
     Sse(String),
+    #[error("gRPC error: {0}")]
+    Grpc(String),
+    #[error("gRPC status {code}: {message}")]
+    GrpcStatus { code: i32, message: String },
+    #[error("protobuf descriptor error: {0}")]
+    Proto(String),
     #[error("histogram error: {0}")]
     Histogram(#[from] HistogramError),
     #[error("I/O error: {0}")]
@@ -210,6 +223,18 @@ impl ProtocolConnector {
     #[must_use]
     pub const fn timeouts(&self) -> TransportTimeouts {
         self.timeouts
+    }
+
+    /// Acquire a `max_in_flight` permit if configured on the policy.
+    pub fn acquire_in_flight_permit(&self) -> Result<Option<OwnedSemaphorePermit>, ProtocolError> {
+        match &self.max_in_flight {
+            Some((max, sem)) => {
+                Ok(Some(Arc::clone(sem).try_acquire_owned().map_err(|_| {
+                    ProtocolError::MaxInFlightExceeded { max: *max }
+                })?))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Dial `uri` through the SSRF-pinned connector:

@@ -1,10 +1,20 @@
 //! Workload execution engine: monotonic open-loop/closed-loop pacing, VU slot management, and bounded retry.
 
+pub mod lifecycle;
 pub mod pacer;
 pub mod retry;
+pub mod runner;
 
+pub use lifecycle::{
+    AuthRefresher, CompiledCheck, CompiledExtractor, CompiledStep, LifecycleError, SharedVars,
+    ShutdownSignal, TeardownReport, new_shared_vars, run_setup, run_teardown, start_auth_refresh,
+};
 pub use pacer::{
     ArrivalSchedule, DEFAULT_SHARD_COUNT, IterationClock, IterationContext, IterationReport,
     PacerConfig, PhaseSchedule, PhaseSummary, SHARD_THRESHOLD_RPS, StepSample, VuSlot, VuSlotPool,
     run_phase,
+};
+pub use runner::{
+    DryRunSummary, RunSummary, RunnerError, ScenarioRunner, SmokeStepTrace, SmokeTrace,
+    TeardownSummary, ThinkTime, evaluate_run_thresholds,
 };

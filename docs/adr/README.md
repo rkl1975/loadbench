@@ -11,11 +11,11 @@
 | ADR | Title | Status |
 | :--- | :--- | :--- |
 | [ADR-0000](./0000-adr-template.md) | MADR Template for Architecture Decisions | Template |
-| [ADR-0001](./0001-unified-rust-workspace-ring-musl.md) | Adopt Unified Rust Cargo Workspace with `ring` TLS, Static `musl` Builds, and Single-Pass YAML 1.2 Schema | Proposed |
-| [ADR-0002](./0002-monotonic-open-loop-pacer-hdrhistogram.md) | Use Monotonic `Instant` Open-Loop Pacer, Indexed VU Slots, and Sharded `Histogram<u32>` / `Histogram<u64>` Metrics | Proposed |
-| [ADR-0003](./0003-instrumented-hyper-transport-no-reqwest.md) | Build Explicit `hyper` 1.x Transport Pool (Reject `reqwest` and `hyper-util` Auto-Pool on Hot Path) | Proposed |
-| [ADR-0004](./0004-immutable-safety-policy-ssrf-taint-scrubbing.md) | Enforce Immutable Operator Safety Policy, Canonical SSRF Pinning, and Ephemeral Secret Taint Scrubbing | Proposed |
-| [ADR-0005](./0005-sandboxed-mcp-server-architecture.md) | Sandbox Built-In MCP Server (`loadbench mcp`) with `cap-std` Path Jails and Strict Capability Controls | Proposed |
-| [ADR-0006](./0006-tonic-grpc-cluster-and-embedded-dashboard.md) | Adopt `tonic` gRPC Distributed Cluster Mode and Embedded `axum` + `rust-embed` Web Dashboard | Proposed |
-| [ADR-0007](./0007-safe-pread-feeders-no-memmap2.md) | Use Safe `pread`/Buffered-Reader Feeders and `.idx` Byte-Range Sharding (Reject `memmap2`) | Proposed |
-| [ADR-0008](./0008-v02-protocols-ssrf-and-rhai-sandbox.md) | Route `v0.2` Extended Protocols and Telemetry Through SSRF-Pinned Connectors and Sandbox `rhai` (`sync` Only) | Proposed |
+| [ADR-0001](./0001-unified-rust-workspace-ring-musl.md) | Adopt Unified Rust Cargo Workspace with `ring` TLS, Static `musl` Builds, and Single-Pass YAML 1.2 Schema | Accepted |
+| [ADR-0002](./0002-monotonic-open-loop-pacer-hdrhistogram.md) | Use Monotonic `Instant` Open-Loop Pacer, Indexed VU Slots, and Sharded `Histogram<u32>` / `Histogram<u64>` Metrics | Accepted |
+| [ADR-0003](./0003-instrumented-hyper-transport-no-reqwest.md) | Build Explicit `hyper` 1.x Transport Pool (Reject `reqwest` and `hyper-util` Auto-Pool on Hot Path) | Accepted |
+| [ADR-0004](./0004-immutable-safety-policy-ssrf-taint-scrubbing.md) | Enforce Immutable Operator Safety Policy, Canonical SSRF Pinning, and Ephemeral Secret Taint Scrubbing | Accepted |
+| [ADR-0005](./0005-sandboxed-mcp-server-architecture.md) | Sandbox Built-In MCP Server (`loadbench mcp`) with `cap-std` Path Jails and Strict Capability Controls | Accepted |
+| [ADR-0006](./0006-tonic-grpc-cluster-and-embedded-dashboard.md) | Adopt `tonic` gRPC Distributed Cluster Mode and Embedded `axum` + `rust-embed` Web Dashboard | Accepted |
+| [ADR-0007](./0007-safe-pread-feeders-no-memmap2.md) | Use Safe `pread`/Buffered-Reader Feeders and `.idx` Byte-Range Sharding (Reject `memmap2`) | Accepted |
+| [ADR-0008](./0008-v02-protocols-ssrf-and-rhai-sandbox.md) | Route `v0.2` Extended Protocols and Telemetry Through SSRF-Pinned Connectors and Sandbox `rhai` (`sync` Only) | Accepted |

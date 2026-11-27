@@ -1,6 +1,6 @@
 # ADR-0003: Build Explicit `hyper` 1.x Transport Pool (Reject `reqwest` and `hyper-util` Auto-Pool on Hot Path)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #5 (F2)

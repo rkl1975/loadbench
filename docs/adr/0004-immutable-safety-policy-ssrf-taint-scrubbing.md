@@ -1,6 +1,6 @@
 # ADR-0004: Enforce Immutable Operator Safety Policy, Canonical SSRF Pinning, and Ephemeral Secret Taint Scrubbing
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #9 (F3), #12 (S3.3), #14 (S4.1)

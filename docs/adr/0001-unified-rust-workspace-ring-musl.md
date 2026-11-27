@@ -1,6 +1,6 @@
 # ADR-0001: Adopt Unified Rust Cargo Workspace with `ring` TLS, Static `musl` Builds, and Single-Pass YAML 1.2 Schema
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #1 (F1), #27 (F7), #34 (S0.1)

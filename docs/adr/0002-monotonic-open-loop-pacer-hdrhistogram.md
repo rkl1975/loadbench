@@ -1,6 +1,6 @@
 # ADR-0002: Use Monotonic `Instant` Open-Loop Pacer, Indexed VU Slots, and Sharded `Histogram<u32>` / `Histogram<u64>` Metrics
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #5 (F2), #13 (F4), #35 (S2.4)

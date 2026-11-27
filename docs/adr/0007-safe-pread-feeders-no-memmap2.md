@@ -1,6 +1,6 @@
 # ADR-0007: Use Safe `pread`/Buffered-Reader Feeders and `.idx` Byte-Range Sharding (Reject `memmap2`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #13 (F4), #14 (S4.1), #39 (S6.3b)
@@ -16,7 +16,7 @@ At the same time, loading multi-gigabyte datasets into `Vec<String>` in RAM OOMs
 
 ## 2. Decision Drivers
 
-- **Driver 1 (FinOps / Memory & Bandwidth):** Keep local feeder RAM O(1) for streaming (`sequential`/`unique`) and O(lines × 8B) via a compact `Vec<u64>` byte-offset index for random access, while avoiding full-file downloads on cluster workers.
+- **Driver 1 (FinOps / Memory & Bandwidth):** Keep local feeder RAM O(1) for streaming (`shared`/`unique`) and O(lines × 8B) via a compact `Vec<u64>` byte-offset index for random access, while avoiding full-file downloads on cluster workers.
 - **Driver 2 (Security / Memory Safety & SSRF):** Ban `memmap2` (`unsafe` UB/`SIGBUS`) in `deny.toml`, route `object_store` (`*-base` crates) through `loadbench-core`'s SSRF-pinned `hyper` connector, and feed `sensitive_columns` values into per-iteration ephemeral taint scrubbing.
 - **Driver 3 (Reliability / Determinism):** Guarantee deterministic `on_exhausted: error` exit code `1`, `unique` dynamic batch leasing across cluster workers, and explicit pre-flight rejection (exit `3`) for compressed `.gz`/`.zst` byte-range sharding.
 
@@ -34,7 +34,7 @@ At the same time, loading multi-gigabyte datasets into `Vec<String>` in RAM OOMs
 
 - **Positive:**
   - Zero `unsafe` `memmap2` code; `memmap2` is explicitly banned in `deny.toml`.
-  - Local `sequential` / `unique` feeders stream via buffered reader threads; `random` / `zipf` / `per_vu` feeders build a compact `Vec<u64>` byte-offset index and perform safe positional `pread` (`FileExt::read_at` / `seek`+`read`) lookups.
+  - Local `shared` / `unique` feeders stream via buffered reader threads; `random` / `zipf` / `per_vu` feeders build a compact `Vec<u64>` byte-offset index and perform safe positional `pread` (`FileExt::read_at` / `seek`+`read`) lookups.
   - `sensitive_columns` values are registered into the per-iteration ephemeral taint set (and passed to `Redactor`) without bloating global memory.
   - `on_exhausted` (`wrap` | `repeat_last` | `error`) deterministically exits with code `1` on `error`.
   - Remote `object_store` (`*-base` crates, no `reqwest`) supports indexless `\n`-aligned Range GETs for `shared`/`unique`, `.idx` (`loadbench index`) + bounded hot-row cache for `zipf`/`random`/`per_vu`, and rejects `.gz`/`.zst` byte-range sharding at pre-flight (exit `3`).

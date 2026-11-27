@@ -1,6 +1,6 @@
 # ADR-0006: Adopt `tonic` gRPC Distributed Cluster Mode and Embedded `axum` + `rust-embed` Web Dashboard
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #23 (F6), #27 (F7), #32 (S7.5), #36 (S6.4)

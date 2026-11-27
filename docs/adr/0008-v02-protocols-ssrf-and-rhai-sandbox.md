@@ -1,6 +1,6 @@
 # ADR-0008: Route `v0.2` Extended Protocols and Telemetry Through SSRF-Pinned Connectors and Sandbox `rhai` (`sync` Only)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #27 (F7), #28 (S7.1a), #37 (S7.1b), #29 (S7.2), #30 (S7.3)

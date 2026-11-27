@@ -1,6 +1,6 @@
 # ADR-0005: Sandbox Built-In MCP Server (`loadbench mcp`) with `cap-std` Path Jails and Strict Capability Controls
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-11-27
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #18 (F5), #21 (S5.2)

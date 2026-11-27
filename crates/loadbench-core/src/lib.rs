@@ -8,5 +8,7 @@ pub mod feeders;
 pub mod importers;
 pub mod metrics;
 pub mod safety;
+#[cfg(feature = "scripting")]
+pub mod scripting;
 pub mod thresholds;
 pub mod transport;

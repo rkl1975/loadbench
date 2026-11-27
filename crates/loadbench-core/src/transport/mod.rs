@@ -3,6 +3,7 @@
 
 pub mod dns;
 pub mod pool;
+pub mod redirect;
 
 pub use dns::{DnsError, DnsMode, DnsResolver, ResolvedAddress, SharedDnsResolver};
 pub use pool::{
@@ -11,3 +12,4 @@ pub use pool::{
     TransportRequest, TransportResponse, TransportTimeouts, VuCookieJar, header_map_from_pairs,
     install_rustls_ring_provider,
 };
+pub use redirect::execute_with_redirects;

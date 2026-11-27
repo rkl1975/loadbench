@@ -8,6 +8,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+hdrhistogram.workspace = true
 loadbench-core = { path = "../loadbench-core" }
 prost = "0.13"
 rcgen.workspace = true

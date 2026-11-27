@@ -2,7 +2,9 @@
 //! `3x` heartbeat dead-man lease, and isolated control RPCs).
 
 pub mod certs;
+pub mod coordinator;
 pub mod grpc;
+pub mod merge;
 
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.
 #[allow(clippy::result_large_err)]

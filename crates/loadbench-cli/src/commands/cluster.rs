@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Args;
+use loadbench_cluster::coordinator::OnWorkerDrop;
 use loadbench_cluster::grpc::{
     CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState, run_worker_session,
     spawn_coordinator_server,
@@ -43,6 +44,9 @@ pub struct CoordinatorArgs {
     /// Optional run identifier
     #[arg(long)]
     pub run_id: Option<String>,
+    /// Policy when an active worker drops (abort, continue, or rebalance)
+    #[arg(long, default_value = "abort")]
+    pub on_worker_drop: String,
 }
 
 /// Arguments for `loadbench worker`.
@@ -160,6 +164,14 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         None => None,
     };
 
+    let on_worker_drop: OnWorkerDrop = match args.on_worker_drop.parse() {
+        Ok(policy) => policy,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(3);
+        }
+    };
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -176,7 +188,13 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             .run_id
             .clone()
             .unwrap_or_else(loadbench_cluster::new_id);
-        let state = Arc::new(CoordinatorState::new(run_id, hb_interval, token_secret));
+        let state = Arc::new(CoordinatorState::with_options(
+            run_id,
+            hb_interval,
+            token_secret,
+            on_worker_drop,
+            None,
+        ));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let (bound_addr, handle) =

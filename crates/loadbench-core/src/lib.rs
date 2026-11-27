@@ -3,7 +3,7 @@
 pub const CRATE_NAME: &str = "loadbench-core";
 
 pub mod config;
-pub mod engine {}
+pub mod engine;
 pub mod importers;
 pub mod metrics {}
 pub mod safety {}

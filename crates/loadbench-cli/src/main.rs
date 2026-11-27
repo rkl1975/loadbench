@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use loadbench_core::config::{self, ConfigError};
+use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +28,9 @@ enum Commands {
         /// Path to loadbench.yaml
         #[arg(default_value = "loadbench.yaml")]
         spec: PathBuf,
+        /// Allow unresolved ${ENV_VAR} placeholders without failing validation
+        #[arg(long)]
+        allow_unresolved_env: bool,
     },
     /// Compare a run JSON report against a baseline
     Diff {
@@ -49,13 +52,35 @@ enum Commands {
     },
 }
 
-fn run_validate(path: &std::path::Path) -> ExitCode {
-    match config::validate_file(path) {
+fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode {
+    match config::validate_file_with_env(
+        path,
+        &ProcessEnv,
+        EnvOptions {
+            allow_unresolved_env,
+        },
+    ) {
         Ok(_) => {
             println!("valid: {}", path.display());
             ExitCode::SUCCESS
         }
         Err(ConfigError::SchemaValidation(violations)) => {
+            for v in violations {
+                match v.span {
+                    Some(span) => eprintln!(
+                        "{}:{}:{}: [{}] {}",
+                        path.display(),
+                        span.line,
+                        span.col,
+                        v.instance_path,
+                        v.message
+                    ),
+                    None => eprintln!("{}: [{}] {}", path.display(), v.instance_path, v.message),
+                }
+            }
+            ExitCode::from(3)
+        }
+        Err(ConfigError::EnvResolution(violations)) => {
             for v in violations {
                 match v.span {
                     Some(span) => eprintln!(
@@ -86,7 +111,10 @@ fn main() -> ExitCode {
             println!("loadbench run ({spec}) — v0.1 engine pending implementation");
             ExitCode::SUCCESS
         }
-        Commands::Validate { spec } => run_validate(&spec),
+        Commands::Validate {
+            spec,
+            allow_unresolved_env,
+        } => run_validate(&spec, allow_unresolved_env),
         Commands::Diff { current, baseline } => {
             println!("loadbench diff ({current} vs {baseline}) — pending implementation");
             ExitCode::SUCCESS
@@ -123,10 +151,22 @@ mod tests {
         let mut f2 = std::fs::File::create(&invalid_path).unwrap();
         writeln!(f2, "version: \"1\"\nkind: \"http\"").unwrap();
 
-        assert_eq!(run_validate(&valid_path), ExitCode::SUCCESS);
-        assert_eq!(run_validate(&invalid_path), ExitCode::from(3));
+        assert_eq!(run_validate(&valid_path, false), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&invalid_path, false), ExitCode::from(3));
+
+        let env_path = dir.join("loadbench_test_env.yaml");
+        let mut f3 = std::fs::File::create(&env_path).unwrap();
+        writeln!(
+            f3,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${{UNSET_TEST_RPS_9999}}\"\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\""
+        )
+        .unwrap();
+
+        assert_eq!(run_validate(&env_path, false), ExitCode::from(3));
+        assert_eq!(run_validate(&env_path, true), ExitCode::SUCCESS);
 
         let _ = std::fs::remove_file(valid_path);
         let _ = std::fs::remove_file(invalid_path);
+        let _ = std::fs::remove_file(env_path);
     }
 }

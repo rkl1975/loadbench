@@ -1,4 +1,10 @@
-//! Single-pass YAML 1.2 specification loader and embedded JSON Schema validator.
+//! Single-pass YAML 1.2 specification loader, embedded JSON Schema validator,
+//! post-parse `${ENV_VAR}` coercion, typed config structs, and RFC 9535 JSONPath checks.
+
+pub mod checks;
+pub mod env;
+pub mod lifecycle;
+pub mod types;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -6,6 +12,17 @@ use std::path::Path;
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde_json::{Map, Number, Value};
 use thiserror::Error;
+
+pub use checks::{
+    CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_check, validate_check,
+};
+pub use env::{EnvLookup, EnvOptions, EnvViolation, ProcessEnv, resolve_and_coerce};
+pub use lifecycle::{AuthConfig, Setup, Teardown, validate_lifecycle, validate_step};
+pub use types::{
+    AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
+    FeederConfig, FeederMode, OnExhausted, PhaseConfig, RetryConfig, SafetyConfig, ScenarioConfig,
+    Spec, SpecKind, StepConfig, Timeouts, parse_duration,
+};
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
 pub const SPEC_V1_SCHEMA_JSON: &str = include_str!("../../../../schemas/loadbench-spec.v1.json");
@@ -39,6 +56,15 @@ pub struct ValidatedDocument {
     pub spans: HashMap<String, SourceSpan>,
 }
 
+/// Result of full spec validation including `${ENV_VAR}` interpolation, scalar coercion,
+/// post-coercion schema re-validation, and typed [`Spec`] deserialization.
+#[derive(Debug, Clone)]
+pub struct ValidatedSpec {
+    pub document: ValidatedDocument,
+    pub spec: Option<Spec>,
+    pub has_unresolved_env: bool,
+}
+
 /// Errors produced during spec loading and validation (mapped to CLI exit code `3`).
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -70,10 +96,35 @@ pub enum ConfigError {
     InternalSchema(String),
     #[error("spec failed JSON Schema validation with {count} error(s)", count = .0.len())]
     SchemaValidation(Vec<SchemaViolation>),
+    #[error("environment variable resolution/coercion failed with {count} error(s)", count = .0.len())]
+    EnvResolution(Vec<EnvViolation>),
+    #[error("semantic validation failed at [{instance_path}]: {message}")]
+    SemanticValidation {
+        instance_path: String,
+        message: String,
+    },
+    #[error("failed to deserialize typed spec: {0}")]
+    Deserialization(String),
+}
+
+/// Read and validate a `loadbench.yaml` file from disk, including `${ENV_VAR}` resolution,
+/// scalar coercion, post-coercion schema re-validation, and typed [`Spec`] validation.
+pub fn validate_file_with_env(
+    path: &Path,
+    env: &dyn EnvLookup,
+    options: EnvOptions,
+) -> Result<ValidatedSpec, ConfigError> {
+    let raw = read_spec_file(path)?;
+    validate_str_with_env(&raw, env, options)
 }
 
 /// Read and validate a `loadbench.yaml` file from disk.
 pub fn validate_file(path: &Path) -> Result<ValidatedDocument, ConfigError> {
+    let raw = read_spec_file(path)?;
+    validate_str(&raw)
+}
+
+fn read_spec_file(path: &Path) -> Result<String, ConfigError> {
     let meta = std::fs::metadata(path).map_err(|source| ConfigError::Io {
         path: path.display().to_string(),
         source,
@@ -84,11 +135,46 @@ pub fn validate_file(path: &Path) -> Result<ValidatedDocument, ConfigError> {
             actual_bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
         });
     }
-    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.display().to_string(),
         source,
-    })?;
-    validate_str(&raw)
+    })
+}
+
+/// Parse YAML 1.2 in a single pass with `saphyr`, validate against the embedded v1 JSON Schema,
+/// resolve `${ENV_VAR}` placeholders with scalar coercion, re-validate the coerced JSON value
+/// (without echoing resolved secret values), and deserialize/validate the typed [`Spec`].
+pub fn validate_str_with_env(
+    yaml: &str,
+    env: &dyn EnvLookup,
+    options: EnvOptions,
+) -> Result<ValidatedSpec, ConfigError> {
+    let initial = validate_str(yaml)?;
+    let resolved = env::resolve_and_coerce(&initial.value, &initial.spans, env, options)?;
+
+    // Post-coercion schema re-validation (redacting any resolved env values from error messages).
+    validate_against_schema(&resolved.value, &initial.spans, &resolved.resolved_secrets)?;
+
+    let spec = if !resolved.has_unresolved {
+        let parsed: Spec = serde_json::from_value(resolved.value.clone())
+            .map_err(|e| ConfigError::Deserialization(e.to_string()))?;
+        validate_spec(&parsed)?;
+        Some(parsed)
+    } else if let Ok(parsed) = serde_json::from_value::<Spec>(resolved.value.clone()) {
+        validate_spec(&parsed)?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    Ok(ValidatedSpec {
+        document: ValidatedDocument {
+            value: resolved.value,
+            spans: initial.spans,
+        },
+        spec,
+        has_unresolved_env: resolved.has_unresolved,
+    })
 }
 
 /// Parse YAML 1.2 in a single pass with `saphyr` and validate against the embedded v1 JSON Schema.
@@ -110,20 +196,36 @@ pub fn validate_str(yaml: &str) -> Result<ValidatedDocument, ConfigError> {
     let mut node_count = 0usize;
     let value = marked_to_json(&docs[0], "", 0, &mut node_count, &mut spans)?;
 
+    validate_against_schema(&value, &spans, &[])?;
+
+    Ok(ValidatedDocument { value, spans })
+}
+
+fn validate_against_schema(
+    value: &Value,
+    spans: &HashMap<String, SourceSpan>,
+    resolved_secrets: &[String],
+) -> Result<(), ConfigError> {
     let schema_val: Value = serde_json::from_str(SPEC_V1_SCHEMA_JSON)
         .map_err(|e| ConfigError::InternalSchema(e.to_string()))?;
     let validator = jsonschema::validator_for(&schema_val)
         .map_err(|e| ConfigError::InternalSchema(e.to_string()))?;
 
     let violations: Vec<SchemaViolation> = validator
-        .iter_errors(&value)
+        .iter_errors(value)
         .map(|err| {
             let instance_path = err.instance_path().to_string();
             let span = spans.get(&instance_path).copied();
+            let raw_msg = err.to_string();
+            let message = if resolved_secrets.is_empty() {
+                raw_msg
+            } else {
+                env::redact_resolved_values(&raw_msg, resolved_secrets)
+            };
             SchemaViolation {
                 instance_path,
                 span,
-                message: err.to_string(),
+                message,
             }
         })
         .collect();
@@ -132,7 +234,81 @@ pub fn validate_str(yaml: &str) -> Result<ValidatedDocument, ConfigError> {
         return Err(ConfigError::SchemaValidation(violations));
     }
 
-    Ok(ValidatedDocument { value, spans })
+    Ok(())
+}
+
+/// Run semantic validation on a deserialized [`Spec`].
+pub fn validate_spec(spec: &Spec) -> Result<(), ConfigError> {
+    spec.timeouts.connect_duration()?;
+    spec.timeouts.tls_duration()?;
+    spec.timeouts.request_duration()?;
+    spec.timeouts.graceful_stop_duration()?;
+
+    if let Some(abort_on) = &spec.safety.abort_on {
+        if !(0.0..=1.0).contains(&abort_on.error_rate) {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/safety/abort_on/error_rate".to_string(),
+                message: "error_rate must be between 0.0 and 1.0".to_string(),
+            });
+        }
+        let window = parse_duration(&abort_on.window, "/safety/abort_on/window")?;
+        if window.is_zero() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/safety/abort_on/window".to_string(),
+                message: "abort_on.window must be greater than 0".to_string(),
+            });
+        }
+    }
+
+    lifecycle::validate_lifecycle(&spec.setup, &spec.teardown, spec.auth.as_ref())?;
+
+    for (idx, phase) in spec.phases.iter().enumerate() {
+        let dur = parse_duration(&phase.duration, &format!("/phases/{idx}/duration"))?;
+        if dur.is_zero() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: format!("/phases/{idx}/duration"),
+                message: "phase duration must be greater than 0".to_string(),
+            });
+        }
+        match phase.executor {
+            ExecutorKind::ConstantArrivalRate if phase.rate.is_none() => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("/phases/{idx}"),
+                    message: "constant-arrival-rate phase requires 'rate'".to_string(),
+                });
+            }
+            ExecutorKind::RampingArrivalRate
+                if phase.start_rate.is_none() || phase.end_rate.is_none() =>
+            {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("/phases/{idx}"),
+                    message: "ramping-arrival-rate phase requires 'start_rate' and 'end_rate'"
+                        .to_string(),
+                });
+            }
+            ExecutorKind::ConstantVus if phase.vus.is_none() => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("/phases/{idx}"),
+                    message: "constant-vus phase requires 'vus'".to_string(),
+                });
+            }
+            ExecutorKind::RampingVus if phase.start_vus.is_none() || phase.end_vus.is_none() => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("/phases/{idx}"),
+                    message: "ramping-vus phase requires 'start_vus' and 'end_vus'".to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+        for (st_idx, step) in scenario.steps.iter().enumerate() {
+            lifecycle::validate_step(step, &format!("/scenarios/{s_idx}/steps/{st_idx}"))?;
+        }
+    }
+
+    Ok(())
 }
 
 fn span_of(node: &MarkedYaml<'_>) -> SourceSpan {
@@ -377,5 +553,278 @@ scenarios:
         deep.push_str("1\n");
         let depth_err = validate_str(&deep).expect_err("excessive depth must be rejected");
         assert!(matches!(depth_err, ConfigError::MaxDepthExceeded { .. }));
+    }
+
+    #[test]
+    fn env_scalar_coercion_and_allow_unresolved_flag() {
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging-api.example.com"
+safety:
+  abort_on:
+    error_rate: "${MAX_ERR_RATE}"
+    window: "${ABORT_WINDOW}"
+    min_samples: "${MIN_SAMPLES}"
+phases:
+  - name: "peak"
+    executor: "constant-arrival-rate"
+    rate: "${TARGET_RPS}"
+    duration: "${PHASE_DURATION}"
+    record_metrics: "${RECORD_METRICS}"
+scenarios:
+  - name: "health"
+    steps:
+      - get: "/healthz"
+        headers:
+          Authorization: "Bearer ${API_TOKEN}"
+"#;
+
+        // Missing env vars fail when allow_unresolved_env is false.
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let err = validate_str_with_env(yaml, &empty_env, EnvOptions::default())
+            .expect_err("missing env vars must fail");
+        assert!(matches!(err, ConfigError::EnvResolution(_)));
+
+        // Unresolved env vars pass when allow_unresolved_env is true.
+        let unresolved_ok = validate_str_with_env(
+            yaml,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("allow_unresolved_env should succeed");
+        assert!(unresolved_ok.has_unresolved_env);
+        assert!(unresolved_ok.spec.is_none());
+
+        // Full env map coerces integer, float, boolean, duration, and interpolates strings.
+        let env = HashMap::from([
+            ("MAX_ERR_RATE".to_string(), "0.05".to_string()),
+            ("ABORT_WINDOW".to_string(), "10s".to_string()),
+            ("MIN_SAMPLES".to_string(), "25".to_string()),
+            ("TARGET_RPS".to_string(), "250".to_string()),
+            ("PHASE_DURATION".to_string(), "30s".to_string()),
+            ("RECORD_METRICS".to_string(), "false".to_string()),
+            ("API_TOKEN".to_string(), "super-secret-token".to_string()),
+        ]);
+
+        let validated = validate_str_with_env(yaml, &env, EnvOptions::default())
+            .expect("coerced spec should pass");
+        assert!(!validated.has_unresolved_env);
+        assert_eq!(validated.document.value["phases"][0]["rate"], 250);
+        assert_eq!(
+            validated.document.value["phases"][0]["record_metrics"],
+            false
+        );
+
+        let spec = validated.spec.expect("typed Spec must be populated");
+        assert_eq!(spec.phases[0].rate, Some(250));
+        assert!(!spec.phases[0].record_metrics);
+        assert_eq!(
+            spec.scenarios[0].steps[0]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer super-secret-token")
+        );
+        let abort_on = spec.safety.abort_on.expect("abort_on present");
+        assert!((abort_on.error_rate - 0.05).abs() < f64::EPSILON);
+        assert_eq!(abort_on.min_samples, Some(25));
+    }
+
+    #[test]
+    fn post_coercion_errors_never_echo_resolved_secret_values() {
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging-api.example.com"
+phases:
+  - name: "peak"
+    executor: "constant-arrival-rate"
+    rate: "${TARGET_RPS}"
+    duration: "30s"
+scenarios:
+  - name: "health"
+    steps:
+      - get: "/healthz"
+        headers:
+          Authorization: "Bearer ${SECRET_TOKEN}"
+"#;
+        // Negative integer coerces to -5, then fails post-coercion schema minimum: 0.
+        let env_neg = HashMap::from([
+            ("TARGET_RPS".to_string(), "-5".to_string()),
+            ("SECRET_TOKEN".to_string(), "secret-xyz-987".to_string()),
+        ]);
+        let err = validate_str_with_env(yaml, &env_neg, EnvOptions::default())
+            .expect_err("negative coerced rate must fail schema re-validation");
+        let rendered = format!("{err:?}");
+        assert!(!rendered.contains("secret-xyz-987"));
+
+        // Non-numeric string fails coercion without echoing the raw value.
+        let env_bad = HashMap::from([
+            ("TARGET_RPS".to_string(), "secret-bad-value-42".to_string()),
+            ("SECRET_TOKEN".to_string(), "secret-xyz-987".to_string()),
+        ]);
+        let err2 = validate_str_with_env(yaml, &env_bad, EnvOptions::default())
+            .expect_err("non-integer env var must fail coercion");
+        let rendered2 = format!("{err2:?}");
+        assert!(!rendered2.contains("secret-bad-value-42"));
+    }
+
+    #[test]
+    fn jsonpath_rfc9535_min_len_and_min_matches_semantics() {
+        let empty_items = serde_json::json!({"items": []});
+        let populated_items = serde_json::json!({"items": [{"id": 1}, {"id": 2}]});
+
+        // Singular query with min_len: 1 fails on empty array, passes on non-empty array.
+        let len_check = CheckConfig {
+            jsonpath: Some("$.items".to_string()),
+            min_len: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_check(&len_check, None, Some(&empty_items)),
+            Err(CheckFailure::LengthTooShort {
+                min: 1,
+                actual: 0,
+                ..
+            })
+        ));
+        assert!(evaluate_check(&len_check, None, Some(&populated_items)).is_ok());
+
+        // Wildcard query with min_matches / max_matches evaluates NodeList cardinality.
+        let matches_check = CheckConfig {
+            jsonpath: Some("$.items[*]".to_string()),
+            min_matches: Some(1),
+            max_matches: Some(2),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_check(&matches_check, None, Some(&empty_items)),
+            Err(CheckFailure::TooFewMatches {
+                min: 1,
+                actual: 0,
+                ..
+            })
+        ));
+        assert!(evaluate_check(&matches_check, None, Some(&populated_items)).is_ok());
+
+        // String and Object length checks.
+        let payload =
+            serde_json::json!({"name": "loadbench", "meta": {"a": 1, "b": 2}, "count": 5});
+        let str_check = CheckConfig {
+            jsonpath: Some("$.name".to_string()),
+            min_len: Some(4),
+            max_len: Some(12),
+            ..Default::default()
+        };
+        assert!(evaluate_check(&str_check, None, Some(&payload)).is_ok());
+
+        let obj_check = CheckConfig {
+            jsonpath: Some("$.meta".to_string()),
+            min_len: Some(2),
+            max_len: Some(2),
+            ..Default::default()
+        };
+        assert!(evaluate_check(&obj_check, None, Some(&payload)).is_ok());
+
+        // Number has no length -> UnsupportedLengthType.
+        let num_check = CheckConfig {
+            jsonpath: Some("$.count".to_string()),
+            min_len: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_check(&num_check, None, Some(&payload)),
+            Err(CheckFailure::UnsupportedLengthType { kind: "number", .. })
+        ));
+    }
+
+    #[test]
+    fn setup_teardown_and_auth_refresh_deserialize_and_validate_offline() {
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging-api.example.com"
+timeouts:
+  connect: "5s"
+  tls: "5s"
+  request: "30s"
+  graceful_stop: "10s"
+safety:
+  allow_hosts: ["staging-api.example.com"]
+  max_rps: 5000
+  max_in_flight: 2000
+setup:
+  - post: "/v1/admin/seed"
+    headers:
+      Authorization: "Bearer ${ADMIN_SEED_TOKEN}"
+    extract:
+      tenant_id: { path: "$.tenant_id", secret: false }
+teardown:
+  - delete: "/v1/admin/seed/{{setup.tenant_id}}"
+    headers:
+      Authorization: "Bearer ${ADMIN_SEED_TOKEN}"
+auth:
+  refresh_interval: "10m"
+  step:
+    post: "/v1/auth/service-token"
+    json:
+      client_secret: "${SERVICE_CLIENT_SECRET}"
+    extract:
+      service_jwt: { path: "$.access_token", secret: true }
+feeders:
+  users:
+    path: "./data/users.csv"
+    mode: "unique"
+    on_exhausted: "stop"
+    sensitive_columns: ["password"]
+phases:
+  - name: "peak"
+    executor: "ramping-arrival-rate"
+    start_rate: 100
+    end_rate: 1000
+    duration: "2m"
+    max_in_flight: 1500
+scenarios:
+  - name: "checkout"
+    weight: 70
+    on_extract_failure: "abort_iteration"
+    retry_on:
+      statuses: [429, 503]
+      max_retries: 2
+      backoff: "exponential"
+    steps:
+      - name: "get_cart"
+        get: "/v1/cart"
+        extract:
+          cart_id: "$.cart.id"
+        checks:
+          - status: 200
+          - jsonpath: "$.items"
+            min_len: 1
+"#;
+        let env = HashMap::from([
+            ("ADMIN_SEED_TOKEN".to_string(), "seed-tok".to_string()),
+            ("SERVICE_CLIENT_SECRET".to_string(), "svc-sec".to_string()),
+        ]);
+
+        let validated = validate_str_with_env(yaml, &env, EnvOptions::default())
+            .expect("setup/teardown/auth spec must validate offline");
+        let spec = validated.spec.expect("Spec must deserialize");
+        assert_eq!(spec.setup.len(), 1);
+        assert_eq!(spec.teardown.len(), 1);
+        let auth = spec.auth.as_ref().expect("auth must be present");
+        assert_eq!(
+            auth.refresh_interval_duration().unwrap(),
+            std::time::Duration::from_secs(600)
+        );
+        assert!(auth.step.extract["service_jwt"].secret);
+        assert!(!spec.scenarios[0].steps[0].extract["cart_id"].secret);
+        assert_eq!(
+            spec.scenarios[0].steps[0].extract["cart_id"].path,
+            "$.cart.id"
+        );
     }
 }

@@ -1,0 +1,259 @@
+//! RFC 9535 JSONPath compilation and typed check evaluation via `serde_json_path`.
+
+use serde_json::Value;
+use serde_json_path::JsonPath;
+use thiserror::Error;
+
+use super::ConfigError;
+use super::types::CheckConfig;
+
+/// Failure produced when evaluating a [`CheckConfig`] against an HTTP response.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CheckFailure {
+    #[error("status check failed: expected {expected}, got {actual}")]
+    StatusMismatch { expected: u16, actual: u16 },
+    #[error("status check failed: HTTP status unavailable")]
+    MissingStatus,
+    #[error("jsonpath check '{expr}' failed: response body is not valid JSON")]
+    MissingJsonBody { expr: String },
+    #[error("invalid jsonpath '{expr}': {reason}")]
+    InvalidJsonPath { expr: String, reason: String },
+    #[error("jsonpath '{expr}' matched {actual} nodes, expected at least {min}")]
+    TooFewMatches {
+        expr: String,
+        min: usize,
+        actual: usize,
+    },
+    #[error("jsonpath '{expr}' matched {actual} nodes, expected at most {max}")]
+    TooManyMatches {
+        expr: String,
+        max: usize,
+        actual: usize,
+    },
+    #[error("jsonpath '{expr}' matched {actual} nodes; min_len/max_len requires a singular match")]
+    NonSingularMatch { expr: String, actual: usize },
+    #[error("jsonpath '{expr}' matched {kind}, which has no container/string length")]
+    UnsupportedLengthType { expr: String, kind: &'static str },
+    #[error("jsonpath '{expr}' length {actual} is less than min_len {min}")]
+    LengthTooShort {
+        expr: String,
+        min: usize,
+        actual: usize,
+    },
+    #[error("jsonpath '{expr}' length {actual} exceeds max_len {max}")]
+    LengthTooLong {
+        expr: String,
+        max: usize,
+        actual: usize,
+    },
+    #[error("jsonpath '{expr}' matched 0 nodes")]
+    NoMatch { expr: String },
+}
+
+/// Pre-compiled RFC 9535 JSONPath check ready for hot-path response evaluation.
+#[derive(Debug, Clone)]
+pub struct CompiledJsonPathCheck {
+    pub expr: String,
+    pub path: JsonPath,
+    pub min_len: Option<usize>,
+    pub max_len: Option<usize>,
+    pub min_matches: Option<usize>,
+    pub max_matches: Option<usize>,
+}
+
+impl CompiledJsonPathCheck {
+    /// Compile a [`CheckConfig`] into a [`CompiledJsonPathCheck`].
+    pub fn compile(check: &CheckConfig, instance_path: &str) -> Result<Option<Self>, ConfigError> {
+        let Some(expr) = check.jsonpath.as_deref() else {
+            return Ok(None);
+        };
+        let path = compile_jsonpath(expr, &format!("{instance_path}/jsonpath"))?;
+        Ok(Some(Self {
+            expr: expr.to_string(),
+            path,
+            min_len: check.min_len,
+            max_len: check.max_len,
+            min_matches: check.min_matches,
+            max_matches: check.max_matches,
+        }))
+    }
+
+    /// Evaluate this compiled JSONPath check against a parsed JSON response body.
+    pub fn evaluate(&self, body: &Value) -> Result<(), CheckFailure> {
+        let nodes = self.path.query(body);
+        let match_count = nodes.len();
+
+        if let Some(min) = self.min_matches
+            && match_count < min
+        {
+            return Err(CheckFailure::TooFewMatches {
+                expr: self.expr.clone(),
+                min,
+                actual: match_count,
+            });
+        }
+
+        if let Some(max) = self.max_matches
+            && match_count > max
+        {
+            return Err(CheckFailure::TooManyMatches {
+                expr: self.expr.clone(),
+                max,
+                actual: match_count,
+            });
+        }
+
+        if self.min_len.is_some() || self.max_len.is_some() {
+            if match_count != 1 {
+                return Err(CheckFailure::NonSingularMatch {
+                    expr: self.expr.clone(),
+                    actual: match_count,
+                });
+            }
+
+            let matched = nodes.first().expect("match_count == 1 guarantees first");
+            let actual_len = match matched {
+                Value::Array(arr) => arr.len(),
+                Value::String(s) => s.chars().count(),
+                Value::Object(obj) => obj.len(),
+                Value::Null => {
+                    return Err(CheckFailure::UnsupportedLengthType {
+                        expr: self.expr.clone(),
+                        kind: "null",
+                    });
+                }
+                Value::Bool(_) => {
+                    return Err(CheckFailure::UnsupportedLengthType {
+                        expr: self.expr.clone(),
+                        kind: "boolean",
+                    });
+                }
+                Value::Number(_) => {
+                    return Err(CheckFailure::UnsupportedLengthType {
+                        expr: self.expr.clone(),
+                        kind: "number",
+                    });
+                }
+            };
+
+            if let Some(min) = self.min_len
+                && actual_len < min
+            {
+                return Err(CheckFailure::LengthTooShort {
+                    expr: self.expr.clone(),
+                    min,
+                    actual: actual_len,
+                });
+            }
+
+            if let Some(max) = self.max_len
+                && actual_len > max
+            {
+                return Err(CheckFailure::LengthTooLong {
+                    expr: self.expr.clone(),
+                    max,
+                    actual: actual_len,
+                });
+            }
+        } else if self.min_matches.is_none() && self.max_matches.is_none() && match_count == 0 {
+            return Err(CheckFailure::NoMatch {
+                expr: self.expr.clone(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Compile an RFC 9535 JSONPath expression, mapping syntax errors to [`ConfigError`].
+pub fn compile_jsonpath(expr: &str, instance_path: &str) -> Result<JsonPath, ConfigError> {
+    JsonPath::parse(expr).map_err(|err| ConfigError::SemanticValidation {
+        instance_path: instance_path.to_string(),
+        message: format!("invalid RFC 9535 JSONPath '{expr}': {err}"),
+    })
+}
+
+/// Validate a [`CheckConfig`] for structural and RFC 9535 JSONPath correctness.
+pub fn validate_check(check: &CheckConfig, instance_path: &str) -> Result<(), ConfigError> {
+    let has_len_bounds = check.min_len.is_some() || check.max_len.is_some();
+    let has_match_bounds = check.min_matches.is_some() || check.max_matches.is_some();
+
+    if check.status.is_none() && check.jsonpath.is_none() {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: "check must specify 'status' and/or 'jsonpath'".to_string(),
+        });
+    }
+
+    if (has_len_bounds || has_match_bounds) && check.jsonpath.is_none() {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: "min_len/max_len/min_matches/max_matches require 'jsonpath'".to_string(),
+        });
+    }
+
+    if let (Some(min), Some(max)) = (check.min_len, check.max_len)
+        && min > max
+    {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("min_len ({min}) cannot exceed max_len ({max})"),
+        });
+    }
+
+    if let (Some(min), Some(max)) = (check.min_matches, check.max_matches)
+        && min > max
+    {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("min_matches ({min}) cannot exceed max_matches ({max})"),
+        });
+    }
+
+    if let Some(expr) = check.jsonpath.as_deref() {
+        compile_jsonpath(expr, &format!("{instance_path}/jsonpath"))?;
+    }
+
+    Ok(())
+}
+
+/// Evaluate a [`CheckConfig`] against an HTTP status code and optional JSON body.
+pub fn evaluate_check(
+    check: &CheckConfig,
+    status_code: Option<u16>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    if let Some(expected_status) = check.status {
+        match status_code {
+            Some(actual) if actual == expected_status => {}
+            Some(actual) => {
+                return Err(CheckFailure::StatusMismatch {
+                    expected: expected_status,
+                    actual,
+                });
+            }
+            None => return Err(CheckFailure::MissingStatus),
+        }
+    }
+
+    if let Some(expr) = check.jsonpath.as_deref() {
+        let body = json_body.ok_or_else(|| CheckFailure::MissingJsonBody {
+            expr: expr.to_string(),
+        })?;
+        let path = JsonPath::parse(expr).map_err(|err| CheckFailure::InvalidJsonPath {
+            expr: expr.to_string(),
+            reason: err.to_string(),
+        })?;
+        let compiled = CompiledJsonPathCheck {
+            expr: expr.to_string(),
+            path,
+            min_len: check.min_len,
+            max_len: check.max_len,
+            min_matches: check.min_matches,
+            max_matches: check.max_matches,
+        };
+        compiled.evaluate(body)?;
+    }
+
+    Ok(())
+}

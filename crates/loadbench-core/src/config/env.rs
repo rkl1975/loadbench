@@ -1,0 +1,386 @@
+//! Post-parse `${ENV_VAR}` interpolation and typed scalar coercion.
+
+use std::collections::{BTreeSet, HashMap};
+
+use serde_json::{Number, Value};
+
+use super::types::parse_duration;
+use super::{ConfigError, SourceSpan};
+
+/// Options controlling post-parse environment variable resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvOptions {
+    /// When `true`, unresolved `${ENV_VAR}` placeholders are preserved instead of failing validation.
+    pub allow_unresolved_env: bool,
+}
+
+/// Abstraction over environment variable lookup (enables deterministic unit testing).
+pub trait EnvLookup {
+    fn get(&self, name: &str) -> Option<String>;
+}
+
+/// Default [`EnvLookup`] backed by `std::env::var`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessEnv;
+
+impl EnvLookup for ProcessEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+}
+
+impl EnvLookup for HashMap<String, String> {
+    fn get(&self, name: &str) -> Option<String> {
+        self.get(name).cloned()
+    }
+}
+
+impl EnvLookup for std::collections::BTreeMap<String, String> {
+    fn get(&self, name: &str) -> Option<String> {
+        self.get(name).cloned()
+    }
+}
+
+/// A single environment interpolation or scalar coercion failure.
+///
+/// Note: Resolved environment variable values are intentionally omitted from all fields
+/// and display messages so secrets are never echoed in validation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvViolation {
+    pub instance_path: String,
+    pub span: Option<SourceSpan>,
+    pub var_name: String,
+    pub message: String,
+}
+
+/// Result of post-parse `${ENV_VAR}` resolution and scalar coercion.
+#[derive(Debug, Clone)]
+pub struct ResolvedEnvResult {
+    pub value: Value,
+    pub has_unresolved: bool,
+    /// Resolved values collected for error-message redaction (never logged directly).
+    pub resolved_secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarCoercionKind {
+    Integer,
+    Number,
+    Boolean,
+    Duration,
+    StringOnly,
+}
+
+/// Resolve `${ENV_VAR}` placeholders in `value` and coerce whole-scalar typed fields.
+///
+/// Whole-scalar placeholders (`"${VAR}"`) in numeric, boolean, and duration schema positions
+/// are coerced to their target JSON types. Partial interpolations (`"Bearer ${TOKEN}"`) remain
+/// strings. Resolved values are never echoed in returned errors.
+pub fn resolve_and_coerce(
+    value: &Value,
+    spans: &HashMap<String, SourceSpan>,
+    env: &dyn EnvLookup,
+    options: EnvOptions,
+) -> Result<ResolvedEnvResult, ConfigError> {
+    let mut out = value.clone();
+    let mut violations = Vec::new();
+    let mut has_unresolved = false;
+    let mut resolved_set = BTreeSet::new();
+
+    walk_and_resolve(
+        &mut out,
+        "",
+        spans,
+        env,
+        options,
+        &mut violations,
+        &mut has_unresolved,
+        &mut resolved_set,
+    );
+
+    if !violations.is_empty() {
+        return Err(ConfigError::EnvResolution(violations));
+    }
+
+    Ok(ResolvedEnvResult {
+        value: out,
+        has_unresolved,
+        resolved_secrets: resolved_set.into_iter().collect(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_and_resolve(
+    node: &mut Value,
+    pointer: &str,
+    spans: &HashMap<String, SourceSpan>,
+    env: &dyn EnvLookup,
+    options: EnvOptions,
+    violations: &mut Vec<EnvViolation>,
+    has_unresolved: &mut bool,
+    resolved_set: &mut BTreeSet<String>,
+) {
+    match node {
+        Value::String(s) => {
+            let kind = coercion_kind_for_pointer(pointer);
+            if let Some(var_name) = exact_env_placeholder(s) {
+                match env.get(var_name) {
+                    Some(raw_val) => {
+                        if !raw_val.is_empty() {
+                            resolved_set.insert(raw_val.clone());
+                        }
+                        match coerce_scalar(kind, &raw_val, var_name, pointer, spans) {
+                            Ok(coerced) => *node = coerced,
+                            Err(v) => violations.push(v),
+                        }
+                    }
+                    None if options.allow_unresolved_env => {
+                        *has_unresolved = true;
+                    }
+                    None => {
+                        violations.push(EnvViolation {
+                            instance_path: pointer.to_string(),
+                            span: spans.get(pointer).copied(),
+                            var_name: var_name.to_string(),
+                            message: format!("unresolved environment variable '${{{var_name}}}'"),
+                        });
+                    }
+                }
+                return;
+            }
+
+            if s.contains("${") {
+                match interpolate_string(s, pointer, spans, env, options, resolved_set) {
+                    Ok((interpolated, saw_unresolved)) => {
+                        if saw_unresolved {
+                            *has_unresolved = true;
+                        }
+                        *s = interpolated;
+                    }
+                    Err(mut errs) => violations.append(&mut errs),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let child_ptr = format!("{pointer}/{idx}");
+                walk_and_resolve(
+                    item,
+                    &child_ptr,
+                    spans,
+                    env,
+                    options,
+                    violations,
+                    has_unresolved,
+                    resolved_set,
+                );
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let child_ptr = format!("{pointer}/{}", escape_json_pointer(k));
+                walk_and_resolve(
+                    v,
+                    &child_ptr,
+                    spans,
+                    env,
+                    options,
+                    violations,
+                    has_unresolved,
+                    resolved_set,
+                );
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn escape_json_pointer(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+/// If `raw` is strictly `${VAR_NAME}` matching `[A-Z_][A-Z0-9_]*`, return `Some("VAR_NAME")`.
+fn exact_env_placeholder(raw: &str) -> Option<&str> {
+    let inner = raw.strip_prefix("${")?.strip_suffix('}')?;
+    if is_valid_env_name(inner) {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_uppercase() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn interpolate_string(
+    raw: &str,
+    pointer: &str,
+    spans: &HashMap<String, SourceSpan>,
+    env: &dyn EnvLookup,
+    options: EnvOptions,
+    resolved_set: &mut BTreeSet<String>,
+) -> Result<(String, bool), Vec<EnvViolation>> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut saw_unresolved = false;
+    let mut errors = Vec::new();
+
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + 2..];
+        if let Some(end) = after_prefix.find('}') {
+            let candidate = &after_prefix[..end];
+            if is_valid_env_name(candidate) {
+                match env.get(candidate) {
+                    Some(val) => {
+                        if !val.is_empty() {
+                            resolved_set.insert(val.clone());
+                        }
+                        out.push_str(&val);
+                    }
+                    None if options.allow_unresolved_env => {
+                        saw_unresolved = true;
+                        out.push_str("${");
+                        out.push_str(candidate);
+                        out.push('}');
+                    }
+                    None => {
+                        errors.push(EnvViolation {
+                            instance_path: pointer.to_string(),
+                            span: spans.get(pointer).copied(),
+                            var_name: candidate.to_string(),
+                            message: format!("unresolved environment variable '${{{candidate}}}'"),
+                        });
+                    }
+                }
+                rest = &after_prefix[end + 1..];
+                continue;
+            }
+        }
+        // Not a valid ${ENV_VAR} placeholder; preserve literal "${" and advance.
+        out.push_str("${");
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+
+    if errors.is_empty() {
+        Ok((out, saw_unresolved))
+    } else {
+        Err(errors)
+    }
+}
+
+fn coerce_scalar(
+    kind: ScalarCoercionKind,
+    raw_val: &str,
+    var_name: &str,
+    pointer: &str,
+    spans: &HashMap<String, SourceSpan>,
+) -> Result<Value, EnvViolation> {
+    let span = spans.get(pointer).copied();
+    match kind {
+        ScalarCoercionKind::Integer => {
+            let parsed = raw_val.parse::<i64>().map_err(|_| EnvViolation {
+                instance_path: pointer.to_string(),
+                span,
+                var_name: var_name.to_string(),
+                message: format!(
+                    "failed to coerce environment variable '${{{var_name}}}' to integer"
+                ),
+            })?;
+            Ok(Value::Number(parsed.into()))
+        }
+        ScalarCoercionKind::Number => {
+            let parsed = raw_val.parse::<f64>().map_err(|_| EnvViolation {
+                instance_path: pointer.to_string(),
+                span,
+                var_name: var_name.to_string(),
+                message: format!(
+                    "failed to coerce environment variable '${{{var_name}}}' to number"
+                ),
+            })?;
+            let num = Number::from_f64(parsed).ok_or_else(|| EnvViolation {
+                instance_path: pointer.to_string(),
+                span,
+                var_name: var_name.to_string(),
+                message: format!("environment variable '${{{var_name}}}' is not a finite number"),
+            })?;
+            Ok(Value::Number(num))
+        }
+        ScalarCoercionKind::Boolean => match raw_val {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(EnvViolation {
+                instance_path: pointer.to_string(),
+                span,
+                var_name: var_name.to_string(),
+                message: format!(
+                    "failed to coerce environment variable '${{{var_name}}}' to boolean (expected 'true' or 'false')"
+                ),
+            }),
+        },
+        ScalarCoercionKind::Duration => {
+            parse_duration(raw_val, pointer).map_err(|_| EnvViolation {
+                instance_path: pointer.to_string(),
+                span,
+                var_name: var_name.to_string(),
+                message: format!(
+                    "failed to coerce environment variable '${{{var_name}}}' to duration (expected <integer>(ms|s|m|h))"
+                ),
+            })?;
+            Ok(Value::String(raw_val.to_string()))
+        }
+        ScalarCoercionKind::StringOnly => Ok(Value::String(raw_val.to_string())),
+    }
+}
+
+fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
+    let segs: Vec<&str> = pointer.split('/').skip(1).collect();
+
+    match segs.as_slice() {
+        ["timeouts", "connect" | "tls" | "request" | "graceful_stop"] => {
+            ScalarCoercionKind::Duration
+        }
+        ["safety", "max_rps" | "max_in_flight"] => ScalarCoercionKind::Integer,
+        ["safety", "abort_on", "error_rate"] => ScalarCoercionKind::Number,
+        ["safety", "abort_on", "window"] => ScalarCoercionKind::Duration,
+        ["safety", "abort_on", "min_samples"] => ScalarCoercionKind::Integer,
+        ["auth", "refresh_interval"] => ScalarCoercionKind::Duration,
+        [
+            "phases",
+            _,
+            "rate" | "start_rate" | "end_rate" | "vus" | "start_vus" | "end_vus" | "max_in_flight",
+        ] => ScalarCoercionKind::Integer,
+        ["phases", _, "duration"] => ScalarCoercionKind::Duration,
+        ["phases", _, "record_metrics"] => ScalarCoercionKind::Boolean,
+        ["scenarios", _, "weight"] => ScalarCoercionKind::Integer,
+        ["scenarios", _, "retry_on", "max_retries"] => ScalarCoercionKind::Integer,
+        _ => ScalarCoercionKind::StringOnly,
+    }
+}
+
+/// Redact any resolved environment variable values from an error message.
+pub(crate) fn redact_resolved_values(message: &str, resolved_values: &[String]) -> String {
+    let mut sanitized = message.to_string();
+    // Replace longest values first so substrings don't leave partial fragments.
+    let mut sorted: Vec<&str> = resolved_values
+        .iter()
+        .map(String::as_str)
+        .filter(|v| v.len() >= 3)
+        .collect();
+    sorted.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    for secret in sorted {
+        if sanitized.contains(secret) {
+            sanitized = sanitized.replace(secret, "<redacted>");
+        }
+    }
+    sanitized
+}

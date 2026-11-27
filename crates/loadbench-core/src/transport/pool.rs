@@ -28,6 +28,7 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 
 use super::dns::{DnsError, SharedDnsResolver};
+use crate::safety::{SsrfError, SsrfPolicy};
 
 /// Install the `rustls` `ring` crypto provider as process default (idempotent).
 pub fn install_rustls_ring_provider() {
@@ -409,6 +410,8 @@ pub enum TransportError {
     },
     #[error("iteration interrupted by shutdown")]
     Interrupted,
+    #[error("SSRF policy violation: {0}")]
+    Ssrf(#[from] SsrfError),
 }
 
 struct ResponseMeta {
@@ -446,6 +449,7 @@ pub struct TransportPool {
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Option<ConnSender>>>>>,
     local_ip_rr: AtomicUsize,
     shutdown: Arc<ShutdownController>,
+    ssrf_policy: Option<SsrfPolicy>,
 }
 
 impl TransportPool {
@@ -464,7 +468,19 @@ impl TransportPool {
             pool: Mutex::new(HashMap::new()),
             local_ip_rr: AtomicUsize::new(0),
             shutdown,
+            ssrf_policy: None,
         })
+    }
+
+    /// Attach an [`SsrfPolicy`] to enforce pre-connect canonical CIDR filtering and IP pinning.
+    pub fn with_ssrf_policy(mut self, policy: SsrfPolicy) -> Self {
+        self.ssrf_policy = Some(policy);
+        self
+    }
+
+    /// Return the configured [`SsrfPolicy`], if any.
+    pub fn ssrf_policy(&self) -> Option<&SsrfPolicy> {
+        self.ssrf_policy.as_ref()
     }
 
     /// Return a reference to the shared `Arc<rustls::ClientConfig>`.
@@ -485,6 +501,18 @@ impl TransportPool {
         req: TransportRequest,
         cookies: Option<&VuCookieJar>,
     ) -> Result<TransportResponse, TransportError> {
+        self.execute_with_policy(vu_id, slot, req, cookies, self.ssrf_policy.as_ref())
+            .await
+    }
+
+    pub(crate) async fn execute_with_policy(
+        &self,
+        vu_id: u64,
+        slot: usize,
+        req: TransportRequest,
+        cookies: Option<&VuCookieJar>,
+        ssrf_policy: Option<&SsrfPolicy>,
+    ) -> Result<TransportResponse, TransportError> {
         if self.shutdown.is_shutting_down() {
             self.shutdown.record_interrupted();
             return Err(TransportError::Interrupted);
@@ -495,7 +523,7 @@ impl TransportPool {
         let req_timeout = self.config.timeouts.request;
         let overall_start = Instant::now();
 
-        let fut = self.execute_inner(vu_id, slot, req, cookies, overall_start);
+        let fut = self.execute_inner(vu_id, slot, req, cookies, ssrf_policy, overall_start);
 
         tokio::select! {
             biased;
@@ -521,6 +549,7 @@ impl TransportPool {
         slot: usize,
         req: TransportRequest,
         cookies: Option<&VuCookieJar>,
+        ssrf_policy: Option<&SsrfPolicy>,
         overall_start: Instant,
     ) -> Result<TransportResponse, TransportError> {
         let scheme = req
@@ -545,6 +574,14 @@ impl TransportPool {
             .ok_or_else(|| TransportError::InvalidUri(req.uri.to_string()))?
             .to_owned();
         let port = req.uri.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
+
+        if let Some(policy) = ssrf_policy {
+            policy.validate_host(&host)?;
+            let stripped = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = stripped.parse::<IpAddr>() {
+                policy.validate_ip(ip, port)?;
+            }
+        }
 
         let key = match self.config.pool_mode {
             PoolMode::PerVu => PoolKey::PerVu {
@@ -608,7 +645,9 @@ impl TransportPool {
         }
 
         // Cold handshake: DNS -> TCP -> TLS -> hyper::client::conn handshake.
-        let (mut sender, handshake) = self.dial_cold(&host, port, use_tls, vu_id).await?;
+        let (mut sender, handshake) = self
+            .dial_cold(&host, port, use_tls, vu_id, ssrf_policy)
+            .await?;
         let protocol = sender.protocol();
 
         let resp_fut = match &mut sender {
@@ -732,9 +771,13 @@ impl TransportPool {
         port: u16,
         use_tls: bool,
         vu_id: u64,
+        ssrf_policy: Option<&SsrfPolicy>,
     ) -> Result<(ConnSender, HandshakeTimings), TransportError> {
         let resolved = self.dns.resolve(host, vu_id).await?;
-        let remote_addr = SocketAddr::new(resolved.ip, port);
+        let remote_addr = match ssrf_policy {
+            Some(policy) => policy.validate_target(host, port, resolved.ip)?,
+            None => SocketAddr::new(resolved.ip, port),
+        };
 
         let tcp_start = Instant::now();
         let tcp_stream = self.connect_tcp(remote_addr).await?;

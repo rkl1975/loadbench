@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "LicenseRef-Proprietary"
+license-file = "LICENSE"
 homepage = "https://loadbench.dev"
 repository = "https://github.com/rkl1975/loadbench"
 

@@ -214,12 +214,9 @@ impl DiffReport {
         if self.passed { 0 } else { 1 }
     }
 
-    /// Serialize this [`DiffReport`] as pretty-printed JSON after scrubbing strings
-    /// through `redactor`.
-    pub fn to_json_string(
-        &self,
-        redactor: &loadbench_core::safety::Redactor,
-    ) -> Result<String, ReportError> {
+    /// Return a cloned [`DiffReport`] with all string fields scrubbed through `redactor`.
+    #[must_use]
+    pub fn scrubbed(&self, redactor: &loadbench_core::safety::Redactor) -> Self {
         let mut scrubbed = self.clone();
         scrubbed.baseline_run_id = redactor.scrub_str(&scrubbed.baseline_run_id);
         scrubbed.current_run_id = redactor.scrub_str(&scrubbed.current_run_id);
@@ -234,7 +231,18 @@ impl DiffReport {
         for tr in &mut scrubbed.threshold_results {
             tr.expression = redactor.scrub_str(&tr.expression);
             tr.message = redactor.scrub_str(&tr.message);
+            tr.skip_reason = tr.skip_reason.as_deref().map(|s| redactor.scrub_str(s));
         }
+        scrubbed
+    }
+
+    /// Serialize this [`DiffReport`] as pretty-printed JSON after scrubbing strings
+    /// through `redactor`.
+    pub fn to_json_string(
+        &self,
+        redactor: &loadbench_core::safety::Redactor,
+    ) -> Result<String, ReportError> {
+        let scrubbed = self.scrubbed(redactor);
         Ok(serde_json::to_string_pretty(&scrubbed)?)
     }
 }

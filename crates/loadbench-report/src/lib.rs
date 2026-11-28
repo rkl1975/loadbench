@@ -10,6 +10,7 @@ pub const CRATE_NAME: &str = "loadbench-report";
 pub const SCHEMA_VERSION: &str = "1.0";
 
 pub mod diff;
+pub mod html;
 pub mod json;
 pub mod junit;
 pub mod markdown;
@@ -20,6 +21,7 @@ pub use diff::{
     DiffOptions, DiffReport, DiffThreshold, DiffThresholdResult, EnvMismatch, MetricComparison,
     ThresholdOp, diff_reports, parse_diff_threshold,
 };
+pub use html::{render_html_report, render_html_report_with_baseline, write_html_report};
 pub use json::{
     EnvironmentFingerprint, ErrorSample, GeneratorHealth, LatencyStats, MetricSummary,
     RepeatRunSample, RunReport, RunSummary, ThresholdOutcome, TimeSeriesBucket,

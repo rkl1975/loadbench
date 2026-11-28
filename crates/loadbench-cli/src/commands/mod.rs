@@ -8,6 +8,7 @@ pub mod diff;
 #[cfg(feature = "object-store")]
 pub mod index;
 pub mod init_har;
+pub mod init_openapi;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod report;

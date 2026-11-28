@@ -194,17 +194,26 @@
   <section class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
       <h2 style="margin:0">Historical Runs &amp; Trends</h2>
-      <button class="secondary" id="btn-refresh-history">Refresh History</button>
+      <div class="control-row">
+        <select id="filter-target" aria-label="Filter by target">
+          <option value="">All targets</option>
+        </select>
+        <select id="filter-tag" aria-label="Filter by tag">
+          <option value="">All tags</option>
+        </select>
+        <button class="secondary" id="btn-refresh-history">Refresh History</button>
+      </div>
     </div>
+    <div id="history-feedback" class="feedback" style="margin-bottom:8px"></div>
     <svg id="history-chart" class="chart" viewBox="0 0 800 180" preserveAspectRatio="none" style="margin-bottom:14px"></svg>
     <table>
       <thead>
         <tr>
-          <th>Run ID</th><th>Timestamp</th><th>Target</th><th>RPS</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Error %</th>
+          <th>Run ID</th><th>Timestamp</th><th>Target</th><th>RPS</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Error %</th><th>Tags</th><th>Actions</th>
         </tr>
       </thead>
       <tbody id="history-body">
-        <tr><td colspan="8" style="color:var(--muted)">Loading persisted runs...</td></tr>
+        <tr><td colspan="10" style="color:var(--muted)">Loading persisted runs...</td></tr>
       </tbody>
     </table>
   </section>
@@ -365,31 +374,132 @@
     ).join('');
   }
 
+  async function postRunAction(path, body, successMsg) {
+    const fb = document.getElementById('history-feedback');
+    if (!csrfToken) await initSession();
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken || ''
+        },
+        body: body ? JSON.stringify(body) : '{}'
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        fb.textContent = 'Error (' + res.status + '): ' + (data.message || data.error);
+        fb.style.color = 'var(--red)';
+        return false;
+      }
+      fb.textContent = successMsg;
+      fb.style.color = 'var(--green)';
+      return true;
+    } catch (err) {
+      fb.textContent = 'Request failed: ' + err;
+      fb.style.color = 'var(--red)';
+      return false;
+    }
+  }
+
+  async function loadTrends() {
+    const target = document.getElementById('filter-target').value;
+    const tag = document.getElementById('filter-tag').value;
+    const params = new URLSearchParams();
+    if (target) params.set('target', target);
+    if (tag) params.set('tag', tag);
+    const qs = params.toString();
+    try {
+      const res = await fetch('/api/trends' + (qs ? '?' + qs : ''));
+      if (!res.ok) return;
+      const data = await res.json();
+      const trends = data.trends || [];
+      renderPolyline('history-chart', trends.map(r => r.rps), trends.map(r => r.p95_ms), 800, 180);
+
+      const selTarget = document.getElementById('filter-target');
+      const curTarget = selTarget.value;
+      selTarget.innerHTML = '<option value="">All targets</option>' +
+        (data.targets || []).map(t => `<option value="${t}">${t}</option>`).join('');
+      selTarget.value = curTarget;
+
+      const selTag = document.getElementById('filter-tag');
+      const curTag = selTag.value;
+      selTag.innerHTML = '<option value="">All tags</option>' +
+        (data.tags || []).map(t => `<option value="${t}">${t}</option>`).join('');
+      selTag.value = curTag;
+    } catch (_) {}
+  }
+
   async function loadHistory() {
     try {
       const res = await fetch('/api/history');
       if (!res.ok) return;
       const data = await res.json();
       historyRuns = data.runs || [];
+      const pinned = data.pinned_baseline || null;
       const tbody = document.getElementById('history-body');
       const selA = document.getElementById('cmp-a');
       const selB = document.getElementById('cmp-b');
       if (!historyRuns.length) {
-        tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">No saved RunReport JSON files found.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="10" style="color:var(--muted)">No saved RunReport JSON files found.</td></tr>';
         selA.innerHTML = '';
         selB.innerHTML = '';
         renderComparison();
+        await loadTrends();
         return;
       }
-      tbody.innerHTML = historyRuns.map(r =>
-        `<tr><td class="mono">${r.run_id}</td><td class="mono">${r.timestamp}</td><td>${r.target}</td><td class="mono">${r.rps.toFixed(1)}</td><td class="mono">${r.p50_ms.toFixed(2)}</td><td class="mono">${r.p95_ms.toFixed(2)}</td><td class="mono">${r.p99_ms.toFixed(2)}</td><td class="mono">${(r.error_rate * 100).toFixed(2)}%</td></tr>`
-      ).join('');
-      renderPolyline('history-chart', historyRuns.map(r => r.rps), historyRuns.map(r => r.p95_ms), 800, 180);
-      const opts = historyRuns.map((r, i) => `<option value="${i}">${r.run_id} (${r.timestamp})</option>`).join('');
+      tbody.innerHTML = historyRuns.map(r => {
+        const baselineBadge = r.is_baseline ? ' <span class="badge ok">baseline</span>' : '';
+        const tagsText = (r.tags || []).join(', ') || '—';
+        const encId = encodeURIComponent(r.run_id);
+        return `<tr>
+          <td class="mono">${r.run_id}${baselineBadge}</td>
+          <td class="mono">${r.timestamp}</td>
+          <td>${r.target}</td>
+          <td class="mono">${r.rps.toFixed(1)}</td>
+          <td class="mono">${r.p50_ms.toFixed(2)}</td>
+          <td class="mono">${r.p95_ms.toFixed(2)}</td>
+          <td class="mono">${r.p99_ms.toFixed(2)}</td>
+          <td class="mono">${(r.error_rate * 100).toFixed(2)}%</td>
+          <td class="mono">${tagsText}</td>
+          <td style="white-space:nowrap">
+            <button class="secondary btn-tag" data-id="${encId}" data-tags="${(r.tags || []).join(',')}">Tag</button>
+            <button class="secondary btn-pin" data-id="${encId}">Pin Baseline</button>
+          </td>
+        </tr>`;
+      }).join('');
+
+      tbody.querySelectorAll('.btn-pin').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const id = decodeURIComponent(btn.dataset.id);
+          if (await postRunAction('/api/runs/' + encodeURIComponent(id) + '/pin-baseline', null, 'Pinned baseline: ' + id)) {
+            await loadHistory();
+          }
+        });
+      });
+
+      tbody.querySelectorAll('.btn-tag').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const id = decodeURIComponent(btn.dataset.id);
+          const input = window.prompt('Comma-separated tags for ' + id + ':', btn.dataset.tags || '');
+          if (input === null) return;
+          const tags = input.split(',').map(s => s.trim()).filter(Boolean);
+          if (await postRunAction('/api/runs/' + encodeURIComponent(id) + '/tag', { tags }, 'Updated tags for ' + id)) {
+            await loadHistory();
+          }
+        });
+      });
+
+      const opts = historyRuns.map((r, i) => `<option value="${i}">${r.run_id}${r.is_baseline ? ' [baseline]' : ''} (${r.timestamp})</option>`).join('');
       selA.innerHTML = opts;
       selB.innerHTML = opts;
+      if (pinned) {
+        const pinIdx = historyRuns.findIndex(r => r.run_id === pinned);
+        if (pinIdx >= 0) selA.value = String(pinIdx);
+      }
       if (historyRuns.length > 1) selB.value = String(historyRuns.length - 1);
       renderComparison();
+      await loadTrends();
     } catch (_) {}
   }
 
@@ -399,6 +509,8 @@
   });
   document.getElementById('btn-stop').addEventListener('click', () => postControl('/api/stop', {}));
   document.getElementById('btn-refresh-history').addEventListener('click', loadHistory);
+  document.getElementById('filter-target').addEventListener('change', loadTrends);
+  document.getElementById('filter-tag').addEventListener('change', loadTrends);
   document.getElementById('cmp-a').addEventListener('change', renderComparison);
   document.getElementById('cmp-b').addEventListener('change', renderComparison);
 

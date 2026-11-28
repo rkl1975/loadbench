@@ -13,3 +13,4 @@ pub mod init_openapi;
 pub mod mcp;
 pub mod report;
 pub mod run;
+pub mod schedule;

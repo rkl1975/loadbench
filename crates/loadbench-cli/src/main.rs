@@ -15,6 +15,7 @@ use commands::cluster::{CoordinatorArgs, WorkerArgs, execute_coordinator, execut
 #[cfg(feature = "object-store")]
 use commands::index::{IndexArgs, execute_index};
 use commands::run::{RunArgs, execute_run};
+use commands::schedule::{ScheduleArgs, execute_schedule};
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
 
@@ -33,6 +34,8 @@ struct Cli {
 enum Commands {
     /// Execute a loadbench.yaml scenario
     Run(RunArgs),
+    /// Run a loadbench.yaml scenario on a cron schedule with SLO regression alerts
+    Schedule(ScheduleArgs),
     /// Validate a loadbench.yaml scenario against the embedded v1 JSON Schema
     Validate {
         /// Path to loadbench.yaml
@@ -181,6 +184,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Run(args) => execute_run(&args),
+        Commands::Schedule(args) => execute_schedule(&args),
         Commands::Validate {
             spec,
             allow_unresolved_env,

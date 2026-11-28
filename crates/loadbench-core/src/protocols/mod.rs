@@ -44,7 +44,10 @@ pub use grpc::{
     load_descriptor_pool_from_proto_source,
 };
 #[cfg(feature = "http3")]
-pub use h3::{H3Client, H3Config, H3Response, run_h3_request};
+pub use h3::{
+    AltSvcEntry, H3Client, H3Config, H3Response, H3RunSummary, H3TimingRecorder, parse_alt_svc,
+    parse_alt_svc_headers, run_h3_request, run_h3_requests, supports_h3_alt_svc,
+};
 #[cfg(feature = "protocols")]
 pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
 #[cfg(feature = "protocols")]

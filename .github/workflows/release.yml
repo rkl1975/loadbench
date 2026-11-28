@@ -1,0 +1,235 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+      dry_run:
+        description: "Dry run (build and verify artifacts without publishing release or tap)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            DRY_RUN="${{ inputs.dry_run }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            DRY_RUN="false"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: false
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux musl cross-compilation tools
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+          fi
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --bin loadbench --target ${{ matrix.target }}
+
+      - name: Package archive and SHA256 checksum
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE_DIR="loadbench-${TAG}-${TARGET}"
+          ARCHIVE="${STAGE_DIR}.tar.gz"
+          mkdir -p "${STAGE_DIR}"
+          cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
+          cp LICENSE README.md "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/loadbench"
+          tar -czf "${ARCHIVE}" "${STAGE_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi
+          mkdir -p dist
+          mv "${ARCHIVE}" "${ARCHIVE}.sha256" dist/
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: Publish Release & Schema
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare checksums, installer, formula, and schema assets
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          cd ..
+
+          cp install.sh dist/install.sh
+          chmod +x dist/install.sh
+
+          # Publish schema as both v1.json (schemas/v1.json) and loadbench-spec.v1.json
+          cp schemas/loadbench-spec.v1.json dist/v1.json
+          cp schemas/loadbench-spec.v1.json dist/loadbench-spec.v1.json
+
+          # Render Homebrew formula with computed SHA256s
+          SHA_LINUX_X64=$(awk '{print $1}' "dist/loadbench-${TAG}-x86_64-unknown-linux-musl.tar.gz.sha256")
+          SHA_LINUX_ARM64=$(awk '{print $1}' "dist/loadbench-${TAG}-aarch64-unknown-linux-musl.tar.gz.sha256")
+          SHA_MAC_X64=$(awk '{print $1}' "dist/loadbench-${TAG}-x86_64-apple-darwin.tar.gz.sha256")
+          SHA_MAC_ARM64=$(awk '{print $1}' "dist/loadbench-${TAG}-aarch64-apple-darwin.tar.gz.sha256")
+
+          sed \
+            -e "s/__VERSION__/${VERSION}/g" \
+            -e "s/__TAG__/${TAG}/g" \
+            -e "s/__SHA256_MACOS_ARM64__/${SHA_MAC_ARM64}/g" \
+            -e "s/__SHA256_MACOS_X64__/${SHA_MAC_X64}/g" \
+            -e "s/__SHA256_LINUX_ARM64__/${SHA_LINUX_ARM64}/g" \
+            -e "s/__SHA256_LINUX_X64__/${SHA_LINUX_X64}/g" \
+            Formula/loadbench.rb > dist/loadbench.rb
+
+          ls -lh dist/
+
+      - name: Attest build provenance
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*.tar.gz"
+
+      - name: Create GitHub Release
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          name: "loadbench ${{ needs.plan.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/SHA256SUMS.txt
+            dist/install.sh
+            dist/v1.json
+            dist/loadbench-spec.v1.json
+            dist/loadbench.rb
+
+      - name: Upload rendered formula artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist/loadbench.rb
+
+  homebrew:
+    name: Update Homebrew Tap
+    needs: [plan, release]
+    if: needs.plan.outputs.dry_run != 'true' && env.HAS_TAP_TOKEN == 'true'
+    env:
+      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download rendered formula
+        uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: formula
+
+      - name: Checkout rkl1975/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: rkl1975/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Update Formula/loadbench.rb and push
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          mkdir -p tap/Formula
+          cp formula/loadbench.rb tap/Formula/loadbench.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/loadbench.rb
+          if git diff --cached --quiet; then
+            echo "Formula unchanged; skipping commit."
+          else
+            git commit -m "loadbench ${TAG}"
+            git push
+          fi

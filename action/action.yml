@@ -1,0 +1,177 @@
+name: "loadbench-action"
+description: "Run loadbench load tests, compare against a baseline, and publish JUnit/Markdown CI summaries."
+author: "rkl1975"
+
+branding:
+  icon: "activity"
+  color: "blue"
+
+inputs:
+  spec:
+    description: "Path to loadbench.yaml scenario file"
+    required: false
+    default: "loadbench.yaml"
+  policy:
+    description: "Optional path to read-only operator safety policy YAML"
+    required: false
+    default: ""
+  baseline:
+    description: "Optional baseline run JSON path for regression diffing"
+    required: false
+    default: ""
+  junit-output:
+    description: "Optional path to write JUnit XML diff report"
+    required: false
+    default: ""
+  markdown-output:
+    description: "Optional path to write Markdown diff summary"
+    required: false
+    default: ""
+  version:
+    description: "loadbench release tag to install (e.g. v0.2.0 or latest)"
+    required: false
+    default: "latest"
+  thresholds:
+    description: "Optional newline-separated regression threshold expressions for loadbench diff"
+    required: false
+    default: ""
+  min-samples:
+    description: "Minimum sample count required before evaluating regression thresholds"
+    required: false
+    default: "100"
+  extra-args:
+    description: "Optional additional CLI flags passed to `loadbench run`"
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: "Exit code returned by loadbench (0=pass, 1=threshold/regression, 2=safety violation, 3=config/input error, 4=runtime error)"
+    value: ${{ steps.execute.outputs.exit_code }}
+  json-output:
+    description: "Path to the run JSON summary"
+    value: ${{ steps.execute.outputs.json_output }}
+  junit-output:
+    description: "Path to the generated JUnit XML report (if requested)"
+    value: ${{ steps.execute.outputs.junit_output }}
+  markdown-output:
+    description: "Path to the generated Markdown summary (if requested)"
+    value: ${{ steps.execute.outputs.markdown_output }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install loadbench
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        INSTALL_DIR="${RUNNER_TEMP}/loadbench-bin"
+        mkdir -p "${INSTALL_DIR}"
+        if [ -f "${GITHUB_ACTION_PATH}/../install.sh" ]; then
+          bash "${GITHUB_ACTION_PATH}/../install.sh" --version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}"
+        else
+          curl -fsSL "https://github.com/rkl1975/loadbench/releases/latest/download/install.sh" | bash -s -- --version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}"
+        fi
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run loadbench and evaluate baseline
+      id: execute
+      shell: bash
+      env:
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_JUNIT_OUTPUT: ${{ inputs.junit-output }}
+        INPUT_MARKDOWN_OUTPUT: ${{ inputs.markdown-output }}
+        INPUT_THRESHOLDS: ${{ inputs.thresholds }}
+        INPUT_MIN_SAMPLES: ${{ inputs.min-samples }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        RUN_JSON="${RUNNER_TEMP}/loadbench-run.json"
+        RUN_ARGS=("run" "${INPUT_SPEC}" "--output-json" "${RUN_JSON}")
+
+        if [ -n "${INPUT_POLICY}" ]; then
+          RUN_ARGS+=("--policy" "${INPUT_POLICY}")
+        fi
+
+        if [ -n "${INPUT_EXTRA_ARGS}" ]; then
+          # shellcheck disable=SC2206
+          EXTRA_ARR=(${INPUT_EXTRA_ARGS})
+          RUN_ARGS+=("${EXTRA_ARR[@]}")
+        fi
+
+        set +e
+        loadbench "${RUN_ARGS[@]}"
+        RUN_EXIT=$?
+        set -e
+
+        FINAL_EXIT="${RUN_EXIT}"
+
+        if [ -n "${INPUT_BASELINE}" ] && [ -f "${RUN_JSON}" ]; then
+          DIFF_ARGS=("diff" "--baseline" "${INPUT_BASELINE}" "${RUN_JSON}" "--min-samples" "${INPUT_MIN_SAMPLES}")
+
+          if [ -n "${INPUT_THRESHOLDS}" ]; then
+            while IFS= read -r expr; do
+              [ -n "${expr}" ] && DIFF_ARGS+=("--threshold" "${expr}")
+            done <<< "${INPUT_THRESHOLDS}"
+          fi
+
+          MD_PATH="${INPUT_MARKDOWN_OUTPUT:-${RUNNER_TEMP}/loadbench-summary.md}"
+          mkdir -p "$(dirname "${MD_PATH}")"
+
+          set +e
+          loadbench "${DIFF_ARGS[@]}" --format markdown > "${MD_PATH}"
+          DIFF_EXIT=$?
+          set -e
+
+          if [ -f "${MD_PATH}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "${MD_PATH}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ -n "${INPUT_JUNIT_OUTPUT}" ]; then
+            mkdir -p "$(dirname "${INPUT_JUNIT_OUTPUT}")"
+            set +e
+            loadbench "${DIFF_ARGS[@]}" --format junit > "${INPUT_JUNIT_OUTPUT}"
+            JUNIT_EXIT=$?
+            set -e
+            if [ "${DIFF_EXIT}" -eq 0 ] && [ "${JUNIT_EXIT}" -ne 0 ]; then
+              DIFF_EXIT="${JUNIT_EXIT}"
+            fi
+          fi
+
+          if [ "${FINAL_EXIT}" -eq 0 ] && [ "${DIFF_EXIT}" -ne 0 ]; then
+            FINAL_EXIT="${DIFF_EXIT}"
+          fi
+
+          echo "markdown_output=${MD_PATH}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "markdown_output=" >> "${GITHUB_OUTPUT}"
+        fi
+
+        echo "json_output=${RUN_JSON}" >> "${GITHUB_OUTPUT}"
+        echo "junit_output=${INPUT_JUNIT_OUTPUT}" >> "${GITHUB_OUTPUT}"
+        echo "exit_code=${FINAL_EXIT}" >> "${GITHUB_OUTPUT}"
+
+    - name: Upload JUnit report
+      if: always() && inputs.junit-output != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: loadbench-junit
+        path: ${{ inputs.junit-output }}
+        if-no-files-found: ignore
+
+    - name: Upload Markdown summary
+      if: always() && inputs.markdown-output != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: loadbench-markdown
+        path: ${{ inputs.markdown-output }}
+        if-no-files-found: ignore
+
+    - name: Propagate loadbench exit code
+      shell: bash
+      env:
+        FINAL_EXIT: ${{ steps.execute.outputs.exit_code }}
+      run: |
+        exit "${FINAL_EXIT}"

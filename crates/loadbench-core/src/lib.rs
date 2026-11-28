@@ -10,6 +10,7 @@ pub mod metrics;
 #[cfg(any(feature = "protocols", feature = "http3"))]
 pub mod protocols;
 pub mod safety;
+pub mod schedule;
 #[cfg(feature = "scripting")]
 pub mod scripting;
 #[cfg(feature = "telemetry")]

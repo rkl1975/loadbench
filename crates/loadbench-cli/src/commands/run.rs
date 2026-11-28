@@ -45,6 +45,15 @@ pub struct RunArgs {
     /// Optional path to write the JSON run summary
     #[arg(long)]
     pub output_json: Option<PathBuf>,
+    /// Optional baseline run JSON path for inline regression diffing
+    #[arg(long, value_name = "PATH")]
+    pub baseline: Option<PathBuf>,
+    /// Minimum sample count required before evaluating baseline regression thresholds
+    #[arg(long, default_value_t = 100)]
+    pub min_samples: u64,
+    /// Output format for --baseline diff (markdown, json, junit)
+    #[arg(long, default_value = "markdown")]
+    pub diff_format: String,
     /// Enable live TUI (automatically disabled when stdout/stderr is non-TTY)
     #[arg(long)]
     pub tui: bool,
@@ -194,6 +203,14 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         }
     };
 
+    let diff_format = match crate::commands::diff::DiffFormat::parse(&args.diff_format) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(3);
+        }
+    };
+
     let redactor = Redactor::new();
     redactor.add_env_secrets(std::env::vars());
 
@@ -201,7 +218,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         spec.clone(),
         effective,
         Some(ssrf_policy),
-        redactor,
+        redactor.clone(),
         transport_config,
         dns,
         DEFAULT_ERROR_RING_CAPACITY,
@@ -249,6 +266,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         };
     }
 
+    let started_at = std::time::Instant::now();
     let use_tui = should_use_tui(args.tui, args.no_tui);
     let run_result = if use_tui {
         #[cfg(feature = "tui")]
@@ -268,15 +286,24 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         }
         runner.run(true).await.map_err(|e| e.to_string())
     };
+    let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
 
     match run_result {
         Ok(summary) => {
-            if let Some(out_path) = &args.output_json
-                && let Ok(json) = serde_json::to_string_pretty(&summary)
-                && let Err(err) = std::fs::write(out_path, json)
-            {
-                eprintln!("error: failed to write '{}': {err}", out_path.display());
-                return ExitCode::from(4);
+            let report = build_run_report(&spec, &summary, elapsed_secs);
+
+            if let Some(out_path) = &args.output_json {
+                let json = match report.to_json_string(&redactor) {
+                    Ok(j) => j,
+                    Err(err) => {
+                        eprintln!("error: failed to serialize run report: {err}");
+                        return ExitCode::from(4);
+                    }
+                };
+                if let Err(err) = std::fs::write(out_path, json) {
+                    eprintln!("error: failed to write '{}': {err}", out_path.display());
+                    return ExitCode::from(4);
+                }
             }
 
             println!(
@@ -289,10 +316,33 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 summary.p99_service_ms,
             );
 
+            let baseline_failed = if let Some(baseline_path) = &args.baseline {
+                match evaluate_baseline_diff(
+                    baseline_path,
+                    &report,
+                    &spec.thresholds,
+                    args.min_samples,
+                    diff_format,
+                    &redactor,
+                ) {
+                    Ok((rendered, regressed)) => {
+                        println!("{rendered}");
+                        regressed
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(3);
+                    }
+                }
+            } else {
+                false
+            };
+
             if summary.aborted_by_circuit_breaker || summary.aborted_by_sigint {
                 ExitCode::from(2)
             } else if summary.feeder_exhausted_error
                 || !evaluate_run_thresholds(&spec.thresholds, &summary)
+                || baseline_failed
             {
                 ExitCode::from(1)
             } else {
@@ -304,6 +354,115 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             ExitCode::from(4)
         }
     }
+}
+
+fn build_run_report(
+    spec: &Spec,
+    summary: &loadbench_core::engine::RunSummary,
+    elapsed_secs: f64,
+) -> loadbench_report::RunReport {
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut env = loadbench_report::EnvironmentFingerprint::capture();
+    env.target_host = Some(spec.target.clone());
+
+    let stats = loadbench_report::LatencyStats {
+        samples: summary.http_reqs_total,
+        min: 0.0,
+        mean: summary.p50_service_ms,
+        p50: summary.p50_service_ms,
+        p90: summary.p95_service_ms,
+        p95: summary.p95_service_ms,
+        p99: summary.p99_service_ms,
+        max: summary.p99_service_ms,
+    };
+
+    let errors = summary
+        .errors
+        .iter()
+        .map(|e| loadbench_report::ErrorSample {
+            scenario: e.scenario.clone(),
+            step: e.step.clone(),
+            status: e.status,
+            count: 1,
+            message: e.error.clone(),
+        })
+        .collect();
+
+    loadbench_report::RunReport {
+        schema_version: loadbench_report::SCHEMA_VERSION.to_string(),
+        run_id: format!("run-{now_secs}"),
+        timestamp: format!("{now_secs}"),
+        target: spec.target.clone(),
+        duration_secs: elapsed_secs,
+        environment: env,
+        generator_health: loadbench_report::GeneratorHealth {
+            worker_cpu_pct: 0.0,
+            dropped_iterations: summary.dropped_iterations,
+            policy_throttled_total: summary.policy_throttled_total,
+            histogram_overflow_count: 0,
+        },
+        summary: loadbench_report::RunSummary {
+            http_reqs_total: summary.http_reqs_total,
+            http_req_failed: summary.http_req_failed,
+            error_rate: summary.error_rate,
+            rps: summary.http_reqs_total as f64 / elapsed_secs.max(0.001),
+            iterations_total: summary.completed_iterations + summary.interrupted_iterations,
+            retries_total: summary.retries_total,
+            http_req_duration_ms: stats,
+            metrics: BTreeMap::new(),
+        },
+        thresholds: Vec::new(),
+        errors,
+        series: Vec::new(),
+        repeat_runs: Vec::new(),
+    }
+}
+
+fn evaluate_baseline_diff(
+    baseline_path: &std::path::Path,
+    current: &loadbench_report::RunReport,
+    spec_thresholds: &[String],
+    min_samples: u64,
+    format: crate::commands::diff::DiffFormat,
+    redactor: &Redactor,
+) -> Result<(String, bool), String> {
+    let baseline = loadbench_report::RunReport::from_json_file(baseline_path)
+        .map_err(|e| format!("failed to load baseline '{}': {e}", baseline_path.display()))?;
+
+    let baseline_thresholds: Vec<String> = spec_thresholds
+        .iter()
+        .filter(|t| t.trim_start().starts_with("baseline_diff"))
+        .cloned()
+        .collect();
+
+    let options = loadbench_report::DiffOptions {
+        min_samples,
+        thresholds: baseline_thresholds,
+        ..Default::default()
+    };
+
+    let diff = loadbench_report::diff_reports(&baseline, current, &options)
+        .map_err(|e| format!("failed to diff reports: {e}"))?;
+
+    let rendered = match format {
+        crate::commands::diff::DiffFormat::Markdown => {
+            loadbench_report::render_diff_summary(&diff, redactor)
+        }
+        crate::commands::diff::DiffFormat::Json => diff
+            .to_json_string(redactor)
+            .map_err(|e| format!("failed to serialize diff JSON: {e}"))?,
+        crate::commands::diff::DiffFormat::Junit => {
+            loadbench_report::diff_to_junit_xml(&diff, redactor)
+        }
+    };
+
+    Ok((rendered, diff.exit_code() != 0))
 }
 
 fn should_use_tui(tui_flag: bool, no_tui_flag: bool) -> bool {
@@ -320,5 +479,90 @@ fn should_use_tui(tui_flag: bool, no_tui_flag: bool) -> bool {
     {
         let _ = (tui_flag, no_tui_flag, std::io::stdout().is_terminal());
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_spec(thresholds: Vec<String>) -> Spec {
+        let mut yaml = String::from(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n",
+        );
+        if !thresholds.is_empty() {
+            yaml.push_str("thresholds:\n");
+            for t in thresholds {
+                yaml.push_str(&format!("  - \"{t}\"\n"));
+            }
+        }
+        config::validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .expect("valid spec")
+        .spec
+        .expect("materialized spec")
+    }
+
+    fn make_summary(p50_ms: f64, p95_ms: f64, p99_ms: f64) -> loadbench_core::engine::RunSummary {
+        loadbench_core::engine::RunSummary {
+            http_reqs_total: 200,
+            http_req_failed: 0,
+            error_rate: 0.0,
+            retries_total: 0,
+            check_failures_total: 0,
+            extract_failures_total: 0,
+            policy_throttled_total: 0,
+            dropped_iterations: 0,
+            interrupted_iterations: 0,
+            completed_iterations: 200,
+            p50_service_ms: p50_ms,
+            p95_service_ms: p95_ms,
+            p99_service_ms: p99_ms,
+            p95_co_ms: p95_ms,
+            aborted_by_circuit_breaker: false,
+            aborted_by_sigint: false,
+            feeder_exhausted_error: false,
+            teardown: Default::default(),
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_run_report_and_evaluate_baseline_diff_detects_regression() {
+        let spec = minimal_spec(vec![
+            "baseline_diff{metric:http_req_duration,quantile:p95} < +15%".to_string(),
+        ]);
+
+        let baseline_summary = make_summary(10.0, 20.0, 30.0);
+        let current_summary = make_summary(12.0, 26.0, 35.0); // +30% p95 regression (> +15%)
+
+        let redactor = Redactor::new();
+        let baseline_report = build_run_report(&spec, &baseline_summary, 2.0);
+        let current_report = build_run_report(&spec, &current_summary, 2.0);
+
+        let dir = std::env::temp_dir();
+        let baseline_path = dir.join("loadbench_run_baseline_test.json");
+        let json = baseline_report.to_json_string(&redactor).unwrap();
+        std::fs::write(&baseline_path, json).unwrap();
+
+        let (rendered, regressed) = evaluate_baseline_diff(
+            &baseline_path,
+            &current_report,
+            &spec.thresholds,
+            100,
+            crate::commands::diff::DiffFormat::Markdown,
+            &redactor,
+        )
+        .expect("diff evaluation succeeds");
+
+        let _ = std::fs::remove_file(&baseline_path);
+
+        assert!(regressed, "expected +30% p95 regression to fail threshold");
+        assert!(rendered.contains("+30.0%") || rendered.contains("FAIL"));
     }
 }

@@ -158,18 +158,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     };
     let effective = op_policy.intersect(&spec.safety);
 
-    let ssrf_policy = SsrfPolicy {
-        allow_hosts: effective.allow_hosts.clone(),
-        allow_loopback: if effective.cidrs.allow_loopback {
-            Some(effective.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
-        allow_metadata: effective.cidrs.allow_metadata,
-        respect_proxy_env: effective.cidrs.allow_proxy_env,
-        ..SsrfPolicy::default()
-    };
+    let ssrf_policy = build_ssrf_policy(&effective);
 
     let timeouts = match (
         spec.timeouts.connect_duration(),
@@ -356,7 +345,22 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     }
 }
 
-fn build_run_report(
+pub(crate) fn build_ssrf_policy(effective: &loadbench_core::safety::EffectivePolicy) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: effective.allow_hosts.clone(),
+        allow_loopback: if effective.cidrs.allow_loopback {
+            Some(effective.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
+        allow_metadata: effective.cidrs.allow_metadata,
+        respect_proxy_env: effective.cidrs.allow_proxy_env,
+        ..SsrfPolicy::default()
+    }
+}
+
+pub(crate) fn build_run_report(
     spec: &Spec,
     summary: &loadbench_core::engine::RunSummary,
     elapsed_secs: f64,
@@ -424,7 +428,7 @@ fn build_run_report(
     }
 }
 
-fn evaluate_baseline_diff(
+pub(crate) fn evaluate_baseline_diff(
     baseline_path: &std::path::Path,
     current: &loadbench_report::RunReport,
     spec_thresholds: &[String],

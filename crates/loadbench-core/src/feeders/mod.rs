@@ -6,11 +6,14 @@
 //! - Indexed modes (`per_vu`, `random`, `zipf`) build a startup `Vec<u64>` byte-offset index
 //!   using a buffered `std::fs::File` and serve rows via `pread` (`FileExt::read_at` on Unix).
 
+#[cfg(feature = "object-store")]
+pub mod object_store;
 pub mod template;
 
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};
 
 use crate::config::{FeederConfig, FeederMode, OnExhausted};
+use crate::safety::SsrfPolicy;
 use rand::Rng;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -27,7 +30,9 @@ use tokio::sync::{Mutex, mpsc};
 use std::os::unix::fs::FileExt;
 
 const DEFAULT_CHANNEL_CAPACITY: usize = 256;
-const MAX_EXACT_ZIPF_CDF: usize = 100_000;
+pub(crate) const MAX_EXACT_ZIPF_CDF: usize = 100_000;
+const DEFAULT_RANGE_CHUNK_SIZE: usize = 64 * 1024;
+const DEFAULT_HOT_ROW_CACHE_CAPACITY: usize = 4096;
 
 /// Supported local feeder file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,14 +82,29 @@ pub enum FeederError {
     },
     #[error("unsupported feeder format for '{path}' (expected .csv, .jsonl, or .ndjson)")]
     UnsupportedFormat { path: PathBuf },
+    #[error("compressed remote object '{path}' (.gz/.zst) cannot be split via HTTP Range GETs")]
+    UnsupportedCompressedRange { path: PathBuf },
     #[error("invalid feeder header in '{path}': {detail}")]
     InvalidHeader { path: PathBuf, detail: String },
     #[error("invalid feeder row in '{path}': {detail}")]
     InvalidRow { path: PathBuf, detail: String },
+    #[error("invalid feeder index '{path}': {detail}")]
+    InvalidIndex { path: PathBuf, detail: String },
     #[error("invalid feeder configuration: {0}")]
     InvalidConfig(String),
+    #[error("SSRF policy blocked remote feeder: {0}")]
+    Ssrf(#[from] crate::safety::SsrfError),
+    #[error("remote feeder transport error: {0}")]
+    Transport(#[from] crate::transport::TransportError),
     #[error("feeder reader task failed: {0}")]
     TaskJoin(String),
+}
+
+impl FeederError {
+    /// Deterministic CLI exit code for feeder errors (exit `3` for configuration/input/SSRF).
+    pub fn exit_code(&self) -> u8 {
+        3
+    }
 }
 
 /// A single row delivered by a feeder, along with extracted sensitive column values
@@ -137,6 +157,10 @@ pub struct FeederOptions {
     pub format: Option<FeederFormat>,
     pub channel_capacity: usize,
     pub zipf_exponent: f64,
+    pub ssrf_policy: Option<SsrfPolicy>,
+    pub idx_path: Option<PathBuf>,
+    pub range_chunk_size: usize,
+    pub hot_row_cache_capacity: usize,
 }
 
 impl Default for FeederOptions {
@@ -145,6 +169,10 @@ impl Default for FeederOptions {
             format: None,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             zipf_exponent: 1.0,
+            ssrf_policy: None,
+            idx_path: None,
+            range_chunk_size: DEFAULT_RANGE_CHUNK_SIZE,
+            hot_row_cache_capacity: DEFAULT_HOT_ROW_CACHE_CAPACITY,
         }
     }
 }
@@ -161,6 +189,8 @@ pub struct Feeder {
 enum FeederBackend {
     Stream(StreamFeeder),
     Indexed(Arc<IndexedFeeder>),
+    #[cfg(feature = "object-store")]
+    ObjectStoreIndexed(Arc<object_store::ObjectStoreIndexedFeeder>),
 }
 
 const STREAM_OPEN: u8 = 0;
@@ -224,6 +254,11 @@ impl Feeder {
             ));
         }
 
+        #[cfg(feature = "object-store")]
+        if object_store::is_remote_uri(&config.path) {
+            return object_store::open_remote_feeder(name, config, options).await;
+        }
+
         let path = PathBuf::from(&config.path);
         let format = match options.format {
             Some(fmt) => fmt,
@@ -272,6 +307,11 @@ impl Feeder {
             return Err(FeederError::InvalidConfig(
                 "zipf_exponent must be a finite number > 0".to_string(),
             ));
+        }
+
+        #[cfg(feature = "object-store")]
+        if object_store::is_remote_uri(&config.path) {
+            return object_store::open_remote_feeder(name, config, options).await;
         }
 
         let path = PathBuf::from(&config.path);
@@ -395,6 +435,8 @@ impl Feeder {
                     .await
                     .map_err(|e| FeederError::TaskJoin(e.to_string()))?
             }
+            #[cfg(feature = "object-store")]
+            FeederBackend::ObjectStoreIndexed(indexed) => indexed.next_row(vu_id).await,
         }
     }
 
@@ -428,6 +470,17 @@ impl Feeder {
         match &self.backend {
             FeederBackend::Stream(_) => None,
             FeederBackend::Indexed(indexed) => Some(&indexed.offsets),
+            #[cfg(feature = "object-store")]
+            FeederBackend::ObjectStoreIndexed(indexed) => Some(indexed.offsets()),
+        }
+    }
+
+    /// Hot-row cache statistics for indexed remote `object_store` feeders.
+    #[cfg(feature = "object-store")]
+    pub fn hot_row_cache_stats(&self) -> Option<object_store::HotRowCacheStats> {
+        match &self.backend {
+            FeederBackend::ObjectStoreIndexed(indexed) => Some(indexed.cache_stats()),
+            _ => None,
         }
     }
 
@@ -589,7 +642,7 @@ impl IndexedFeeder {
     }
 }
 
-fn exhausted_outcome(on_exhausted: OnExhausted) -> FeederOutcome {
+pub(crate) fn exhausted_outcome(on_exhausted: OnExhausted) -> FeederOutcome {
     match on_exhausted {
         OnExhausted::Error => FeederOutcome::ExhaustedError,
         OnExhausted::Stop | OnExhausted::Wrap => FeederOutcome::ExhaustedStop,
@@ -904,7 +957,7 @@ fn index_jsonl_offsets(path: &Path, file: File) -> Result<Vec<u64>, FeederError>
     Ok(offsets)
 }
 
-fn parse_csv_row_bytes(
+pub(crate) fn parse_csv_row_bytes(
     path: &Path,
     headers: &[String],
     bytes: &[u8],
@@ -939,7 +992,7 @@ fn record_to_map(headers: &[String], record: &csv::StringRecord) -> BTreeMap<Str
         .collect()
 }
 
-fn parse_jsonl_line_bytes(
+pub(crate) fn parse_jsonl_line_bytes(
     path: &Path,
     line: usize,
     bytes: &[u8],
@@ -971,7 +1024,7 @@ fn parse_jsonl_line_bytes(
     Ok(map)
 }
 
-fn build_feeder_row(
+pub(crate) fn build_feeder_row(
     row_index: u64,
     values: BTreeMap<String, String>,
     sensitive_columns: &[String],
@@ -991,7 +1044,7 @@ fn build_feeder_row(
     }
 }
 
-fn build_zipf_cdf(n: usize, exponent: f64) -> Vec<f64> {
+pub(crate) fn build_zipf_cdf(n: usize, exponent: f64) -> Vec<f64> {
     let mut cdf = Vec::with_capacity(n);
     let mut sum = 0.0_f64;
     for rank in 1..=n {
@@ -1007,7 +1060,7 @@ fn build_zipf_cdf(n: usize, exponent: f64) -> Vec<f64> {
     cdf
 }
 
-fn sample_zipf<R: Rng + ?Sized>(
+pub(crate) fn sample_zipf<R: Rng + ?Sized>(
     n: usize,
     exponent: f64,
     cdf: Option<&[f64]>,

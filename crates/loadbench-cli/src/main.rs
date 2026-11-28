@@ -1,6 +1,8 @@
 mod commands;
 #[cfg(feature = "tui")]
 mod tui;
+#[cfg(feature = "dashboard")]
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -95,6 +97,9 @@ enum Commands {
     /// Run a distributed cluster worker
     #[cfg(feature = "cluster")]
     Worker(WorkerArgs),
+    /// Run the embedded web dashboard (SSE live view & historical trends)
+    #[cfg(feature = "dashboard")]
+    Ui(ui::UiArgs),
 }
 
 fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode {
@@ -207,6 +212,8 @@ fn main() -> ExitCode {
         Commands::Coordinator(args) => execute_coordinator(&args),
         #[cfg(feature = "cluster")]
         Commands::Worker(args) => execute_worker(&args),
+        #[cfg(feature = "dashboard")]
+        Commands::Ui(args) => ui::execute_ui(&args),
     }
 }
 

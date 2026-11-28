@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>loadbench — Live Dashboard</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-alt: #162032;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --yellow: #eab308;
+    --red: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+  }
+  .container { max-width: 1280px; margin: 0 auto; padding: 20px; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+  }
+  h1 { margin: 0; font-size: 1.35rem; font-weight: 600; letter-spacing: -0.01em; }
+  h2 { margin: 0 0 12px 0; font-size: 1rem; font-weight: 600; color: var(--text); }
+  .badges { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-family: var(--mono);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .badge.ok { color: var(--green); border-color: rgba(34, 197, 94, 0.4); }
+  .badge.warn { color: var(--yellow); border-color: rgba(234, 179, 8, 0.4); }
+  .badge.err { color: var(--red); border-color: rgba(239, 68, 68, 0.4); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+  .grid-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+  }
+  .card-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .card-value { font-size: 1.45rem; font-weight: 600; font-family: var(--mono); margin-top: 4px; }
+  .card-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+
+  .row-2 {
+    display: grid;
+    grid-template-columns: 2fr 1fr;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  @media (max-width: 900px) { .row-2 { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 20px;
+  }
+  .controls { display: flex; flex-direction: column; gap: 12px; }
+  .control-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type="number"], select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 0.9rem;
+  }
+  button {
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.15s;
+  }
+  button:hover { opacity: 0.9; }
+  button.primary { background: var(--accent); color: #0f172a; }
+  button.danger { background: var(--red); color: #fff; }
+  button.secondary { background: var(--panel-alt); color: var(--text); border-color: var(--border); }
+  .feedback { font-size: 0.82rem; font-family: var(--mono); color: var(--muted); min-height: 1.2em; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+  td.mono { font-family: var(--mono); }
+  svg.chart { width: 100%; height: 180px; background: var(--panel-alt); border-radius: 6px; border: 1px solid var(--border); }
+  .compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 12px; }
+  footer { text-align: center; color: var(--muted); font-size: 0.78rem; margin-top: 24px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>loadbench &mdash; Embedded Web Dashboard</h1>
+    </div>
+    <div class="badges">
+      <span id="sse-badge" class="badge warn"><span class="dot"></span>SSE Connecting</span>
+      <span id="run-status-badge" class="badge">idle</span>
+      <span id="policy-badge" class="badge">policy: unlimited</span>
+    </div>
+  </header>
+
+  <section class="grid-cards">
+    <div class="card">
+      <div class="card-label">Live RPS</div>
+      <div class="card-value" id="kpi-rps">0.0</div>
+      <div class="card-sub" id="kpi-target-rps">target: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-label">p50 Latency</div>
+      <div class="card-value" id="kpi-p50">0.0 ms</div>
+      <div class="card-sub" id="kpi-p95">p95: 0.0 ms</div>
+    </div>
+    <div class="card">
+      <div class="card-label">p99 Latency</div>
+      <div class="card-value" id="kpi-p99">0.0 ms</div>
+      <div class="card-sub" id="kpi-err">err: 0.00%</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Active Workers</div>
+      <div class="card-value" id="kpi-workers">0</div>
+      <div class="card-sub" id="kpi-run-id">run: none</div>
+    </div>
+  </section>
+
+  <div class="row-2">
+    <div class="panel" style="margin-bottom:0">
+      <h2>Live Throughput &amp; p95 Latency (SSE)</h2>
+      <svg id="live-chart" class="chart" viewBox="0 0 600 180" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="panel" style="margin-bottom:0">
+      <h2>Operator Controls</h2>
+      <div class="controls">
+        <label class="card-label" for="scale-input">Target Rate (RPS)</label>
+        <div class="control-row">
+          <input id="scale-input" type="number" min="1" step="1" value="100" style="width:120px">
+          <button class="primary" id="btn-scale">SCALE_RATE</button>
+          <button class="danger" id="btn-stop">STOP</button>
+        </div>
+        <div id="control-feedback" class="feedback"></div>
+      </div>
+    </div>
+  </div>
+
+  <section class="panel" style="margin-top:20px">
+    <h2>Worker Health</h2>
+    <table>
+      <thead>
+        <tr><th>Worker ID</th><th>State</th><th>RPS</th><th>Last Heartbeat</th></tr>
+      </thead>
+      <tbody id="workers-body">
+        <tr><td colspan="4" style="color:var(--muted)">No active workers reported.</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+      <h2 style="margin:0">Historical Runs &amp; Trends</h2>
+      <button class="secondary" id="btn-refresh-history">Refresh History</button>
+    </div>
+    <svg id="history-chart" class="chart" viewBox="0 0 800 180" preserveAspectRatio="none" style="margin-bottom:14px"></svg>
+    <table>
+      <thead>
+        <tr>
+          <th>Run ID</th><th>Timestamp</th><th>Target</th><th>RPS</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Error %</th>
+        </tr>
+      </thead>
+      <tbody id="history-body">
+        <tr><td colspan="8" style="color:var(--muted)">Loading persisted runs...</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <h2>Side-by-Side Run Comparison</h2>
+    <div class="control-row">
+      <label class="card-label" for="cmp-a">Baseline:</label>
+      <select id="cmp-a"></select>
+      <label class="card-label" for="cmp-b">Current:</label>
+      <select id="cmp-b"></select>
+    </div>
+    <div id="compare-output" class="compare-grid"></div>
+  </section>
+
+  <footer>loadbench embedded dashboard &middot; zero external dependencies</footer>
+</div>
+
+<script>
+(function() {
+  let csrfToken = null;
+  let livePoints = [];
+  let historyRuns = [];
+
+  async function initSession() {
+    try {
+      const res = await fetch('/api/session');
+      if (!res.ok) return;
+      const data = await res.json();
+      csrfToken = data.csrf_token;
+      const badge = document.getElementById('policy-badge');
+      if (data.policy_max_rps != null) {
+        badge.textContent = 'policy max_rps: ' + data.policy_max_rps;
+      }
+    } catch (_) {}
+  }
+
+  function renderPolyline(svgId, seriesA, seriesB, width, height) {
+    const svg = document.getElementById(svgId);
+    svg.innerHTML = '';
+    if (!seriesA.length) return;
+    const maxA = Math.max(1, ...seriesA);
+    const maxB = seriesB ? Math.max(1, ...seriesB) : 1;
+    const toPoints = (arr, maxVal) => arr.map((v, i) => {
+      const x = arr.length === 1 ? width / 2 : (i / (arr.length - 1)) * (width - 20) + 10;
+      const y = height - 12 - (v / maxVal) * (height - 24);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    p1.setAttribute('fill', 'none');
+    p1.setAttribute('stroke', '#38bdf8');
+    p1.setAttribute('stroke-width', '2');
+    p1.setAttribute('points', toPoints(seriesA, maxA));
+    svg.appendChild(p1);
+    if (seriesB && seriesB.length) {
+      const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+      p2.setAttribute('fill', 'none');
+      p2.setAttribute('stroke', '#eab308');
+      p2.setAttribute('stroke-width', '1.8');
+      p2.setAttribute('points', toPoints(seriesB, maxB));
+      svg.appendChild(p2);
+    }
+  }
+
+  function updateLiveMetrics(m) {
+    document.getElementById('kpi-rps').textContent = Number(m.rps || 0).toFixed(1);
+    document.getElementById('kpi-target-rps').textContent = 'target: ' + (m.target_rps ?? 0);
+    document.getElementById('kpi-p50').textContent = Number(m.p50_ms || 0).toFixed(2) + ' ms';
+    document.getElementById('kpi-p95').textContent = 'p95: ' + Number(m.p95_ms || 0).toFixed(2) + ' ms';
+    document.getElementById('kpi-p99').textContent = Number(m.p99_ms || 0).toFixed(2) + ' ms';
+    document.getElementById('kpi-err').textContent = 'err: ' + (Number(m.error_rate || 0) * 100).toFixed(2) + '%';
+    document.getElementById('kpi-workers').textContent = String(m.active_workers ?? 0);
+    document.getElementById('kpi-run-id').textContent = 'run: ' + (m.run_id || 'none');
+    document.getElementById('run-status-badge').textContent = m.status || 'idle';
+
+    livePoints.push({ rps: m.rps || 0, p95: m.p95_ms || 0 });
+    if (livePoints.length > 60) livePoints.shift();
+    renderPolyline('live-chart', livePoints.map(p => p.rps), livePoints.map(p => p.p95), 600, 180);
+
+    const tbody = document.getElementById('workers-body');
+    const workers = m.workers || [];
+    if (!workers.length) {
+      tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">No active workers reported.</td></tr>';
+    } else {
+      tbody.innerHTML = workers.map(w =>
+        `<tr><td class="mono">${w.worker_id}</td><td>${w.state}</td><td class="mono">${Number(w.rps).toFixed(1)}</td><td class="mono">${w.last_heartbeat_ms}ms</td></tr>`
+      ).join('');
+    }
+  }
+
+  function connectSse() {
+    const badge = document.getElementById('sse-badge');
+    const es = new EventSource('/api/events');
+    es.onopen = () => {
+      badge.className = 'badge ok';
+      badge.innerHTML = '<span class="dot"></span>SSE Connected';
+    };
+    es.addEventListener('metrics', (ev) => {
+      try { updateLiveMetrics(JSON.parse(ev.data)); } catch (_) {}
+    });
+    es.onerror = () => {
+      badge.className = 'badge err';
+      badge.innerHTML = '<span class="dot"></span>SSE Disconnected';
+    };
+  }
+
+  async function postControl(path, body) {
+    const fb = document.getElementById('control-feedback');
+    if (!csrfToken) await initSession();
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken || ''
+        },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        fb.textContent = 'Error (' + res.status + '): ' + (data.message || data.error);
+        fb.style.color = 'var(--red)';
+        return;
+      }
+      fb.style.color = 'var(--green)';
+      if (data.action === 'SCALE_RATE') {
+        fb.textContent = `Scaled to ${data.applied_rps} RPS` + (data.clamped ? ` (clamped from ${data.requested_rps} by policy)` : '');
+      } else {
+        fb.textContent = 'Stop command accepted.';
+      }
+    } catch (err) {
+      fb.textContent = 'Request failed: ' + err;
+      fb.style.color = 'var(--red)';
+    }
+  }
+
+  function renderComparison() {
+    const aIdx = document.getElementById('cmp-a').value;
+    const bIdx = document.getElementById('cmp-b').value;
+    const out = document.getElementById('compare-output');
+    const a = historyRuns[aIdx];
+    const b = historyRuns[bIdx];
+    if (!a || !b) { out.innerHTML = ''; return; }
+    const fmtDelta = (va, vb, lowerIsBetter) => {
+      if (!va) return 'n/a';
+      const pct = ((vb - va) / va) * 100;
+      const sign = pct >= 0 ? '+' : '';
+      return `${sign}${pct.toFixed(1)}%`;
+    };
+    const items = [
+      ['RPS', a.rps.toFixed(1), b.rps.toFixed(1), fmtDelta(a.rps, b.rps, false)],
+      ['p50 (ms)', a.p50_ms.toFixed(2), b.p50_ms.toFixed(2), fmtDelta(a.p50_ms, b.p50_ms, true)],
+      ['p95 (ms)', a.p95_ms.toFixed(2), b.p95_ms.toFixed(2), fmtDelta(a.p95_ms, b.p95_ms, true)],
+      ['p99 (ms)', a.p99_ms.toFixed(2), b.p99_ms.toFixed(2), fmtDelta(a.p99_ms, b.p99_ms, true)]
+    ];
+    out.innerHTML = items.map(([label, va, vb, d]) =>
+      `<div class="card"><div class="card-label">${label}</div><div class="card-value" style="font-size:1.1rem">${va} &rarr; ${vb}</div><div class="card-sub">delta: ${d}</div></div>`
+    ).join('');
+  }
+
+  async function loadHistory() {
+    try {
+      const res = await fetch('/api/history');
+      if (!res.ok) return;
+      const data = await res.json();
+      historyRuns = data.runs || [];
+      const tbody = document.getElementById('history-body');
+      const selA = document.getElementById('cmp-a');
+      const selB = document.getElementById('cmp-b');
+      if (!historyRuns.length) {
+        tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">No saved RunReport JSON files found.</td></tr>';
+        selA.innerHTML = '';
+        selB.innerHTML = '';
+        renderComparison();
+        return;
+      }
+      tbody.innerHTML = historyRuns.map(r =>
+        `<tr><td class="mono">${r.run_id}</td><td class="mono">${r.timestamp}</td><td>${r.target}</td><td class="mono">${r.rps.toFixed(1)}</td><td class="mono">${r.p50_ms.toFixed(2)}</td><td class="mono">${r.p95_ms.toFixed(2)}</td><td class="mono">${r.p99_ms.toFixed(2)}</td><td class="mono">${(r.error_rate * 100).toFixed(2)}%</td></tr>`
+      ).join('');
+      renderPolyline('history-chart', historyRuns.map(r => r.rps), historyRuns.map(r => r.p95_ms), 800, 180);
+      const opts = historyRuns.map((r, i) => `<option value="${i}">${r.run_id} (${r.timestamp})</option>`).join('');
+      selA.innerHTML = opts;
+      selB.innerHTML = opts;
+      if (historyRuns.length > 1) selB.value = String(historyRuns.length - 1);
+      renderComparison();
+    } catch (_) {}
+  }
+
+  document.getElementById('btn-scale').addEventListener('click', () => {
+    const val = parseInt(document.getElementById('scale-input').value, 10);
+    if (Number.isFinite(val) && val > 0) postControl('/api/scale', { rate_per_sec: val });
+  });
+  document.getElementById('btn-stop').addEventListener('click', () => postControl('/api/stop', {}));
+  document.getElementById('btn-refresh-history').addEventListener('click', loadHistory);
+  document.getElementById('cmp-a').addEventListener('change', renderComparison);
+  document.getElementById('cmp-b').addEventListener('change', renderComparison);
+
+  initSession();
+  connectSse();
+  loadHistory();
+})();
+</script>
+</body>
+</html>

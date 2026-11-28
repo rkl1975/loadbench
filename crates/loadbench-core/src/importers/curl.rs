@@ -593,7 +593,7 @@ pub(crate) fn build_path_and_query(
     }
 }
 
-fn sensitive_query_env_var(param: &str) -> Option<&'static str> {
+pub(crate) fn sensitive_query_env_var(param: &str) -> Option<&'static str> {
     match param.to_ascii_lowercase().as_str() {
         "api_key" | "apikey" | "key" => Some("API_KEY"),
         "token" => Some("TOKEN"),

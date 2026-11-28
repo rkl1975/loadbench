@@ -36,6 +36,7 @@ use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
     is_sensitive_field_name,
 };
+use crate::thresholds::{ThresholdExpr, ThresholdMetric, ThresholdValue};
 use crate::transport::{
     ShutdownController, TransportConfig, TransportError, TransportPool, VuCookieJar,
 };
@@ -329,7 +330,7 @@ pub struct LiveMetricsSnapshot {
 }
 
 /// Summary metrics produced by a [`ScenarioRunner`] execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunSummary {
     pub http_reqs_total: u64,
     pub http_req_failed: u64,
@@ -350,6 +351,69 @@ pub struct RunSummary {
     pub feeder_exhausted_error: bool,
     pub teardown: TeardownSummary,
     pub errors: Vec<ErrorRecord>,
+}
+
+/// Genuine histogram-derived latency statistics in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencyStatsMs {
+    pub samples: u64,
+    pub min_ms: f64,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub max_ms: f64,
+}
+
+impl LatencyStatsMs {
+    /// Look up a quantile/aggregation value in milliseconds (e.g. `min`, `mean`, `p50`, `p90`, `p95`, `p99`, `p999`, `max`).
+    #[must_use]
+    pub fn quantile_ms(&self, quantile: &str) -> Option<f64> {
+        match quantile.trim().to_ascii_lowercase().as_str() {
+            "min" => Some(self.min_ms),
+            "mean" | "avg" => Some(self.mean_ms),
+            "p50" | "0.5" | "0.50" => Some(self.p50_ms),
+            "p90" | "0.9" | "0.90" => Some(self.p90_ms),
+            "p95" | "0.95" => Some(self.p95_ms),
+            "p99" | "0.99" => Some(self.p99_ms),
+            "p99.9" | "p999" | "0.999" => Some(self.p999_ms),
+            "max" => Some(self.max_ms),
+            _ => None,
+        }
+    }
+}
+
+/// Per-scenario execution counters and latency distributions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioRunStats {
+    pub http_reqs_total: u64,
+    pub http_req_failed: u64,
+    pub error_rate: f64,
+    pub service_latency: LatencyStatsMs,
+    pub co_latency: LatencyStatsMs,
+}
+
+/// Evaluation result for a single threshold expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunThresholdOutcome {
+    pub expression: String,
+    pub passed: bool,
+    pub actual: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Extended run output pairing [`RunSummary`] with full histogram distributions,
+/// per-scenario stats, and evaluated threshold outcomes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailedRunSummary {
+    pub summary: RunSummary,
+    pub service_latency: LatencyStatsMs,
+    pub co_latency: LatencyStatsMs,
+    pub scenario_stats: BTreeMap<String, ScenarioRunStats>,
+    pub thresholds_passed: bool,
+    pub threshold_outcomes: Vec<RunThresholdOutcome>,
 }
 
 /// Serializable summary of `teardown` execution.
@@ -408,9 +472,17 @@ pub struct DryRunSummary {
     pub rendered_preview_urls: Vec<String>,
 }
 
+struct ScenarioMetricsRuntime {
+    http_reqs_total: AtomicU64,
+    http_req_failed: AtomicU64,
+    service_hist: Mutex<Histogram<u64>>,
+    co_hist: Mutex<Histogram<u64>>,
+}
+
 struct RunnerRuntime {
     target_base: String,
     scenarios: Vec<CompiledScenario>,
+    scenario_metrics: Vec<ScenarioMetricsRuntime>,
     selector: WeightedSelector,
     pool: Arc<TransportPool>,
     teardown_pool: Arc<TransportPool>,
@@ -543,10 +615,24 @@ impl ScenarioRunner {
         let service_hist =
             new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?;
         let co_hist = new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?;
+        let mut scenario_metrics = Vec::with_capacity(compiled_scenarios.len());
+        for _ in &compiled_scenarios {
+            scenario_metrics.push(ScenarioMetricsRuntime {
+                http_reqs_total: AtomicU64::new(0),
+                http_req_failed: AtomicU64::new(0),
+                service_hist: Mutex::new(
+                    new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?,
+                ),
+                co_hist: Mutex::new(
+                    new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?,
+                ),
+            });
+        }
 
         let runtime = Arc::new(RunnerRuntime {
             target_base: spec.target.clone(),
             scenarios: compiled_scenarios,
+            scenario_metrics,
             selector,
             pool: Arc::new(pool),
             teardown_pool: Arc::new(teardown_pool),
@@ -652,8 +738,116 @@ impl ScenarioRunner {
                 .abort_on
                 .as_ref()
                 .is_some_and(AbortOnTracker::is_tripped),
-            aborted_by_sigint: self.runtime.shutdown_signal.stage() >= 1,
+            aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
         }
+    }
+
+    /// Compute genuine histogram-derived service latency statistics in milliseconds.
+    #[must_use]
+    pub fn service_latency_stats(&self) -> LatencyStatsMs {
+        let h = self
+            .runtime
+            .service_hist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        latency_stats_from_hist(&h)
+    }
+
+    /// Compute genuine histogram-derived coordination-omission-corrected latency statistics in milliseconds.
+    #[must_use]
+    pub fn co_latency_stats(&self) -> LatencyStatsMs {
+        let h = self
+            .runtime
+            .co_hist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        latency_stats_from_hist(&h)
+    }
+
+    /// Compute per-scenario request counters and histogram-derived latency statistics.
+    #[must_use]
+    pub fn scenario_stats(&self) -> BTreeMap<String, ScenarioRunStats> {
+        let mut out = BTreeMap::new();
+        for (sc, metrics) in self
+            .runtime
+            .scenarios
+            .iter()
+            .zip(self.runtime.scenario_metrics.iter())
+        {
+            let total = metrics.http_reqs_total.load(Ordering::Relaxed);
+            let failed = metrics.http_req_failed.load(Ordering::Relaxed);
+            let error_rate = if total > 0 {
+                failed as f64 / total as f64
+            } else {
+                0.0
+            };
+            let service_latency = {
+                let h = metrics
+                    .service_hist
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                latency_stats_from_hist(&h)
+            };
+            let co_latency = {
+                let h = metrics.co_hist.lock().unwrap_or_else(|p| p.into_inner());
+                latency_stats_from_hist(&h)
+            };
+            out.insert(
+                sc.name.clone(),
+                ScenarioRunStats {
+                    http_reqs_total: total,
+                    http_req_failed: failed,
+                    error_rate,
+                    service_latency,
+                    co_latency,
+                },
+            );
+        }
+        out
+    }
+
+    /// Evaluate `&self.spec.thresholds` against `summary` and this runner's genuine
+    /// global + per-scenario latency histograms.
+    #[must_use]
+    pub fn evaluate_thresholds(&self, summary: &RunSummary) -> (bool, Vec<RunThresholdOutcome>) {
+        let service = self.service_latency_stats();
+        let co = self.co_latency_stats();
+        let scenarios = self.scenario_stats();
+        evaluate_thresholds_with_stats(
+            &self.spec.thresholds,
+            summary,
+            &service,
+            Some(&co),
+            Some(&scenarios),
+        )
+    }
+
+    /// Execute the full `setup` -> `auth` -> `phases` -> `teardown` lifecycle and return
+    /// [`DetailedRunSummary`] with genuine histogram distributions, per-scenario stats,
+    /// and threshold outcomes.
+    pub async fn run_with_details(
+        &self,
+        install_ctrl_c: bool,
+    ) -> Result<DetailedRunSummary, RunnerError> {
+        let summary = self.run(install_ctrl_c).await?;
+        let service_latency = self.service_latency_stats();
+        let co_latency = self.co_latency_stats();
+        let scenario_stats = self.scenario_stats();
+        let (thresholds_passed, threshold_outcomes) = evaluate_thresholds_with_stats(
+            &self.spec.thresholds,
+            &summary,
+            &service_latency,
+            Some(&co_latency),
+            Some(&scenario_stats),
+        );
+        Ok(DetailedRunSummary {
+            summary,
+            service_latency,
+            co_latency,
+            scenario_stats,
+            thresholds_passed,
+            threshold_outcomes,
+        })
     }
 
     /// Execute `--dry-run`: compile everything, pull 1 preview row from each feeder,
@@ -1014,7 +1208,7 @@ impl ScenarioRunner {
                 .abort_on
                 .as_ref()
                 .is_some_and(AbortOnTracker::is_tripped),
-            aborted_by_sigint: self.runtime.shutdown_signal.stage() >= 1,
+            aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
             feeder_exhausted_error: self.runtime.feeder_exhausted_error.load(Ordering::Relaxed),
             teardown: teardown_report.into(),
             errors: self.runtime.error_ring.snapshot(),
@@ -1032,6 +1226,7 @@ async fn execute_iteration(
         rt.selector.select(&mut rng)
     };
     let scenario = &rt.scenarios[scenario_idx];
+    let sc_metrics = &rt.scenario_metrics[scenario_idx];
     let vu_id = iter_ctx.vu_id;
     let cookies = rt.cookies.get_or_create(vu_id);
 
@@ -1092,6 +1287,7 @@ async fn execute_iteration(
             Err(err) => {
                 record_step_error(
                     &rt,
+                    scenario_idx,
                     &taint_guard,
                     &scenario.name,
                     &step.compiled.label,
@@ -1146,6 +1342,9 @@ async fn execute_iteration(
         }
         rt.http_reqs_total
             .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+        sc_metrics
+            .http_reqs_total
+            .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
         let outcome = retry_res.final_output;
 
         let mut step_failed = false;
@@ -1155,6 +1354,8 @@ async fn execute_iteration(
                 if record_metrics {
                     record_latency(&rt.service_hist, sample.service_latency);
                     record_latency(&rt.co_hist, sample.co_corrected_latency);
+                    record_latency(&sc_metrics.service_hist, sample.service_latency);
+                    record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
                 }
 
                 let status = resp.status.as_u16();
@@ -1186,6 +1387,7 @@ async fn execute_iteration(
                     rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
                     record_step_error(
                         &rt,
+                        scenario_idx,
                         &taint_guard,
                         &scenario.name,
                         &step.compiled.label,
@@ -1202,6 +1404,7 @@ async fn execute_iteration(
                     step_failed = true;
                     record_step_error(
                         &rt,
+                        scenario_idx,
                         &taint_guard,
                         &scenario.name,
                         &step.compiled.label,
@@ -1236,6 +1439,7 @@ async fn execute_iteration(
                         rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
                         record_step_error(
                             &rt,
+                            scenario_idx,
                             &taint_guard,
                             &scenario.name,
                             &step.compiled.label,
@@ -1267,6 +1471,7 @@ async fn execute_iteration(
                 step_failed = true;
                 record_step_error(
                     &rt,
+                    scenario_idx,
                     &taint_guard,
                     &scenario.name,
                     &step.compiled.label,
@@ -1311,6 +1516,7 @@ async fn execute_iteration(
 #[allow(clippy::too_many_arguments)]
 fn record_step_error(
     rt: &RunnerRuntime,
+    scenario_idx: usize,
     taint_guard: &EphemeralTaintGuard<'_>,
     scenario: &str,
     step: &str,
@@ -1324,6 +1530,9 @@ fn record_step_error(
     resp_body: Option<&[u8]>,
 ) {
     rt.http_req_failed.fetch_add(1, Ordering::Relaxed);
+    if let Some(sc_metrics) = rt.scenario_metrics.get(scenario_idx) {
+        sc_metrics.http_req_failed.fetch_add(1, Ordering::Relaxed);
+    }
     rt.error_ring.record_with_guard(
         RawErrorSample {
             scenario,
@@ -1339,6 +1548,23 @@ fn record_step_error(
         },
         taint_guard,
     );
+}
+
+fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
+    if hist.is_empty() {
+        return LatencyStatsMs::default();
+    }
+    LatencyStatsMs {
+        samples: hist.len(),
+        min_ms: hist.min() as f64 / 1000.0,
+        mean_ms: hist.mean() / 1000.0,
+        p50_ms: hist.value_at_quantile(0.50) as f64 / 1000.0,
+        p90_ms: hist.value_at_quantile(0.90) as f64 / 1000.0,
+        p95_ms: hist.value_at_quantile(0.95) as f64 / 1000.0,
+        p99_ms: hist.value_at_quantile(0.99) as f64 / 1000.0,
+        p999_ms: hist.value_at_quantile(0.999) as f64 / 1000.0,
+        max_ms: hist.max() as f64 / 1000.0,
+    }
 }
 
 async fn wait_for_stop(rx: &mut watch::Receiver<u8>) {
@@ -1394,6 +1620,13 @@ fn build_phase_schedule(
             None => base,
         }
     };
+    let cap_ramping_vus = |configured: Option<u64>, default_val: usize| -> usize {
+        let base = configured.map_or(default_val, |v| v as usize);
+        match policy_max_in_flight {
+            Some(cap) => base.min(cap as usize),
+            None => base,
+        }
+    };
 
     match phase.executor {
         ExecutorKind::ConstantArrivalRate => {
@@ -1422,8 +1655,8 @@ fn build_phase_schedule(
             Ok(PhaseSchedule::ConstantVus { vus, duration: dur })
         }
         ExecutorKind::RampingVus => {
-            let start_vus = cap_in_flight(phase.start_vus, 0);
-            let end_vus = cap_in_flight(phase.end_vus, 1);
+            let start_vus = cap_ramping_vus(phase.start_vus, 0);
+            let end_vus = cap_ramping_vus(phase.end_vus, 1);
             Ok(PhaseSchedule::RampingVus {
                 start_vus,
                 end_vus,
@@ -1433,52 +1666,340 @@ fn build_phase_schedule(
     }
 }
 
-/// Evaluate simple `thresholds` strings against a [`RunSummary`].
-///
-/// Supports `http_req_failed <op> <val>`, `http_req_duration <op> <dur>`,
-/// `policy_throttled_total <op> <val>`, and `dropped_iterations <op> <val>`.
-pub fn evaluate_run_thresholds(thresholds: &[String], summary: &RunSummary) -> bool {
-    for expr in thresholds {
-        let parts: Vec<&str> = expr.split_whitespace().collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let metric = parts[0].split('{').next().unwrap_or(parts[0]);
-        let op = parts[1];
-        let rhs_raw = parts[2];
+enum LatencySource<'a> {
+    Full(&'a LatencyStatsMs),
+    SummaryOnly {
+        p50_ms: Option<f64>,
+        p95_ms: f64,
+        p99_ms: Option<f64>,
+    },
+}
 
-        let lhs = match metric {
-            "http_req_failed" => summary.error_rate,
-            "http_req_duration" | "http_req_service_duration" => summary.p95_service_ms,
-            "iteration_co_duration" => summary.p95_co_ms,
-            "policy_throttled_total" => summary.policy_throttled_total as f64,
-            "dropped_iterations" => summary.dropped_iterations as f64,
-            _ => continue,
-        };
-
-        let rhs = if let Some(ms) = rhs_raw.strip_suffix("ms") {
-            ms.parse::<f64>().unwrap_or(0.0)
-        } else if let Some(s) = rhs_raw.strip_suffix('s') {
-            s.parse::<f64>().unwrap_or(0.0) * 1000.0
-        } else if let Some(pct) = rhs_raw.strip_suffix('%') {
-            pct.parse::<f64>().unwrap_or(0.0) / 100.0
-        } else {
-            rhs_raw.parse::<f64>().unwrap_or(0.0)
-        };
-
-        let ok = match op {
-            "<" => lhs < rhs,
-            "<=" => lhs <= rhs,
-            ">" => lhs > rhs,
-            ">=" => lhs >= rhs,
-            "==" => (lhs - rhs).abs() < f64::EPSILON,
-            _ => true,
-        };
-        if !ok {
-            return false;
+impl LatencySource<'_> {
+    fn quantile_us(&self, quantile: &str) -> Result<f64, String> {
+        match self {
+            Self::Full(stats) => stats
+                .quantile_ms(quantile)
+                .map(|ms| ms * 1000.0)
+                .ok_or_else(|| format!("unsupported quantile '{quantile}'")),
+            Self::SummaryOnly {
+                p50_ms,
+                p95_ms,
+                p99_ms,
+            } => match quantile.trim().to_ascii_lowercase().as_str() {
+                "p50" | "0.5" | "0.50" => p50_ms
+                    .map(|ms| ms * 1000.0)
+                    .ok_or_else(|| format!("quantile '{quantile}' requires histogram stats")),
+                "p95" | "0.95" => Ok(p95_ms * 1000.0),
+                "p99" | "0.99" => p99_ms
+                    .map(|ms| ms * 1000.0)
+                    .ok_or_else(|| format!("quantile '{quantile}' requires histogram stats")),
+                "min" | "mean" | "avg" | "p90" | "0.9" | "0.90" | "p99.9" | "p999" | "0.999"
+                | "max" => Err(format!("quantile '{quantile}' requires histogram stats")),
+                other => Err(format!("unsupported quantile '{other}'")),
+            },
         }
     }
-    true
+}
+
+/// Evaluate `thresholds` strings against a [`RunSummary`], returning overall pass status
+/// and per-expression [`RunThresholdOutcome`]s.
+///
+/// Fails closed (`passed = false`) on invalid syntax, unparseable RHS values, unknown
+/// metrics/quantiles/scenarios, or incompatible units. Skips `baseline_diff{...}` (which
+/// is evaluated separately with `--baseline`).
+#[must_use]
+pub fn evaluate_run_thresholds_detailed(
+    thresholds: &[String],
+    summary: &RunSummary,
+) -> (bool, Vec<RunThresholdOutcome>) {
+    evaluate_thresholds_inner(thresholds, summary, None, None, None)
+}
+
+/// Evaluate `thresholds` strings using genuine [`LatencyStatsMs`] and optional per-scenario
+/// [`ScenarioRunStats`], returning overall pass status and per-expression outcomes.
+#[must_use]
+pub fn evaluate_thresholds_with_stats(
+    thresholds: &[String],
+    summary: &RunSummary,
+    service_latency: &LatencyStatsMs,
+    co_latency: Option<&LatencyStatsMs>,
+    scenario_stats: Option<&BTreeMap<String, ScenarioRunStats>>,
+) -> (bool, Vec<RunThresholdOutcome>) {
+    evaluate_thresholds_inner(
+        thresholds,
+        summary,
+        Some(service_latency),
+        co_latency,
+        scenario_stats,
+    )
+}
+
+/// Evaluate `thresholds` strings against a [`RunSummary`].
+///
+/// Delegates to [`evaluate_run_thresholds_detailed`] and returns whether all evaluated
+/// thresholds passed.
+#[must_use]
+pub fn evaluate_run_thresholds(thresholds: &[String], summary: &RunSummary) -> bool {
+    evaluate_run_thresholds_detailed(thresholds, summary).0
+}
+
+fn evaluate_thresholds_inner(
+    thresholds: &[String],
+    summary: &RunSummary,
+    service_latency: Option<&LatencyStatsMs>,
+    co_latency: Option<&LatencyStatsMs>,
+    scenario_stats: Option<&BTreeMap<String, ScenarioRunStats>>,
+) -> (bool, Vec<RunThresholdOutcome>) {
+    let mut outcomes = Vec::with_capacity(thresholds.len());
+    let mut all_passed = true;
+
+    for raw_expr in thresholds {
+        let parsed = match ThresholdExpr::parse(raw_expr) {
+            Ok(expr) => expr,
+            Err(err) => {
+                all_passed = false;
+                outcomes.push(RunThresholdOutcome {
+                    expression: raw_expr.clone(),
+                    passed: false,
+                    actual: None,
+                    message: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
+
+        if parsed.metric == ThresholdMetric::BaselineDiff {
+            continue;
+        }
+
+        let outcome = evaluate_parsed_run_threshold(
+            &parsed,
+            summary,
+            service_latency,
+            co_latency,
+            scenario_stats,
+        );
+        if !outcome.passed {
+            all_passed = false;
+        }
+        outcomes.push(outcome);
+    }
+
+    (all_passed, outcomes)
+}
+
+fn evaluate_parsed_run_threshold(
+    expr: &ThresholdExpr,
+    summary: &RunSummary,
+    service_latency: Option<&LatencyStatsMs>,
+    co_latency: Option<&LatencyStatsMs>,
+    scenario_stats: Option<&BTreeMap<String, ScenarioRunStats>>,
+) -> RunThresholdOutcome {
+    let fail = |msg: String, actual: Option<String>| RunThresholdOutcome {
+        expression: expr.raw.clone(),
+        passed: false,
+        actual,
+        message: Some(msg),
+    };
+
+    match expr.metric {
+        ThresholdMetric::HttpReqDuration
+        | ThresholdMetric::HttpReqServiceDuration
+        | ThresholdMetric::IterationCoDuration => {
+            for key in expr.tags.keys() {
+                if key != "quantile" && key != "scenario" {
+                    return fail(
+                        format!("unsupported tag '{key}' in threshold '{}'", expr.raw),
+                        None,
+                    );
+                }
+            }
+
+            let source = if let Some(scenario_name) = expr.tags.get("scenario") {
+                let Some(map) = scenario_stats else {
+                    return fail(
+                        format!("scenario filter '{scenario_name}' requires per-scenario stats"),
+                        None,
+                    );
+                };
+                let Some(sc) = map.get(scenario_name) else {
+                    return fail(
+                        format!("unknown scenario '{scenario_name}' in threshold"),
+                        None,
+                    );
+                };
+                match expr.metric {
+                    ThresholdMetric::IterationCoDuration => LatencySource::Full(&sc.co_latency),
+                    _ => LatencySource::Full(&sc.service_latency),
+                }
+            } else {
+                match expr.metric {
+                    ThresholdMetric::IterationCoDuration => match co_latency {
+                        Some(stats) => LatencySource::Full(stats),
+                        None => LatencySource::SummaryOnly {
+                            p50_ms: None,
+                            p95_ms: summary.p95_co_ms,
+                            p99_ms: None,
+                        },
+                    },
+                    _ => match service_latency {
+                        Some(stats) => LatencySource::Full(stats),
+                        None => LatencySource::SummaryOnly {
+                            p50_ms: Some(summary.p50_service_ms),
+                            p95_ms: summary.p95_service_ms,
+                            p99_ms: Some(summary.p99_service_ms),
+                        },
+                    },
+                }
+            };
+
+            let quantile = expr
+                .tags
+                .get("quantile")
+                .map(String::as_str)
+                .unwrap_or("p95");
+            let actual_us = match source.quantile_us(quantile) {
+                Ok(v) => v,
+                Err(msg) => return fail(msg, None),
+            };
+            let actual_str = format!("{:.3}ms", actual_us / 1000.0);
+
+            let target_us = match expr.value {
+                ThresholdValue::DurationMicros(us) => us,
+                ThresholdValue::Number(ms) => ms * 1_000.0,
+                ThresholdValue::Percent(_) => {
+                    return fail(
+                        format!(
+                            "incompatible percentage unit for duration metric '{}'",
+                            expr.raw
+                        ),
+                        Some(actual_str),
+                    );
+                }
+            };
+
+            let passed = expr.op.evaluate(actual_us, target_us);
+            RunThresholdOutcome {
+                expression: expr.raw.clone(),
+                passed,
+                actual: Some(actual_str),
+                message: None,
+            }
+        }
+        ThresholdMetric::HttpReqFailed => {
+            for key in expr.tags.keys() {
+                if key != "scenario" {
+                    return fail(
+                        format!(
+                            "unsupported tag '{key}' for http_req_failed in '{}'",
+                            expr.raw
+                        ),
+                        None,
+                    );
+                }
+            }
+            let ratio = if let Some(scenario_name) = expr.tags.get("scenario") {
+                let Some(map) = scenario_stats else {
+                    return fail(
+                        format!("scenario filter '{scenario_name}' requires per-scenario stats"),
+                        None,
+                    );
+                };
+                let Some(sc) = map.get(scenario_name) else {
+                    return fail(
+                        format!("unknown scenario '{scenario_name}' in threshold"),
+                        None,
+                    );
+                };
+                sc.error_rate
+            } else {
+                summary.error_rate
+            };
+
+            let (actual, target, actual_str) = match expr.value {
+                ThresholdValue::Number(n) => (ratio, n, format!("{ratio:.6}")),
+                ThresholdValue::Percent(pct) => {
+                    (ratio * 100.0, pct, format!("{:.4}%", ratio * 100.0))
+                }
+                ThresholdValue::DurationMicros(_) => {
+                    return fail(
+                        format!(
+                            "incompatible duration unit for http_req_failed '{}'",
+                            expr.raw
+                        ),
+                        Some(format!("{ratio:.6}")),
+                    );
+                }
+            };
+
+            RunThresholdOutcome {
+                expression: expr.raw.clone(),
+                passed: expr.op.evaluate(actual, target),
+                actual: Some(actual_str),
+                message: None,
+            }
+        }
+        ThresholdMetric::DroppedIterations => {
+            if !expr.tags.is_empty() {
+                return fail(
+                    format!(
+                        "unsupported tag filter for dropped_iterations in '{}'",
+                        expr.raw
+                    ),
+                    None,
+                );
+            }
+            let actual = summary.dropped_iterations as f64;
+            let actual_str = summary.dropped_iterations.to_string();
+            let ThresholdValue::Number(target) = expr.value else {
+                return fail(
+                    format!("incompatible unit for dropped_iterations '{}'", expr.raw),
+                    Some(actual_str),
+                );
+            };
+            RunThresholdOutcome {
+                expression: expr.raw.clone(),
+                passed: expr.op.evaluate(actual, target),
+                actual: Some(actual_str),
+                message: None,
+            }
+        }
+        ThresholdMetric::PolicyThrottledTotal => {
+            if !expr.tags.is_empty() {
+                return fail(
+                    format!(
+                        "unsupported tag filter for policy_throttled_total in '{}'",
+                        expr.raw
+                    ),
+                    None,
+                );
+            }
+            let actual = summary.policy_throttled_total as f64;
+            let actual_str = summary.policy_throttled_total.to_string();
+            let ThresholdValue::Number(target) = expr.value else {
+                return fail(
+                    format!(
+                        "incompatible unit for policy_throttled_total '{}'",
+                        expr.raw
+                    ),
+                    Some(actual_str),
+                );
+            };
+            RunThresholdOutcome {
+                expression: expr.raw.clone(),
+                passed: expr.op.evaluate(actual, target),
+                actual: Some(actual_str),
+                message: None,
+            }
+        }
+        ThresholdMetric::BaselineDiff => RunThresholdOutcome {
+            expression: expr.raw.clone(),
+            passed: true,
+            actual: None,
+            message: None,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1509,5 +2030,235 @@ mod tests {
         }
 
         assert!(ThinkTime::parse("uniform(50ms, 10ms)", "/think_time").is_err());
+    }
+
+    #[test]
+    fn evaluate_thresholds_honors_quantiles_scenarios_units_and_fails_closed() {
+        let summary = RunSummary {
+            http_reqs_total: 100,
+            http_req_failed: 2,
+            error_rate: 0.02,
+            dropped_iterations: 0,
+            policy_throttled_total: 1,
+            p50_service_ms: 15.0,
+            p95_service_ms: 120.0,
+            p99_service_ms: 250.0,
+            p95_co_ms: 180.0,
+            ..Default::default()
+        };
+
+        // Summary-only mode honors p50/p95/p99, skips baseline_diff, and handles != and units.
+        let (passed, outcomes) = evaluate_run_thresholds_detailed(
+            &[
+                "http_req_duration{quantile:p50}<20ms".to_string(),
+                "http_req_duration{quantile:p99} <= 0.3s".to_string(),
+                "http_req_failed <= 2%".to_string(),
+                "dropped_iterations != 5".to_string(),
+                "policy_throttled_total == 1".to_string(),
+                "baseline_diff{metric:http_req_duration,quantile:p95} < +15%".to_string(),
+            ],
+            &summary,
+        );
+        assert!(passed, "expected pass, got outcomes: {outcomes:?}");
+        assert_eq!(outcomes.len(), 5, "baseline_diff must be skipped");
+
+        // p99 check fails when violated (not hardcoded to p95!).
+        assert!(!evaluate_run_thresholds(
+            &["http_req_duration{quantile:p99} < 200ms".to_string()],
+            &summary
+        ));
+
+        // Fail closed on invalid syntax, unparseable RHS, unknown metric/op/quantile/unit.
+        for bad in [
+            "http_req_duration < not_a_number",
+            "http_req_duration < 100zz",
+            "http_req_duration ~= 100ms",
+            "unknown_metric < 10",
+            "http_req_duration{quantile:p42} < 100ms",
+            "http_req_duration < 15%",
+            "http_req_failed < 10ms",
+            "dropped_iterations < 5s",
+            "just_one_token",
+        ] {
+            let (ok, res) = evaluate_run_thresholds_detailed(&[bad.to_string()], &summary);
+            assert!(!ok, "invalid expression '{bad}' must fail closed");
+            assert!(!res[0].passed);
+            assert!(res[0].message.is_some());
+        }
+
+        // Full histogram stats + per-scenario evaluation.
+        let service_stats = LatencyStatsMs {
+            samples: 100,
+            min_ms: 2.5,
+            mean_ms: 35.0,
+            p50_ms: 15.0,
+            p90_ms: 90.0,
+            p95_ms: 120.0,
+            p99_ms: 250.0,
+            p999_ms: 400.0,
+            max_ms: 500.0,
+        };
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            "checkout".to_string(),
+            ScenarioRunStats {
+                http_reqs_total: 40,
+                http_req_failed: 1,
+                error_rate: 0.025,
+                service_latency: LatencyStatsMs {
+                    samples: 40,
+                    min_ms: 5.0,
+                    mean_ms: 42.0,
+                    p50_ms: 30.0,
+                    p90_ms: 85.0,
+                    p95_ms: 110.0,
+                    p99_ms: 190.0,
+                    p999_ms: 210.0,
+                    max_ms: 220.0,
+                },
+                co_latency: LatencyStatsMs::default(),
+            },
+        );
+
+        let (ok, sc_outcomes) = evaluate_thresholds_with_stats(
+            &[
+                "http_req_duration{quantile:min} >= 2000us".to_string(),
+                "http_req_duration{quantile:mean} < 40ms".to_string(),
+                "http_req_duration{quantile:p90} <= 90ms".to_string(),
+                "http_req_duration{quantile:max} <= 500ms".to_string(),
+                "http_req_duration{scenario:checkout,quantile:p99} < 200ms".to_string(),
+                "http_req_failed{scenario:checkout} <= 3%".to_string(),
+            ],
+            &summary,
+            &service_stats,
+            None,
+            Some(&scenarios),
+        );
+        assert!(ok, "unexpected failure: {sc_outcomes:?}");
+
+        // Unknown scenario must fail closed.
+        let (unknown_ok, _) = evaluate_thresholds_with_stats(
+            &["http_req_duration{scenario:missing,quantile:p95} < 200ms".to_string()],
+            &summary,
+            &service_stats,
+            None,
+            Some(&scenarios),
+        );
+        assert!(!unknown_ok);
+    }
+
+    #[test]
+    fn ramping_vus_preserves_zero_start_and_end_vus() {
+        let phase_zero_start = PhaseConfig {
+            name: "ramp_up".to_string(),
+            executor: ExecutorKind::RampingVus,
+            rate: None,
+            start_rate: None,
+            end_rate: None,
+            vus: None,
+            start_vus: Some(0),
+            end_vus: Some(10),
+            duration: "5s".to_string(),
+            max_in_flight: None,
+            record_metrics: true,
+        };
+        let sched = build_phase_schedule(&phase_zero_start, 0, Some(4)).expect("schedule");
+        assert_eq!(
+            sched,
+            PhaseSchedule::RampingVus {
+                start_vus: 0,
+                end_vus: 4,
+                duration: Duration::from_secs(5),
+            }
+        );
+
+        let phase_zero_end = PhaseConfig {
+            name: "ramp_down".to_string(),
+            executor: ExecutorKind::RampingVus,
+            rate: None,
+            start_rate: None,
+            end_rate: None,
+            vus: None,
+            start_vus: Some(6),
+            end_vus: Some(0),
+            duration: "5s".to_string(),
+            max_in_flight: None,
+            record_metrics: true,
+        };
+        let sched_down = build_phase_schedule(&phase_zero_end, 1, None).expect("schedule");
+        assert_eq!(
+            sched_down,
+            PhaseSchedule::RampingVus {
+                start_vus: 6,
+                end_vus: 0,
+                duration: Duration::from_secs(5),
+            }
+        );
+
+        // ConstantVus still enforces minimum of 1 VU.
+        let constant_zero = PhaseConfig {
+            name: "const".to_string(),
+            executor: ExecutorKind::ConstantVus,
+            rate: None,
+            start_rate: None,
+            end_rate: None,
+            vus: Some(0),
+            start_vus: None,
+            end_vus: None,
+            duration: "5s".to_string(),
+            max_in_flight: None,
+            record_metrics: true,
+        };
+        let const_sched = build_phase_schedule(&constant_zero, 2, None).expect("schedule");
+        assert_eq!(
+            const_sched,
+            PhaseSchedule::ConstantVus {
+                vus: 1,
+                duration: Duration::from_secs(5),
+            }
+        );
+    }
+
+    #[test]
+    fn latency_stats_from_hist_handles_empty_and_populated_histograms() {
+        let empty = new_u64_aggregate().expect("hist");
+        let empty_stats = latency_stats_from_hist(&empty);
+        assert_eq!(empty_stats, LatencyStatsMs::default());
+
+        let mut h = new_u64_aggregate().expect("hist");
+        for ms in [10u64, 20, 30, 40, 50, 60, 70, 80, 90, 100] {
+            h.record(ms * 1_000).expect("record");
+        }
+        let stats = latency_stats_from_hist(&h);
+        assert_eq!(stats.samples, 10);
+        assert!((stats.min_ms - 10.0).abs() <= 0.1);
+        assert!((stats.mean_ms - 55.0).abs() <= 0.5);
+        assert!((stats.p90_ms - 90.0).abs() <= 1.0);
+        assert!((stats.max_ms - 100.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn shutdown_signal_separates_sigint_from_internal_graceful_stop() {
+        let sig = ShutdownSignal::new(ShutdownController::new(), ShutdownController::new());
+        assert_eq!(sig.stage(), 0);
+        assert!(!sig.sigint_triggered());
+
+        sig.trigger_graceful_stop();
+        assert_eq!(sig.stage(), 1);
+        assert!(
+            !sig.sigint_triggered(),
+            "internal graceful stop must not mark sigint_triggered"
+        );
+
+        sig.trigger_hard_stop();
+        assert_eq!(sig.stage(), 2);
+        assert!(
+            !sig.sigint_triggered(),
+            "internal hard stop must not mark sigint_triggered"
+        );
+
+        let sig2 = ShutdownSignal::new(ShutdownController::new(), ShutdownController::new());
+        assert_eq!(sig2.handle_sigint(), 1);
+        assert!(sig2.sigint_triggered());
     }
 }

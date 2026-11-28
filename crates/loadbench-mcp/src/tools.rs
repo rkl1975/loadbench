@@ -3,18 +3,19 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 
 use loadbench_core::config::ConfigError;
-use loadbench_core::engine::{LiveMetricsSnapshot, RunSummary, ScenarioRunner};
+use loadbench_core::engine::{DetailedRunSummary, LiveMetricsSnapshot, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::SsrfPolicy;
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
 };
 use loadbench_report::{
-    DEFAULT_MIN_SAMPLES, DiffOptions, EnvironmentFingerprint, GeneratorHealth, LatencyStats,
-    RunReport, RunSummary as ReportRunSummary, SCHEMA_VERSION, diff_reports, render_diff_summary,
+    DEFAULT_MIN_SAMPLES, DiffOptions, EnvironmentFingerprint, ErrorSample, GeneratorHealth,
+    LatencyStats, RunReport, RunSummary as ReportRunSummary, SCHEMA_VERSION, ThresholdOutcome,
+    diff_reports, format_utc_timestamp, render_diff_summary,
 };
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
@@ -42,9 +43,10 @@ struct RunEntry {
     status: RunStatus,
     runner: Arc<ScenarioRunner>,
     effective_policy: loadbench_core::safety::EffectivePolicy,
-    summary: Option<RunSummary>,
+    details: Option<DetailedRunSummary>,
     error: Option<String>,
     started_at: Instant,
+    completed_at: Option<SystemTime>,
     duration_secs: Option<f64>,
 }
 
@@ -427,7 +429,8 @@ async fn handle_run_test(
         .map_err(|e| McpError::invalid_params(format!("feeder open failed: {e}"), None))?;
 
     let redactor = sandbox.env().build_redactor();
-    let target = spec.target.clone();
+    let target = redactor.scrub_url(&spec.target);
+    let redactor_clone = redactor.clone();
 
     let runner = ScenarioRunner::new_with_feeders(
         spec,
@@ -456,9 +459,10 @@ async fn handle_run_test(
                 status: RunStatus::Running,
                 runner: Arc::clone(&runner),
                 effective_policy: effective.clone(),
-                summary: None,
+                details: None,
                 error: None,
                 started_at,
+                completed_at: None,
                 duration_secs: None,
             },
         );
@@ -468,24 +472,27 @@ async fn handle_run_test(
     let run_id_clone = run_id.clone();
     let runner_clone = Arc::clone(&runner);
     tokio::spawn(async move {
-        let outcome = runner_clone.run(false).await;
+        let outcome = runner_clone.run_with_details(false).await;
         let elapsed = started_at.elapsed().as_secs_f64();
+        let completed_at = SystemTime::now();
         let mut guard = reg_clone.entries.write().await;
         if let Some(entry) = guard.get_mut(&run_id_clone) {
             entry.duration_secs = Some(elapsed);
+            entry.completed_at = Some(completed_at);
             match outcome {
-                Ok(summary) => {
-                    entry.status =
-                        if entry.status == RunStatus::Stopping || summary.aborted_by_sigint {
-                            RunStatus::Stopped
-                        } else {
-                            RunStatus::Completed
-                        };
-                    entry.summary = Some(summary);
+                Ok(detailed) => {
+                    entry.status = if entry.status == RunStatus::Stopping
+                        || detailed.summary.aborted_by_sigint
+                    {
+                        RunStatus::Stopped
+                    } else {
+                        RunStatus::Completed
+                    };
+                    entry.details = Some(detailed);
                 }
                 Err(err) => {
                     entry.status = RunStatus::Failed;
-                    entry.error = Some(err.to_string());
+                    entry.error = Some(redactor_clone.scrub_str(&err.to_string()));
                 }
             }
         }
@@ -546,7 +553,7 @@ async fn handle_get_results(
         })));
     }
 
-    let Some(mut summary) = entry.summary.clone() else {
+    let Some(mut summary) = entry.details.as_ref().map(|d| d.summary.clone()) else {
         return Ok(json_text_result(serde_json::json!({
             "run_id": entry.run_id,
             "target": entry.target,
@@ -651,10 +658,22 @@ async fn handle_diff_baseline(
             let entry = guard.get(run_id).ok_or_else(|| {
                 McpError::invalid_params(format!("unknown current_run_id: {run_id}"), None)
             })?;
-            let summary = entry.summary.as_ref().ok_or_else(|| {
+            if let Some(err) = &entry.error {
+                return Err(McpError::invalid_params(
+                    format!("run_id '{run_id}' failed: {err}"),
+                    None,
+                ));
+            }
+            if entry.status == RunStatus::Failed {
+                return Err(McpError::invalid_params(
+                    format!("run_id '{run_id}' failed"),
+                    None,
+                ));
+            }
+            let detailed = entry.details.as_ref().ok_or_else(|| {
                 McpError::invalid_params(format!("run_id '{run_id}' has not completed yet"), None)
             })?;
-            run_entry_to_report(entry, summary)
+            run_entry_to_report(entry, detailed)
         }
         (None, Some(path)) => {
             let current_json = sandbox
@@ -709,22 +728,46 @@ async fn handle_diff_baseline(
     }
 }
 
-fn run_entry_to_report(entry: &RunEntry, summary: &RunSummary) -> RunReport {
+fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunReport {
+    let summary = &detailed.summary;
     let duration_secs = entry.duration_secs.unwrap_or(0.0).max(0.001);
-    let ts = SystemTime::UNIX_EPOCH
-        .elapsed()
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let _ = UNIX_EPOCH;
+    let timestamp = format_utc_timestamp(entry.completed_at.unwrap_or_else(SystemTime::now));
+    let mut environment = EnvironmentFingerprint::capture();
+    environment.target_host = Some(entry.target.clone());
+
+    let thresholds = detailed
+        .threshold_outcomes
+        .iter()
+        .map(|o| ThresholdOutcome {
+            expression: o.expression.clone(),
+            passed: o.passed,
+            actual: o.actual.clone(),
+            message: o.message.clone(),
+        })
+        .collect();
+
+    let errors = summary
+        .errors
+        .iter()
+        .map(|e| ErrorSample {
+            scenario: e.scenario.clone(),
+            step: e.step.clone(),
+            status: e.status,
+            count: 1,
+            message: e.error.clone(),
+        })
+        .collect();
+
     RunReport {
         schema_version: SCHEMA_VERSION.to_string(),
         run_id: entry.run_id.clone(),
-        timestamp: ts.to_string(),
+        timestamp,
         target: entry.target.clone(),
         duration_secs,
-        environment: EnvironmentFingerprint::default(),
+        environment,
         generator_health: GeneratorHealth {
             dropped_iterations: summary.dropped_iterations,
+            policy_throttled_total: summary.policy_throttled_total,
             ..Default::default()
         },
         summary: ReportRunSummary {
@@ -732,23 +775,262 @@ fn run_entry_to_report(entry: &RunEntry, summary: &RunSummary) -> RunReport {
             http_req_failed: summary.http_req_failed,
             error_rate: summary.error_rate,
             rps: summary.http_reqs_total as f64 / duration_secs,
-            iterations_total: summary.completed_iterations,
+            iterations_total: summary
+                .completed_iterations
+                .saturating_add(summary.interrupted_iterations),
             retries_total: summary.retries_total,
             http_req_duration_ms: LatencyStats {
-                samples: summary.http_reqs_total,
-                min: summary.p50_service_ms,
-                mean: summary.p50_service_ms,
-                p50: summary.p50_service_ms,
-                p90: summary.p95_service_ms,
-                p95: summary.p95_service_ms,
-                p99: summary.p99_service_ms,
-                max: summary.p99_service_ms,
+                samples: detailed.service_latency.samples,
+                min: detailed.service_latency.min_ms,
+                mean: detailed.service_latency.mean_ms,
+                p50: detailed.service_latency.p50_ms,
+                p90: detailed.service_latency.p90_ms,
+                p95: detailed.service_latency.p95_ms,
+                p99: detailed.service_latency.p99_ms,
+                max: detailed.service_latency.max_ms,
             },
             metrics: BTreeMap::new(),
         },
-        thresholds: Vec::new(),
-        errors: Vec::new(),
+        thresholds,
+        errors,
         series: Vec::new(),
         repeat_runs: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loadbench_core::config::{self, EnvOptions, ProcessEnv};
+    use loadbench_core::engine::{LatencyStatsMs, RunSummary, RunThresholdOutcome};
+    use loadbench_core::metrics::ErrorRecord;
+    use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Redactor};
+    use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig};
+    use std::time::UNIX_EPOCH;
+
+    #[tokio::test]
+    async fn run_entry_to_report_populates_real_latency_utc_timestamp_env_health_and_thresholds() {
+        let yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com?token=secret_123\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n";
+        let spec = config::validate_str_with_env(
+            yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+        let effective = EffectivePolicy {
+            allow_hosts: vec!["staging.example.com".to_string()],
+            max_rps: Some(10),
+            max_in_flight: Some(2),
+            cidrs: Default::default(),
+            abort_on: None,
+        };
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let redactor = Redactor::new();
+        let scrubbed_target = redactor.scrub_url(&spec.target);
+        let runner = Arc::new(
+            ScenarioRunner::new(
+                spec,
+                effective.clone(),
+                None,
+                redactor,
+                TransportConfig::default(),
+                dns,
+                DEFAULT_ERROR_RING_CAPACITY,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let entry = RunEntry {
+            run_id: "run-mcp-1".to_string(),
+            target: scrubbed_target.clone(),
+            status: RunStatus::Completed,
+            runner,
+            effective_policy: effective,
+            details: None,
+            error: None,
+            started_at: Instant::now(),
+            completed_at: Some(UNIX_EPOCH + std::time::Duration::from_secs(1_795_843_811)),
+            duration_secs: Some(2.0),
+        };
+
+        let detailed = DetailedRunSummary {
+            summary: RunSummary {
+                http_reqs_total: 40,
+                http_req_failed: 1,
+                error_rate: 0.025,
+                retries_total: 2,
+                policy_throttled_total: 7,
+                dropped_iterations: 3,
+                interrupted_iterations: 4,
+                completed_iterations: 36,
+                p50_service_ms: 10.0,
+                p95_service_ms: 25.0,
+                p99_service_ms: 40.0,
+                errors: vec![ErrorRecord {
+                    timestamp_ms: 100,
+                    scenario: "s1".to_string(),
+                    step: "step0".to_string(),
+                    method: "GET".to_string(),
+                    url: "https://staging.example.com".to_string(),
+                    status: Some(502),
+                    error: "bad gateway".to_string(),
+                    request_headers: Vec::new(),
+                    request_body_snippet: None,
+                    response_headers: Vec::new(),
+                    response_body_snippet: None,
+                }],
+                ..Default::default()
+            },
+            service_latency: LatencyStatsMs {
+                samples: 40,
+                min_ms: 1.5,
+                mean_ms: 12.25,
+                p50_ms: 10.0,
+                p90_ms: 21.0,
+                p95_ms: 25.0,
+                p99_ms: 40.0,
+                p999_ms: 45.0,
+                max_ms: 52.0,
+            },
+            co_latency: LatencyStatsMs::default(),
+            scenario_stats: BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: vec![RunThresholdOutcome {
+                expression: "http_req_duration{quantile:p90} < 30ms".to_string(),
+                passed: true,
+                actual: Some("21.000ms".to_string()),
+                message: None,
+            }],
+        };
+
+        let report = run_entry_to_report(&entry, &detailed);
+        assert_eq!(report.timestamp, "2026-11-28T05:30:11Z");
+        assert!(!report.target.contains("secret_123"));
+        assert!(!report.environment.os.is_empty());
+        assert!(!report.environment.arch.is_empty());
+        assert!(report.environment.cpu_cores > 0);
+        assert_eq!(
+            report.environment.target_host.as_deref(),
+            Some(scrubbed_target.as_str())
+        );
+        assert_eq!(report.generator_health.dropped_iterations, 3);
+        assert_eq!(report.generator_health.policy_throttled_total, 7);
+        assert_eq!(report.summary.iterations_total, 40);
+        assert_eq!(report.summary.http_req_duration_ms.samples, 40);
+        assert!((report.summary.http_req_duration_ms.min - 1.5).abs() < f64::EPSILON);
+        assert!((report.summary.http_req_duration_ms.mean - 12.25).abs() < f64::EPSILON);
+        assert!((report.summary.http_req_duration_ms.p90 - 21.0).abs() < f64::EPSILON);
+        assert!((report.summary.http_req_duration_ms.max - 52.0).abs() < f64::EPSILON);
+        assert_eq!(report.thresholds.len(), 1);
+        assert_eq!(
+            report.thresholds[0].expression,
+            "http_req_duration{quantile:p90} < 30ms"
+        );
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].message, "bad gateway");
+    }
+
+    #[tokio::test]
+    async fn handle_diff_baseline_distinguishes_failed_run_from_in_progress_run() {
+        let dir = std::env::temp_dir().join(format!("lb_mcp_diff_fail_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let baseline = RunReport {
+            schema_version: SCHEMA_VERSION.to_string(),
+            run_id: "base-1".to_string(),
+            timestamp: "2026-11-28T00:00:00Z".to_string(),
+            target: "https://staging.example.com".to_string(),
+            duration_secs: 1.0,
+            environment: EnvironmentFingerprint::capture(),
+            generator_health: GeneratorHealth::default(),
+            summary: ReportRunSummary::default(),
+            thresholds: vec![],
+            errors: vec![],
+            series: vec![],
+            repeat_runs: vec![],
+        };
+        std::fs::write(
+            dir.join("baseline.json"),
+            serde_json::to_string_pretty(&baseline).unwrap(),
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(crate::sandbox::McpSandboxConfig {
+            workspace_root: dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let registry = RunRegistry::new();
+
+        let yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n";
+        let spec = config::validate_str_with_env(
+            yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+        let effective = OperatorPolicy::default().intersect(&spec.safety);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let runner = Arc::new(
+            ScenarioRunner::new(
+                spec,
+                effective.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                dns,
+                DEFAULT_ERROR_RING_CAPACITY,
+            )
+            .await
+            .unwrap(),
+        );
+
+        {
+            let mut guard = registry.entries.write().await;
+            guard.insert(
+                "failed-1".to_string(),
+                RunEntry {
+                    run_id: "failed-1".to_string(),
+                    target: "https://staging.example.com".to_string(),
+                    status: RunStatus::Failed,
+                    runner,
+                    effective_policy: effective,
+                    details: None,
+                    error: Some("connection refused".to_string()),
+                    started_at: Instant::now(),
+                    completed_at: Some(SystemTime::now()),
+                    duration_secs: Some(0.1),
+                },
+            );
+        }
+
+        let err = dispatch_tool(
+            "diff_baseline",
+            Some(
+                serde_json::json!({
+                    "baseline_path": "baseline.json",
+                    "current_run_id": "failed-1"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("failed: connection refused"));
+        assert!(!err.message.contains("has not completed yet"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

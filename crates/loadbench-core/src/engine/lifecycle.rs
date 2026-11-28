@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -374,6 +374,7 @@ pub async fn execute_compiled_step(
 #[derive(Debug)]
 pub struct ShutdownSignal {
     state: AtomicU8,
+    sigint_received: AtomicBool,
     tx: watch::Sender<u8>,
     rx: watch::Receiver<u8>,
     workload_shutdown: Arc<ShutdownController>,
@@ -390,6 +391,7 @@ impl ShutdownSignal {
         let (tx, rx) = watch::channel(0u8);
         Arc::new(Self {
             state: AtomicU8::new(0),
+            sigint_received: AtomicBool::new(false),
             tx,
             rx,
             workload_shutdown,
@@ -401,6 +403,12 @@ impl ShutdownSignal {
     #[must_use]
     pub fn stage(&self) -> u8 {
         self.state.load(Ordering::SeqCst)
+    }
+
+    /// Whether an OS `SIGINT` (via [`handle_sigint`](Self::handle_sigint)) triggered shutdown.
+    #[must_use]
+    pub fn sigint_triggered(&self) -> bool {
+        self.sigint_received.load(Ordering::SeqCst)
     }
 
     /// Subscribe to stage transitions (`0 -> 1 -> 2`).
@@ -433,6 +441,7 @@ impl ShutdownSignal {
 
     /// Record an incoming `SIGINT` (1st -> graceful stop, 2nd -> hard stop).
     pub fn handle_sigint(&self) -> u8 {
+        self.sigint_received.store(true, Ordering::SeqCst);
         if self.stage() == 0 {
             self.trigger_graceful_stop();
             1

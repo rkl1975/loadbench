@@ -238,6 +238,15 @@
   let livePoints = [];
   let historyRuns = [];
 
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   async function initSession() {
     try {
       const res = await fetch('/api/session');
@@ -253,7 +262,7 @@
 
   function renderPolyline(svgId, seriesA, seriesB, width, height) {
     const svg = document.getElementById(svgId);
-    svg.innerHTML = '';
+    svg.replaceChildren();
     if (!seriesA.length) return;
     const maxA = Math.max(1, ...seriesA);
     const maxB = seriesB ? Math.max(1, ...seriesB) : 1;
@@ -296,11 +305,31 @@
     const tbody = document.getElementById('workers-body');
     const workers = m.workers || [];
     if (!workers.length) {
-      tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">No active workers reported.</td></tr>';
+      const emptyRow = document.createElement('tr');
+      const emptyCell = document.createElement('td');
+      emptyCell.colSpan = 4;
+      emptyCell.style.color = 'var(--muted)';
+      emptyCell.textContent = 'No active workers reported.';
+      emptyRow.appendChild(emptyCell);
+      tbody.replaceChildren(emptyRow);
     } else {
-      tbody.innerHTML = workers.map(w =>
-        `<tr><td class="mono">${w.worker_id}</td><td>${w.state}</td><td class="mono">${Number(w.rps).toFixed(1)}</td><td class="mono">${w.last_heartbeat_ms}ms</td></tr>`
-      ).join('');
+      const rows = workers.map(w => {
+        const tr = document.createElement('tr');
+        const tdId = document.createElement('td');
+        tdId.className = 'mono';
+        tdId.textContent = String(w.worker_id ?? '');
+        const tdState = document.createElement('td');
+        tdState.textContent = String(w.state ?? '');
+        const tdRps = document.createElement('td');
+        tdRps.className = 'mono';
+        tdRps.textContent = Number(w.rps || 0).toFixed(1);
+        const tdHb = document.createElement('td');
+        tdHb.className = 'mono';
+        tdHb.textContent = Number(w.last_heartbeat_ms ?? 0) + 'ms';
+        tr.append(tdId, tdState, tdRps, tdHb);
+        return tr;
+      });
+      tbody.replaceChildren(...rows);
     }
   }
 
@@ -309,14 +338,18 @@
     const es = new EventSource('/api/events');
     es.onopen = () => {
       badge.className = 'badge ok';
-      badge.innerHTML = '<span class="dot"></span>SSE Connected';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      badge.replaceChildren(dot, document.createTextNode('SSE Connected'));
     };
     es.addEventListener('metrics', (ev) => {
       try { updateLiveMetrics(JSON.parse(ev.data)); } catch (_) {}
     });
     es.onerror = () => {
       badge.className = 'badge err';
-      badge.innerHTML = '<span class="dot"></span>SSE Disconnected';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      badge.replaceChildren(dot, document.createTextNode('SSE Disconnected'));
     };
   }
 
@@ -356,22 +389,36 @@
     const out = document.getElementById('compare-output');
     const a = historyRuns[aIdx];
     const b = historyRuns[bIdx];
-    if (!a || !b) { out.innerHTML = ''; return; }
-    const fmtDelta = (va, vb, lowerIsBetter) => {
+    if (!a || !b) { out.replaceChildren(); return; }
+    const fmtDelta = (va, vb) => {
       if (!va) return 'n/a';
       const pct = ((vb - va) / va) * 100;
       const sign = pct >= 0 ? '+' : '';
       return `${sign}${pct.toFixed(1)}%`;
     };
     const items = [
-      ['RPS', a.rps.toFixed(1), b.rps.toFixed(1), fmtDelta(a.rps, b.rps, false)],
-      ['p50 (ms)', a.p50_ms.toFixed(2), b.p50_ms.toFixed(2), fmtDelta(a.p50_ms, b.p50_ms, true)],
-      ['p95 (ms)', a.p95_ms.toFixed(2), b.p95_ms.toFixed(2), fmtDelta(a.p95_ms, b.p95_ms, true)],
-      ['p99 (ms)', a.p99_ms.toFixed(2), b.p99_ms.toFixed(2), fmtDelta(a.p99_ms, b.p99_ms, true)]
+      ['RPS', Number(a.rps || 0).toFixed(1), Number(b.rps || 0).toFixed(1), fmtDelta(a.rps, b.rps)],
+      ['p50 (ms)', Number(a.p50_ms || 0).toFixed(2), Number(b.p50_ms || 0).toFixed(2), fmtDelta(a.p50_ms, b.p50_ms)],
+      ['p95 (ms)', Number(a.p95_ms || 0).toFixed(2), Number(b.p95_ms || 0).toFixed(2), fmtDelta(a.p95_ms, b.p95_ms)],
+      ['p99 (ms)', Number(a.p99_ms || 0).toFixed(2), Number(b.p99_ms || 0).toFixed(2), fmtDelta(a.p99_ms, b.p99_ms)]
     ];
-    out.innerHTML = items.map(([label, va, vb, d]) =>
-      `<div class="card"><div class="card-label">${label}</div><div class="card-value" style="font-size:1.1rem">${va} &rarr; ${vb}</div><div class="card-sub">delta: ${d}</div></div>`
-    ).join('');
+    const cards = items.map(([label, va, vb, d]) => {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const lbl = document.createElement('div');
+      lbl.className = 'card-label';
+      lbl.textContent = label;
+      const val = document.createElement('div');
+      val.className = 'card-value';
+      val.style.fontSize = '1.1rem';
+      val.textContent = `${va} \u2192 ${vb}`;
+      const sub = document.createElement('div');
+      sub.className = 'card-sub';
+      sub.textContent = `delta: ${d}`;
+      card.append(lbl, val, sub);
+      return card;
+    });
+    out.replaceChildren(...cards);
   }
 
   async function postRunAction(path, body, successMsg) {
@@ -418,14 +465,30 @@
 
       const selTarget = document.getElementById('filter-target');
       const curTarget = selTarget.value;
-      selTarget.innerHTML = '<option value="">All targets</option>' +
-        (data.targets || []).map(t => `<option value="${t}">${t}</option>`).join('');
+      const defaultTargetOpt = document.createElement('option');
+      defaultTargetOpt.value = '';
+      defaultTargetOpt.textContent = 'All targets';
+      const targetOpts = (data.targets || []).map(t => {
+        const opt = document.createElement('option');
+        opt.value = String(t);
+        opt.textContent = String(t);
+        return opt;
+      });
+      selTarget.replaceChildren(defaultTargetOpt, ...targetOpts);
       selTarget.value = curTarget;
 
       const selTag = document.getElementById('filter-tag');
       const curTag = selTag.value;
-      selTag.innerHTML = '<option value="">All tags</option>' +
-        (data.tags || []).map(t => `<option value="${t}">${t}</option>`).join('');
+      const defaultTagOpt = document.createElement('option');
+      defaultTagOpt.value = '';
+      defaultTagOpt.textContent = 'All tags';
+      const tagOpts = (data.tags || []).map(t => {
+        const opt = document.createElement('option');
+        opt.value = String(t);
+        opt.textContent = String(t);
+        return opt;
+      });
+      selTag.replaceChildren(defaultTagOpt, ...tagOpts);
       selTag.value = curTag;
     } catch (_) {}
   }
@@ -441,58 +504,114 @@
       const selA = document.getElementById('cmp-a');
       const selB = document.getElementById('cmp-b');
       if (!historyRuns.length) {
-        tbody.innerHTML = '<tr><td colspan="10" style="color:var(--muted)">No saved RunReport JSON files found.</td></tr>';
-        selA.innerHTML = '';
-        selB.innerHTML = '';
+        const emptyRow = document.createElement('tr');
+        const emptyCell = document.createElement('td');
+        emptyCell.colSpan = 10;
+        emptyCell.style.color = 'var(--muted)';
+        emptyCell.textContent = 'No saved RunReport JSON files found.';
+        emptyRow.appendChild(emptyCell);
+        tbody.replaceChildren(emptyRow);
+        selA.replaceChildren();
+        selB.replaceChildren();
         renderComparison();
         await loadTrends();
         return;
       }
-      tbody.innerHTML = historyRuns.map(r => {
-        const baselineBadge = r.is_baseline ? ' <span class="badge ok">baseline</span>' : '';
-        const tagsText = (r.tags || []).join(', ') || '—';
-        const encId = encodeURIComponent(r.run_id);
-        return `<tr>
-          <td class="mono">${r.run_id}${baselineBadge}</td>
-          <td class="mono">${r.timestamp}</td>
-          <td>${r.target}</td>
-          <td class="mono">${r.rps.toFixed(1)}</td>
-          <td class="mono">${r.p50_ms.toFixed(2)}</td>
-          <td class="mono">${r.p95_ms.toFixed(2)}</td>
-          <td class="mono">${r.p99_ms.toFixed(2)}</td>
-          <td class="mono">${(r.error_rate * 100).toFixed(2)}%</td>
-          <td class="mono">${tagsText}</td>
-          <td style="white-space:nowrap">
-            <button class="secondary btn-tag" data-id="${encId}" data-tags="${(r.tags || []).join(',')}">Tag</button>
-            <button class="secondary btn-pin" data-id="${encId}">Pin Baseline</button>
-          </td>
-        </tr>`;
-      }).join('');
 
-      tbody.querySelectorAll('.btn-pin').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          const id = decodeURIComponent(btn.dataset.id);
-          if (await postRunAction('/api/runs/' + encodeURIComponent(id) + '/pin-baseline', null, 'Pinned baseline: ' + id)) {
-            await loadHistory();
-          }
-        });
-      });
+      const rows = historyRuns.map(r => {
+        const tr = document.createElement('tr');
 
-      tbody.querySelectorAll('.btn-tag').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          const id = decodeURIComponent(btn.dataset.id);
-          const input = window.prompt('Comma-separated tags for ' + id + ':', btn.dataset.tags || '');
+        const tdId = document.createElement('td');
+        tdId.className = 'mono';
+        tdId.appendChild(document.createTextNode(String(r.run_id ?? '')));
+        if (r.is_baseline) {
+          tdId.appendChild(document.createTextNode(' '));
+          const badge = document.createElement('span');
+          badge.className = 'badge ok';
+          badge.textContent = 'baseline';
+          tdId.appendChild(badge);
+        }
+
+        const tdTs = document.createElement('td');
+        tdTs.className = 'mono';
+        tdTs.textContent = String(r.timestamp ?? '');
+
+        const tdTarget = document.createElement('td');
+        tdTarget.textContent = String(r.target ?? '');
+
+        const tdRps = document.createElement('td');
+        tdRps.className = 'mono';
+        tdRps.textContent = Number(r.rps || 0).toFixed(1);
+
+        const tdP50 = document.createElement('td');
+        tdP50.className = 'mono';
+        tdP50.textContent = Number(r.p50_ms || 0).toFixed(2);
+
+        const tdP95 = document.createElement('td');
+        tdP95.className = 'mono';
+        tdP95.textContent = Number(r.p95_ms || 0).toFixed(2);
+
+        const tdP99 = document.createElement('td');
+        tdP99.className = 'mono';
+        tdP99.textContent = Number(r.p99_ms || 0).toFixed(2);
+
+        const tdErr = document.createElement('td');
+        tdErr.className = 'mono';
+        tdErr.textContent = (Number(r.error_rate || 0) * 100).toFixed(2) + '%';
+
+        const tdTags = document.createElement('td');
+        tdTags.className = 'mono';
+        const tagsList = Array.isArray(r.tags) ? r.tags : [];
+        tdTags.textContent = tagsList.join(', ') || '\u2014';
+
+        const tdActions = document.createElement('td');
+        tdActions.style.whiteSpace = 'nowrap';
+
+        const runIdStr = String(r.run_id ?? '');
+        const btnTag = document.createElement('button');
+        btnTag.type = 'button';
+        btnTag.className = 'secondary btn-tag';
+        btnTag.textContent = 'Tag';
+        btnTag.dataset.id = runIdStr;
+        btnTag.dataset.tags = tagsList.join(',');
+        btnTag.addEventListener('click', async () => {
+          const id = btnTag.dataset.id || '';
+          const input = window.prompt('Comma-separated tags for ' + id + ':', btnTag.dataset.tags || '');
           if (input === null) return;
           const tags = input.split(',').map(s => s.trim()).filter(Boolean);
           if (await postRunAction('/api/runs/' + encodeURIComponent(id) + '/tag', { tags }, 'Updated tags for ' + id)) {
             await loadHistory();
           }
         });
-      });
 
-      const opts = historyRuns.map((r, i) => `<option value="${i}">${r.run_id}${r.is_baseline ? ' [baseline]' : ''} (${r.timestamp})</option>`).join('');
-      selA.innerHTML = opts;
-      selB.innerHTML = opts;
+        const btnPin = document.createElement('button');
+        btnPin.type = 'button';
+        btnPin.className = 'secondary btn-pin';
+        btnPin.textContent = 'Pin Baseline';
+        btnPin.dataset.id = runIdStr;
+        btnPin.addEventListener('click', async () => {
+          const id = btnPin.dataset.id || '';
+          if (await postRunAction('/api/runs/' + encodeURIComponent(id) + '/pin-baseline', null, 'Pinned baseline: ' + id)) {
+            await loadHistory();
+          }
+        });
+
+        tdActions.append(btnTag, document.createTextNode(' '), btnPin);
+        tr.append(tdId, tdTs, tdTarget, tdRps, tdP50, tdP95, tdP99, tdErr, tdTags, tdActions);
+        return tr;
+      });
+      tbody.replaceChildren(...rows);
+
+      const buildCompareOpts = () => historyRuns.map((r, i) => {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        const baselineLabel = r.is_baseline ? ' [baseline]' : '';
+        opt.textContent =
+          String(r.run_id ?? '') + baselineLabel + ' (' + String(r.timestamp ?? '') + ')';
+        return opt;
+      });
+      selA.replaceChildren(...buildCompareOpts());
+      selB.replaceChildren(...buildCompareOpts());
       if (pinned) {
         const pinIdx = historyRuns.findIndex(r => r.run_id === pinned);
         if (pinIdx >= 0) selA.value = String(pinIdx);
@@ -502,6 +621,8 @@
       await loadTrends();
     } catch (_) {}
   }
+
+  window.loadbenchEscapeHtml = escapeHtml;
 
   document.getElementById('btn-scale').addEventListener('click', () => {
     const val = parseInt(document.getElementById('scale-input').value, 10);

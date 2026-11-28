@@ -1,7 +1,7 @@
 //! Pure-Rust persistent run-history store backed by an atomic JSON index
 //! (`history-index.json`) and individual `RunReport` JSON files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -122,7 +122,25 @@ impl RunHistoryStore {
     /// creating directories until a mutating operation is performed.
     pub fn open(runs_dir: impl Into<PathBuf>, redactor: &Redactor) -> Result<Self, ReportError> {
         let runs_dir = runs_dir.into();
+        if runs_dir.exists() && !runs_dir.is_dir() {
+            return Err(ReportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "runs directory path '{}' exists and is not a directory",
+                    runs_dir.display()
+                ),
+            )));
+        }
         let index_path = runs_dir.join(HISTORY_INDEX_FILE);
+        if index_path.exists() && !index_path.is_file() {
+            return Err(ReportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "history index path '{}' exists and is not a regular file",
+                    index_path.display()
+                ),
+            )));
+        }
         let index = if index_path.is_file() {
             let contents = std::fs::read_to_string(&index_path)?;
             let parsed: HistoryIndex = serde_json::from_str(&contents)?;
@@ -188,12 +206,37 @@ impl RunHistoryStore {
 
         let mut changed = false;
         let before_len = self.index.runs.len();
-        self.index
-            .runs
-            .retain(|entry| self.runs_dir.join(&entry.file).is_file());
+        self.index.runs.retain(|entry| {
+            is_safe_entry_filename(&entry.file)
+                && validate_run_id(&entry.run_id).is_ok()
+                && self.runs_dir.join(&entry.file).is_file()
+        });
         if self.index.runs.len() != before_len {
             changed = true;
         }
+
+        // Deduplicate any pre-existing duplicate run_ids deterministically, preferring
+        // canonical `{run_id}.json` when present, else first seen.
+        let mut deduped: Vec<RunIndexEntry> = Vec::with_capacity(self.index.runs.len());
+        let mut seen_run_ids: HashMap<String, usize> = HashMap::new();
+        for entry in self.index.runs.drain(..) {
+            let canonical = format!("{}.json", entry.run_id);
+            if let Some(&pos) = seen_run_ids.get(&entry.run_id) {
+                changed = true;
+                if entry.file == canonical && deduped[pos].file != canonical {
+                    let mut replacement = entry;
+                    if replacement.tags.is_empty() && !deduped[pos].tags.is_empty() {
+                        replacement.tags = deduped[pos].tags.clone();
+                    }
+                    deduped[pos] = replacement;
+                }
+            } else {
+                seen_run_ids.insert(entry.run_id.clone(), deduped.len());
+                deduped.push(entry);
+            }
+        }
+        self.index.runs = deduped;
+
         if let Some(pinned) = &self.index.pinned_baseline
             && !self.index.runs.iter().any(|r| &r.run_id == pinned)
         {
@@ -206,11 +249,15 @@ impl RunHistoryStore {
             .filter_map(|e| e.ok().map(|ent| ent.path()))
             .filter(|p| {
                 p.is_file()
-                    && p.extension().and_then(|s| s.to_str()) == Some("json")
-                    && p.file_name().and_then(|s| s.to_str()) != Some(HISTORY_INDEX_FILE)
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        !n.eq_ignore_ascii_case(HISTORY_INDEX_FILE) && is_safe_entry_filename(n)
+                    })
             })
             .collect();
-        files.sort();
+        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         for path in files {
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -223,24 +270,26 @@ impl RunHistoryStore {
                 continue;
             };
             let scrubbed = report.scrubbed(redactor);
-            let existing_tags = self
-                .index
-                .runs
-                .iter()
-                .find(|r| r.run_id == scrubbed.run_id)
-                .map(|r| r.tags.clone())
-                .unwrap_or_default();
-            let entry = RunIndexEntry::from_report(&scrubbed, file_name.to_string(), existing_tags);
+            if validate_run_id(&scrubbed.run_id).is_err() {
+                continue;
+            }
+            let canonical = format!("{}.json", scrubbed.run_id);
             if let Some(pos) = self
                 .index
                 .runs
                 .iter()
-                .position(|r| r.run_id == entry.run_id)
+                .position(|r| r.run_id == scrubbed.run_id)
             {
-                self.index.runs[pos] = entry;
-            } else {
-                self.index.runs.push(entry);
+                if file_name == canonical && self.index.runs[pos].file != canonical {
+                    let existing_tags = self.index.runs[pos].tags.clone();
+                    self.index.runs[pos] =
+                        RunIndexEntry::from_report(&scrubbed, file_name.to_string(), existing_tags);
+                    changed = true;
+                }
+                continue;
             }
+            let entry = RunIndexEntry::from_report(&scrubbed, file_name.to_string(), Vec::new());
+            self.index.runs.push(entry);
             changed = true;
         }
 
@@ -396,15 +445,30 @@ impl RunHistoryStore {
     }
 }
 
-fn validate_run_id(run_id: &str) -> Result<(), ReportError> {
-    if run_id.trim().is_empty()
+pub(crate) fn validate_run_id(run_id: &str) -> Result<(), ReportError> {
+    if run_id.is_empty()
+        || run_id != run_id.trim()
+        || run_id.starts_with('.')
+        || run_id.eq_ignore_ascii_case("history-index")
         || run_id.contains('/')
         || run_id.contains('\\')
         || run_id.contains("..")
+        || run_id.chars().any(|c| c == '\0' || c.is_control())
     {
         return Err(ReportError::InvalidRunId(run_id.to_string()));
     }
     Ok(())
+}
+
+fn is_safe_entry_filename(file: &str) -> bool {
+    !file.is_empty()
+        && file == file.trim()
+        && !file.starts_with('.')
+        && !file.eq_ignore_ascii_case(HISTORY_INDEX_FILE)
+        && !file.contains('/')
+        && !file.contains('\\')
+        && !file.contains("..")
+        && !file.chars().any(|c| c == '\0' || c.is_control())
 }
 
 fn normalize_tags(tags: Vec<String>) -> Vec<String> {
@@ -679,6 +743,177 @@ mod tests {
         assert_eq!(store.list_runs().len(), 1);
         assert_eq!(store.list_runs()[0].run_id, "legacy-1");
         assert!(dir.join(HISTORY_INDEX_FILE).is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_run_id_rejects_reserved_hidden_whitespace_and_control_chars() {
+        let dir = temp_store_dir("validate_id");
+        let redactor = Redactor::new();
+        let mut store = RunHistoryStore::open(&dir, &redactor).unwrap();
+
+        for invalid in [
+            "",
+            "   ",
+            " lead",
+            "trail ",
+            ".",
+            "..",
+            ".hidden",
+            "history-index",
+            "HISTORY-INDEX",
+            "History-Index",
+            "a/b",
+            "a\\b",
+            "foo..bar",
+            "bad\0id",
+            "bad\nid",
+            "bad\rid",
+            "bad\x1bid",
+        ] {
+            assert!(
+                validate_run_id(invalid).is_err(),
+                "expected validate_run_id to reject {invalid:?}"
+            );
+            let r = sample_report(
+                invalid,
+                "2026-11-27T10:00:00Z",
+                "https://api.example.com",
+                100.0,
+                20.0,
+            );
+            assert!(
+                matches!(
+                    store.upsert_run(&r, &redactor),
+                    Err(ReportError::InvalidRunId(_))
+                ),
+                "expected upsert_run to reject {invalid:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rejects_non_directory_runs_dir_and_non_file_index() {
+        let dir = temp_store_dir("bad_paths");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_as_dir = dir.join("not-a-dir");
+        std::fs::write(&file_as_dir, "plain file").unwrap();
+        let redactor = Redactor::new();
+
+        assert!(matches!(
+            RunHistoryStore::open(&file_as_dir, &redactor),
+            Err(ReportError::Io(_))
+        ));
+
+        let dir_with_bad_index = dir.join("runs_dir");
+        std::fs::create_dir_all(dir_with_bad_index.join(HISTORY_INDEX_FILE)).unwrap();
+        assert!(matches!(
+            RunHistoryStore::open(&dir_with_bad_index, &redactor),
+            Err(ReportError::Io(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_dir_skips_invalid_run_ids_and_is_idempotent_on_duplicate_run_ids() {
+        let dir = temp_store_dir("sync_idempotent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let redactor = Redactor::new();
+
+        // Write invalid run_ids on disk; sync_dir must skip them.
+        for (fname, rid) in [
+            ("bad_index.json", "history-index"),
+            ("bad_dot.json", ".hidden-run"),
+            ("bad_ctrl.json", "bad\nid"),
+            ("bad_empty.json", ""),
+        ] {
+            let r = sample_report(
+                rid,
+                "2026-11-27T07:00:00Z",
+                "https://api.example.com",
+                100.0,
+                15.0,
+            );
+            std::fs::write(dir.join(fname), r.to_json_string(&redactor).unwrap()).unwrap();
+        }
+
+        // Write two non-canonical files sharing the same valid run_id.
+        let dup_a = sample_report(
+            "dup-1",
+            "2026-11-27T08:00:00Z",
+            "https://api.example.com",
+            110.0,
+            20.0,
+        );
+        let dup_b = sample_report(
+            "dup-1",
+            "2026-11-27T08:00:00Z",
+            "https://api.example.com",
+            220.0,
+            25.0,
+        );
+        std::fs::write(dir.join("a.json"), dup_a.to_json_string(&redactor).unwrap()).unwrap();
+        std::fs::write(dir.join("b.json"), dup_b.to_json_string(&redactor).unwrap()).unwrap();
+
+        let mut store = RunHistoryStore::open(&dir, &redactor).unwrap();
+        assert_eq!(store.list_runs().len(), 1);
+        assert_eq!(store.list_runs()[0].run_id, "dup-1");
+        assert_eq!(store.list_runs()[0].file, "a.json");
+
+        // Second sync_dir must be completely idempotent (returns Ok(false)).
+        assert!(!store.sync_dir(&redactor).unwrap());
+        assert_eq!(store.list_runs().len(), 1);
+        assert_eq!(store.list_runs()[0].file, "a.json");
+
+        // Adding canonical `{run_id}.json` should upgrade the entry while preserving tags,
+        // and a subsequent sync_dir must again return Ok(false).
+        store.tag_run("dup-1", vec!["canary".to_string()]).unwrap();
+        let canonical = sample_report(
+            "dup-1",
+            "2026-11-27T08:00:00Z",
+            "https://api.example.com",
+            330.0,
+            12.0,
+        );
+        std::fs::write(
+            dir.join("dup-1.json"),
+            canonical.to_json_string(&redactor).unwrap(),
+        )
+        .unwrap();
+
+        assert!(store.sync_dir(&redactor).unwrap());
+        assert_eq!(store.list_runs().len(), 1);
+        assert_eq!(store.list_runs()[0].file, "dup-1.json");
+        assert_eq!(store.list_runs()[0].tags, vec!["canary"]);
+        assert!(!store.sync_dir(&redactor).unwrap());
+
+        // Pre-existing unsafe / duplicate entries in history-index.json are cleaned & deduped.
+        let mut raw_index = HistoryIndex {
+            schema_version: SCHEMA_VERSION.to_string(),
+            pinned_baseline: Some("history-index".to_string()),
+            runs: vec![
+                RunIndexEntry::from_report(&dup_a, "../escape.json".to_string(), vec![]),
+                RunIndexEntry::from_report(&dup_a, "a.json".to_string(), vec!["keep".to_string()]),
+                RunIndexEntry::from_report(&canonical, "dup-1.json".to_string(), vec![]),
+            ],
+        };
+        raw_index.runs[0].run_id = "history-index".to_string();
+        std::fs::write(
+            dir.join(HISTORY_INDEX_FILE),
+            serde_json::to_string_pretty(&raw_index).unwrap(),
+        )
+        .unwrap();
+
+        let mut cleaned = RunHistoryStore::open(&dir, &redactor).unwrap();
+        assert_eq!(cleaned.list_runs().len(), 1);
+        assert_eq!(cleaned.list_runs()[0].file, "dup-1.json");
+        assert_eq!(cleaned.list_runs()[0].tags, vec!["keep"]);
+        assert!(cleaned.pinned_baseline_id().is_none());
+        assert!(!cleaned.sync_dir(&redactor).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,20 +6,31 @@ WORKDIR /src
 COPY . .
 
 ENV RUSTFLAGS="-C target-feature=+crt-static"
-ARG CARGO_FEATURES=""
-RUN RUST_TARGET="$(uname -m)-unknown-linux-musl" \
-    && if [ -n "$CARGO_FEATURES" ]; then \
+ARG TARGETARCH
+ARG CARGO_FEATURES="all"
+ARG CARGO_PROFILE_RELEASE_LTO="thin"
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"
+RUN --mount=type=cache,id=loadbench-cargo-registry-${TARGETARCH:-default},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=loadbench-cargo-git-${TARGETARCH:-default},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=loadbench-target-${TARGETARCH:-default},target=/src/target,sharing=locked \
+    { [ -n "${CARGO_PROFILE_RELEASE_LTO:-}" ] || unset CARGO_PROFILE_RELEASE_LTO; } \
+    && { [ -n "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" ] || unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS; } \
+    && RUST_TARGET="$(uname -m)-unknown-linux-musl" \
+    && if [ "$CARGO_FEATURES" = "all" ]; then \
+         cargo build --release --locked --target "$RUST_TARGET" -p loadbench-cli --all-features; \
+       elif [ -n "$CARGO_FEATURES" ]; then \
          cargo build --release --locked --target "$RUST_TARGET" -p loadbench-cli --features "$CARGO_FEATURES"; \
        else \
          cargo build --release --locked --target "$RUST_TARGET" -p loadbench-cli; \
        fi \
     && cp "target/$RUST_TARGET/release/loadbench" /usr/local/bin/loadbench \
     && (! ldd /usr/local/bin/loadbench 2>&1 | grep -q '=>') \
-    && mkdir -p /data && chown 65532:65532 /data
+    && mkdir -p /data /certs && chown 65532:65532 /data /certs
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=builder /usr/local/bin/loadbench /usr/local/bin/loadbench
 COPY --from=builder --chown=65532:65532 /data /data
+COPY --from=builder --chown=65532:65532 /certs /certs
 VOLUME ["/data"]
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/loadbench"]

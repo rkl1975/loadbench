@@ -15,6 +15,8 @@ pub use pacer::{
     run_phase,
 };
 pub use runner::{
-    DryRunSummary, LiveMetricsSnapshot, RunSummary, RunnerError, ScenarioRunner, SmokeStepTrace,
-    SmokeTrace, TeardownSummary, ThinkTime, evaluate_run_thresholds,
+    DetailedRunSummary, DryRunSummary, LatencyStatsMs, LiveMetricsSnapshot, RunSummary,
+    RunThresholdOutcome, RunnerError, ScenarioRunStats, ScenarioRunner, SmokeStepTrace, SmokeTrace,
+    TeardownSummary, ThinkTime, evaluate_run_thresholds, evaluate_run_thresholds_detailed,
+    evaluate_thresholds_with_stats,
 };

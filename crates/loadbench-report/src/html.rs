@@ -656,8 +656,14 @@ const INLINE_JS: &str = r#"
       el.addEventListener('mouseenter', (ev) => {
         const b = series[Number(el.dataset.idx)];
         tooltip.hidden = false;
-        tooltip.innerHTML = `<strong>${b.timestamp || b.timestamp_ms + 'ms'}</strong><br>` +
-          lines.map(l => `${l.label}: ${Number(b[l.key] || 0).toFixed(2)}`).join('<br>');
+        const tsEl = document.createElement('strong');
+        tsEl.textContent = String(b.timestamp || (b.timestamp_ms + 'ms'));
+        const nodes = [tsEl];
+        for (const l of lines) {
+          nodes.push(document.createElement('br'));
+          nodes.push(document.createTextNode(`${l.label}: ${Number(b[l.key] || 0).toFixed(2)}`));
+        }
+        tooltip.replaceChildren(...nodes);
         tooltip.style.left = Math.min(ev.offsetX + 12, 680) + 'px';
         tooltip.style.top = Math.max(ev.offsetY - 20, 8) + 'px';
       });
@@ -823,5 +829,9 @@ mod tests {
         assert!(!html.contains("secret_cookie_123"));
         assert!(!html.contains("secret_tok_999"));
         assert!(html.contains("[REDACTED]"));
+
+        // Tooltip rendering must not interpolate untrusted timestamp via innerHTML.
+        assert!(!html.contains("tooltip.innerHTML"));
+        assert!(html.contains("tooltip.replaceChildren"));
     }
 }

@@ -27,7 +27,8 @@ teardown:
 
 feeders:
   users:
-    path: "./users.csv"
+    # Feeder paths resolve relative to the current working directory (run from repo root).
+    path: "./examples/users.csv"
     mode: "unique"
     on_exhausted: "wrap"
     sensitive_columns:
@@ -48,10 +49,10 @@ scenarios:
       - name: "create_order"
         post: "/api/v1/orders"
         headers:
-          Authorization: "Bearer ${auth_token}"
-          X-Api-Key: "${users.api_key}"
+          Authorization: "Bearer {{auth_token}}"
+          X-Api-Key: "{{users.api_key}}"
         json:
-          user_id: "${users.user_id}"
+          user_id: "{{users.user_id}}"
         extract:
           order_id:
             path: "$.id"
@@ -59,9 +60,9 @@ scenarios:
         checks:
           - status: 201
       - name: "get_order"
-        get: "/api/v1/orders/${order_id}"
+        get: "/api/v1/orders/{{order_id}}"
         headers:
-          Authorization: "Bearer ${auth_token}"
+          Authorization: "Bearer {{auth_token}}"
         checks:
           - status: 200
 

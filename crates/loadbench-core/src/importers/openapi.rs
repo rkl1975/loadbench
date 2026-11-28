@@ -1,7 +1,7 @@
 //! Offline OpenAPI 3.0/3.1 (YAML and JSON) importer with automatic
 //! security scheme extraction into `${ENV_VAR}` placeholders.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -107,6 +107,7 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
     let global_security = parse_security_requirements(root_obj.get("security"));
 
     let mut env_vars = BTreeSet::new();
+    let mut used_names = HashSet::new();
     let mut steps = Vec::new();
 
     let paths = root_obj
@@ -129,16 +130,17 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
             };
 
             let step_num = steps.len() + 1;
-            let step_name = op_obj
+            let base_name = op_obj
                 .get("operationId")
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .map(sanitize_identifier)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
                 .unwrap_or_else(|| format!("step_{step_num}"));
+            let step_name = deduplicate_name(&base_name, &mut used_names);
 
             let mut headers: Vec<(String, String)> = Vec::new();
             let mut query_pairs: Vec<String> = Vec::new();
+            let mut path_param_values: BTreeMap<String, String> = BTreeMap::new();
 
             // Apply security schemes (operation-level overrides root-level; `security: []` opts out).
             let op_security = parse_security_requirements(op_obj.get("security"));
@@ -155,17 +157,19 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
                 &mut env_vars,
             );
 
-            // Apply path-level and operation-level parameters (query & header).
+            // Apply path-level and operation-level parameters (path, query & header).
             collect_parameters(
                 &root,
                 path_params,
                 op_obj.get("parameters").and_then(Value::as_array),
                 &mut headers,
                 &mut query_pairs,
+                &mut path_param_values,
                 &mut env_vars,
             );
 
-            let full_path = join_base_and_path(&base_path, raw_path);
+            let raw_full_path = join_base_and_path(&base_path, raw_path);
+            let full_path = resolve_path_template(&raw_full_path, &path_param_values);
             let extra_query = if query_pairs.is_empty() {
                 None
             } else {
@@ -458,7 +462,16 @@ fn apply_security(
     // If `security` is omitted entirely, fall back to all defined schemes.
     let selected_names: Vec<&str> = match effective_security {
         Some([]) => return,
-        Some(reqs) => reqs[0].iter().map(String::as_str).collect(),
+        Some(reqs) => {
+            let chosen = reqs
+                .iter()
+                .find(|req| !req.is_empty() && req.iter().any(|name| schemes.contains_key(name)))
+                .or_else(|| reqs.iter().find(|req| !req.is_empty()));
+            match chosen {
+                Some(req) => req.iter().map(String::as_str).collect(),
+                None => return,
+            }
+        }
         None => schemes.keys().map(String::as_str).collect(),
     };
 
@@ -492,14 +505,41 @@ fn apply_security(
                 env_vars.insert(env_var.clone());
             }
             SecurityKind::ApiKeyCookie { name, env_var } => {
-                upsert_header(
-                    headers,
-                    "Cookie".to_string(),
-                    format!("{name}=${{{env_var}}}"),
-                );
+                append_cookie_header(headers, format!("{name}=${{{env_var}}}"));
                 env_vars.insert(env_var.clone());
             }
         }
+    }
+}
+
+fn append_cookie_header(headers: &mut Vec<(String, String)>, pair: String) {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in pair.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Cookie"))
+    {
+        for part in parts {
+            if existing.split(';').map(str::trim).any(|p| p == part) {
+                continue;
+            }
+            if existing.trim().is_empty() {
+                existing.push_str(part);
+            } else {
+                existing.push_str("; ");
+                existing.push_str(part);
+            }
+        }
+    } else {
+        headers.push(("Cookie".to_string(), parts.join("; ")));
     }
 }
 
@@ -509,6 +549,7 @@ fn collect_parameters(
     op_params: Option<&Vec<Value>>,
     headers: &mut Vec<(String, String)>,
     query_pairs: &mut Vec<String>,
+    path_param_values: &mut BTreeMap<String, String>,
     env_vars: &mut BTreeSet<String>,
 ) {
     for param_val in path_params
@@ -535,6 +576,11 @@ fn collect_parameters(
         let example = extract_param_example(root, obj);
 
         match location.as_str() {
+            "path" => {
+                if let Some(val) = example {
+                    path_param_values.insert(name.to_string(), val);
+                }
+            }
             "query" if required || example.is_some() => {
                 let val = example.unwrap_or_else(|| "example".to_string());
                 query_pairs.push(format!("{name}={val}"));
@@ -542,7 +588,11 @@ fn collect_parameters(
             "header" if required || example.is_some() => {
                 let mut val = example.unwrap_or_else(|| "example".to_string());
                 rewrite_sensitive_header(name, &mut val, env_vars);
-                upsert_header(headers, name.to_string(), val);
+                if name.eq_ignore_ascii_case("Cookie") {
+                    append_cookie_header(headers, val);
+                } else {
+                    upsert_header(headers, name.to_string(), val);
+                }
             }
             _ => {}
         }
@@ -695,6 +745,73 @@ fn join_base_and_path(base_path: &str, op_path: &str) -> String {
         base_path.to_string()
     } else {
         format!("{base_path}{op}")
+    }
+}
+
+fn resolve_path_template(raw_path: &str, path_param_values: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw_path.len());
+    let mut rest = raw_path;
+
+    while !rest.is_empty() {
+        if rest.starts_with("{{") {
+            if let Some(end) = rest[2..].find("}}") {
+                let total = 2 + end + 2;
+                out.push_str(&rest[..total]);
+                rest = &rest[total..];
+                continue;
+            }
+            out.push_str("{{");
+            rest = &rest[2..];
+            continue;
+        }
+
+        if let Some(after_open) = rest.strip_prefix('{') {
+            if let Some(close) = after_open.find('}') {
+                let inner = &after_open[..close];
+                if !inner.is_empty() && !inner.contains('{') && !inner.contains('/') {
+                    let trimmed = inner.trim();
+                    if let Some(val) = path_param_values
+                        .get(inner)
+                        .or_else(|| path_param_values.get(trimmed))
+                    {
+                        out.push_str(val);
+                    } else {
+                        out.push_str("{{");
+                        out.push_str(trimmed);
+                        out.push_str("}}");
+                    }
+                    rest = &after_open[close + 1..];
+                    continue;
+                }
+            }
+            out.push('{');
+            rest = after_open;
+            continue;
+        }
+
+        if let Some(next_brace) = rest.find('{') {
+            out.push_str(&rest[..next_brace]);
+            rest = &rest[next_brace..];
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+
+    out
+}
+
+fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -920,15 +1037,18 @@ paths:
         let res = import_openapi_str(spec).expect("OpenAPI JSON import should succeed");
         assert_eq!(res.imported_steps, 2);
         assert!(res.yaml.contains("target: \"https://inv.example.org\""));
-        assert!(res.yaml.contains("put: \"/items/{id}?api_key=${API_KEY}\""));
         assert!(
             res.yaml
-                .contains("patch: \"/items/{id}?api_key=${API_KEY}\"")
+                .contains("put: \"/items/{{id}}?api_key=${API_KEY}\"")
+        );
+        assert!(
+            res.yaml
+                .contains("patch: \"/items/{{id}}?api_key=${API_KEY}\"")
         );
         assert!(res.yaml.contains("\"stock\": 42"));
         assert_eq!(res.required_env_vars, vec!["API_KEY".to_string()]);
 
-        config::validate_str_with_env(
+        let validated = config::validate_str_with_env(
             &res.yaml,
             &ProcessEnv,
             EnvOptions {
@@ -936,6 +1056,18 @@ paths:
             },
         )
         .expect("generated YAML must pass schema validation");
+        if let Some(spec) = validated.spec {
+            for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+                for (st_idx, st) in sc.steps.iter().enumerate() {
+                    crate::engine::CompiledStep::compile(
+                        st,
+                        st_idx,
+                        &format!("/scenarios/{sc_idx}/steps/{st_idx}"),
+                    )
+                    .expect("imported OpenAPI step must compile as CompiledStep");
+                }
+            }
+        }
     }
 
     #[test]
@@ -957,5 +1089,277 @@ paths: {}
 "#;
         let err = import_openapi_str(empty_paths).unwrap_err();
         assert!(matches!(err, OpenApiImportError::NoOperations));
+    }
+
+    #[test]
+    fn openapi_sanitizes_and_deduplicates_operation_ids_and_resolves_path_params() {
+        let spec = r#"
+openapi: "3.0.3"
+info:
+  title: Users API
+  version: "1.0"
+servers:
+  - url: https://api.example.com
+paths:
+  /orgs/{orgId}/items/{itemId}:
+    parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          example: path_org
+    get:
+      operationId: "Get /Org-Item!"
+      parameters:
+        - name: orgId
+          in: path
+          required: true
+          example: op_org
+      responses:
+        "200":
+          description: ok
+    post:
+      operationId: "get_org_item"
+      responses:
+        "201":
+          description: created
+    delete:
+      operationId: "!!!"
+      responses:
+        "204":
+          description: deleted
+"#;
+
+        let res = import_openapi_str(spec).expect("OpenAPI import should succeed");
+        assert_eq!(res.imported_steps, 3);
+        assert!(res.yaml.contains("- name: \"get_org_item\""));
+        assert!(res.yaml.contains("- name: \"get_org_item_2\""));
+        assert!(res.yaml.contains("- name: \"step_3\""));
+        // Operation-level example overrides path-level example for orgId, while itemId
+        // without an example becomes `{{itemId}}` for CompiledTemplate.
+        assert!(res.yaml.contains("get: \"/orgs/op_org/items/{{itemId}}\""));
+        assert!(
+            res.yaml
+                .contains("post: \"/orgs/path_org/items/{{itemId}}\"")
+        );
+        assert!(
+            res.yaml
+                .contains("delete: \"/orgs/path_org/items/{{itemId}}\"")
+        );
+
+        let validated =
+            config::validate_str_with_env(&res.yaml, &ProcessEnv, EnvOptions::default())
+                .expect("generated YAML must validate");
+        let spec = validated.spec.expect("spec must deserialize");
+        let compiled = crate::engine::CompiledStep::compile(
+            &spec.scenarios[0].steps[0],
+            0,
+            "/scenarios/0/steps/0",
+        )
+        .expect("step with {{itemId}} must compile");
+        let mut ctx = crate::feeders::TemplateContext::new();
+        ctx.insert("itemId", "item_99");
+        let (_, rendered_url) = compiled
+            .render_request(&spec.target, &ctx)
+            .expect("rendered step URL must succeed");
+        assert_eq!(
+            rendered_url,
+            "https://api.example.com/orgs/op_org/items/item_99"
+        );
+    }
+
+    #[test]
+    fn openapi_selects_supported_security_and_appends_multiple_cookie_schemes() {
+        let spec = r#"
+openapi: "3.0.3"
+info:
+  title: Auth Matrix
+  version: "1.0"
+servers:
+  - url: https://auth.example.com
+components:
+  securitySchemes:
+    oauth2Flow:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://auth.example.com/token
+          scopes: {}
+    bearerAuth:
+      type: http
+      scheme: bearer
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: sid
+    csrfCookie:
+      type: apiKey
+      in: cookie
+      name: csrf_token
+paths:
+  /public:
+    get:
+      operationId: getPublic
+      security:
+        - {}
+      responses:
+        "200":
+          description: ok
+  /fallback-bearer:
+    get:
+      operationId: getFallbackBearer
+      security:
+        - {}
+        - oauth2Flow: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: ok
+  /cookies:
+    get:
+      operationId: getWithCookies
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+      responses:
+        "200":
+          description: ok
+"#;
+
+        let res = import_openapi_str(spec).expect("OpenAPI import should succeed");
+        assert_eq!(res.imported_steps, 3);
+        assert!(res.yaml.contains("Bearer ${AUTH_TOKEN}"));
+        assert!(
+            res.yaml
+                .contains("\"Cookie\": \"csrf_token=${CSRF_TOKEN}; sid=${SID}\"")
+        );
+        assert_eq!(
+            res.required_env_vars,
+            vec![
+                "AUTH_TOKEN".to_string(),
+                "CSRF_TOKEN".to_string(),
+                "SID".to_string(),
+            ]
+        );
+
+        let validated = config::validate_str_with_env(
+            &res.yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("generated YAML must validate");
+        let parsed = validated.spec.expect("spec must deserialize");
+        let step_by_name = |name: &str| {
+            parsed.scenarios[0]
+                .steps
+                .iter()
+                .find(|s| s.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing step '{name}'"))
+        };
+        assert!(step_by_name("getpublic").headers.is_empty());
+        assert_eq!(
+            step_by_name("getfallbackbearer")
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer ${AUTH_TOKEN}")
+        );
+        assert_eq!(
+            step_by_name("getwithcookies")
+                .headers
+                .get("Cookie")
+                .map(String::as_str),
+            Some("csrf_token=${CSRF_TOKEN}; sid=${SID}")
+        );
+
+        let mut cookie_headers = vec![("cookie".to_string(), "sid=${SID}".to_string())];
+        append_cookie_header(
+            &mut cookie_headers,
+            "sid=${SID}; csrf_token=${CSRF_TOKEN}".to_string(),
+        );
+        append_cookie_header(&mut cookie_headers, "csrf_token=${CSRF_TOKEN}".to_string());
+        assert_eq!(cookie_headers.len(), 1);
+        assert_eq!(cookie_headers[0].1, "sid=${SID}; csrf_token=${CSRF_TOKEN}");
+    }
+
+    #[test]
+    fn openapi_merges_api_key_cookies_with_cookie_header_parameter() {
+        let spec = r#"
+openapi: "3.0.3"
+info:
+  title: Cookie Merge API
+  version: "1.0"
+servers:
+  - url: https://auth.example.com
+components:
+  securitySchemes:
+    sidCookie:
+      type: apiKey
+      in: cookie
+      name: sid
+    csrfCookie:
+      type: apiKey
+      in: cookie
+      name: csrf
+paths:
+  /multi-cookie-with-header-cookie:
+    get:
+      operationId: multiCookieWithHeaderCookie
+      security:
+        - sidCookie: []
+          csrfCookie: []
+      parameters:
+        - name: Cookie
+          in: header
+          required: true
+          example: "pre=1"
+      responses:
+        "200":
+          description: ok
+"#;
+
+        let res = import_openapi_str(spec).expect("OpenAPI import should succeed");
+        assert_eq!(res.imported_steps, 1);
+        assert!(
+            res.yaml
+                .contains("\"Cookie\": \"csrf=${CSRF}; sid=${SID}; ${COOKIE}\""),
+            "expected ApiKeyCookie pairs merged with header Cookie param:\n{}",
+            res.yaml
+        );
+        assert_eq!(
+            res.required_env_vars,
+            vec!["COOKIE".to_string(), "CSRF".to_string(), "SID".to_string(),]
+        );
+
+        let validated = config::validate_str_with_env(
+            &res.yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("generated YAML must validate");
+        assert!(validated.has_unresolved_env);
+        let parsed = validated.spec.expect("spec must deserialize");
+        assert_eq!(
+            parsed.scenarios[0].steps[0]
+                .headers
+                .get("Cookie")
+                .map(String::as_str),
+            Some("csrf=${CSRF}; sid=${SID}; ${COOKIE}")
+        );
+    }
+
+    #[test]
+    fn append_cookie_header_deduplicates_intra_call_pairs_when_empty() {
+        let mut headers = Vec::new();
+        append_cookie_header(&mut headers, "a=1; b=2; a=1; ; b=2".to_string());
+        assert_eq!(
+            headers,
+            vec![("Cookie".to_string(), "a=1; b=2".to_string())]
+        );
     }
 }

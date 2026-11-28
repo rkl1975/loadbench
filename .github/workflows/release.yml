@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
       dry_run:
         description: "Dry run (build and verify artifacts without publishing release or tap)"
@@ -94,7 +94,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --bin loadbench --target ${{ matrix.target }}
+          cargo build --release --locked -p loadbench-cli --bin loadbench --all-features --target ${{ matrix.target }}
 
       - name: Package archive and SHA256 checksum
         env:
@@ -275,6 +275,12 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: ${{ needs.plan.outputs.dry_run != 'true' }}
+          build-args: |
+            CARGO_FEATURES=all
+            CARGO_PROFILE_RELEASE_LTO=fat
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          cache-from: type=gha,scope=release
+          cache-to: type=gha,mode=max,scope=release
           tags: |
             ghcr.io/rkl1975/loadbench:${{ needs.plan.outputs.tag }}
             ghcr.io/rkl1975/loadbench:latest

@@ -222,20 +222,15 @@ pub struct DashboardState {
 }
 
 impl DashboardState {
-    /// Create a new [`DashboardState`] with a fresh ephemeral CSRF token.
-    pub fn new(config: DashboardConfig) -> Self {
+    /// Create a new [`DashboardState`] with a fresh ephemeral CSRF token, propagating
+    /// any [`RunHistoryStore::open`] failure without falling back to a temporary directory.
+    pub fn try_new(config: DashboardConfig) -> Result<Self, ReportError> {
         let (events_tx, _) = broadcast::channel(256);
         let (control_tx, _) = broadcast::channel(64);
         let csrf_token = uuid::Uuid::new_v4().to_string();
         let redactor = Arc::new(Redactor::new());
-        let store = RunHistoryStore::open(&config.runs_dir, &redactor).unwrap_or_else(|_| {
-            RunHistoryStore::open(
-                std::env::temp_dir().join(format!("loadbench-empty-{}", uuid::Uuid::new_v4())),
-                &redactor,
-            )
-            .expect("empty fallback RunHistoryStore")
-        });
-        Self {
+        let store = RunHistoryStore::open(&config.runs_dir, &redactor)?;
+        Ok(Self {
             config: Arc::new(config),
             csrf_token: Arc::new(csrf_token),
             live_metrics: Arc::new(RwLock::new(LiveMetricsEvent::default())),
@@ -243,7 +238,7 @@ impl DashboardState {
             control_tx,
             redactor,
             store: Arc::new(RwLock::new(store)),
-        }
+        })
     }
 
     /// Update the live metrics snapshot and broadcast it to connected SSE subscribers.
@@ -861,6 +856,19 @@ pub fn execute_ui(args: &UiArgs) -> ExitCode {
         }
     };
 
+    let bind_addr = config.bind;
+    let runs_dir = config.runs_dir.clone();
+    let state = match DashboardState::try_new(config) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "error: failed to open run history store in '{}': {err}",
+                runs_dir.display()
+            );
+            return ExitCode::from(3);
+        }
+    };
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -872,8 +880,6 @@ pub fn execute_ui(args: &UiArgs) -> ExitCode {
         }
     };
 
-    let bind_addr = config.bind;
-    let state = DashboardState::new(config);
     let app = build_router(state);
 
     rt.block_on(async move {
@@ -959,7 +965,7 @@ mod tests {
                 ..OperatorPolicy::default()
             },
         };
-        DashboardState::new(cfg)
+        DashboardState::try_new(cfg).expect("loopback DashboardState::try_new")
     }
 
     #[test]
@@ -1194,7 +1200,7 @@ mod tests {
             allowed_origins: DashboardConfig::default_origins(bind),
             policy: OperatorPolicy::default(),
         };
-        let app = build_router(DashboardState::new(cfg));
+        let app = build_router(DashboardState::try_new(cfg).expect("bearer auth DashboardState"));
 
         let unauth = app
             .clone()
@@ -1235,7 +1241,7 @@ mod tests {
             allowed_origins: DashboardConfig::default_origins(addr),
             policy: OperatorPolicy::default(),
         };
-        let state = DashboardState::new(cfg);
+        let state = DashboardState::try_new(cfg).expect("sse DashboardState");
         let state_for_pub = state.clone();
         let app = build_router(state);
 
@@ -1505,5 +1511,73 @@ mod tests {
         assert_eq!(runs_json["runs"][1]["is_baseline"], true);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn try_new_and_execute_ui_fail_loudly_on_invalid_runs_dir_or_corrupt_index() {
+        let base = std::env::temp_dir().join(format!("lb_ui_fail_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let make_args = |runs_dir: PathBuf| UiArgs {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            runs_dir: Some(runs_dir),
+            bearer_token: None,
+            allow_hosts: Vec::new(),
+            allow_origins: Vec::new(),
+            policy: None,
+            max_rps: None,
+            max_in_flight: None,
+        };
+
+        // 1. Corrupt history-index.json
+        let corrupt_dir = base.join("corrupt");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join("history-index.json"), "{not json").unwrap();
+        let cfg = config_from_args(&make_args(corrupt_dir.clone())).unwrap();
+        assert!(matches!(
+            DashboardState::try_new(cfg),
+            Err(ReportError::Json(_))
+        ));
+        assert_eq!(execute_ui(&make_args(corrupt_dir)), ExitCode::from(3));
+
+        // 2. Unsupported schema_version
+        let bad_schema_dir = base.join("bad_schema");
+        std::fs::create_dir_all(&bad_schema_dir).unwrap();
+        std::fs::write(
+            bad_schema_dir.join("history-index.json"),
+            r#"{"schema_version":"99.0","runs":[]}"#,
+        )
+        .unwrap();
+        let cfg = config_from_args(&make_args(bad_schema_dir.clone())).unwrap();
+        assert!(matches!(
+            DashboardState::try_new(cfg),
+            Err(ReportError::UnsupportedSchemaVersion(ref v)) if v == "99.0"
+        ));
+        assert_eq!(execute_ui(&make_args(bad_schema_dir)), ExitCode::from(3));
+
+        // 3. Regular file passed as --runs-dir
+        let file_runs_dir = base.join("not-a-directory");
+        std::fs::write(&file_runs_dir, "plain file").unwrap();
+        let cfg = config_from_args(&make_args(file_runs_dir.clone())).unwrap();
+        assert!(matches!(
+            DashboardState::try_new(cfg),
+            Err(ReportError::Io(_))
+        ));
+        assert_eq!(execute_ui(&make_args(file_runs_dir)), ExitCode::from(3));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn embedded_index_html_avoids_unsafe_innerhtml_and_includes_escape_helper() {
+        let asset = UiAssets::get("index.html").expect("index.html embedded");
+        let html = std::str::from_utf8(asset.data.as_ref()).expect("valid UTF-8 index.html");
+        assert!(html.contains("function escapeHtml("));
+        assert!(html.contains("document.createElement("));
+        assert!(html.contains(".textContent"));
+        assert!(!html.contains("innerHTML"));
+        assert!(!html.contains("${w."));
+        assert!(!html.contains("${r."));
+        assert!(!html.contains("${t}"));
     }
 }

@@ -47,6 +47,13 @@ spec:
             - name: grpc
               containerPort: 50051
               protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 3
           resources:
             requests:
               cpu: 250m

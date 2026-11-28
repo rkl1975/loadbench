@@ -9,8 +9,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use loadbench_core::safety::{CidrPermissions, OperatorPolicy};
 use loadbench_mcp::{
-    LoadbenchMcpServer, McpSandbox, McpSandboxConfig, RunRegistry, SandboxEnv, all_tools,
-    dispatch_tool, frame_untrusted_response_body,
+    LoadbenchMcpServer, MAX_JAILED_READ_BYTES, McpSandbox, McpSandboxConfig, RunRegistry,
+    SandboxEnv, SandboxError, all_tools, dispatch_tool, frame_untrusted_response_body,
 };
 use loadbench_report::{
     EnvironmentFingerprint, GeneratorHealth, LatencyStats, RunReport, RunSummary, SCHEMA_VERSION,
@@ -603,6 +603,296 @@ scenarios:
         .unwrap(),
     );
     assert!(diff_res["markdown"].as_str().is_some());
+
+    // 7. JSON diff verifies real run_entry_to_report UTC timestamp, environment, and latency stats
+    let diff_json = parse_tool_json(
+        dispatch_tool(
+            "diff_baseline",
+            to_obj(serde_json::json!({
+                "baseline_path": "baseline.json",
+                "current_run_id": run_id,
+                "min_samples": 1,
+                "format": "json"
+            })),
+            sb,
+            reg,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(diff_json["passed"].is_boolean());
+    assert!(
+        diff_json["comparisons"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty()),
+        "expected latency comparisons in diff JSON: {diff_json}"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[tokio::test]
+async fn read_to_string_capped_and_diff_baseline_reject_oversized_files_and_directories() {
+    let workspace = unique_temp_dir("read_cap");
+    std::fs::create_dir_all(workspace.join("subdir")).unwrap();
+    std::fs::write(workspace.join("small.txt"), "hello").unwrap();
+    std::fs::write(workspace.join("medium.txt"), "a".repeat(128)).unwrap();
+
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let registry = RunRegistry::new();
+
+    assert_eq!(
+        sandbox
+            .jail()
+            .read_to_string_capped("small.txt", false, 64)
+            .unwrap(),
+        "hello"
+    );
+    assert!(matches!(
+        sandbox
+            .jail()
+            .read_to_string_capped("medium.txt", false, 64),
+        Err(SandboxError::FileTooLarge { max_bytes: 64, .. })
+    ));
+    assert!(matches!(
+        sandbox.jail().read_to_string("subdir", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+
+    // Also verify diff_baseline rejects a file exceeding MAX_JAILED_READ_BYTES
+    {
+        let huge = std::fs::File::create(workspace.join("huge.json")).unwrap();
+        huge.set_len((MAX_JAILED_READ_BYTES as u64) + 16).unwrap();
+    }
+    let err = dispatch_tool(
+        "diff_baseline",
+        to_obj(serde_json::json!({
+            "baseline_path": "huge.json",
+            "current_path": "small.txt"
+        })),
+        &sandbox,
+        &registry,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("exceeds maximum allowed size"),
+        "expected size rejection, got: {}",
+        err.message
+    );
+
+    let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[tokio::test]
+async fn allow_unresolved_env_enforces_setup_teardown_feeders_post_env_paths_and_safety_policy() {
+    let workspace = unique_temp_dir("unresolved_caps");
+    std::fs::write(workspace.join("valid.csv"), "id\n1\n").unwrap();
+
+    let mut env_vars = BTreeMap::new();
+    env_vars.insert("EVIL_PATH".to_string(), "../../etc/passwd".to_string());
+    let mut env_allow = BTreeSet::new();
+    env_allow.insert("EVIL_PATH".to_string());
+
+    let sandbox = McpSandbox::with_env(
+        McpSandboxConfig {
+            workspace_root: workspace.clone(),
+            env_allow: env_allow.clone(),
+            ..Default::default()
+        },
+        SandboxEnv::from_map(env_allow, env_vars),
+    )
+    .unwrap();
+    let registry = RunRegistry::new();
+
+    // 1. Unresolved env var forces validated.spec == None, yet setup must still be rejected.
+    let setup_unresolved_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+setup:
+  - post: "/seed"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RPS}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    let res = parse_tool_json(
+        dispatch_tool(
+            "validate_spec",
+            to_obj(serde_json::json!({
+                "spec_yaml": setup_unresolved_yaml,
+                "allow_unresolved_env": true
+            })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(res["valid"], false);
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("setup and teardown"),
+        "expected setup/teardown rejection, got {res}"
+    );
+
+    // 2. Unresolved env var forces validated.spec == None, yet feeder traversal must be rejected.
+    let feeder_traversal_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+feeders:
+  users:
+    path: "../../etc/passwd"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RPS}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    let res = parse_tool_json(
+        dispatch_tool(
+            "validate_spec",
+            to_obj(serde_json::json!({
+                "spec_yaml": feeder_traversal_yaml,
+                "allow_unresolved_env": true
+            })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(res["valid"], false);
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sandbox path violation"),
+        "expected path traversal rejection, got {res}"
+    );
+
+    // 3. Unresolved env var forces validated.spec == None, yet remote feeder URI must be rejected.
+    let feeder_s3_yaml = feeder_traversal_yaml.replace("../../etc/passwd", "s3://bucket/users.csv");
+    let res = parse_tool_json(
+        dispatch_tool(
+            "validate_spec",
+            to_obj(serde_json::json!({
+                "spec_yaml": feeder_s3_yaml,
+                "allow_unresolved_env": true
+            })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(res["valid"], false);
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("object_store"),
+        "expected object_store rejection, got {res}"
+    );
+
+    // 4. Post-env resolution of JAILED_PATH_KEYS must catch allowlisted env traversal
+    // even if a placeholder file named "${EVIL_PATH}" exists in the workspace.
+    std::fs::write(workspace.join("${EVIL_PATH}"), "{}").unwrap();
+    let post_env_path_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RPS}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - post: "/upload"
+        json:
+          file_path: "${EVIL_PATH}"
+"#;
+    let res = parse_tool_json(
+        dispatch_tool(
+            "validate_spec",
+            to_obj(serde_json::json!({
+                "spec_yaml": post_env_path_yaml,
+                "allow_unresolved_env": true
+            })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(res["valid"], false);
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sandbox path violation"),
+        "expected post-env path traversal rejection, got {res}"
+    );
+
+    // 5. Valid unresolved spec still reflects spec.safety constraints in effective_policy.
+    let safety_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+safety:
+  allow_hosts:
+    - "staging.example.com"
+  max_rps: 42
+  max_in_flight: 7
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RPS}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    let res = parse_tool_json(
+        dispatch_tool(
+            "validate_spec",
+            to_obj(serde_json::json!({
+                "spec_yaml": safety_yaml,
+                "allow_unresolved_env": true
+            })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(res["valid"], true, "expected valid spec, got {res}");
+    assert_eq!(
+        res["effective_policy"]["allow_hosts"],
+        serde_json::json!(["staging.example.com"])
+    );
+    assert_eq!(res["effective_policy"]["max_rps"], 42);
+    assert_eq!(res["effective_policy"]["max_in_flight"], 7);
 
     let _ = std::fs::remove_dir_all(workspace);
 }

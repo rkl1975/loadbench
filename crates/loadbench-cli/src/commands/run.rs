@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec};
-use loadbench_core::engine::{ScenarioRunner, evaluate_run_thresholds};
+use loadbench_core::engine::{DetailedRunSummary, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
 use loadbench_core::transport::{
@@ -255,17 +255,36 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         };
     }
 
+    let runner = Arc::new(runner);
     let started_at = std::time::Instant::now();
     let use_tui = should_use_tui(args.tui, args.no_tui);
     let run_result = if use_tui {
         #[cfg(feature = "tui")]
         {
-            let runner = Arc::new(runner);
-            crate::tui::run_with_tui(runner, spec.target.clone()).await
+            crate::tui::run_with_tui(Arc::clone(&runner), spec.target.clone())
+                .await
+                .map(|summary| {
+                    let service_latency = runner.service_latency_stats();
+                    let co_latency = runner.co_latency_stats();
+                    let scenario_stats = runner.scenario_stats();
+                    let (thresholds_passed, threshold_outcomes) =
+                        runner.evaluate_thresholds(&summary);
+                    DetailedRunSummary {
+                        summary,
+                        service_latency,
+                        co_latency,
+                        scenario_stats,
+                        thresholds_passed,
+                        threshold_outcomes,
+                    }
+                })
         }
         #[cfg(not(feature = "tui"))]
         {
-            runner.run(true).await.map_err(|e| e.to_string())
+            runner
+                .run_with_details(true)
+                .await
+                .map_err(|e| e.to_string())
         }
     } else {
         if args.tui && !cfg!(feature = "tui") {
@@ -273,13 +292,17 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 "warning: --tui requested but binary was built without the 'tui' feature; falling back to summary output"
             );
         }
-        runner.run(true).await.map_err(|e| e.to_string())
+        runner
+            .run_with_details(true)
+            .await
+            .map_err(|e| e.to_string())
     };
     let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
 
     match run_result {
-        Ok(summary) => {
-            let report = build_run_report(&spec, &summary, elapsed_secs);
+        Ok(detailed) => {
+            let summary = &detailed.summary;
+            let report = build_run_report_with_details(&spec, &detailed, elapsed_secs);
 
             if let Some(out_path) = &args.output_json {
                 let json = match report.to_json_string(&redactor) {
@@ -330,7 +353,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             if summary.aborted_by_circuit_breaker || summary.aborted_by_sigint {
                 ExitCode::from(2)
             } else if summary.feeder_exhausted_error
-                || !evaluate_run_thresholds(&spec.thresholds, &summary)
+                || !detailed.thresholds_passed
                 || baseline_failed
             {
                 ExitCode::from(1)
@@ -360,21 +383,12 @@ pub(crate) fn build_ssrf_policy(effective: &loadbench_core::safety::EffectivePol
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_run_report(
     spec: &Spec,
     summary: &loadbench_core::engine::RunSummary,
     elapsed_secs: f64,
 ) -> loadbench_report::RunReport {
-    use std::collections::BTreeMap;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut env = loadbench_report::EnvironmentFingerprint::capture();
-    env.target_host = Some(spec.target.clone());
-
     let stats = loadbench_report::LatencyStats {
         samples: summary.http_reqs_total,
         min: 0.0,
@@ -385,6 +399,56 @@ pub(crate) fn build_run_report(
         p99: summary.p99_service_ms,
         max: summary.p99_service_ms,
     };
+    let (_, threshold_outcomes) =
+        loadbench_core::engine::evaluate_run_thresholds_detailed(&spec.thresholds, summary);
+    assemble_run_report(spec, summary, stats, &threshold_outcomes, elapsed_secs)
+}
+
+pub(crate) fn build_run_report_with_details(
+    spec: &Spec,
+    detailed: &DetailedRunSummary,
+    elapsed_secs: f64,
+) -> loadbench_report::RunReport {
+    let stats = loadbench_report::LatencyStats {
+        samples: detailed.service_latency.samples,
+        min: detailed.service_latency.min_ms,
+        mean: detailed.service_latency.mean_ms,
+        p50: detailed.service_latency.p50_ms,
+        p90: detailed.service_latency.p90_ms,
+        p95: detailed.service_latency.p95_ms,
+        p99: detailed.service_latency.p99_ms,
+        max: detailed.service_latency.max_ms,
+    };
+    assemble_run_report(
+        spec,
+        &detailed.summary,
+        stats,
+        &detailed.threshold_outcomes,
+        elapsed_secs,
+    )
+}
+
+fn assemble_run_report(
+    spec: &Spec,
+    summary: &loadbench_core::engine::RunSummary,
+    stats: loadbench_report::LatencyStats,
+    threshold_outcomes: &[loadbench_core::engine::RunThresholdOutcome],
+    elapsed_secs: f64,
+) -> loadbench_report::RunReport {
+    use std::collections::BTreeMap;
+
+    let mut env = loadbench_report::EnvironmentFingerprint::capture();
+    env.target_host = Some(spec.target.clone());
+
+    let thresholds = threshold_outcomes
+        .iter()
+        .map(|o| loadbench_report::ThresholdOutcome {
+            expression: o.expression.clone(),
+            passed: o.passed,
+            actual: o.actual.clone(),
+            message: o.message.clone(),
+        })
+        .collect();
 
     let errors = summary
         .errors
@@ -400,8 +464,8 @@ pub(crate) fn build_run_report(
 
     loadbench_report::RunReport {
         schema_version: loadbench_report::SCHEMA_VERSION.to_string(),
-        run_id: format!("run-{now_secs}"),
-        timestamp: format!("{now_secs}"),
+        run_id: loadbench_report::generate_run_id(),
+        timestamp: loadbench_report::current_utc_timestamp(),
         target: spec.target.clone(),
         duration_secs: elapsed_secs,
         environment: env,
@@ -421,7 +485,7 @@ pub(crate) fn build_run_report(
             http_req_duration_ms: stats,
             metrics: BTreeMap::new(),
         },
-        thresholds: Vec::new(),
+        thresholds,
         errors,
         series: Vec::new(),
         repeat_runs: Vec::new(),
@@ -568,5 +632,148 @@ mod tests {
 
         assert!(regressed, "expected +30% p95 regression to fail threshold");
         assert!(rendered.contains("+30.0%") || rendered.contains("FAIL"));
+    }
+
+    #[test]
+    fn build_run_report_with_details_emits_unique_ids_utc_timestamps_real_stats_and_thresholds() {
+        let spec = minimal_spec(vec![
+            "http_req_duration{quantile:p95} < 100ms".to_string(),
+            "http_req_failed < 5%".to_string(),
+        ]);
+        let summary = make_summary(10.0, 20.0, 30.0);
+
+        let r1 = build_run_report(&spec, &summary, 2.0);
+        let r2 = build_run_report(&spec, &summary, 2.0);
+        assert_ne!(r1.run_id, r2.run_id);
+        assert!(r1.timestamp.ends_with('Z'));
+        assert_eq!(r1.timestamp.len(), 20);
+        assert_eq!(r1.thresholds.len(), 2);
+        assert!(r1.thresholds.iter().all(|t| t.passed));
+
+        let detailed = DetailedRunSummary {
+            summary,
+            service_latency: loadbench_core::engine::LatencyStatsMs {
+                samples: 200,
+                min_ms: 1.25,
+                mean_ms: 11.5,
+                p50_ms: 10.0,
+                p90_ms: 17.5,
+                p95_ms: 20.0,
+                p99_ms: 30.0,
+                p999_ms: 35.0,
+                max_ms: 42.0,
+            },
+            co_latency: loadbench_core::engine::LatencyStatsMs::default(),
+            scenario_stats: std::collections::BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: vec![
+                loadbench_core::engine::RunThresholdOutcome {
+                    expression: "http_req_duration{quantile:p90} < 50ms".to_string(),
+                    passed: true,
+                    actual: Some("17.500ms".to_string()),
+                    message: None,
+                },
+                loadbench_core::engine::RunThresholdOutcome {
+                    expression: "http_req_failed < 5%".to_string(),
+                    passed: true,
+                    actual: Some("0.00%".to_string()),
+                    message: None,
+                },
+            ],
+        };
+
+        let report = build_run_report_with_details(&spec, &detailed, 2.0);
+        assert_ne!(report.run_id, r1.run_id);
+        assert!(report.timestamp.ends_with('Z'));
+        let stats = &report.summary.http_req_duration_ms;
+        assert_eq!(stats.samples, 200);
+        assert!((stats.min - 1.25).abs() < f64::EPSILON);
+        assert!((stats.mean - 11.5).abs() < f64::EPSILON);
+        assert!((stats.p50 - 10.0).abs() < f64::EPSILON);
+        assert!((stats.p90 - 17.5).abs() < f64::EPSILON);
+        assert!((stats.p95 - 20.0).abs() < f64::EPSILON);
+        assert!((stats.p99 - 30.0).abs() < f64::EPSILON);
+        assert!((stats.max - 42.0).abs() < f64::EPSILON);
+        assert_eq!(report.thresholds.len(), 2);
+        assert_eq!(
+            report.thresholds[0].expression,
+            "http_req_duration{quantile:p90} < 50ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_run_with_details_honors_p90_and_scenario_thresholds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"http://{addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 20\n    duration: \"250ms\"\nthresholds:\n  - \"http_req_duration{{quantile:p90}} < 5000ms\"\n  - \"http_req_failed{{scenario:s1}} < 5%\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n"
+        );
+        let spec = config::validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        let cli_overrides = OperatorCliOverrides {
+            allow_loopback: Some(true),
+            allow_loopback_ports: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+        let op_policy = OperatorPolicy::from_cli(&cli_overrides);
+        let effective = op_policy.intersect(&spec.safety);
+        let ssrf_policy = build_ssrf_policy(&effective);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let runner = ScenarioRunner::new(
+            spec.clone(),
+            effective,
+            Some(ssrf_policy),
+            Redactor::new(),
+            TransportConfig::default(),
+            dns,
+            DEFAULT_ERROR_RING_CAPACITY,
+        )
+        .await
+        .unwrap();
+
+        let detailed = runner.run_with_details(false).await.unwrap();
+        assert!(detailed.thresholds_passed);
+        assert_eq!(detailed.threshold_outcomes.len(), 2);
+        assert!(detailed.threshold_outcomes.iter().all(|o| o.passed));
+        assert!(detailed.service_latency.samples > 0);
+        assert!(detailed.service_latency.min_ms > 0.0);
+        assert!(detailed.service_latency.max_ms >= detailed.service_latency.p90_ms);
+
+        let report = build_run_report_with_details(&spec, &detailed, 0.25);
+        assert_eq!(report.thresholds.len(), 2);
+        assert!(report.summary.http_req_duration_ms.min > 0.0);
+        assert!(report.summary.http_req_duration_ms.p90 > 0.0);
+        assert!(report.timestamp.ends_with('Z'));
+
+        server.abort();
     }
 }

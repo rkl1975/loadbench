@@ -1,8 +1,14 @@
 //! Per-thread sharded metrics, dispatch-time phase stamping, and label cardinality validation.
 
+pub mod bench;
 pub mod error_ring;
 pub mod histogram;
 
+pub use bench::{
+    BenchError, BenchmarkConfig, BenchmarkResult, BinarySizeBudget, BinarySizeCheck,
+    DEFAULT_FULL_BINARY_BUDGET_BYTES, DEFAULT_SLIM_BINARY_BUDGET_BYTES, check_binary_size_budget,
+    enforce_binary_size_budget, read_process_rss_bytes, run_loopback_benchmark,
+};
 pub use error_ring::{
     DEFAULT_ERROR_RING_CAPACITY, DEFAULT_SNIPPET_MAX_BYTES, ErrorRecord, ErrorRingBuffer,
     RawErrorSample,

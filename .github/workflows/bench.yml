@@ -1,0 +1,43 @@
+name: Benchmark Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_stress:
+        description: "Run the ignored high-RPS stress benchmark in addition to the smoke suite"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark:
+    name: Loopback Benchmark & Size Budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-x86_64-unknown-linux-musl
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build slim/full musl binaries, check budgets, and run benchmark harness
+        env:
+          TARGET: x86_64-unknown-linux-musl
+          RUN_STRESS: ${{ github.event_name == 'schedule' || inputs.run_stress && '1' || '0' }}
+        run: ./scripts/bench.sh

@@ -59,14 +59,17 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
-    /// Scaffold a loadbench.yaml from cURL (v0.1) or HAR (v0.2)
+    /// Scaffold a loadbench.yaml from cURL, HAR, or OpenAPI 3.x
     Init {
         /// Generate starter config from a cURL command
-        #[arg(long, conflicts_with = "from_har")]
+        #[arg(long, conflicts_with_all = ["from_har", "from_openapi"])]
         from_curl: Option<String>,
         /// Generate starter config from a HAR 1.2 archive file
-        #[arg(long, value_name = "PATH", conflicts_with = "from_curl")]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_openapi"])]
         from_har: Option<PathBuf>,
+        /// Generate starter config from an OpenAPI 3.0/3.1 YAML or JSON specification
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har"])]
+        from_openapi: Option<PathBuf>,
         /// Output file path (prints to stdout when omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -192,10 +195,16 @@ fn main() -> ExitCode {
         Commands::Init {
             from_curl,
             from_har,
+            from_openapi,
             output,
-        } => match from_har {
-            Some(har_path) => commands::init_har::run_init_from_har(&har_path, output.as_deref()),
-            None => run_init_from_curl(from_curl.as_deref(), output.as_deref()),
+        } => match (from_har, from_openapi) {
+            (Some(har_path), _) => {
+                commands::init_har::run_init_from_har(&har_path, output.as_deref())
+            }
+            (_, Some(openapi_path)) => {
+                commands::init_openapi::run_init_from_openapi(&openapi_path, output.as_deref())
+            }
+            (None, None) => run_init_from_curl(from_curl.as_deref(), output.as_deref()),
         },
         Commands::Report {
             input,

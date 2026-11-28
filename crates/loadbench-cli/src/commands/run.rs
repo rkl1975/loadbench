@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -44,6 +45,12 @@ pub struct RunArgs {
     /// Optional path to write the JSON run summary
     #[arg(long)]
     pub output_json: Option<PathBuf>,
+    /// Enable live TUI (automatically disabled when stdout/stderr is non-TTY)
+    #[arg(long)]
+    pub tui: bool,
+    /// Disable live TUI even when attached to a TTY
+    #[arg(long, conflicts_with = "tui")]
+    pub no_tui: bool,
 }
 
 /// Execute `loadbench run`.
@@ -242,7 +249,27 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         };
     }
 
-    match runner.run(true).await {
+    let use_tui = should_use_tui(args.tui, args.no_tui);
+    let run_result = if use_tui {
+        #[cfg(feature = "tui")]
+        {
+            let runner = Arc::new(runner);
+            crate::tui::run_with_tui(runner, spec.target.clone()).await
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            runner.run(true).await.map_err(|e| e.to_string())
+        }
+    } else {
+        if args.tui && !cfg!(feature = "tui") {
+            eprintln!(
+                "warning: --tui requested but binary was built without the 'tui' feature; falling back to summary output"
+            );
+        }
+        runner.run(true).await.map_err(|e| e.to_string())
+    };
+
+    match run_result {
         Ok(summary) => {
             if let Some(out_path) = &args.output_json
                 && let Ok(json) = serde_json::to_string_pretty(&summary)
@@ -276,5 +303,22 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::from(4)
         }
+    }
+}
+
+fn should_use_tui(tui_flag: bool, no_tui_flag: bool) -> bool {
+    #[cfg(feature = "tui")]
+    {
+        crate::tui::should_enable_tui(
+            tui_flag,
+            no_tui_flag,
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        )
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = (tui_flag, no_tui_flag, std::io::stdout().is_terminal());
+        false
     }
 }

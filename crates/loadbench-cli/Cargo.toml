@@ -17,16 +17,32 @@ mcp = ["dep:loadbench-mcp"]
 cluster = ["dep:loadbench-cluster"]
 object-store = ["loadbench-core/object-store"]
 tui = ["loadbench-report/tui"]
-dashboard = ["loadbench-report/dashboard"]
+dashboard = [
+    "loadbench-report/dashboard",
+    "dep:axum",
+    "dep:rust-embed",
+    "dep:serde",
+    "dep:subtle",
+    "dep:tokio-stream",
+    "dep:tower",
+    "dep:uuid",
+]
 protocols = ["loadbench-core/protocols"]
 telemetry = ["loadbench-core/telemetry"]
 scripting = ["loadbench-core/scripting"]
 
 [dependencies]
+axum = { version = "0.8", optional = true }
 clap.workspace = true
 loadbench-cluster = { path = "../loadbench-cluster", optional = true }
 loadbench-core = { path = "../loadbench-core" }
 loadbench-mcp = { path = "../loadbench-mcp", optional = true }
 loadbench-report = { path = "../loadbench-report" }
+rust-embed = { version = "8", optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
+subtle = { version = "2.6", optional = true }
 tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+uuid = { workspace = true, optional = true }

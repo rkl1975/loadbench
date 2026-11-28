@@ -1,0 +1,1215 @@
+//! Cluster data synchronization:
+//! - Coordinator-side `setup` / `teardown` / `auth.refresh_interval` orchestration
+//!   propagating secrets via [`SecretSet`] into worker `arc-swap` taint sets.
+//! - `<= 1 MB` chunked gRPC feeder bundle streaming (`--max-bundle-bytes` default 50 MB,
+//!   rejecting `> 50 MB` local files without shared/object storage with exit code `3`).
+//! - `per_vu` `global_vu_offset` assignment across workers.
+//! - `unique` dynamic batch leasing with crashed-lease quarantine.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use loadbench_core::config::{AuthConfig, ConfigError, StepConfig};
+use loadbench_core::engine::lifecycle::{
+    AuthRefresher, LifecycleError, SharedVars, ShutdownSignal, TeardownReport, new_shared_vars,
+    run_setup, run_teardown, start_auth_refresh,
+};
+use loadbench_core::feeders::TemplateContext;
+use loadbench_core::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
+use loadbench_core::transport::TransportPool;
+use ring::digest::{Context as DigestContext, SHA256};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+use crate::coordinator::WorkerSlice;
+use crate::pb;
+
+/// Default maximum local feeder bundle size (`50 MB`).
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Maximum gRPC feeder bundle chunk size (`1 MB`).
+pub const MAX_FEEDER_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Deterministic CLI exit code for pre-flight rejections (e.g. `> 50 MB` local feeder).
+pub const EXIT_CODE_PREFLIGHT_REJECTED: u8 = 3;
+
+/// Errors raised during cluster data synchronization, bundle streaming, or lifecycle orchestration.
+#[derive(Debug, Error)]
+pub enum DataSyncError {
+    #[error(
+        "local feeder '{path}' is {size_bytes} bytes, exceeding --max-bundle-bytes ({max_bytes} bytes) without shared/object storage"
+    )]
+    BundleTooLarge {
+        path: String,
+        size_bytes: u64,
+        max_bytes: u64,
+    },
+
+    #[error("feeder chunk {chunk_index} size {size_bytes} exceeds 1 MB limit ({max_bytes})")]
+    ChunkTooLarge {
+        chunk_index: u64,
+        size_bytes: usize,
+        max_bytes: usize,
+    },
+
+    #[error("unexpected chunk index {actual}, expected {expected}")]
+    UnexpectedChunkIndex { expected: u64, actual: u64 },
+
+    #[error("feeder bundle SHA-256 mismatch: expected '{expected}', got '{actual}'")]
+    BundleChecksumMismatch { expected: String, actual: String },
+
+    #[error("incomplete feeder bundle: received {received} bytes, expected {expected} bytes")]
+    IncompleteBundle { received: u64, expected: u64 },
+
+    #[error("lifecycle error: {0}")]
+    Lifecycle(#[from] LifecycleError),
+
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid data sync configuration: {0}")]
+    InvalidConfig(String),
+}
+
+impl DataSyncError {
+    /// Deterministic CLI exit code for this error (`3` for pre-flight rejections, `4` otherwise).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::BundleTooLarge { .. } | Self::InvalidConfig(_) => EXIT_CODE_PREFLIGHT_REJECTED,
+            _ => 4,
+        }
+    }
+}
+
+/// A single variable/secret entry propagated from coordinator `setup`/`auth` to workers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub name: String,
+    pub value: String,
+    pub is_secret: bool,
+}
+
+impl SecretEntry {
+    /// Returns `true` if this entry should be treated as a secret taint.
+    #[must_use]
+    pub fn should_taint(&self) -> bool {
+        self.is_secret || is_sensitive_field_name(&self.name)
+    }
+}
+
+impl fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("name", &self.name)
+            .field(
+                "value",
+                if self.should_taint() {
+                    &"[REDACTED]"
+                } else {
+                    &self.value
+                },
+            )
+            .field("is_secret", &self.is_secret)
+            .finish()
+    }
+}
+
+/// Versioned snapshot of coordinator `setup` / `auth` variables and secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretSet {
+    pub version: u64,
+    pub entries: Vec<SecretEntry>,
+}
+
+impl SecretSet {
+    /// Create a new [`SecretSet`] with the given monotonic `version` and `entries`.
+    #[must_use]
+    pub fn new(version: u64, entries: Vec<SecretEntry>) -> Self {
+        Self { version, entries }
+    }
+
+    /// Build a [`SecretSet`] from a [`TemplateContext`] and a set of known secret variable names.
+    #[must_use]
+    pub fn from_template_context(
+        version: u64,
+        ctx: &TemplateContext,
+        secret_keys: &BTreeSet<String>,
+    ) -> Self {
+        let entries = ctx
+            .iter()
+            .map(|(name, value)| SecretEntry {
+                name: name.to_string(),
+                value: value.to_string(),
+                is_secret: secret_keys.contains(name) || is_sensitive_field_name(name),
+            })
+            .collect();
+        Self { version, entries }
+    }
+
+    /// Materialize a [`TemplateContext`] containing all entries in this [`SecretSet`].
+    #[must_use]
+    pub fn to_template_context(&self) -> TemplateContext {
+        let mut ctx = TemplateContext::new();
+        for entry in &self.entries {
+            ctx.insert(entry.name.clone(), entry.value.clone());
+        }
+        ctx
+    }
+
+    /// Iterate over all secret values that must be registered in worker taint sets.
+    pub fn secret_values(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|e| e.should_taint())
+            .map(|e| e.value.as_str())
+    }
+
+    /// Convert to protobuf [`pb::SecretSetUpdate`].
+    #[must_use]
+    pub fn to_proto(&self) -> pb::SecretSetUpdate {
+        pb::SecretSetUpdate {
+            version: self.version,
+            entries: self
+                .entries
+                .iter()
+                .map(|e| pb::SecretEntry {
+                    name: e.name.clone(),
+                    value: e.value.clone(),
+                    is_secret: e.is_secret,
+                })
+                .collect(),
+        }
+    }
+
+    /// Construct from protobuf [`pb::SecretSetUpdate`].
+    #[must_use]
+    pub fn from_proto(msg: &pb::SecretSetUpdate) -> Self {
+        Self {
+            version: msg.version,
+            entries: msg
+                .entries
+                .iter()
+                .map(|e| SecretEntry {
+                    name: e.name.clone(),
+                    value: e.value.clone(),
+                    is_secret: e.is_secret,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Worker-side lock-free `arc-swap` secret & taint store synchronized with [`Redactor`].
+#[derive(Debug, Clone)]
+pub struct WorkerSecretStore {
+    secret_set: Arc<ArcSwap<SecretSet>>,
+    taint_values: Arc<ArcSwap<BTreeSet<String>>>,
+    shared_vars: SharedVars,
+    redactor: Redactor,
+}
+
+impl Default for WorkerSecretStore {
+    fn default() -> Self {
+        Self::new(Redactor::new())
+    }
+}
+
+impl WorkerSecretStore {
+    /// Create a new [`WorkerSecretStore`] backed by `redactor`.
+    #[must_use]
+    pub fn new(redactor: Redactor) -> Self {
+        Self {
+            secret_set: Arc::new(ArcSwap::from_pointee(SecretSet::default())),
+            taint_values: Arc::new(ArcSwap::from_pointee(BTreeSet::new())),
+            shared_vars: new_shared_vars(Default::default()),
+            redactor,
+        }
+    }
+
+    /// Atomically apply a newer [`SecretSet`] into the worker's `arc-swap` taint set,
+    /// [`SharedVars`], and [`Redactor`].
+    ///
+    /// Returns `true` if the update was applied, or `false` if `next.version` is stale.
+    pub fn apply_secret_set(&self, next: SecretSet) -> bool {
+        let current = self.secret_set.load();
+        if next.version < current.version
+            || (next.version == current.version && next.version > 0 && **current == next)
+        {
+            return false;
+        }
+
+        let mut next_taints = BTreeSet::new();
+        for val in next.secret_values() {
+            if !val.is_empty() {
+                next_taints.insert(val.to_string());
+                self.redactor.add_global_secret(val);
+            }
+        }
+        let next_ctx = next.to_template_context();
+
+        self.taint_values.store(Arc::new(next_taints));
+        self.shared_vars.store(Arc::new(next_ctx));
+        self.secret_set.store(Arc::new(next));
+        true
+    }
+
+    /// Load the current [`SecretSet`] lock-free via `arc-swap`.
+    #[must_use]
+    pub fn current_secret_set(&self) -> Arc<SecretSet> {
+        self.secret_set.load_full()
+    }
+
+    /// Load the current `arc-swap` taint value set lock-free.
+    #[must_use]
+    pub fn current_taints(&self) -> Arc<BTreeSet<String>> {
+        self.taint_values.load_full()
+    }
+
+    /// Access the lock-free [`SharedVars`] (`Arc<ArcSwap<TemplateContext>>`).
+    #[must_use]
+    pub fn shared_vars(&self) -> &SharedVars {
+        &self.shared_vars
+    }
+
+    /// Access the worker's [`Redactor`].
+    #[must_use]
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+}
+
+/// Handle to the coordinator's background `auth.refresh_interval` propagation task.
+pub struct CoordinatorAuthHandle {
+    refresher: AuthRefresher,
+    stop_tx: watch::Sender<bool>,
+    watcher_handle: JoinHandle<()>,
+}
+
+impl CoordinatorAuthHandle {
+    /// Stop both the underlying `auth.refresh_interval` refresher and the propagation watcher.
+    pub async fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.watcher_handle.await;
+        self.refresher.stop().await;
+    }
+}
+
+/// Coordinator-side `setup` / `teardown` / `auth.refresh_interval` orchestrator.
+///
+/// Executes lifecycle steps once on the coordinator and produces versioned [`SecretSet`]
+/// snapshots for propagation to workers.
+pub struct CoordinatorLifecycleOrchestrator {
+    target_base: String,
+    pool: Arc<TransportPool>,
+    ssrf_policy: Option<SsrfPolicy>,
+    shared_vars: SharedVars,
+    redactor: Redactor,
+    secret_keys: Arc<Mutex<BTreeSet<String>>>,
+    version: Arc<AtomicU64>,
+}
+
+impl CoordinatorLifecycleOrchestrator {
+    /// Create a new coordinator lifecycle orchestrator.
+    #[must_use]
+    pub fn new(
+        target_base: impl Into<String>,
+        pool: Arc<TransportPool>,
+        ssrf_policy: Option<SsrfPolicy>,
+        redactor: Redactor,
+    ) -> Self {
+        Self {
+            target_base: target_base.into(),
+            pool,
+            ssrf_policy,
+            shared_vars: new_shared_vars(Default::default()),
+            redactor,
+            secret_keys: Arc::new(Mutex::new(BTreeSet::new())),
+            version: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Execute `setup` steps once on the coordinator and return the resulting [`SecretSet`].
+    pub async fn run_setup_once(&self, setup: &[StepConfig]) -> Result<SecretSet, DataSyncError> {
+        run_setup(
+            setup,
+            &self.target_base,
+            &self.pool,
+            self.ssrf_policy.as_ref(),
+            &self.shared_vars,
+            &self.redactor,
+            None,
+        )
+        .await?;
+
+        self.record_secret_keys_from_steps(setup).await;
+        Ok(self.build_next_secret_set().await)
+    }
+
+    /// Start coordinator-side `auth.refresh_interval` execution and invoke `on_update`
+    /// immediately after the initial auth step and whenever `SharedVars` refreshes.
+    pub async fn start_auth_refresh<F>(
+        &self,
+        auth: &AuthConfig,
+        on_update: F,
+    ) -> Result<CoordinatorAuthHandle, DataSyncError>
+    where
+        F: Fn(SecretSet) + Send + Sync + 'static,
+    {
+        self.record_secret_keys_from_steps(std::slice::from_ref(&auth.step))
+            .await;
+
+        let refresher = start_auth_refresh(
+            auth,
+            &self.target_base,
+            Arc::clone(&self.pool),
+            self.ssrf_policy.clone(),
+            Arc::clone(&self.shared_vars),
+            self.redactor.clone(),
+        )
+        .await?;
+
+        let initial = self.build_next_secret_set().await;
+        let on_update = Arc::new(on_update);
+        on_update(initial.clone());
+
+        let interval = auth.refresh_interval_duration()?;
+        let poll_interval = (interval / 4)
+            .max(Duration::from_millis(10))
+            .min(Duration::from_millis(250));
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let shared_vars = Arc::clone(&self.shared_vars);
+        let secret_keys = Arc::clone(&self.secret_keys);
+        let version = Arc::clone(&self.version);
+        let mut last_ctx = (*shared_vars.load_full()).clone();
+
+        let watcher_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let current_ctx = (*shared_vars.load_full()).clone();
+                        if current_ctx != last_ctx {
+                            last_ctx = current_ctx.clone();
+                            let keys = secret_keys.lock().await;
+                            let next_ver = version.fetch_add(1, Ordering::SeqCst) + 1;
+                            let set = SecretSet::from_template_context(next_ver, &current_ctx, &keys);
+                            on_update(set);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(CoordinatorAuthHandle {
+            refresher,
+            stop_tx,
+            watcher_handle,
+        })
+    }
+
+    /// Execute `teardown` steps once on the coordinator, bounded by `graceful_stop`.
+    pub async fn run_teardown_once(
+        &self,
+        teardown: &[StepConfig],
+        graceful_stop: Duration,
+        signal: &ShutdownSignal,
+    ) -> TeardownReport {
+        run_teardown(
+            teardown,
+            &self.target_base,
+            &self.pool,
+            self.ssrf_policy.as_ref(),
+            &self.shared_vars,
+            &self.redactor,
+            graceful_stop,
+            signal,
+        )
+        .await
+    }
+
+    /// Snapshot the current [`SecretSet`] without incrementing the version.
+    pub async fn current_secret_set(&self) -> SecretSet {
+        let keys = self.secret_keys.lock().await;
+        let ctx = self.shared_vars.load_full();
+        SecretSet::from_template_context(self.version.load(Ordering::SeqCst), &ctx, &keys)
+    }
+
+    async fn record_secret_keys_from_steps(&self, steps: &[StepConfig]) {
+        let mut keys = self.secret_keys.lock().await;
+        for step in steps {
+            for (var_name, extract) in &step.extract {
+                if extract.secret || is_sensitive_field_name(var_name) {
+                    keys.insert(var_name.clone());
+                }
+            }
+        }
+    }
+
+    async fn build_next_secret_set(&self) -> SecretSet {
+        let keys = self.secret_keys.lock().await;
+        let ctx = self.shared_vars.load_full();
+        let next_ver = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        SecretSet::from_template_context(next_ver, &ctx, &keys)
+    }
+}
+
+/// Returns `true` if `path_or_uri` refers to a remote/object-store URI rather than a local file.
+#[must_use]
+pub fn is_remote_feeder_uri(path_or_uri: &str) -> bool {
+    let lower = path_or_uri.trim().to_ascii_lowercase();
+    lower.starts_with("s3://")
+        || lower.starts_with("gs://")
+        || lower.starts_with("az://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+}
+
+/// Pre-flight check for local feeder bundle size against `--max-bundle-bytes` (default `50 MB`).
+///
+/// Rejects local files `> max_bundle_bytes` when `has_shared_storage` is `false`
+/// with [`DataSyncError::BundleTooLarge`] (CLI exit code `3`).
+pub fn validate_local_bundle_size(
+    path: &Path,
+    max_bundle_bytes: u64,
+    has_shared_storage: bool,
+) -> Result<u64, DataSyncError> {
+    let path_str = path.to_string_lossy();
+    if has_shared_storage || is_remote_feeder_uri(&path_str) {
+        return Ok(0);
+    }
+    let meta = std::fs::metadata(path)?;
+    let size_bytes = meta.len();
+    if size_bytes > max_bundle_bytes {
+        return Err(DataSyncError::BundleTooLarge {
+            path: path_str.into_owned(),
+            size_bytes,
+            max_bytes: max_bundle_bytes,
+        });
+    }
+    Ok(size_bytes)
+}
+
+/// Compute lowercase hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut ctx = DigestContext::new(&SHA256);
+    ctx.update(bytes);
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// A local feeder bundle split into `<= 1 MB` chunks for gRPC streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeederBundle {
+    pub feeder_name: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+    pub sha256_hex: String,
+    pub chunks: Vec<Vec<u8>>,
+}
+
+impl FeederBundle {
+    /// Split in-memory feeder `data` into `<= 1 MB` chunks, enforcing `max_bundle_bytes`
+    /// when `has_shared_storage` is `false`.
+    pub fn from_bytes(
+        feeder_name: impl Into<String>,
+        file_name: impl Into<String>,
+        data: &[u8],
+        max_bundle_bytes: u64,
+        has_shared_storage: bool,
+    ) -> Result<Self, DataSyncError> {
+        let feeder_name = feeder_name.into();
+        let file_name = file_name.into();
+        let total_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if !has_shared_storage && total_bytes > max_bundle_bytes {
+            return Err(DataSyncError::BundleTooLarge {
+                path: file_name,
+                size_bytes: total_bytes,
+                max_bytes: max_bundle_bytes,
+            });
+        }
+
+        let sha256_hex = sha256_hex(data);
+        let chunks = if data.is_empty() {
+            vec![Vec::new()]
+        } else {
+            data.chunks(MAX_FEEDER_CHUNK_BYTES)
+                .map(|c| c.to_vec())
+                .collect()
+        };
+
+        Ok(Self {
+            feeder_name,
+            file_name,
+            total_bytes,
+            sha256_hex,
+            chunks,
+        })
+    }
+
+    /// Read a local feeder file and split it into `<= 1 MB` chunks, rejecting files
+    /// `> max_bundle_bytes` without shared/object storage.
+    pub fn from_file(
+        feeder_name: impl Into<String>,
+        path: &Path,
+        max_bundle_bytes: u64,
+        has_shared_storage: bool,
+    ) -> Result<Self, DataSyncError> {
+        validate_local_bundle_size(path, max_bundle_bytes, has_shared_storage)?;
+        let data = std::fs::read(path)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("feeder.dat")
+            .to_string();
+        Self::from_bytes(
+            feeder_name,
+            file_name,
+            &data,
+            max_bundle_bytes,
+            has_shared_storage,
+        )
+    }
+
+    /// Convert this bundle into protobuf [`pb::FeederBundleChunk`] messages (`<= 1 MB` each).
+    #[must_use]
+    pub fn to_proto_chunks(&self, run_id: &str) -> Vec<pb::FeederBundleChunk> {
+        let total_chunks = u64::try_from(self.chunks.len()).unwrap_or(u64::MAX);
+        self.chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, data)| {
+                let chunk_index = u64::try_from(idx).unwrap_or(u64::MAX);
+                pb::FeederBundleChunk {
+                    run_id: run_id.to_string(),
+                    feeder_name: self.feeder_name.clone(),
+                    file_name: self.file_name.clone(),
+                    chunk_index,
+                    total_chunks,
+                    total_bytes: self.total_bytes,
+                    bundle_sha256: self.sha256_hex.clone(),
+                    data: data.clone(),
+                    is_last: idx + 1 == self.chunks.len(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Worker-side reassembler for `<= 1 MB` [`pb::FeederBundleChunk`] gRPC streams.
+#[derive(Debug, Default)]
+pub struct FeederBundleAssembler {
+    expected_chunk_index: u64,
+    expected_total_bytes: Option<u64>,
+    expected_sha256: Option<String>,
+    buffer: Vec<u8>,
+}
+
+impl FeederBundleAssembler {
+    /// Create a new empty assembler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Push a received [`pb::FeederBundleChunk`].
+    ///
+    /// Returns `Ok(Some(bytes))` once the final chunk arrives and SHA-256 + length verify,
+    /// or `Ok(None)` if more chunks are expected.
+    pub fn push_chunk(
+        &mut self,
+        chunk: pb::FeederBundleChunk,
+    ) -> Result<Option<Vec<u8>>, DataSyncError> {
+        if chunk.data.len() > MAX_FEEDER_CHUNK_BYTES {
+            return Err(DataSyncError::ChunkTooLarge {
+                chunk_index: chunk.chunk_index,
+                size_bytes: chunk.data.len(),
+                max_bytes: MAX_FEEDER_CHUNK_BYTES,
+            });
+        }
+        if chunk.chunk_index != self.expected_chunk_index {
+            return Err(DataSyncError::UnexpectedChunkIndex {
+                expected: self.expected_chunk_index,
+                actual: chunk.chunk_index,
+            });
+        }
+        if self.expected_total_bytes.is_none() {
+            self.expected_total_bytes = Some(chunk.total_bytes);
+            self.expected_sha256 = Some(chunk.bundle_sha256.clone());
+            if let Ok(cap) = usize::try_from(chunk.total_bytes) {
+                self.buffer.reserve(cap);
+            }
+        }
+
+        self.buffer.extend_from_slice(&chunk.data);
+        self.expected_chunk_index = self.expected_chunk_index.saturating_add(1);
+
+        if chunk.is_last {
+            let received = u64::try_from(self.buffer.len()).unwrap_or(u64::MAX);
+            let expected = self.expected_total_bytes.unwrap_or(0);
+            if received != expected {
+                return Err(DataSyncError::IncompleteBundle { received, expected });
+            }
+            let actual_sha = sha256_hex(&self.buffer);
+            if let Some(expected_sha) = &self.expected_sha256
+                && !expected_sha.is_empty()
+                && actual_sha != *expected_sha
+            {
+                return Err(DataSyncError::BundleChecksumMismatch {
+                    expected: expected_sha.clone(),
+                    actual: actual_sha,
+                });
+            }
+            return Ok(Some(std::mem::take(&mut self.buffer)));
+        }
+
+        Ok(None)
+    }
+}
+
+/// Compute `per_vu` `global_vu_offset` for each worker from its sharded [`WorkerSlice`].
+///
+/// Workers are ordered deterministically by `worker_id`, so worker `i` receives
+/// `sum_{j < i} slices[j].vus`, ensuring disjoint global VU indices across the cluster.
+#[must_use]
+pub fn assign_global_vu_offsets(slices: &[WorkerSlice]) -> HashMap<String, u64> {
+    let mut ordered = slices.to_vec();
+    ordered.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+
+    let mut offsets = HashMap::with_capacity(ordered.len());
+    let mut running = 0u64;
+    for slice in ordered {
+        offsets.insert(slice.worker_id, running);
+        running = running.saturating_add(slice.vus);
+    }
+    offsets
+}
+
+/// Half-open row index range `[start_row, end_row)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowRange {
+    pub start_row: u64,
+    pub end_row: u64,
+}
+
+impl RowRange {
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.end_row.saturating_sub(self.start_row)
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.end_row <= self.start_row
+    }
+}
+
+/// Active batch lease held by a worker for a `unique` feeder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchLease {
+    pub lease_id: u64,
+    pub worker_id: String,
+    pub feeder_name: String,
+    pub start_row: u64,
+    pub end_row: u64,
+    pub consumed_up_to: u64,
+    pub started: bool,
+    pub leased_at: Instant,
+    pub expires_at: Instant,
+}
+
+/// Quarantined row range from a crashed/expired in-flight batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedBatch {
+    pub lease_id: u64,
+    pub worker_id: String,
+    pub start_row: u64,
+    pub end_row: u64,
+    pub reason: String,
+}
+
+/// Summary of expired/crashed leases processed by [`UniqueBatchLeaser`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeaseExpiryReport {
+    pub expired_lease_ids: Vec<u64>,
+    pub re_leased_ranges: Vec<RowRange>,
+    pub quarantined_ranges: Vec<QuarantinedBatch>,
+}
+
+/// Coordinator-side dynamic batch leaser for `unique` feeders with crashed-lease quarantine.
+///
+/// - Never duplicates already-leased/consumed rows (`[start_row, consumed_up_to)`).
+/// - Unstarted/unconsumed batches from crashed workers are placed back in the re-leasable queue.
+/// - Mid-batch in-flight remainders (`started && consumed_up_to < end_row`) are quarantined
+///   by default (or re-leased if `quarantine_in_flight` is `false`).
+#[derive(Debug)]
+pub struct UniqueBatchLeaser {
+    feeder_name: String,
+    total_rows: u64,
+    default_batch_size: u64,
+    lease_ttl: Duration,
+    quarantine_in_flight: bool,
+    next_row: u64,
+    next_lease_id: u64,
+    active_leases: HashMap<u64, BatchLease>,
+    re_leasable: VecDeque<RowRange>,
+    quarantined: Vec<QuarantinedBatch>,
+}
+
+impl UniqueBatchLeaser {
+    /// Create a new [`UniqueBatchLeaser`] for `feeder_name` covering `0..total_rows`.
+    #[must_use]
+    pub fn new(
+        feeder_name: impl Into<String>,
+        total_rows: u64,
+        default_batch_size: u64,
+        lease_ttl: Duration,
+    ) -> Self {
+        Self {
+            feeder_name: feeder_name.into(),
+            total_rows,
+            default_batch_size: default_batch_size.max(1),
+            lease_ttl: if lease_ttl.is_zero() {
+                Duration::from_secs(15)
+            } else {
+                lease_ttl
+            },
+            quarantine_in_flight: true,
+            next_row: 0,
+            next_lease_id: 1,
+            active_leases: HashMap::new(),
+            re_leasable: VecDeque::new(),
+            quarantined: Vec::new(),
+        }
+    }
+
+    /// Configure whether mid-batch in-flight remainders are quarantined (`true`, default)
+    /// or re-leased (`false`).
+    pub fn set_quarantine_in_flight(&mut self, quarantine: bool) {
+        self.quarantine_in_flight = quarantine;
+    }
+
+    /// Lease the next batch of up to `requested_rows` (or `default_batch_size`) for `worker_id`.
+    ///
+    /// Returns `None` when all rows have been leased or quarantined.
+    pub fn lease_batch(
+        &mut self,
+        worker_id: &str,
+        requested_rows: Option<u64>,
+        now: Instant,
+    ) -> Option<BatchLease> {
+        let count = requested_rows
+            .filter(|&r| r > 0)
+            .unwrap_or(self.default_batch_size);
+
+        let range = if let Some(mut front) = self.re_leasable.pop_front() {
+            if front.len() > count {
+                let split = front.start_row.saturating_add(count);
+                let remainder = RowRange {
+                    start_row: split,
+                    end_row: front.end_row,
+                };
+                front.end_row = split;
+                self.re_leasable.push_front(remainder);
+            }
+            front
+        } else if self.next_row < self.total_rows {
+            let start_row = self.next_row;
+            let end_row = start_row.saturating_add(count).min(self.total_rows);
+            self.next_row = end_row;
+            RowRange { start_row, end_row }
+        } else {
+            return None;
+        };
+
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.saturating_add(1);
+        let lease = BatchLease {
+            lease_id,
+            worker_id: worker_id.to_string(),
+            feeder_name: self.feeder_name.clone(),
+            start_row: range.start_row,
+            end_row: range.end_row,
+            consumed_up_to: range.start_row,
+            started: false,
+            leased_at: now,
+            expires_at: now + self.lease_ttl,
+        };
+        self.active_leases.insert(lease_id, lease.clone());
+        Some(lease)
+    }
+
+    /// Acknowledge progress or completion for `lease_id` and renew its lease TTL.
+    pub fn ack_progress(
+        &mut self,
+        lease_id: u64,
+        consumed_rows: u64,
+        completed: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(lease) = self.active_leases.get_mut(&lease_id) else {
+            return false;
+        };
+        lease.started = true;
+        let new_pos = lease
+            .start_row
+            .saturating_add(consumed_rows)
+            .min(lease.end_row);
+        if new_pos > lease.consumed_up_to {
+            lease.consumed_up_to = new_pos;
+        }
+        lease.expires_at = now + self.lease_ttl;
+
+        if completed || lease.consumed_up_to >= lease.end_row {
+            self.active_leases.remove(&lease_id);
+        }
+        true
+    }
+
+    /// Expire all leases with `expires_at <= now`, quarantining mid-batch remainders
+    /// and re-queuing unstarted batches without duplicating already-leased rows.
+    pub fn expire_stale_leases(&mut self, now: Instant) -> LeaseExpiryReport {
+        let expired_ids: Vec<u64> = self
+            .active_leases
+            .iter()
+            .filter_map(|(&id, lease)| (now >= lease.expires_at).then_some(id))
+            .collect();
+        self.expire_lease_ids(&expired_ids, "lease expired")
+    }
+
+    /// Immediately expire all active leases held by `worker_id` (e.g. on worker drop).
+    pub fn expire_worker_leases(&mut self, worker_id: &str, reason: &str) -> LeaseExpiryReport {
+        let expired_ids: Vec<u64> = self
+            .active_leases
+            .iter()
+            .filter_map(|(&id, lease)| (lease.worker_id == worker_id).then_some(id))
+            .collect();
+        self.expire_lease_ids(&expired_ids, reason)
+    }
+
+    fn expire_lease_ids(&mut self, lease_ids: &[u64], reason: &str) -> LeaseExpiryReport {
+        let mut report = LeaseExpiryReport::default();
+        let mut sorted_ids = lease_ids.to_vec();
+        sorted_ids.sort_unstable();
+
+        for id in sorted_ids {
+            let Some(lease) = self.active_leases.remove(&id) else {
+                continue;
+            };
+            report.expired_lease_ids.push(id);
+            if lease.consumed_up_to >= lease.end_row {
+                continue;
+            }
+            let unconsumed = RowRange {
+                start_row: lease.consumed_up_to,
+                end_row: lease.end_row,
+            };
+            if lease.started && self.quarantine_in_flight {
+                let q = QuarantinedBatch {
+                    lease_id: id,
+                    worker_id: lease.worker_id,
+                    start_row: unconsumed.start_row,
+                    end_row: unconsumed.end_row,
+                    reason: reason.to_string(),
+                };
+                self.quarantined.push(q.clone());
+                report.quarantined_ranges.push(q);
+            } else {
+                self.re_leasable.push_back(unconsumed);
+                report.re_leased_ranges.push(unconsumed);
+            }
+        }
+        report
+    }
+
+    /// Number of currently active leases.
+    #[must_use]
+    pub fn active_lease_count(&self) -> usize {
+        self.active_leases.len()
+    }
+
+    /// Number of queued unconsumed ranges waiting for re-lease.
+    #[must_use]
+    pub fn re_leasable_count(&self) -> usize {
+        self.re_leasable.len()
+    }
+
+    /// Quarantined ranges recorded from crashed in-flight leases.
+    #[must_use]
+    pub fn quarantined_batches(&self) -> &[QuarantinedBatch] {
+        &self.quarantined
+    }
+
+    /// Configured lease TTL.
+    #[must_use]
+    pub const fn lease_ttl(&self) -> Duration {
+        self.lease_ttl
+    }
+
+    /// Whether all rows have been leased and no active or re-leasable batches remain.
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.next_row >= self.total_rows
+            && self.re_leasable.is_empty()
+            && self.active_leases.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunking_and_reassembly_respects_1mb_limit() {
+        let size = 2 * 1024 * 1024 + 345_678;
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+
+        let bundle = FeederBundle::from_bytes(
+            "users",
+            "users.csv",
+            &payload,
+            DEFAULT_MAX_BUNDLE_BYTES,
+            false,
+        )
+        .expect("bundle within 50 MB limit");
+
+        assert_eq!(bundle.chunks.len(), 3);
+        for chunk in &bundle.chunks {
+            assert!(chunk.len() <= MAX_FEEDER_CHUNK_BYTES);
+        }
+
+        let proto_chunks = bundle.to_proto_chunks("run-1");
+        assert_eq!(proto_chunks.len(), 3);
+        assert!(!proto_chunks[0].is_last);
+        assert!(!proto_chunks[1].is_last);
+        assert!(proto_chunks[2].is_last);
+
+        let mut assembler = FeederBundleAssembler::new();
+        for (idx, chunk) in proto_chunks.into_iter().enumerate() {
+            let res = assembler.push_chunk(chunk).expect("valid chunk");
+            if idx < 2 {
+                assert!(res.is_none());
+            } else {
+                let reassembled = res.expect("final chunk returns full payload");
+                assert_eq!(reassembled, payload);
+            }
+        }
+    }
+
+    #[test]
+    fn tampered_chunk_fails_sha256_verification() {
+        let payload = vec![b'a'; 1024];
+        let bundle = FeederBundle::from_bytes(
+            "users",
+            "users.csv",
+            &payload,
+            DEFAULT_MAX_BUNDLE_BYTES,
+            false,
+        )
+        .unwrap();
+        let mut proto_chunks = bundle.to_proto_chunks("run-1");
+        proto_chunks[0].data[0] ^= 0xFF;
+
+        let mut assembler = FeederBundleAssembler::new();
+        let err = assembler.push_chunk(proto_chunks.remove(0)).unwrap_err();
+        assert!(matches!(err, DataSyncError::BundleChecksumMismatch { .. }));
+    }
+
+    #[test]
+    fn local_bundle_over_50mb_rejected_with_exit_3() {
+        let over_limit = vec![0u8; (DEFAULT_MAX_BUNDLE_BYTES as usize) + 1];
+        let err = FeederBundle::from_bytes(
+            "huge",
+            "huge.csv",
+            &over_limit,
+            DEFAULT_MAX_BUNDLE_BYTES,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DataSyncError::BundleTooLarge { .. }));
+        assert_eq!(err.exit_code(), 3);
+
+        // Shared/object storage bypasses local bundle size rejection.
+        let allowed = FeederBundle::from_bytes(
+            "huge",
+            "huge.csv",
+            &over_limit,
+            DEFAULT_MAX_BUNDLE_BYTES,
+            true,
+        );
+        assert!(allowed.is_ok());
+
+        // Remote object_store URIs are not rejected by local bundle pre-flight.
+        assert_eq!(
+            validate_local_bundle_size(
+                Path::new("s3://bucket/huge.csv"),
+                DEFAULT_MAX_BUNDLE_BYTES,
+                false
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn secret_set_propagates_to_worker_arc_swap_taint_set() {
+        let store = WorkerSecretStore::default();
+        let s1 = SecretSet::new(
+            1,
+            vec![
+                SecretEntry {
+                    name: "api_token".to_string(),
+                    value: "tok_alpha_secret_123".to_string(),
+                    is_secret: true,
+                },
+                SecretEntry {
+                    name: "tenant_id".to_string(),
+                    value: "tenant-42".to_string(),
+                    is_secret: false,
+                },
+            ],
+        );
+        assert!(store.apply_secret_set(s1.clone()));
+        assert_eq!(store.current_secret_set().version, 1);
+        assert!(store.current_taints().contains("tok_alpha_secret_123"));
+        assert!(!store.current_taints().contains("tenant-42"));
+        assert!(store.redactor().is_globally_tainted("tok_alpha_secret_123"));
+        assert_eq!(
+            store.redactor().scrub_str("auth=tok_alpha_secret_123"),
+            "auth=[REDACTED]"
+        );
+        assert_eq!(
+            store.shared_vars().load().get("api_token"),
+            Some("tok_alpha_secret_123")
+        );
+
+        // Debug representation must redact secret values.
+        let dbg = format!("{:?}", s1.entries[0]);
+        assert!(!dbg.contains("tok_alpha_secret_123"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Stale version is ignored.
+        assert!(!store.apply_secret_set(s1));
+
+        // Newer version updates arc-swap taint set & redactor.
+        let s2 = SecretSet::new(
+            2,
+            vec![SecretEntry {
+                name: "api_token".to_string(),
+                value: "tok_beta_secret_456".to_string(),
+                is_secret: true,
+            }],
+        );
+        assert!(store.apply_secret_set(s2));
+        assert_eq!(store.current_secret_set().version, 2);
+        assert!(store.current_taints().contains("tok_beta_secret_456"));
+        assert!(store.redactor().is_globally_tainted("tok_beta_secret_456"));
+    }
+
+    #[test]
+    fn per_vu_global_vu_offset_assignment_is_disjoint() {
+        let slices = vec![
+            WorkerSlice {
+                worker_id: "worker-b".to_string(),
+                rate_per_sec: 100,
+                vus: 3,
+                max_in_flight: 10,
+                max_rps: 100,
+            },
+            WorkerSlice {
+                worker_id: "worker-a".to_string(),
+                rate_per_sec: 100,
+                vus: 4,
+                max_in_flight: 10,
+                max_rps: 100,
+            },
+            WorkerSlice {
+                worker_id: "worker-c".to_string(),
+                rate_per_sec: 100,
+                vus: 3,
+                max_in_flight: 10,
+                max_rps: 100,
+            },
+        ];
+
+        let offsets = assign_global_vu_offsets(&slices);
+        assert_eq!(offsets.get("worker-a"), Some(&0));
+        assert_eq!(offsets.get("worker-b"), Some(&4));
+        assert_eq!(offsets.get("worker-c"), Some(&7));
+    }
+
+    #[test]
+    fn unique_dynamic_batch_leasing_quarantines_crashed_mid_batch_without_duplication() {
+        let now = Instant::now();
+        let mut leaser = UniqueBatchLeaser::new("users", 20, 5, Duration::from_secs(5));
+
+        // Worker 1 leases two batches: [0, 5) and [5, 10).
+        let b1 = leaser.lease_batch("w1", None, now).unwrap();
+        let b2 = leaser.lease_batch("w1", None, now).unwrap();
+        assert_eq!((b1.start_row, b1.end_row), (0, 5));
+        assert_eq!((b2.start_row, b2.end_row), (5, 10));
+
+        // Worker 1 starts batch 1 and consumes 3 rows [0, 3), then crashes before finishing.
+        assert!(leaser.ack_progress(b1.lease_id, 3, false, now));
+
+        // Lease expires at now + 5s.
+        let later = now + Duration::from_secs(6);
+        let report = leaser.expire_stale_leases(later);
+
+        // [0, 3) was already consumed (never duplicated); [3, 5) is quarantined; [5, 10) is re-leased.
+        assert_eq!(report.quarantined_ranges.len(), 1);
+        assert_eq!(report.quarantined_ranges[0].start_row, 3);
+        assert_eq!(report.quarantined_ranges[0].end_row, 5);
+        assert_eq!(
+            report.re_leased_ranges,
+            vec![RowRange {
+                start_row: 5,
+                end_row: 10
+            }]
+        );
+
+        // Worker 2 leases all remaining available batches: [5, 10), [10, 15), [15, 20).
+        let mut w2_rows = Vec::new();
+        while let Some(lease) = leaser.lease_batch("w2", None, later) {
+            for r in lease.start_row..lease.end_row {
+                w2_rows.push(r);
+            }
+            assert!(leaser.ack_progress(
+                lease.lease_id,
+                lease.end_row - lease.start_row,
+                true,
+                later
+            ));
+        }
+        assert_eq!(
+            w2_rows,
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        assert!(leaser.is_exhausted());
+    }
+}

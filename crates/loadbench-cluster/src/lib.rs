@@ -3,6 +3,7 @@
 
 pub mod certs;
 pub mod coordinator;
+pub mod data_sync;
 pub mod grpc;
 pub mod merge;
 
@@ -73,6 +74,9 @@ pub enum ClusterError {
 
     #[error("worker dead-man lease expired after {0:?} without coordinator heartbeat renewal")]
     LeaseExpired(Duration),
+
+    #[error("data sync error: {0}")]
+    DataSync(#[from] data_sync::DataSyncError),
 }
 
 impl From<tonic::Status> for ClusterError {

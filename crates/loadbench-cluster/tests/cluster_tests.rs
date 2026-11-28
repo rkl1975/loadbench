@@ -224,6 +224,7 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             max_rps: 200,
             duration_ms: 5_000,
             start_at_unix_ms: 0,
+            global_vu_offset: 0,
         })
         .await;
     assert_eq!(delivered, 1);
@@ -488,6 +489,7 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             max_rps: 100,
             duration_ms: 5_000,
             start_at_unix_ms: 0,
+            global_vu_offset: 0,
         })
         .await;
     assert_eq!(delivered, 3);

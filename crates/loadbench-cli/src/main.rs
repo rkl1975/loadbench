@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(feature = "tui")]
+mod tui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

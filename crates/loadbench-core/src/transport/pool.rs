@@ -493,6 +493,11 @@ impl TransportPool {
         &self.shutdown
     }
 
+    /// Return the number of cached pooled connections currently tracked.
+    pub fn open_connections(&self) -> usize {
+        self.pool.try_lock().map(|g| g.len()).unwrap_or(0)
+    }
+
     /// Execute an HTTP request for `vu_id` and `slot` (used when `PoolMode::Pooled`).
     pub async fn execute(
         &self,

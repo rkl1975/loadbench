@@ -1,0 +1,159 @@
+# Getting Started with `loadbench`
+
+This guide covers installing `loadbench`, choosing between slim and full builds, scaffolding your first test from an existing API call or spec, and gating CI merges on latency regressions.
+
+---
+
+## 1. Installation
+
+### Shell Installer (Linux `musl` & macOS)
+
+Installs the latest release archive, verifies its SHA-256 checksum, and places the binary on your `PATH`:
+
+```bash
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | sh
+```
+
+Install a specific version or custom directory:
+
+```bash
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | \
+  bash -s -- --version v0.3.0 --install-dir "$HOME/.local/bin"
+```
+
+### Homebrew (Private Tap)
+
+```bash
+brew tap rkl1975/tap https://github.com/rkl1975/homebrew-tap.git
+brew install loadbench
+```
+
+> **Note:** On macOS/Linux, release tarballs built from tagged releases ship the static core binary by default; see [Build from Source](#build-from-source-cargo-feature-flags) or [Docker / GHCR](#docker--ghcr-multi-arch-distroless) when you need optional v0.2/v0.3 feature-gated commands such as `mcp`, `ui`, `certs`, or `http3`.
+
+### Docker / GHCR (Multi-Arch Distroless)
+
+The [`Dockerfile`](../Dockerfile) compiles a static `musl` binary with `--all-features` inside `rust:1.100-alpine` and ships it in `gcr.io/distroless/static-debian12:nonroot` (UID `65532`) with `/data` mounted as the working directory:
+
+```bash
+docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:latest --help
+```
+
+### Build from Source (Cargo Feature Flags)
+
+Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ libraries are needed (`rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
+
+```bash
+# Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)
+cargo build --release -p loadbench-cli
+
+# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting)
+cargo build --release -p loadbench-cli --all-features
+```
+
+| Feature Flag | Capabilities Enabled | CLI Commands Added |
+| :--- | :--- | :--- |
+| *(default slim)* | HTTP/1.1 & HTTP/2, YAML v1, feeders, importers, HTML/JSON/NDJSON/JUnit reports, diff, cron scheduler | `run`, `schedule`, `validate`, `diff`, `init`, `report` |
+| `mcp` | Sandboxed Model Context Protocol server (`rmcp` + `axum` + `cap-std`) | `mcp` |
+| `cluster` | Distributed coordinator/worker (`tonic` mTLS, lossless `hdrhistogram` merging) | `certs`, `coordinator`, `worker` |
+| `object-store` | SSRF-pinned HTTP Range GET feeders & `.idx` hot-row cache | `index` |
+| `protocols` | Dynamic gRPC (`protox`/`prost-reflect`), WebSockets, General SSE | *(via `protocols` API)* |
+| `http3` | HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`) | *(via `protocols::h3` API)* |
+| `telemetry` | Prometheus `/metrics` & Remote Write, OTLP/HTTP protobuf | *(via `telemetry` API)* |
+| `scripting` | Sandboxed `rhai` (`sync`) `before_request` / `after_response` hooks | *(via `scripting` API)* |
+| `tui` | Live `ratatui` terminal UI (`--tui`, auto-disabled on non-TTY) | `run --tui` |
+| `dashboard` | Embedded `axum` + `rust-embed` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |
+
+---
+
+## 2. 5-Minute Quickstart
+
+### Step 1: Scaffold a Scenario (`loadbench init`)
+
+Generate a schema-valid `loadbench.yaml` from a cURL command, HAR capture, OpenAPI 3.x spec, or Postman collection. Sensitive tokens/headers (`Authorization`, `Cookie`, API keys) are automatically replaced with `${ENV_VAR}` placeholders:
+
+```bash
+# From cURL
+loadbench init --from-curl \
+  "curl -H 'Authorization: Bearer secret123' https://staging.example.com/api/v1/items" \
+  -o loadbench.yaml
+
+# Or from OpenAPI 3.x / Postman / HAR
+loadbench init --from-openapi openapi.yaml -o loadbench.yaml
+loadbench init --from-postman collection.json -o loadbench.yaml
+loadbench init --from-har session.har -o loadbench.yaml
+```
+
+### Step 2: Validate Against the Embedded JSON Schema
+
+```bash
+# Require all ${ENV_VAR} placeholders to be set in environment
+AUTH_TOKEN=secret123 loadbench validate loadbench.yaml
+
+# Or check syntax/schema in CI without secrets exported yet
+loadbench validate --allow-unresolved-env loadbench.yaml
+```
+
+Valid configs exit `0`; schema or environment errors report `file:line:col: [json_path] message` and exit `3`.
+
+### Step 3: Dry-Run and 1-VU Smoke Trace
+
+Never blast a staging environment with an untested template:
+
+```bash
+# Resolve env vars and render preview URLs with ZERO network traffic
+AUTH_TOKEN=secret123 loadbench run --dry-run loadbench.yaml
+
+# Execute 1 VU for 1 iteration and inspect the redacted JSON trace
+AUTH_TOKEN=secret123 loadbench run --smoke loadbench.yaml
+```
+
+### Step 4: Execute, Save `RunReport`, and Generate HTML
+
+```bash
+# Run the test and write versioned RunReport JSON (schema_version: "1.0")
+AUTH_TOKEN=secret123 loadbench run --output-json baseline.json loadbench.yaml
+
+# Render a zero-CDN, offline interactive HTML report
+loadbench report baseline.json -o report.html
+```
+
+---
+
+## 3. Your First CI Regression Gate
+
+Compare every pull request against `baseline.json` in one command (`loadbench run --baseline`) or offline (`loadbench diff`), or use [`action/action.yml`](../action/action.yml):
+
+```bash
+# Single-command CI gate (exits 1 if p95 regresses > +15% with >= 100 samples)
+loadbench run \
+  --policy examples/operator-policy.yaml \
+  --baseline baseline.json \
+  --diff-format markdown \
+  --output-json current.json \
+  examples/ci-baseline-gate.yaml
+
+# Standalone comparison producing JUnit XML for CI test tabs
+loadbench diff \
+  --baseline baseline.json \
+  current.json \
+  --threshold "baseline_diff{metric:http_req_duration,quantile:p95} < +15%" \
+  --format junit > junit-diff.xml
+```
+
+### Deterministic Exit Codes
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Pass — run completed and all thresholds / baseline diffs passed |
+| `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
+| `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
+| `3` | Configuration / Input / Policy error — invalid YAML, JSON Schema violation, missing `${ENV}`, invalid `--policy`, or `--strict-preflight` failure |
+| `4` | Runtime / Cluster error — internal execution or distributed transport failure |
+
+---
+
+## Next Steps
+
+- Author complex multi-step flows and feeders with the [**YAML v1 Reference**](./yaml-reference.md).
+- Lock down network access and secrets in [**Security & Safety**](./security-and-safety.md).
+- Browse tested sample files in [`examples/`](../examples/).

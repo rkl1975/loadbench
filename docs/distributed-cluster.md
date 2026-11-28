@@ -1,0 +1,116 @@
+# Distributed Cluster Mode
+
+Feature-gated behind `--features cluster` (`loadbench-cluster`), `loadbench` supports multi-node load generation using a single binary acting as either **`coordinator`** or **`worker`** over `tonic` gRPC with mandatory **mTLS** (`tls-ring`).
+
+---
+
+## Cluster Architecture
+
+```mermaid
+sequenceDiagram
+    participant C as Coordinator (loadbench coordinator)
+    participant W1 as Worker 1 (loadbench worker)
+    participant W2 as Worker 2 (loadbench worker)
+
+    C->>C: Run setup + auth.step once -> SecretSet
+    W1->>C: Register(ca256:<pin>:<secret>, WorkerPolicy)
+    W2->>C: Register(ca256:<pin>:<secret>, WorkerPolicy)
+    C-->>W1: 3x RTT Probes -> T_start + Shard (N/W + remainder)
+    C-->>W2: 3x RTT Probes -> T_start + Shard (N/W + remainder)
+    C->>W1: StreamFeederBundle (<= 1 MB chunks, SHA-256)
+    C->>W2: SecretSet + global_vu_offset + UniqueBatchLease
+    loop Heartbeat / Metric Interval
+        W1->>C: StreamMetrics(worker_id, bucket_seq, HdrHistogram V2Deflate)
+        W2->>C: StreamMetrics(worker_id, bucket_seq, HdrHistogram V2Deflate)
+        C->>C: Dedup (worker_id, bucket_seq) + Lossless Merge + Global abort_on
+    end
+    C->>C: Bounded teardown
+```
+
+---
+
+## 1. Quick TLS Bootstrap (`loadbench certs`)
+
+Generate a cluster CA, coordinator certificate (with DNS/IP SANs), and per-worker client mTLS certificates in one command (`rcgen`):
+
+```bash
+loadbench certs \
+  --out-dir ./certs \
+  --coordinator-san coordinator.loadbench.svc.cluster.local,127.0.0.1,localhost \
+  --workers worker-1,worker-2,worker-3
+```
+
+Output includes PEM files (`ca.crt`, `ca.key`, `coordinator.crt`, `coordinator.key`, `worker-*.crt/key`) plus `ca_pin_sha256` for zero-trust first-connect pinning (`ca256:<sha256>:<token>`).
+
+> **Plaintext Guard:** Passing `--token` to an `http://` coordinator URL is rejected immediately unless `--allow-insecure-http` is explicitly set for isolated local development.
+
+---
+
+## 2. Running Coordinator & Workers Locally
+
+```bash
+# Terminal 1: Start Coordinator
+loadbench coordinator \
+  --listen 0.0.0.0:50051 \
+  --ca ./certs/ca.crt \
+  --cert ./certs/coordinator.crt \
+  --key ./certs/coordinator.key \
+  --token "cluster-secret" \
+  --on-worker-drop rebalance
+
+# Terminal 2 & 3: Join Workers
+loadbench worker \
+  --connect https://127.0.0.1:50051 \
+  --ca ./certs/ca.crt \
+  --cert ./certs/worker-1.crt \
+  --key ./certs/worker-1.key \
+  --ca-pin "<CA_PIN_SHA256>" \
+  --token "cluster-secret" \
+  --worker-id worker-1
+```
+
+---
+
+## 3. Protocol & Pacing Guarantees
+
+- **3x Heartbeat Dead-Man Lease:** Default `--heartbeat-interval` is `5s` (`15s` lease). Workers automatically abort and clean up if coordinator heartbeats expire, preventing orphaned traffic floods during network splits.
+- **RTT-Compensated Synchronized Start:** Before traffic begins, the coordinator runs 3 RTT probes per worker and sets $T_{\text{lead}} = \max(500\text{ ms}, \text{max\_rtt}/2 + 100\text{ ms})$ using saturating subtraction so all workers fire at the same wall-clock boundary.
+- **Work Sharding & Rebalancing (`--on-worker-drop`):**
+  - Splits `rate`, `vus`, `max_in_flight`, and `safety.max_rps` evenly across $W$ active workers ($N/W$ with remainder distributed across the lowest indices).
+  - Supports `--on-worker-drop` policies: `abort` (default), `continue`, or `rebalance` (dynamically resharding across surviving workers and pushing updated `ScaleRate` control RPCs).
+- **Lossless `hdrhistogram` Merging ([`merge.rs`](../crates/loadbench-cluster/src/merge.rs)):**
+  - Workers serialize per-interval `Histogram<u32>` shards using `V2DeflateSerializer` tagged with `(worker_id, bucket_seq)`.
+  - Coordinator deduplicates retried deltas by `(worker_id, bucket_seq)` and merges losslessly into a `Histogram<u64>` run aggregate.
+  - Unacknowledged deltas sit in `BoundedDeltaBuffer` so worker memory stays strictly capped under coordinator backpressure.
+- **Global & Partition `abort_on`:** Coordinator evaluates `abort_on` across merged cluster deltas; partitioned workers retain `WorkerLocalAbortFallback` so sustained `5xx` floods still trip safely.
+
+---
+
+## 4. Data Sync, `SecretSet` & Object-Store Range Feeders
+
+### Coordinator Lifecycle & Chunked Bundles ([`data_sync.rs`](../crates/loadbench-cluster/src/data_sync.rs))
+
+- `setup`, `teardown`, and `auth.refresh_interval` execute **once** on the coordinator (not multiplied $W$ times across workers).
+- Extracted auth tokens & secrets propagate via `SecretSet` into worker `arc-swap` taint sets (`Redactor` + `SharedVars`).
+- Local feeder files $\le 50\text{ MB}$ (`--max-bundle-bytes`) stream to workers in $\le 1\text{ MB}$ SHA-256-verified gRPC chunks. Files $> 50\text{ MB}$ without shared/object storage fail fast with exit `3`.
+- **`per_vu` & `unique` Modes:** Coordinator assigns disjoint `global_vu_offset` ranges for `per_vu` feeders and runs `UniqueBatchLeaser` (with crashed-lease quarantine) for zero duplicate row consumption.
+
+### Remote `object_store` Range GETs & `.idx` Sidecars (`--features object-store`)
+
+For massive remote CSV/JSONL datasets ([`object_store.rs`](../crates/loadbench-core/src/feeders/object_store.rs)):
+
+- **Zero `reqwest` SSRF-pinned Range GETs:** Streams `\n`-aligned byte ranges via `TransportPool` + `SsrfPolicy` so UTF-8 lines are never torn across workers.
+- **Compressed Split Protection:** Attempting remote byte-range splitting on `.gz` or `.zst` files fails cleanly with exit `3`.
+- **`loadbench index` `.idx` Sidecars:** Generates compact byte-offset `.idx` files for `zipf`, `random`, and `per_vu` access backed by a bounded LRU `HotRowCache`:
+  ```bash
+  loadbench index https://data.staging.internal/users.jsonl -o users.jsonl.idx
+  ```
+
+---
+
+## 5. Kubernetes & Docker Compose Deployment
+
+Ready-to-use manifests are checked into the repository:
+
+- **Local Multi-Worker Docker Compose:** [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) (includes coordinator with `restart: on-failure`, healthchecks, and 2 worker services).
+- **Kubernetes Manifests:** [`deploy/k8s/`](../deploy/k8s/) — see [`deploy/k8s/README.md`](../deploy/k8s/README.md) for bootstrapping the CA pin Secret/ConfigMap and launching the headless `Service`, coordinator `Job` (with `readinessProbe` + UID `65532` security context), and indexed worker `Job`.

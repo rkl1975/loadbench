@@ -60,4 +60,4 @@ To test a 1-coordinator + 2-worker mTLS cluster locally:
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-To enforce a specific CA-pinned join token, pass `JOIN_TOKEN=ca256:<sha256>:<secret>` in your environment.
+Pass a raw shared secret via `JOIN_TOKEN=<secret>` in your environment (defaults to `local-dev-join-token`). Do **not** pass `JOIN_TOKEN=ca256:<sha256>:<secret>` before `certs-init` runs, because `certs-init` generates a fresh random CA on startup and the pin will not match. To enforce CA pinning with Compose, either pre-generate certificates with `loadbench certs` and mount them into `/certs`, or start `certs-init` first, read `ca_pin_sha256` from `docker compose -f deploy/docker-compose.yml logs certs-init`, and then start `coordinator` and workers with `JOIN_TOKEN=ca256:<sha256>:<secret>`.

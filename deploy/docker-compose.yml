@@ -50,6 +50,7 @@ services:
       dockerfile: Dockerfile
       args:
         CARGO_FEATURES: cluster
+    restart: on-failure
     depends_on:
       certs-init:
         condition: service_completed_successfully
@@ -79,6 +80,7 @@ services:
       dockerfile: Dockerfile
       args:
         CARGO_FEATURES: cluster
+    restart: on-failure
     depends_on:
       certs-init:
         condition: service_completed_successfully

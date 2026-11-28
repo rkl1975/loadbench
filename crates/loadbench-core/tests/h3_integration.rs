@@ -337,3 +337,103 @@ async fn h3_integration_enforces_ssrf_and_policy_checks() {
     let parsed = parse_alt_svc_headers(&headers);
     assert!(supports_h3_alt_svc(&parsed));
 }
+
+#[tokio::test]
+async fn h3_integration_request_timeout_closes_connection_and_releases_permit() {
+    install_rustls_ring_provider();
+    let (cert_pem, certs, key) = generate_loopback_cert();
+
+    let mut server_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server tls config");
+    server_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
+    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_endpoint = quinn::Endpoint::server(server_cfg, bind_addr).expect("bind h3 server");
+    let server_addr = server_endpoint.local_addr().expect("local addr");
+
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        if let Some(incoming) = server_endpoint.accept().await {
+            let conn = incoming.await.expect("accept quic conn");
+            let conn_watch = conn.clone();
+            let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::Connection::new(h3_quinn::Connection::new(conn))
+                    .await
+                    .expect("h3 server handshake");
+            if let Ok(Some(resolver)) = h3_conn.accept().await {
+                let (_req, _stream) = resolver.resolve_request().await.expect("resolve h3 req");
+                // Intentionally hold `_stream` and `h3_conn` open without sending response headers
+                // so the client hits its request timeout and must close the QUIC endpoint.
+                let close_err = conn_watch.closed().await;
+                let _ = close_tx.send(close_err);
+            }
+        }
+    });
+
+    let policy = EffectivePolicy {
+        allow_hosts: vec!["127.0.0.1".to_owned()],
+        max_rps: None,
+        max_in_flight: Some(1),
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![server_addr.port()],
+            ..Default::default()
+        },
+        abort_on: None,
+    };
+    let timeouts = TransportTimeouts {
+        connect: Duration::from_secs(2),
+        tls: Duration::from_secs(2),
+        request: Duration::from_millis(80),
+        graceful_stop: Duration::from_secs(1),
+    };
+    let tls_opts = TlsOptions {
+        custom_ca_pem: Some(cert_pem.into_bytes()),
+        ..Default::default()
+    };
+    let connector = Arc::new(
+        ProtocolConnector::new(test_dns(), &policy, timeouts, &tls_opts).expect("connector"),
+    );
+    let client = H3Client::new(Arc::clone(&connector)).expect("h3 client");
+
+    let uri: Uri = format!("https://127.0.0.1:{}/hang", server_addr.port())
+        .parse()
+        .expect("valid uri");
+    let err = client
+        .send_request(&H3Config::new(uri), 0)
+        .await
+        .expect_err("stalled H3 response must trigger request timeout");
+    assert!(
+        matches!(
+            err,
+            ProtocolError::Timeout {
+                phase: loadbench_core::transport::TimeoutPhase::Request,
+                ..
+            }
+        ),
+        "expected request timeout, got: {err:?}"
+    );
+
+    // Permit must have been released immediately on timeout.
+    let permit = connector
+        .acquire_in_flight_permit()
+        .expect("max_in_flight=1 permit must be released immediately after timeout")
+        .expect("permit must be Some when max_in_flight=1");
+    drop(permit);
+
+    // Server must observe ApplicationClosed promptly (not wait for QUIC idle timeout).
+    let close_err = tokio::time::timeout(Duration::from_secs(2), close_rx)
+        .await
+        .expect("server must observe client QUIC close promptly after timeout")
+        .expect("close_tx must send close reason");
+    assert!(
+        matches!(close_err, quinn::ConnectionError::ApplicationClosed(_)),
+        "expected ApplicationClosed, got: {close_err:?}"
+    );
+
+    let _ = server_task.await;
+}

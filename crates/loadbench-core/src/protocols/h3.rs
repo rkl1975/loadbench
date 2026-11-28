@@ -347,6 +347,43 @@ fn duration_to_us(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// RAII guard ensuring an active QUIC endpoint and HTTP/3 driver task are closed
+/// and boundedly joined/aborted on every exit path (including timeout and cancellation).
+struct H3ConnectionGuard {
+    endpoint: quinn::Endpoint,
+    driver_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl H3ConnectionGuard {
+    fn new(endpoint: quinn::Endpoint, driver_task: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            endpoint,
+            driver_task: Some(driver_task),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.endpoint.close(0u32.into(), b"done");
+        if let Some(mut task) = self.driver_task.take()
+            && tokio::time::timeout(Duration::from_millis(250), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for H3ConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.driver_task.take() {
+            self.endpoint.close(0u32.into(), b"cancelled");
+            task.abort();
+        }
+    }
+}
+
 /// SSRF-pinned HTTP/3 (QUIC) client enforcing [`crate::safety::EffectivePolicy`].
 pub struct H3Client {
     connector: Arc<ProtocolConnector>,
@@ -380,6 +417,18 @@ impl H3Client {
             .resolve_pinned(&config.uri, "https", 443, vu_id, true)
             .await?;
 
+        // Build the HTTP request before opening any UDP/QUIC endpoint so invalid
+        // method/URI/header inputs fail cleanly without touching the network.
+        let mut builder = Request::builder()
+            .method(config.method.clone())
+            .uri(config.uri.clone());
+        for (name, val) in &config.headers {
+            builder = builder.header(name, val);
+        }
+        let req = builder
+            .body(())
+            .map_err(|e| ProtocolError::Http(e.to_string()))?;
+
         let bind_addr = match pinned_addr {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -397,40 +446,56 @@ impl H3Client {
             .connect
             .saturating_add(self.connector.timeouts().tls);
         let handshake_start = Instant::now();
-        let connecting = endpoint
-            .connect(pinned_addr, &server_name)
-            .map_err(|e| ProtocolError::Http3(format!("QUIC connect error: {e}")))?;
-        let quic_conn = tokio::time::timeout(connect_timeout, connecting)
-            .await
-            .map_err(|_| ProtocolError::Timeout {
-                phase: TimeoutPhase::Tls,
-                elapsed: handshake_start.elapsed().min(connect_timeout),
-            })?
-            .map_err(|e| TransportError::TlsHandshake {
-                host: server_name.clone(),
-                reason: e.to_string(),
-            })?;
+        let connecting = match endpoint.connect(pinned_addr, &server_name) {
+            Ok(c) => c,
+            Err(e) => {
+                endpoint.close(0u32.into(), b"connect_failed");
+                return Err(ProtocolError::Http3(format!("QUIC connect error: {e}")));
+            }
+        };
+        let quic_conn = match tokio::time::timeout(connect_timeout, connecting).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                endpoint.close(0u32.into(), b"handshake_failed");
+                return Err(TransportError::TlsHandshake {
+                    host: server_name.clone(),
+                    reason: e.to_string(),
+                }
+                .into());
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"handshake_timeout");
+                return Err(ProtocolError::Timeout {
+                    phase: TimeoutPhase::Tls,
+                    elapsed: handshake_start.elapsed().min(connect_timeout),
+                });
+            }
+        };
         let quic_duration = handshake_start.elapsed();
-        let negotiated_alpn = verify_h3_alpn(&quic_conn)?;
+        let negotiated_alpn = match verify_h3_alpn(&quic_conn) {
+            Ok(alpn) => alpn,
+            Err(err) => {
+                quic_conn.close(0u32.into(), b"alpn_mismatch");
+                endpoint.close(0u32.into(), b"alpn_mismatch");
+                return Err(err);
+            }
+        };
 
         let h3_conn = h3_quinn::Connection::new(quic_conn);
-        let (mut driver, mut send_request) = h3::client::new(h3_conn)
-            .await
-            .map_err(|e| ProtocolError::Http3(format!("HTTP/3 handshake failed: {e}")))?;
+        let (mut driver, mut send_request) = match h3::client::new(h3_conn).await {
+            Ok(parts) => parts,
+            Err(e) => {
+                endpoint.close(0u32.into(), b"h3_handshake_failed");
+                return Err(ProtocolError::Http3(format!(
+                    "HTTP/3 handshake failed: {e}"
+                )));
+            }
+        };
 
         let driver_task = tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
         });
-
-        let mut builder = Request::builder()
-            .method(config.method.clone())
-            .uri(config.uri.clone());
-        for (name, val) in &config.headers {
-            builder = builder.header(name, val);
-        }
-        let req = builder
-            .body(())
-            .map_err(|e| ProtocolError::Http(e.to_string()))?;
+        let guard = H3ConnectionGuard::new(endpoint, driver_task);
 
         let req_timeout = self.connector.timeouts().request;
         let req_start = Instant::now();
@@ -476,19 +541,17 @@ impl H3Client {
             Ok::<(http::response::Parts, Bytes), ProtocolError>((parts, body_buf.freeze()))
         };
 
-        let result = tokio::time::timeout(req_timeout, response_fut)
-            .await
-            .map_err(|_| ProtocolError::Timeout {
-                phase: TimeoutPhase::Request,
-                elapsed: req_start.elapsed().min(req_timeout),
-            })?;
+        let timed_result = tokio::time::timeout(req_timeout, response_fut).await;
         let request_duration = req_start.elapsed();
 
         drop(send_request);
-        endpoint.close(0u32.into(), b"done");
-        let _ = driver_task.await;
+        guard.shutdown().await;
 
-        let (parts, body) = result?;
+        let inner_result = timed_result.map_err(|_| ProtocolError::Timeout {
+            phase: TimeoutPhase::Request,
+            elapsed: request_duration.min(req_timeout),
+        })?;
+        let (parts, body) = inner_result?;
         let alt_svc = parse_alt_svc_headers(&parts.headers);
         Ok(H3Response {
             status: parts.status,
@@ -859,5 +922,21 @@ mod tests {
         assert!(!super::supports_h3_alt_svc(&super::parse_alt_svc(
             r#"h2=":443""#
         )));
+    }
+
+    #[tokio::test]
+    async fn h3_timing_recorder_record_failure_and_finish_tracks_counters() {
+        let mut recorder = super::H3TimingRecorder::new().expect("recorder");
+        recorder.record_failure();
+        recorder.record_failure();
+
+        let summary = recorder.finish().await.expect("finish");
+        assert_eq!(summary.requests_total, 2);
+        assert_eq!(summary.requests_failed, 2);
+        assert!(summary.responses.is_empty());
+        assert!(summary.handshake_u64.is_empty());
+        assert!(summary.stream_u64.is_empty());
+        assert_eq!(summary.aggregator.recorded_counters().http_reqs_total, 2);
+        assert_eq!(summary.aggregator.recorded_counters().http_req_failed, 2);
     }
 }

@@ -629,9 +629,18 @@ scenarios:
     );
 
     let runner = build_runner(&yaml, 3).await;
-    let summary = runner.run(false).await.expect("run");
+    let details = runner.run_with_details(false).await.expect("run");
+    let summary = details.summary;
 
     assert!(summary.aborted_by_circuit_breaker);
+    assert!(
+        !summary.aborted_by_sigint,
+        "abort_on circuit breaker must not set aborted_by_sigint=true"
+    );
+    assert!(details.service_latency.samples > 0);
+    assert!(details.service_latency.min_ms > 0.0);
+    assert!(details.service_latency.max_ms >= details.service_latency.min_ms);
+    assert!(details.scenario_stats.contains_key("failing"));
     assert!(
         summary.errors.len() <= 3,
         "error ring must be strictly bounded to 3"

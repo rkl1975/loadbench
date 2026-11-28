@@ -9,6 +9,14 @@ set -euo pipefail
 REPO="${LOADBENCH_REPO:-rkl1975/loadbench}"
 VERSION="${LOADBENCH_VERSION:-latest}"
 INSTALL_DIR="${LOADBENCH_INSTALL_DIR:-}"
+TMP_DIR=""
+
+cleanup() {
+  if [ -n "${TMP_DIR:-}" ] && [ -d "${TMP_DIR}" ]; then
+    rm -rf "${TMP_DIR}"
+  fi
+}
+trap cleanup EXIT
 
 usage() {
   cat <<EOF
@@ -73,7 +81,7 @@ detect_arch() {
 
 resolve_version() {
   local requested="$1"
-  if [ "${requested}" != "latest" ]; then
+  if [ -n "${requested}" ] && [ "${requested}" != "latest" ]; then
     case "${requested}" in
       v*) echo "${requested}" ;;
       *)  echo "v${requested}" ;;
@@ -82,8 +90,16 @@ resolve_version() {
   fi
 
   local api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  local tag
-  tag="$(curl -fsSL "${api_url}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  local api_json tag
+  api_json="$(curl -fsSL "${api_url}")"
+  tag="$(printf '%s\n' "${api_json}" | awk '
+    /"tag_name"[[:space:]]*:/ && !found {
+      sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "")
+      sub(/".*/, "")
+      print
+      found=1
+    }
+  ')"
   if [ -z "${tag}" ]; then
     echo "error: failed to resolve latest release tag from ${api_url}" >&2
     exit 1
@@ -138,21 +154,19 @@ main() {
   local archive_url="${base_url}/${archive_name}"
   local checksum_url="${base_url}/${archive_name}.sha256"
 
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "${tmp_dir}"' EXIT
+  TMP_DIR="$(mktemp -d)"
 
   echo "Downloading loadbench ${tag} (${target})..."
-  curl -fsSL "${archive_url}" -o "${tmp_dir}/${archive_name}"
-  curl -fsSL "${checksum_url}" -o "${tmp_dir}/${archive_name}.sha256"
+  curl -fsSL "${archive_url}" -o "${TMP_DIR}/${archive_name}"
+  curl -fsSL "${checksum_url}" -o "${TMP_DIR}/${archive_name}.sha256"
 
   local expected_sha actual_sha
-  expected_sha="$(awk '{print $1}' "${tmp_dir}/${archive_name}.sha256")"
+  expected_sha="$(awk 'NR==1 {print $1}' "${TMP_DIR}/${archive_name}.sha256")"
   if [ -z "${expected_sha}" ]; then
     echo "error: empty checksum file downloaded from ${checksum_url}" >&2
     exit 1
   fi
-  actual_sha="$(compute_sha256 "${tmp_dir}/${archive_name}")"
+  actual_sha="$(compute_sha256 "${TMP_DIR}/${archive_name}")"
 
   if [ "${expected_sha}" != "${actual_sha}" ]; then
     echo "error: SHA256 checksum mismatch for ${archive_name}" >&2
@@ -162,8 +176,8 @@ main() {
   fi
   echo "Checksum verified (${actual_sha})."
 
-  tar -xzf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"
-  local extracted_bin="${tmp_dir}/loadbench-${tag}-${target}/loadbench"
+  tar -xzf "${TMP_DIR}/${archive_name}" -C "${TMP_DIR}"
+  local extracted_bin="${TMP_DIR}/loadbench-${tag}-${target}/loadbench"
   if [ ! -f "${extracted_bin}" ]; then
     echo "error: binary not found in archive at ${extracted_bin}" >&2
     exit 1
@@ -173,7 +187,7 @@ main() {
   install -m 0755 "${extracted_bin}" "${dest_dir}/loadbench"
 
   echo "Installed loadbench to ${dest_dir}/loadbench"
-  case ":${PATH}:" in
+  case ":${PATH:-}:" in
     *":${dest_dir}:"*) ;;
     *)
       echo "Note: ${dest_dir} is not in your PATH. Add it with:"

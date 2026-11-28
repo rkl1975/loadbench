@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "loadbench release tag to install (e.g. v0.2.0 or latest)"
+    description: "loadbench release tag to install (e.g. v0.3.0 or latest)"
     required: false
     default: "latest"
   thresholds:
@@ -66,6 +66,7 @@ runs:
       env:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
+        INPUT_VERSION="${INPUT_VERSION:-latest}"
         INSTALL_DIR="${RUNNER_TEMP}/loadbench-bin"
         mkdir -p "${INSTALL_DIR}"
         if [ -f "${GITHUB_ACTION_PATH}/../install.sh" ]; then
@@ -98,7 +99,9 @@ runs:
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
           # shellcheck disable=SC2206
           EXTRA_ARR=(${INPUT_EXTRA_ARGS})
-          RUN_ARGS+=("${EXTRA_ARR[@]}")
+          if [ "${#EXTRA_ARR[@]}" -gt 0 ]; then
+            RUN_ARGS+=("${EXTRA_ARR[@]}")
+          fi
         fi
 
         set +e
@@ -107,13 +110,22 @@ runs:
         set -e
 
         FINAL_EXIT="${RUN_EXIT}"
+        JSON_OUT=""
+        MD_OUT=""
+        JUNIT_OUT=""
+
+        if [ -f "${RUN_JSON}" ]; then
+          JSON_OUT="${RUN_JSON}"
+        fi
 
         if [ -n "${INPUT_BASELINE}" ] && [ -f "${RUN_JSON}" ]; then
-          DIFF_ARGS=("diff" "--baseline" "${INPUT_BASELINE}" "${RUN_JSON}" "--min-samples" "${INPUT_MIN_SAMPLES}")
+          DIFF_ARGS=("diff" "--baseline" "${INPUT_BASELINE}" "${RUN_JSON}" "--min-samples" "${INPUT_MIN_SAMPLES:-100}")
 
           if [ -n "${INPUT_THRESHOLDS}" ]; then
             while IFS= read -r expr; do
-              [ -n "${expr}" ] && DIFF_ARGS+=("--threshold" "${expr}")
+              if [ -n "${expr}" ]; then
+                DIFF_ARGS+=("--threshold" "${expr}")
+              fi
             done <<< "${INPUT_THRESHOLDS}"
           fi
 
@@ -125,8 +137,13 @@ runs:
           DIFF_EXIT=$?
           set -e
 
-          if [ -f "${MD_PATH}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            cat "${MD_PATH}" >> "${GITHUB_STEP_SUMMARY}"
+          if [ -s "${MD_PATH}" ]; then
+            MD_OUT="${MD_PATH}"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              cat "${MD_PATH}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          else
+            rm -f "${MD_PATH}"
           fi
 
           if [ -n "${INPUT_JUNIT_OUTPUT}" ]; then
@@ -135,6 +152,11 @@ runs:
             loadbench "${DIFF_ARGS[@]}" --format junit > "${INPUT_JUNIT_OUTPUT}"
             JUNIT_EXIT=$?
             set -e
+            if [ -s "${INPUT_JUNIT_OUTPUT}" ]; then
+              JUNIT_OUT="${INPUT_JUNIT_OUTPUT}"
+            else
+              rm -f "${INPUT_JUNIT_OUTPUT}"
+            fi
             if [ "${DIFF_EXIT}" -eq 0 ] && [ "${JUNIT_EXIT}" -ne 0 ]; then
               DIFF_EXIT="${JUNIT_EXIT}"
             fi
@@ -143,14 +165,11 @@ runs:
           if [ "${FINAL_EXIT}" -eq 0 ] && [ "${DIFF_EXIT}" -ne 0 ]; then
             FINAL_EXIT="${DIFF_EXIT}"
           fi
-
-          echo "markdown_output=${MD_PATH}" >> "${GITHUB_OUTPUT}"
-        else
-          echo "markdown_output=" >> "${GITHUB_OUTPUT}"
         fi
 
-        echo "json_output=${RUN_JSON}" >> "${GITHUB_OUTPUT}"
-        echo "junit_output=${INPUT_JUNIT_OUTPUT}" >> "${GITHUB_OUTPUT}"
+        echo "markdown_output=${MD_OUT}" >> "${GITHUB_OUTPUT}"
+        echo "json_output=${JSON_OUT}" >> "${GITHUB_OUTPUT}"
+        echo "junit_output=${JUNIT_OUT}" >> "${GITHUB_OUTPUT}"
         echo "exit_code=${FINAL_EXIT}" >> "${GITHUB_OUTPUT}"
 
     - name: Upload JUnit report

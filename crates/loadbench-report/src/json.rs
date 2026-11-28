@@ -4,11 +4,69 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use loadbench_core::safety::Redactor;
 use serde::{Deserialize, Serialize};
 
 use crate::{ReportError, SCHEMA_VERSION};
+
+static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Format UTC Unix seconds as an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
+/// using Howard Hinnant's `civil_from_days` algorithm with zero external dependencies.
+#[must_use]
+pub fn format_unix_secs_iso8601(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = (unix_secs % 86_400) as u32;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Format a [`SystemTime`] as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn format_utc_timestamp(time: SystemTime) -> String {
+    let unix_secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_iso8601(unix_secs)
+}
+
+/// Return the current UTC wall-clock time formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn current_utc_timestamp() -> String {
+    format_utc_timestamp(SystemTime::now())
+}
+
+/// Generate a collision-free, filesystem-safe run identifier valid under
+/// [`RunHistoryStore`](crate::RunHistoryStore) without requiring `uuid`.
+#[must_use]
+pub fn generate_run_id() -> String {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = RUN_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_bits = rand::random::<u32>();
+    format!("run-{unix_secs}-{pid}-{seq}-{rand_bits:08x}")
+}
 
 fn default_schema_version() -> String {
     SCHEMA_VERSION.to_string()
@@ -413,5 +471,36 @@ mod tests {
         let bad_version = json.replace("\"1.0\"", "\"2.0\"");
         let err = RunReport::from_json_str(&bad_version).unwrap_err();
         assert!(matches!(err, ReportError::UnsupportedSchemaVersion(v) if v == "2.0"));
+    }
+
+    #[test]
+    fn format_unix_secs_iso8601_handles_epoch_leap_day_and_modern_dates() {
+        assert_eq!(format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_iso8601(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_unix_secs_iso8601(1_795_843_811),
+            "2026-11-28T05:30:11Z"
+        );
+
+        let ts = format_utc_timestamp(UNIX_EPOCH + std::time::Duration::from_secs(1_709_251_199));
+        assert_eq!(ts, "2024-02-29T23:59:59Z");
+
+        let now = current_utc_timestamp();
+        assert_eq!(now.len(), 20);
+        assert!(now.ends_with('Z'));
+    }
+
+    #[test]
+    fn generate_run_id_is_unique_and_passes_store_validation() {
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let id = generate_run_id();
+            assert!(!id.contains(':'));
+            assert!(crate::store::validate_run_id(&id).is_ok());
+            assert!(ids.insert(id), "duplicate run_id generated");
+        }
     }
 }

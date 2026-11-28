@@ -67,26 +67,18 @@ pub struct McpArgs {
     pub allow_object_store: bool,
 }
 
-/// Execute `loadbench mcp`.
-pub fn execute_mcp(args: &McpArgs) -> ExitCode {
+/// Build the operator SSRF/safety policy from [`McpArgs`].
+pub(crate) fn build_operator_policy(args: &McpArgs) -> Result<OperatorPolicy, String> {
     let base_policy = if let Some(policy_path) = &args.policy {
-        match OperatorPolicy::from_file(policy_path) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::from(3);
-            }
-        }
+        OperatorPolicy::from_file(policy_path).map_err(|e| e.to_string())?
     } else {
         OperatorPolicy::default()
     };
 
+    // `--allow-hosts` on `loadbench mcp` configures allowed HTTP `Host` header values
+    // for Streamable HTTP, NOT workload target SSRF `allow_hosts`.
     let cli_overrides = OperatorCliOverrides {
-        allow_hosts: if args.allow_hosts.is_empty() {
-            None
-        } else {
-            Some(args.allow_hosts.clone())
-        },
+        allow_hosts: None,
         max_rps: args.max_rps,
         max_in_flight: args.max_in_flight,
         allow_loopback: if args.allow_loopback {
@@ -104,10 +96,60 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
         allow_proxy_env: None,
     };
 
-    let operator_policy = if args.policy.is_some() {
+    Ok(if args.policy.is_some() {
         base_policy.intersect_cli(&cli_overrides)
     } else {
         OperatorPolicy::from_cli(&cli_overrides)
+    })
+}
+
+/// Build [`HttpAuthConfig`] for `loadbench mcp --http`, trimming and filtering empty entries.
+pub(crate) fn build_http_auth_config(
+    args: &McpArgs,
+    bind_addr: SocketAddr,
+    require_mtls: bool,
+    bearer_token: Option<String>,
+) -> HttpAuthConfig {
+    let mut allowed_hosts = HttpAuthConfig::default_loopback_hosts(bind_addr);
+    for host in &args.allow_hosts {
+        let trimmed = host.trim();
+        if !trimmed.is_empty()
+            && !allowed_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(trimmed))
+        {
+            allowed_hosts.push(trimmed.to_string());
+        }
+    }
+
+    let mut allowed_origins = Vec::new();
+    for origin in &args.allow_origins {
+        let trimmed = origin.trim();
+        if !trimmed.is_empty()
+            && !allowed_origins
+                .iter()
+                .any(|o: &String| o.eq_ignore_ascii_case(trimmed))
+        {
+            allowed_origins.push(trimmed.to_string());
+        }
+    }
+
+    HttpAuthConfig {
+        bearer_token,
+        require_mtls,
+        allowed_hosts,
+        allowed_origins,
+    }
+}
+
+/// Execute `loadbench mcp`.
+pub fn execute_mcp(args: &McpArgs) -> ExitCode {
+    let operator_policy = match build_operator_policy(args) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(3);
+        }
     };
 
     let env_allow: BTreeSet<String> = args
@@ -163,24 +205,13 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
             }
         };
 
-        let mut allowed_hosts = HttpAuthConfig::default_loopback_hosts(bind_addr);
-        for host in &args.allow_hosts {
-            if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-                allowed_hosts.push(host.clone());
-            }
-        }
-
         let bearer_token = args
             .bearer_token
             .clone()
-            .or_else(|| std::env::var("LOADBENCH_MCP_TOKEN").ok());
+            .or_else(|| std::env::var("LOADBENCH_MCP_TOKEN").ok())
+            .filter(|t| !t.trim().is_empty());
 
-        let auth = HttpAuthConfig {
-            bearer_token,
-            require_mtls: mtls.is_some(),
-            allowed_hosts,
-            allowed_origins: args.allow_origins.clone(),
-        };
+        let auth = build_http_auth_config(args, bind_addr, mtls.is_some(), bearer_token);
 
         let config = HttpServerConfig {
             bind_addr,
@@ -198,4 +229,86 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_args() -> McpArgs {
+        McpArgs {
+            http: Some("127.0.0.1:8080".parse().unwrap()),
+            bearer_token: Some("tok".to_string()),
+            allow_hosts: vec![
+                " mcp.internal:8080 ".to_string(),
+                "   ".to_string(),
+                "MCP.INTERNAL:8080".to_string(),
+            ],
+            allow_origins: vec![
+                " https://console.example.com ".to_string(),
+                "".to_string(),
+                "https://CONSOLE.example.com".to_string(),
+            ],
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+            workspace_root: PathBuf::from("."),
+            policy: None,
+            env_allow: Vec::new(),
+            allow_loopback: false,
+            allow_private_cidrs: false,
+            max_rps: None,
+            max_in_flight: None,
+            allow_setup_teardown: false,
+            allow_rhai: false,
+            allow_object_store: false,
+        }
+    }
+
+    #[test]
+    fn http_allow_hosts_does_not_constrain_or_erase_operator_policy_allow_hosts() {
+        // Without --policy, --allow-hosts must only configure HttpAuthConfig.allowed_hosts
+        // and leave OperatorPolicy.allow_hosts as None.
+        let args = base_args();
+        let op_policy = build_operator_policy(&args).expect("operator policy without file");
+        assert_eq!(op_policy.allow_hosts, None);
+
+        let auth =
+            build_http_auth_config(&args, args.http.unwrap(), false, args.bearer_token.clone());
+        assert!(auth.allowed_hosts.iter().any(|h| h == "mcp.internal:8080"));
+        assert!(!auth.allowed_hosts.iter().any(|h| h.trim().is_empty()));
+        assert_eq!(
+            auth.allowed_hosts
+                .iter()
+                .filter(|h| h.eq_ignore_ascii_case("mcp.internal:8080"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            auth.allowed_origins,
+            vec!["https://console.example.com".to_string()]
+        );
+
+        // With --policy specifying allow_hosts, --allow-hosts must NOT intersect/erase it to Some([]).
+        let policy_path = std::env::temp_dir().join(format!(
+            "loadbench_mcp_policy_test_{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &policy_path,
+            "allow_hosts:\n  - \"staging.example.com\"\nmax_rps: 100\n",
+        )
+        .unwrap();
+
+        let mut args_with_policy = base_args();
+        args_with_policy.policy = Some(policy_path.clone());
+        let op_policy_with_file =
+            build_operator_policy(&args_with_policy).expect("operator policy with file");
+        assert_eq!(
+            op_policy_with_file.allow_hosts,
+            Some(vec!["staging.example.com".to_string()])
+        );
+
+        let _ = std::fs::remove_file(&policy_path);
+    }
 }

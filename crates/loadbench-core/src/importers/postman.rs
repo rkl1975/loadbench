@@ -371,8 +371,8 @@ fn import_request(
     }
 
     let method = HttpMethod::parse(&req.method)?;
-    let raw_url = resolve_url_string(req.url.as_ref(), ctx.variables)?;
-    let substituted_url = substitute_postman_vars(&raw_url, ctx.variables, ctx.env_vars);
+    let mut url_env_vars = BTreeSet::new();
+    let substituted_url = resolve_url_string(req.url.as_ref(), ctx.variables, &mut url_env_vars)?;
     let parsed = parse_url(&substituted_url)?;
 
     ctx.allow_hosts.insert(parsed.host.clone());
@@ -407,6 +407,14 @@ fn import_request(
         extra_query.as_deref(),
         ctx.env_vars,
     );
+    // Only keep URL-derived env vars that survive `build_path_and_query` / fragment stripping
+    // (e.g., sensitive query params in raw URLs are rewritten to canonical `${TOKEN}` / `${API_KEY}`).
+    for var in url_env_vars {
+        let placeholder = format!("${{{var}}}");
+        if parsed.target.contains(&placeholder) || path_and_query.contains(&placeholder) {
+            ctx.env_vars.insert(var);
+        }
+    }
     let target_or_path = if &parsed.target == base_target {
         path_and_query
     } else {
@@ -438,6 +446,7 @@ fn import_request(
 fn resolve_url_string(
     url: Option<&PostmanUrl>,
     variables: &BTreeMap<String, String>,
+    env_vars: &mut BTreeSet<String>,
 ) -> Result<String, PostmanImportError> {
     let Some(u) = url else {
         return Err(PostmanImportError::InvalidUrl(
@@ -455,47 +464,64 @@ fn resolve_url_string(
                     "empty URL in Postman request",
                 ));
             }
-            Ok(trimmed.to_string())
+            Ok(substitute_postman_vars(trimmed, variables, env_vars))
         }
         PostmanUrl::Object(obj) => {
             if let Some(raw) = obj.raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                return Ok(raw.to_string());
+                return Ok(substitute_postman_vars(raw, variables, env_vars));
             }
 
-            let protocol = obj
+            let raw_protocol = obj
                 .protocol
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("https");
-            let host = obj
+            let resolved_protocol = substitute_postman_vars(raw_protocol, variables, env_vars);
+            let protocol = if resolved_protocol.trim().is_empty() {
+                "https"
+            } else {
+                resolved_protocol.trim()
+            };
+
+            let raw_host = obj
                 .host
                 .as_ref()
                 .map(|h| h.join_with("."))
                 .unwrap_or_default();
-            if host.trim().is_empty() {
+            let resolved_host = substitute_postman_vars(raw_host.trim(), variables, env_vars);
+            let resolved_host = resolved_host.trim();
+            if resolved_host.is_empty() {
                 return Err(PostmanImportError::InvalidUrl(
                     String::new(),
                     "missing host in Postman URL object",
                 ));
             }
 
-            let mut out = if host.contains("://") {
-                host
+            let mut out = if resolved_host.contains("://") {
+                resolved_host.to_string()
             } else {
-                format!("{protocol}://{host}")
+                format!("{protocol}://{resolved_host}")
             };
-
-            if let Some(port) = obj.port.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let _ = write!(out, ":{port}");
+            while out.ends_with('/') {
+                out.pop();
             }
 
-            let path = obj
+            if let Some(port) = obj.port.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let resolved_port = substitute_postman_vars(port, variables, env_vars);
+                let resolved_port = resolved_port.trim();
+                if !resolved_port.is_empty() {
+                    let _ = write!(out, ":{resolved_port}");
+                }
+            }
+
+            let raw_path = obj
                 .path
                 .as_ref()
                 .map(|p| p.join_with("/"))
                 .unwrap_or_default();
-            let trimmed_path = path.trim_start_matches('/');
+            let resolved_path = substitute_postman_vars(&raw_path, variables, env_vars);
+            let trimmed_path = resolved_path.trim_start_matches('/');
             if trimmed_path.is_empty() {
                 out.push('/');
             } else {
@@ -508,12 +534,23 @@ fn resolve_url_string(
                 .iter()
                 .filter(|q| q.disabled != Some(true) && !q.key.trim().is_empty())
                 .map(|q| {
+                    let resolved_key = substitute_postman_vars(q.key.trim(), variables, env_vars);
                     let val = q.value.as_deref().unwrap_or("");
-                    let resolved_val = variables
-                        .get(val.trim_start_matches("{{").trim_end_matches("}}"))
-                        .map(String::as_str)
-                        .unwrap_or(val);
-                    format!("{}={resolved_val}", q.key.trim())
+                    let resolved_val =
+                        if super::curl::sensitive_query_env_var(&resolved_key).is_some() {
+                            // `build_path_and_query` will replace the value with `${CANONICAL_VAR}`,
+                            // so do not record unused placeholder env vars for the raw value.
+                            let mut discarded_env = BTreeSet::new();
+                            substitute_postman_vars(val, variables, &mut discarded_env)
+                        } else {
+                            substitute_postman_vars(val, variables, env_vars)
+                        };
+                    let escaped_key = resolved_key
+                        .replace('&', "%26")
+                        .replace('=', "%3D")
+                        .replace('#', "%23");
+                    let escaped_val = resolved_val.replace('&', "%26").replace('#', "%23");
+                    format!("{escaped_key}={escaped_val}")
                 })
                 .collect();
             if !query_parts.is_empty() {
@@ -633,21 +670,40 @@ fn extract_body(
                 .iter()
                 .filter(|kv| kv.disabled != Some(true) && !kv.key.is_empty())
                 .map(|kv| {
+                    let key = substitute_postman_vars(&kv.key, variables, env_vars);
                     let val = kv
                         .value
                         .as_ref()
                         .and_then(value_to_string)
                         .unwrap_or_default();
                     let resolved = substitute_postman_vars(&val, variables, env_vars);
-                    (kv.key.clone(), resolved)
+                    (key, resolved)
                 })
                 .collect();
             if pairs.is_empty() {
                 return Ok((None, None));
             }
-            let encoded: String = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                .finish();
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            {
+                upsert_header(
+                    headers,
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                );
+            }
+            let encoded: String = pairs
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        encode_form_component_preserving_env(k, env_vars),
+                        encode_form_component_preserving_env(v, env_vars)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
             Ok((None, Some(encoded)))
         }
         _ => {
@@ -710,6 +766,44 @@ fn substitute_postman_vars(
 
     out.push_str(rest);
     out
+}
+
+fn encode_form_component_preserving_env(input: &str, env_vars: &mut BTreeSet<String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        let prefix = &rest[..start];
+        if !prefix.is_empty() {
+            out.extend(url::form_urlencoded::byte_serialize(prefix.as_bytes()));
+        }
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find('}') {
+            let candidate = &after_open[..end];
+            if is_valid_env_var_name(candidate) {
+                env_vars.insert(candidate.to_string());
+                out.push_str("${");
+                out.push_str(candidate);
+                out.push('}');
+                rest = &after_open[end + 1..];
+                continue;
+            }
+        }
+        out.extend(url::form_urlencoded::byte_serialize(b"${"));
+        rest = after_open;
+    }
+    if !rest.is_empty() {
+        out.extend(url::form_urlencoded::byte_serialize(rest.as_bytes()));
+    }
+    out
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_uppercase() || first == b'_')
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn is_secret_var_name(name: &str) -> bool {
@@ -989,5 +1083,338 @@ mod tests {
         let empty = r#"{"info":{"name":"Empty"},"item":[]}"#;
         let err = import_postman_str(empty).unwrap_err();
         assert!(matches!(err, PostmanImportError::EmptyCollection));
+    }
+
+    #[test]
+    fn postman_url_object_resolves_host_scheme_and_masks_query_secrets() {
+        let collection = r#"{
+          "info": { "name": "UrlObject Regression" },
+          "variable": [
+            { "key": "baseUrl", "value": "https://api.example.com/" },
+            { "key": "apiHost", "value": "internal.example.local" },
+            { "key": "auth_token", "value": "raw_leak_value_should_never_appear" }
+          ],
+          "item": [
+            {
+              "name": "Object With Scheme Host",
+              "request": {
+                "method": "GET",
+                "url": {
+                  "host": ["{{baseUrl}}"],
+                  "port": "8443",
+                  "path": ["v2", "users"],
+                  "query": [
+                    { "key": "session_ref", "value": "{{auth_token}}" },
+                    { "key": "api_key", "value": "{{customKeyVar}}" },
+                    { "key": "page", "value": "1" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "Object With Http Protocol And Host Var",
+              "request": {
+                "method": "GET",
+                "url": {
+                  "protocol": "http",
+                  "host": ["{{apiHost}}"],
+                  "path": ["{{dynamicPath}}", "status"]
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let res = import_postman_str(collection).expect("Postman URL object import should succeed");
+        assert_eq!(res.imported_steps, 2);
+        assert!(
+            res.yaml
+                .contains("target: \"https://api.example.com:8443\""),
+            "unexpected yaml:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("https://https://"),
+            "must not emit double scheme:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml
+                .contains("get: \"/v2/users?session_ref=${AUTH_TOKEN}&api_key=${API_KEY}&page=1\""),
+            "unexpected query rendering:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("raw_leak_value_should_never_appear"),
+            "secret variable must be masked"
+        );
+        // `customKeyVar` in `api_key` query was replaced by canonical `${API_KEY}` and must not
+        // pollute required_env_vars with an unused `CUSTOMKEYVAR`.
+        assert!(!res.required_env_vars.contains(&"CUSTOMKEYVAR".to_string()));
+        assert!(res.required_env_vars.contains(&"AUTH_TOKEN".to_string()));
+        assert!(res.required_env_vars.contains(&"API_KEY".to_string()));
+        assert!(
+            res.yaml
+                .contains("get: \"http://internal.example.local/${DYNAMICPATH}/status\""),
+            "expected http:// + resolved host + substituted path:\n{}",
+            res.yaml
+        );
+
+        config::validate_str_with_env(
+            &res.yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("generated YAML must pass validation");
+    }
+
+    #[test]
+    fn postman_urlencoded_sets_content_type_and_preserves_env_placeholders() {
+        let collection = r#"{
+          "info": { "name": "OAuth Form" },
+          "variable": [
+            { "key": "grant", "value": "client_credentials" }
+          ],
+          "item": [
+            {
+              "name": "Token Request",
+              "request": {
+                "method": "POST",
+                "url": "https://auth.example.com/oauth/token",
+                "body": {
+                  "mode": "urlencoded",
+                  "urlencoded": [
+                    { "key": "grant_type", "value": "{{grant}}" },
+                    { "key": "client_secret", "value": "{{client_secret}}" },
+                    { "key": "scope", "value": "read write" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "Custom Content Type Form",
+              "request": {
+                "method": "POST",
+                "url": "https://auth.example.com/oauth/custom",
+                "header": [
+                  { "key": "content-type", "value": "application/x-www-form-urlencoded; charset=utf-8" }
+                ],
+                "body": {
+                  "mode": "urlencoded",
+                  "urlencoded": [
+                    { "key": "user", "value": "alice" }
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let res = import_postman_str(collection).expect("urlencoded import should succeed");
+        assert!(
+            res.yaml
+                .contains("\"Content-Type\": \"application/x-www-form-urlencoded\""),
+            "missing default Content-Type:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml
+                .contains("\"content-type\": \"application/x-www-form-urlencoded; charset=utf-8\""),
+            "existing case-insensitive Content-Type must be preserved:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml
+                .contains("body: \"grant_type=client_credentials&client_secret=${CLIENT_SECRET}&scope=read+write\""),
+            "env placeholder must remain unencoded while literal spaces are form-encoded:\n{}",
+            res.yaml
+        );
+        assert_eq!(res.required_env_vars, vec!["CLIENT_SECRET".to_string()]);
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("CLIENT_SECRET".to_string(), "top_secret_val".to_string());
+        let validated = config::validate_str_with_env(&res.yaml, &env, EnvOptions::default())
+            .expect("urlencoded YAML must resolve env placeholders and validate");
+        assert!(!validated.has_unresolved_env);
+        let spec = validated.spec.expect("spec must deserialize");
+        assert_eq!(
+            spec.scenarios[0].steps[0].body.as_deref(),
+            Some("grant_type=client_credentials&client_secret=top_secret_val&scope=read+write")
+        );
+    }
+
+    #[test]
+    fn postman_urlencoded_tracks_literal_env_placeholders_in_required_env_vars() {
+        let collection = r#"{
+          "info": { "name": "Literal Env Form" },
+          "item": [
+            {
+              "name": "Form Step",
+              "request": {
+                "method": "POST",
+                "url": "https://auth.example.com/oauth/token",
+                "body": {
+                  "mode": "urlencoded",
+                  "urlencoded": [
+                    { "key": "client_secret", "value": "${MY_CLIENT_SECRET}" },
+                    { "key": "literal_dollar", "value": "${not_valid}" }
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let res = import_postman_str(collection).expect("urlencoded import should succeed");
+        assert!(
+            res.yaml.contains(
+                "body: \"client_secret=${MY_CLIENT_SECRET}&literal_dollar=%24%7Bnot_valid%7D\""
+            ),
+            "unexpected body:\n{}",
+            res.yaml
+        );
+        assert_eq!(res.required_env_vars, vec!["MY_CLIENT_SECRET".to_string()]);
+    }
+
+    #[test]
+    fn postman_raw_url_sensitive_query_omits_unused_env_var_and_obj_query_escapes_ampersand() {
+        let raw_only = r#"{
+          "info": { "name": "Raw Sensitive Query" },
+          "item": [
+            {
+              "name": "Raw Object URL",
+              "request": {
+                "method": "GET",
+                "url": {
+                  "raw": "https://api.example.com/search?token={{ api_secret }}"
+                }
+              }
+            },
+            {
+              "name": "Raw String URL",
+              "request": {
+                "method": "GET",
+                "url": "https://api.example.com/items?api_key={{ custom_key_secret }}"
+              }
+            },
+            {
+              "name": "Structured Query With Ampersand",
+              "request": {
+                "method": "GET",
+                "url": {
+                  "protocol": "https",
+                  "host": ["api", "example", "com"],
+                  "path": ["items"],
+                  "query": [
+                    { "key": "filter", "value": "a&token=injected_literal" }
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let res = import_postman_str(raw_only).expect("import should succeed");
+        assert!(
+            res.yaml.contains("get: \"/search?token=${TOKEN}\""),
+            "expected sensitive query rewritten to ${{TOKEN}}:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml.contains("get: \"/items?api_key=${API_KEY}\""),
+            "expected sensitive query rewritten to ${{API_KEY}}:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml
+                .contains("get: \"/items?filter=a%26token=injected_literal\""),
+            "expected ampersand in structured query value to be escaped:\n{}",
+            res.yaml
+        );
+        assert_eq!(
+            res.required_env_vars,
+            vec!["API_KEY".to_string(), "TOKEN".to_string()]
+        );
+
+        let reused_elsewhere = r#"{
+          "info": { "name": "Raw Reused Env" },
+          "item": [
+            {
+              "name": "Host And Query Share Secret",
+              "request": {
+                "method": "GET",
+                "url": {
+                  "raw": "https://{{ api_secret }}.example.com/search?other={{ path_secret }}&token={{ api_secret }}"
+                }
+              }
+            }
+          ]
+        }"#;
+        let reused_res = import_postman_str(reused_elsewhere).expect("import should succeed");
+        assert_eq!(
+            reused_res.required_env_vars,
+            vec![
+                "API_SECRET".to_string(),
+                "PATH_SECRET".to_string(),
+                "TOKEN".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn postman_structured_query_escapes_hash_and_preserves_trailing_params_and_env_vars() {
+        let collection = r#"{
+          "info": { "name": "Structured Query Hash" },
+          "variable": [
+            { "key": "tag", "value": "v1#alpha" }
+          ],
+          "item": [
+            {
+              "name": "Query With Hash",
+              "request": {
+                "method": "GET",
+                "url": {
+                  "protocol": "https",
+                  "host": ["api", "example", "com"],
+                  "path": ["items"],
+                  "query": [
+                    { "key": "q#key", "value": "{{tag}}" },
+                    { "key": "filter", "value": "{{dynamic_filter}}" },
+                    { "key": "token", "value": "secret#value" },
+                    { "key": "page", "value": "2" }
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let res = import_postman_str(collection).expect("import should succeed");
+        assert!(
+            res.yaml.contains(
+                "get: \"/items?q%23key=v1%23alpha&filter=${DYNAMIC_FILTER}&token=${TOKEN}&page=2\""
+            ),
+            "expected # escaped to %23, ${{DYNAMIC_FILTER}} preserved, and trailing params kept:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("secret#value"),
+            "sensitive query value must be redacted"
+        );
+        assert_eq!(
+            res.required_env_vars,
+            vec!["DYNAMIC_FILTER".to_string(), "TOKEN".to_string()]
+        );
+
+        config::validate_str_with_env(
+            &res.yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("generated YAML must pass validation");
     }
 }

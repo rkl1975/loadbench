@@ -23,6 +23,9 @@ const REMOTE_URI_SCHEMES: &[&str] = &[
     "s3://", "gs://", "az://", "abfs://", "abfss://", "http://", "https://", "file://", "ftp://",
 ];
 
+/// Maximum number of bytes read by [`WorkspaceJail::read_to_string`] (16 MiB).
+pub const MAX_JAILED_READ_BYTES: usize = 16 * 1024 * 1024;
+
 const RHAI_FORBIDDEN_KEYS: &[&str] = &["rhai", "before_request", "after_response", "hooks"];
 
 const JAILED_PATH_KEYS: &[&str] = &[
@@ -48,6 +51,8 @@ pub enum SandboxError {
     },
     #[error("sandbox path violation for '{path}': {reason}")]
     PathTraversal { path: String, reason: String },
+    #[error("jailed file '{path}' exceeds maximum allowed size ({max_bytes} bytes)")]
+    FileTooLarge { path: String, max_bytes: usize },
     #[error("remote object_store URI '{0}' is disabled in MCP mode")]
     ObjectStoreDisabled(String),
     #[error("rhai scripting hooks are rejected in MCP mode")]
@@ -258,20 +263,59 @@ impl WorkspaceJail {
         Ok(())
     }
 
-    /// Read a UTF-8 file inside the workspace jail via `cap-std`.
+    /// Read a UTF-8 file inside the workspace jail via `cap-std`, capped at [`MAX_JAILED_READ_BYTES`].
     pub fn read_to_string(
         &self,
         raw_path: &str,
         allow_object_store: bool,
     ) -> Result<String, SandboxError> {
-        let mut file = self.open_file(raw_path, allow_object_store)?;
-        let mut out = String::new();
-        file.read_to_string(&mut out)
+        self.read_to_string_capped(raw_path, allow_object_store, MAX_JAILED_READ_BYTES)
+    }
+
+    /// Read a regular UTF-8 file inside the workspace jail via `cap-std`, enforcing a strict
+    /// `max_bytes` upper bound on both metadata length and bytes read.
+    pub fn read_to_string_capped(
+        &self,
+        raw_path: &str,
+        allow_object_store: bool,
+        max_bytes: usize,
+    ) -> Result<String, SandboxError> {
+        let file = self.open_file(raw_path, allow_object_store)?;
+        let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: format!("failed to inspect jailed file metadata: {err}"),
+        })?;
+        if !meta.is_file() {
+            return Err(SandboxError::PathTraversal {
+                path: raw_path.to_string(),
+                reason: "path must refer to a regular file".to_string(),
+            });
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(SandboxError::FileTooLarge {
+                path: raw_path.to_string(),
+                max_bytes,
+            });
+        }
+
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut buf)
             .map_err(|err| SandboxError::PathTraversal {
                 path: raw_path.to_string(),
                 reason: format!("failed to read jailed file: {err}"),
             })?;
-        Ok(out)
+        if buf.len() > max_bytes {
+            return Err(SandboxError::FileTooLarge {
+                path: raw_path.to_string(),
+                max_bytes,
+            });
+        }
+
+        String::from_utf8(buf).map_err(|err| SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: format!("jailed file is not valid UTF-8: {err}"),
+        })
     }
 }
 
@@ -394,13 +438,14 @@ impl McpSandbox {
             },
         )?;
 
+        self.enforce_document_capabilities(&validated.document.value)?;
+
         let effective_policy = if let Some(spec) = &validated.spec {
             self.enforce_spec_capabilities(spec)?;
             self.config.operator_policy.intersect(&spec.safety)
         } else {
-            self.config
-                .operator_policy
-                .intersect(&loadbench_core::config::SafetyConfig::default())
+            let doc_safety = safety_config_from_document(&validated.document.value);
+            self.config.operator_policy.intersect(&doc_safety)
         };
 
         Ok(ValidatedMcpSpec {
@@ -469,6 +514,61 @@ impl McpSandbox {
         Ok(())
     }
 
+    fn enforce_document_capabilities(&self, doc: &serde_json::Value) -> Result<(), SandboxError> {
+        if !self.config.allow_setup_teardown {
+            let has_setup = doc
+                .get("setup")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            let has_teardown = doc
+                .get("teardown")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if has_setup || has_teardown {
+                return Err(SandboxError::SetupTeardownDisabled);
+            }
+        }
+
+        if let Some(feeders) = doc.get("feeders").and_then(serde_json::Value::as_object) {
+            for cfg in feeders.values() {
+                if let Some(path) = cfg.get("path").and_then(serde_json::Value::as_str) {
+                    self.jail
+                        .validate_readable(path, self.config.allow_object_store)?;
+                }
+            }
+        }
+
+        self.scan_json_value(doc)
+    }
+
+    fn scan_json_value(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, v) in map {
+                    let key_lower = key.to_ascii_lowercase();
+                    if !self.config.allow_rhai && RHAI_FORBIDDEN_KEYS.contains(&key_lower.as_str())
+                    {
+                        return Err(SandboxError::RhaiDisabled);
+                    }
+                    if JAILED_PATH_KEYS.contains(&key_lower.as_str())
+                        && let Some(path_val) = v.as_str()
+                    {
+                        self.jail
+                            .validate_readable(path_val, self.config.allow_object_store)?;
+                    }
+                    self.scan_json_value(v)?;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.scan_json_value(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn preflight_yaml_scan(&self, spec_yaml: &str) -> Result<(), SandboxError> {
         if spec_yaml.len() > MAX_YAML_BYTES {
             return Err(SandboxError::Config(ConfigError::InputTooLarge {
@@ -516,4 +616,30 @@ impl McpSandbox {
         }
         Ok(())
     }
+}
+
+fn safety_config_from_document(doc: &serde_json::Value) -> loadbench_core::config::SafetyConfig {
+    let mut safety = loadbench_core::config::SafetyConfig::default();
+    let Some(obj) = doc.get("safety").and_then(serde_json::Value::as_object) else {
+        return safety;
+    };
+    if let Some(hosts) = obj.get("allow_hosts").and_then(serde_json::Value::as_array) {
+        safety.allow_hosts = hosts
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+    }
+    if let Some(max_rps) = obj.get("max_rps").and_then(serde_json::Value::as_u64) {
+        safety.max_rps = Some(max_rps);
+    }
+    if let Some(max_in_flight) = obj.get("max_in_flight").and_then(serde_json::Value::as_u64) {
+        safety.max_in_flight = Some(max_in_flight);
+    }
+    if let Some(abort_on_val) = obj.get("abort_on")
+        && let Ok(abort_on) =
+            serde_json::from_value::<loadbench_core::config::AbortOnConfig>(abort_on_val.clone())
+    {
+        safety.abort_on = Some(abort_on);
+    }
+    safety
 }

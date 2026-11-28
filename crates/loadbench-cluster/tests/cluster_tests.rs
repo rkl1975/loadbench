@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use loadbench_cluster::certs::write_cluster_certs;
 use loadbench_cluster::grpc::{
-    CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState, connect_coordinator_client,
-    run_worker_session, spawn_coordinator_server,
+    ConnectRetryConfig, CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState,
+    connect_coordinator_client, connect_coordinator_client_with_retry, is_transient_connect_error,
+    run_worker_session, run_worker_session_with_retry, spawn_coordinator_server,
 };
 use loadbench_cluster::pb::{ScaleRateRequest, StartRunCommand, StopRequest};
 use loadbench_cluster::{
@@ -229,11 +230,11 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
         .await;
     assert_eq!(delivered, 1);
 
-    for _ in 0..40 {
+    for _ in 0..100 {
         if runtime_state.effective_rate_per_sec.load(Ordering::SeqCst) > 0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // Worker policy ceiling (max_rps=50, max_in_flight=10) must clamp coordinator assignment.
     assert_eq!(
@@ -259,11 +260,11 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
         .into_inner();
     assert!(scale_ack.ok);
 
-    for _ in 0..40 {
+    for _ in 0..100 {
         if runtime_state.effective_rate_per_sec.load(Ordering::SeqCst) == 25 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         runtime_state.effective_rate_per_sec.load(Ordering::SeqCst),
@@ -694,4 +695,368 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     let _ = coord_shutdown_tx.send(true);
     let _ = coord_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_connects_cleanly_when_coordinator_starts_after_worker() {
+    loadbench_core::transport::install_rustls_ring_provider();
+
+    let dir = temp_certs_dir("late_coordinator");
+    let written = write_cluster_certs(
+        &dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &["worker-1".to_string()],
+    )
+    .expect("write_cluster_certs");
+
+    let ca_pem = std::fs::read(&written.ca_cert).unwrap();
+    let coord_cert = std::fs::read(&written.coordinator_cert).unwrap();
+    let coord_key = std::fs::read(&written.coordinator_key).unwrap();
+    let worker_cert = std::fs::read(&written.worker_certs[0].1).unwrap();
+    let worker_key = std::fs::read(&written.worker_certs[0].2).unwrap();
+
+    // Reserve an ephemeral port and immediately release it so the worker initially hits ECONNREFUSED.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let worker_sec = EndpointSecurityConfig {
+        endpoint: format!("https://localhost:{}", addr.port()),
+        token: Some(format!(
+            "ca256:{}:startup-secret",
+            written.ca_fingerprint_sha256
+        )),
+        allow_insecure_http: false,
+        ca_cert_pem: Some(ca_pem.clone()),
+        client_cert_pem: Some(worker_cert),
+        client_key_pem: Some(worker_key),
+        ca_pin_sha256: None,
+    };
+
+    let retry_cfg = ConnectRetryConfig {
+        max_attempts: 25,
+        initial_backoff: Duration::from_millis(30),
+        max_backoff: Duration::from_millis(80),
+        max_elapsed: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(2),
+    };
+
+    let rt_state = Arc::new(WorkerRuntimeState::new("worker-1"));
+    let (_worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
+    let worker_handle = tokio::spawn({
+        let sec = worker_sec.clone();
+        let st = Arc::clone(&rt_state);
+        async move {
+            run_worker_session_with_retry(
+                &sec,
+                "worker-1".to_string(),
+                WorkerPolicyCeiling::default(),
+                st,
+                worker_shutdown_rx,
+                retry_cfg,
+            )
+            .await
+        }
+    });
+
+    // Let the worker hit ConnectionRefused a few times before starting the coordinator.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let state = Arc::new(CoordinatorState::new(
+        "run-late-coord",
+        Duration::from_millis(100),
+        Some("startup-secret".to_string()),
+    ));
+    let (coord_shutdown_tx, coord_shutdown_rx) = watch::channel(false);
+    let (_bound_addr, coord_handle) = spawn_coordinator_server(
+        addr,
+        Arc::clone(&state),
+        Some(CoordinatorTlsConfig {
+            ca_cert_pem: ca_pem,
+            server_cert_pem: coord_cert,
+            server_key_pem: coord_key,
+        }),
+        coord_shutdown_rx,
+    )
+    .await
+    .expect("spawn delayed coordinator");
+
+    for _ in 0..100 {
+        if state.connected_control_count().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.worker_count().await, 1);
+    assert_eq!(state.connected_control_count().await, 1);
+
+    let delivered = state
+        .broadcast_stop("run-late-coord", "test complete")
+        .await;
+    assert_eq!(delivered, 1);
+
+    let worker_res = tokio::time::timeout(Duration::from_secs(3), worker_handle)
+        .await
+        .expect("worker stops on StopCommand")
+        .expect("worker join ok");
+    assert!(
+        worker_res.is_ok(),
+        "expected clean stop, got {worker_res:?}"
+    );
+    assert!(rt_state.aborted.load(Ordering::SeqCst));
+
+    let _ = coord_shutdown_tx.send(true);
+    let _ = coord_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_fails_cleanly_when_no_coordinator_starts() {
+    loadbench_core::transport::install_rustls_ring_provider();
+
+    let dir = temp_certs_dir("no_coordinator");
+    let written = write_cluster_certs(
+        &dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &["worker-1".to_string()],
+    )
+    .expect("write_cluster_certs");
+
+    let ca_pem = std::fs::read(&written.ca_cert).unwrap();
+    let worker_cert = std::fs::read(&written.worker_certs[0].1).unwrap();
+    let worker_key = std::fs::read(&written.worker_certs[0].2).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let worker_sec = EndpointSecurityConfig {
+        endpoint: format!("https://localhost:{}", addr.port()),
+        token: Some("secret".to_string()),
+        allow_insecure_http: false,
+        ca_cert_pem: Some(ca_pem),
+        client_cert_pem: Some(worker_cert),
+        client_key_pem: Some(worker_key),
+        ca_pin_sha256: None,
+    };
+
+    let retry_cfg = ConnectRetryConfig {
+        max_attempts: 3,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(40),
+        max_elapsed: Duration::from_millis(500),
+        connect_timeout: Duration::from_millis(500),
+    };
+
+    let started = std::time::Instant::now();
+    let (_tx, rx) = watch::channel(false);
+    let res = run_worker_session_with_retry(
+        &worker_sec,
+        "worker-1".to_string(),
+        WorkerPolicyCeiling::default(),
+        Arc::new(WorkerRuntimeState::new("worker-1")),
+        rx,
+        retry_cfg,
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "took too long: {elapsed:?}"
+    );
+    match res {
+        Err(ClusterError::Transport(ref err)) => {
+            assert!(
+                is_transient_connect_error(err),
+                "expected ConnectionRefused transport error to be classified transient: {err:?}"
+            );
+        }
+        other => panic!("expected Err(ClusterError::Transport(_)), got {other:?}"),
+    }
+
+    // Verify external_shutdown cancels backoff sleep immediately.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cancel_cfg = ConnectRetryConfig {
+        max_attempts: 20,
+        initial_backoff: Duration::from_secs(10),
+        max_backoff: Duration::from_secs(10),
+        max_elapsed: Duration::from_secs(60),
+        connect_timeout: Duration::from_secs(2),
+    };
+    let rt_state = Arc::new(WorkerRuntimeState::new("worker-cancel"));
+    let cancel_handle = tokio::spawn({
+        let st = Arc::clone(&rt_state);
+        async move {
+            run_worker_session_with_retry(
+                &worker_sec,
+                "worker-cancel".to_string(),
+                WorkerPolicyCeiling::default(),
+                st,
+                shutdown_rx,
+                cancel_cfg,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = shutdown_tx.send(true);
+    let cancel_res = tokio::time::timeout(Duration::from_millis(500), cancel_handle)
+        .await
+        .expect("worker cancelled during backoff sleep")
+        .expect("join ok");
+    assert!(
+        cancel_res.is_ok(),
+        "expected Ok(()) on shutdown, got {cancel_res:?}"
+    );
+    assert!(rt_state.aborted.load(Ordering::SeqCst));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_does_not_retry_permanent_tls_or_token_errors() {
+    loadbench_core::transport::install_rustls_ring_provider();
+
+    let dir_a = temp_certs_dir("tls_perm_a");
+    let dir_b = temp_certs_dir("tls_perm_b");
+
+    let certs_a = write_cluster_certs(
+        &dir_a,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &["worker-1".to_string()],
+    )
+    .expect("certs_a");
+    let certs_b = write_cluster_certs(
+        &dir_b,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &["worker-1".to_string()],
+    )
+    .expect("certs_b");
+
+    let ca_a = std::fs::read(&certs_a.ca_cert).unwrap();
+    let coord_cert_a = std::fs::read(&certs_a.coordinator_cert).unwrap();
+    let coord_key_a = std::fs::read(&certs_a.coordinator_key).unwrap();
+
+    let ca_b = std::fs::read(&certs_b.ca_cert).unwrap();
+    let worker_cert_b = std::fs::read(&certs_b.worker_certs[0].1).unwrap();
+    let worker_key_b = std::fs::read(&certs_b.worker_certs[0].2).unwrap();
+
+    let worker_cert_a = std::fs::read(&certs_a.worker_certs[0].1).unwrap();
+    let worker_key_a = std::fs::read(&certs_a.worker_certs[0].2).unwrap();
+
+    let state = Arc::new(CoordinatorState::new(
+        "run-perm-err",
+        Duration::from_millis(100),
+        Some("expected-secret".to_string()),
+    ));
+    let (coord_shutdown_tx, coord_shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        Some(CoordinatorTlsConfig {
+            ca_cert_pem: ca_a.clone(),
+            server_cert_pem: coord_cert_a,
+            server_key_pem: coord_key_a,
+        }),
+        coord_shutdown_rx,
+    )
+    .await
+    .expect("spawn coordinator");
+
+    // Large backoff: any retry would exceed the 1s bound below.
+    let slow_retry_cfg = ConnectRetryConfig {
+        max_attempts: 5,
+        initial_backoff: Duration::from_secs(10),
+        max_backoff: Duration::from_secs(10),
+        max_elapsed: Duration::from_secs(60),
+        connect_timeout: Duration::from_secs(2),
+    };
+
+    // 1. Untrusted CA / TLS handshake failure must fail immediately without retrying.
+    let untrusted_sec = EndpointSecurityConfig {
+        endpoint: format!("https://localhost:{}", addr.port()),
+        token: Some("expected-secret".to_string()),
+        allow_insecure_http: false,
+        ca_cert_pem: Some(ca_b),
+        client_cert_pem: Some(worker_cert_b),
+        client_key_pem: Some(worker_key_b),
+        ca_pin_sha256: None,
+    };
+    let tls_started = std::time::Instant::now();
+    let tls_err = connect_coordinator_client_with_retry(&untrusted_sec, slow_retry_cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        tls_started.elapsed() < Duration::from_secs(1),
+        "TLS failure must not sleep/retry"
+    );
+    match tls_err {
+        ClusterError::Transport(ref err) => {
+            assert!(
+                !is_transient_connect_error(err),
+                "TLS verification failure must NOT be classified transient: {err:?}"
+            );
+        }
+        other => panic!("expected Transport error for untrusted CA, got {other:?}"),
+    }
+
+    // 2. CaPinMismatch must fail immediately in pre-connect validation.
+    let bad_pin_sec = EndpointSecurityConfig {
+        endpoint: format!("https://localhost:{}", addr.port()),
+        token: Some(format!("ca256:{}:expected-secret", "0".repeat(64))),
+        allow_insecure_http: false,
+        ca_cert_pem: Some(ca_a.clone()),
+        client_cert_pem: Some(worker_cert_a.clone()),
+        client_key_pem: Some(worker_key_a.clone()),
+        ca_pin_sha256: None,
+    };
+    let pin_started = std::time::Instant::now();
+    let (_tx1, rx1) = watch::channel(false);
+    let pin_res = run_worker_session_with_retry(
+        &bad_pin_sec,
+        "worker-pin".to_string(),
+        WorkerPolicyCeiling::default(),
+        Arc::new(WorkerRuntimeState::new("worker-pin")),
+        rx1,
+        slow_retry_cfg,
+    )
+    .await;
+    assert!(pin_started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(pin_res, Err(ClusterError::CaPinMismatch { .. })));
+
+    // 3. Wrong join token must fail immediately on register_worker without retrying.
+    let bad_token_sec = EndpointSecurityConfig {
+        endpoint: format!("https://localhost:{}", addr.port()),
+        token: Some("wrong-secret".to_string()),
+        allow_insecure_http: false,
+        ca_cert_pem: Some(ca_a),
+        client_cert_pem: Some(worker_cert_a),
+        client_key_pem: Some(worker_key_a),
+        ca_pin_sha256: Some(certs_a.ca_fingerprint_sha256.clone()),
+    };
+    let tok_started = std::time::Instant::now();
+    let (_tx2, rx2) = watch::channel(false);
+    let tok_res = run_worker_session_with_retry(
+        &bad_token_sec,
+        "worker-tok".to_string(),
+        WorkerPolicyCeiling::default(),
+        Arc::new(WorkerRuntimeState::new("worker-tok")),
+        rx2,
+        slow_retry_cfg,
+    )
+    .await;
+    assert!(tok_started.elapsed() < Duration::from_secs(1));
+    assert!(
+        matches!(
+            tok_res,
+            Err(ClusterError::RpcStatus(_) | ClusterError::InvalidToken(_))
+        ),
+        "expected RPC/token rejection, got {tok_res:?}"
+    );
+
+    let _ = coord_shutdown_tx.send(true);
+    let _ = coord_handle.await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }

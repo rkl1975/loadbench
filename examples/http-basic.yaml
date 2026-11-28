@@ -1,0 +1,46 @@
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+
+safety:
+  max_in_flight: 100
+  abort_on:
+    error_rate: 0.15
+    window: "10s"
+    min_samples: 20
+
+phases:
+  - name: "warmup"
+    executor: "ramping-arrival-rate"
+    start_rate: 10
+    end_rate: 50
+    duration: "15s"
+    max_in_flight: 100
+    record_metrics: false
+  - name: "steady"
+    executor: "constant-arrival-rate"
+    rate: 50
+    duration: "1m"
+    max_in_flight: 100
+
+scenarios:
+  - name: "api_health_and_echo"
+    weight: 100
+    steps:
+      - name: "health"
+        get: "/health"
+        checks:
+          - status: 200
+      - name: "create_item"
+        post: "/api/v1/items"
+        headers:
+          Content-Type: "application/json"
+        json:
+          name: "widget-${RANDOM_UUID}"
+        checks:
+          - status: 201
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 250ms"
+  - "http_req_failed < 0.01"
+  - "dropped_iterations == 0"

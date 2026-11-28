@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "loadbench": {
+      "command": "loadbench",
+      "args": [
+        "mcp",
+        "--workspace-root",
+        "/path/to/your/project",
+        "--policy",
+        "/path/to/your/project/examples/operator-policy.yaml",
+        "--env-allow",
+        "API_TOKEN"
+      ]
+    }
+  }
+}

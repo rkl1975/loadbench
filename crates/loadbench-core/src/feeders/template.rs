@@ -161,7 +161,7 @@ impl CompiledTemplate {
 }
 
 /// Convenience variable context supporting flat keys (`"token"`) and scoped keys (`"users.email"`).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TemplateContext {
     vars: BTreeMap<String, String>,
 }
@@ -188,6 +188,11 @@ impl TemplateContext {
     /// Look up a variable by key.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
+    }
+
+    /// Iterate over all `(key, value)` bindings in deterministic key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }
 

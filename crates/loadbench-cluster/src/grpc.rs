@@ -20,13 +20,19 @@ use crate::coordinator::{
     ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop, StartSchedule, WorkerDropAction,
     WorkerSlice,
 };
+use crate::data_sync::{
+    FeederBundle, FeederBundleAssembler, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
+    assign_global_vu_offsets,
+};
 use crate::merge::{ClusterMetricsMerger, MergeOutcome};
 use crate::pb::cluster_service_client::ClusterServiceClient;
 use crate::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::pb::{
-    ControlAck, ControlCommand, ControlSubscribeRequest, HeartbeatPingCommand, HeartbeatRequest,
-    HeartbeatResponse, MetricsAck, MetricsDeltaMsg, RegisterWorkerRequest, RegisterWorkerResponse,
-    ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand, StopRequest, control_command,
+    AckUniqueBatchRequest, AckUniqueBatchResponse, ControlAck, ControlCommand,
+    ControlSubscribeRequest, FeederBundleChunk, FeederBundleRequest, HeartbeatPingCommand,
+    HeartbeatRequest, HeartbeatResponse, LeaseUniqueBatchRequest, LeaseUniqueBatchResponse,
+    MetricsAck, MetricsDeltaMsg, RegisterWorkerRequest, RegisterWorkerResponse, ScaleRateCommand,
+    ScaleRateRequest, StartRunCommand, StopCommand, StopRequest, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -68,6 +74,9 @@ pub struct CoordinatorState {
     workers: RwLock<HashMap<String, RegisteredWorker>>,
     planner: Mutex<CoordinatorClusterPlanner>,
     merger: Mutex<ClusterMetricsMerger>,
+    secret_set: RwLock<SecretSet>,
+    feeder_bundles: RwLock<HashMap<String, FeederBundle>>,
+    unique_leasers: Mutex<HashMap<String, UniqueBatchLeaser>>,
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
 }
@@ -114,6 +123,9 @@ impl CoordinatorState {
             workers: RwLock::new(HashMap::new()),
             planner: Mutex::new(planner),
             merger: Mutex::new(merger),
+            secret_set: RwLock::new(SecretSet::default()),
+            feeder_bundles: RwLock::new(HashMap::new()),
+            unique_leasers: Mutex::new(HashMap::new()),
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
         }
@@ -160,6 +172,38 @@ impl CoordinatorState {
     /// Number of duplicate `(worker_id, bucket_seq)` packets ignored idempotently.
     pub async fn duplicate_bucket_count(&self) -> u64 {
         self.merger.lock().await.duplicate_bucket_count()
+    }
+
+    /// Store and broadcast a [`SecretSet`] update to all connected workers.
+    pub async fn broadcast_secret_set(&self, secret_set: SecretSet) -> u32 {
+        let proto = secret_set.to_proto();
+        {
+            let mut guard = self.secret_set.write().await;
+            *guard = secret_set;
+        }
+        self.broadcast_control(control_command::Payload::SecretSet(proto))
+            .await
+    }
+
+    /// Register a chunked [`FeederBundle`] for worker download via `StreamFeederBundle`.
+    pub async fn register_feeder_bundle(&self, bundle: FeederBundle) {
+        self.feeder_bundles
+            .write()
+            .await
+            .insert(bundle.feeder_name.clone(), bundle);
+    }
+
+    /// Register a [`UniqueBatchLeaser`] for dynamic `unique` feeder batch leasing.
+    pub async fn register_unique_leaser(&self, leaser: UniqueBatchLeaser, name: impl Into<String>) {
+        self.unique_leasers.lock().await.insert(name.into(), leaser);
+    }
+
+    /// Expire stale `unique` batch leases across all registered leasers.
+    pub async fn expire_stale_unique_leases(&self, now: Instant) {
+        let mut leasers = self.unique_leasers.lock().await;
+        for leaser in leasers.values_mut() {
+            leaser.expire_stale_leases(now);
+        }
     }
 
     /// Record an RTT probe sample for `worker_id` during `READY`.
@@ -244,9 +288,11 @@ impl CoordinatorState {
                 })
                 .collect()
         };
+        let vu_offsets = assign_global_vu_offsets(slices);
         let mut delivered = 0u32;
         for (tx, slice) in targets {
             let seq = self.command_seq.fetch_add(1, Ordering::SeqCst);
+            let global_vu_offset = vu_offsets.get(&slice.worker_id).copied().unwrap_or(0);
             let cmd = ControlCommand {
                 command_seq: seq,
                 payload: Some(control_command::Payload::StartRun(StartRunCommand {
@@ -258,6 +304,7 @@ impl CoordinatorState {
                     max_rps: slice.max_rps,
                     duration_ms: template.duration_ms,
                     start_at_unix_ms,
+                    global_vu_offset,
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -312,6 +359,12 @@ impl CoordinatorState {
         {
             let mut workers = self.workers.write().await;
             workers.remove(worker_id);
+        }
+        {
+            let mut leasers = self.unique_leasers.lock().await;
+            for leaser in leasers.values_mut() {
+                leaser.expire_worker_leases(worker_id, "worker dropped");
+            }
         }
         let action = {
             let mut planner = self.planner.lock().await;
@@ -491,7 +544,21 @@ impl ClusterService for CoordinatorService {
                 active_vus: 0,
                 sent_requests: 0,
             });
-        entry.control_tx = Some(tx);
+        entry.control_tx = Some(tx.clone());
+        drop(workers);
+
+        let current_secrets = self.state.secret_set.read().await.clone();
+        if current_secrets.version > 0 {
+            let seq = self.state.command_seq.fetch_add(1, Ordering::SeqCst);
+            let _ = tx
+                .send(Ok(ControlCommand {
+                    command_seq: seq,
+                    payload: Some(control_command::Payload::SecretSet(
+                        current_secrets.to_proto(),
+                    )),
+                }))
+                .await;
+        }
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -582,6 +649,102 @@ impl ClusterService for CoordinatorService {
             delivered_workers: delivered,
         }))
     }
+
+    type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, Status>>;
+
+    async fn stream_feeder_bundle(
+        &self,
+        request: Request<FeederBundleRequest>,
+    ) -> Result<Response<Self::StreamFeederBundleStream>, Status> {
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        let chunks = {
+            let bundles = self.state.feeder_bundles.read().await;
+            let Some(bundle) = bundles.get(&req.feeder_name) else {
+                return Err(Status::not_found(format!(
+                    "unknown feeder bundle '{}'",
+                    req.feeder_name
+                )));
+            };
+            bundle.to_proto_chunks(&run_id)
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            for chunk in chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn lease_unique_batch(
+        &self,
+        request: Request<LeaseUniqueBatchRequest>,
+    ) -> Result<Response<LeaseUniqueBatchResponse>, Status> {
+        let req = request.into_inner();
+        let mut leasers = self.state.unique_leasers.lock().await;
+        let Some(leaser) = leasers.get_mut(&req.feeder_name) else {
+            return Err(Status::not_found(format!(
+                "unknown unique feeder '{}'",
+                req.feeder_name
+            )));
+        };
+        let now = Instant::now();
+        leaser.expire_stale_leases(now);
+        let ttl_ms = u64::try_from(leaser.lease_ttl().as_millis()).unwrap_or(15_000);
+        let requested = (req.requested_rows > 0).then_some(req.requested_rows);
+
+        match leaser.lease_batch(&req.worker_id, requested, now) {
+            Some(lease) => Ok(Response::new(LeaseUniqueBatchResponse {
+                granted: true,
+                lease_id: lease.lease_id,
+                start_row: lease.start_row,
+                end_row: lease.end_row,
+                lease_ttl_ms: ttl_ms,
+                exhausted: false,
+            })),
+            None => Ok(Response::new(LeaseUniqueBatchResponse {
+                granted: false,
+                lease_id: 0,
+                start_row: 0,
+                end_row: 0,
+                lease_ttl_ms: ttl_ms,
+                exhausted: leaser.is_exhausted(),
+            })),
+        }
+    }
+
+    async fn ack_unique_batch(
+        &self,
+        request: Request<AckUniqueBatchRequest>,
+    ) -> Result<Response<AckUniqueBatchResponse>, Status> {
+        let req = request.into_inner();
+        let mut leasers = self.state.unique_leasers.lock().await;
+        let Some(leaser) = leasers.get_mut(&req.feeder_name) else {
+            return Err(Status::not_found(format!(
+                "unknown unique feeder '{}'",
+                req.feeder_name
+            )));
+        };
+        let ttl_ms = u64::try_from(leaser.lease_ttl().as_millis()).unwrap_or(15_000);
+        let ok = leaser.ack_progress(
+            req.lease_id,
+            req.consumed_rows,
+            req.completed,
+            Instant::now(),
+        );
+        Ok(Response::new(AckUniqueBatchResponse {
+            ok,
+            lease_ttl_ms: ttl_ms,
+        }))
+    }
 }
 
 /// Start the coordinator gRPC server on `listen_addr` (supporting `127.0.0.1:0`).
@@ -637,12 +800,14 @@ pub struct WorkerRuntimeState {
     pub effective_vus: AtomicU64,
     pub effective_max_in_flight: AtomicU64,
     pub effective_max_rps: AtomicU64,
+    pub global_vu_offset: AtomicU64,
     pub scheduled_start_at_unix_ms: AtomicU64,
     pub partitioned: AtomicBool,
     pub local_abort_tripped: AtomicBool,
     pub aborted: AtomicBool,
     pub lease_expired: AtomicBool,
     pub stop_reason: std::sync::Mutex<Option<String>>,
+    pub secret_store: WorkerSecretStore,
 }
 
 impl WorkerRuntimeState {
@@ -654,12 +819,14 @@ impl WorkerRuntimeState {
             effective_vus: AtomicU64::new(0),
             effective_max_in_flight: AtomicU64::new(0),
             effective_max_rps: AtomicU64::new(0),
+            global_vu_offset: AtomicU64::new(0),
             scheduled_start_at_unix_ms: AtomicU64::new(0),
             partitioned: AtomicBool::new(false),
             local_abort_tripped: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
             stop_reason: std::sync::Mutex::new(None),
+            secret_store: WorkerSecretStore::default(),
         }
     }
 
@@ -854,6 +1021,7 @@ pub async fn run_worker_session(
                                 runtime_state.effective_vus.store(start.vus, Ordering::SeqCst);
                                 runtime_state.effective_max_in_flight.store(clamped_in_flight, Ordering::SeqCst);
                                 runtime_state.effective_max_rps.store(clamped_max_rps, Ordering::SeqCst);
+                                runtime_state.global_vu_offset.store(start.global_vu_offset, Ordering::SeqCst);
                                 runtime_state.scheduled_start_at_unix_ms.store(start.start_at_unix_ms, Ordering::SeqCst);
                             }
                             Some(control_command::Payload::ScaleRate(scale)) => {
@@ -864,6 +1032,11 @@ pub async fn run_worker_session(
                                 runtime_state.set_stopped(stop.reason, false);
                                 let _ = abort_tx.send(true);
                                 break;
+                            }
+                            Some(control_command::Payload::SecretSet(update)) => {
+                                runtime_state
+                                    .secret_store
+                                    .apply_secret_set(SecretSet::from_proto(&update));
                             }
                             Some(control_command::Payload::Ping(_)) | None => {}
                         }
@@ -899,4 +1072,34 @@ pub async fn run_worker_session(
     let _ = hb_task.await;
     let _ = watchdog_task.await;
     result
+}
+
+/// Download and reassemble a `<= 1 MB`-chunked feeder bundle from the coordinator.
+pub async fn fetch_feeder_bundle(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    feeder_name: &str,
+) -> Result<Vec<u8>, ClusterError> {
+    let mut stream = client
+        .stream_feeder_bundle(FeederBundleRequest {
+            worker_id: worker_id.to_string(),
+            run_id: run_id.to_string(),
+            feeder_name: feeder_name.to_string(),
+        })
+        .await?
+        .into_inner();
+
+    let mut assembler = FeederBundleAssembler::new();
+    while let Some(chunk) = stream.message().await? {
+        if let Some(bytes) = assembler.push_chunk(chunk)? {
+            return Ok(bytes);
+        }
+    }
+
+    Err(ClusterError::DataSync(
+        crate::data_sync::DataSyncError::InvalidConfig(format!(
+            "feeder bundle stream '{feeder_name}' ended before final chunk"
+        )),
+    ))
 }

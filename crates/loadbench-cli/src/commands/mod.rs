@@ -7,6 +7,8 @@ pub mod cluster;
 pub mod diff;
 #[cfg(feature = "object-store")]
 pub mod index;
+pub mod init_har;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod report;
 pub mod run;

@@ -58,16 +58,25 @@ enum Commands {
     /// Scaffold a loadbench.yaml from cURL (v0.1) or HAR (v0.2)
     Init {
         /// Generate starter config from a cURL command
-        #[arg(long)]
+        #[arg(long, conflicts_with = "from_har")]
         from_curl: Option<String>,
+        /// Generate starter config from a HAR 1.2 archive file
+        #[arg(long, value_name = "PATH", conflicts_with = "from_curl")]
+        from_har: Option<PathBuf>,
         /// Output file path (prints to stdout when omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Render reports from a saved run JSON file
+    /// Render an offline single-file HTML report from a saved run JSON file
     Report {
-        /// Run JSON path
-        input: String,
+        /// Run JSON path (e.g. results.json)
+        input: PathBuf,
+        /// Output HTML file path (prints to stdout when omitted)
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Optional baseline run JSON path for diff overlays
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
     },
     /// Generate a .idx sidecar index for a local or remote feeder dataset
     #[cfg(feature = "object-store")]
@@ -140,7 +149,7 @@ fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode 
 fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>) -> ExitCode {
     let Some(cmd) = from_curl else {
         eprintln!(
-            "error: specify --from-curl <COMMAND> (e.g. loadbench init --from-curl 'curl https://example.com')"
+            "error: specify --from-curl <COMMAND> or --from-har <PATH> (e.g. loadbench init --from-curl 'curl https://example.com')"
         );
         return ExitCode::from(3);
     };
@@ -153,32 +162,7 @@ fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>)
         }
     };
 
-    if let Err(err) = config::validate_str(&result.yaml) {
-        eprintln!("error: generated config failed schema validation: {err}");
-        return ExitCode::from(3);
-    }
-
-    if !result.required_env_vars.is_empty() {
-        eprintln!(
-            "warning: extracted secrets into placeholders; set required environment variables before running: {}",
-            result.required_env_vars.join(", ")
-        );
-    }
-
-    match output {
-        Some(path) => {
-            if let Err(err) = std::fs::write(path, &result.yaml) {
-                eprintln!("error: failed to write '{}': {err}", path.display());
-                return ExitCode::from(3);
-            }
-            println!("wrote: {}", path.display());
-        }
-        None => {
-            print!("{}", result.yaml);
-        }
-    }
-
-    ExitCode::SUCCESS
+    commands::init_har::finalize_imported_yaml(&result.yaml, &result.required_env_vars, output)
 }
 
 fn main() -> ExitCode {
@@ -198,13 +182,19 @@ fn main() -> ExitCode {
             min_samples,
             format,
         } => commands::diff::run_diff(&baseline, &current, thresholds, min_samples, &format),
-        Commands::Init { from_curl, output } => {
-            run_init_from_curl(from_curl.as_deref(), output.as_deref())
-        }
-        Commands::Report { input } => {
-            println!("loadbench report ({input}) — pending implementation");
-            ExitCode::SUCCESS
-        }
+        Commands::Init {
+            from_curl,
+            from_har,
+            output,
+        } => match from_har {
+            Some(har_path) => commands::init_har::run_init_from_har(&har_path, output.as_deref()),
+            None => run_init_from_curl(from_curl.as_deref(), output.as_deref()),
+        },
+        Commands::Report {
+            input,
+            output,
+            baseline,
+        } => commands::report::run_report(&input, output.as_deref(), baseline.as_deref()),
         #[cfg(feature = "object-store")]
         Commands::Index(args) => execute_index(&args),
         #[cfg(feature = "mcp")]

@@ -31,7 +31,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve release metadata
         id: meta
@@ -69,7 +69,7 @@ jobs:
             cross: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -126,7 +126,7 @@ jobs:
     needs: [plan, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -199,25 +199,38 @@ jobs:
   homebrew:
     name: Update Homebrew Tap
     needs: [plan, release]
-    if: needs.plan.outputs.dry_run != 'true' && env.HAS_TAP_TOKEN == 'true'
-    env:
-      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    if: needs.plan.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
+      - name: Check Homebrew tap token
+        id: tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping tap update."
+          fi
+
       - name: Download rendered formula
+        if: steps.tap.outputs.configured == 'true'
         uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
           path: formula
 
       - name: Checkout rkl1975/homebrew-tap
-        uses: actions/checkout@v4
+        if: steps.tap.outputs.configured == 'true'
+        uses: actions/checkout@v7
         with:
           repository: rkl1975/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
 
       - name: Update Formula/loadbench.rb and push
+        if: steps.tap.outputs.configured == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |

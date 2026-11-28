@@ -169,7 +169,7 @@ jobs:
           ls -lh dist/
 
       - name: Attest build provenance
-        if: needs.plan.outputs.dry_run != 'true'
+        if: needs.plan.outputs.dry_run != 'true' && !github.event.repository.private
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: "dist/*.tar.gz"

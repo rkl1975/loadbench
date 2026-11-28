@@ -438,7 +438,11 @@ impl ScenarioRunner {
     ) -> Result<Self, RunnerError> {
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
-            let feeder = Feeder::open(name.clone(), cfg.clone()).await?;
+            let opts = crate::feeders::FeederOptions {
+                ssrf_policy: ssrf_policy.clone(),
+                ..crate::feeders::FeederOptions::default()
+            };
+            let feeder = Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?;
             feeders.push((name.clone(), Arc::new(feeder)));
         }
         Self::new_with_feeders(

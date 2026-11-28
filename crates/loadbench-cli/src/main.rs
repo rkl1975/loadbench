@@ -8,6 +8,8 @@ use clap::{Parser, Subcommand};
 use commands::certs::{CertsArgs, execute_certs};
 #[cfg(feature = "cluster")]
 use commands::cluster::{CoordinatorArgs, WorkerArgs, execute_coordinator, execute_worker};
+#[cfg(feature = "object-store")]
+use commands::index::{IndexArgs, execute_index};
 use commands::run::{RunArgs, execute_run};
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
@@ -67,6 +69,9 @@ enum Commands {
         /// Run JSON path
         input: String,
     },
+    /// Generate a .idx sidecar index for a local or remote feeder dataset
+    #[cfg(feature = "object-store")]
+    Index(IndexArgs),
     /// Run the sandboxed MCP server (stdio or Streamable HTTP)
     #[cfg(feature = "mcp")]
     Mcp(commands::mcp::McpArgs),
@@ -200,6 +205,8 @@ fn main() -> ExitCode {
             println!("loadbench report ({input}) — pending implementation");
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "object-store")]
+        Commands::Index(args) => execute_index(&args),
         #[cfg(feature = "mcp")]
         Commands::Mcp(args) => commands::mcp::execute_mcp(&args),
         #[cfg(feature = "cluster")]

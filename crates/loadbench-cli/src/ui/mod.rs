@@ -14,13 +14,13 @@ use std::task::{Context, Poll};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor};
-use loadbench_report::RunReport;
+use loadbench_report::{ReportError, RunHistoryStore, RunReport, TrendPoint, TrendQuery};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -130,6 +130,10 @@ pub struct RunSummaryEntry {
     pub p95_ms: f64,
     pub p99_ms: f64,
     pub thresholds_passed: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub is_baseline: bool,
     pub report: RunReport,
 }
 
@@ -214,6 +218,7 @@ pub struct DashboardState {
     pub events_tx: broadcast::Sender<LiveMetricsEvent>,
     pub control_tx: broadcast::Sender<DashboardControlCommand>,
     pub redactor: Arc<Redactor>,
+    pub store: Arc<RwLock<RunHistoryStore>>,
 }
 
 impl DashboardState {
@@ -222,13 +227,22 @@ impl DashboardState {
         let (events_tx, _) = broadcast::channel(256);
         let (control_tx, _) = broadcast::channel(64);
         let csrf_token = uuid::Uuid::new_v4().to_string();
+        let redactor = Arc::new(Redactor::new());
+        let store = RunHistoryStore::open(&config.runs_dir, &redactor).unwrap_or_else(|_| {
+            RunHistoryStore::open(
+                std::env::temp_dir().join(format!("loadbench-empty-{}", uuid::Uuid::new_v4())),
+                &redactor,
+            )
+            .expect("empty fallback RunHistoryStore")
+        });
         Self {
             config: Arc::new(config),
             csrf_token: Arc::new(csrf_token),
             live_metrics: Arc::new(RwLock::new(LiveMetricsEvent::default())),
             events_tx,
             control_tx,
-            redactor: Arc::new(Redactor::new()),
+            redactor,
+            store: Arc::new(RwLock::new(store)),
         }
     }
 
@@ -411,7 +425,10 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/api/session", get(get_session))
         .route("/api/events", get(sse_events))
         .route("/api/runs", get(get_runs))
+        .route("/api/runs/{id}/tag", post(post_tag_run))
+        .route("/api/runs/{id}/pin-baseline", post(post_pin_baseline))
         .route("/api/history", get(get_history))
+        .route("/api/trends", get(get_trends))
         .route("/api/scale", post(post_scale))
         .route("/api/stop", post(post_stop))
         .layer(DashboardAuthLayer { security })
@@ -489,91 +506,177 @@ async fn sse_events(
 #[derive(Serialize)]
 struct RunsResponse {
     runs: Vec<RunSummaryEntry>,
-}
-
-#[derive(Serialize)]
-struct TrendPoint {
-    run_id: String,
-    timestamp: String,
-    rps: f64,
-    p50_ms: f64,
-    p95_ms: f64,
-    p99_ms: f64,
-    error_rate: f64,
+    pinned_baseline: Option<String>,
 }
 
 #[derive(Serialize)]
 struct HistoryResponse {
     runs: Vec<RunSummaryEntry>,
     trends: Vec<TrendPoint>,
+    pinned_baseline: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TrendQueryParams {
+    target: Option<String>,
+    tag: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TrendsResponse {
+    trends: Vec<TrendPoint>,
+    pinned_baseline: Option<String>,
+    targets: Vec<String>,
+    tags: Vec<String>,
 }
 
 async fn get_runs(State(state): State<DashboardState>) -> Json<RunsResponse> {
-    let runs = load_persisted_runs(&state.config.runs_dir, &state.redactor);
-    Json(RunsResponse { runs })
+    let mut store = state.store.write().await;
+    let _ = store.sync_dir(&state.redactor);
+    let runs = build_run_summary_entries(&store, &state.redactor);
+    let pinned_baseline = store.pinned_baseline_id().map(str::to_string);
+    Json(RunsResponse {
+        runs,
+        pinned_baseline,
+    })
 }
 
 async fn get_history(State(state): State<DashboardState>) -> Json<HistoryResponse> {
-    let runs = load_persisted_runs(&state.config.runs_dir, &state.redactor);
-    let trends = runs
-        .iter()
-        .map(|r| TrendPoint {
-            run_id: r.run_id.clone(),
-            timestamp: r.timestamp.clone(),
-            rps: r.rps,
-            p50_ms: r.p50_ms,
-            p95_ms: r.p95_ms,
-            p99_ms: r.p99_ms,
-            error_rate: r.error_rate,
-        })
-        .collect();
-    Json(HistoryResponse { runs, trends })
+    let mut store = state.store.write().await;
+    let _ = store.sync_dir(&state.redactor);
+    let runs = build_run_summary_entries(&store, &state.redactor);
+    let trends = store.query_trends(&TrendQuery::default());
+    let pinned_baseline = store.pinned_baseline_id().map(str::to_string);
+    Json(HistoryResponse {
+        runs,
+        trends,
+        pinned_baseline,
+    })
 }
 
-fn load_persisted_runs(runs_dir: &Path, redactor: &Redactor) -> Vec<RunSummaryEntry> {
-    let Ok(entries) = std::fs::read_dir(runs_dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    files.sort();
+async fn get_trends(
+    State(state): State<DashboardState>,
+    Query(params): Query<TrendQueryParams>,
+) -> Json<TrendsResponse> {
+    let mut store = state.store.write().await;
+    let _ = store.sync_dir(&state.redactor);
+    let trends = store.query_trends(&TrendQuery {
+        target: params.target,
+        tag: params.tag,
+    });
+    let pinned_baseline = store.pinned_baseline_id().map(str::to_string);
+    let targets = store.distinct_targets();
+    let tags = store.distinct_tags();
+    Json(TrendsResponse {
+        trends,
+        pinned_baseline,
+        targets,
+        tags,
+    })
+}
 
+#[derive(Deserialize)]
+struct TagRunRequest {
+    tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct TagRunResponse {
+    status: &'static str,
+    run_id: String,
+    tags: Vec<String>,
+}
+
+async fn post_tag_run(
+    State(state): State<DashboardState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<TagRunRequest>,
+) -> Response<Body> {
+    if !is_valid_csrf(&headers, &state.csrf_token) {
+        return csrf_forbidden_response();
+    }
+    let mut store = state.store.write().await;
+    let _ = store.sync_dir(&state.redactor);
+    match store.tag_run(&id, req.tags) {
+        Ok(entry) => Json(TagRunResponse {
+            status: "ok",
+            run_id: entry.run_id,
+            tags: entry.tags,
+        })
+        .into_response(),
+        Err(ReportError::RunNotFound(msg)) => {
+            json_error_response(StatusCode::NOT_FOUND, "not_found", &msg, false)
+        }
+        Err(err) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            &err.to_string(),
+            false,
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct PinBaselineResponse {
+    status: &'static str,
+    pinned_baseline: String,
+}
+
+async fn post_pin_baseline(
+    State(state): State<DashboardState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !is_valid_csrf(&headers, &state.csrf_token) {
+        return csrf_forbidden_response();
+    }
+    let mut store = state.store.write().await;
+    let _ = store.sync_dir(&state.redactor);
+    match store.pin_baseline(&id) {
+        Ok(entry) => Json(PinBaselineResponse {
+            status: "ok",
+            pinned_baseline: entry.run_id,
+        })
+        .into_response(),
+        Err(ReportError::RunNotFound(msg)) => {
+            json_error_response(StatusCode::NOT_FOUND, "not_found", &msg, false)
+        }
+        Err(err) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            &err.to_string(),
+            false,
+        ),
+    }
+}
+
+fn build_run_summary_entries(store: &RunHistoryStore, redactor: &Redactor) -> Vec<RunSummaryEntry> {
+    let pinned_id = store.pinned_baseline_id();
     let mut runs = Vec::new();
-    for path in files {
-        let Ok(report) = RunReport::from_json_file(&path) else {
+    for entry in store.list_runs() {
+        let Ok(report) = store.load_report(&entry.run_id, redactor) else {
             continue;
         };
-        let scrubbed = report.scrubbed(redactor);
-        let file = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("run.json")
-            .to_string();
-        let thresholds_passed = scrubbed.thresholds.iter().all(|t| t.passed);
         runs.push(RunSummaryEntry {
-            file,
-            run_id: scrubbed.run_id.clone(),
-            timestamp: scrubbed.timestamp.clone(),
-            target: scrubbed.target.clone(),
-            duration_secs: scrubbed.duration_secs,
-            total_requests: scrubbed.summary.http_reqs_total,
-            failed_requests: scrubbed.summary.http_req_failed,
-            error_rate: scrubbed.summary.error_rate,
-            rps: scrubbed.summary.rps,
-            p50_ms: scrubbed.summary.http_req_duration_ms.p50,
-            p95_ms: scrubbed.summary.http_req_duration_ms.p95,
-            p99_ms: scrubbed.summary.http_req_duration_ms.p99,
-            thresholds_passed,
-            report: scrubbed,
+            file: entry.file.clone(),
+            run_id: entry.run_id.clone(),
+            timestamp: entry.timestamp.clone(),
+            target: entry.target.clone(),
+            duration_secs: entry.duration_secs,
+            total_requests: entry.total_requests,
+            failed_requests: entry.failed_requests,
+            error_rate: entry.error_rate,
+            rps: entry.rps,
+            p50_ms: entry.p50_ms,
+            p95_ms: entry.p95_ms,
+            p99_ms: entry.p99_ms,
+            thresholds_passed: entry.thresholds_passed,
+            tags: entry.tags.clone(),
+            is_baseline: pinned_id == Some(entry.run_id.as_str()),
+            report,
         });
     }
-    runs.sort_by(|a, b| {
-        a.timestamp
-            .cmp(&b.timestamp)
-            .then_with(|| a.run_id.cmp(&b.run_id))
-    });
     runs
 }
 
@@ -1212,5 +1315,195 @@ mod tests {
         assert!(got_update);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn trends_tagging_pin_baseline_and_csrf_protection() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("lb_ui_store_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut r1 = sample_report("run-1", "2026-11-27T10:00:00Z", 250.0, 35.0);
+        r1.target = "https://svc-a.example.com".to_string();
+        let mut r2 = sample_report("run-2", "2026-11-27T11:00:00Z", 420.0, 28.0);
+        r2.target = "https://svc-b.example.com".to_string();
+
+        let redactor = Redactor::new();
+        {
+            let mut store = RunHistoryStore::open(&temp_dir, &redactor).unwrap();
+            store.upsert_run(&r1, &redactor).unwrap();
+            store.upsert_run(&r2, &redactor).unwrap();
+        }
+
+        let state = loopback_state(temp_dir.clone(), None);
+        let csrf = (*state.csrf_token).clone();
+        let app = build_router(state);
+
+        // 1. Missing CSRF on tag and pin-baseline -> 403
+        let no_csrf_tag = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-1/tag")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .header(header::ORIGIN, "http://127.0.0.1:9090")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tags":["smoke"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_tag.status(), StatusCode::FORBIDDEN);
+
+        let no_csrf_pin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-1/pin-baseline")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .header(header::ORIGIN, "http://127.0.0.1:9090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_pin.status(), StatusCode::FORBIDDEN);
+
+        // 2. Disallowed Origin on tag -> 403
+        let bad_origin_tag = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-1/tag")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .header(header::ORIGIN, "https://attacker.example")
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tags":["smoke"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin_tag.status(), StatusCode::FORBIDDEN);
+
+        // 3. Valid CSRF tag -> 200
+        let tag_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-1/tag")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .header(header::ORIGIN, "http://127.0.0.1:9090")
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tags":["smoke","v1"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tag_ok.status(), StatusCode::OK);
+
+        // 4. Valid CSRF pin-baseline -> 200
+        let pin_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-2/pin-baseline")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .header(header::ORIGIN, "http://127.0.0.1:9090")
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pin_ok.status(), StatusCode::OK);
+
+        // 5. Missing run -> 404
+        let missing_pin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/does-not-exist/pin-baseline")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_pin.status(), StatusCode::NOT_FOUND);
+
+        // 6. Query /api/trends filtered by tag and target
+        let trends_tag = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/trends?tag=smoke")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trends_tag.status(), StatusCode::OK);
+        let trends_tag_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(trends_tag.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(trends_tag_json["trends"].as_array().unwrap().len(), 1);
+        assert_eq!(trends_tag_json["trends"][0]["run_id"], "run-1");
+        assert_eq!(trends_tag_json["pinned_baseline"], "run-2");
+
+        let trends_target = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/trends?target=https%3A%2F%2Fsvc-b.example.com")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trends_target.status(), StatusCode::OK);
+        let trends_target_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(trends_target.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trends_target_json["trends"].as_array().unwrap().len(), 1);
+        assert_eq!(trends_target_json["trends"][0]["run_id"], "run-2");
+        assert_eq!(trends_target_json["trends"][0]["is_baseline"], true);
+
+        // 7. Reload fresh router/store from disk and verify persistence
+        let reloaded_app = build_router(loopback_state(temp_dir.clone(), None));
+        let runs_res = reloaded_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs")
+                    .header(header::HOST, "127.0.0.1:9090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(runs_res.status(), StatusCode::OK);
+        let runs_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(runs_res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(runs_json["pinned_baseline"], "run-2");
+        assert_eq!(
+            runs_json["runs"][0]["tags"],
+            serde_json::json!(["smoke", "v1"])
+        );
+        assert_eq!(runs_json["runs"][1]["is_baseline"], true);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

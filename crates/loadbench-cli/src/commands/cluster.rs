@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use clap::Args;
 use loadbench_cluster::coordinator::OnWorkerDrop;
+use loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES;
 use loadbench_cluster::grpc::{
     CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState, run_worker_session,
     spawn_coordinator_server,
@@ -47,6 +48,9 @@ pub struct CoordinatorArgs {
     /// Policy when an active worker drops (abort, continue, or rebalance)
     #[arg(long, default_value = "abort")]
     pub on_worker_drop: String,
+    /// Maximum local feeder bundle size in bytes before requiring shared/object storage (default 50 MB)
+    #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
+    pub max_bundle_bytes: u64,
 }
 
 /// Arguments for `loadbench worker`.

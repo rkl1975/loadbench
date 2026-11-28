@@ -5,6 +5,8 @@ pub mod certs;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 pub mod diff;
+pub mod init_har;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod report;
 pub mod run;

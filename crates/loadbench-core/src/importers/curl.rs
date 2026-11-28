@@ -35,7 +35,7 @@ pub struct CurlImportResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HttpMethod {
+pub(crate) enum HttpMethod {
     Get,
     Post,
     Put,
@@ -45,7 +45,7 @@ enum HttpMethod {
 }
 
 impl HttpMethod {
-    fn parse(raw: &str) -> Result<Self, CurlImportError> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, CurlImportError> {
         match raw.trim().to_ascii_uppercase().as_str() {
             "GET" => Ok(Self::Get),
             "POST" => Ok(Self::Post),
@@ -57,7 +57,7 @@ impl HttpMethod {
         }
     }
 
-    fn yaml_key(self) -> &'static str {
+    pub(crate) fn yaml_key(self) -> &'static str {
         match self {
             Self::Get => "get",
             Self::Post => "post",
@@ -430,7 +430,7 @@ fn has_header(headers: &[(String, String)], target: &str) -> bool {
         .any(|(name, _)| name.eq_ignore_ascii_case(target))
 }
 
-fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
+pub(crate) fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
     if let Some((_, existing)) = headers
         .iter_mut()
         .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
@@ -441,14 +441,18 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: Strin
     }
 }
 
-fn header_is_json(headers: &[(String, String)]) -> bool {
+pub(crate) fn header_is_json(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("Content-Type")
             && value.to_ascii_lowercase().contains("application/json")
     })
 }
 
-fn rewrite_sensitive_header(name: &str, value: &mut String, env_vars: &mut BTreeSet<String>) {
+pub(crate) fn rewrite_sensitive_header(
+    name: &str,
+    value: &mut String,
+    env_vars: &mut BTreeSet<String>,
+) {
     match name.to_ascii_lowercase().as_str() {
         "authorization" => {
             let lower = value.to_ascii_lowercase();
@@ -483,14 +487,14 @@ fn rewrite_sensitive_header(name: &str, value: &mut String, env_vars: &mut BTree
     }
 }
 
-struct ParsedUrl {
-    target: String,
-    host: String,
-    path: String,
-    query: Option<String>,
+pub(crate) struct ParsedUrl {
+    pub(crate) target: String,
+    pub(crate) host: String,
+    pub(crate) path: String,
+    pub(crate) query: Option<String>,
 }
 
-fn parse_url(raw: &str) -> Result<ParsedUrl, CurlImportError> {
+pub(crate) fn parse_url(raw: &str) -> Result<ParsedUrl, CurlImportError> {
     let without_fragment = raw.split('#').next().unwrap_or(raw).trim();
     if without_fragment.is_empty() {
         return Err(CurlImportError::MissingUrl);
@@ -554,7 +558,7 @@ fn extract_host(authority: &str) -> &str {
     host_port.split_once(':').map_or(host_port, |(h, _)| h)
 }
 
-fn build_path_and_query(
+pub(crate) fn build_path_and_query(
     path: &str,
     query: Option<&str>,
     extra_query: Option<&str>,
@@ -602,7 +606,7 @@ fn sensitive_query_env_var(param: &str) -> Option<&'static str> {
     }
 }
 
-fn yaml_quote(s: &str) -> String {
+pub(crate) fn yaml_quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s.replace('"', "\\\"")))
 }
 
@@ -657,7 +661,7 @@ fn render_yaml(
     out
 }
 
-fn write_yaml_value(out: &mut String, val: &Value, indent: usize) {
+pub(crate) fn write_yaml_value(out: &mut String, val: &Value, indent: usize) {
     let pad = " ".repeat(indent);
     match val {
         Value::Null => {

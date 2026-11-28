@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadbench-ca-pin
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: cluster-config
+data:
+  COORDINATOR_ENDPOINT: "https://loadbench-coordinator:50051"
+  # Replace with the lowercase 64-char hex SHA-256 fingerprint printed by `loadbench certs` (`ca_pin_sha256`).
+  CA_PIN_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: loadbench-join-token
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: cluster-config
+type: Opaque
+stringData:
+  # Supports either a raw secret or CA-pinned format: ca256:<64-hex-ca-sha256>:<secret>
+  JOIN_TOKEN: "ca256:0000000000000000000000000000000000000000000000000000000000000000:replace-with-random-join-secret"

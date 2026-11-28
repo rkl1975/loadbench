@@ -1,0 +1,63 @@
+# LoadBench Kubernetes & Docker Compose Deployment
+
+This directory contains Kubernetes manifests for running a distributed `loadbench` cluster (coordinator `Job` + headless `Service` + `parallelism` worker `Job`) with mandatory mTLS and CA-pinned join-token bootstrap.
+
+## Prerequisites
+
+- A `loadbench` container image built with the `cluster` feature enabled (`CARGO_FEATURES=cluster`).
+- `kubectl` configured for your target namespace.
+
+## 1. Generate mTLS Certificates & CA Pin
+
+Generate the cluster CA, coordinator cert (with the headless service DNS SANs), and worker client cert:
+
+```bash
+loadbench certs \
+  --out-dir ./certs \
+  --coordinator-san loadbench-coordinator,loadbench-coordinator.default.svc.cluster.local,localhost,127.0.0.1 \
+  --workers worker
+```
+
+Note the `ca_pin_sha256` value printed by `loadbench certs`.
+
+## 2. Create Kubernetes TLS Secrets
+
+```bash
+kubectl create secret generic loadbench-coordinator-tls \
+  --from-file=ca.crt=./certs/ca.crt \
+  --from-file=coordinator.crt=./certs/coordinator.crt \
+  --from-file=coordinator.key=./certs/coordinator.key
+
+kubectl create secret generic loadbench-worker-tls \
+  --from-file=ca.crt=./certs/ca.crt \
+  --from-file=worker.crt=./certs/worker.crt \
+  --from-file=worker.key=./certs/worker.key
+```
+
+## 3. Configure CA Pin & Join Token
+
+Update `deploy/k8s/ca-pin-configmap.yaml` with your `CA_PIN_SHA256` and a strong random secret in `JOIN_TOKEN` (`ca256:<ca_pin_sha256>:<secret>`), then apply:
+
+```bash
+kubectl apply -f deploy/k8s/ca-pin-configmap.yaml
+```
+
+## 4. Deploy Coordinator & Workers
+
+```bash
+kubectl apply -f deploy/k8s/coordinator-service.yaml
+kubectl apply -f deploy/k8s/coordinator-job.yaml
+kubectl apply -f deploy/k8s/worker-job.yaml
+```
+
+Workers discover the coordinator via the headless `loadbench-coordinator` `Service`, verify the coordinator CA against `CA_PIN_SHA256`, and authenticate over mTLS using `JOIN_TOKEN`.
+
+## Local Docker Compose Cluster
+
+To test a 1-coordinator + 2-worker mTLS cluster locally:
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build
+```
+
+To enforce a specific CA-pinned join token, pass `JOIN_TOKEN=ca256:<sha256>:<secret>` in your environment.

@@ -1,0 +1,85 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: loadbench-worker
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: worker
+spec:
+  parallelism: 2
+  completions: 2
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: loadbench
+        app.kubernetes.io/component: worker
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/rkl1975/loadbench:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - worker
+            - --connect
+            - $(COORDINATOR_ENDPOINT)
+            - --ca
+            - /etc/loadbench/tls/ca.crt
+            - --cert
+            - /etc/loadbench/tls/worker.crt
+            - --key
+            - /etc/loadbench/tls/worker.key
+            - --ca-pin
+            - $(CA_PIN_SHA256)
+            - --token
+            - $(JOIN_TOKEN)
+          env:
+            - name: COORDINATOR_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: loadbench-ca-pin
+                  key: COORDINATOR_ENDPOINT
+            - name: CA_PIN_SHA256
+              valueFrom:
+                configMapKeyRef:
+                  name: loadbench-ca-pin
+                  key: CA_PIN_SHA256
+            - name: JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: loadbench-join-token
+                  key: JOIN_TOKEN
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls-certs
+              mountPath: /etc/loadbench/tls
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: tls-certs
+          secret:
+            secretName: loadbench-worker-tls
+            defaultMode: 0440
+        - name: data
+          emptyDir: {}

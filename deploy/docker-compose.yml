@@ -1,0 +1,106 @@
+services:
+  certs-init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        CARGO_FEATURES: cluster
+    user: "65532:65532"
+    command:
+      - certs
+      - --out-dir
+      - /certs
+      - --coordinator-san
+      - coordinator,localhost,127.0.0.1
+      - --workers
+      - worker-1,worker-2
+    volumes:
+      - cluster-certs:/certs
+
+  coordinator:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        CARGO_FEATURES: cluster
+    depends_on:
+      certs-init:
+        condition: service_completed_successfully
+    user: "65532:65532"
+    command:
+      - coordinator
+      - --listen
+      - 0.0.0.0:50051
+      - --ca
+      - /certs/ca.crt
+      - --cert
+      - /certs/coordinator.crt
+      - --key
+      - /certs/coordinator.key
+      - --token
+      - ${JOIN_TOKEN:-local-dev-join-token}
+    ports:
+      - "50051:50051"
+    volumes:
+      - cluster-certs:/certs:ro
+
+  worker-1:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        CARGO_FEATURES: cluster
+    depends_on:
+      certs-init:
+        condition: service_completed_successfully
+      coordinator:
+        condition: service_started
+    user: "65532:65532"
+    command:
+      - worker
+      - --connect
+      - https://coordinator:50051
+      - --ca
+      - /certs/ca.crt
+      - --cert
+      - /certs/worker-1.crt
+      - --key
+      - /certs/worker-1.key
+      - --worker-id
+      - worker-1
+      - --token
+      - ${JOIN_TOKEN:-local-dev-join-token}
+    volumes:
+      - cluster-certs:/certs:ro
+
+  worker-2:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        CARGO_FEATURES: cluster
+    depends_on:
+      certs-init:
+        condition: service_completed_successfully
+      coordinator:
+        condition: service_started
+    user: "65532:65532"
+    command:
+      - worker
+      - --connect
+      - https://coordinator:50051
+      - --ca
+      - /certs/ca.crt
+      - --cert
+      - /certs/worker-2.crt
+      - --key
+      - /certs/worker-2.key
+      - --worker-id
+      - worker-2
+      - --token
+      - ${JOIN_TOKEN:-local-dev-join-token}
+    volumes:
+      - cluster-certs:/certs:ro
+
+volumes:
+  cluster-certs:

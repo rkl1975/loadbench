@@ -9,6 +9,7 @@ pub mod diff;
 pub mod index;
 pub mod init_har;
 pub mod init_openapi;
+pub mod init_postman;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod report;

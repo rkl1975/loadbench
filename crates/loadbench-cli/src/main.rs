@@ -59,17 +59,20 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
-    /// Scaffold a loadbench.yaml from cURL, HAR, or OpenAPI 3.x
+    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, or Postman v2.1
     Init {
         /// Generate starter config from a cURL command
-        #[arg(long, conflicts_with_all = ["from_har", "from_openapi"])]
+        #[arg(long, conflicts_with_all = ["from_har", "from_openapi", "from_postman"])]
         from_curl: Option<String>,
         /// Generate starter config from a HAR 1.2 archive file
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_openapi"])]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_openapi", "from_postman"])]
         from_har: Option<PathBuf>,
         /// Generate starter config from an OpenAPI 3.0/3.1 YAML or JSON specification
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har"])]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har", "from_postman"])]
         from_openapi: Option<PathBuf>,
+        /// Generate starter config from a Postman v2.1 collection JSON file
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har", "from_openapi"])]
+        from_postman: Option<PathBuf>,
         /// Output file path (prints to stdout when omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -196,15 +199,19 @@ fn main() -> ExitCode {
             from_curl,
             from_har,
             from_openapi,
+            from_postman,
             output,
-        } => match (from_har, from_openapi) {
-            (Some(har_path), _) => {
+        } => match (from_har, from_openapi, from_postman) {
+            (Some(har_path), _, _) => {
                 commands::init_har::run_init_from_har(&har_path, output.as_deref())
             }
-            (_, Some(openapi_path)) => {
+            (_, Some(openapi_path), _) => {
                 commands::init_openapi::run_init_from_openapi(&openapi_path, output.as_deref())
             }
-            (None, None) => run_init_from_curl(from_curl.as_deref(), output.as_deref()),
+            (_, _, Some(postman_path)) => {
+                commands::init_postman::run_init_from_postman(&postman_path, output.as_deref())
+            }
+            (None, None, None) => run_init_from_curl(from_curl.as_deref(), output.as_deref()),
         },
         Commands::Report {
             input,

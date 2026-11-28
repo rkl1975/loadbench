@@ -1,0 +1,10 @@
+allow_hosts:
+  - "staging.example.com"
+  - "*.staging.internal"
+max_rps: 200
+max_in_flight: 100
+cidrs:
+  allow_loopback: false
+  allow_private_cidrs: false
+  allow_metadata: false
+  allow_proxy_env: false

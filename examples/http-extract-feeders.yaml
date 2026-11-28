@@ -1,0 +1,70 @@
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+
+auth:
+  refresh_interval: "10m"
+  step:
+    name: "login"
+    post: "/oauth/token"
+    json:
+      client_id: "${CLIENT_ID}"
+      client_secret: "${CLIENT_SECRET}"
+    extract:
+      auth_token:
+        path: "$.access_token"
+        secret: true
+
+setup:
+  - name: "seed_check"
+    get: "/api/v1/status"
+    checks:
+      - status: 200
+
+teardown:
+  - name: "cleanup"
+    delete: "/api/v1/sessions/current"
+
+feeders:
+  users:
+    path: "./users.csv"
+    mode: "unique"
+    on_exhausted: "wrap"
+    sensitive_columns:
+      - "api_key"
+
+phases:
+  - name: "load"
+    executor: "constant-arrival-rate"
+    rate: 25
+    duration: "30s"
+    max_in_flight: 50
+
+scenarios:
+  - name: "authenticated_flow"
+    weight: 100
+    on_extract_failure: "abort_iteration"
+    steps:
+      - name: "create_order"
+        post: "/api/v1/orders"
+        headers:
+          Authorization: "Bearer ${auth_token}"
+          X-Api-Key: "${users.api_key}"
+        json:
+          user_id: "${users.user_id}"
+        extract:
+          order_id:
+            path: "$.id"
+        think_time: "uniform(100ms, 500ms)"
+        checks:
+          - status: 201
+      - name: "get_order"
+        get: "/api/v1/orders/${order_id}"
+        headers:
+          Authorization: "Bearer ${auth_token}"
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 400ms"
+  - "http_req_failed < 0.02"

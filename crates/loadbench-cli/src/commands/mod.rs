@@ -14,3 +14,4 @@ pub mod init_postman;
 pub mod mcp;
 pub mod report;
 pub mod run;
+pub mod schedule;

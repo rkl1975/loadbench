@@ -6,6 +6,8 @@
 - **Related Issues / PRs:** #5 (F2), #13 (F4), #35 (S2.4)
 - **Affected Subsystems:** `loadbench-core` (scheduler, metrics, feeders), `loadbench-report`
 
+> **v0.3.0 Implementation Note:** In `v0.3.0`, execution scheduling is implemented directly via `ScenarioRunner` / `PhaseSchedule` (`crates/loadbench-core/src/engine/runner.rs`, `pacer.rs`) rather than a named `Executor` trait.
+
 ---
 
 ## 1. Context and Problem Statement

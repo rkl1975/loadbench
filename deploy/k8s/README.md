@@ -4,7 +4,7 @@ This directory contains Kubernetes manifests for running a distributed `loadbenc
 
 ## Prerequisites
 
-- A `loadbench` container image built with the `cluster` feature enabled (`CARGO_FEATURES=cluster`).
+- A `loadbench` container image built with the `cluster` feature enabled (`ghcr.io/rkl1975/loadbench:latest` is built with `CARGO_FEATURES=all`, which already includes `cluster`; custom builds need at least `CARGO_FEATURES=cluster`).
 - `kubectl` configured for your target namespace.
 
 ## 1. Generate mTLS Certificates & CA Pin
@@ -36,7 +36,7 @@ kubectl create secret generic loadbench-worker-tls \
 
 ## 3. Configure CA Pin & Join Token
 
-Update `deploy/k8s/ca-pin-configmap.yaml` with your `CA_PIN_SHA256` and a strong random secret in `JOIN_TOKEN` (`ca256:<ca_pin_sha256>:<secret>`), then apply:
+Update `deploy/k8s/ca-pin-configmap.yaml` (which defines both the `loadbench-ca-pin` `ConfigMap` for `COORDINATOR_ENDPOINT`/`CA_PIN_SHA256` and the `loadbench-join-token` `Secret` for `JOIN_TOKEN` as `ca256:<ca_pin_sha256>:<secret>`), then apply:
 
 ```bash
 kubectl apply -f deploy/k8s/ca-pin-configmap.yaml

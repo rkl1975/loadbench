@@ -1,0 +1,248 @@
+name: Release to Stage
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage_tag:
+        description: "Optional stage release tag (defaults to stage-<shortsha>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan Stage Build
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      stage_tag: ${{ steps.meta.outputs.stage_tag }}
+    steps:
+      - name: Resolve stage metadata
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="${{ inputs.stage_tag }}"
+          if [ -z "${TAG}" ]; then
+            TAG="stage-${SHORT_SHA}"
+          fi
+          echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "stage_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Stage Binary (${{ matrix.target }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            arch: amd64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            arch: arm64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            arch: darwin-amd64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            arch: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stage-${{ matrix.target }}
+
+      - name: Install Linux musl cross-compilation tools
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+          fi
+
+      - name: Build release binary (--all-features)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --all-features --bin loadbench --target ${{ matrix.target }}
+
+      - name: Package stage archive and checksum
+        env:
+          STAGE_TAG: ${{ needs.plan.outputs.stage_tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE_DIR="loadbench-${STAGE_TAG}-${TARGET}"
+          ARCHIVE="${STAGE_DIR}.tar.gz"
+          mkdir -p "${STAGE_DIR}" dist
+          cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
+          cp LICENSE README.md "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/loadbench"
+          tar -czf "${ARCHIVE}" "${STAGE_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi
+          mv "${ARCHIVE}" "${ARCHIVE}.sha256" dist/
+
+      - name: Upload stage archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-dist-${{ matrix.target }}
+          path: dist/*
+
+      - name: Upload Linux binary for container packaging
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-bin-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/loadbench
+
+  package_container:
+    name: Package & Scan Stage Container (GHCR)
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+      image_digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download pre-built Linux musl binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stage-bin-*
+          path: stage-bins-raw
+
+      - name: Arrange binaries for multi-arch Dockerfile.package
+        run: |
+          mkdir -p stage-bins/amd64 stage-bins/arm64
+          cp stage-bins-raw/stage-bin-amd64/loadbench stage-bins/amd64/loadbench
+          cp stage-bins-raw/stage-bin-arm64/loadbench stage-bins/arm64/loadbench
+          chmod +x stage-bins/amd64/loadbench stage-bins/arm64/loadbench
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build single-arch stage image for smoke & Trivy scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.package
+          platforms: linux/amd64
+          load: true
+          tags: loadbench:stage-scan
+
+      - name: Smoke test stage Docker image
+        run: docker run --rm loadbench:stage-scan --help
+
+      - name: Scan stage image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "loadbench:stage-scan"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+
+      - name: Resolve image metadata
+        id: meta
+        env:
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+        run: |
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          echo "image_ref=ghcr.io/${OWNER}/loadbench" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push multi-arch stage container image (amd64 + arm64)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.package
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.sha_tag }}
+            ${{ steps.meta.outputs.image_ref }}:stage
+
+  publish_stage:
+    name: Publish Stage Pre-Release & Manifest
+    needs: [plan, build, package_container]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download stage archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stage-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare stage checksums, schema, and stage-manifest.json
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          STAGE_TAG: ${{ needs.plan.outputs.stage_tag }}
+          IMAGE_REF: ${{ needs.package_container.outputs.image_ref }}
+          IMAGE_DIGEST: ${{ needs.package_container.outputs.image_digest }}
+        run: |
+          (cd dist && cat *.sha256 > SHA256SUMS.txt)
+          cp install.sh dist/install.sh
+          chmod +x dist/install.sh
+          cp schemas/loadbench-spec.v1.json dist/v1.json
+          cp schemas/loadbench-spec.v1.json dist/loadbench-spec.v1.json
+
+          cat <<EOF > dist/stage-manifest.json
+          {
+            "sha": "${SHA}",
+            "short_sha": "${SHORT_SHA}",
+            "stage_tag": "${STAGE_TAG}",
+            "image_ref": "${IMAGE_REF}",
+            "image_digest": "${IMAGE_DIGEST}"
+          }
+          EOF
+          ls -lh dist/
+
+      - name: Create Stage GitHub Pre-Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.stage_tag }}
+          target_commitish: ${{ needs.plan.outputs.sha }}
+          name: "loadbench ${{ needs.plan.outputs.stage_tag }} (Stage)"
+          prerelease: true
+          make_latest: "false"
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/SHA256SUMS.txt
+            dist/install.sh
+            dist/v1.json
+            dist/loadbench-spec.v1.json
+            dist/stage-manifest.json

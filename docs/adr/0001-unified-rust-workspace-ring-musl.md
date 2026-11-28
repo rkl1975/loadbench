@@ -6,6 +6,8 @@
 - **Related Issues / PRs:** #1 (F1), #27 (F7), #34 (S0.1)
 - **Affected Subsystems:** `Cargo.toml`, `loadbench-core`, `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`, `loadbench-report`, `schemas/`
 
+> **v0.3.0 Implementation Note:** `v0.3.0` added a 9th Cargo feature flag, `http3` (`crates/loadbench-cli/Cargo.toml`, `crates/loadbench-core/Cargo.toml`), alongside the 8 `v0.2` features listed in this historical ADR.
+
 ---
 
 ## 1. Context and Problem Statement

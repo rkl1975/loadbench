@@ -8,7 +8,7 @@
 
 | Crate | Path | Responsibilities |
 | :--- | :--- | :--- |
-| **`loadbench-core`** | [`crates/loadbench-core/`](../crates/loadbench-core/) | YAML 1.2 + v1 JSON Schema (`saphyr`, `jsonschema`), env coercion, importers (`curl`, `har`, `openapi`, `postman`, `graphql`), monotonic open/closed pacer, VU slot pool, `ScenarioRunner`, `hyper` pool & redirects, safety policy, canonical SSRF, `Redactor`, pre-flight, feeders + `object_store`, thresholds & `abort_on`, cron `schedule`, `protocols` (gRPC/WS/SSE/`http3`), `telemetry`, `rhai` scripting, benchmark runner |
+| **`loadbench-core`** | [`crates/loadbench-core/`](../crates/loadbench-core/) | YAML 1.2 + v1 JSON Schema (`saphyr`, `jsonschema`), env coercion, importers (`curl`, `har`, `openapi`, `postman`, `graphql`), monotonic open/closed pacer, VU slot pool, `ScenarioRunner`, `hyper` pool & redirects, safety policy, canonical SSRF, `Redactor`, pre-flight, feeders + `object_store`, thresholds & `abort_on`, cron `schedule`, `protocols` (gRPC/WS/SSE), `http3`, `telemetry`, `rhai` scripting, benchmark runner |
 | **`loadbench-report`** | [`crates/loadbench-report/`](../crates/loadbench-report/) | Versioned `RunReport` JSON (`1.0`), NDJSON time-series, JUnit XML, Markdown diff, zero-CDN offline HTML reports, `diff_reports` (`min_samples`, bootstrap CI, env fingerprint, health warnings), pure-Rust `RunHistoryStore` |
 | **`loadbench-mcp`** | [`crates/loadbench-mcp/`](../crates/loadbench-mcp/) | Feature `mcp`: `rmcp` stdio & `axum` Streamable HTTP, bearer/mTLS auth, `Host`/`Origin` validation, `cap-std` workspace jail, `--env-allow`, async `RunRegistry` & 7 tools |
 | **`loadbench-cluster`** | [`crates/loadbench-cluster/`](../crates/loadbench-cluster/) | Feature `cluster`: `protox` + `tonic-build` gRPC (`tls-ring` mTLS), CA-pinned join tokens, 3x dead-man lease, RTT start sync, `N/W` sharding, `(worker_id, bucket_seq)` lossless `hdrhistogram` merging, `SecretSet`, chunked bundles, `UniqueBatchLeaser` |
@@ -23,7 +23,7 @@
   - Automatically recommends sharded pacers above `5,000` iter/sec and tracks open-loop VU slots (`VuSlotPool`) cleanly without unbounded task spawning (`dropped_iterations` counted explicitly).
 - **Coordinated Omission Separation:** Records both upstream **service latency** (`http_req_service_duration`) and **CO-corrected iteration latency** (`iteration_co_duration`, measuring from scheduled `t_arrival` across multi-step scenarios while excluding `think_time` from service duration).
 - **Lazy Sharded Metrics ([`metrics/histogram.rs`](../crates/loadbench-core/src/metrics/histogram.rs)):**
-  - Workers record microsecond samples into wait-free thread/task-local `Histogram<u32>` shards and flush deltas across a bounded channel to a `Histogram<u64>` aggregator (preventing integer overflow past `u32::MAX` samples and clamping out-of-range spikes via `histogram_overflow_count`).
+  - Workers record microsecond samples into wait-free thread/task-local `Histogram<u32>` shards and flush deltas across a bounded channel to a `Histogram<u64>` aggregator (preventing integer overflow past `u32::MAX` samples and clamping out-of-range spikes via `overflow_count` in `metrics/histogram.rs`, exposed as `histogram_overflow_count` in `RunReport`—currently populated as `0` in `commands/run.rs`—and `histogram_overflow_total` in `TelemetrySnapshot`).
 
 ---
 
@@ -65,8 +65,10 @@ Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/ben
 
 Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0008`). Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
 
-### Release Process ([`.github/workflows/release.yml`](../.github/workflows/release.yml))
+### Release Process ([`.github/workflows/stage.yml`](../.github/workflows/stage.yml) & [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 
-1. Bump `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml), run `cargo check --workspace --all-features`, and run `RUST_TEST_THREADS=1 just verify`.
-2. Commit and push an annotated tag `vX.Y.Z` (`git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin main vX.Y.Z`).
-3. GitHub Actions automatically builds `x86_64`/`aarch64` Linux `musl` & macOS archives, generates `SHA256SUMS.txt` + `install.sh` + `v1.json` + `loadbench-spec.v1.json` + `loadbench.rb`, publishes the GitHub Release, pushes multi-arch `ghcr.io/rkl1975/loadbench:vX.Y.Z` + `:latest` container images, and updates `rkl1975/homebrew-tap` (when `HOMEBREW_TAP_TOKEN` secret is set).
+`loadbench` uses a **build-once Stage → zero-rebuild Prod promotion** pipeline so production gets the exact binaries and container digest tested in Stage (and release builds only run when explicitly triggered):
+
+1. Bump `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml), run `cargo check --workspace --all-features`, run `RUST_TEST_THREADS=1 just verify`, and push `main`.
+2. **Release to Stage (`workflow_dispatch`):** Run `gh workflow run stage.yml --ref main` (or trigger **Release to Stage** in GitHub Actions). This builds all 4 targets (`x86_64`/`aarch64` Linux `musl` & macOS) once, packages the Linux `musl` binaries via [`Dockerfile.package`](../Dockerfile.package) (zero QEMU Rust compilation), scans with Trivy, pushes `ghcr.io/rkl1975/loadbench:stage` & `:sha-<shortsha>`, and publishes a `stage-<shortsha>` GitHub pre-release with `stage-manifest.json`.
+3. **Promote Stage to Prod (`workflow_dispatch`):** Run `gh workflow run release.yml --ref main -f stage_tag=stage-<shortsha> -f version=vX.Y.Z` to promote the verified Stage binaries, schema, Homebrew formula, and exact GHCR image digest (`:vX.Y.Z` + `:latest`) with zero recompilation.

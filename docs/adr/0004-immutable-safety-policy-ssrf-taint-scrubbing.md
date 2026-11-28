@@ -6,6 +6,8 @@
 - **Related Issues / PRs:** #9 (F3), #12 (S3.3), #14 (S4.1)
 - **Affected Subsystems:** `loadbench-core` (safety policy, SSRF/CIDR validator, secret taint scrubber), `loadbench-cli`, `loadbench-report`, `loadbench-cluster`
 
+> **v0.3.0 Implementation Note:** In the `v0.3.0` CLI, `--allow-loopback` and `--allow-private-cidrs` are boolean flags, while `allow_loopback_ports`, `allow_metadata`, and `allow_proxy_env` are configured via `--policy` YAML (`CidrPermissions` in `crates/loadbench-core/src/safety/policy.rs`).
+
 ---
 
 ## 1. Context and Problem Statement

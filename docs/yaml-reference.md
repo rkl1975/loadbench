@@ -30,23 +30,23 @@ thresholds: ...                       # Optional SLO & baseline regression expre
 
 ### `${ENV_VAR}` Resolution & Coercion
 
-- Placeholders must match `^\$\{[A-Z_][A-Z0-9_]*\}$` for schema-typed `${ENV}` fields (durations, ints, numbers, booleans), and any `${VAR}` inside strings (`target`, `url`, `headers`, `body`, `json`).
+- Placeholders must match `[A-Z_][A-Z0-9_]*` (`^\$\{[A-Z_][A-Z0-9_]*\}$` for schema-typed whole-scalar `${ENV}` fields such as durations, ints, numbers, and booleans, and `${VAR}` inside strings such as `target`, `feeders.*.path`, step method paths `get`/`post`/`put`/`patch`/`delete`/`head`, `headers`, `body`, `json`, and `thresholds`; invalid/lowercase `${var}` is left literal).
 - **Pre-resolution schema check:** `"rate": "${RATE}"` passes schema validation even when `RATE` is unset if `--allow-unresolved-env` is passed to `loadbench validate`.
 - **Scalar type coercion:** When `rate: "${RATE}"` resolves at load time, `loadbench` parses `"50"` as integer `50` (not string `"50"`) and validates the resolved value. Error messages **never echo resolved secret values**.
 
 ### Built-In Ephemeral Generators & Feeder References
 
-Inside step URLs, headers, JSON bodies, and raw bodies:
+Load-time environment variables use `${ENV_VAR}`, while **runtime** templates inside step paths (`get`, `post`, `put`, `patch`, `delete`, `head`), `headers`, `json`, and `body` use `{{...}}` syntax:
 
 | Expression | Output | Notes |
 | :--- | :--- | :--- |
-| `${RANDOM_UUID}` | Version 4 UUID | Generated per step execution |
-| `${RANDOM_INT(min, max)}` | Integer in `[min, max]` | Signed 64-bit bounds |
-| `${RANDOM_STRING(len)}` | Alphanumeric string of length `len` | Upper/lower/digits |
-| `${NOW_UNIX}` | Current Unix epoch seconds | UTC |
-| `${FAKE_EMAIL}` / `${FAKE_NAME}` | Deterministic/random realistic value | Via `fake` crate |
-| `${extract_name}` | Extracted variable from previous step or `auth` | Scoped per iteration or global `ArcSwap` for `auth` |
-| `${feeder_name.column}` | Column value from a named feeder row | Auto-tainted if column is listed in `sensitive_columns` |
+| `{{uuid()}}` | Version 4 UUID | Generated per step execution |
+| `{{int(min, max)}}` | Uniform random integer in `[min, max]` inclusive | Signed 64-bit bounds (`min <= max`) |
+| `{{timestamp()}}` | Current Unix epoch seconds | UTC |
+| `{{email()}}` | Random email address | `SafeEmail` via `fake` crate |
+| `{{choice(["a", "b"])}}` | Uniform random item from list | Supports single/double-quoted or unquoted items |
+| `{{extract_name}}` | Extracted variable from previous step, `setup`, or `auth` | Scoped per iteration or global `ArcSwap` (`setup`/`auth`) |
+| `{{feeder_name.column}}` | Column value from a named feeder row | Auto-tainted if column is listed in `sensitive_columns` |
 
 ---
 
@@ -103,7 +103,7 @@ teardown:
 
 - `setup` executes sequentially before traffic phases begin.
 - `teardown` runs best-effort bounded by `timeouts.graceful_stop` on normal completion, threshold failure, `abort_on` trip, or **first `SIGINT`**. A **second `SIGINT`** forces immediate hard-stop.
-- Extracted values with `secret: true` (or inside `auth.step.extract`) are added to [`Redactor`](../crates/loadbench-core/src/safety/taint.rs) via `EphemeralTaintGuard`.
+- `setup` and `auth` extractions register secrets globally in [`Redactor`](../crates/loadbench-core/src/safety/taint.rs) (`add_global_secret`), whereas per-iteration `scenarios` step extracts and `feeders.*.sensitive_columns` register secrets via `EphemeralTaintGuard`, whenever `secret: true` or the variable name matches `token|jwt|secret|password|key|cookie` (minimum length `6` characters).
 
 ---
 
@@ -121,14 +121,15 @@ feeders:
       - "api_key"
 ```
 
-| Field | Options | Behavior |
+| Field | Options / Default | Behavior |
 | :--- | :--- | :--- |
-| `mode` | `shared` | Round-robin single cursor across all VUs |
+| `path` | *(required)* | Local `.csv`/`.jsonl`/`.ndjson` path or remote HTTP/object-store URI |
+| `mode` | `shared` *(default)* | Round-robin single cursor across all VUs |
 | | `unique` | Guarantees each row is delivered at most once across VUs (or leased batches in cluster mode) |
 | | `per_vu` | Partitions rows deterministically per VU slot (`global_vu_offset` in cluster mode) |
 | | `random` / `zipf` | Non-sequential indexed access (supports `.idx` byte-offset sidecars via `loadbench index`) |
-| `on_exhausted` | `wrap`, `stop`, `error` | Wrap to row 0, cleanly stop phase early, or fail the run with exit code `1` |
-| `sensitive_columns` | List of column names | Values read from these columns are scrubbed from logs, error rings, HTML/JSON reports, and traces |
+| `on_exhausted` | `stop` *(default)*, `wrap`, `error` | Cleanly stop phase early (`stop`), wrap to row 0 (`wrap`), or fail the run with exit code `1` (`error`) |
+| `sensitive_columns` | `[]` *(default)* | List of column names whose values are scrubbed from logs, error rings, HTML/JSON reports, and traces |
 
 ---
 
@@ -138,13 +139,13 @@ Each phase requires `name`, `executor`, and `duration` (`^[0-9]+(ms|s|m|h)$` or 
 
 | Executor | Model | Required / Relevant Parameters |
 | :--- | :--- | :--- |
-| `constant-arrival-rate` | **Open-loop** | `rate` (iter/sec), `duration`, optional `max_in_flight` |
-| `ramping-arrival-rate` | **Open-loop** | `start_rate`, `end_rate`, `duration`, optional `max_in_flight` |
+| `constant-arrival-rate` | **Open-loop** | `rate` (iter/sec), `duration`, optional `max_in_flight` (defaults to `max(rate, 64)`) |
+| `ramping-arrival-rate` | **Open-loop** | `start_rate`, `end_rate`, `duration`, optional `max_in_flight` (defaults to `max(max(start_rate, end_rate), 64)`) |
 | `constant-vus` | **Closed-loop** | `vus`, `duration` |
 | `ramping-vus` | **Closed-loop** | `start_vus` (supports `0`), `end_vus`, `duration` |
 
 Optional per-phase flag:
-- `record_metrics: false` — useful for warmup phases; dispatch-time phase stamping excludes warmup requests from steady-state histograms even if in-flight warmup responses finish late.
+- `record_metrics: true` *(default)* — set `record_metrics: false` for warmup phases; dispatch-time phase stamping excludes warmup requests from steady-state histograms even if in-flight warmup responses finish late.
 
 ---
 
@@ -163,7 +164,7 @@ scenarios:
       - name: "create_cart"
         post: "/api/v1/carts"
         headers:
-          Authorization: "Bearer ${auth_token}"
+          Authorization: "Bearer {{auth_token}}"
         json:
           sku: "SKU-42"
         extract:
@@ -178,15 +179,16 @@ scenarios:
             min_len: 1
             min_matches: 1
       - name: "get_cart"
-        get: "/api/v1/carts/${cart_id}"
+        get: "/api/v1/carts/{{cart_id}}"
         checks:
           - status: 200
 ```
 
+- **Scenario defaults:** `weight` defaults to `1` (if omitted; all-`0` weights fall back to equal selection); `on_extract_failure` defaults to `"abort_iteration"`.
 - **Step HTTP methods:** Exactly one of `get`, `post`, `put`, `patch`, `delete`, `head` giving the path or URL.
-- **`think_time` formats:** `"250ms"`, `"uniform(100ms, 500ms)"`, `"normal(200ms, 40ms)"`, `"exponential(300ms)"`. Think time is excluded from service-time metrics (`http_req_service_duration`).
-- **RFC 9535 JSONPath checks:** Supports `status`, `jsonpath`, `min_len`, `max_len`, `min_matches`, `max_matches`.
-- **Retries (`retry_on`):** Full jitter backoff respects `Retry-After` headers capped at timeout bounds. Attempts count in `http_reqs_total` & `retries_total`; `http_req_failed` only increments if the final attempt fails.
+- **`think_time` formats:** `"250ms"`, `"uniform(100ms, 500ms)"`, `"normal(200ms, 40ms)"`, `"exponential(300ms)"` (or alias `"exp(300ms)"`). Think time is excluded from service-time metrics (`http_req_service_duration`).
+- **RFC 9535 JSONPath checks:** Supports `status` (integer `100..=599`; note `check.status` does not accept `${ENV}` in the v1 schema), `jsonpath`, `min_len`, `max_len`, `min_matches`, `max_matches`.
+- **Retries (`retry_on`):** `max_retries` defaults to `0`, `backoff` defaults to `"exponential"`. Base backoff is `100ms` and `DEFAULT_MAX_BACKOFF` is `2s`: `exponential` uses full jitter capped at `2s`, `fixed` sleeps `100ms` without jitter, and integer-second `Retry-After` headers are capped at `2s`. Only matching HTTP `statuses` are retried (transport errors are not retried). Attempts count in `http_reqs_total` & `retries_total`; `http_req_failed` and `abort_on` only evaluate the final attempt.
 
 ---
 
@@ -204,4 +206,8 @@ Grammar: `<metric>{<tag_filter>} <op> <value>` (operators `<`, `<=`, `>`, `>=`, 
 | `policy_throttled_total` | `policy_throttled_total == 0` | Requests shed by `safety.max_rps` / `--policy` |
 | `baseline_diff` | `baseline_diff{metric:http_req_duration,quantile:p95} < +15%` | Percentage delta against `--baseline` (`min_samples: 100` by default) |
 
-Tag filters also accept `scenario:<name>` and `step:<name>` (for example `http_req_duration{scenario:checkout,quantile:p95} < 300ms`).
+Supported tag filters per metric:
+- `http_req_duration`, `http_req_service_duration`, `iteration_co_duration`: `quantile` (default `p95`) and `scenario:<name>` (for example `http_req_duration{scenario:checkout,quantile:p95} < 300ms`; `step:<name>` is not supported).
+- `http_req_failed`: `scenario:<name>`.
+- `baseline_diff`: `metric:<name>` and `quantile:<name>`.
+- `dropped_iterations`, `policy_throttled_total`: no tags allowed.

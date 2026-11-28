@@ -2,13 +2,15 @@
 
 Beyond core **HTTP/1.1 & HTTP/2**, `loadbench` provides zero-C-dependency **HTTP/3 (QUIC)**, **Dynamic gRPC**, **WebSockets**, **General SSE**, and **sandboxed `rhai` scripting**. Every protocol connector routes all DNS resolution, IP canonicalization, CIDR filtering, and `max_rps` throttling through `loadbench-core`'s immutable safety pipeline.
 
+> **v0.3.0 Scope Note:** In `v0.3.0`, HTTP/3 (`--features http3`), Dynamic gRPC / WebSockets / SSE (`--features protocols`), and `rhai` scripting (`--features scripting`) are implemented as **Rust library APIs in `loadbench-core`**. Declarative `loadbench.yaml` v1 specs and `loadbench run` currently support `kind: "http"` only (no `rhai` hook keys in v1 YAML yet).
+
 ---
 
 ## 1. HTTP/1.1 & HTTP/2 Core Transport (`hyper` 1.x + `rustls`/`ring`)
 
 The default engine builds explicit HTTP/1.1 and HTTP/2 client pools over `hyper` 1.x + `tokio-rustls` pinned exclusively to `ring` (`install_rustls_ring_provider()`):
 
-- **Pool modes:** `PoolMode::PerVu` (isolated connections per VU slot for realistic connection scaling) or shared pooling.
+- **Pool modes:** `PoolMode::PerVu` (isolated connections per VU slot for realistic connection scaling) or `PoolMode::Pooled { h2_connections_per_host }` (shared connection pool).
 - **Explicit handshake timings:** Separates DNS lookup, TCP connect, and TLS handshake durations from upstream HTTP service latency (`http_req_service_duration`).
 - **Per-VU cookies:** Uses `cookie_store` isolated per VU slot across multi-step scenarios.
 - **SSRF-pinned redirects:** Rejects disallowed redirect hops (`127.0.0.1`, `169.254.169.254`, private CIDRs without opt-in) **before** opening a socket, and pins the resolved IP for each hop.
@@ -70,10 +72,10 @@ Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/lo
 - **Strict Sandbox:**
   - **Zero filesystem access** (`std::fs` / file modules disabled).
   - **Zero network access** and zero `eval` module.
-  - **Execution budget:** `set_max_operations` terminates runaway infinite loops immediately without starving Tokio worker threads.
+  - **Execution & structural limits (`RhaiHookConfig` defaults):** `set_max_operations` (`10_000` ops) terminates runaway infinite loops immediately without starving Tokio worker threads, alongside `max_call_levels: 16`, `max_expr_depth: 32`, `max_function_expr_depth: 32`, `max_string_size: 65_536` (`64 KiB`), `max_array_size: 1024`, and `max_map_size: 1024` (with `print`/`debug` silenced).
 - **Built-In Request/Response Helpers:**
-  - `before_request`: Read/mutate headers, URLs, and compute **HMAC-SHA256** signatures (`hmac_sha256_hex` / base64) using `ring`.
-  - `after_response`: Inspect status/body snippets and return dynamic branching decisions.
-- **MCP Mode Safety:** `rhai` hooks are **disabled by default** when running via `loadbench mcp` unless explicitly enabled with `--allow-rhai`.
+  - `before_request`: Read/mutate `method`, `path`, `headers`, `body`, and `vars`, and compute pure-Rust `ring` digests/signatures (`hmac_sha256_hex`, `hmac_sha256_base64`, `sha256_hex`, `base64_encode`).
+  - `after_response`: Inspect `status`/`body`/`headers`/`vars` and return dynamic `BranchAction` decisions via `skip()`, `jump_to(step)`, `abort(reason)`, or string/map directives.
+- **MCP Mode Safety:** `rhai` hooks are **disabled by default** when running via `loadbench mcp` unless explicitly enabled with `--allow-rhai` (which lifts the MCP sandbox preflight check for forward-looking hook keys `rhai`, `hooks`, `before_request`, `after_response`; v1 YAML specs still restrict `kind` to `"http"`).
 
 > See [`crates/loadbench-core/tests/`](../crates/loadbench-core/tests/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete end-to-end Rust test examples of each protocol.

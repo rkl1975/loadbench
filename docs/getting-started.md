@@ -11,7 +11,7 @@ This guide covers installing `loadbench`, choosing between slim and full builds,
 Installs the latest release archive, verifies its SHA-256 checksum, and places the binary on your `PATH`:
 
 ```bash
-curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
 ```
 
 Install a specific version or custom directory:
@@ -28,7 +28,7 @@ brew tap rkl1975/tap https://github.com/rkl1975/homebrew-tap.git
 brew install loadbench
 ```
 
-> **Note:** On macOS/Linux, release tarballs built from tagged releases ship the static core binary by default; see [Build from Source](#build-from-source-cargo-feature-flags) or [Docker / GHCR](#docker--ghcr-multi-arch-distroless) when you need optional v0.2/v0.3 feature-gated commands such as `mcp`, `ui`, `certs`, or `http3`.
+> **Note:** Official release tarballs (used by `install.sh` and Homebrew) and GHCR Docker images ship with `--all-features` enabled (`mcp`, `cluster`, `ui`, `http3`, etc.). Building from source with `cargo build --release -p loadbench-cli` (without `--all-features`) produces the slim core binary; see [Build from Source](#build-from-source-cargo-feature-flags) to customize feature flags.
 
 ### Docker / GHCR (Multi-Arch Distroless)
 
@@ -40,7 +40,7 @@ docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:latest --help
 
 ### Build from Source (Cargo Feature Flags)
 
-Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ libraries are needed (`rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
+Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ system libraries (such as OpenSSL, zlib, or `protoc`) are needed (a standard C compiler is only required for `ring`'s bundled C/asm; `rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
 
 ```bash
 # Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)
@@ -147,7 +147,7 @@ loadbench diff \
 | `0` | Pass — run completed and all thresholds / baseline diffs passed |
 | `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
 | `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
-| `3` | Configuration / Input / Policy error — invalid YAML, JSON Schema violation, missing `${ENV}`, invalid `--policy`, or `--strict-preflight` failure |
+| `3` | Configuration / Input / Policy error — invalid YAML, JSON Schema violation, missing `${ENV}`, invalid `--policy`, SSRF/policy rejection, or invalid CLI arguments |
 | `4` | Runtime / Cluster error — internal execution or distributed transport failure |
 
 ---

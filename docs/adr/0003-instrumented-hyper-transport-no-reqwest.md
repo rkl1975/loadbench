@@ -6,6 +6,8 @@
 - **Related Issues / PRs:** #5 (F2)
 - **Affected Subsystems:** `loadbench-core` (HTTP transport, DNS, TLS, connection pooling), `loadbench-cluster` (`object_store` `*-base` integration)
 
+> **v0.3.0 Implementation Note:** In `v0.3.0`, remote object-store Range GETs are implemented in pure-Rust `HttpRangeStore` (`crates/loadbench-core/src/feeders/object_store.rs`, without `object_store` `*-base` crates); `TransportConfig` exposes `local_ips` (`crates/loadbench-core/src/transport/pool.rs`) and `DnsResolver` exposes `DnsMode` in `loadbench-core` (not CLI/YAML options); and no named `HttpTransport` trait is defined.
+
 ---
 
 ## 1. Context and Problem Statement

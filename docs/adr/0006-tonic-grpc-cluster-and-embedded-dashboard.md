@@ -6,6 +6,8 @@
 - **Related Issues / PRs:** #23 (F6), #27 (F7), #32 (S7.5), #36 (S6.4)
 - **Affected Subsystems:** `loadbench-cluster`, `loadbench-cli`, `loadbench-report`, `loadbench-core`
 
+> **v0.3.0 Implementation Note:** In `v0.3.0`, the primary cluster plaintext flag is `--allow-insecure-http` (with `--insecure-plaintext` kept as a clap alias); remote dataset Range GETs use pure-Rust `HttpRangeStore` in `loadbench-core/src/feeders/object_store.rs` (no `object_store` `*-base` crates); and `loadbench ui` defaults to `$HOME/.loadbench/runs` (falling back to `.loadbench/runs` when `HOME` is unset, override via `--runs-dir`).
+
 ---
 
 ## 1. Context and Problem Statement

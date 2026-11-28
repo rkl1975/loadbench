@@ -69,6 +69,8 @@ loadbench worker \
   --worker-id worker-1
 ```
 
+> **v0.3.0 Scope Note:** `loadbench coordinator` and `loadbench worker` CLI subcommands start the mTLS gRPC coordinator server and worker session. Spec-driven `setup`/`auth`/feeder lifecycle orchestration (`CoordinatorLifecycleOrchestrator`, `broadcast_start_run_scheduled`, `UniqueBatchLeaser`) is implemented in the `loadbench-cluster` Rust crate API (`crates/loadbench-cluster/src/coordinator.rs`, `data_sync.rs`, `grpc.rs`).
+
 ---
 
 ## 3. Protocol & Pacing Guarantees
@@ -112,5 +114,5 @@ For massive remote CSV/JSONL datasets ([`object_store.rs`](../crates/loadbench-c
 
 Ready-to-use manifests are checked into the repository:
 
-- **Local Multi-Worker Docker Compose:** [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) (includes coordinator with `restart: on-failure`, healthchecks, and 2 worker services).
-- **Kubernetes Manifests:** [`deploy/k8s/`](../deploy/k8s/) — see [`deploy/k8s/README.md`](../deploy/k8s/README.md) for bootstrapping the CA pin Secret/ConfigMap and launching the headless `Service`, coordinator `Job` (with `readinessProbe` + UID `65532` security context), and indexed worker `Job`.
+- **Local Multi-Worker Docker Compose:** [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) (includes a `certs-init` mTLS bootstrap service, `coordinator`, and 2 `worker` services with `restart: on-failure` sharing a `cluster-certs` volume).
+- **Kubernetes Manifests:** [`deploy/k8s/`](../deploy/k8s/) — see [`deploy/k8s/README.md`](../deploy/k8s/README.md) for bootstrapping the CA pin Secret/ConfigMap and launching the headless `Service`, coordinator `Job` (with `readinessProbe` + UID `65532` security context), and parallel worker `Job` (`parallelism: 2`, `completions: 2`).

@@ -50,7 +50,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--baseline <PATH>` | none | Baseline `RunReport` JSON for inline regression gating |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
 | `--diff-format <FMT>` | `markdown` | Baseline diff output format (`markdown`, `json`, `junit`) |
-| `--tui` | `false` | Force live `ratatui` TUI (auto-disabled if stdout/stderr is non-TTY; requires `tui` feature) |
+| `--tui` | `false` | Enable live `ratatui` TUI (automatically enabled on interactive TTYs when built with `tui`; auto-disabled if stdout/stderr is non-TTY) |
 | `--no-tui` | `false` | Explicitly disable live TUI even on a TTY |
 
 ---
@@ -66,7 +66,7 @@ Usage: loadbench schedule [OPTIONS] [SPEC]
 | Flag / Arg | Default | Description |
 | :--- | :--- | :--- |
 | `[SPEC]` | `loadbench.yaml` | Path to scenario YAML |
-| `--cron <CRON>` | none | 5-field UTC cron expression (`"minute hour dom month dow"`) |
+| `--cron <CRON>` | none | 5-field UTC cron expression (`"minute hour dom month dow"`; required unless `--once` is set) |
 | `--webhook <URL>` | none | SSRF-pinned webhook URL for threshold/baseline/`abort_on` alerts |
 | `--alert-format <FMT>` | `generic` | Alert payload format (`generic`, `slack`, `pagerduty`) |
 | `--baseline <PATH>` | none | Optional baseline `RunReport` JSON for inline regression checks |
@@ -149,7 +149,7 @@ Usage: loadbench index [OPTIONS] <INPUT>
 ```
 
 - `<INPUT>` — Local file path or remote HTTP/object-store URI. Rejects `.gz`/`.zst` remote Range splits with exit `3`.
-- `-o, --output <PATH>` — Output `.idx` path (defaults to `<INPUT>.idx`).
+- `-o, --output <PATH>` — Output `.idx` path (defaults to `<INPUT>.idx` for local files, or `<filename>.idx` in the current working directory for remote URIs).
 - `--chunk-size <BYTES>` — Streaming chunk size (default `65536`).
 - `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts <HOSTS>` — Remote Range GET SSRF controls.
 
@@ -169,8 +169,8 @@ Usage: loadbench mcp [OPTIONS]
 | `--bearer-token <TOKEN>` | `$LOADBENCH_MCP_TOKEN` | Bearer token required for HTTP mode |
 | `--allow-hosts <HOST>` | none | Additional allowed `Host` header values for HTTP requests (isolated from workload SSRF `allow_hosts`) |
 | `--allow-origins <ORIGIN>` | none | Allowed `Origin` header values for HTTP requests |
-| `--tls-cert <PATH>` / `--tls-key <PATH>` | none | Enable HTTPS on `--http` |
-| `--tls-client-ca <PATH>` | none | Client CA PEM for mTLS authentication on `--http` |
+| `--tls-cert <PATH>` / `--tls-key <PATH>` | none | Server cert/key PEMs for HTTPS with mandatory mTLS on `--http` (all three of `--tls-cert`, `--tls-key`, and `--tls-client-ca` must be provided together; server-only TLS is rejected with exit `3`) |
+| `--tls-client-ca <PATH>` | none | Client CA PEM for mandatory mTLS authentication on `--http` (required whenever `--tls-cert`/`--tls-key` are set) |
 | `--workspace-root <PATH>` | `.` | Root directory for symlink-safe `cap-std` file jailing |
 | `--policy <PATH>` | none | Operator safety policy YAML |
 | `--env-allow <VAR>` | *(empty)* | Comma-separated env vars specs may access (ambient `AWS_*`/`GCP_*`/`AZURE_*` blocked by default) |
@@ -190,7 +190,7 @@ Usage: loadbench certs [OPTIONS]
 ```
 
 - `--out-dir <DIR>` (default `certs`) — Directory for `ca.crt/key`, `coordinator.crt/key`, `<worker>.crt/key`.
-- `--coordinator-san <SANS>` (default `"localhost 127.0.0.1"`) — SANs (DNS or IP) for coordinator cert.
+- `--coordinator-san <SANS>` (comma-separated, default `localhost,127.0.0.1`) — SANs (DNS or IP) for coordinator cert.
 - `--workers <NAMES>` (default `worker-1`) — Comma-separated worker client cert names.
 
 ### `loadbench coordinator`

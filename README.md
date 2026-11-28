@@ -13,7 +13,7 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 - [**Protocols & Scripting**](docs/protocols-and-scripting.md) — HTTP/1.1, HTTP/2, HTTP/3 (QUIC & `Alt-Svc`), Dynamic gRPC, WebSockets, SSE, and sandboxed `rhai` hooks
 - [**Security & Safety**](docs/security-and-safety.md) — Immutable `--policy`, canonical SSRF IP pinning, `Redactor` secret scrubbing, and `TIME_WAIT` pre-flight
 - [**Distributed Cluster**](docs/distributed-cluster.md) — mTLS coordinator/workers, `loadbench certs`, lossless `hdrhistogram` merging, `object_store` Range GETs, Kubernetes & Compose
-- [**Integrations**](docs/integrations.md) — MCP server, Embedded Web UI (`loadbench ui`), Live TUI (`--tui`), `loadbench schedule` alerts, Prometheus/OTLP/Grafana, `loadbench-action@v1`
+- [**Integrations**](docs/integrations.md) — MCP server, Embedded Web UI (`loadbench ui`), Live TUI (`--tui`), `loadbench schedule` alerts, Prometheus/OTLP/Grafana, `loadbench-action@v0.3.0`
 - [**Architecture & Contributing**](docs/architecture-and-contributing.md) — Crate map, internals, `deny.toml` rules, ADRs, benchmarks, release runbook
 - [**Troubleshooting & FAQ**](docs/troubleshooting.md) — Exit codes, SSRF/loopback, `EADDRNOTAVAIL`, MCP jail, cluster mTLS, and Docker caching
 
@@ -21,7 +21,7 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 
 ## Key Capabilities
 - **Core Engine (`v0.1`):** Single-pass YAML 1.2 + embedded JSON Schema (`schemas/loadbench-spec.v1.json`), monotonic open-loop & closed-loop HTTP/1.1 & HTTP/2 engine (`hyper` 1.x + `rustls`/`ring`), `hdrhistogram` sharded metrics, immutable operator safety policy (`--policy`), canonical SSRF IP pinning, secret-value taint redaction, CI SLO gates (`0–4` exit codes) & `--baseline` diffing, and `--from-curl` onboarding.
-- **Extended Platform (`v0.2`):** Sandboxed MCP server (`loadbench mcp`), `tonic` gRPC Coordinator/Worker cluster mode (`loadbench certs` / `coordinator` / `worker`), Dynamic gRPC (`protox` / `prost-reflect`), WebSockets, General SSE, Prometheus `/metrics` + Remote Write + OTLP telemetry, sandboxed `rhai` scripting, live `ratatui` TUI (`--tui`), offline single-file HTML reports (`loadbench report`), embedded `axum` Web Dashboard (`loadbench ui`), `loadbench init --from-har`, and `loadbench-action@v1`.
+- **Extended Platform (`v0.2`):** Sandboxed MCP server (`loadbench mcp`), `tonic` gRPC Coordinator/Worker cluster mode (`loadbench certs` / `coordinator` / `worker`), Dynamic gRPC (`protox` / `prost-reflect`), WebSockets, General SSE, Prometheus `/metrics` + Remote Write + OTLP telemetry, sandboxed `rhai` scripting, live `ratatui` TUI (`--tui`), offline single-file HTML reports (`loadbench report`), embedded `axum` Web Dashboard (`loadbench ui`), `loadbench init --from-har`, and `loadbench-action`.
 - **v0.3 Capabilities (`v0.3.0`):** HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`, `Alt-Svc` & split handshake/stream timing), OpenAPI 3.x & Postman v2.1 / GraphQL importers (`--from-openapi`, `--from-postman`), persistent `RunHistoryStore` dashboard trends/tagging/baseline pinning, `loadbench schedule` cron runner with SSRF-pinned webhook/Slack/PagerDuty SLO regression alerts, and automated benchmark harness (`scripts/bench.sh`).
 
 ---
@@ -30,7 +30,7 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 
 ### Shell Installer (Linux `musl` & macOS)
 ```bash
-curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
 ```
 
 ### Homebrew (Private Tap)

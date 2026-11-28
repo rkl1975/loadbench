@@ -26,8 +26,8 @@ Enabled with `--features mcp` ([`crates/loadbench-mcp/`](../crates/loadbench-mcp
 | `run_test` | Start an async load test in `RunRegistry` and return `{ "run_id": "..." }` |
 | `get_live_metrics` | Poll real-time RPS, error counts, and latency stats for an active `run_id` |
 | `scale_load` | Dynamically update target RPS for a running `run_id` (clamped by `--policy`) |
-| `stop_test` | Gracefully stop an active `run_id` |
-| `get_results` | Retrieve full `RunReport` JSON + framed untrusted error records for a finished `run_id` |
+| `stop_test` | Gracefully (or hard, via `hard: true`) stop an active `run_id` |
+| `get_results` | Retrieve final `RunSummary` JSON + framed untrusted error records for a finished `run_id` |
 | `diff_baseline` | Compare a completed `run_id` against a jailed baseline `RunReport` |
 
 ---
@@ -79,7 +79,7 @@ loadbench schedule \
 
 ## 5. Telemetry & Grafana (`--features telemetry`)
 
-Implemented in [`crates/loadbench-core/src/telemetry/mod.rs`](../crates/loadbench-core/src/telemetry/mod.rs) tagged by `scenario`, `step`, `status_class`, and `region`:
+Implemented as `loadbench-core` Rust library APIs in [`crates/loadbench-core/src/telemetry/mod.rs`](../crates/loadbench-core/src/telemetry/mod.rs) (`MetricsServer`, `RemoteWriteExporter`, `OtlpExporter`, `TelemetrySnapshot`; not yet wired to `loadbench-cli` flags), tagged by `scenario`, `step`, `status_class`, and `region`:
 
 - **Prometheus Scrape Endpoint (`/metrics`):** Text exposition format (`0.0.4`).
 - **Prometheus Remote Write:** Snappy-compressed (`snap`) protobuf (`prost`) pushed via `loadbench`'s SSRF-pinned `hyper` client (zero `reqwest`).
@@ -88,12 +88,12 @@ Implemented in [`crates/loadbench-core/src/telemetry/mod.rs`](../crates/loadbenc
 
 ---
 
-## 6. GitHub Action (`loadbench-action@v1`)
+## 6. GitHub Action (`loadbench-action@v0.3.0`)
 
 Implemented in [`action/action.yml`](../action/action.yml):
 
 ```yaml
-- uses: rkl1975/loadbench/action@v1
+- uses: rkl1975/loadbench/action@v0.3.0
   with:
     spec: examples/ci-baseline-gate.yaml
     policy: examples/operator-policy.yaml

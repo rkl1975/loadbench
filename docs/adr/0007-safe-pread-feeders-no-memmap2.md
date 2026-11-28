@@ -6,6 +6,8 @@
 - **Related Issues / PRs:** #13 (F4), #14 (S4.1), #39 (S6.3b)
 - **Affected Subsystems:** `loadbench-core` (feeders, safety taint), `loadbench-cluster` (`object_store` Range GETs, `loadbench index`)
 
+> **v0.3.0 Implementation Note:** In `v0.3.0`, remote object-store Range GETs are implemented in pure-Rust `HttpRangeStore` (`crates/loadbench-core/src/feeders/object_store.rs`, without `object_store` `*-base` crates), and feeder access is provided via concrete feeder types (`StreamingFeeder`, `IndexedFeeder`, `HttpRangeStore`) rather than a named `FeederSource` trait.
+
 ---
 
 ## 1. Context and Problem Statement
@@ -36,7 +38,7 @@ At the same time, loading multi-gigabyte datasets into `Vec<String>` in RAM OOMs
   - Zero `unsafe` `memmap2` code; `memmap2` is explicitly banned in `deny.toml`.
   - Local `shared` / `unique` feeders stream via buffered reader threads; `random` / `zipf` / `per_vu` feeders build a compact `Vec<u64>` byte-offset index and perform safe positional `pread` (`FileExt::read_at` / `seek`+`read`) lookups.
   - `sensitive_columns` values are registered into the per-iteration ephemeral taint set (and passed to `Redactor`) without bloating global memory.
-  - `on_exhausted` (`wrap` | `repeat_last` | `error`) deterministically exits with code `1` on `error`.
+  - `on_exhausted` (`stop` | `wrap` | `error`, default `stop`) deterministically exits with code `1` on `error`.
   - Remote `object_store` (`*-base` crates, no `reqwest`) supports indexless `\n`-aligned Range GETs for `shared`/`unique`, `.idx` (`loadbench index`) + bounded hot-row cache for `zipf`/`random`/`per_vu`, and rejects `.gz`/`.zst` byte-range sharding at pre-flight (exit `3`).
 - **Negative / Trade-offs:**
   - Building `Vec<u64>` or `.idx` requires a single linear pass over the dataset (done once offline via `loadbench index` for remote multi-GB `zipf` datasets).

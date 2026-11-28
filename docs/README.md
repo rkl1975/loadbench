@@ -10,7 +10,7 @@ Welcome to the official documentation for **`loadbench`** (`https://loadbench.de
 | :--- | :--- | :--- |
 | **Backend / QA Engineer** | [Getting Started](./getting-started.md) | [YAML v1 Reference](./yaml-reference.md), [Protocols & Scripting](./protocols-and-scripting.md) |
 | **Platform / DevOps / SRE** | [Security & Safety](./security-and-safety.md) | [Distributed Cluster](./distributed-cluster.md), [Integrations](./integrations.md) |
-| **AI / Agent Developer** | [MCP Server & Integrations](./integrations.md#mcp-server-loadbench-mcp) | [Security & Safety](./security-and-safety.md), [CLI Reference](./cli-reference.md) |
+| **AI / Agent Developer** | [MCP Server & Integrations](./integrations.md#1-mcp-server-loadbench-mcp) | [Security & Safety](./security-and-safety.md), [CLI Reference](./cli-reference.md) |
 | **Rust Contributor / Maintainer** | [Architecture & Contributing](./architecture-and-contributing.md) | [ADR Index](./adr/README.md), [Troubleshooting](./troubleshooting.md) |
 
 ---

@@ -2,8 +2,13 @@
 //! WebSockets (`ws`) via `tokio-tungstenite` and zero-copy General SSE (`sse`) over `hyper`,
 //! both routed through `loadbench-core`'s SSRF-pinned connector and `EffectivePolicy`.
 
+#[cfg(feature = "protocols")]
 pub mod grpc;
+#[cfg(feature = "http3")]
+pub mod h3;
+#[cfg(feature = "protocols")]
 pub mod sse;
+#[cfg(feature = "protocols")]
 pub mod ws;
 
 use std::io;
@@ -31,13 +36,18 @@ use crate::transport::{
     TransportTimeouts, install_rustls_ring_provider,
 };
 
+#[cfg(feature = "protocols")]
 pub use grpc::{
     DynamicCodec, DynamicGrpcClient, DynamicGrpcStream, GrpcConfig, GrpcRunSummary,
     GrpcUnaryResponse, dynamic_message_to_json, json_to_dynamic_message,
     load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files,
     load_descriptor_pool_from_proto_source,
 };
+#[cfg(feature = "http3")]
+pub use h3::{H3Client, H3Config, H3Response, run_h3_request};
+#[cfg(feature = "protocols")]
 pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
+#[cfg(feature = "protocols")]
 pub use ws::{WsConfig, WsConnection, WsRunSummary, run_ws_scenario};
 
 /// Errors produced by `protocols` WebSocket and SSE clients.
@@ -66,6 +76,8 @@ pub enum ProtocolError {
     WebSocket(String),
     #[error("HTTP error: {0}")]
     Http(String),
+    #[error("HTTP/3 error: {0}")]
+    Http3(String),
     #[error("SSE framing error: {0}")]
     Sse(String),
     #[error("gRPC error: {0}")]
@@ -223,6 +235,55 @@ impl ProtocolConnector {
     #[must_use]
     pub const fn timeouts(&self) -> TransportTimeouts {
         self.timeouts
+    }
+
+    /// Access the `rustls` [`ClientConfig`] built for this connector.
+    #[must_use]
+    pub const fn tls_config(&self) -> &Arc<ClientConfig> {
+        &self.tls_config
+    }
+
+    /// Validate policy ceilings (`max_rps`, `max_in_flight`), URI scheme, host allowlist,
+    /// and canonical SSRF CIDR rules, resolving DNS via [`SharedDnsResolver`] and returning
+    /// the pinned [`SocketAddr`], stripped server name, DNS duration, and in-flight permit.
+    #[allow(dead_code)]
+    pub(crate) async fn resolve_pinned(
+        &self,
+        uri: &Uri,
+        expected_scheme: &str,
+        default_port: u16,
+        vu_id: u64,
+        enforce_rps: bool,
+    ) -> Result<(SocketAddr, String, Duration, Option<OwnedSemaphorePermit>), ProtocolError> {
+        if enforce_rps {
+            self.limiter.check()?;
+        }
+        let permit = self.acquire_in_flight_permit()?;
+
+        let scheme = uri
+            .scheme_str()
+            .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+        if !scheme.eq_ignore_ascii_case(expected_scheme) {
+            return Err(ProtocolError::UnsupportedScheme(scheme.to_owned()));
+        }
+
+        let _authority = uri
+            .authority()
+            .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+        let host = uri
+            .host()
+            .ok_or_else(|| ProtocolError::InvalidUri(uri.to_string()))?;
+        let port = uri.port_u16().unwrap_or(default_port);
+
+        self.ssrf.validate_host(host)?;
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            self.ssrf.validate_ip(ip, port)?;
+        }
+
+        let resolved = self.dns.resolve(stripped, vu_id).await?;
+        let pinned_addr = self.ssrf.validate_target(host, port, resolved.ip)?;
+        Ok((pinned_addr, stripped.to_owned(), resolved.duration, permit))
     }
 
     /// Acquire a `max_in_flight` permit if configured on the policy.

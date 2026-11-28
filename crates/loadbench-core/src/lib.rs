@@ -7,7 +7,7 @@ pub mod engine;
 pub mod feeders;
 pub mod importers;
 pub mod metrics;
-#[cfg(feature = "protocols")]
+#[cfg(any(feature = "protocols", feature = "http3"))]
 pub mod protocols;
 pub mod safety;
 #[cfg(feature = "scripting")]

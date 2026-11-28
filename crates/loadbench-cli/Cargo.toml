@@ -28,6 +28,7 @@ dashboard = [
     "dep:uuid",
 ]
 protocols = ["loadbench-core/protocols"]
+http3 = ["loadbench-core/http3"]
 telemetry = ["loadbench-core/telemetry"]
 scripting = ["loadbench-core/scripting"]
 

@@ -63,7 +63,7 @@ Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/ben
 
 ### Architecture Decision Records
 
-Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0008`). Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
+Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0009`). Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
 
 ### Release Process ([`.github/workflows/stage.yml`](../.github/workflows/stage.yml) & [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 

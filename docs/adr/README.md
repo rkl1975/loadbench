@@ -19,3 +19,4 @@
 | [ADR-0006](./0006-tonic-grpc-cluster-and-embedded-dashboard.md) | Adopt `tonic` gRPC Distributed Cluster Mode and Embedded `axum` + `rust-embed` Web Dashboard | Accepted |
 | [ADR-0007](./0007-safe-pread-feeders-no-memmap2.md) | Use Safe `pread`/Buffered-Reader Feeders and `.idx` Byte-Range Sharding (Reject `memmap2`) | Accepted |
 | [ADR-0008](./0008-v02-protocols-ssrf-and-rhai-sandbox.md) | Route `v0.2` Extended Protocols and Telemetry Through SSRF-Pinned Connectors and Sandbox `rhai` (`sync` Only) | Accepted |
+| [ADR-0009](./0009-v03-http3-run-history-and-schedule.md) | Adopt Pure-Rust HTTP/3 (`quinn` + `h3`), File-Backed `RunHistoryStore`, and SSRF-Pinned `loadbench schedule` in `v0.3` | Accepted |

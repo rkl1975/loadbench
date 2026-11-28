@@ -305,6 +305,24 @@ pub struct LiveMetricsSnapshot {
     pub p50_service_ms: f64,
     pub p95_service_ms: f64,
     pub p99_service_ms: f64,
+    #[serde(default)]
+    pub max_service_ms: f64,
+    #[serde(default)]
+    pub status_1xx: u64,
+    #[serde(default)]
+    pub status_2xx: u64,
+    #[serde(default)]
+    pub status_3xx: u64,
+    #[serde(default)]
+    pub status_4xx: u64,
+    #[serde(default)]
+    pub status_5xx: u64,
+    #[serde(default)]
+    pub status_transport_error: u64,
+    #[serde(default)]
+    pub in_flight_requests: u64,
+    #[serde(default)]
+    pub open_pool_connections: u64,
     pub max_rps: Option<u64>,
     pub aborted_by_circuit_breaker: bool,
     pub aborted_by_sigint: bool,
@@ -412,6 +430,12 @@ struct RunnerRuntime {
     check_failures_total: AtomicU64,
     extract_failures_total: AtomicU64,
     completed_iterations: AtomicU64,
+    status_1xx: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    status_transport_error: AtomicU64,
     feeder_exhausted_error: AtomicBool,
     service_hist: Mutex<Histogram<u64>>,
     co_hist: Mutex<Histogram<u64>>,
@@ -542,6 +566,12 @@ impl ScenarioRunner {
             check_failures_total: AtomicU64::new(0),
             extract_failures_total: AtomicU64::new(0),
             completed_iterations: AtomicU64::new(0),
+            status_1xx: AtomicU64::new(0),
+            status_2xx: AtomicU64::new(0),
+            status_3xx: AtomicU64::new(0),
+            status_4xx: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
+            status_transport_error: AtomicU64::new(0),
             feeder_exhausted_error: AtomicBool::new(false),
             service_hist: Mutex::new(service_hist),
             co_hist: Mutex::new(co_hist),
@@ -577,16 +607,22 @@ impl ScenarioRunner {
         } else {
             0.0
         };
-        let (p50, p95, p99) = {
+        let (p50, p95, p99, max_ms) = {
             let h = self
                 .runtime
                 .service_hist
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let max_ms = if h.is_empty() {
+                0.0
+            } else {
+                h.max() as f64 / 1000.0
+            };
             (
                 h.value_at_quantile(0.50) as f64 / 1000.0,
                 h.value_at_quantile(0.95) as f64 / 1000.0,
                 h.value_at_quantile(0.99) as f64 / 1000.0,
+                max_ms,
             )
         };
         LiveMetricsSnapshot {
@@ -601,6 +637,15 @@ impl ScenarioRunner {
             p50_service_ms: p50,
             p95_service_ms: p95,
             p99_service_ms: p99,
+            max_service_ms: max_ms,
+            status_1xx: self.runtime.status_1xx.load(Ordering::Relaxed),
+            status_2xx: self.runtime.status_2xx.load(Ordering::Relaxed),
+            status_3xx: self.runtime.status_3xx.load(Ordering::Relaxed),
+            status_4xx: self.runtime.status_4xx.load(Ordering::Relaxed),
+            status_5xx: self.runtime.status_5xx.load(Ordering::Relaxed),
+            status_transport_error: self.runtime.status_transport_error.load(Ordering::Relaxed),
+            in_flight_requests: self.runtime.pool.shutdown().in_flight() as u64,
+            open_pool_connections: self.runtime.pool.open_connections() as u64,
             max_rps: self.runtime.limiter.load().max_rps(),
             aborted_by_circuit_breaker: self
                 .runtime
@@ -1113,6 +1158,24 @@ async fn execute_iteration(
                 }
 
                 let status = resp.status.as_u16();
+                match status {
+                    100..=199 => {
+                        rt.status_1xx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    200..=299 => {
+                        rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    300..=399 => {
+                        rt.status_3xx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    400..=499 => {
+                        rt.status_4xx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    500..=599 => {
+                        rt.status_5xx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 let resp_hdrs = header_map_to_pairs(&resp.headers);
                 let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
 
@@ -1200,6 +1263,7 @@ async fn execute_iteration(
                 break;
             }
             Err(err) => {
+                rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
                 step_failed = true;
                 record_step_error(
                     &rt,

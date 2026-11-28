@@ -15,6 +15,7 @@ pub mod json;
 pub mod junit;
 pub mod markdown;
 pub mod ndjson;
+pub mod store;
 
 pub use diff::{
     BootstrapCi, DEFAULT_BOOTSTRAP_CONFIDENCE, DEFAULT_BOOTSTRAP_ITERATIONS, DEFAULT_MIN_SAMPLES,
@@ -29,6 +30,9 @@ pub use json::{
 pub use junit::{diff_to_junit_xml, report_to_junit_xml};
 pub use markdown::{render_diff_summary, render_run_summary};
 pub use ndjson::{NdjsonWriter, write_ndjson_buckets};
+pub use store::{
+    HISTORY_INDEX_FILE, HistoryIndex, RunHistoryStore, RunIndexEntry, TrendPoint, TrendQuery,
+};
 
 /// Errors produced while serializing, parsing, or diffing loadbench reports.
 #[derive(Debug, Error)]
@@ -43,4 +47,8 @@ pub enum ReportError {
     InvalidThreshold(String),
     #[error("metric '{0}' not found in report")]
     MissingMetric(String),
+    #[error("run '{0}' not found in history store")]
+    RunNotFound(String),
+    #[error("invalid run_id '{0}'")]
+    InvalidRunId(String),
 }

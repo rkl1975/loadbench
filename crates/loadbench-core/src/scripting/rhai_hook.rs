@@ -1,13 +1,14 @@
 //! Sandboxed `rhai` hook runtime with one `Engine` per thread and `set_max_operations` cap.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rhai::{AST, CallFnOptions, Dynamic, Engine, EvalAltResult, Map, Scope};
+use rhai::{AST, ASTNode, CallFnOptions, Dynamic, Engine, EvalAltResult, Expr, Map, Scope};
 use ring::{digest, hmac};
 use thiserror::Error;
 
@@ -143,7 +144,7 @@ impl RequestHandle {
 
     fn get_headers(&mut self) -> Map {
         let guard = self.0.lock().expect("request lock");
-        btree_to_rhai_map(&guard.request.headers)
+        headers_to_rhai_map(&guard.request.headers)
     }
 
     fn get_vars(&mut self) -> Map {
@@ -153,13 +154,22 @@ impl RequestHandle {
 
     fn header(&mut self, name: &str) -> String {
         let guard = self.0.lock().expect("request lock");
-        guard.request.headers.get(name).cloned().unwrap_or_default()
+        guard
+            .request
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 
     fn set_header(&mut self, name: &str, value: &str) {
-        self.0
-            .lock()
-            .expect("request lock")
+        let mut guard = self.0.lock().expect("request lock");
+        guard
+            .request
+            .headers
+            .retain(|k, _| !k.eq_ignore_ascii_case(name));
+        guard
             .request
             .headers
             .insert(name.to_string(), value.to_string());
@@ -171,7 +181,7 @@ impl RequestHandle {
             .expect("request lock")
             .request
             .headers
-            .remove(name);
+            .retain(|k, _| !k.eq_ignore_ascii_case(name));
     }
 
     fn var(&mut self, name: &str) -> String {
@@ -213,7 +223,7 @@ impl ResponseHandle {
 
     fn get_headers(&mut self) -> Map {
         let guard = self.0.lock().expect("response lock");
-        btree_to_rhai_map(&guard.response.headers)
+        headers_to_rhai_map(&guard.response.headers)
     }
 
     fn get_vars(&mut self) -> Map {
@@ -226,8 +236,9 @@ impl ResponseHandle {
         guard
             .response
             .headers
-            .get(name)
-            .cloned()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
             .unwrap_or_default()
     }
 
@@ -265,6 +276,23 @@ fn btree_to_rhai_map(map: &BTreeMap<String, String>) -> Map {
         out.insert(k.clone().into(), Dynamic::from(v.clone()));
     }
     out
+}
+
+fn headers_to_rhai_map(map: &BTreeMap<String, String>) -> Map {
+    let mut out = Map::new();
+    for (k, v) in map {
+        out.insert(k.to_ascii_lowercase().into(), Dynamic::from(v.clone()));
+    }
+    out
+}
+
+/// Return the current Unix epoch timestamp in milliseconds.
+pub fn unix_timestamp_ms() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
 /// Compute lowercase hexadecimal HMAC-SHA256(`secret`, `message`).
@@ -312,11 +340,12 @@ fn build_sandboxed_engine() -> Engine {
     engine.on_debug(|_, _, _| {});
     engine.disable_symbol("eval");
 
-    // Register cryptographic & encoding helpers (pure-Rust, no I/O).
+    // Register cryptographic, encoding, and timestamp helpers (pure-Rust, no I/O).
     engine.register_fn("hmac_sha256_hex", hmac_sha256_hex);
     engine.register_fn("hmac_sha256_base64", hmac_sha256_base64);
     engine.register_fn("sha256_hex", sha256_hex);
     engine.register_fn("base64_encode", base64_encode);
+    engine.register_fn("unix_timestamp_ms", unix_timestamp_ms);
 
     // Register RequestHandle API.
     engine
@@ -394,6 +423,83 @@ impl RhaiHook {
         self.config
     }
 
+    /// Extract statically determinable `JumpToStep` target step names from this hook's AST.
+    #[must_use]
+    pub fn static_jump_targets(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::new();
+        let mut record = |target: &str| {
+            if !target.is_empty() && seen.insert(target.to_string()) {
+                targets.push(target.to_string());
+            }
+        };
+
+        self.ast.walk(&mut |nodes| {
+            if let Some(ASTNode::Expr(expr)) = nodes.last() {
+                match expr {
+                    Expr::MethodCall(call, _) | Expr::FnCall(call, _)
+                        if call.name == "jump_to" && call.args.len() == 1 =>
+                    {
+                        if let Some(target) = expr_string_literal(&call.args[0]) {
+                            record(&target);
+                        }
+                    }
+                    Expr::StringConstant(s, _) => {
+                        if let Some(target) = s.strip_prefix("jump:") {
+                            record(target);
+                        }
+                    }
+                    Expr::Map(items, _) => {
+                        let mut action: Option<String> = None;
+                        let mut step: Option<String> = None;
+                        for (ident, val_expr) in &items.0 {
+                            let val = expr_string_literal(val_expr);
+                            if ident.name == "action" {
+                                action = val;
+                            } else if ident.name == "step" {
+                                step = val;
+                            }
+                        }
+                        for (k, v) in &items.1 {
+                            let val = v.clone().try_cast::<String>();
+                            if k == "action" {
+                                action = val;
+                            } else if k == "step" {
+                                step = val;
+                            }
+                        }
+                        if matches!(action.as_deref(), Some("jump" | "jump_to_step"))
+                            && let Some(target) = step
+                        {
+                            record(&target);
+                        }
+                    }
+                    Expr::DynamicConstant(dyn_val, _) => {
+                        if let Some(s) = dyn_val.clone().try_cast::<String>() {
+                            if let Some(target) = s.strip_prefix("jump:") {
+                                record(target);
+                            }
+                        } else if let Some(map) = dyn_val.clone().try_cast::<Map>() {
+                            let action = map
+                                .get("action")
+                                .and_then(|v| v.clone().try_cast::<String>());
+                            let step = map.get("step").and_then(|v| v.clone().try_cast::<String>());
+                            if matches!(action.as_deref(), Some("jump" | "jump_to_step"))
+                                && let Some(target) = step
+                            {
+                                record(&target);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+
+        targets
+    }
+
     /// Execute the `before_request` hook (or top-level script with `req` in scope).
     pub fn run_before_request(
         &self,
@@ -423,9 +529,9 @@ impl RhaiHook {
             }
         });
 
-        let value = result.map_err(|err| map_eval_error(*err, self.config.max_operations))?;
         let state = handle.0.lock().expect("request lock");
         *request = state.request.clone();
+        let value = result.map_err(|err| map_eval_error(*err, self.config.max_operations))?;
         resolve_branch_action(value, &state.branch)
     }
 
@@ -458,9 +564,9 @@ impl RhaiHook {
             }
         });
 
-        let value = result.map_err(|err| map_eval_error(*err, self.config.max_operations))?;
         let state = handle.0.lock().expect("response lock");
         *response = state.response.clone();
+        let value = result.map_err(|err| map_eval_error(*err, self.config.max_operations))?;
         resolve_branch_action(value, &state.branch)
     }
 
@@ -468,6 +574,14 @@ impl RhaiHook {
         self.ast
             .iter_functions()
             .any(|f| f.name == name && f.params.len() == arity)
+    }
+}
+
+fn expr_string_literal(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::StringConstant(s, _) => Some(s.to_string()),
+        Expr::DynamicConstant(d, _) => d.clone().try_cast::<String>(),
+        _ => None,
     }
 }
 
@@ -763,5 +877,240 @@ mod tests {
         for h in handles {
             h.join().expect("join thread");
         }
+    }
+
+    #[test]
+    fn unix_timestamp_ms_is_available_in_sandboxed_hooks() {
+        let hook = RhaiHook::compile(
+            r#"
+            fn before_request(req) {
+                let ts = unix_timestamp_ms();
+                req.set_var("ts", ts.to_string());
+                req.set_header("x-timestamp", ts.to_string());
+            }
+            "#,
+            RhaiHookConfig::default(),
+        )
+        .expect("compile timestamp hook");
+
+        let mut req = HookRequest::default();
+        hook.run_before_request(&mut req)
+            .expect("run timestamp hook");
+        let ts_val: i64 = req
+            .vars
+            .get("ts")
+            .expect("ts var")
+            .parse()
+            .expect("integer timestamp");
+        assert!(ts_val > 1_700_000_000_000);
+        assert_eq!(
+            req.headers.get("x-timestamp").map(String::as_str),
+            Some(req.vars.get("ts").unwrap().as_str())
+        );
+    }
+
+    #[test]
+    fn headers_are_case_insensitive_and_deduplicated_while_vars_preserve_case() {
+        let hook = RhaiHook::compile(
+            r#"
+            fn before_request(req) {
+                let existing = req.header("X-API-KEY");
+                let from_map = req.headers["x-api-key"];
+                req.set_var("SeenKey", existing + ":" + from_map);
+                req.set_header("x-api-key", "rotated_secret_999");
+                req.remove_header("X-REMOVE-ME");
+            }
+            "#,
+            RhaiHookConfig::default(),
+        )
+        .expect("compile header hook");
+
+        let mut req = HookRequest {
+            headers: BTreeMap::from([
+                ("X-Api-Key".to_string(), "initial_secret_123".to_string()),
+                ("x-remove-me".to_string(), "bye".to_string()),
+            ]),
+            ..Default::default()
+        };
+        hook.run_before_request(&mut req).expect("run header hook");
+        assert_eq!(
+            req.vars.get("SeenKey").map(String::as_str),
+            Some("initial_secret_123:initial_secret_123")
+        );
+        // Case-variant duplicate must be removed.
+        assert!(!req.headers.contains_key("X-Api-Key"));
+        assert_eq!(
+            req.headers.get("x-api-key").map(String::as_str),
+            Some("rotated_secret_999")
+        );
+        assert!(!req.headers.contains_key("x-remove-me"));
+
+        let resp_hook = RhaiHook::compile(
+            r#"
+            fn after_response(resp) {
+                resp.set_var("SigCheck", resp.header("X-SIGNATURE") + ":" + resp.headers["x-signature"]);
+            }
+            "#,
+            RhaiHookConfig::default(),
+        )
+        .expect("compile resp header hook");
+        let mut resp = HookResponse {
+            status: 200,
+            headers: BTreeMap::from([("X-Signature".to_string(), "abc123".to_string())]),
+            ..Default::default()
+        };
+        resp_hook
+            .run_after_response(&mut resp)
+            .expect("run resp header hook");
+        assert_eq!(
+            resp.vars.get("SigCheck").map(String::as_str),
+            Some("abc123:abc123")
+        );
+    }
+
+    #[test]
+    fn static_jump_targets_extracts_all_forms_and_ignores_comments() {
+        let hook = RhaiHook::compile(
+            r#"
+            // resp.jump_to("commented_out_step");
+            /* return "jump:also_commented"; */
+            fn after_response(resp) {
+                if resp.status == 202 {
+                    resp.jump_to("step_a");
+                    return;
+                }
+                if resp.status == 203 {
+                    return "jump:step_b";
+                }
+                if resp.status == 204 {
+                    return #{ action: "jump", step: "step_c" };
+                }
+                if resp.status == 205 {
+                    return #{ action: "jump_to_step", step: "step_d" };
+                }
+            }
+            "#,
+            RhaiHookConfig::default(),
+        )
+        .expect("compile jump hook");
+
+        let targets = hook.static_jump_targets();
+        assert_eq!(
+            targets,
+            vec![
+                "step_a".to_string(),
+                "step_b".to_string(),
+                "step_c".to_string(),
+                "step_d".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn before_request_preserves_vars_and_headers_on_runtime_error_and_ops_limit() {
+        let rt_hook = RhaiHook::compile(
+            r#"
+            fn before_request(req) {
+                req.set_var("api_token", "var_secret_rt_1");
+                req.set_header("Authorization", "Bearer hdr_secret_rt_2");
+                throw "boom";
+            }
+            "#,
+            RhaiHookConfig::default(),
+        )
+        .expect("compile runtime error hook");
+        let mut req_rt = HookRequest::default();
+        let err_rt = rt_hook
+            .run_before_request(&mut req_rt)
+            .expect_err("throw must return Runtime error");
+        assert!(matches!(err_rt, RhaiHookError::Runtime(_)));
+        assert_eq!(
+            req_rt.vars.get("api_token").map(String::as_str),
+            Some("var_secret_rt_1")
+        );
+        assert_eq!(
+            req_rt.headers.get("Authorization").map(String::as_str),
+            Some("Bearer hdr_secret_rt_2")
+        );
+
+        let ops_hook = RhaiHook::compile(
+            r#"
+            fn before_request(req) {
+                req.set_var("api_token", "var_secret_ops_1");
+                req.set_header("X-Api-Key", "hdr_secret_ops_2");
+                loop {}
+            }
+            "#,
+            RhaiHookConfig::with_max_operations(50),
+        )
+        .expect("compile ops limit hook");
+        let mut req_ops = HookRequest::default();
+        let err_ops = ops_hook
+            .run_before_request(&mut req_ops)
+            .expect_err("loop must hit OperationsLimitExceeded");
+        assert_eq!(
+            err_ops,
+            RhaiHookError::OperationsLimitExceeded { limit: 50 }
+        );
+        assert_eq!(
+            req_ops.vars.get("api_token").map(String::as_str),
+            Some("var_secret_ops_1")
+        );
+        assert_eq!(
+            req_ops.headers.get("X-Api-Key").map(String::as_str),
+            Some("hdr_secret_ops_2")
+        );
+    }
+
+    #[test]
+    fn after_response_preserves_vars_on_runtime_error_and_ops_limit() {
+        let rt_hook = RhaiHook::compile(
+            r#"
+            fn after_response(resp) {
+                resp.set_var("session_secret", "resp_var_secret_rt_1");
+                throw "boom";
+            }
+            "#,
+            RhaiHookConfig::default(),
+        )
+        .expect("compile after_response runtime error hook");
+        let mut resp_rt = HookResponse {
+            status: 200,
+            ..Default::default()
+        };
+        let err_rt = rt_hook
+            .run_after_response(&mut resp_rt)
+            .expect_err("throw must return Runtime error");
+        assert!(matches!(err_rt, RhaiHookError::Runtime(_)));
+        assert_eq!(
+            resp_rt.vars.get("session_secret").map(String::as_str),
+            Some("resp_var_secret_rt_1")
+        );
+
+        let ops_hook = RhaiHook::compile(
+            r#"
+            fn after_response(resp) {
+                resp.set_var("session_secret", "resp_var_secret_ops_2");
+                loop {}
+            }
+            "#,
+            RhaiHookConfig::with_max_operations(50),
+        )
+        .expect("compile after_response ops limit hook");
+        let mut resp_ops = HookResponse {
+            status: 200,
+            ..Default::default()
+        };
+        let err_ops = ops_hook
+            .run_after_response(&mut resp_ops)
+            .expect_err("loop must hit OperationsLimitExceeded");
+        assert_eq!(
+            err_ops,
+            RhaiHookError::OperationsLimitExceeded { limit: 50 }
+        );
+        assert_eq!(
+            resp_ops.vars.get("session_secret").map(String::as_str),
+            Some("resp_var_secret_ops_2")
+        );
     }
 }

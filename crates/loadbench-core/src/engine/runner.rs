@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-#[cfg(feature = "protocols")]
+#[cfg(any(feature = "protocols", feature = "scripting"))]
 use bytes::Bytes;
 use hdrhistogram::Histogram;
 use http::HeaderMap;
+#[cfg(feature = "scripting")]
+use http::{HeaderName, HeaderValue, Method, Uri};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,12 +65,19 @@ use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
     is_sensitive_field_name,
 };
+#[cfg(feature = "scripting")]
+use crate::scripting::{
+    BranchAction, DEFAULT_MAX_OPERATIONS, HookRequest, HookResponse, RhaiHook, RhaiHookConfig,
+    RhaiHookError,
+};
 #[cfg(feature = "telemetry")]
 use crate::telemetry::{
     GeneratorHealth, MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig,
     RemoteWriteExporter, TelemetryError, TelemetrySnapshot, validate_collector_url,
 };
 use crate::thresholds::{ThresholdExpr, ThresholdMetric, ThresholdValue};
+#[cfg(feature = "scripting")]
+use crate::transport::RequestBody;
 #[cfg(feature = "protocols")]
 use crate::transport::TimeoutPhase;
 use crate::transport::{
@@ -77,6 +86,9 @@ use crate::transport::{
 
 /// Default minimum samples before `safety.abort_on` can trip.
 pub const DEFAULT_ABORT_ON_MIN_SAMPLES: u64 = 20;
+
+/// Maximum dynamic `JumpToStep` transitions permitted within a single VU iteration.
+pub const MAX_STEP_JUMPS_PER_ITERATION: usize = 64;
 
 /// Errors raised while constructing or executing [`ScenarioRunner`].
 #[derive(Debug, Error)]
@@ -95,6 +107,9 @@ pub enum RunnerError {
     #[cfg(feature = "telemetry")]
     #[error(transparent)]
     Telemetry(#[from] TelemetryError),
+    #[cfg(feature = "scripting")]
+    #[error(transparent)]
+    Scripting(#[from] RhaiHookError),
     #[error("scenario list must not be empty")]
     EmptyScenarios,
     #[error("histogram initialization error: {0}")]
@@ -207,6 +222,10 @@ fn split_two_args<'a>(
 struct CompiledScenarioStep {
     compiled: CompiledStep,
     think_time: Option<ThinkTime>,
+    #[cfg(feature = "scripting")]
+    before_request: Option<Arc<RhaiHook>>,
+    #[cfg(feature = "scripting")]
+    after_response: Option<Arc<RhaiHook>>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +235,8 @@ struct CompiledScenario {
     on_extract_failure: ExtractFailurePolicy,
     retry_policy: Option<RetryPolicy>,
     steps: Vec<CompiledScenarioStep>,
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    step_index_by_name: HashMap<String, usize>,
 }
 
 /// Cumulative-weight selector for `scenarios[].weight`.
@@ -532,6 +553,10 @@ pub struct RunnerOptions {
     pub telemetry_ssrf_policy: Option<SsrfPolicy>,
     /// Whether `telemetry.metrics_server` is permitted (`true` by default; `false` in MCP sandbox).
     pub allow_metrics_server: bool,
+    /// Whether Rhai scripting hooks are permitted (`true` by default; `false` in MCP sandbox).
+    pub allow_scripting: bool,
+    /// Optional operator ceiling on `hooks.max_operations`.
+    pub max_hook_operations: Option<u64>,
 }
 
 impl Default for RunnerOptions {
@@ -541,6 +566,8 @@ impl Default for RunnerOptions {
             grpc_descriptor_pool: None,
             telemetry_ssrf_policy: None,
             allow_metrics_server: true,
+            allow_scripting: true,
+            max_hook_operations: None,
         }
     }
 }
@@ -557,6 +584,20 @@ impl RunnerOptions {
     #[must_use]
     pub const fn with_allow_metrics_server(mut self, allow: bool) -> Self {
         self.allow_metrics_server = allow;
+        self
+    }
+
+    /// Control whether Rhai scripting hooks are permitted.
+    #[must_use]
+    pub const fn with_allow_scripting(mut self, allow: bool) -> Self {
+        self.allow_scripting = allow;
+        self
+    }
+
+    /// Set an optional ceiling on `hooks.max_operations`.
+    #[must_use]
+    pub const fn with_max_hook_operations(mut self, cap: u64) -> Self {
+        self.max_hook_operations = Some(cap);
         self
     }
 }
@@ -684,6 +725,9 @@ struct RunnerRuntime {
     allow_metrics_server: bool,
     #[cfg(feature = "telemetry")]
     telemetry: Option<TelemetryRuntime>,
+    allow_scripting: AtomicBool,
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    has_hooks: bool,
 }
 
 /// End-to-end scenario runner coordinating `setup`, `auth`, `phases`, `teardown`, and metrics.
@@ -731,6 +775,10 @@ impl ScenarioRunner {
         options: RunnerOptions,
     ) -> Result<Self, RunnerError> {
         crate::config::check_spec_features(&spec)?;
+        #[cfg(feature = "scripting")]
+        if !options.allow_scripting && spec_has_hooks(&spec) {
+            return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
+        }
 
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
@@ -798,20 +846,83 @@ impl ScenarioRunner {
         let _ = &options;
         crate::config::check_spec_features(&spec)?;
 
+        let has_hooks = spec_has_hooks(&spec);
+        let allow_scripting = options.allow_scripting;
+
+        if effective_policy.max_hook_operations == Some(0) {
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/safety/max_hook_operations".to_string(),
+                message: "max_hook_operations must be greater than 0".to_string(),
+            }));
+        }
+        if options.max_hook_operations == Some(0) {
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/safety/max_hook_operations".to_string(),
+                message: "max_hook_operations must be greater than 0".to_string(),
+            }));
+        }
+
+        #[cfg(feature = "scripting")]
+        if !allow_scripting && has_hooks {
+            return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
+        }
+
+        if let Some(hooks) = &spec.hooks {
+            crate::config::validate_hooks(hooks, "/hooks")?;
+        }
+
+        #[cfg(feature = "scripting")]
+        let mut hook_cache: HashMap<(String, u64), Arc<RhaiHook>> = HashMap::new();
+        #[cfg(feature = "scripting")]
+        let policy_hook_cap = min_option_u64(
+            effective_policy.max_hook_operations,
+            options.max_hook_operations,
+        );
+
         let mut compiled_scenarios = Vec::with_capacity(spec.scenarios.len());
         for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+            let mut step_index_by_name = HashMap::with_capacity(sc.steps.len());
+            for (st_idx, st) in sc.steps.iter().enumerate() {
+                if let Some(name) = st.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    step_index_by_name.entry(name.to_string()).or_insert(st_idx);
+                }
+            }
+
             let mut steps = Vec::with_capacity(sc.steps.len());
             for (st_idx, st) in sc.steps.iter().enumerate() {
                 let path = format!("/scenarios/{sc_idx}/steps/{st_idx}");
+                if let Some(hooks) = &st.hooks {
+                    crate::config::validate_hooks(hooks, &format!("{path}/hooks"))?;
+                }
                 let compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
                 let think_time = st
                     .think_time
                     .as_deref()
                     .map(|raw| ThinkTime::parse(raw, &format!("{path}/think_time")))
                     .transpose()?;
+
+                #[cfg(feature = "scripting")]
+                let CompiledStepHooks {
+                    before_request,
+                    after_response,
+                } = compile_step_hooks(
+                    spec.hooks.as_ref(),
+                    st.hooks.as_ref(),
+                    policy_hook_cap,
+                    &path,
+                    &sc.name,
+                    &step_index_by_name,
+                    &redactor,
+                    &mut hook_cache,
+                )?;
+
                 steps.push(CompiledScenarioStep {
                     compiled,
                     think_time,
+                    #[cfg(feature = "scripting")]
+                    before_request,
+                    #[cfg(feature = "scripting")]
+                    after_response,
                 });
             }
             compiled_scenarios.push(CompiledScenario {
@@ -820,6 +931,7 @@ impl ScenarioRunner {
                 on_extract_failure: sc.on_extract_failure,
                 retry_policy: sc.retry_on.as_ref().map(to_retry_policy),
                 steps,
+                step_index_by_name,
             });
         }
 
@@ -1006,6 +1118,8 @@ impl ScenarioRunner {
             allow_metrics_server,
             #[cfg(feature = "telemetry")]
             telemetry,
+            allow_scripting: AtomicBool::new(allow_scripting),
+            has_hooks,
         });
 
         Ok(Self {
@@ -1013,6 +1127,25 @@ impl ScenarioRunner {
             effective_policy,
             runtime,
         })
+    }
+
+    /// Control whether Rhai scripting hooks are permitted (`true` by default).
+    ///
+    /// When `false`, specs containing `hooks` fail with
+    /// `RunnerError::Scripting(RhaiHookError::McpSandboxRejected)` in `dry_run`,
+    /// `run_smoke`, and `run`, while hookless specs continue to succeed.
+    #[must_use]
+    pub fn with_allow_scripting(self, allow: bool) -> Self {
+        self.runtime.allow_scripting.store(allow, Ordering::SeqCst);
+        self
+    }
+
+    fn ensure_scripting_allowed(&self) -> Result<(), RunnerError> {
+        #[cfg(feature = "scripting")]
+        if self.runtime.has_hooks && !self.runtime.allow_scripting.load(Ordering::SeqCst) {
+            return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
+        }
+        Ok(())
     }
 
     /// Access the run-level [`HistogramAggregator`] (e.g. for telemetry snapshots and testing).
@@ -1224,6 +1357,7 @@ impl ScenarioRunner {
     /// Execute `--dry-run`: compile everything, pull 1 preview row from each feeder,
     /// render step templates without sending any network traffic.
     pub async fn dry_run(&self) -> Result<DryRunSummary, RunnerError> {
+        self.ensure_scripting_allowed()?;
         #[cfg(feature = "telemetry")]
         if let Some(tel) = &self.runtime.telemetry {
             if !self.runtime.allow_metrics_server && tel.metrics_server.is_some() {
@@ -1308,6 +1442,7 @@ impl ScenarioRunner {
 
     /// Execute `--smoke`: 1 VU for 1 iteration, returning a redacted [`SmokeTrace`].
     pub async fn run_smoke(&self) -> Result<SmokeTrace, RunnerError> {
+        self.ensure_scripting_allowed()?;
         let setup_cookies = VuCookieJar::new();
         run_setup(
             &self.spec.setup,
@@ -1361,11 +1496,16 @@ impl ScenarioRunner {
             }
             let cookies = self.runtime.cookies.get_or_create(0);
 
-            for st in &sc.steps {
+            let mut step_idx = 0usize;
+            #[cfg(feature = "scripting")]
+            let mut jump_count = 0usize;
+            while step_idx < sc.steps.len() {
+                let st = &sc.steps[step_idx];
                 let step_start = Instant::now();
                 match &st.compiled.kind {
                     CompiledStepKind::Http { .. } => {
-                        let (req, url) =
+                        #[allow(unused_mut)]
+                        let (mut req, mut url) =
                             match st.compiled.render_request(&self.runtime.target_base, &ctx) {
                                 Ok(r) => r,
                                 Err(err) => {
@@ -1385,7 +1525,126 @@ impl ScenarioRunner {
                                     break;
                                 }
                             };
-                        let req_hdrs = header_map_to_pairs(&req.headers);
+                        #[allow(unused_mut)]
+                        let mut req_hdrs = header_map_to_pairs(&req.headers);
+
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &st.before_request {
+                            let orig_path = req
+                                .uri
+                                .path_and_query()
+                                .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                            let orig_body = match &req.body {
+                                RequestBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                                _ => String::new(),
+                            };
+                            let hook_req = HookRequest {
+                                method: req.method.as_str().to_string(),
+                                path: orig_path.clone(),
+                                headers: pairs_to_btree(&req_hdrs),
+                                body: orig_body.clone(),
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_before_request(
+                                &self.runtime,
+                                sc,
+                                hook,
+                                hook_req,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok((mutated, HookStepControl::Proceed)) => {
+                                    let apply_res: Result<(), LifecycleError> = (|| {
+                                        req.method = Method::from_bytes(mutated.method.as_bytes())
+                                            .map_err(|e| LifecycleError::InvalidMethod {
+                                                method: mutated.method.clone(),
+                                                detail: e.to_string(),
+                                            })?;
+                                        if mutated.path != orig_path {
+                                            url = join_target_and_path(
+                                                &self.runtime.target_base,
+                                                &mutated.path,
+                                            );
+                                            req.uri = url.parse::<Uri>().map_err(|e| {
+                                                LifecycleError::InvalidUri {
+                                                    uri: url.clone(),
+                                                    detail: e.to_string(),
+                                                }
+                                            })?;
+                                        }
+                                        req.headers = btree_to_header_map(&mutated.headers)?;
+                                        if mutated.body != orig_body {
+                                            req.body = if mutated.body.is_empty() {
+                                                RequestBody::Empty
+                                            } else {
+                                                RequestBody::Bytes(Bytes::from(mutated.body))
+                                            };
+                                        }
+                                        Ok(())
+                                    })(
+                                    );
+                                    if let Err(err) = apply_res {
+                                        all_ok = false;
+                                        trace_steps.push(SmokeStepTrace {
+                                            scenario: sc.name.clone(),
+                                            step: taint_guard.scrub_url(&st.compiled.label),
+                                            method: req.method.as_str().to_string(),
+                                            url: taint_guard.scrub_url(&url),
+                                            status: None,
+                                            duration_ms: step_start.elapsed().as_secs_f64()
+                                                * 1000.0,
+                                            request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                            response_headers: Vec::new(),
+                                            response_body_snippet: None,
+                                            error: Some(taint_guard.scrub_str(&err.to_string())),
+                                        });
+                                        break;
+                                    }
+                                    req_hdrs = header_map_to_pairs(&req.headers);
+                                }
+                                Ok((_, HookStepControl::SkipStep)) => {
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::AbortIteration(reason))) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: req.method.as_str().to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&reason)),
+                                    });
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: req.method.as_str().to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err_msg)),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
 
                         #[cfg(feature = "http3")]
                         if let Some(h3_client) = &self.runtime.h3 {
@@ -1411,36 +1670,118 @@ impl ScenarioRunner {
                             match h3_res {
                                 Ok(resp) => {
                                     let status = resp.status.as_u16();
-                                    let json_body: Option<Value> =
-                                        serde_json::from_slice(&resp.body).ok();
-                                    let extract_err = taint_and_apply_extracts(
-                                        &mut taint_guard,
-                                        &mut ctx,
-                                        &st.compiled.label,
-                                        &st.compiled.extracts,
-                                        json_body.as_ref(),
-                                    );
-                                    let mut step_err = None;
-                                    if let Err(chk_err) = evaluate_compiled_checks(
-                                        &st.compiled.checks,
-                                        status,
-                                        json_body.as_ref(),
-                                    ) {
-                                        all_ok = false;
-                                        step_err =
-                                            Some(taint_guard.scrub_str(&chk_err.to_string()));
-                                    } else if st.compiled.checks.is_empty() && status >= 400 {
-                                        all_ok = false;
-                                        step_err = Some(format!("HTTP {status}"));
-                                    }
-
-                                    if let Some(ext_err) = extract_err {
-                                        all_ok = false;
-                                        step_err =
-                                            Some(taint_guard.scrub_str(&ext_err.to_string()));
-                                    }
-
                                     let resp_hdrs = header_map_to_pairs(&resp.headers);
+                                    #[cfg(feature = "scripting")]
+                                    let mut after_jump: Option<
+                                        usize,
+                                    > = None;
+                                    #[cfg(feature = "scripting")]
+                                    let mut after_skip = false;
+                                    #[cfg(feature = "scripting")]
+                                    if let Some(hook) = &st.after_response {
+                                        let hook_resp = HookResponse {
+                                            status,
+                                            headers: pairs_to_btree(&resp_hdrs),
+                                            body: String::from_utf8_lossy(&resp.body).into_owned(),
+                                            vars: template_ctx_to_btree(&ctx),
+                                        };
+                                        match invoke_after_response(
+                                            &self.runtime,
+                                            sc,
+                                            hook,
+                                            hook_resp,
+                                            &mut ctx,
+                                            &mut taint_guard,
+                                            &mut jump_count,
+                                        ) {
+                                            Ok(HookStepControl::Proceed) => {}
+                                            Ok(HookStepControl::SkipStep) => {
+                                                after_skip = true;
+                                            }
+                                            Ok(HookStepControl::JumpTo(next_idx)) => {
+                                                after_jump = Some(next_idx);
+                                            }
+                                            Ok(HookStepControl::AbortIteration(reason)) => {
+                                                all_ok = false;
+                                                trace_steps.push(SmokeStepTrace {
+                                                    scenario: sc.name.clone(),
+                                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                                    method: h3_cfg.method.as_str().to_string(),
+                                                    url: taint_guard.scrub_url(&url),
+                                                    status: Some(status),
+                                                    duration_ms: resp
+                                                        .request_duration
+                                                        .as_secs_f64()
+                                                        * 1000.0,
+                                                    request_headers: taint_guard
+                                                        .scrub_headers(&req_hdrs),
+                                                    response_headers: taint_guard
+                                                        .scrub_headers(&resp_hdrs),
+                                                    response_body_snippet: None,
+                                                    error: Some(taint_guard.scrub_str(&reason)),
+                                                });
+                                                break;
+                                            }
+                                            Err(err_msg) => {
+                                                all_ok = false;
+                                                trace_steps.push(SmokeStepTrace {
+                                                    scenario: sc.name.clone(),
+                                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                                    method: h3_cfg.method.as_str().to_string(),
+                                                    url: taint_guard.scrub_url(&url),
+                                                    status: Some(status),
+                                                    duration_ms: resp
+                                                        .request_duration
+                                                        .as_secs_f64()
+                                                        * 1000.0,
+                                                    request_headers: taint_guard
+                                                        .scrub_headers(&req_hdrs),
+                                                    response_headers: taint_guard
+                                                        .scrub_headers(&resp_hdrs),
+                                                    response_body_snippet: None,
+                                                    error: Some(taint_guard.scrub_str(&err_msg)),
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    #[cfg(feature = "scripting")]
+                                    let skip_eval = after_skip || after_jump.is_some();
+                                    #[cfg(not(feature = "scripting"))]
+                                    let skip_eval = false;
+
+                                    let mut step_err = None;
+                                    if !skip_eval {
+                                        let json_body: Option<Value> =
+                                            serde_json::from_slice(&resp.body).ok();
+                                        let extract_err = taint_and_apply_extracts(
+                                            &mut taint_guard,
+                                            &mut ctx,
+                                            &st.compiled.label,
+                                            &st.compiled.extracts,
+                                            json_body.as_ref(),
+                                        );
+                                        if let Err(chk_err) = evaluate_compiled_checks(
+                                            &st.compiled.checks,
+                                            status,
+                                            json_body.as_ref(),
+                                        ) {
+                                            all_ok = false;
+                                            step_err =
+                                                Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                        } else if st.compiled.checks.is_empty() && status >= 400 {
+                                            all_ok = false;
+                                            step_err = Some(format!("HTTP {status}"));
+                                        }
+
+                                        if let Some(ext_err) = extract_err {
+                                            all_ok = false;
+                                            step_err =
+                                                Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                        }
+                                    }
+
                                     let body_text = if resp.body.is_empty() {
                                         None
                                     } else {
@@ -1470,7 +1811,7 @@ impl ScenarioRunner {
                                     trace_steps.push(SmokeStepTrace {
                                         scenario: sc.name.clone(),
                                         step: taint_guard.scrub_url(&st.compiled.label),
-                                        method: st.compiled.method_str().to_string(),
+                                        method: h3_cfg.method.as_str().to_string(),
                                         url: taint_guard.scrub_url(&url),
                                         status: Some(status),
                                         duration_ms: resp.request_duration.as_secs_f64() * 1000.0,
@@ -1479,6 +1820,11 @@ impl ScenarioRunner {
                                         response_body_snippet: body_snip,
                                         error: step_err,
                                     });
+                                    #[cfg(feature = "scripting")]
+                                    if let Some(next_idx) = after_jump {
+                                        step_idx = next_idx;
+                                        continue;
+                                    }
                                 }
                                 Err(err) => {
                                     all_ok = false;
@@ -1489,7 +1835,7 @@ impl ScenarioRunner {
                                     trace_steps.push(SmokeStepTrace {
                                         scenario: sc.name.clone(),
                                         step: taint_guard.scrub_url(&st.compiled.label),
-                                        method: st.compiled.method_str().to_string(),
+                                        method: h3_cfg.method.as_str().to_string(),
                                         url: taint_guard.scrub_url(&url),
                                         status: None,
                                         duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
@@ -1501,9 +1847,11 @@ impl ScenarioRunner {
                                     break;
                                 }
                             }
+                            step_idx += 1;
                             continue;
                         }
 
+                        let req_method_str = req.method.as_str().to_string();
                         match execute_compiled_step(
                             &self.runtime.pool,
                             0,
@@ -1516,34 +1864,110 @@ impl ScenarioRunner {
                         {
                             Ok(resp) => {
                                 let status = resp.status.as_u16();
-                                let json_body: Option<Value> =
-                                    serde_json::from_slice(&resp.body).ok();
-                                let extract_err = taint_and_apply_extracts(
-                                    &mut taint_guard,
-                                    &mut ctx,
-                                    &st.compiled.label,
-                                    &st.compiled.extracts,
-                                    json_body.as_ref(),
-                                );
-                                let mut step_err = None;
-                                if let Err(chk_err) = evaluate_compiled_checks(
-                                    &st.compiled.checks,
-                                    status,
-                                    json_body.as_ref(),
-                                ) {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
-                                } else if st.compiled.checks.is_empty() && status >= 400 {
-                                    all_ok = false;
-                                    step_err = Some(format!("HTTP {status}"));
-                                }
-
-                                if let Some(ext_err) = extract_err {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
-                                }
-
                                 let resp_hdrs = header_map_to_pairs(&resp.headers);
+                                #[cfg(feature = "scripting")]
+                                let mut after_jump: Option<usize> = None;
+                                #[cfg(feature = "scripting")]
+                                let mut after_skip = false;
+                                #[cfg(feature = "scripting")]
+                                if let Some(hook) = &st.after_response {
+                                    let hook_resp = HookResponse {
+                                        status,
+                                        headers: pairs_to_btree(&resp_hdrs),
+                                        body: String::from_utf8_lossy(&resp.body).into_owned(),
+                                        vars: template_ctx_to_btree(&ctx),
+                                    };
+                                    match invoke_after_response(
+                                        &self.runtime,
+                                        sc,
+                                        hook,
+                                        hook_resp,
+                                        &mut ctx,
+                                        &mut taint_guard,
+                                        &mut jump_count,
+                                    ) {
+                                        Ok(HookStepControl::Proceed) => {}
+                                        Ok(HookStepControl::SkipStep) => {
+                                            after_skip = true;
+                                        }
+                                        Ok(HookStepControl::JumpTo(next_idx)) => {
+                                            after_jump = Some(next_idx);
+                                        }
+                                        Ok(HookStepControl::AbortIteration(reason)) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: req_method_str,
+                                                url: taint_guard.scrub_url(&url),
+                                                status: Some(status),
+                                                duration_ms: resp.duration.as_secs_f64() * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: None,
+                                                error: Some(taint_guard.scrub_str(&reason)),
+                                            });
+                                            break;
+                                        }
+                                        Err(err_msg) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: req_method_str,
+                                                url: taint_guard.scrub_url(&url),
+                                                status: Some(status),
+                                                duration_ms: resp.duration.as_secs_f64() * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: None,
+                                                error: Some(taint_guard.scrub_str(&err_msg)),
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                #[cfg(feature = "scripting")]
+                                let skip_eval = after_skip || after_jump.is_some();
+                                #[cfg(not(feature = "scripting"))]
+                                let skip_eval = false;
+
+                                let mut step_err = None;
+                                if !skip_eval {
+                                    let json_body: Option<Value> =
+                                        serde_json::from_slice(&resp.body).ok();
+                                    let extract_err = taint_and_apply_extracts(
+                                        &mut taint_guard,
+                                        &mut ctx,
+                                        &st.compiled.label,
+                                        &st.compiled.extracts,
+                                        json_body.as_ref(),
+                                    );
+                                    if let Err(chk_err) = evaluate_compiled_checks(
+                                        &st.compiled.checks,
+                                        status,
+                                        json_body.as_ref(),
+                                    ) {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                    } else if st.compiled.checks.is_empty() && status >= 400 {
+                                        all_ok = false;
+                                        step_err = Some(format!("HTTP {status}"));
+                                    }
+
+                                    if let Some(ext_err) = extract_err {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                    }
+                                }
+
                                 let body_snip = if resp.body.is_empty() {
                                     None
                                 } else {
@@ -1556,7 +1980,7 @@ impl ScenarioRunner {
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
                                     step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: st.compiled.method_str().to_string(),
+                                    method: req_method_str,
                                     url: taint_guard.scrub_url(&url),
                                     status: Some(status),
                                     duration_ms: resp.duration.as_secs_f64() * 1000.0,
@@ -1565,13 +1989,18 @@ impl ScenarioRunner {
                                     response_body_snippet: body_snip,
                                     error: step_err,
                                 });
+                                #[cfg(feature = "scripting")]
+                                if let Some(next_idx) = after_jump {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
                             }
                             Err(err) => {
                                 all_ok = false;
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
                                     step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: st.compiled.method_str().to_string(),
+                                    method: req_method_str,
                                     url: taint_guard.scrub_url(&url),
                                     status: None,
                                     duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
@@ -1590,27 +2019,144 @@ impl ScenarioRunner {
                         calls_per_connection,
                         ..
                     } => {
-                        let url = join_target_and_path(&self.runtime.target_base, method);
-                        let (req_headers, req_json) = match st.compiled.render_grpc_request(&ctx) {
-                            Ok(r) => r,
-                            Err(err) => {
-                                all_ok = false;
-                                trace_steps.push(SmokeStepTrace {
-                                    scenario: sc.name.clone(),
-                                    step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: "GRPC".to_string(),
-                                    url: taint_guard.scrub_url(&url),
-                                    status: None,
-                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                    request_headers: Vec::new(),
-                                    response_headers: Vec::new(),
-                                    response_body_snippet: None,
-                                    error: Some(taint_guard.scrub_str(&err.to_string())),
-                                });
-                                break;
+                        #[allow(unused_mut)]
+                        let mut rpc_method = method.clone();
+                        #[allow(unused_mut)]
+                        let mut url = join_target_and_path(&self.runtime.target_base, &rpc_method);
+                        #[allow(unused_mut)]
+                        let (mut req_headers, mut req_json) =
+                            match st.compiled.render_grpc_request(&ctx) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "GRPC".to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: Vec::new(),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err.to_string())),
+                                    });
+                                    break;
+                                }
+                            };
+                        #[allow(unused_mut)]
+                        let mut req_hdrs = header_map_to_pairs(&req_headers);
+
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &st.before_request {
+                            let orig_path = rpc_method.clone();
+                            let orig_body = serde_json::to_string(&req_json)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            let hook_req = HookRequest {
+                                method: "GRPC".to_string(),
+                                path: orig_path.clone(),
+                                headers: pairs_to_btree(&req_hdrs),
+                                body: orig_body.clone(),
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_before_request(
+                                &self.runtime,
+                                sc,
+                                hook,
+                                hook_req,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok((mutated, HookStepControl::Proceed)) => {
+                                    let apply_res: Result<(), LifecycleError> = (|| {
+                                        if mutated.path != orig_path {
+                                            rpc_method = mutated.path;
+                                            url = join_target_and_path(
+                                                &self.runtime.target_base,
+                                                &rpc_method,
+                                            );
+                                        }
+                                        req_headers = btree_to_header_map(&mutated.headers)?;
+                                        if mutated.body != orig_body {
+                                            req_json = if mutated.body.trim().is_empty() {
+                                                serde_json::json!({})
+                                            } else {
+                                                serde_json::from_str(&mutated.body).map_err(
+                                                    |e| LifecycleError::InvalidJsonPayload {
+                                                        field: format!(
+                                                            "{}/grpc/json",
+                                                            st.compiled.label
+                                                        ),
+                                                        detail: e.to_string(),
+                                                    },
+                                                )?
+                                            };
+                                        }
+                                        Ok(())
+                                    })(
+                                    );
+                                    if let Err(err) = apply_res {
+                                        all_ok = false;
+                                        trace_steps.push(SmokeStepTrace {
+                                            scenario: sc.name.clone(),
+                                            step: taint_guard.scrub_url(&st.compiled.label),
+                                            method: "GRPC".to_string(),
+                                            url: taint_guard.scrub_url(&url),
+                                            status: None,
+                                            duration_ms: step_start.elapsed().as_secs_f64()
+                                                * 1000.0,
+                                            request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                            response_headers: Vec::new(),
+                                            response_body_snippet: None,
+                                            error: Some(taint_guard.scrub_str(&err.to_string())),
+                                        });
+                                        break;
+                                    }
+                                    req_hdrs = header_map_to_pairs(&req_headers);
+                                }
+                                Ok((_, HookStepControl::SkipStep)) => {
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::AbortIteration(reason))) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "GRPC".to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&reason)),
+                                    });
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "GRPC".to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err_msg)),
+                                    });
+                                    break;
+                                }
                             }
-                        };
-                        let req_hdrs = header_map_to_pairs(&req_headers);
+                        }
 
                         let client = match get_or_connect_grpc_client(
                             &self.runtime,
@@ -1639,60 +2185,143 @@ impl ScenarioRunner {
                         };
 
                         match client
-                            .unary_json_outcome(method, &req_json, Some(&req_headers))
+                            .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
                             .await
                         {
                             Ok(outcome) => {
                                 let status_u16 = u16::try_from(outcome.status_code).ok();
-                                let extract_err = taint_and_apply_extracts(
-                                    &mut taint_guard,
-                                    &mut ctx,
-                                    &st.compiled.label,
-                                    &st.compiled.extracts,
-                                    outcome.response_json.as_ref(),
-                                );
-                                let mut step_err = None;
-                                if let Err(chk_err) = evaluate_compiled_grpc_checks(
-                                    &st.compiled.checks,
-                                    outcome.status_code,
-                                    outcome.response_json.as_ref(),
-                                ) {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
-                                } else if st.compiled.checks.is_empty() && outcome.status_code != 0
-                                {
-                                    all_ok = false;
-                                    let msg = if outcome.status_message.is_empty() {
-                                        format!("gRPC status {}", outcome.status_code)
-                                    } else {
-                                        format!(
-                                            "gRPC status {}: {}",
-                                            outcome.status_code, outcome.status_message
-                                        )
-                                    };
-                                    step_err = Some(taint_guard.scrub_str(&msg));
-                                }
-
-                                if let Some(ext_err) = extract_err {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
-                                }
-
                                 let resp_hdrs = header_map_to_pairs(&outcome.metadata);
-                                let body_snip =
+                                let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
                                     if let Some(json) = &outcome.response_json {
                                         serde_json::to_string(json).ok().map(|s| {
                                             let trunc = truncate_utf8(&s, 1024);
-                                            taint_guard.scrub_str(trunc)
+                                            guard.scrub_str(trunc)
                                         })
                                     } else if !outcome.status_message.is_empty() {
-                                        Some(taint_guard.scrub_str(truncate_utf8(
+                                        Some(guard.scrub_str(truncate_utf8(
                                             &outcome.status_message,
                                             1024,
                                         )))
                                     } else {
                                         None
+                                    }
+                                };
+
+                                #[cfg(feature = "scripting")]
+                                let mut after_jump: Option<usize> = None;
+                                #[cfg(feature = "scripting")]
+                                let mut after_skip = false;
+                                #[cfg(feature = "scripting")]
+                                if let Some(hook) = &st.after_response {
+                                    let resp_body_str = outcome
+                                        .response_json
+                                        .as_ref()
+                                        .and_then(|v| serde_json::to_string(v).ok())
+                                        .unwrap_or_else(|| outcome.status_message.clone());
+                                    let hook_resp = HookResponse {
+                                        status: status_u16.unwrap_or(u16::MAX),
+                                        headers: pairs_to_btree(&resp_hdrs),
+                                        body: resp_body_str,
+                                        vars: template_ctx_to_btree(&ctx),
                                     };
+                                    match invoke_after_response(
+                                        &self.runtime,
+                                        sc,
+                                        hook,
+                                        hook_resp,
+                                        &mut ctx,
+                                        &mut taint_guard,
+                                        &mut jump_count,
+                                    ) {
+                                        Ok(HookStepControl::Proceed) => {}
+                                        Ok(HookStepControl::SkipStep) => {
+                                            after_skip = true;
+                                        }
+                                        Ok(HookStepControl::JumpTo(next_idx)) => {
+                                            after_jump = Some(next_idx);
+                                        }
+                                        Ok(HookStepControl::AbortIteration(reason)) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: "GRPC".to_string(),
+                                                url: taint_guard.scrub_url(&url),
+                                                status: status_u16,
+                                                duration_ms: outcome.latency.as_secs_f64() * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: make_body_snip(&taint_guard),
+                                                error: Some(taint_guard.scrub_str(&reason)),
+                                            });
+                                            break;
+                                        }
+                                        Err(err_msg) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: "GRPC".to_string(),
+                                                url: taint_guard.scrub_url(&url),
+                                                status: status_u16,
+                                                duration_ms: outcome.latency.as_secs_f64() * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: make_body_snip(&taint_guard),
+                                                error: Some(taint_guard.scrub_str(&err_msg)),
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                #[cfg(feature = "scripting")]
+                                let skip_eval = after_skip || after_jump.is_some();
+                                #[cfg(not(feature = "scripting"))]
+                                let skip_eval = false;
+
+                                let mut step_err = None;
+                                if !skip_eval {
+                                    let extract_err = taint_and_apply_extracts(
+                                        &mut taint_guard,
+                                        &mut ctx,
+                                        &st.compiled.label,
+                                        &st.compiled.extracts,
+                                        outcome.response_json.as_ref(),
+                                    );
+                                    if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                                        &st.compiled.checks,
+                                        outcome.status_code,
+                                        outcome.response_json.as_ref(),
+                                    ) {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                    } else if st.compiled.checks.is_empty()
+                                        && outcome.status_code != 0
+                                    {
+                                        all_ok = false;
+                                        let msg = if outcome.status_message.is_empty() {
+                                            format!("gRPC status {}", outcome.status_code)
+                                        } else {
+                                            format!(
+                                                "gRPC status {}: {}",
+                                                outcome.status_code, outcome.status_message
+                                            )
+                                        };
+                                        step_err = Some(taint_guard.scrub_str(&msg));
+                                    }
+
+                                    if let Some(ext_err) = extract_err {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                    }
+                                }
 
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
@@ -1703,9 +2332,14 @@ impl ScenarioRunner {
                                     duration_ms: outcome.latency.as_secs_f64() * 1000.0,
                                     request_headers: taint_guard.scrub_headers(&req_hdrs),
                                     response_headers: taint_guard.scrub_headers(&resp_hdrs),
-                                    response_body_snippet: body_snip,
+                                    response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
+                                #[cfg(feature = "scripting")]
+                                if let Some(next_idx) = after_jump {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
                             }
                             Err(err) => {
                                 if let Some(grpc_state) = self.runtime.grpc.as_ref() {
@@ -1735,7 +2369,8 @@ impl ScenarioRunner {
                         send_interval,
                         ..
                     } => {
-                        let (uri, req_headers, payload, url) = match st
+                        #[allow(unused_mut)]
+                        let (mut uri, mut req_headers, mut payload, mut url) = match st
                             .compiled
                             .render_ws_request(&self.runtime.target_base, &ctx)
                         {
@@ -1757,7 +2392,128 @@ impl ScenarioRunner {
                                 break;
                             }
                         };
-                        let req_hdrs = header_map_to_pairs(&req_headers);
+                        #[allow(unused_mut)]
+                        let mut req_hdrs = header_map_to_pairs(&req_headers);
+
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &st.before_request {
+                            let orig_path = uri
+                                .path_and_query()
+                                .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                            let orig_body = match &payload {
+                                WsFramePayload::Text(t) => t.clone(),
+                                WsFramePayload::Binary(b) => {
+                                    String::from_utf8_lossy(b).into_owned()
+                                }
+                            };
+                            let hook_req = HookRequest {
+                                method: "WS".to_string(),
+                                path: orig_path.clone(),
+                                headers: pairs_to_btree(&req_hdrs),
+                                body: orig_body.clone(),
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_before_request(
+                                &self.runtime,
+                                sc,
+                                hook,
+                                hook_req,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok((mutated, HookStepControl::Proceed)) => {
+                                    let apply_res: Result<(), LifecycleError> = (|| {
+                                        if mutated.path != orig_path {
+                                            url = join_target_and_path(
+                                                &self.runtime.target_base,
+                                                &mutated.path,
+                                            );
+                                            uri = url.parse::<Uri>().map_err(|e| {
+                                                LifecycleError::InvalidUri {
+                                                    uri: url.clone(),
+                                                    detail: e.to_string(),
+                                                }
+                                            })?;
+                                        }
+                                        req_headers = btree_to_header_map(&mutated.headers)?;
+                                        if mutated.body != orig_body {
+                                            payload = match payload {
+                                                WsFramePayload::Text(_) => {
+                                                    WsFramePayload::Text(mutated.body)
+                                                }
+                                                WsFramePayload::Binary(_) => {
+                                                    WsFramePayload::Binary(Bytes::from(
+                                                        mutated.body,
+                                                    ))
+                                                }
+                                            };
+                                        }
+                                        Ok(())
+                                    })(
+                                    );
+                                    if let Err(err) = apply_res {
+                                        all_ok = false;
+                                        trace_steps.push(SmokeStepTrace {
+                                            scenario: sc.name.clone(),
+                                            step: taint_guard.scrub_url(&st.compiled.label),
+                                            method: "WS".to_string(),
+                                            url: taint_guard.scrub_url(&url),
+                                            status: None,
+                                            duration_ms: step_start.elapsed().as_secs_f64()
+                                                * 1000.0,
+                                            request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                            response_headers: Vec::new(),
+                                            response_body_snippet: None,
+                                            error: Some(taint_guard.scrub_str(&err.to_string())),
+                                        });
+                                        break;
+                                    }
+                                    req_hdrs = header_map_to_pairs(&req_headers);
+                                }
+                                Ok((_, HookStepControl::SkipStep)) => {
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::AbortIteration(reason))) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "WS".to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&reason)),
+                                    });
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "WS".to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err_msg)),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+
                         let sig_rx = self.runtime.shutdown_signal.subscribe();
 
                         match execute_ws_step(
@@ -1774,47 +2530,137 @@ impl ScenarioRunner {
                         .await
                         {
                             Ok(ws_out) => {
-                                let json_body: Option<Value> = ws_out
-                                    .last_frame_payload
-                                    .as_deref()
-                                    .and_then(|b| serde_json::from_slice(b).ok());
-                                let extract_err = taint_and_apply_extracts(
-                                    &mut taint_guard,
-                                    &mut ctx,
-                                    &st.compiled.label,
-                                    &st.compiled.extracts,
-                                    json_body.as_ref(),
-                                );
-                                let mut step_err = None;
-                                if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
-                                    &st.compiled.checks,
-                                    None,
-                                    None,
-                                    json_body.as_ref(),
-                                ) {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
-                                }
-                                if let Some(ext_err) = extract_err {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
+                                let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
+                                    let last_frame = ws_out.last_frame_text.as_deref().map(|s| {
+                                        let scrubbed = guard.scrub_str(s);
+                                        truncate_utf8(&scrubbed, 512).to_owned()
+                                    });
+                                    let summary_json = serde_json::json!({
+                                        "frames_sent": ws_out.frames_sent,
+                                        "frames_received": ws_out.frames_received,
+                                        "pings_sent": ws_out.pings_sent,
+                                        "pongs_received": ws_out.pongs_received,
+                                        "last_frame": last_frame,
+                                    });
+                                    serde_json::to_string(&summary_json)
+                                        .ok()
+                                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                                };
+
+                                #[cfg(feature = "scripting")]
+                                let mut after_jump: Option<usize> = None;
+                                #[cfg(feature = "scripting")]
+                                let mut after_skip = false;
+                                #[cfg(feature = "scripting")]
+                                if let Some(hook) = &st.after_response {
+                                    let resp_body = ws_out
+                                        .last_frame_text
+                                        .clone()
+                                        .or_else(|| {
+                                            ws_out
+                                                .last_frame_payload
+                                                .as_deref()
+                                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                        })
+                                        .unwrap_or_default();
+                                    let hook_resp = HookResponse {
+                                        status: 101,
+                                        headers: pairs_to_btree(&resp_hdrs),
+                                        body: resp_body,
+                                        vars: template_ctx_to_btree(&ctx),
+                                    };
+                                    match invoke_after_response(
+                                        &self.runtime,
+                                        sc,
+                                        hook,
+                                        hook_resp,
+                                        &mut ctx,
+                                        &mut taint_guard,
+                                        &mut jump_count,
+                                    ) {
+                                        Ok(HookStepControl::Proceed) => {}
+                                        Ok(HookStepControl::SkipStep) => {
+                                            after_skip = true;
+                                        }
+                                        Ok(HookStepControl::JumpTo(next_idx)) => {
+                                            after_jump = Some(next_idx);
+                                        }
+                                        Ok(HookStepControl::AbortIteration(reason)) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: "WS".to_string(),
+                                                url: taint_guard.scrub_url(&url),
+                                                status: Some(101),
+                                                duration_ms: ws_out.total_duration.as_secs_f64()
+                                                    * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: make_body_snip(&taint_guard),
+                                                error: Some(taint_guard.scrub_str(&reason)),
+                                            });
+                                            break;
+                                        }
+                                        Err(err_msg) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: "WS".to_string(),
+                                                url: taint_guard.scrub_url(&url),
+                                                status: Some(101),
+                                                duration_ms: ws_out.total_duration.as_secs_f64()
+                                                    * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: make_body_snip(&taint_guard),
+                                                error: Some(taint_guard.scrub_str(&err_msg)),
+                                            });
+                                            break;
+                                        }
+                                    }
                                 }
 
-                                let last_frame = ws_out.last_frame_text.as_deref().map(|s| {
-                                    let scrubbed = taint_guard.scrub_str(s);
-                                    truncate_utf8(&scrubbed, 512).to_owned()
-                                });
-                                let summary_json = serde_json::json!({
-                                    "frames_sent": ws_out.frames_sent,
-                                    "frames_received": ws_out.frames_received,
-                                    "pings_sent": ws_out.pings_sent,
-                                    "pongs_received": ws_out.pongs_received,
-                                    "last_frame": last_frame,
-                                });
-                                let body_snip = serde_json::to_string(&summary_json)
-                                    .ok()
-                                    .map(|s| taint_guard.scrub_str(truncate_utf8(&s, 1024)));
-                                let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
+                                #[cfg(feature = "scripting")]
+                                let skip_eval = after_skip || after_jump.is_some();
+                                #[cfg(not(feature = "scripting"))]
+                                let skip_eval = false;
+
+                                let mut step_err = None;
+                                if !skip_eval {
+                                    let json_body: Option<Value> = ws_out
+                                        .last_frame_payload
+                                        .as_deref()
+                                        .and_then(|b| serde_json::from_slice(b).ok());
+                                    let extract_err = taint_and_apply_extracts(
+                                        &mut taint_guard,
+                                        &mut ctx,
+                                        &st.compiled.label,
+                                        &st.compiled.extracts,
+                                        json_body.as_ref(),
+                                    );
+                                    if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
+                                        &st.compiled.checks,
+                                        None,
+                                        None,
+                                        json_body.as_ref(),
+                                    ) {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                    }
+                                    if let Some(ext_err) = extract_err {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                    }
+                                }
 
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
@@ -1825,9 +2671,14 @@ impl ScenarioRunner {
                                     duration_ms: ws_out.total_duration.as_secs_f64() * 1000.0,
                                     request_headers: taint_guard.scrub_headers(&req_hdrs),
                                     response_headers: taint_guard.scrub_headers(&resp_hdrs),
-                                    response_body_snippet: body_snip,
+                                    response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
+                                #[cfg(feature = "scripting")]
+                                if let Some(next_idx) = after_jump {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
                             }
                             Err(WsAttemptError::Protocol(ProtocolError::WsUpgradeHttp {
                                 status,
@@ -1882,7 +2733,8 @@ impl ScenarioRunner {
                         collect_events,
                         ..
                     } => {
-                        let (method, uri, req_headers, req_body, url) = match st
+                        #[allow(unused_mut)]
+                        let (mut method, mut uri, mut req_headers, mut req_body, mut url) = match st
                             .compiled
                             .render_sse_request(&self.runtime.target_base, &ctx)
                         {
@@ -1904,7 +2756,127 @@ impl ScenarioRunner {
                                 break;
                             }
                         };
-                        let req_hdrs = header_map_to_pairs(&req_headers);
+                        #[allow(unused_mut)]
+                        let mut req_hdrs = header_map_to_pairs(&req_headers);
+
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &st.before_request {
+                            let orig_path = uri
+                                .path_and_query()
+                                .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                            let orig_body = req_body
+                                .as_deref()
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_default();
+                            let hook_req = HookRequest {
+                                method: method.as_str().to_string(),
+                                path: orig_path.clone(),
+                                headers: pairs_to_btree(&req_hdrs),
+                                body: orig_body.clone(),
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_before_request(
+                                &self.runtime,
+                                sc,
+                                hook,
+                                hook_req,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok((mutated, HookStepControl::Proceed)) => {
+                                    let apply_res: Result<(), LifecycleError> = (|| {
+                                        method = Method::from_bytes(mutated.method.as_bytes())
+                                            .map_err(|e| LifecycleError::InvalidMethod {
+                                                method: mutated.method.clone(),
+                                                detail: e.to_string(),
+                                            })?;
+                                        if mutated.path != orig_path {
+                                            url = join_target_and_path(
+                                                &self.runtime.target_base,
+                                                &mutated.path,
+                                            );
+                                            uri = url.parse::<Uri>().map_err(|e| {
+                                                LifecycleError::InvalidUri {
+                                                    uri: url.clone(),
+                                                    detail: e.to_string(),
+                                                }
+                                            })?;
+                                        }
+                                        req_headers = btree_to_header_map(&mutated.headers)?;
+                                        if mutated.body != orig_body {
+                                            req_body = if mutated.body.is_empty() {
+                                                None
+                                            } else {
+                                                Some(Bytes::from(mutated.body))
+                                            };
+                                        }
+                                        Ok(())
+                                    })(
+                                    );
+                                    if let Err(err) = apply_res {
+                                        all_ok = false;
+                                        trace_steps.push(SmokeStepTrace {
+                                            scenario: sc.name.clone(),
+                                            step: taint_guard.scrub_url(&st.compiled.label),
+                                            method: method.as_str().to_string(),
+                                            url: taint_guard.scrub_url(&url),
+                                            status: None,
+                                            duration_ms: step_start.elapsed().as_secs_f64()
+                                                * 1000.0,
+                                            request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                            response_headers: Vec::new(),
+                                            response_body_snippet: None,
+                                            error: Some(taint_guard.scrub_str(&err.to_string())),
+                                        });
+                                        break;
+                                    }
+                                    req_hdrs = header_map_to_pairs(&req_headers);
+                                }
+                                Ok((_, HookStepControl::SkipStep)) => {
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok((_, HookStepControl::AbortIteration(reason))) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: method.as_str().to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&reason)),
+                                    });
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: method.as_str().to_string(),
+                                        url: taint_guard.scrub_url(&url),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err_msg)),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+
+                        let req_method_str = method.as_str().to_string();
                         let sse_cfg = SseConfig {
                             uri,
                             method,
@@ -1927,75 +2899,170 @@ impl ScenarioRunner {
                         match sse_res {
                             Ok(summary) => {
                                 let status = summary.status.as_u16();
+                                let resp_hdrs = header_map_to_pairs(&summary.response_headers);
                                 let json_body = sse_summary_to_json(&summary);
-                                let extract_err = taint_and_apply_extracts(
-                                    &mut taint_guard,
-                                    &mut ctx,
-                                    &st.compiled.label,
-                                    &st.compiled.extracts,
-                                    json_body.as_ref(),
-                                );
-                                let mut step_err = None;
-                                if let Err(chk_err) = evaluate_compiled_sse_checks(
-                                    &st.compiled.checks,
-                                    status,
-                                    summary.events_total as usize,
-                                    json_body.as_ref(),
-                                ) {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
-                                } else if !summary.completed_cleanly {
-                                    all_ok = false;
-                                    step_err =
-                                        Some("SSE stream terminated prematurely".to_string());
-                                } else if st.compiled.checks.is_empty() && status >= 400 {
-                                    all_ok = false;
-                                    step_err = Some(format!("HTTP {status}"));
-                                }
-                                if let Some(ext_err) = extract_err {
-                                    all_ok = false;
-                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
-                                }
-
-                                let last_event_data = summary
-                                    .events
-                                    .last()
-                                    .and_then(|ev| std::str::from_utf8(&ev.data).ok())
-                                    .map(|s| {
-                                        let scrubbed = taint_guard.scrub_str(s);
-                                        truncate_utf8(&scrubbed, 512).to_owned()
-                                    })
-                                    .or_else(|| {
-                                        summary.raw_error_body.as_deref().map(|b| {
-                                            let raw = String::from_utf8_lossy(b);
-                                            let scrubbed = taint_guard.scrub_str(&raw);
+                                let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
+                                    let last_event_data = summary
+                                        .events
+                                        .last()
+                                        .and_then(|ev| std::str::from_utf8(&ev.data).ok())
+                                        .map(|s| {
+                                            let scrubbed = guard.scrub_str(s);
                                             truncate_utf8(&scrubbed, 512).to_owned()
                                         })
+                                        .or_else(|| {
+                                            summary.raw_error_body.as_deref().map(|b| {
+                                                let raw = String::from_utf8_lossy(b);
+                                                let scrubbed = guard.scrub_str(&raw);
+                                                truncate_utf8(&scrubbed, 512).to_owned()
+                                            })
+                                        });
+                                    let summary_json = serde_json::json!({
+                                        "events_total": summary.events_total,
+                                        "ttfe_ms": summary.ttfe.map(|d| d.as_secs_f64() * 1000.0),
+                                        "completed_cleanly": summary.completed_cleanly,
+                                        "bytes_received": summary.bytes_received,
+                                        "last_event_data": last_event_data,
                                     });
-                                let summary_json = serde_json::json!({
-                                    "events_total": summary.events_total,
-                                    "ttfe_ms": summary.ttfe.map(|d| d.as_secs_f64() * 1000.0),
-                                    "completed_cleanly": summary.completed_cleanly,
-                                    "bytes_received": summary.bytes_received,
-                                    "last_event_data": last_event_data,
-                                });
-                                let body_snip = serde_json::to_string(&summary_json)
-                                    .ok()
-                                    .map(|s| taint_guard.scrub_str(truncate_utf8(&s, 1024)));
-                                let resp_hdrs = header_map_to_pairs(&summary.response_headers);
+                                    serde_json::to_string(&summary_json)
+                                        .ok()
+                                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                                };
+
+                                #[cfg(feature = "scripting")]
+                                let mut after_jump: Option<usize> = None;
+                                #[cfg(feature = "scripting")]
+                                let mut after_skip = false;
+                                #[cfg(feature = "scripting")]
+                                if let Some(hook) = &st.after_response {
+                                    let resp_body_str = json_body
+                                        .as_ref()
+                                        .and_then(|v| serde_json::to_string(v).ok())
+                                        .or_else(|| {
+                                            summary
+                                                .raw_error_body
+                                                .as_deref()
+                                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                        })
+                                        .unwrap_or_default();
+                                    let hook_resp = HookResponse {
+                                        status,
+                                        headers: pairs_to_btree(&resp_hdrs),
+                                        body: resp_body_str,
+                                        vars: template_ctx_to_btree(&ctx),
+                                    };
+                                    match invoke_after_response(
+                                        &self.runtime,
+                                        sc,
+                                        hook,
+                                        hook_resp,
+                                        &mut ctx,
+                                        &mut taint_guard,
+                                        &mut jump_count,
+                                    ) {
+                                        Ok(HookStepControl::Proceed) => {}
+                                        Ok(HookStepControl::SkipStep) => {
+                                            after_skip = true;
+                                        }
+                                        Ok(HookStepControl::JumpTo(next_idx)) => {
+                                            after_jump = Some(next_idx);
+                                        }
+                                        Ok(HookStepControl::AbortIteration(reason)) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: req_method_str,
+                                                url: taint_guard.scrub_url(&url),
+                                                status: Some(status),
+                                                duration_ms: summary.stream_duration.as_secs_f64()
+                                                    * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: make_body_snip(&taint_guard),
+                                                error: Some(taint_guard.scrub_str(&reason)),
+                                            });
+                                            break;
+                                        }
+                                        Err(err_msg) => {
+                                            all_ok = false;
+                                            trace_steps.push(SmokeStepTrace {
+                                                scenario: sc.name.clone(),
+                                                step: taint_guard.scrub_url(&st.compiled.label),
+                                                method: req_method_str,
+                                                url: taint_guard.scrub_url(&url),
+                                                status: Some(status),
+                                                duration_ms: summary.stream_duration.as_secs_f64()
+                                                    * 1000.0,
+                                                request_headers: taint_guard
+                                                    .scrub_headers(&req_hdrs),
+                                                response_headers: taint_guard
+                                                    .scrub_headers(&resp_hdrs),
+                                                response_body_snippet: make_body_snip(&taint_guard),
+                                                error: Some(taint_guard.scrub_str(&err_msg)),
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                #[cfg(feature = "scripting")]
+                                let skip_eval = after_skip || after_jump.is_some();
+                                #[cfg(not(feature = "scripting"))]
+                                let skip_eval = false;
+
+                                let mut step_err = None;
+                                if !skip_eval {
+                                    let extract_err = taint_and_apply_extracts(
+                                        &mut taint_guard,
+                                        &mut ctx,
+                                        &st.compiled.label,
+                                        &st.compiled.extracts,
+                                        json_body.as_ref(),
+                                    );
+                                    if let Err(chk_err) = evaluate_compiled_sse_checks(
+                                        &st.compiled.checks,
+                                        status,
+                                        summary.events_total as usize,
+                                        json_body.as_ref(),
+                                    ) {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                    } else if !summary.completed_cleanly {
+                                        all_ok = false;
+                                        step_err =
+                                            Some("SSE stream terminated prematurely".to_string());
+                                    } else if st.compiled.checks.is_empty() && status >= 400 {
+                                        all_ok = false;
+                                        step_err = Some(format!("HTTP {status}"));
+                                    }
+                                    if let Some(ext_err) = extract_err {
+                                        all_ok = false;
+                                        step_err =
+                                            Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                    }
+                                }
 
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
                                     step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: st.compiled.method_str().to_string(),
+                                    method: req_method_str,
                                     url: taint_guard.scrub_url(&url),
                                     status: Some(status),
                                     duration_ms: summary.stream_duration.as_secs_f64() * 1000.0,
                                     request_headers: taint_guard.scrub_headers(&req_hdrs),
                                     response_headers: taint_guard.scrub_headers(&resp_hdrs),
-                                    response_body_snippet: body_snip,
+                                    response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
+                                #[cfg(feature = "scripting")]
+                                if let Some(next_idx) = after_jump {
+                                    step_idx = next_idx;
+                                    continue;
+                                }
                             }
                             Err(err) => {
                                 all_ok = false;
@@ -2006,7 +3073,7 @@ impl ScenarioRunner {
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
                                     step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: st.compiled.method_str().to_string(),
+                                    method: req_method_str,
                                     url: taint_guard.scrub_url(&url),
                                     status: None,
                                     duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
@@ -2042,6 +3109,7 @@ impl ScenarioRunner {
                         break;
                     }
                 }
+                step_idx += 1;
             }
         }
 
@@ -2069,6 +3137,7 @@ impl ScenarioRunner {
 
     /// Execute the full `setup` -> `auth` -> `phases` -> `teardown` lifecycle.
     pub async fn run(&self, install_ctrl_c: bool) -> Result<RunSummary, RunnerError> {
+        self.ensure_scripting_allowed()?;
         let ctrl_c_handle = if install_ctrl_c {
             Some(self.runtime.shutdown_signal.spawn_ctrl_c_listener())
         } else {
@@ -2335,7 +3404,11 @@ async fn execute_iteration(
         }
     }
 
-    for (step_idx, step) in scenario.steps.iter().enumerate() {
+    let mut step_idx = 0usize;
+    #[cfg(feature = "scripting")]
+    let mut jump_count = 0usize;
+    while step_idx < scenario.steps.len() {
+        let step = &scenario.steps[step_idx];
         if rt.shutdown_signal.stage() >= 1 {
             break;
         }
@@ -2349,6 +3422,7 @@ async fn execute_iteration(
                     ..Default::default()
                 },
             );
+            step_idx += 1;
             continue;
         }
 
@@ -2357,7 +3431,8 @@ async fn execute_iteration(
 
         match &step.compiled.kind {
             CompiledStepKind::Http { .. } => {
-                let (req, url) = match step.compiled.render_request(&rt.target_base, &ctx) {
+                #[allow(unused_mut)]
+                let (mut req, mut url) = match step.compiled.render_request(&rt.target_base, &ctx) {
                     Ok(r) => r,
                     Err(err) => {
                         rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
@@ -2391,7 +3466,122 @@ async fn execute_iteration(
                     }
                 };
 
-                let req_hdrs = header_map_to_pairs(&req.headers);
+                #[allow(unused_mut)]
+                let mut req_hdrs = header_map_to_pairs(&req.headers);
+
+                #[cfg(feature = "scripting")]
+                if let Some(hook) = &step.before_request {
+                    let orig_path = req
+                        .uri
+                        .path_and_query()
+                        .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                    let orig_body = match &req.body {
+                        RequestBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                        _ => String::new(),
+                    };
+                    let hook_req = HookRequest {
+                        method: req.method.as_str().to_string(),
+                        path: orig_path.clone(),
+                        headers: pairs_to_btree(&req_hdrs),
+                        body: orig_body.clone(),
+                        vars: template_ctx_to_btree(&ctx),
+                    };
+                    match invoke_before_request(
+                        &rt,
+                        scenario,
+                        hook,
+                        hook_req,
+                        &mut ctx,
+                        &mut taint_guard,
+                        &mut jump_count,
+                    ) {
+                        Ok((mutated, HookStepControl::Proceed)) => {
+                            let apply_res: Result<(), LifecycleError> = (|| {
+                                req.method = Method::from_bytes(mutated.method.as_bytes())
+                                    .map_err(|e| LifecycleError::InvalidMethod {
+                                        method: mutated.method.clone(),
+                                        detail: e.to_string(),
+                                    })?;
+                                if mutated.path != orig_path {
+                                    url = join_target_and_path(&rt.target_base, &mutated.path);
+                                    req.uri = url.parse::<Uri>().map_err(|e| {
+                                        LifecycleError::InvalidUri {
+                                            uri: url.clone(),
+                                            detail: e.to_string(),
+                                        }
+                                    })?;
+                                }
+                                req.headers = btree_to_header_map(&mutated.headers)?;
+                                if mutated.body != orig_body {
+                                    req.body = if mutated.body.is_empty() {
+                                        RequestBody::Empty
+                                    } else {
+                                        RequestBody::Bytes(Bytes::from(mutated.body))
+                                    };
+                                }
+                                Ok(())
+                            })(
+                            );
+                            if let Err(err) = apply_res {
+                                record_pre_dispatch_hook_error(
+                                    &rt,
+                                    scenario_idx,
+                                    stamp,
+                                    &taint_guard,
+                                    scenario,
+                                    step,
+                                    req.method.as_str(),
+                                    &url,
+                                    &err.to_string(),
+                                    &req_hdrs,
+                                    (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                                );
+                                break;
+                            }
+                            req_hdrs = header_map_to_pairs(&req.headers);
+                        }
+                        Ok((_, HookStepControl::SkipStep)) => {
+                            step_idx += 1;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                            step_idx = next_idx;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::AbortIteration(reason))) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                req.method.as_str(),
+                                &url,
+                                &reason,
+                                &req_hdrs,
+                                (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                            );
+                            break;
+                        }
+                        Err(err_msg) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                req.method.as_str(),
+                                &url,
+                                &err_msg,
+                                &req_hdrs,
+                                (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                            );
+                            break;
+                        }
+                    }
+                }
 
                 #[cfg(feature = "http3")]
                 let req_opt = if let Some(h3_client) = &rt.h3 {
@@ -2400,6 +3590,7 @@ async fn execute_iteration(
                         _ => None,
                     };
                     let req_body_bytes = req_body_owned.as_deref();
+                    let req_method_str = req.method.as_str().to_string();
                     let attempt_start = Instant::now();
                     let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
                         let rt = Arc::clone(&rt);
@@ -2497,6 +3688,134 @@ async fn execute_iteration(
                             );
 
                             let resp_hdrs = header_map_to_pairs(&resp.headers);
+
+                            #[cfg(feature = "scripting")]
+                            if let Some(hook) = &step.after_response {
+                                let hook_resp = HookResponse {
+                                    status,
+                                    headers: pairs_to_btree(&resp_hdrs),
+                                    body: String::from_utf8_lossy(&resp.body).into_owned(),
+                                    vars: template_ctx_to_btree(&ctx),
+                                };
+                                match invoke_after_response(
+                                    &rt,
+                                    scenario,
+                                    hook,
+                                    hook_resp,
+                                    &mut ctx,
+                                    &mut taint_guard,
+                                    &mut jump_count,
+                                ) {
+                                    Ok(HookStepControl::Proceed) => {}
+                                    Ok(HookStepControl::SkipStep) => {
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 0,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(false)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                            break;
+                                        }
+                                        step_idx += 1;
+                                        continue;
+                                    }
+                                    Ok(HookStepControl::JumpTo(next_idx)) => {
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 0,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(false)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                            break;
+                                        }
+                                        step_idx = next_idx;
+                                        continue;
+                                    }
+                                    Ok(HookStepControl::AbortIteration(reason)) => {
+                                        record_step_error(
+                                            &rt,
+                                            scenario_idx,
+                                            &taint_guard,
+                                            &scenario.name,
+                                            &step.compiled.label,
+                                            &req_method_str,
+                                            &url,
+                                            Some(status),
+                                            &reason,
+                                            &req_hdrs,
+                                            req_body_bytes,
+                                            &resp_hdrs,
+                                            Some(&resp.body),
+                                        );
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 1,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(true)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                        }
+                                        break;
+                                    }
+                                    Err(err_msg) => {
+                                        record_step_error(
+                                            &rt,
+                                            scenario_idx,
+                                            &taint_guard,
+                                            &scenario.name,
+                                            &step.compiled.label,
+                                            &req_method_str,
+                                            &url,
+                                            Some(status),
+                                            &err_msg,
+                                            &req_hdrs,
+                                            req_body_bytes,
+                                            &resp_hdrs,
+                                            Some(&resp.body),
+                                        );
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 1,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(true)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+
                             let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
                             // Extract and taint `secret: true` fields before recording any step errors
                             // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
@@ -2521,7 +3840,7 @@ async fn execute_iteration(
                                     &taint_guard,
                                     &scenario.name,
                                     &step.compiled.label,
-                                    step.compiled.method_str(),
+                                    &req_method_str,
                                     &url,
                                     Some(status),
                                     &chk_err.to_string(),
@@ -2538,7 +3857,7 @@ async fn execute_iteration(
                                     &taint_guard,
                                     &scenario.name,
                                     &step.compiled.label,
-                                    step.compiled.method_str(),
+                                    &req_method_str,
                                     &url,
                                     Some(status),
                                     &format!("HTTP status {status}"),
@@ -2560,7 +3879,7 @@ async fn execute_iteration(
                                     &taint_guard,
                                     &scenario.name,
                                     &step.compiled.label,
-                                    step.compiled.method_str(),
+                                    &req_method_str,
                                     &url,
                                     Some(status),
                                     &ext_err.to_string(),
@@ -2620,7 +3939,7 @@ async fn execute_iteration(
                                 &taint_guard,
                                 &scenario.name,
                                 &step.compiled.label,
-                                step.compiled.method_str(),
+                                &req_method_str,
                                 &url,
                                 None,
                                 &err.to_string(),
@@ -2639,6 +3958,7 @@ async fn execute_iteration(
                 let req_opt = Some(req);
 
                 if let Some(req) = req_opt {
+                    let req_method_str = req.method.as_str().to_string();
                     let req_body_bytes = match &req.body {
                         crate::transport::RequestBody::Bytes(b) => Some(b.as_ref()),
                         _ => None,
@@ -2732,6 +4052,134 @@ async fn execute_iteration(
                             );
 
                             let resp_hdrs = header_map_to_pairs(&resp.headers);
+
+                            #[cfg(feature = "scripting")]
+                            if let Some(hook) = &step.after_response {
+                                let hook_resp = HookResponse {
+                                    status,
+                                    headers: pairs_to_btree(&resp_hdrs),
+                                    body: String::from_utf8_lossy(&resp.body).into_owned(),
+                                    vars: template_ctx_to_btree(&ctx),
+                                };
+                                match invoke_after_response(
+                                    &rt,
+                                    scenario,
+                                    hook,
+                                    hook_resp,
+                                    &mut ctx,
+                                    &mut taint_guard,
+                                    &mut jump_count,
+                                ) {
+                                    Ok(HookStepControl::Proceed) => {}
+                                    Ok(HookStepControl::SkipStep) => {
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 0,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(false)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                            break;
+                                        }
+                                        step_idx += 1;
+                                        continue;
+                                    }
+                                    Ok(HookStepControl::JumpTo(next_idx)) => {
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 0,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(false)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                            break;
+                                        }
+                                        step_idx = next_idx;
+                                        continue;
+                                    }
+                                    Ok(HookStepControl::AbortIteration(reason)) => {
+                                        record_step_error(
+                                            &rt,
+                                            scenario_idx,
+                                            &taint_guard,
+                                            &scenario.name,
+                                            &step.compiled.label,
+                                            &req_method_str,
+                                            &url,
+                                            Some(status),
+                                            &reason,
+                                            &req_hdrs,
+                                            req_body_bytes,
+                                            &resp_hdrs,
+                                            Some(&resp.body),
+                                        );
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 1,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(true)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                        }
+                                        break;
+                                    }
+                                    Err(err_msg) => {
+                                        record_step_error(
+                                            &rt,
+                                            scenario_idx,
+                                            &taint_guard,
+                                            &scenario.name,
+                                            &step.compiled.label,
+                                            &req_method_str,
+                                            &url,
+                                            Some(status),
+                                            &err_msg,
+                                            &req_hdrs,
+                                            req_body_bytes,
+                                            &resp_hdrs,
+                                            Some(&resp.body),
+                                        );
+                                        record_agg_counters(
+                                            &rt.histogram_aggregator,
+                                            stamp,
+                                            CounterDelta {
+                                                http_reqs_total: retry_res.http_reqs_total,
+                                                retries_total: retry_res.retries_total,
+                                                http_req_failed: 1,
+                                                policy_throttled_total: 0,
+                                            },
+                                        );
+                                        if let Some(tracker) = &rt.abort_on
+                                            && tracker.record(true)
+                                        {
+                                            rt.shutdown_signal.trigger_graceful_stop();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+
                             let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
                             // Extract and taint `secret: true` fields before recording any step errors
                             // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
@@ -2756,7 +4204,7 @@ async fn execute_iteration(
                                     &taint_guard,
                                     &scenario.name,
                                     &step.compiled.label,
-                                    step.compiled.method_str(),
+                                    &req_method_str,
                                     &url,
                                     Some(status),
                                     &chk_err.to_string(),
@@ -2773,7 +4221,7 @@ async fn execute_iteration(
                                     &taint_guard,
                                     &scenario.name,
                                     &step.compiled.label,
-                                    step.compiled.method_str(),
+                                    &req_method_str,
                                     &url,
                                     Some(status),
                                     &format!("HTTP status {status}"),
@@ -2795,7 +4243,7 @@ async fn execute_iteration(
                                     &taint_guard,
                                     &scenario.name,
                                     &step.compiled.label,
-                                    step.compiled.method_str(),
+                                    &req_method_str,
                                     &url,
                                     Some(status),
                                     &ext_err.to_string(),
@@ -2855,7 +4303,7 @@ async fn execute_iteration(
                                 &taint_guard,
                                 &scenario.name,
                                 &step.compiled.label,
-                                step.compiled.method_str(),
+                                &req_method_str,
                                 &url,
                                 None,
                                 &err.to_string(),
@@ -2874,8 +4322,13 @@ async fn execute_iteration(
                 calls_per_connection,
                 ..
             } => {
-                let url = join_target_and_path(&rt.target_base, method);
-                let (req_headers, req_json) = match step.compiled.render_grpc_request(&ctx) {
+                #[allow(unused_mut)]
+                let mut rpc_method = method.clone();
+                #[allow(unused_mut)]
+                let mut url = join_target_and_path(&rt.target_base, &rpc_method);
+                #[allow(unused_mut)]
+                let (mut req_headers, mut req_json) = match step.compiled.render_grpc_request(&ctx)
+                {
                     Ok(r) => r,
                     Err(err) => {
                         rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
@@ -2908,13 +4361,123 @@ async fn execute_iteration(
                         break;
                     }
                 };
-                let req_hdrs = header_map_to_pairs(&req_headers);
-                let req_body_vec = serde_json::to_vec(&req_json).ok();
-                let req_body_bytes = req_body_vec.as_deref();
+                #[allow(unused_mut)]
+                let mut req_hdrs = header_map_to_pairs(&req_headers);
+                #[allow(unused_mut)]
+                let mut req_body_vec = serde_json::to_vec(&req_json).ok();
 
+                #[cfg(feature = "scripting")]
+                if let Some(hook) = &step.before_request {
+                    let orig_path = rpc_method.clone();
+                    let orig_body = req_body_vec
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_else(|| "{}".to_string());
+                    let hook_req = HookRequest {
+                        method: "GRPC".to_string(),
+                        path: orig_path.clone(),
+                        headers: pairs_to_btree(&req_hdrs),
+                        body: orig_body.clone(),
+                        vars: template_ctx_to_btree(&ctx),
+                    };
+                    match invoke_before_request(
+                        &rt,
+                        scenario,
+                        hook,
+                        hook_req,
+                        &mut ctx,
+                        &mut taint_guard,
+                        &mut jump_count,
+                    ) {
+                        Ok((mutated, HookStepControl::Proceed)) => {
+                            let apply_res: Result<(), LifecycleError> = (|| {
+                                if mutated.path != orig_path {
+                                    rpc_method = mutated.path;
+                                    url = join_target_and_path(&rt.target_base, &rpc_method);
+                                }
+                                req_headers = btree_to_header_map(&mutated.headers)?;
+                                if mutated.body != orig_body {
+                                    req_json = if mutated.body.trim().is_empty() {
+                                        serde_json::json!({})
+                                    } else {
+                                        serde_json::from_str(&mutated.body).map_err(|e| {
+                                            LifecycleError::InvalidJsonPayload {
+                                                field: format!("{}/grpc/json", step.compiled.label),
+                                                detail: e.to_string(),
+                                            }
+                                        })?
+                                    };
+                                }
+                                Ok(())
+                            })(
+                            );
+                            if let Err(err) = apply_res {
+                                record_pre_dispatch_hook_error(
+                                    &rt,
+                                    scenario_idx,
+                                    stamp,
+                                    &taint_guard,
+                                    scenario,
+                                    step,
+                                    "GRPC",
+                                    &url,
+                                    &err.to_string(),
+                                    &req_hdrs,
+                                    req_body_vec.as_deref(),
+                                );
+                                break;
+                            }
+                            req_hdrs = header_map_to_pairs(&req_headers);
+                            req_body_vec = serde_json::to_vec(&req_json).ok();
+                        }
+                        Ok((_, HookStepControl::SkipStep)) => {
+                            step_idx += 1;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                            step_idx = next_idx;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::AbortIteration(reason))) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                "GRPC",
+                                &url,
+                                &reason,
+                                &req_hdrs,
+                                req_body_vec.as_deref(),
+                            );
+                            break;
+                        }
+                        Err(err_msg) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                "GRPC",
+                                &url,
+                                &err_msg,
+                                &req_hdrs,
+                                req_body_vec.as_deref(),
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                let req_body_bytes = req_body_vec.as_deref();
                 let attempt_start = Instant::now();
                 let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
                     let rt = Arc::clone(&rt);
+                    let rpc_method = rpc_method.clone();
                     let req_headers = req_headers.clone();
                     let req_json = req_json.clone();
                     let calls_per_connection = *calls_per_connection;
@@ -2926,7 +4489,7 @@ async fn execute_iteration(
                                 get_or_connect_grpc_client(&rt, vu_id, calls_per_connection)
                                     .await?;
                             match client
-                                .unary_json_outcome(method, &req_json, Some(&req_headers))
+                                .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
                                 .await
                             {
                                 Ok(outcome) => Ok(outcome),
@@ -3031,6 +4594,136 @@ async fn execute_iteration(
                                     .then(|| call.status_message.as_bytes().to_vec())
                             });
                         let resp_body_bytes = resp_body_vec.as_deref();
+
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &step.after_response {
+                            let hook_resp = HookResponse {
+                                status: status_u16.unwrap_or(u16::MAX),
+                                headers: pairs_to_btree(&resp_hdrs),
+                                body: resp_body_bytes
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default(),
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_after_response(
+                                &rt,
+                                scenario,
+                                hook,
+                                hook_resp,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok(HookStepControl::Proceed) => {}
+                                Ok(HookStepControl::SkipStep) => {
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 0,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(false)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                        break;
+                                    }
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok(HookStepControl::JumpTo(next_idx)) => {
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 0,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(false)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                        break;
+                                    }
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok(HookStepControl::AbortIteration(reason)) => {
+                                    record_step_error(
+                                        &rt,
+                                        scenario_idx,
+                                        &taint_guard,
+                                        &scenario.name,
+                                        &step.compiled.label,
+                                        "GRPC",
+                                        &url,
+                                        status_u16,
+                                        &reason,
+                                        &req_hdrs,
+                                        req_body_bytes,
+                                        &resp_hdrs,
+                                        resp_body_bytes,
+                                    );
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 1,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(true)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                    }
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    record_step_error(
+                                        &rt,
+                                        scenario_idx,
+                                        &taint_guard,
+                                        &scenario.name,
+                                        &step.compiled.label,
+                                        "GRPC",
+                                        &url,
+                                        status_u16,
+                                        &err_msg,
+                                        &req_hdrs,
+                                        req_body_bytes,
+                                        &resp_hdrs,
+                                        resp_body_bytes,
+                                    );
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 1,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(true)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
                         // Extract and taint `secret: true` fields before recording any step errors
                         // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
                         let extract_err = taint_and_apply_extracts(
@@ -3175,7 +4868,8 @@ async fn execute_iteration(
                 send_interval,
                 ..
             } => {
-                let (uri, req_headers, payload, url) =
+                #[allow(unused_mut)]
+                let (mut uri, mut req_headers, mut payload, mut url) =
                     match step.compiled.render_ws_request(&rt.target_base, &ctx) {
                         Ok(r) => r,
                         Err(err) => {
@@ -3209,7 +4903,120 @@ async fn execute_iteration(
                             break;
                         }
                     };
-                let req_hdrs = header_map_to_pairs(&req_headers);
+                #[allow(unused_mut)]
+                let mut req_hdrs = header_map_to_pairs(&req_headers);
+
+                #[cfg(feature = "scripting")]
+                if let Some(hook) = &step.before_request {
+                    let orig_path = uri
+                        .path_and_query()
+                        .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                    let orig_body = match &payload {
+                        WsFramePayload::Text(t) => t.clone(),
+                        WsFramePayload::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+                    };
+                    let hook_req = HookRequest {
+                        method: "WS".to_string(),
+                        path: orig_path.clone(),
+                        headers: pairs_to_btree(&req_hdrs),
+                        body: orig_body.clone(),
+                        vars: template_ctx_to_btree(&ctx),
+                    };
+                    match invoke_before_request(
+                        &rt,
+                        scenario,
+                        hook,
+                        hook_req,
+                        &mut ctx,
+                        &mut taint_guard,
+                        &mut jump_count,
+                    ) {
+                        Ok((mutated, HookStepControl::Proceed)) => {
+                            let apply_res: Result<(), LifecycleError> = (|| {
+                                if mutated.path != orig_path {
+                                    url = join_target_and_path(&rt.target_base, &mutated.path);
+                                    uri = url.parse::<Uri>().map_err(|e| {
+                                        LifecycleError::InvalidUri {
+                                            uri: url.clone(),
+                                            detail: e.to_string(),
+                                        }
+                                    })?;
+                                }
+                                req_headers = btree_to_header_map(&mutated.headers)?;
+                                if mutated.body != orig_body {
+                                    payload = match payload {
+                                        WsFramePayload::Text(_) => {
+                                            WsFramePayload::Text(mutated.body)
+                                        }
+                                        WsFramePayload::Binary(_) => {
+                                            WsFramePayload::Binary(Bytes::from(mutated.body))
+                                        }
+                                    };
+                                }
+                                Ok(())
+                            })(
+                            );
+                            if let Err(err) = apply_res {
+                                record_pre_dispatch_hook_error(
+                                    &rt,
+                                    scenario_idx,
+                                    stamp,
+                                    &taint_guard,
+                                    scenario,
+                                    step,
+                                    "WS",
+                                    &url,
+                                    &err.to_string(),
+                                    &req_hdrs,
+                                    (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                                );
+                                break;
+                            }
+                            req_hdrs = header_map_to_pairs(&req_headers);
+                        }
+                        Ok((_, HookStepControl::SkipStep)) => {
+                            step_idx += 1;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                            step_idx = next_idx;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::AbortIteration(reason))) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                "WS",
+                                &url,
+                                &reason,
+                                &req_hdrs,
+                                (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                            );
+                            break;
+                        }
+                        Err(err_msg) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                "WS",
+                                &url,
+                                &err_msg,
+                                &req_hdrs,
+                                (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                            );
+                            break;
+                        }
+                    }
+                }
+
                 let req_body_bytes = match &payload {
                     WsFramePayload::Text(t) => Some(t.as_bytes()),
                     WsFramePayload::Binary(b) => Some(b.as_ref()),
@@ -3323,6 +5130,141 @@ async fn execute_iteration(
 
                         let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
                         let resp_body_bytes = ws_out.last_frame_payload.as_deref();
+
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &step.after_response {
+                            let resp_body_str = ws_out
+                                .last_frame_text
+                                .clone()
+                                .or_else(|| {
+                                    resp_body_bytes.map(|b| String::from_utf8_lossy(b).into_owned())
+                                })
+                                .unwrap_or_default();
+                            let hook_resp = HookResponse {
+                                status: 101,
+                                headers: pairs_to_btree(&resp_hdrs),
+                                body: resp_body_str,
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_after_response(
+                                &rt,
+                                scenario,
+                                hook,
+                                hook_resp,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok(HookStepControl::Proceed) => {}
+                                Ok(HookStepControl::SkipStep) => {
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 0,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(false)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                        break;
+                                    }
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok(HookStepControl::JumpTo(next_idx)) => {
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 0,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(false)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                        break;
+                                    }
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok(HookStepControl::AbortIteration(reason)) => {
+                                    record_step_error(
+                                        &rt,
+                                        scenario_idx,
+                                        &taint_guard,
+                                        &scenario.name,
+                                        &step.compiled.label,
+                                        "WS",
+                                        &url,
+                                        Some(101),
+                                        &reason,
+                                        &req_hdrs,
+                                        req_body_bytes,
+                                        &resp_hdrs,
+                                        resp_body_bytes,
+                                    );
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 1,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(true)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                    }
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    record_step_error(
+                                        &rt,
+                                        scenario_idx,
+                                        &taint_guard,
+                                        &scenario.name,
+                                        &step.compiled.label,
+                                        "WS",
+                                        &url,
+                                        Some(101),
+                                        &err_msg,
+                                        &req_hdrs,
+                                        req_body_bytes,
+                                        &resp_hdrs,
+                                        resp_body_bytes,
+                                    );
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 1,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(true)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
                         let json_body: Option<Value> =
                             resp_body_bytes.and_then(|b| serde_json::from_slice(b).ok());
                         // Extract and taint `secret: true` fields before recording any step errors.
@@ -3493,7 +5435,8 @@ async fn execute_iteration(
                 collect_events,
                 ..
             } => {
-                let (method, uri, req_headers, req_body, url) =
+                #[allow(unused_mut)]
+                let (mut method, mut uri, mut req_headers, mut req_body, mut url) =
                     match step.compiled.render_sse_request(&rt.target_base, &ctx) {
                         Ok(r) => r,
                         Err(err) => {
@@ -3527,7 +5470,123 @@ async fn execute_iteration(
                             break;
                         }
                     };
-                let req_hdrs = header_map_to_pairs(&req_headers);
+                #[allow(unused_mut)]
+                let mut req_hdrs = header_map_to_pairs(&req_headers);
+
+                #[cfg(feature = "scripting")]
+                if let Some(hook) = &step.before_request {
+                    let orig_path = uri
+                        .path_and_query()
+                        .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                    let orig_body = req_body
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    let hook_req = HookRequest {
+                        method: method.as_str().to_string(),
+                        path: orig_path.clone(),
+                        headers: pairs_to_btree(&req_hdrs),
+                        body: orig_body.clone(),
+                        vars: template_ctx_to_btree(&ctx),
+                    };
+                    match invoke_before_request(
+                        &rt,
+                        scenario,
+                        hook,
+                        hook_req,
+                        &mut ctx,
+                        &mut taint_guard,
+                        &mut jump_count,
+                    ) {
+                        Ok((mutated, HookStepControl::Proceed)) => {
+                            let apply_res: Result<(), LifecycleError> =
+                                (|| {
+                                    method = Method::from_bytes(mutated.method.as_bytes())
+                                        .map_err(|e| LifecycleError::InvalidMethod {
+                                            method: mutated.method.clone(),
+                                            detail: e.to_string(),
+                                        })?;
+                                    if mutated.path != orig_path {
+                                        url = join_target_and_path(&rt.target_base, &mutated.path);
+                                        uri = url.parse::<Uri>().map_err(|e| {
+                                            LifecycleError::InvalidUri {
+                                                uri: url.clone(),
+                                                detail: e.to_string(),
+                                            }
+                                        })?;
+                                    }
+                                    req_headers = btree_to_header_map(&mutated.headers)?;
+                                    if mutated.body != orig_body {
+                                        req_body = if mutated.body.is_empty() {
+                                            None
+                                        } else {
+                                            Some(Bytes::from(mutated.body))
+                                        };
+                                    }
+                                    Ok(())
+                                })();
+                            if let Err(err) = apply_res {
+                                record_pre_dispatch_hook_error(
+                                    &rt,
+                                    scenario_idx,
+                                    stamp,
+                                    &taint_guard,
+                                    scenario,
+                                    step,
+                                    method.as_str(),
+                                    &url,
+                                    &err.to_string(),
+                                    &req_hdrs,
+                                    (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                                );
+                                break;
+                            }
+                            req_hdrs = header_map_to_pairs(&req_headers);
+                        }
+                        Ok((_, HookStepControl::SkipStep)) => {
+                            step_idx += 1;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::JumpTo(next_idx))) => {
+                            step_idx = next_idx;
+                            continue;
+                        }
+                        Ok((_, HookStepControl::AbortIteration(reason))) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                method.as_str(),
+                                &url,
+                                &reason,
+                                &req_hdrs,
+                                (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                            );
+                            break;
+                        }
+                        Err(err_msg) => {
+                            record_pre_dispatch_hook_error(
+                                &rt,
+                                scenario_idx,
+                                stamp,
+                                &taint_guard,
+                                scenario,
+                                step,
+                                method.as_str(),
+                                &url,
+                                &err_msg,
+                                &req_hdrs,
+                                (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                let req_method_str = method.as_str().to_string();
                 let req_body_bytes = req_body.as_deref();
 
                 let attempt_start = Instant::now();
@@ -3657,6 +5716,135 @@ async fn execute_iteration(
                             .or_else(|| summary.events.last().map(|ev| ev.data.to_vec()));
                         let resp_body_bytes = resp_body_vec.as_deref();
 
+                        #[cfg(feature = "scripting")]
+                        if let Some(hook) = &step.after_response {
+                            let hook_resp = HookResponse {
+                                status,
+                                headers: pairs_to_btree(&resp_hdrs),
+                                body: resp_body_bytes
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default(),
+                                vars: template_ctx_to_btree(&ctx),
+                            };
+                            match invoke_after_response(
+                                &rt,
+                                scenario,
+                                hook,
+                                hook_resp,
+                                &mut ctx,
+                                &mut taint_guard,
+                                &mut jump_count,
+                            ) {
+                                Ok(HookStepControl::Proceed) => {}
+                                Ok(HookStepControl::SkipStep) => {
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 0,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(false)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                        break;
+                                    }
+                                    step_idx += 1;
+                                    continue;
+                                }
+                                Ok(HookStepControl::JumpTo(next_idx)) => {
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 0,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(false)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                        break;
+                                    }
+                                    step_idx = next_idx;
+                                    continue;
+                                }
+                                Ok(HookStepControl::AbortIteration(reason)) => {
+                                    record_step_error(
+                                        &rt,
+                                        scenario_idx,
+                                        &taint_guard,
+                                        &scenario.name,
+                                        &step.compiled.label,
+                                        &req_method_str,
+                                        &url,
+                                        Some(status),
+                                        &reason,
+                                        &req_hdrs,
+                                        req_body_bytes,
+                                        &resp_hdrs,
+                                        resp_body_bytes,
+                                    );
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 1,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(true)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                    }
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    record_step_error(
+                                        &rt,
+                                        scenario_idx,
+                                        &taint_guard,
+                                        &scenario.name,
+                                        &step.compiled.label,
+                                        &req_method_str,
+                                        &url,
+                                        Some(status),
+                                        &err_msg,
+                                        &req_hdrs,
+                                        req_body_bytes,
+                                        &resp_hdrs,
+                                        resp_body_bytes,
+                                    );
+                                    record_agg_counters(
+                                        &rt.histogram_aggregator,
+                                        stamp,
+                                        CounterDelta {
+                                            http_reqs_total: retry_res.http_reqs_total,
+                                            retries_total: retry_res.retries_total,
+                                            http_req_failed: 1,
+                                            policy_throttled_total: 0,
+                                        },
+                                    );
+                                    if let Some(tracker) = &rt.abort_on
+                                        && tracker.record(true)
+                                    {
+                                        rt.shutdown_signal.trigger_graceful_stop();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
                         // Extract and taint `secret: true` fields before recording any step errors.
                         let extract_err = taint_and_apply_extracts(
                             &mut taint_guard,
@@ -3680,7 +5868,7 @@ async fn execute_iteration(
                                 &taint_guard,
                                 &scenario.name,
                                 &step.compiled.label,
-                                step.compiled.method_str(),
+                                &req_method_str,
                                 &url,
                                 Some(status),
                                 &chk_err.to_string(),
@@ -3697,7 +5885,7 @@ async fn execute_iteration(
                                 &taint_guard,
                                 &scenario.name,
                                 &step.compiled.label,
-                                step.compiled.method_str(),
+                                &req_method_str,
                                 &url,
                                 Some(status),
                                 "SSE stream terminated prematurely",
@@ -3714,7 +5902,7 @@ async fn execute_iteration(
                                 &taint_guard,
                                 &scenario.name,
                                 &step.compiled.label,
-                                step.compiled.method_str(),
+                                &req_method_str,
                                 &url,
                                 Some(status),
                                 &format!("HTTP status {status}"),
@@ -3736,7 +5924,7 @@ async fn execute_iteration(
                                 &taint_guard,
                                 &scenario.name,
                                 &step.compiled.label,
-                                step.compiled.method_str(),
+                                &req_method_str,
                                 &url,
                                 Some(status),
                                 &ext_err.to_string(),
@@ -3794,7 +5982,7 @@ async fn execute_iteration(
                             &taint_guard,
                             &scenario.name,
                             &step.compiled.label,
-                            step.compiled.method_str(),
+                            &req_method_str,
                             &url,
                             None,
                             &err.to_string(),
@@ -3842,6 +6030,7 @@ async fn execute_iteration(
                 }
             }
         }
+        step_idx += 1;
     }
 
     if rt.shutdown_signal.stage() >= 1 {
@@ -4837,6 +7026,438 @@ fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect()
+}
+
+fn spec_has_hooks(spec: &Spec) -> bool {
+    spec.hooks.is_some()
+        || spec.setup.iter().any(|s| s.hooks.is_some())
+        || spec.teardown.iter().any(|s| s.hooks.is_some())
+        || spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some())
+        || spec
+            .scenarios
+            .iter()
+            .any(|sc| sc.steps.iter().any(|st| st.hooks.is_some()))
+}
+
+#[cfg(feature = "scripting")]
+fn min_option_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn resolve_effective_max_hook_operations(
+    operator_cap: Option<u64>,
+    spec_cap: Option<u64>,
+    instance_path: &str,
+) -> Result<u64, RunnerError> {
+    if operator_cap == Some(0) {
+        return Err(RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: "/safety/max_hook_operations".to_string(),
+            message: "max_hook_operations must be greater than 0".to_string(),
+        }));
+    }
+    if spec_cap == Some(0) {
+        return Err(RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: format!("{instance_path}/hooks/max_operations"),
+            message: "hooks.max_operations must be greater than 0".to_string(),
+        }));
+    }
+    let combined = min_option_u64(operator_cap, spec_cap).unwrap_or(DEFAULT_MAX_OPERATIONS);
+    Ok(combined.clamp(1, DEFAULT_MAX_OPERATIONS))
+}
+
+#[cfg(feature = "scripting")]
+fn scrub_rhai_error(err: RhaiHookError, redactor: &Redactor) -> RhaiHookError {
+    match err {
+        RhaiHookError::Compile(msg) => RhaiHookError::Compile(redactor.scrub_str(&msg)),
+        RhaiHookError::Runtime(msg) => RhaiHookError::Runtime(redactor.scrub_str(&msg)),
+        RhaiHookError::InvalidBranchResult(msg) => {
+            RhaiHookError::InvalidBranchResult(redactor.scrub_str(&msg))
+        }
+        other => other,
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn load_rhai_script_source(
+    src: &crate::config::RhaiScriptSource,
+    instance_path: &str,
+) -> Result<String, RunnerError> {
+    match (&src.script, &src.path) {
+        (Some(script), None) => {
+            if script.trim().is_empty() {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/script"),
+                    message: "rhai script source 'script' cannot be empty".to_string(),
+                }));
+            }
+            Ok(script.clone())
+        }
+        (None, Some(path)) => {
+            if path.trim().is_empty() {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/path"),
+                    message: "rhai script source 'path' cannot be empty".to_string(),
+                }));
+            }
+            let meta = std::fs::metadata(path).map_err(|e| {
+                RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/path"),
+                    message: format!("failed to stat rhai script '{path}': {e}"),
+                })
+            })?;
+            if meta.len() > crate::config::MAX_YAML_BYTES as u64 {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/path"),
+                    message: format!(
+                        "rhai script '{path}' exceeds maximum size of {} bytes",
+                        crate::config::MAX_YAML_BYTES
+                    ),
+                }));
+            }
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/path"),
+                    message: format!("failed to read rhai script '{path}': {e}"),
+                })
+            })?;
+            if content.trim().is_empty() {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/path"),
+                    message: format!("rhai script '{path}' cannot be empty"),
+                }));
+            }
+            Ok(content)
+        }
+        (Some(_), Some(_)) => Err(RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: "rhai script source cannot specify both 'script' and 'path'".to_string(),
+        })),
+        (None, None) => Err(RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: "rhai script source must specify either 'script' or 'path'".to_string(),
+        })),
+    }
+}
+
+#[cfg(feature = "scripting")]
+#[allow(clippy::too_many_arguments)]
+fn compile_single_hook(
+    src_opt: Option<&crate::config::RhaiScriptSource>,
+    hook_field: &str,
+    effective_max_ops: u64,
+    step_path: &str,
+    scenario_name: &str,
+    step_index_by_name: &HashMap<String, usize>,
+    redactor: &Redactor,
+    cache: &mut HashMap<(String, u64), Arc<RhaiHook>>,
+) -> Result<Option<Arc<RhaiHook>>, RunnerError> {
+    let Some(src) = src_opt else {
+        return Ok(None);
+    };
+    let hook_path = format!("{step_path}/hooks/{hook_field}");
+    let script = load_rhai_script_source(src, &hook_path)?;
+    let hook = if let Some(cached) = cache.get(&(script.clone(), effective_max_ops)) {
+        Arc::clone(cached)
+    } else {
+        let compiled = RhaiHook::compile(
+            &script,
+            RhaiHookConfig::with_max_operations(effective_max_ops),
+        )
+        .map_err(|e| RunnerError::Scripting(scrub_rhai_error(e, redactor)))?;
+        let arc = Arc::new(compiled);
+        cache.insert((script, effective_max_ops), Arc::clone(&arc));
+        arc
+    };
+    for target in hook.static_jump_targets() {
+        if !step_index_by_name.contains_key(&target) {
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: hook_path,
+                message: format!(
+                    "rhai hook jump target '{target}' does not match any named step in scenario '{scenario_name}'"
+                ),
+            }));
+        }
+    }
+    Ok(Some(hook))
+}
+
+#[cfg(feature = "scripting")]
+struct CompiledStepHooks {
+    before_request: Option<Arc<RhaiHook>>,
+    after_response: Option<Arc<RhaiHook>>,
+}
+
+#[cfg(feature = "scripting")]
+#[allow(clippy::too_many_arguments)]
+fn compile_step_hooks(
+    spec_hooks: Option<&crate::config::HooksConfig>,
+    step_hooks: Option<&crate::config::HooksConfig>,
+    operator_cap: Option<u64>,
+    step_path: &str,
+    scenario_name: &str,
+    step_index_by_name: &HashMap<String, usize>,
+    redactor: &Redactor,
+    cache: &mut HashMap<(String, u64), Arc<RhaiHook>>,
+) -> Result<CompiledStepHooks, RunnerError> {
+    let before_src = step_hooks
+        .and_then(|h| h.before_request.as_ref())
+        .or_else(|| spec_hooks.and_then(|h| h.before_request.as_ref()));
+    let after_src = step_hooks
+        .and_then(|h| h.after_response.as_ref())
+        .or_else(|| spec_hooks.and_then(|h| h.after_response.as_ref()));
+    let spec_cap = step_hooks
+        .and_then(|h| h.max_operations)
+        .or_else(|| spec_hooks.and_then(|h| h.max_operations));
+
+    let effective_max_ops =
+        resolve_effective_max_hook_operations(operator_cap, spec_cap, step_path)?;
+
+    let before_request = compile_single_hook(
+        before_src,
+        "before_request",
+        effective_max_ops,
+        step_path,
+        scenario_name,
+        step_index_by_name,
+        redactor,
+        cache,
+    )?;
+    let after_response = compile_single_hook(
+        after_src,
+        "after_response",
+        effective_max_ops,
+        step_path,
+        scenario_name,
+        step_index_by_name,
+        redactor,
+        cache,
+    )?;
+    Ok(CompiledStepHooks {
+        before_request,
+        after_response,
+    })
+}
+
+#[cfg(feature = "scripting")]
+enum HookStepControl {
+    Proceed,
+    SkipStep,
+    JumpTo(usize),
+    AbortIteration(String),
+}
+
+#[cfg(feature = "scripting")]
+fn resolve_hook_branch_control(
+    branch: BranchAction,
+    scenario: &CompiledScenario,
+    jump_count: &mut usize,
+) -> HookStepControl {
+    match branch {
+        BranchAction::Continue => HookStepControl::Proceed,
+        BranchAction::SkipStep => HookStepControl::SkipStep,
+        BranchAction::AbortIteration(reason) => HookStepControl::AbortIteration(reason),
+        BranchAction::JumpToStep(target) => {
+            let Some(&target_idx) = scenario.step_index_by_name.get(&target) else {
+                return HookStepControl::AbortIteration(format!(
+                    "rhai hook jump target '{target}' does not match any named step in scenario '{}'",
+                    scenario.name
+                ));
+            };
+            *jump_count += 1;
+            if *jump_count > MAX_STEP_JUMPS_PER_ITERATION {
+                return HookStepControl::AbortIteration(format!(
+                    "rhai hook exceeded maximum of {MAX_STEP_JUMPS_PER_ITERATION} step jumps per iteration"
+                ));
+            }
+            HookStepControl::JumpTo(target_idx)
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn template_ctx_to_btree(
+    ctx: &crate::feeders::template::TemplateContext,
+) -> BTreeMap<String, String> {
+    ctx.iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[cfg(feature = "scripting")]
+fn pairs_to_btree(pairs: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in pairs {
+        map.insert(k.clone(), v.clone());
+    }
+    map
+}
+
+#[cfg(feature = "scripting")]
+fn btree_to_header_map(headers: &BTreeMap<String, String>) -> Result<HeaderMap, LifecycleError> {
+    let mut out = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let hdr_name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| LifecycleError::InvalidHeader {
+                name: name.clone(),
+                detail: e.to_string(),
+            })?;
+        let hdr_val = HeaderValue::from_str(value).map_err(|e| LifecycleError::InvalidHeader {
+            name: name.clone(),
+            detail: e.to_string(),
+        })?;
+        out.insert(hdr_name, hdr_val);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "scripting")]
+fn taint_hook_vars(
+    prev_vars: &BTreeMap<String, String>,
+    new_vars: &BTreeMap<String, String>,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+) {
+    for (k, v) in new_vars {
+        if prev_vars.get(k) != Some(v) {
+            taint_guard.taint_header_secret(k, v);
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn sync_hook_vars_into_ctx(
+    prev_vars: &BTreeMap<String, String>,
+    new_vars: &BTreeMap<String, String>,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+) {
+    for (k, v) in new_vars {
+        if prev_vars.get(k) != Some(v) {
+            taint_guard.taint_header_secret(k, v);
+            ctx.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn taint_hook_headers(
+    headers: &BTreeMap<String, String>,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+) {
+    for (k, v) in headers {
+        taint_guard.taint_header_secret(k, v);
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn invoke_before_request(
+    rt: &RunnerRuntime,
+    scenario: &CompiledScenario,
+    hook: &RhaiHook,
+    mut hook_req: HookRequest,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    jump_count: &mut usize,
+) -> Result<(HookRequest, HookStepControl), String> {
+    if !rt.allow_scripting.load(Ordering::Relaxed) {
+        return Err(RhaiHookError::McpSandboxRejected.to_string());
+    }
+    let prev_vars = hook_req.vars.clone();
+    match hook.run_before_request(&mut hook_req) {
+        Ok(branch) => {
+            sync_hook_vars_into_ctx(&prev_vars, &hook_req.vars, ctx, taint_guard);
+            taint_hook_headers(&hook_req.headers, taint_guard);
+            let ctrl = resolve_hook_branch_control(branch, scenario, jump_count);
+            Ok((hook_req, ctrl))
+        }
+        Err(err) => {
+            taint_hook_vars(&prev_vars, &hook_req.vars, taint_guard);
+            taint_hook_headers(&hook_req.headers, taint_guard);
+            Err(taint_guard.scrub_str(&err.to_string()))
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn invoke_after_response(
+    rt: &RunnerRuntime,
+    scenario: &CompiledScenario,
+    hook: &RhaiHook,
+    mut hook_resp: HookResponse,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    jump_count: &mut usize,
+) -> Result<HookStepControl, String> {
+    if !rt.allow_scripting.load(Ordering::Relaxed) {
+        return Err(RhaiHookError::McpSandboxRejected.to_string());
+    }
+    let prev_vars = hook_resp.vars.clone();
+    match hook.run_after_response(&mut hook_resp) {
+        Ok(branch) => {
+            sync_hook_vars_into_ctx(&prev_vars, &hook_resp.vars, ctx, taint_guard);
+            Ok(resolve_hook_branch_control(branch, scenario, jump_count))
+        }
+        Err(err) => {
+            taint_hook_vars(&prev_vars, &hook_resp.vars, taint_guard);
+            Err(taint_guard.scrub_str(&err.to_string()))
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+#[allow(clippy::too_many_arguments)]
+fn record_pre_dispatch_hook_error(
+    rt: &RunnerRuntime,
+    scenario_idx: usize,
+    stamp: PhaseStamp,
+    taint_guard: &EphemeralTaintGuard<'_>,
+    scenario: &CompiledScenario,
+    step: &CompiledScenarioStep,
+    method: &str,
+    url: &str,
+    error: &str,
+    req_hdrs: &[(String, String)],
+    req_body: Option<&[u8]>,
+) {
+    rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+    rt.scenario_metrics[scenario_idx]
+        .http_reqs_total
+        .fetch_add(1, Ordering::Relaxed);
+    rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+    record_step_error(
+        rt,
+        scenario_idx,
+        taint_guard,
+        &scenario.name,
+        &step.compiled.label,
+        method,
+        url,
+        None,
+        error,
+        req_hdrs,
+        req_body,
+        &[],
+        None,
+    );
+    record_agg_counters(
+        &rt.histogram_aggregator,
+        stamp,
+        CounterDelta {
+            http_reqs_total: 1,
+            http_req_failed: 1,
+            ..Default::default()
+        },
+    );
+    if let Some(tracker) = &rt.abort_on
+        && tracker.record(true)
+    {
+        rt.shutdown_signal.trigger_graceful_stop();
+    }
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {

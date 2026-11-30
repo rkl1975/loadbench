@@ -176,6 +176,21 @@ pub(crate) fn print_config_error(spec_path: &std::path::Path, err: &ConfigError)
     }
 }
 
+pub(crate) enum RunOutcomeError {
+    Runner(RunnerError),
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    Other(String),
+}
+
+pub(crate) fn exit_code_for_runner_error(err: &RunnerError) -> ExitCode {
+    match err {
+        RunnerError::Config(_) => ExitCode::from(3),
+        #[cfg(feature = "scripting")]
+        RunnerError::Scripting(_) => ExitCode::from(3),
+        _ => ExitCode::from(4),
+    }
+}
+
 /// Execute `loadbench run`.
 pub fn execute_run(args: &RunArgs) -> ExitCode {
     let validated = match config::validate_file_with_env(
@@ -417,7 +432,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             runner
                 .run_with_details(true)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(RunOutcomeError::Runner)
         }
     } else {
         if args.tui && !cfg!(feature = "tui") {
@@ -428,7 +443,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         runner
             .run_with_details(true)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(RunOutcomeError::Runner)
     };
     let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
 
@@ -494,7 +509,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Err(err) => {
+        Err(RunOutcomeError::Runner(err)) => {
+            let code = exit_code_for_runner_error(&err);
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            code
+        }
+        Err(RunOutcomeError::Other(err)) => {
             eprintln!("error: {}", redactor.scrub_str(&err));
             ExitCode::from(4)
         }
@@ -1869,5 +1889,104 @@ pub(crate) mod tests {
         n1_dry.dry_run = true;
         assert_eq!(execute_run(&n1_dry), ExitCode::SUCCESS);
         let _ = std::fs::remove_file(&n1_path);
+    }
+
+    #[cfg(feature = "scripting")]
+    #[test]
+    fn execute_run_exits_3_for_rhai_compile_missing_path_unknown_jump_and_zero_policy() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let compile_err_path = dir.join(format!("loadbench_run_rhai_compile_{pid}.yaml"));
+        std::fs::write(
+            &compile_err_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - name: \"s1\"\n        get: \"/healthz\"\n        hooks:\n          before_request:\n            script: \"let x = ???;\"\n",
+        )
+        .unwrap();
+
+        let missing_rhai_path = dir.join(format!("loadbench_run_rhai_missing_{pid}.yaml"));
+        std::fs::write(
+            &missing_rhai_path,
+            format!(
+                "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - name: \"s1\"\n        get: \"/healthz\"\n        hooks:\n          before_request:\n            path: \"{}\"\n",
+                dir.join(format!("does_not_exist_{pid}.rhai")).display()
+            ),
+        )
+        .unwrap();
+
+        let unknown_jump_path = dir.join(format!("loadbench_run_rhai_jump_{pid}.yaml"));
+        std::fs::write(
+            &unknown_jump_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - name: \"s1\"\n        get: \"/healthz\"\n        hooks:\n          after_response:\n            script: \"resp.jump_to(\\\"nonexistent_step\\\");\"\n",
+        )
+        .unwrap();
+
+        for path in [&compile_err_path, &missing_rhai_path, &unknown_jump_path] {
+            for (dry_run, smoke) in [(true, false), (false, true), (false, false)] {
+                let mut args = default_run_args(path.clone());
+                args.dry_run = dry_run;
+                args.smoke = smoke;
+                assert_eq!(
+                    execute_run(&args),
+                    ExitCode::from(3),
+                    "expected exit 3 for {} (dry_run={dry_run}, smoke={smoke})",
+                    path.display()
+                );
+            }
+        }
+
+        // Valid hooked spec with --policy max_hook_operations: 0 exits 3; without it, --dry-run exits 0.
+        let valid_hook_path = dir.join(format!("loadbench_run_rhai_valid_{pid}.yaml"));
+        std::fs::write(
+            &valid_hook_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - name: \"s1\"\n        get: \"/healthz\"\n        hooks:\n          before_request:\n            script: \"\\\"continue\\\"\"\n",
+        )
+        .unwrap();
+        let zero_policy_path = dir.join(format!("loadbench_run_rhai_zero_policy_{pid}.yaml"));
+        std::fs::write(&zero_policy_path, "max_hook_operations: 0\n").unwrap();
+
+        let mut zero_args = default_run_args(valid_hook_path.clone());
+        zero_args.dry_run = true;
+        zero_args.policy = Some(zero_policy_path.clone());
+        assert_eq!(execute_run(&zero_args), ExitCode::from(3));
+
+        let mut ok_dry = default_run_args(valid_hook_path.clone());
+        ok_dry.dry_run = true;
+        assert_eq!(execute_run(&ok_dry), ExitCode::SUCCESS);
+
+        for p in [
+            &compile_err_path,
+            &missing_rhai_path,
+            &unknown_jump_path,
+            &valid_hook_path,
+            &zero_policy_path,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(not(feature = "scripting"))]
+    #[test]
+    fn execute_run_exits_3_for_hooks_when_scripting_disabled() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let hooked_path = dir.join(format!("loadbench_run_rhai_disabled_{pid}.yaml"));
+        std::fs::write(
+            &hooked_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - name: \"s1\"\n        get: \"/healthz\"\n        hooks:\n          before_request:\n            script: \"\\\"continue\\\"\"\n",
+        )
+        .unwrap();
+
+        for (dry_run, smoke) in [(true, false), (false, true), (false, false)] {
+            let mut args = default_run_args(hooked_path.clone());
+            args.dry_run = dry_run;
+            args.smoke = smoke;
+            assert_eq!(
+                execute_run(&args),
+                ExitCode::from(3),
+                "expected exit 3 when scripting disabled (dry_run={dry_run}, smoke={smoke})"
+            );
+        }
+        let _ = std::fs::remove_file(&hooked_path);
     }
 }

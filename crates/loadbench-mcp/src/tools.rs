@@ -825,6 +825,7 @@ mod tests {
             allow_hosts: vec!["staging.example.com".to_string()],
             max_rps: Some(10),
             max_in_flight: Some(2),
+            max_hook_operations: None,
             cidrs: Default::default(),
             abort_on: None,
         };

@@ -135,6 +135,7 @@ async fn ws_scaling_keepalive_and_frame_rtt_histograms() {
         allow_hosts: Some(vec!["ws.loadbench.test".to_owned()]),
         max_rps: Some(100),
         max_in_flight: Some(16),
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![addr.port()],
@@ -473,6 +474,7 @@ async fn operator_policy_enforces_allow_hosts_and_max_rps_for_protocols() {
         allow_hosts: Some(vec!["allowed.example.test".to_owned()]),
         max_rps: Some(1),
         max_in_flight: Some(4),
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![addr.port()],

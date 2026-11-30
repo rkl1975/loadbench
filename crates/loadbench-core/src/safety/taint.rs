@@ -303,6 +303,34 @@ impl<'a> EphemeralTaintGuard<'a> {
         self.ephemeral.insert(value)
     }
 
+    /// Taint a header secret value (`>= 6` chars) in this iteration's ephemeral guard if
+    /// `name` is a sensitive header or sensitive field name, also registering any stripped
+    /// `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
+    pub fn taint_header_secret(&mut self, name: &str, value: &str) -> bool {
+        if !is_sensitive_header_name(name) && !is_sensitive_field_name(name) {
+            return false;
+        }
+        let trimmed = value.trim();
+        let mut added = self.ephemeral.insert(trimmed);
+        if trimmed != value {
+            added |= self.ephemeral.insert(value);
+        }
+        for scheme in ["bearer", "basic"] {
+            if let Some(head) = trimmed.get(..scheme.len())
+                && head.eq_ignore_ascii_case(scheme)
+            {
+                let rest = &trimmed[scheme.len()..];
+                if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    let token = rest.trim();
+                    if !token.is_empty() {
+                        added |= self.ephemeral.insert(token);
+                    }
+                }
+            }
+        }
+        added
+    }
+
     /// Scrub arbitrary text using both global and ephemeral taints, sensitive inline headers,
     /// and sensitive URL query parameters.
     pub fn scrub_str(&self, input: &str) -> String {
@@ -801,5 +829,27 @@ mod tests {
         assert!(!scrubbed.contains("prom_tok_987654"));
         assert!(!scrubbed.contains("dXNlcjpwYXNzMTIz"));
         assert_eq!(scrubbed, "failed with token [REDACTED] and [REDACTED]");
+    }
+
+    #[test]
+    fn ephemeral_guard_taint_header_secret_registers_sensitive_headers_and_bearer_tokens() {
+        let redactor = Redactor::new();
+        {
+            let mut guard = redactor.ephemeral_guard();
+            assert!(!guard.taint_header_secret("Content-Type", "application/json"));
+            assert!(guard.taint_header_secret("Authorization", "Bearer hook_secret_tok_123"));
+            assert!(guard.taint_header_secret("X-Custom-Token", "tok_val_987654"));
+
+            let text = "err with hook_secret_tok_123 and tok_val_987654 and application/json";
+            assert_eq!(
+                guard.scrub_str(text),
+                "err with [REDACTED] and [REDACTED] and application/json"
+            );
+        }
+        // Ephemeral header taints must clear on drop.
+        assert_eq!(
+            redactor.scrub_str("hook_secret_tok_123 tok_val_987654"),
+            "hook_secret_tok_123 tok_val_987654"
+        );
     }
 }

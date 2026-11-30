@@ -293,6 +293,7 @@ fn make_connector(
         allow_hosts: Some(vec![host.to_owned()]),
         max_rps,
         max_in_flight,
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback,
             allow_loopback_ports,

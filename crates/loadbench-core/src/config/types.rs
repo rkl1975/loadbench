@@ -26,6 +26,12 @@ pub struct Spec {
     #[serde(default)]
     pub auth: Option<AuthConfig>,
     #[serde(default)]
+    pub grpc: Option<GrpcSpecConfig>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
+    #[serde(default)]
+    pub hooks: Option<HooksConfig>,
+    #[serde(default)]
     pub feeders: BTreeMap<String, FeederConfig>,
     pub phases: Vec<PhaseConfig>,
     #[serde(default)]
@@ -38,6 +44,199 @@ pub struct Spec {
 #[serde(rename_all = "lowercase")]
 pub enum SpecKind {
     Http,
+    Grpc,
+    Ws,
+    Sse,
+    Http3,
+}
+
+/// Top-level gRPC descriptor/reflection configuration (required when `kind: grpc`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrpcSpecConfig {
+    /// Paths to `.proto` source files compiled at startup via `protox` (zero `protoc` binary).
+    #[serde(default)]
+    pub proto_files: Vec<String>,
+    /// Include search directories passed to `protox::Compiler::new`.
+    #[serde(default)]
+    pub include_paths: Vec<String>,
+    /// Optional pre-compiled `FileDescriptorSet` binary file path (`.binpb`).
+    #[serde(default)]
+    pub descriptor_set: Option<String>,
+    /// Discover service/method descriptors at startup via `tonic-reflection` (v1 / v1alpha).
+    #[serde(default)]
+    pub reflection: bool,
+}
+
+/// Top-level telemetry export and scrape endpoint configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// Region label passed to `TelemetrySnapshot::from_aggregator` (default `"local"`).
+    #[serde(default = "default_telemetry_region")]
+    pub region: String,
+    #[serde(default)]
+    pub prometheus_remote_write: Option<RemoteWriteSpecConfig>,
+    #[serde(default)]
+    pub otlp: Option<OtlpSpecConfig>,
+    #[serde(default)]
+    pub metrics_server: Option<MetricsServerSpecConfig>,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            region: default_telemetry_region(),
+            prometheus_remote_write: None,
+            otlp: None,
+            metrics_server: None,
+        }
+    }
+}
+
+/// Prometheus Remote Write push exporter settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteWriteSpecConfig {
+    pub endpoint: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_telemetry_timeout")]
+    pub timeout: String,
+    #[serde(default = "default_telemetry_interval")]
+    pub interval: String,
+}
+
+/// OTLP/HTTP protobuf metrics push exporter settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpSpecConfig {
+    pub endpoint: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_telemetry_timeout")]
+    pub timeout: String,
+    #[serde(default = "default_telemetry_interval")]
+    pub interval: String,
+}
+
+/// Embedded `/metrics` Prometheus text exposition server settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsServerSpecConfig {
+    /// Loopback bind address by default (`"127.0.0.1:9090"`); non-loopback binds require `--allow-non-loopback-metrics`.
+    #[serde(default = "default_loopback_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+}
+
+impl Default for MetricsServerSpecConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_loopback_bind(),
+            auth_token: None,
+        }
+    }
+}
+
+fn default_telemetry_timeout() -> String {
+    "10s".to_string()
+}
+
+fn default_telemetry_interval() -> String {
+    "10s".to_string()
+}
+
+fn default_telemetry_region() -> String {
+    "local".to_string()
+}
+
+fn default_loopback_bind() -> String {
+    "127.0.0.1:9090".to_string()
+}
+
+/// Sandboxed Rhai scripting hooks (spec-wide default or per-step override).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub before_request: Option<RhaiScriptSource>,
+    #[serde(default)]
+    pub after_response: Option<RhaiScriptSource>,
+    /// Per-invocation operation cap; clamped to `1..=10_000` (default `10_000`).
+    #[serde(default)]
+    pub max_operations: Option<u64>,
+}
+
+/// Inline Rhai script string or external `.rhai` file reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RhaiScriptSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RhaiScriptSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Shorthand(String),
+            Detailed(DetailedRhaiSource),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DetailedRhaiSource {
+            #[serde(default)]
+            script: Option<String>,
+            #[serde(default)]
+            path: Option<String>,
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::Shorthand(script) => {
+                if script.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "rhai script source string cannot be empty",
+                    ));
+                }
+                Ok(Self {
+                    script: Some(script),
+                    path: None,
+                })
+            }
+            Helper::Detailed(DetailedRhaiSource { script, path }) => match (script, path) {
+                (Some(s), None) => {
+                    if s.is_empty() {
+                        return Err(serde::de::Error::custom(
+                            "rhai script source 'script' cannot be empty",
+                        ));
+                    }
+                    Ok(Self {
+                        script: Some(s),
+                        path: None,
+                    })
+                }
+                (None, Some(p)) => {
+                    if p.is_empty() {
+                        return Err(serde::de::Error::custom(
+                            "rhai script source 'path' cannot be empty",
+                        ));
+                    }
+                    Ok(Self {
+                        script: None,
+                        path: Some(p),
+                    })
+                }
+                (Some(_), Some(_)) => Err(serde::de::Error::custom(
+                    "rhai script source cannot specify both 'script' and 'path'",
+                )),
+                (None, None) => Err(serde::de::Error::custom(
+                    "rhai script source must specify either 'script' or 'path'",
+                )),
+            },
+        }
+    }
 }
 
 /// Mandatory transport and shutdown timeouts.
@@ -262,11 +461,86 @@ pub struct StepConfig {
     #[serde(default)]
     pub body: Option<String>,
     #[serde(default)]
+    pub grpc: Option<GrpcStepConfig>,
+    #[serde(default)]
+    pub ws: Option<WsStepConfig>,
+    #[serde(default)]
+    pub sse: Option<SseStepConfig>,
+    #[serde(default)]
+    pub hooks: Option<HooksConfig>,
+    #[serde(default)]
     pub think_time: Option<String>,
     #[serde(default)]
     pub extract: BTreeMap<String, ExtractConfig>,
     #[serde(default)]
     pub checks: Vec<CheckConfig>,
+}
+
+/// Per-step dynamic gRPC unary invocation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GrpcStepConfig {
+    /// Full gRPC method name (`"package.Service/Method"` or `"/package.Service/Method"`).
+    pub method: String,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub json: Option<Value>,
+    #[serde(default)]
+    pub calls_per_connection: Option<usize>,
+}
+
+/// Per-step WebSocket frame/keepalive workload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsStepConfig {
+    /// Upgrade path appended to `target` (defaults to `"/"`).
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub send_text: Option<String>,
+    #[serde(default)]
+    pub send_binary_base64: Option<String>,
+    /// Number of frames sent per step execution (default `1`).
+    #[serde(default)]
+    pub frames: Option<usize>,
+    #[serde(default)]
+    pub ping_interval: Option<String>,
+    #[serde(default)]
+    pub send_interval: Option<String>,
+}
+
+/// Per-step General SSE stream workload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SseStepConfig {
+    /// HTTP method (`"GET"` or `"POST"`, default `"GET"`).
+    #[serde(default)]
+    pub method: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub json: Option<Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub max_events: Option<usize>,
+    #[serde(default = "default_true")]
+    pub collect_events: bool,
+}
+
+impl Default for SseStepConfig {
+    fn default() -> Self {
+        Self {
+            method: None,
+            path: String::new(),
+            headers: BTreeMap::new(),
+            json: None,
+            body: None,
+            max_events: None,
+            collect_events: default_true(),
+        }
+    }
 }
 
 impl StepConfig {
@@ -340,11 +614,17 @@ impl<'de> Deserialize<'de> for ExtractConfig {
     }
 }
 
-/// Typed response assertion (HTTP status code and/or RFC 9535 JSONPath check).
+/// Typed response assertion (HTTP status, gRPC status, SSE event count, and/or RFC 9535 JSONPath check).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckConfig {
     #[serde(default)]
     pub status: Option<u16>,
+    #[serde(default)]
+    pub grpc_status: Option<u16>,
+    #[serde(default)]
+    pub min_events: Option<usize>,
+    #[serde(default)]
+    pub max_events: Option<usize>,
     #[serde(default)]
     pub jsonpath: Option<String>,
     #[serde(default)]

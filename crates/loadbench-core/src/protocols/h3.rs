@@ -347,23 +347,23 @@ fn duration_to_us(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// RAII guard ensuring an active QUIC endpoint and HTTP/3 driver task are closed
+/// RAII guard ensuring an active QUIC connection and HTTP/3 driver task are closed
 /// and boundedly joined/aborted on every exit path (including timeout and cancellation).
 struct H3ConnectionGuard {
-    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
     driver_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl H3ConnectionGuard {
-    fn new(endpoint: quinn::Endpoint, driver_task: tokio::task::JoinHandle<()>) -> Self {
+    fn new(conn: quinn::Connection, driver_task: tokio::task::JoinHandle<()>) -> Self {
         Self {
-            endpoint,
+            conn,
             driver_task: Some(driver_task),
         }
     }
 
     async fn shutdown(mut self) {
-        self.endpoint.close(0u32.into(), b"done");
+        self.conn.close(0u32.into(), b"done");
         if let Some(mut task) = self.driver_task.take()
             && tokio::time::timeout(Duration::from_millis(250), &mut task)
                 .await
@@ -378,16 +378,33 @@ impl H3ConnectionGuard {
 impl Drop for H3ConnectionGuard {
     fn drop(&mut self) {
         if let Some(task) = self.driver_task.take() {
-            self.endpoint.close(0u32.into(), b"cancelled");
+            self.conn.close(0u32.into(), b"cancelled");
             task.abort();
         }
     }
 }
 
 /// SSRF-pinned HTTP/3 (QUIC) client enforcing [`crate::safety::EffectivePolicy`].
+///
+/// Pools lazy IPv4 (`0.0.0.0:0`) and IPv6 (`[::]:0`) `quinn::Endpoint` instances across
+/// requests and VUs while closing per-request QUIC connections promptly on completion,
+/// timeout, or cancellation.
 pub struct H3Client {
     connector: Arc<ProtocolConnector>,
     quic_config: quinn::ClientConfig,
+    v4_endpoint: tokio::sync::OnceCell<quinn::Endpoint>,
+    v6_endpoint: tokio::sync::OnceCell<quinn::Endpoint>,
+}
+
+impl Drop for H3Client {
+    fn drop(&mut self) {
+        if let Some(ep) = self.v4_endpoint.get() {
+            ep.close(0u32.into(), b"client_dropped");
+        }
+        if let Some(ep) = self.v6_endpoint.get() {
+            ep.close(0u32.into(), b"client_dropped");
+        }
+    }
 }
 
 impl H3Client {
@@ -403,7 +420,44 @@ impl H3Client {
         Ok(Self {
             connector,
             quic_config,
+            v4_endpoint: tokio::sync::OnceCell::new(),
+            v6_endpoint: tokio::sync::OnceCell::new(),
         })
+    }
+
+    /// Return the local socket addresses of lazily initialized IPv4 and IPv6 endpoints, if any.
+    #[must_use]
+    pub fn endpoint_local_addrs(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {
+        (
+            self.v4_endpoint.get().and_then(|ep| ep.local_addr().ok()),
+            self.v6_endpoint.get().and_then(|ep| ep.local_addr().ok()),
+        )
+    }
+
+    async fn endpoint_for_addr(
+        &self,
+        pinned_addr: SocketAddr,
+    ) -> Result<&quinn::Endpoint, ProtocolError> {
+        let (cell, bind_addr) = match pinned_addr {
+            SocketAddr::V4(_) => (
+                &self.v4_endpoint,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            ),
+            SocketAddr::V6(_) => (
+                &self.v6_endpoint,
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            ),
+        };
+        cell.get_or_try_init(|| async move {
+            let mut ep =
+                quinn::Endpoint::client(bind_addr).map_err(|source| TransportError::Connect {
+                    addr: pinned_addr,
+                    source,
+                })?;
+            ep.set_default_client_config(self.quic_config.clone());
+            Ok(ep)
+        })
+        .await
     }
 
     /// Dial `config.uri` via SSRF-pinned UDP/QUIC and execute a single HTTP/3 request.
@@ -429,16 +483,7 @@ impl H3Client {
             .body(())
             .map_err(|e| ProtocolError::Http(e.to_string()))?;
 
-        let bind_addr = match pinned_addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let mut endpoint =
-            quinn::Endpoint::client(bind_addr).map_err(|source| TransportError::Connect {
-                addr: pinned_addr,
-                source,
-            })?;
-        endpoint.set_default_client_config(self.quic_config.clone());
+        let endpoint = self.endpoint_for_addr(pinned_addr).await?;
 
         let connect_timeout = self
             .connector
@@ -446,17 +491,12 @@ impl H3Client {
             .connect
             .saturating_add(self.connector.timeouts().tls);
         let handshake_start = Instant::now();
-        let connecting = match endpoint.connect(pinned_addr, &server_name) {
-            Ok(c) => c,
-            Err(e) => {
-                endpoint.close(0u32.into(), b"connect_failed");
-                return Err(ProtocolError::Http3(format!("QUIC connect error: {e}")));
-            }
-        };
+        let connecting = endpoint
+            .connect(pinned_addr, &server_name)
+            .map_err(|e| ProtocolError::Http3(format!("QUIC connect error: {e}")))?;
         let quic_conn = match tokio::time::timeout(connect_timeout, connecting).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
-                endpoint.close(0u32.into(), b"handshake_failed");
                 return Err(TransportError::TlsHandshake {
                     host: server_name.clone(),
                     reason: e.to_string(),
@@ -464,7 +504,6 @@ impl H3Client {
                 .into());
             }
             Err(_) => {
-                endpoint.close(0u32.into(), b"handshake_timeout");
                 return Err(ProtocolError::Timeout {
                     phase: TimeoutPhase::Tls,
                     elapsed: handshake_start.elapsed().min(connect_timeout),
@@ -476,16 +515,15 @@ impl H3Client {
             Ok(alpn) => alpn,
             Err(err) => {
                 quic_conn.close(0u32.into(), b"alpn_mismatch");
-                endpoint.close(0u32.into(), b"alpn_mismatch");
                 return Err(err);
             }
         };
 
-        let h3_conn = h3_quinn::Connection::new(quic_conn);
+        let h3_conn = h3_quinn::Connection::new(quic_conn.clone());
         let (mut driver, mut send_request) = match h3::client::new(h3_conn).await {
             Ok(parts) => parts,
             Err(e) => {
-                endpoint.close(0u32.into(), b"h3_handshake_failed");
+                quic_conn.close(0u32.into(), b"h3_handshake_failed");
                 return Err(ProtocolError::Http3(format!(
                     "HTTP/3 handshake failed: {e}"
                 )));
@@ -495,7 +533,7 @@ impl H3Client {
         let driver_task = tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
         });
-        let guard = H3ConnectionGuard::new(endpoint, driver_task);
+        let guard = H3ConnectionGuard::new(quic_conn, driver_task);
 
         let req_timeout = self.connector.timeouts().request;
         let req_start = Instant::now();

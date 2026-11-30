@@ -934,6 +934,12 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+/// Validate [`TlsOptions`] (custom CA PEM and optional client mTLS identity) upfront.
+pub fn validate_tls_options(opts: &TlsOptions) -> Result<(), TransportError> {
+    install_rustls_ring_provider();
+    build_client_config(opts).map(|_| ())
+}
+
 pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, TransportError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

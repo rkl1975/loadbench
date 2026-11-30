@@ -912,18 +912,26 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn run_async_exits_3_for_ws_and_disabled_features() {
-        use loadbench_core::config::{SpecKind, StepConfig, WsStepConfig};
+        use loadbench_core::config::SpecKind;
 
-        let mut ws_spec = minimal_spec(Vec::new());
-        ws_spec.kind = SpecKind::Ws;
-        ws_spec.target = "wss://ws.example.com".to_string();
-        ws_spec.scenarios[0].steps[0] = StepConfig {
-            ws: Some(WsStepConfig::default()),
-            ..Default::default()
-        };
+        let mut h3_spec = minimal_spec(Vec::new());
+        h3_spec.kind = SpecKind::Http3;
+        let args = default_run_args(PathBuf::from("http3.yaml"));
+        assert_eq!(run_async(&args, h3_spec).await, ExitCode::from(3));
 
-        let args = default_run_args(PathBuf::from("ws.yaml"));
-        assert_eq!(run_async(&args, ws_spec).await, ExitCode::from(3));
+        #[cfg(not(feature = "protocols"))]
+        {
+            use loadbench_core::config::{StepConfig, WsStepConfig};
+            let mut ws_spec = minimal_spec(Vec::new());
+            ws_spec.kind = SpecKind::Ws;
+            ws_spec.target = "wss://ws.example.com".to_string();
+            ws_spec.scenarios[0].steps[0] = StepConfig {
+                ws: Some(WsStepConfig::default()),
+                ..Default::default()
+            };
+            let ws_args = default_run_args(PathBuf::from("ws.yaml"));
+            assert_eq!(run_async(&ws_args, ws_spec).await, ExitCode::from(3));
+        }
     }
 
     #[cfg(feature = "protocols")]
@@ -1117,6 +1125,359 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&refl_yaml_path);
         let _ = std::fs::remove_file(&yaml_path);
         let _ = std::fs::remove_file(&out_json_path);
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
+    }
+
+    #[cfg(feature = "protocols")]
+    fn ws_accept_key(client_key: &str) -> String {
+        fn sha1(data: &[u8]) -> [u8; 20] {
+            let bit_len = (data.len() as u64) * 8;
+            let mut msg = data.to_vec();
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            let mut h = [
+                0x6745_2301u32,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ];
+            for chunk in msg.as_chunks::<64>().0 {
+                let mut w = [0u32; 80];
+                for (i, word) in w[..16].iter_mut().enumerate() {
+                    let j = i * 4;
+                    *word =
+                        u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e] = h;
+                for (i, &wi) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                        20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                        _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+                    };
+                    let temp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(wi);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = temp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut out = [0u8; 20];
+            for (i, val) in h.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&val.to_be_bytes());
+            }
+            out
+        }
+
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let combined = format!("{client_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let digest = sha1(combined.as_bytes());
+        let mut out = String::new();
+        for chunk in digest.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(B64[(n >> 18) & 63] as char);
+            out.push(B64[(n >> 12) & 63] as char);
+            out.push(if chunk.len() > 1 {
+                B64[(n >> 6) & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                B64[n & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[cfg(feature = "protocols")]
+    pub(crate) async fn spawn_ws_echo_server() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let ws_key = req_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let accept = ws_accept_key(&ws_key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Ws-Server: ok\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+
+                    loop {
+                        let mut hdr = [0u8; 2];
+                        if stream.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let opcode = hdr[0] & 0x0f;
+                        let masked = (hdr[1] & 0x80) != 0;
+                        let len7 = hdr[1] & 0x7f;
+                        let len = match len7 {
+                            126 => {
+                                let mut b = [0u8; 2];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                                u16::from_be_bytes(b) as usize
+                            }
+                            127 => {
+                                let mut b = [0u8; 8];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                                u64::from_be_bytes(b) as usize
+                            }
+                            n => n as usize,
+                        };
+                        let mut mask = [0u8; 4];
+                        if masked && stream.read_exact(&mut mask).await.is_err() {
+                            break;
+                        }
+                        let mut payload = vec![0u8; len];
+                        if len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        if masked {
+                            for (i, b) in payload.iter_mut().enumerate() {
+                                *b ^= mask[i % 4];
+                            }
+                        }
+
+                        let reply_opcode = match opcode {
+                            0x8 => 0x8,
+                            0x9 => 0xA,
+                            0x1 | 0x2 => {
+                                hits_conn.fetch_add(1, Ordering::SeqCst);
+                                opcode
+                            }
+                            _ => continue,
+                        };
+                        let mut frame = Vec::new();
+                        frame.push(0x80 | reply_opcode);
+                        if payload.len() < 126 {
+                            frame.push(payload.len() as u8);
+                        } else {
+                            frame.push(126);
+                            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                        }
+                        frame.extend_from_slice(&payload);
+                        if stream.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                        if opcode == 0x8 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, hits, handle)
+    }
+
+    #[cfg(feature = "protocols")]
+    pub(crate) async fn spawn_sse_server() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body = "data: {\"seq\":1,\"status\":\"ok\"}\n\ndata: {\"seq\":2,\"status\":\"done\"}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Sse-Server: ok\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (addr, hits, handle)
+    }
+
+    #[cfg(feature = "protocols")]
+    #[test]
+    fn cli_execute_run_supports_ws_and_sse_dry_run_smoke_and_output_json() {
+        use std::sync::atomic::Ordering;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (ws_addr, ws_hits, ws_handle) = spawn_ws_echo_server().await;
+                let (sse_addr, sse_hits, sse_handle) = spawn_sse_server().await;
+                let _ = tx.send((ws_addr, ws_hits, sse_addr, sse_hits));
+                let _ = stop_rx.await;
+                ws_handle.abort();
+                sse_handle.abort();
+            });
+        });
+        let (ws_addr, ws_hits, sse_addr, sse_hits) = rx.recv().unwrap();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let ws_yaml = dir.join(format!("loadbench_cli_ws_{pid}.yaml"));
+        let ws_out = dir.join(format!("loadbench_cli_ws_out_{pid}.json"));
+        std::fs::write(
+            &ws_yaml,
+            format!(
+                "version: \"1\"\nkind: \"ws\"\ntarget: \"ws://{ws_addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"ws_echo\"\n        ws:\n          path: \"/chat\"\n          send_text: '{{\"msg\":\"hello\"}}'\n          frames: 1\n        checks:\n          - jsonpath: \"$.msg\"\n            min_len: 1\n"
+            ),
+        )
+        .unwrap();
+
+        let mut ws_dry = default_run_args(ws_yaml.clone());
+        ws_dry.dry_run = true;
+        assert_eq!(execute_run(&ws_dry), ExitCode::SUCCESS);
+        assert_eq!(ws_hits.load(Ordering::SeqCst), 0);
+
+        let mut ws_smoke = default_run_args(ws_yaml.clone());
+        ws_smoke.smoke = true;
+        ws_smoke.allow_loopback = true;
+        assert_eq!(execute_run(&ws_smoke), ExitCode::SUCCESS);
+        assert_eq!(ws_hits.load(Ordering::SeqCst), 1);
+
+        let mut ws_run = default_run_args(ws_yaml.clone());
+        ws_run.allow_loopback = true;
+        ws_run.output_json = Some(ws_out.clone());
+        assert_eq!(execute_run(&ws_run), ExitCode::SUCCESS);
+        assert!(ws_hits.load(Ordering::SeqCst) >= 2);
+        let ws_report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ws_out).unwrap()).unwrap();
+        assert!(ws_report["summary"]["http_reqs_total"].as_u64().unwrap() >= 1);
+        assert_eq!(ws_report["summary"]["http_req_failed"].as_u64().unwrap(), 0);
+
+        let sse_yaml = dir.join(format!("loadbench_cli_sse_{pid}.yaml"));
+        let sse_out = dir.join(format!("loadbench_cli_sse_out_{pid}.json"));
+        std::fs::write(
+            &sse_yaml,
+            format!(
+                "version: \"1\"\nkind: \"sse\"\ntarget: \"http://{sse_addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"events\"\n        sse:\n          method: \"POST\"\n          path: \"/events\"\n          json:\n            topic: \"updates\"\n        checks:\n          - status: 200\n          - min_events: 2\n          - max_events: 2\n          - jsonpath: \"$[-1].status\"\n            min_len: 1\n"
+            ),
+        )
+        .unwrap();
+
+        let mut sse_dry = default_run_args(sse_yaml.clone());
+        sse_dry.dry_run = true;
+        assert_eq!(execute_run(&sse_dry), ExitCode::SUCCESS);
+        assert_eq!(sse_hits.load(Ordering::SeqCst), 0);
+
+        let mut sse_smoke = default_run_args(sse_yaml.clone());
+        sse_smoke.smoke = true;
+        sse_smoke.allow_loopback = true;
+        assert_eq!(execute_run(&sse_smoke), ExitCode::SUCCESS);
+        assert_eq!(sse_hits.load(Ordering::SeqCst), 1);
+
+        let mut sse_run = default_run_args(sse_yaml.clone());
+        sse_run.allow_loopback = true;
+        sse_run.output_json = Some(sse_out.clone());
+        assert_eq!(execute_run(&sse_run), ExitCode::SUCCESS);
+        assert!(sse_hits.load(Ordering::SeqCst) >= 2);
+        let sse_report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sse_out).unwrap()).unwrap();
+        assert!(sse_report["summary"]["http_reqs_total"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            sse_report["summary"]["http_req_failed"].as_u64().unwrap(),
+            0
+        );
+
+        let _ = std::fs::remove_file(&ws_yaml);
+        let _ = std::fs::remove_file(&ws_out);
+        let _ = std::fs::remove_file(&sse_yaml);
+        let _ = std::fs::remove_file(&sse_out);
         let _ = stop_tx.send(());
         let _ = server_thread.join();
     }

@@ -1161,18 +1161,10 @@ mod tests {
 
     #[tokio::test]
     async fn schedule_async_once_exits_3_for_disabled_protocol_spec() {
-        use loadbench_core::config::{SpecKind, StepConfig, WsStepConfig};
-
-        let mut ws_spec = build_spec("https://ws.example.com", "http_req_failed < 0.01");
-        ws_spec.kind = SpecKind::Ws;
-        ws_spec.target = "wss://ws.example.com".to_string();
-        ws_spec.scenarios[0].steps[0] = StepConfig {
-            ws: Some(WsStepConfig::default()),
-            ..Default::default()
-        };
+        use loadbench_core::config::SpecKind;
 
         let args = ScheduleArgs {
-            spec: PathBuf::from("ws.yaml"),
+            spec: PathBuf::from("http3.yaml"),
             cron: None,
             webhook: None,
             alert_format: "generic".to_string(),
@@ -1184,10 +1176,29 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
         };
+
+        let mut h3_spec = build_spec("https://quic.example.com", "http_req_failed < 0.01");
+        h3_spec.kind = SpecKind::Http3;
         assert_eq!(
-            schedule_async(&args, ws_spec, None, AlertFormat::Generic, Redactor::new()).await,
+            schedule_async(&args, h3_spec, None, AlertFormat::Generic, Redactor::new()).await,
             ExitCode::from(3)
         );
+
+        #[cfg(not(feature = "protocols"))]
+        {
+            use loadbench_core::config::{StepConfig, WsStepConfig};
+            let mut ws_spec = build_spec("https://ws.example.com", "http_req_failed < 0.01");
+            ws_spec.kind = SpecKind::Ws;
+            ws_spec.target = "wss://ws.example.com".to_string();
+            ws_spec.scenarios[0].steps[0] = StepConfig {
+                ws: Some(WsStepConfig::default()),
+                ..Default::default()
+            };
+            assert_eq!(
+                schedule_async(&args, ws_spec, None, AlertFormat::Generic, Redactor::new()).await,
+                ExitCode::from(3)
+            );
+        }
     }
 
     #[cfg(feature = "protocols")]
@@ -1234,5 +1245,67 @@ mod tests {
         handle.abort();
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn schedule_async_once_executes_ws_and_sse_specs_and_evaluates_thresholds() {
+        let (ws_addr, ws_hits, ws_handle) =
+            crate::commands::run::tests::spawn_ws_echo_server().await;
+        let (sse_addr, sse_hits, sse_handle) =
+            crate::commands::run::tests::spawn_sse_server().await;
+
+        let ws_yaml = format!(
+            "version: \"1\"\nkind: \"ws\"\ntarget: \"ws://{ws_addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"echo\"\n        ws:\n          path: \"/stream\"\n          send_text: '{{\"ping\":true}}'\n        checks:\n          - jsonpath: \"$.ping\"\n"
+        );
+        let ws_spec = config::validate_str_with_env(
+            &ws_yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .expect("valid ws spec")
+        .spec
+        .expect("materialized ws spec");
+
+        let args = ScheduleArgs {
+            spec: PathBuf::from("ws.yaml"),
+            cron: None,
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+        };
+        let ws_code =
+            schedule_async(&args, ws_spec, None, AlertFormat::Generic, Redactor::new()).await;
+        ws_handle.abort();
+        assert_eq!(ws_code, ExitCode::SUCCESS);
+        assert!(ws_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        let sse_yaml = format!(
+            "version: \"1\"\nkind: \"sse\"\ntarget: \"http://{sse_addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"events\"\n        sse:\n          path: \"/events\"\n        checks:\n          - status: 200\n          - min_events: 2\n"
+        );
+        let sse_spec = config::validate_str_with_env(
+            &sse_yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .expect("valid sse spec")
+        .spec
+        .expect("materialized sse spec");
+
+        let sse_code =
+            schedule_async(&args, sse_spec, None, AlertFormat::Generic, Redactor::new()).await;
+        sse_handle.abort();
+        assert_eq!(sse_code, ExitCode::SUCCESS);
+        assert!(sse_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 }

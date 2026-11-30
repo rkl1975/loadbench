@@ -57,6 +57,7 @@ impl WsConfig {
 /// An SSRF-pinned WebSocket connection with per-frame and ping/pong RTT tracking.
 pub struct WsConnection {
     stream: WebSocketStream<PinnedStream>,
+    upgrade_headers: HeaderMap,
     in_flight_frames: VecDeque<Instant>,
     in_flight_pings: VecDeque<Instant>,
     frame_rtt_shard: LatencyShard,
@@ -96,7 +97,7 @@ impl WsConnection {
 
         let timeout = connector.timeouts().request;
         let ws_start = Instant::now();
-        let (stream, _resp) = tokio::time::timeout(
+        let (stream, resp) = tokio::time::timeout(
             timeout,
             tokio_tungstenite::client_async(request, dial.stream),
         )
@@ -105,11 +106,29 @@ impl WsConnection {
             phase: TimeoutPhase::Request,
             elapsed: ws_start.elapsed().min(timeout),
         })?
-        .map_err(|e| ProtocolError::WebSocket(e.to_string()))?;
+        .map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                let status = resp.status().as_u16();
+                let (parts, body) = resp.into_parts();
+                let body_snippet = body.filter(|b| !b.is_empty()).map(|bytes| {
+                    let max = bytes.len().min(4096);
+                    String::from_utf8_lossy(&bytes[..max]).into_owned()
+                });
+                ProtocolError::WsUpgradeHttp {
+                    status,
+                    headers: Box::new(parts.headers),
+                    body_snippet,
+                    message: format!("HTTP {status}"),
+                }
+            }
+            other => ProtocolError::WebSocket(other.to_string()),
+        })?;
+        let upgrade_headers = resp.into_parts().0.headers;
 
         Ok((
             Self {
                 stream,
+                upgrade_headers,
                 in_flight_frames: VecDeque::new(),
                 in_flight_pings: VecDeque::new(),
                 frame_rtt_shard: LatencyShard::new()?,
@@ -122,6 +141,12 @@ impl WsConnection {
             },
             dial.handshake,
         ))
+    }
+
+    /// Access the HTTP response headers returned with the `101 Switching Protocols` upgrade.
+    #[must_use]
+    pub const fn upgrade_headers(&self) -> &HeaderMap {
+        &self.upgrade_headers
     }
 
     /// Send a WebSocket text frame and enqueue its dispatch timestamp for RTT measurement.

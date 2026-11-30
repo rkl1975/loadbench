@@ -226,6 +226,9 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             duration_ms: 5_000,
             start_at_unix_ms: 0,
             global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: None,
         })
         .await;
     assert_eq!(delivered, 1);
@@ -491,6 +494,9 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             duration_ms: 5_000,
             start_at_unix_ms: 0,
             global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: None,
         })
         .await;
     assert_eq!(delivered, 3);
@@ -650,6 +656,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             bytes_in: 100,
             bytes_out: 50,
             hdr_histogram_v2_deflate: enc1.clone(),
+            series_deltas: Vec::new(),
+            active_vus: 0,
+            in_flight_requests: 0,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
         },
         // Duplicate (worker-1, 1) packet
         MetricsDeltaMsg {
@@ -663,6 +676,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             bytes_in: 100,
             bytes_out: 50,
             hdr_histogram_v2_deflate: enc1,
+            series_deltas: Vec::new(),
+            active_vus: 0,
+            in_flight_requests: 0,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
         },
         // Second worker with high failure count -> trips global abort_on (15/25 = 0.60 > 0.20)
         MetricsDeltaMsg {
@@ -676,6 +696,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             bytes_in: 150,
             bytes_out: 75,
             hdr_histogram_v2_deflate: enc2,
+            series_deltas: Vec::new(),
+            active_vus: 0,
+            in_flight_requests: 0,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
         },
     ];
 
@@ -1059,4 +1086,2691 @@ async fn worker_does_not_retry_permanent_tls_or_token_errors() {
     let _ = coord_handle.await;
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn worker_feature_parity_handshake_aborts_preflight_naming_worker_and_feature() {
+    use loadbench_cluster::pb::CompiledFeatures as PbCompiledFeatures;
+    use loadbench_cluster::pb::RegisterWorkerRequest;
+    use loadbench_core::config::{Spec, validate_str};
+
+    loadbench_core::transport::install_rustls_ring_provider();
+
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-parity-test",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, server_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+
+    // Register a slim worker advertising all optional features = false.
+    let reg = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "worker-slim-01".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures {
+                protocols: false,
+                http3: false,
+                telemetry: false,
+                scripting: false,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+
+    let parse_spec = |yaml: &str| -> Spec {
+        let doc = validate_str(yaml).unwrap();
+        serde_json::from_value(doc.value).unwrap()
+    };
+
+    let grpc_spec = parse_spec(
+        r#"
+version: "1"
+kind: "grpc"
+target: "http://127.0.0.1:50051"
+grpc:
+  reflection: true
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "test.echo.v1.EchoService/Echo"
+"#,
+    );
+
+    let err = coord_state
+        .check_worker_feature_parity(&grpc_spec)
+        .await
+        .unwrap_err();
+    if cfg!(feature = "protocols") {
+        let msg = err.to_string();
+        assert!(
+            matches!(
+                err,
+                ClusterError::FeatureParityMismatch {
+                    ref worker_id,
+                    ref feature,
+                    ..
+                } if worker_id == "worker-slim-01" && feature == "protocols"
+            ),
+            "expected FeatureParityMismatch for worker-slim-01/protocols, got: {msg}"
+        );
+        assert!(msg.contains("worker-slim-01"));
+        assert!(msg.contains("protocols"));
+    } else {
+        assert!(matches!(err, ClusterError::Config(_)));
+    }
+
+    // Check remaining 3 features when compiled into coordinator.
+    #[cfg(all(feature = "http3", feature = "telemetry", feature = "scripting"))]
+    {
+        let h3_spec = parse_spec(
+            r#"
+version: "1"
+kind: "http3"
+target: "https://127.0.0.1:4433"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let err_h3 = coord_state
+            .check_worker_feature_parity(&h3_spec)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_h3,
+            ClusterError::FeatureParityMismatch {
+                ref worker_id,
+                ref feature,
+                ..
+            } if worker_id == "worker-slim-01" && feature == "http3"
+        ));
+
+        let tel_spec = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+telemetry:
+  metrics_server:
+    bind: "127.0.0.1:9090"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let err_tel = coord_state
+            .check_worker_feature_parity(&tel_spec)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_tel,
+            ClusterError::FeatureParityMismatch {
+                ref worker_id,
+                ref feature,
+                ..
+            } if worker_id == "worker-slim-01" && feature == "telemetry"
+        ));
+
+        let script_spec = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+hooks:
+  before_request: "fn before_request(req) { req }"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let err_script = coord_state
+            .check_worker_feature_parity(&script_spec)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_script,
+            ClusterError::FeatureParityMismatch {
+                ref worker_id,
+                ref feature,
+                ..
+            } if worker_id == "worker-slim-01" && feature == "scripting"
+        ));
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn distributed_http_spec_executes_and_merges_series_in_slim_build() {
+    use loadbench_cluster::data_sync::prepare_worker_spec;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+    use loadbench_core::metrics::{MetricKey, StatusClass};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /fail") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "350ms"
+scenarios:
+  - name: "api_flow"
+    steps:
+      - name: "get_ok"
+        get: "/ok"
+        checks:
+          - status: 200
+      - name: "get_fail"
+        get: "/fail"
+        checks:
+          - status: 200
+"#
+    );
+    let spec = validate_str_with_env(
+        &yaml,
+        &ProcessEnv,
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap()
+    .spec
+    .unwrap();
+    let worker_spec = prepare_worker_spec(&spec).unwrap();
+    let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-slim-http",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (coord_tx, coord_rx) = watch::channel(false);
+    let (coord_addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        coord_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{coord_addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for id in ["w1", "w2"] {
+        let s = sec.clone();
+        let c = ceiling.clone();
+        let st = Arc::new(WorkerRuntimeState::new(id));
+        let (_tx, rx) = watch::channel(false);
+        handles.push(tokio::spawn(async move {
+            run_worker_session(&s, id.to_string(), c, st, rx).await
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while coord_state.connected_control_count().await < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    coord_state
+        .check_worker_feature_parity(&spec)
+        .await
+        .unwrap();
+
+    let (delivered, _sched) = coord_state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: "run-slim-http".to_string(),
+            target_url: spec.target.clone(),
+            rate_per_sec: 0,
+            vus: 2,
+            max_in_flight: 2,
+            max_rps: 0,
+            duration_ms: 350,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml,
+            proto_bundle: None,
+            connections: None,
+        })
+        .await;
+    assert_eq!(delivered, 2);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !coord_state.all_workers_finished().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(coord_state.total_http_reqs() >= 2);
+    assert!(coord_state.total_http_failed() >= 1);
+    coord_state
+        .with_merger(|merger| {
+            let agg = merger.histogram_aggregator();
+            let ok_key = MetricKey {
+                scenario: "api_flow".to_string(),
+                step: "get_ok".to_string(),
+                status_class: StatusClass::Success2xx,
+                phase_id: None,
+            };
+            let fail_key = MetricKey {
+                scenario: "api_flow".to_string(),
+                step: "get_fail".to_string(),
+                status_class: StatusClass::ServerError5xx,
+                phase_id: None,
+            };
+            assert!(agg.by_key(&ok_key).unwrap().len() >= 2);
+            assert!(agg.by_key(&fail_key).unwrap().len() >= 2);
+        })
+        .await;
+
+    let _ = coord_state.broadcast_stop("run-slim-http", "done").await;
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    let _ = coord_tx.send(true);
+    let _ = coord_handle.await;
+}
+
+#[cfg(feature = "protocols")]
+mod protocol_cluster_tests {
+    use super::*;
+    use loadbench_cluster::data_sync::{
+        MAX_FEEDER_CHUNK_BYTES, ProtoBundleData, prepare_worker_spec,
+    };
+    use loadbench_cluster::grpc::resolve_spec_proto_bundle;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+    use loadbench_core::metrics::{MetricKey, StatusClass};
+    use loadbench_core::safety::SsrfPolicy;
+    use loadbench_core::transport::{DnsMode, DnsResolver, TlsOptions, TransportTimeouts};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+    use tonic::codegen::{BoxFuture, Service, http};
+    use tonic::transport::Server;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct EchoMsg {
+        #[prost(string, tag = "1")]
+        message: String,
+    }
+
+    #[derive(Clone)]
+    struct EchoSvc {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl tonic::server::NamedService for EchoSvc {
+        const NAME: &'static str = "test.echo.v1.EchoService";
+    }
+
+    impl Service<http::Request<tonic::body::Body>> for EchoSvc {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                if req.uri().path() == "/test.echo.v1.EchoService/Echo" {
+                    #[derive(Clone)]
+                    struct UnaryImpl(Arc<AtomicUsize>);
+                    impl tonic::server::UnaryService<EchoMsg> for UnaryImpl {
+                        type Response = EchoMsg;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(&mut self, request: tonic::Request<EchoMsg>) -> Self::Future {
+                            let cnt = Arc::clone(&self.0);
+                            Box::pin(async move {
+                                cnt.fetch_add(1, Ordering::SeqCst);
+                                let msg = request.into_inner().message;
+                                Ok(tonic::Response::new(EchoMsg {
+                                    message: format!("echo:{msg}"),
+                                }))
+                            })
+                        }
+                    }
+                    let codec = tonic::codec::ProstCodec::<EchoMsg, EchoMsg>::default();
+                    let mut grpc = tonic::server::Grpc::new(codec);
+                    let resp = grpc.unary(UnaryImpl(calls), req).await;
+                    Ok(resp)
+                } else {
+                    let mut resp = http::Response::new(tonic::body::Body::default());
+                    resp.headers_mut().insert(
+                        tonic::Status::GRPC_STATUS,
+                        (tonic::Code::Unimplemented as i32).into(),
+                    );
+                    Ok(resp)
+                }
+            })
+        }
+    }
+
+    async fn spawn_echo_grpc_server() -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        watch::Sender<bool>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tcp_conns = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let conns_c = Arc::clone(&tcp_conns);
+
+        let (tx, mut rx) = watch::channel(false);
+        let stream = async_stream_tcp_counter(listener, conns_c);
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(EchoSvc { calls: calls_c })
+                .serve_with_incoming_shutdown(stream, async move {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+        });
+        (addr, calls, tcp_conns, tx)
+    }
+
+    fn async_stream_tcp_counter(
+        listener: TcpListener,
+        counter: Arc<AtomicUsize>,
+    ) -> tokio_stream::wrappers::ReceiverStream<Result<tokio::net::TcpStream, std::io::Error>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if tx.send(Ok(stream)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio_stream::wrappers::ReceiverStream::new(rx)
+    }
+
+    fn write_echo_proto(dir: &std::path::Path) -> std::path::PathBuf {
+        let proto_path = dir.join("echo.proto");
+        std::fs::write(
+            &proto_path,
+            r#"syntax = "proto3";
+package test.echo.v1;
+
+service EchoService {
+  rpc Echo(EchoMsg) returns (EchoMsg);
+}
+
+message EchoMsg {
+  string message = 1;
+}
+"#,
+        )
+        .unwrap();
+        proto_path
+    }
+
+    #[tokio::test]
+    async fn distributed_grpc_proto_bundle_inline_and_streamed_without_worker_proto_fs() {
+        let (grpc_addr, calls, _conns, grpc_stop) = spawn_echo_grpc_server().await;
+
+        let proto_dir = temp_certs_dir("coord_only_proto");
+        let proto_path = write_echo_proto(&proto_dir);
+
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{grpc_addr}"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "350ms"
+scenarios:
+  - name: "grpc_flow"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "test.echo.v1.EchoService/Echo"
+          json:
+            message: "hello-cluster"
+        checks:
+          - grpc_status: 0
+"#,
+            proto_path.display()
+        );
+
+        let spec = validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(Vec::new()),
+            ..Default::default()
+        };
+        let inline_bundle = resolve_spec_proto_bundle(
+            &spec,
+            ssrf,
+            TransportTimeouts::default(),
+            dns,
+            &TlsOptions::default(),
+            50 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .expect("proto bundle resolved");
+
+        // Delete the .proto directory completely BEFORE starting workers:
+        // proves workers rely strictly on ProtoBundle, never local disk .proto files.
+        std::fs::remove_dir_all(&proto_dir).unwrap();
+
+        let worker_spec = prepare_worker_spec(&spec).unwrap();
+        let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-grpc-proto",
+            Duration::from_millis(100),
+            None,
+        ));
+        coord_state
+            .register_proto_bundle(inline_bundle.clone())
+            .await;
+
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Test inline ProtoBundle (<= 1 MiB) across 2 workers.
+        let mut w_handles = Vec::new();
+        for id in ["w1", "w2"] {
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            let (_tx, rx) = watch::channel(false);
+            w_handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        coord_state
+            .check_worker_feature_parity(&spec)
+            .await
+            .unwrap();
+
+        let pb_inline = inline_bundle.to_proto_bundle();
+        assert!(!pb_inline.streamed);
+
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-grpc-proto".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 2,
+                max_in_flight: 2,
+                max_rps: 0,
+                duration_ms: 350,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml: spec_yaml.clone(),
+                proto_bundle: Some(pb_inline),
+                connections: Some(2),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        coord_state
+            .with_merger(|m| {
+                let key = MetricKey {
+                    scenario: "grpc_flow".to_string(),
+                    step: "echo".to_string(),
+                    status_class: StatusClass::Success2xx,
+                    phase_id: None,
+                };
+                assert!(m.histogram_aggregator().by_key(&key).unwrap().len() >= 2);
+            })
+            .await;
+
+        let _ = coord_state.broadcast_stop("run-grpc-proto", "done").await;
+        for h in w_handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+
+        // 2. Test chunked StreamProtoBundle (> 1 MiB) using a valid FileDescriptorSet padded with
+        // an additional > 1 MiB FileDescriptorProto so streamed=true is triggered end-to-end.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct RawFileDescriptorSet {
+            #[prost(bytes = "vec", repeated, tag = "1")]
+            file: Vec<Vec<u8>>,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct RawFileDescriptorProto {
+            #[prost(string, optional, tag = "1")]
+            name: Option<String>,
+            #[prost(string, optional, tag = "2")]
+            package: Option<String>,
+            #[prost(message, repeated, tag = "4")]
+            message_type: Vec<RawDescriptorProto>,
+            #[prost(string, optional, tag = "12")]
+            syntax: Option<String>,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct RawDescriptorProto {
+            #[prost(string, optional, tag = "1")]
+            name: Option<String>,
+            #[prost(string, repeated, tag = "10")]
+            reserved_name: Vec<String>,
+        }
+
+        let mut fds =
+            <RawFileDescriptorSet as prost::Message>::decode(inline_bundle.chunks[0].as_slice())
+                .unwrap();
+        let pad_file = RawFileDescriptorProto {
+            name: Some("padding_large.proto".to_string()),
+            package: Some("test.padding.v1".to_string()),
+            syntax: Some("proto3".to_string()),
+            message_type: vec![RawDescriptorProto {
+                name: Some("PadMsg".to_string()),
+                reserved_name: (0..120)
+                    .map(|i| format!("pad_{i:03}_{}", "x".repeat(10_000)))
+                    .collect(),
+            }],
+        };
+        fds.file.push(prost::Message::encode_to_vec(&pad_file));
+        let large_bytes = prost::Message::encode_to_vec(&fds);
+        assert!(large_bytes.len() > MAX_FEEDER_CHUNK_BYTES);
+
+        let streamed_bundle =
+            ProtoBundleData::from_bytes("grpc-descriptors-large", &large_bytes, 50 * 1024 * 1024)
+                .unwrap();
+        let pb_streamed = streamed_bundle.to_proto_bundle();
+        assert!(pb_streamed.streamed);
+        assert!(pb_streamed.descriptor_set_bytes.is_empty());
+
+        let coord2 = Arc::new(CoordinatorState::new(
+            "run-grpc-streamed",
+            Duration::from_millis(100),
+            None,
+        ));
+        coord2.register_proto_bundle(streamed_bundle).await;
+        let (c2_tx, c2_rx) = watch::channel(false);
+        let (c2_addr, c2_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord2),
+            None,
+            c2_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec2 = EndpointSecurityConfig {
+            endpoint: format!("http://{c2_addr}"),
+            ..sec
+        };
+        let w_st = Arc::new(WorkerRuntimeState::new("w-stream"));
+        let w_st_check = Arc::clone(&w_st);
+        let (_wt, wr) = watch::channel(false);
+        let wh = tokio::spawn(async move {
+            run_worker_session(&sec2, "w-stream".to_string(), ceiling, w_st, wr).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord2.connected_control_count().await < 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let before_calls = calls.load(Ordering::SeqCst);
+        coord2
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-grpc-streamed".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 1,
+                max_in_flight: 1,
+                max_rps: 0,
+                duration_ms: 250,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: Some(pb_streamed),
+                connections: Some(1),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord2.all_workers_finished().await {
+                if let Some(err) = w_st_check.run_error.lock().unwrap().clone() {
+                    panic!("streamed worker failed: {err}");
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(calls.load(Ordering::SeqCst) > before_calls);
+
+        let _ = coord2.broadcast_stop("run-grpc-streamed", "done").await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), wh).await;
+        let _ = c2_tx.send(true);
+        let _ = c2_handle.await;
+        let _ = grpc_stop.send(true);
+    }
+
+    #[tokio::test]
+    async fn cluster_workload_connections_sharding_zero_slice_and_calls_per_connection() {
+        let (grpc_addr, calls, tcp_conns, grpc_stop) = spawn_echo_grpc_server().await;
+
+        let proto_dir = temp_certs_dir("conn_sharding_proto");
+        let proto_path = write_echo_proto(&proto_dir);
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{grpc_addr}"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "350ms"
+scenarios:
+  - name: "grpc_flow"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "test.echo.v1.EchoService/Echo"
+          calls_per_connection: 2
+          json:
+            message: "conn-test"
+        checks:
+          - grpc_status: 0
+"#,
+            proto_path.display()
+        );
+        let spec = validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(Vec::new()),
+            ..Default::default()
+        };
+        let bundle = resolve_spec_proto_bundle(
+            &spec,
+            ssrf,
+            TransportTimeouts::default(),
+            dns,
+            &TlsOptions::default(),
+            50 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&proto_dir);
+
+        let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
+
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-conn-shard",
+            Duration::from_millis(100),
+            None,
+        ));
+        coord_state.register_proto_bundle(bundle.clone()).await;
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut states = Vec::new();
+        let mut handles = Vec::new();
+        for id in ["w1", "w2", "w3"] {
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            states.push(Arc::clone(&st));
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let (_tx, rx) = watch::channel(false);
+            handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 3 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 2 VUs and 2 connections across 3 workers => [1, 1, 0]; w3 gets 0 VUs & 0 connections!
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-conn-shard".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 2,
+                max_in_flight: 2,
+                max_rps: 0,
+                duration_ms: 350,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: Some(bundle.to_proto_bundle()),
+                connections: Some(2),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(states[0].effective_vus.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_vus.load(Ordering::SeqCst), 1);
+        assert_eq!(states[2].effective_vus.load(Ordering::SeqCst), 0);
+        assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[2].effective_connections.load(Ordering::SeqCst), 0);
+
+        let total_calls = calls.load(Ordering::SeqCst);
+        let total_tcp_conns = tcp_conns.load(Ordering::SeqCst);
+        assert!(total_calls >= 4);
+        // With calls_per_connection=2 preserved on active workers, multiple connections are recycled
+        // across the 350ms run rather than 1 connection forever or 1 per call.
+        assert!(total_tcp_conns >= 2);
+        assert!(total_tcp_conns < total_calls);
+
+        let _ = coord_state.broadcast_stop("run-conn-shard", "done").await;
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+        let _ = grpc_stop.send(true);
+    }
+
+    fn base64_encode_std(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, u32::from);
+            let b2 = chunk.get(2).copied().map_or(0, u32::from);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    async fn spawn_echo_ws_server() -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        watch::Sender<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_conns = Arc::new(AtomicUsize::new(0));
+        let ws_frames = Arc::new(AtomicUsize::new(0));
+        let conns_c = Arc::clone(&ws_conns);
+        let frames_c = Arc::clone(&ws_frames);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        let Ok((mut stream, _)) = accept_res else {
+                            break;
+                        };
+                        let conns_c = Arc::clone(&conns_c);
+                        let frames_c = Arc::clone(&frames_c);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut tmp = [0u8; 512];
+                            let header_end = loop {
+                                let Ok(n) = stream.read(&mut tmp).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                            };
+                            let req_str = String::from_utf8_lossy(&buf[..header_end]);
+                            let key = req_str
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                                        Some(v.trim().to_string())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                            let digest = ring::digest::digest(
+                                &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                                accept_input.as_bytes(),
+                            );
+                            let accept = base64_encode_std(digest.as_ref());
+                            let resp = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if stream.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            conns_c.fetch_add(1, Ordering::SeqCst);
+
+                            let mut extra = buf.split_off(header_end);
+                            let mut read_exact_ws = |n: usize| {
+                                let _ = n;
+                            };
+                            let _ = &mut read_exact_ws;
+                            loop {
+                                while extra.len() < 2 {
+                                    let Ok(n) = stream.read(&mut tmp).await else {
+                                        return;
+                                    };
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    extra.extend_from_slice(&tmp[..n]);
+                                }
+                                let opcode = extra[0] & 0x0F;
+                                let masked = (extra[1] & 0x80) != 0;
+                                let mut len = (extra[1] & 0x7F) as usize;
+                                let mut offset = 2usize;
+                                if len == 126 {
+                                    while extra.len() < offset + 2 {
+                                        let Ok(n) = stream.read(&mut tmp).await else {
+                                            return;
+                                        };
+                                        if n == 0 {
+                                            return;
+                                        }
+                                        extra.extend_from_slice(&tmp[..n]);
+                                    }
+                                    len = u16::from_be_bytes([extra[offset], extra[offset + 1]])
+                                        as usize;
+                                    offset += 2;
+                                }
+                                let mask_len = if masked { 4 } else { 0 };
+                                while extra.len() < offset + mask_len + len {
+                                    let Ok(n) = stream.read(&mut tmp).await else {
+                                        return;
+                                    };
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    extra.extend_from_slice(&tmp[..n]);
+                                }
+                                let mut payload =
+                                    extra[offset + mask_len..offset + mask_len + len].to_vec();
+                                if masked {
+                                    let mask = &extra[offset..offset + 4];
+                                    for (i, b) in payload.iter_mut().enumerate() {
+                                        *b ^= mask[i % 4];
+                                    }
+                                }
+                                extra.drain(..offset + mask_len + len);
+
+                                match opcode {
+                                    0x1 | 0x2 => {
+                                        frames_c.fetch_add(1, Ordering::SeqCst);
+                                        let mut out = Vec::with_capacity(4 + payload.len());
+                                        out.push(0x80 | opcode);
+                                        if payload.len() < 126 {
+                                            out.push(payload.len() as u8);
+                                        } else {
+                                            out.push(126);
+                                            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                                        }
+                                        out.extend_from_slice(&payload);
+                                        if stream.write_all(&out).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    0x9 => {
+                                        let mut out = Vec::with_capacity(2 + payload.len());
+                                        out.push(0x8A);
+                                        out.push(payload.len() as u8);
+                                        out.extend_from_slice(&payload);
+                                        let _ = stream.write_all(&out).await;
+                                    }
+                                    0x8 => {
+                                        let _ = stream.write_all(&[0x88, 0x00]).await;
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (addr, ws_conns, ws_frames, stop_tx)
+    }
+
+    #[tokio::test]
+    async fn grpc_connections_sharding_skips_zero_connection_workers_with_vus_gt_zero() {
+        let (grpc_addr, calls, tcp_conns, grpc_stop) = spawn_echo_grpc_server().await;
+        let proto_dir = temp_certs_dir("grpc_zero_conn_vus");
+        let proto_path = write_echo_proto(&proto_dir);
+
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{grpc_addr}"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 4
+    duration: "300ms"
+scenarios:
+  - name: "grpc_flow"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "test.echo.v1.EchoService/Echo"
+          json:
+            message: "vus4-conn1"
+        checks:
+          - grpc_status: 0
+"#,
+            proto_path.display()
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(Vec::new()),
+            ..Default::default()
+        };
+        let bundle = resolve_spec_proto_bundle(
+            &spec,
+            ssrf,
+            TransportTimeouts::default(),
+            dns,
+            &TlsOptions::default(),
+            50 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::remove_dir_all(&proto_dir).unwrap();
+
+        let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-grpc-conn1-w2",
+            Duration::from_millis(100),
+            None,
+        ));
+        coord_state.register_proto_bundle(bundle.clone()).await;
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut handles = Vec::new();
+        let mut states = Vec::new();
+        for id in ["w1", "w2"] {
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            states.push(Arc::clone(&st));
+            let (_tx, rx) = watch::channel(false);
+            handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        coord_state
+            .check_and_bind_feature_parity(&spec)
+            .await
+            .unwrap();
+
+        // vus: 4, connections: Some(1) across W = 2 => w1 gets (vus=4, conns=1), w2 gets (vus=0, conns=0).
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-grpc-conn1-w2".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 4,
+                max_in_flight: 4,
+                max_rps: 0,
+                duration_ms: 300,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: Some(bundle.to_proto_bundle()),
+                connections: Some(1),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(states[0].effective_vus.load(Ordering::SeqCst), 4);
+        assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_vus.load(Ordering::SeqCst), 0);
+        assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 0);
+        assert_eq!(tcp_conns.load(Ordering::SeqCst), 1);
+        assert!(calls.load(Ordering::SeqCst) >= 4);
+
+        let _ = coord_state
+            .broadcast_stop("run-grpc-conn1-w2", "done")
+            .await;
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+        let _ = grpc_stop.send(true);
+    }
+
+    #[tokio::test]
+    async fn isolated_zero_connection_grpc_and_ws_workers_skip_execution_even_with_vus() {
+        let (grpc_addr, grpc_calls, grpc_conns, grpc_stop) = spawn_echo_grpc_server().await;
+        let (ws_addr, ws_conns, ws_frames, ws_stop) = spawn_echo_ws_server().await;
+
+        let proto_dir = temp_certs_dir("isolated_zero_conn");
+        let proto_path = write_echo_proto(&proto_dir);
+        let grpc_yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{grpc_addr}"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "150ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "test.echo.v1.EchoService/Echo"
+          json:
+            message: "should-not-send"
+"#,
+            proto_path.display()
+        );
+        let grpc_spec = validate_str_with_env(&grpc_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(Vec::new()),
+            ..Default::default()
+        };
+        let bundle = resolve_spec_proto_bundle(
+            &grpc_spec,
+            ssrf,
+            TransportTimeouts::default(),
+            dns,
+            &TlsOptions::default(),
+            50 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::remove_dir_all(&proto_dir).unwrap();
+
+        let ws_yaml = format!(
+            r#"
+version: "1"
+kind: "ws"
+target: "ws://{ws_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "150ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "ws_echo"
+        ws:
+          path: "/ws"
+          send_text: "should-not-send"
+          frames: 1
+"#
+        );
+        let ws_spec = validate_str_with_env(&ws_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Test isolated gRPC worker receiving vus: 2, connections: Some(0) directly.
+        {
+            let coord = Arc::new(CoordinatorState::new(
+                "run-iso-grpc-0",
+                Duration::from_millis(100),
+                None,
+            ));
+            coord.register_proto_bundle(bundle.clone()).await;
+            let (tx, rx) = watch::channel(false);
+            let (addr, ch) = spawn_coordinator_server(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&coord),
+                None,
+                rx,
+            )
+            .await
+            .unwrap();
+            let sec = EndpointSecurityConfig {
+                endpoint: format!("http://{addr}"),
+                token: None,
+                allow_insecure_http: true,
+                ca_cert_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                ca_pin_sha256: None,
+            };
+            let st = Arc::new(WorkerRuntimeState::new("w-zero-grpc"));
+            let (_wtx, wrx) = watch::channel(false);
+            let wh = tokio::spawn({
+                let st = Arc::clone(&st);
+                let c = ceiling.clone();
+                async move { run_worker_session(&sec, "w-zero-grpc".to_string(), c, st, wrx).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while coord.connected_control_count().await < 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            coord
+                .broadcast_start_run(StartRunCommand {
+                    run_id: "run-iso-grpc-0".to_string(),
+                    target_url: grpc_spec.target.clone(),
+                    rate_per_sec: 0,
+                    vus: 2,
+                    max_in_flight: 2,
+                    max_rps: 0,
+                    duration_ms: 150,
+                    start_at_unix_ms: 0,
+                    global_vu_offset: 0,
+                    spec_yaml: serde_json::to_string(&prepare_worker_spec(&grpc_spec).unwrap())
+                        .unwrap(),
+                    proto_bundle: Some(bundle.to_proto_bundle()),
+                    connections: Some(0),
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !coord.all_workers_finished().await {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(grpc_conns.load(Ordering::SeqCst), 0);
+            assert_eq!(grpc_calls.load(Ordering::SeqCst), 0);
+            let _ = coord.broadcast_stop("run-iso-grpc-0", "done").await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), wh).await;
+            let _ = tx.send(true);
+            let _ = ch.await;
+        }
+
+        // Test isolated WS worker receiving vus: 2, connections: Some(0) directly.
+        {
+            let coord = Arc::new(CoordinatorState::new(
+                "run-iso-ws-0",
+                Duration::from_millis(100),
+                None,
+            ));
+            let (tx, rx) = watch::channel(false);
+            let (addr, ch) = spawn_coordinator_server(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&coord),
+                None,
+                rx,
+            )
+            .await
+            .unwrap();
+            let sec = EndpointSecurityConfig {
+                endpoint: format!("http://{addr}"),
+                token: None,
+                allow_insecure_http: true,
+                ca_cert_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                ca_pin_sha256: None,
+            };
+            let st = Arc::new(WorkerRuntimeState::new("w-zero-ws"));
+            let (_wtx, wrx) = watch::channel(false);
+            let wh = tokio::spawn({
+                let st = Arc::clone(&st);
+                async move { run_worker_session(&sec, "w-zero-ws".to_string(), ceiling, st, wrx).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while coord.connected_control_count().await < 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            coord
+                .broadcast_start_run(StartRunCommand {
+                    run_id: "run-iso-ws-0".to_string(),
+                    target_url: ws_spec.target.clone(),
+                    rate_per_sec: 20,
+                    vus: 2,
+                    max_in_flight: 2,
+                    max_rps: 20,
+                    duration_ms: 150,
+                    start_at_unix_ms: 0,
+                    global_vu_offset: 0,
+                    spec_yaml: serde_json::to_string(&prepare_worker_spec(&ws_spec).unwrap())
+                        .unwrap(),
+                    proto_bundle: None,
+                    connections: Some(0),
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !coord.all_workers_finished().await {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(ws_conns.load(Ordering::SeqCst), 0);
+            assert_eq!(ws_frames.load(Ordering::SeqCst), 0);
+            let _ = coord.broadcast_stop("run-iso-ws-0", "done").await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), wh).await;
+            let _ = tx.send(true);
+            let _ = ch.await;
+        }
+
+        let _ = grpc_stop.send(true);
+        let _ = ws_stop.send(true);
+    }
+
+    #[tokio::test]
+    async fn grpc_constant_arrival_rate_connections_less_than_workers_conserves_rps() {
+        let (grpc_addr, calls, tcp_conns, grpc_stop) = spawn_echo_grpc_server().await;
+        let proto_dir = temp_certs_dir("grpc_arrival_conserve");
+        let proto_path = write_echo_proto(&proto_dir);
+
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{grpc_addr}"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 40
+    duration: "500ms"
+    max_in_flight: 20
+scenarios:
+  - name: "grpc_flow"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "test.echo.v1.EchoService/Echo"
+          json:
+            message: "arrival"
+        checks:
+          - grpc_status: 0
+"#,
+            proto_path.display()
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(Vec::new()),
+            ..Default::default()
+        };
+        let bundle = resolve_spec_proto_bundle(
+            &spec,
+            ssrf,
+            TransportTimeouts::default(),
+            dns,
+            &TlsOptions::default(),
+            50 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::remove_dir_all(&proto_dir).unwrap();
+
+        let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-arrival-conserve",
+            Duration::from_millis(100),
+            None,
+        ));
+        coord_state.register_proto_bundle(bundle.clone()).await;
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut handles = Vec::new();
+        let mut states = Vec::new();
+        for id in ["w1", "w2", "w3"] {
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            states.push(Arc::clone(&st));
+            let (_tx, rx) = watch::channel(false);
+            handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 3 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // rate: 40, connections: Some(2) across W = 3 => w1,w2 get rate 20 & conns 1; w3 gets 0.
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-arrival-conserve".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 40,
+                vus: 0,
+                max_in_flight: 20,
+                max_rps: 40,
+                duration_ms: 500,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: Some(bundle.to_proto_bundle()),
+                connections: Some(2),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(states[0].effective_rate_per_sec.load(Ordering::SeqCst), 20);
+        assert_eq!(states[1].effective_rate_per_sec.load(Ordering::SeqCst), 20);
+        assert_eq!(states[2].effective_rate_per_sec.load(Ordering::SeqCst), 0);
+        assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[2].effective_connections.load(Ordering::SeqCst), 0);
+        assert_eq!(tcp_conns.load(Ordering::SeqCst), 2);
+        // 40 RPS for 500ms => ~20 requests (with >=16 allowing pacer startup tolerance, well above 33%-dropped ~13).
+        let total_calls = calls.load(Ordering::SeqCst);
+        assert!(
+            total_calls >= 16,
+            "expected conserved ~40 RPS over 500ms (>= 16 calls), got {total_calls}"
+        );
+
+        let _ = coord_state
+            .broadcast_stop("run-arrival-conserve", "done")
+            .await;
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+        let _ = grpc_stop.send(true);
+    }
+
+    #[tokio::test]
+    async fn ws_connection_pooling_and_sharding_across_workers() {
+        let (ws_addr, ws_conns, ws_frames, ws_stop) = spawn_echo_ws_server().await;
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "ws"
+target: "ws://{ws_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 4
+    duration: "300ms"
+scenarios:
+  - name: "ws_flow"
+    steps:
+      - name: "echo"
+        ws:
+          path: "/ws"
+          send_text: "hello-ws"
+          frames: 1
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
+
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-ws-pool",
+            Duration::from_millis(100),
+            None,
+        ));
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut handles = Vec::new();
+        let mut states = Vec::new();
+        for id in ["w1", "w2"] {
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            states.push(Arc::clone(&st));
+            let (_tx, rx) = watch::channel(false);
+            handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        coord_state
+            .check_and_bind_feature_parity(&spec)
+            .await
+            .unwrap();
+
+        // vus: 4, connections: Some(1) across W = 2 => w1 pools 1 WS connection, w2 opens 0.
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-ws-pool".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 4,
+                max_in_flight: 4,
+                max_rps: 0,
+                duration_ms: 300,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: None,
+                connections: Some(1),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(states[0].effective_vus.load(Ordering::SeqCst), 4);
+        assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_vus.load(Ordering::SeqCst), 0);
+        assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 0);
+        assert_eq!(ws_conns.load(Ordering::SeqCst), 1);
+        assert!(
+            ws_frames.load(Ordering::SeqCst) >= 4,
+            "expected >= 4 WS frames over single pooled socket, got {}",
+            ws_frames.load(Ordering::SeqCst)
+        );
+
+        let _ = coord_state.broadcast_stop("run-ws-pool", "done").await;
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+        let _ = ws_stop.send(true);
+    }
+}
+
+#[cfg(feature = "telemetry")]
+mod telemetry_cluster_tests {
+    use super::*;
+    use loadbench_cluster::data_sync::prepare_worker_spec;
+    use loadbench_cluster::grpc::{CompiledCoordinatorTelemetry, CoordinatorTelemetryConfig};
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+    use loadbench_core::metrics::StatusClass;
+    use loadbench_core::safety::{OperatorPolicy, Redactor};
+    use loadbench_core::transport::{DnsMode, DnsResolver, TlsOptions};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn coordinator_merged_telemetry_single_export_zero_duplicate_writes_and_final_flush() {
+        // 1. Target HTTP server
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = target_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // 2. Mock telemetry collector recording Remote Write & OTLP POST requests
+        let collector_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = collector_listener.local_addr().unwrap();
+        let rw_posts = Arc::new(AtomicUsize::new(0));
+        let otlp_posts = Arc::new(AtomicUsize::new(0));
+        let rw_posts_c = Arc::clone(&rw_posts);
+        let otlp_posts_c = Arc::clone(&otlp_posts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = collector_listener.accept().await else {
+                    break;
+                };
+                let rw_c = Arc::clone(&rw_posts_c);
+                let otlp_c = Arc::clone(&otlp_posts_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /api/v1/write") {
+                        rw_c.fetch_add(1, Ordering::SeqCst);
+                    } else if req.starts_with("POST /v1/metrics") {
+                        otlp_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+telemetry:
+  region: "us-west-2"
+  prometheus_remote_write:
+    endpoint: "http://{collector_addr}/api/v1/write"
+    interval: "150ms"
+    timeout: "2s"
+    headers:
+      Authorization: "Bearer prom-coord-secret"
+  otlp:
+    endpoint: "http://{collector_addr}/v1/metrics"
+    interval: "150ms"
+    timeout: "2s"
+    headers:
+      x-otlp-key: "otlp-coord-secret"
+  metrics_server:
+    bind: "127.0.0.1:0"
+    auth_token: "scrape-secret-tok"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "400ms"
+scenarios:
+  - name: "checkout"
+    steps:
+      - name: "ping"
+        get: "/ping"
+        checks:
+          - status: 200
+"#
+        );
+        let spec = validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let tel_cfg = spec.telemetry.clone().unwrap();
+
+        // SSRF check: default OperatorPolicy (allow_loopback = false) must reject loopback collector!
+        let blocked_res = CompiledCoordinatorTelemetry::compile(CoordinatorTelemetryConfig {
+            telemetry: tel_cfg.clone(),
+            operator_policy: OperatorPolicy::default(),
+            allow_non_loopback_metrics: false,
+            redactor: Redactor::new(),
+            dns: Arc::clone(&dns),
+            tls: TlsOptions::default(),
+        });
+        assert!(matches!(blocked_res, Err(ClusterError::Telemetry(_))));
+
+        // Permitted loopback OperatorPolicy compiles cleanly.
+        let op_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        });
+        let compiled_tel = CompiledCoordinatorTelemetry::compile(CoordinatorTelemetryConfig {
+            telemetry: tel_cfg,
+            operator_policy: op_policy,
+            allow_non_loopback_metrics: false,
+            redactor: Redactor::new(),
+            dns,
+            tls: TlsOptions::default(),
+        })
+        .unwrap();
+
+        // Prepare sanitized worker spec: telemetry and collector secrets are stripped!
+        let worker_spec = prepare_worker_spec(&spec).unwrap();
+        assert!(worker_spec.telemetry.is_none());
+        let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+        assert!(!spec_yaml.contains("prom-coord-secret"));
+        assert!(!spec_yaml.contains("otlp-coord-secret"));
+
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-coord-tel",
+            Duration::from_millis(100),
+            None,
+        ));
+        let tel_handle = compiled_tel.start(Arc::clone(&coord_state)).await.unwrap();
+        let metrics_addr = coord_state.metrics_server_addr().expect("/metrics bound");
+
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for id in ["w1", "w2"] {
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            let (_tx, rx) = watch::channel(false);
+            handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        coord_state
+            .check_worker_feature_parity(&spec)
+            .await
+            .unwrap();
+
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-coord-tel".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 2,
+                max_in_flight: 2,
+                max_rps: 0,
+                duration_ms: 400,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: None,
+                connections: None,
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Wait briefly for /metrics 100ms refresh tick and scrape with & without auth.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let mut s = tokio::net::TcpStream::connect(metrics_addr).await.unwrap();
+            s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 401"));
+        }
+        {
+            let mut s = tokio::net::TcpStream::connect(metrics_addr).await.unwrap();
+            s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scrape-secret-tok\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"));
+            assert!(resp.contains("loadbench_http_requests_total{scenario=\"checkout\",step=\"ping\",status_class=\"2xx\",region=\"us-west-2\"}"));
+        }
+
+        let rw_before_finish = rw_posts.load(Ordering::SeqCst);
+        let otlp_before_finish = otlp_posts.load(Ordering::SeqCst);
+
+        // Final graceful_stop flush must emit exactly 1 final export per configured sink.
+        tel_handle
+            .finish(&coord_state, Duration::from_secs(2))
+            .await;
+
+        assert_eq!(rw_posts.load(Ordering::SeqCst), rw_before_finish + 1);
+        assert_eq!(otlp_posts.load(Ordering::SeqCst), otlp_before_finish + 1);
+        assert_eq!(coord_state.telemetry_export_errors_total(), 0);
+
+        let snap = coord_state.build_telemetry_snapshot("us-west-2").await;
+        assert_eq!(snap.series.len(), 1);
+        assert_eq!(snap.series[0].scenario, "checkout");
+        assert_eq!(snap.series[0].step, "ping");
+        assert_eq!(snap.series[0].status_class, StatusClass::Success2xx);
+        assert_eq!(snap.series[0].requests_total, coord_state.total_http_reqs());
+        assert!(snap.series[0].requests_total >= 2);
+
+        let _ = coord_state.broadcast_stop("run-coord-tel", "done").await;
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+    }
+}
+
+#[tokio::test]
+async fn worker_redactor_scrubs_interpolated_env_secrets_without_leaking_lifecycle_secrets() {
+    use loadbench_cluster::data_sync::{collect_worker_spec_secrets, prepare_worker_spec};
+    use loadbench_core::config::{EnvOptions, validate_str_with_env};
+    use loadbench_core::engine::ScenarioRunner;
+    use loadbench_core::safety::OperatorPolicy;
+    use loadbench_core::transport::{DnsMode, DnsResolver, PoolMode, TransportConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = "rejected token: super_secret_env_token_xyz";
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+setup:
+  - post: "/login"
+    headers:
+      Authorization: "Bearer ${{SETUP_ONLY_SECRET}}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "200ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "hit"
+        get: "/items"
+        headers:
+          Authorization: "Bearer ${{MY_API_SECRET}}"
+          X-Custom-Header: "${{MY_API_SECRET}}"
+"#
+    );
+    let env: std::collections::BTreeMap<String, String> = [
+        ("MY_API_SECRET", "super_secret_env_token_xyz"),
+        ("SETUP_ONLY_SECRET", "setup_only_secret_999"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let validated = validate_str_with_env(
+        &yaml,
+        &env,
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap();
+    let spec = validated.spec.unwrap();
+    let worker_spec = prepare_worker_spec(&spec).unwrap();
+    let worker_env_secrets = collect_worker_spec_secrets(&worker_spec, &validated.resolved_secrets);
+    assert_eq!(
+        worker_env_secrets,
+        vec!["super_secret_env_token_xyz".to_string()]
+    );
+    assert!(!worker_env_secrets.contains(&"setup_only_secret_999".to_string()));
+
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-worker-redact",
+        Duration::from_millis(100),
+        None,
+    ));
+    coord_state.set_env_taint_secrets(worker_env_secrets).await;
+
+    let (coord_tx, coord_rx) = watch::channel(false);
+    let (coord_addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        coord_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{coord_addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w_state = Arc::new(WorkerRuntimeState::new("w-redact"));
+    let (_w_tx, w_rx) = watch::channel(false);
+    let w_handle = tokio::spawn({
+        let w_state = Arc::clone(&w_state);
+        async move { run_worker_session(&sec, "w-redact".to_string(), ceiling, w_state, w_rx).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while coord_state.connected_control_count().await < 1
+            || !w_state
+                .secret_store
+                .redactor()
+                .is_globally_tainted("super_secret_env_token_xyz")
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Coordinator-only setup secret must NOT be pushed to worker SecretSet / Redactor.
+    assert!(
+        !w_state
+            .secret_store
+            .redactor()
+            .is_globally_tainted("setup_only_secret_999")
+    );
+    assert!(
+        w_state.secret_store.shared_vars().load().iter().count() == 0,
+        "env taint secrets must not leak into worker SharedVars"
+    );
+
+    // Run worker_spec directly with worker's Redactor and inspect ErrorRingBuffer for zero leaks.
+    let op = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    });
+    let eff = op.intersect(&worker_spec.safety);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let runner = ScenarioRunner::new(
+        worker_spec.clone(),
+        eff,
+        None,
+        w_state.secret_store.redactor().clone(),
+        TransportConfig {
+            pool_mode: PoolMode::PerVu,
+            ..Default::default()
+        },
+        dns,
+        16,
+    )
+    .await
+    .unwrap();
+    let details = runner.run_with_details(false).await.unwrap();
+    assert!(!details.summary.errors.is_empty());
+    for rec in &details.summary.errors {
+        let serialized = serde_json::to_string(rec).unwrap();
+        assert!(
+            !serialized.contains("super_secret_env_token_xyz"),
+            "worker error record leaked raw env secret: {serialized}"
+        );
+        assert!(
+            serialized.contains("[REDACTED]"),
+            "expected [REDACTED] in worker error record: {serialized}"
+        );
+    }
+
+    // Also run through full coordinator -> worker StartRunCommand path cleanly.
+    coord_state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: "run-worker-redact".to_string(),
+            target_url: worker_spec.target.clone(),
+            rate_per_sec: 0,
+            vus: 1,
+            max_in_flight: 1,
+            max_rps: 0,
+            duration_ms: 150,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml: serde_json::to_string(&worker_spec).unwrap(),
+            proto_bundle: None,
+            connections: None,
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !coord_state.all_workers_finished().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(coord_state.total_http_failed() >= 1);
+
+    let _ = coord_state
+        .broadcast_stop("run-worker-redact", "done")
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), w_handle).await;
+    let _ = coord_tx.send(true);
+    let _ = coord_handle.await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
+    use loadbench_cluster::data_sync::{DataSyncError, sha256_hex};
+    use loadbench_cluster::grpc::fetch_verified_proto_bundle;
+    use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
+    use loadbench_cluster::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
+    use loadbench_cluster::pb::{
+        AckUniqueBatchRequest, AckUniqueBatchResponse, ControlAck, ControlCommand,
+        ControlSubscribeRequest, FeederBundleChunk, FeederBundleRequest, HeartbeatRequest,
+        HeartbeatResponse, LeaseUniqueBatchRequest, LeaseUniqueBatchResponse, MetricsAck,
+        MetricsDeltaMsg, ProtoBundle, ProtoBundleChunk, ProtoBundleRequest, RegisterWorkerRequest,
+        RegisterWorkerResponse, ScaleRateRequest, StopRequest,
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    #[derive(Clone)]
+    struct TruncatedProtoServer {
+        sha: String,
+    }
+
+    #[tonic::async_trait]
+    impl ClusterService for TruncatedProtoServer {
+        async fn register_worker(
+            &self,
+            _: tonic::Request<RegisterWorkerRequest>,
+        ) -> Result<tonic::Response<RegisterWorkerResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn heartbeat(
+            &self,
+            _: tonic::Request<HeartbeatRequest>,
+        ) -> Result<tonic::Response<HeartbeatResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type ControlStreamStream = ReceiverStream<Result<ControlCommand, tonic::Status>>;
+        async fn control_stream(
+            &self,
+            _: tonic::Request<ControlSubscribeRequest>,
+        ) -> Result<tonic::Response<Self::ControlStreamStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn stream_metrics(
+            &self,
+            _: tonic::Request<tonic::Streaming<MetricsDeltaMsg>>,
+        ) -> Result<tonic::Response<MetricsAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn scale_rate(
+            &self,
+            _: tonic::Request<ScaleRateRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn stop(
+            &self,
+            _: tonic::Request<StopRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, tonic::Status>>;
+        async fn stream_feeder_bundle(
+            &self,
+            _: tonic::Request<FeederBundleRequest>,
+        ) -> Result<tonic::Response<Self::StreamFeederBundleStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type StreamProtoBundleStream = ReceiverStream<Result<ProtoBundleChunk, tonic::Status>>;
+        async fn stream_proto_bundle(
+            &self,
+            req: tonic::Request<ProtoBundleRequest>,
+        ) -> Result<tonic::Response<Self::StreamProtoBundleStream>, tonic::Status> {
+            let bundle_id = req.into_inner().bundle_id;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            if bundle_id != "empty-eof" {
+                let _ = tx
+                    .send(Ok(ProtoBundleChunk {
+                        run_id: "r1".to_string(),
+                        bundle_id,
+                        chunk_index: 0,
+                        total_chunks: 2,
+                        total_bytes: 128,
+                        bundle_sha256: self.sha.clone(),
+                        data: vec![7u8; 64],
+                        is_last: false,
+                    }))
+                    .await;
+            }
+            // Drop tx immediately => EOF without final is_last chunk.
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+        async fn lease_unique_batch(
+            &self,
+            _: tonic::Request<LeaseUniqueBatchRequest>,
+        ) -> Result<tonic::Response<LeaseUniqueBatchResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn ack_unique_batch(
+            &self,
+            _: tonic::Request<AckUniqueBatchRequest>,
+        ) -> Result<tonic::Response<AckUniqueBatchResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    let expected_sha = sha256_hex(&[7u8; 128]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let svc = TruncatedProtoServer {
+        sha: expected_sha.clone(),
+    };
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(ClusterServiceServer::new(svc))
+            .serve_with_incoming_shutdown(incoming, async move {
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    let mut client = ClusterServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1. Mid-stream EOF after 64/128 bytes.
+    let err_mid = fetch_verified_proto_bundle(
+        &mut client,
+        "w1",
+        "r1",
+        &ProtoBundle {
+            bundle_id: "mid-eof".to_string(),
+            total_bytes: 128,
+            bundle_sha256: expected_sha.clone(),
+            descriptor_set_bytes: Vec::new(),
+            streamed: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_mid,
+            ClusterError::DataSync(DataSyncError::IncompleteBundle {
+                received: 64,
+                expected: 128
+            })
+        ),
+        "expected IncompleteBundle(64/128), got {err_mid:?}"
+    );
+
+    // 2. Zero-chunk EOF (0/128 bytes).
+    let err_empty = fetch_verified_proto_bundle(
+        &mut client,
+        "w1",
+        "r1",
+        &ProtoBundle {
+            bundle_id: "empty-eof".to_string(),
+            total_bytes: 128,
+            bundle_sha256: expected_sha,
+            descriptor_set_bytes: Vec::new(),
+            streamed: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_empty,
+            ClusterError::DataSync(DataSyncError::IncompleteBundle {
+                received: 0,
+                expected: 128
+            })
+        ),
+        "expected IncompleteBundle(0/128), got {err_empty:?}"
+    );
+
+    let _ = stop_tx.send(true);
+}
+
+#[cfg(feature = "protocols")]
+#[tokio::test]
+async fn feature_parity_toctou_rejects_late_slim_worker_after_bind() {
+    use loadbench_cluster::pb::{
+        CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, RegisterWorkerRequest,
+    };
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+
+    let dir = temp_certs_dir("toctou_parity");
+    let proto_path = dir.join("echo.proto");
+    std::fs::write(
+        &proto_path,
+        r#"syntax = "proto3";
+package test.echo.v1;
+service EchoService { rpc Echo(EchoMsg) returns (EchoMsg); }
+message EchoMsg { string message = 1; }
+"#,
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "grpc"
+target: "http://127.0.0.1:50051"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "test.echo.v1.EchoService/Echo"
+"#,
+        proto_path.display()
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-toctou",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (coord_tx, coord_rx) = watch::channel(false);
+    let (coord_addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        coord_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{coord_addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+
+    // 1. w-full registers with all features and binds parity for the gRPC spec.
+    let reg_full = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-full".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures {
+                protocols: true,
+                http3: false,
+                telemetry: false,
+                scripting: false,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg_full.accepted);
+
+    coord_state
+        .check_and_bind_feature_parity(&spec)
+        .await
+        .unwrap();
+
+    // 2. Late slim worker missing `protocols` must be rejected by register_worker (accepted: false).
+    let reg_late_slim = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-late-slim".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 2,
+            features: Some(PbCompiledFeatures {
+                protocols: false,
+                http3: false,
+                telemetry: false,
+                scripting: false,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reg_late_slim.accepted);
+    assert!(reg_late_slim.reason.contains("protocols"));
+    assert_eq!(coord_state.worker_count().await, 1);
+
+    // 3. Unregistered worker attempting to open ControlStream directly is rejected.
+    let err_ctrl = client
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-unregistered".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_ctrl.code(), tonic::Code::FailedPrecondition);
+
+    let _ = coord_tx.send(true);
+    let _ = coord_handle.await;
 }

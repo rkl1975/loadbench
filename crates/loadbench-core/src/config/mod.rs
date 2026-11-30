@@ -68,6 +68,7 @@ pub struct ValidatedSpec {
     pub document: ValidatedDocument,
     pub spec: Option<Spec>,
     pub has_unresolved_env: bool,
+    pub resolved_secrets: Vec<String>,
 }
 
 /// Errors produced during spec loading and validation (mapped to CLI exit code `3`).
@@ -209,6 +210,7 @@ pub fn validate_str_with_env(
         },
         spec,
         has_unresolved_env: resolved.has_unresolved,
+        resolved_secrets: resolved.resolved_secrets,
     })
 }
 
@@ -286,72 +288,100 @@ fn validate_against_schema(
     Ok(())
 }
 
-/// Verify that every optional capability used by [`Spec`] is compiled into this build.
-///
-/// Always fails fast with [`ConfigError::UnsupportedFeature`] instead of silently ignoring
-/// disabled features (`protocols`, `http3`, `telemetry`, `scripting`).
-pub fn check_spec_features(spec: &Spec) -> Result<(), ConfigError> {
-    if !cfg!(feature = "protocols") {
-        match spec.kind {
-            SpecKind::Grpc => {
-                return Err(ConfigError::UnsupportedFeature {
-                    feature: "protocols",
-                    capability: "grpc",
-                    path: "/kind".to_string(),
-                });
-            }
-            SpecKind::Ws => {
-                return Err(ConfigError::UnsupportedFeature {
-                    feature: "protocols",
-                    capability: "ws",
-                    path: "/kind".to_string(),
-                });
-            }
-            SpecKind::Sse => {
-                return Err(ConfigError::UnsupportedFeature {
-                    feature: "protocols",
-                    capability: "sse",
-                    path: "/kind".to_string(),
-                });
-            }
-            SpecKind::Http | SpecKind::Http3 => {}
-        }
+/// Cargo optional feature flags compiled into this `loadbench-core` build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompiledFeatures {
+    pub protocols: bool,
+    pub http3: bool,
+    pub telemetry: bool,
+    pub scripting: bool,
+}
 
-        if spec.grpc.is_some() {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "protocols",
-                capability: "grpc",
-                path: "/grpc".to_string(),
-            });
+impl CompiledFeatures {
+    /// Return the optional Cargo feature flags enabled in the current binary.
+    #[must_use]
+    pub const fn current() -> Self {
+        Self {
+            protocols: cfg!(feature = "protocols"),
+            http3: cfg!(feature = "http3"),
+            telemetry: cfg!(feature = "telemetry"),
+            scripting: cfg!(feature = "scripting"),
         }
+    }
 
+    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting"`) is enabled.
+    #[must_use]
+    pub fn supports(&self, feature: &str) -> bool {
+        match feature {
+            "protocols" => self.protocols,
+            "http3" => self.http3,
+            "telemetry" => self.telemetry,
+            "scripting" => self.scripting,
+            _ => false,
+        }
+    }
+}
+
+/// Inspect a [`Spec`] and return the list of optional Cargo features required to execute it,
+/// as `(feature_name, capability_name, json_pointer_path)` tuples.
+#[must_use]
+pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, String)> {
+    let mut required = Vec::new();
+
+    // 1. protocols
+    let mut proto_req: Option<(&'static str, String)> = match spec.kind {
+        SpecKind::Grpc => Some(("grpc", "/kind".to_string())),
+        SpecKind::Ws => Some(("ws", "/kind".to_string())),
+        SpecKind::Sse => Some(("sse", "/kind".to_string())),
+        SpecKind::Http | SpecKind::Http3 => None,
+    };
+    if proto_req.is_none() && spec.grpc.is_some() {
+        proto_req = Some(("grpc", "/grpc".to_string()));
+    }
+    if proto_req.is_none() {
         for (idx, step) in spec.setup.iter().enumerate() {
-            check_step_protocol_features(step, &format!("/setup/{idx}"))?;
-        }
-        for (idx, step) in spec.teardown.iter().enumerate() {
-            check_step_protocol_features(step, &format!("/teardown/{idx}"))?;
-        }
-        if let Some(auth) = &spec.auth {
-            check_step_protocol_features(&auth.step, "/auth/step")?;
-        }
-        for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
-            for (st_idx, step) in scenario.steps.iter().enumerate() {
-                check_step_protocol_features(step, &format!("/scenarios/{s_idx}/steps/{st_idx}"))?;
+            if let Some(found) = first_step_protocol_feature(step, &format!("/setup/{idx}")) {
+                proto_req = Some(found);
+                break;
             }
         }
     }
-
-    if !cfg!(feature = "http3") && spec.kind == SpecKind::Http3 {
-        return Err(ConfigError::UnsupportedFeature {
-            feature: "http3",
-            capability: "http3",
-            path: "/kind".to_string(),
-        });
+    if proto_req.is_none() {
+        for (idx, step) in spec.teardown.iter().enumerate() {
+            if let Some(found) = first_step_protocol_feature(step, &format!("/teardown/{idx}")) {
+                proto_req = Some(found);
+                break;
+            }
+        }
+    }
+    if proto_req.is_none()
+        && let Some(auth) = &spec.auth
+    {
+        proto_req = first_step_protocol_feature(&auth.step, "/auth/step");
+    }
+    if proto_req.is_none() {
+        'scenarios_proto: for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+            for (st_idx, step) in scenario.steps.iter().enumerate() {
+                if let Some(found) =
+                    first_step_protocol_feature(step, &format!("/scenarios/{s_idx}/steps/{st_idx}"))
+                {
+                    proto_req = Some(found);
+                    break 'scenarios_proto;
+                }
+            }
+        }
+    }
+    if let Some((capability, path)) = proto_req {
+        required.push(("protocols", capability, path));
     }
 
-    if !cfg!(feature = "telemetry")
-        && let Some(tel) = &spec.telemetry
-    {
+    // 2. http3
+    if spec.kind == SpecKind::Http3 {
+        required.push(("http3", "http3", "/kind".to_string()));
+    }
+
+    // 3. telemetry
+    if let Some(tel) = &spec.telemetry {
         let (capability, path) = if tel.prometheus_remote_write.is_some() {
             (
                 "prometheus_remote_write",
@@ -364,83 +394,80 @@ pub fn check_spec_features(spec: &Spec) -> Result<(), ConfigError> {
         } else {
             ("telemetry", "/telemetry")
         };
-        return Err(ConfigError::UnsupportedFeature {
-            feature: "telemetry",
-            capability,
-            path: path.to_string(),
-        });
+        required.push(("telemetry", capability, path.to_string()));
     }
 
-    if !cfg!(feature = "scripting") {
-        if spec.hooks.is_some() {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: "/hooks".to_string(),
-            });
-        }
+    // 4. scripting
+    let mut script_path: Option<String> = if spec.hooks.is_some() {
+        Some("/hooks".to_string())
+    } else {
+        None
+    };
+    if script_path.is_none() {
         for (idx, step) in spec.setup.iter().enumerate() {
             if step.hooks.is_some() {
-                return Err(ConfigError::UnsupportedFeature {
-                    feature: "scripting",
-                    capability: "hooks",
-                    path: format!("/setup/{idx}/hooks"),
-                });
+                script_path = Some(format!("/setup/{idx}/hooks"));
+                break;
             }
         }
+    }
+    if script_path.is_none() {
         for (idx, step) in spec.teardown.iter().enumerate() {
             if step.hooks.is_some() {
-                return Err(ConfigError::UnsupportedFeature {
-                    feature: "scripting",
-                    capability: "hooks",
-                    path: format!("/teardown/{idx}/hooks"),
-                });
+                script_path = Some(format!("/teardown/{idx}/hooks"));
+                break;
             }
         }
-        if spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some()) {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: "/auth/step/hooks".to_string(),
-            });
-        }
-        for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+    }
+    if script_path.is_none() && spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some()) {
+        script_path = Some("/auth/step/hooks".to_string());
+    }
+    if script_path.is_none() {
+        'scenarios_script: for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
             for (st_idx, step) in scenario.steps.iter().enumerate() {
                 if step.hooks.is_some() {
-                    return Err(ConfigError::UnsupportedFeature {
-                        feature: "scripting",
-                        capability: "hooks",
-                        path: format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"),
-                    });
+                    script_path = Some(format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"));
+                    break 'scenarios_script;
                 }
             }
         }
     }
+    if let Some(path) = script_path {
+        required.push(("scripting", "hooks", path));
+    }
 
-    Ok(())
+    required
 }
 
-fn check_step_protocol_features(step: &StepConfig, step_path: &str) -> Result<(), ConfigError> {
+fn first_step_protocol_feature(
+    step: &StepConfig,
+    step_path: &str,
+) -> Option<(&'static str, String)> {
     if step.grpc.is_some() {
-        return Err(ConfigError::UnsupportedFeature {
-            feature: "protocols",
-            capability: "grpc",
-            path: format!("{step_path}/grpc"),
-        });
+        Some(("grpc", format!("{step_path}/grpc")))
+    } else if step.ws.is_some() {
+        Some(("ws", format!("{step_path}/ws")))
+    } else if step.sse.is_some() {
+        Some(("sse", format!("{step_path}/sse")))
+    } else {
+        None
     }
-    if step.ws.is_some() {
-        return Err(ConfigError::UnsupportedFeature {
-            feature: "protocols",
-            capability: "ws",
-            path: format!("{step_path}/ws"),
-        });
-    }
-    if step.sse.is_some() {
-        return Err(ConfigError::UnsupportedFeature {
-            feature: "protocols",
-            capability: "sse",
-            path: format!("{step_path}/sse"),
-        });
+}
+
+/// Verify that every optional capability used by [`Spec`] is compiled into this build.
+///
+/// Always fails fast with [`ConfigError::UnsupportedFeature`] instead of silently ignoring
+/// disabled features (`protocols`, `http3`, `telemetry`, `scripting`).
+pub fn check_spec_features(spec: &Spec) -> Result<(), ConfigError> {
+    let compiled = CompiledFeatures::current();
+    for (feature, capability, path) in required_spec_features(spec) {
+        if !compiled.supports(feature) {
+            return Err(ConfigError::UnsupportedFeature {
+                feature,
+                capability,
+                path,
+            });
+        }
     }
     Ok(())
 }

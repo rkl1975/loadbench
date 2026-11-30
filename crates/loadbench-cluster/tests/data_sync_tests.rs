@@ -262,6 +262,9 @@ async fn coordinator_setup_auth_teardown_and_secret_set_propagate_to_workers() {
             duration_ms: 1000,
             start_at_unix_ms: 0,
             global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: None,
         })
         .await;
 
@@ -413,4 +416,181 @@ async fn grpc_feeder_bundle_streaming_and_unique_batch_leasing_work_end_to_end()
 
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
+}
+
+#[test]
+fn proto_bundle_assembler_and_inline_enforce_max_bytes_and_nonempty_sha256() {
+    use loadbench_cluster::data_sync::{
+        DataSyncError, ProtoBundleAssembler, verify_inline_proto_bundle,
+    };
+    use loadbench_cluster::pb::{ProtoBundle, ProtoBundleChunk};
+
+    // 1. ProtoBundleAssembler rejects total_bytes > DEFAULT_MAX_BUNDLE_BYTES immediately on chunk 0.
+    let mut assembler_over_total = ProtoBundleAssembler::new();
+    let err = assembler_over_total
+        .push_chunk(ProtoBundleChunk {
+            run_id: "r1".to_string(),
+            bundle_id: "b1".to_string(),
+            chunk_index: 0,
+            total_chunks: 1,
+            total_bytes: DEFAULT_MAX_BUNDLE_BYTES + 1024,
+            bundle_sha256: "a".repeat(64),
+            data: vec![1u8; 64],
+            is_last: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err, DataSyncError::BundleTooLarge { .. }));
+
+    // 2. ProtoBundleAssembler rejects cumulative bytes exceeding max_bundle_bytes even if total_bytes lied.
+    let mut assembler_cumul = ProtoBundleAssembler::with_max_bundle_bytes(100);
+    assert!(
+        assembler_cumul
+            .push_chunk(ProtoBundleChunk {
+                run_id: "r1".to_string(),
+                bundle_id: "b1".to_string(),
+                chunk_index: 0,
+                total_chunks: 2,
+                total_bytes: 100,
+                bundle_sha256: "a".repeat(64),
+                data: vec![1u8; 60],
+                is_last: false,
+            })
+            .unwrap()
+            .is_none()
+    );
+    let err_cumul = assembler_cumul
+        .push_chunk(ProtoBundleChunk {
+            run_id: "r1".to_string(),
+            bundle_id: "b1".to_string(),
+            chunk_index: 1,
+            total_chunks: 2,
+            total_bytes: 100,
+            bundle_sha256: "a".repeat(64),
+            data: vec![2u8; 50],
+            is_last: true,
+        })
+        .unwrap_err();
+    assert!(matches!(err_cumul, DataSyncError::BundleTooLarge { .. }));
+
+    // 3. ProtoBundleAssembler rejects empty bundle_sha256.
+    let mut assembler_empty_sha = ProtoBundleAssembler::new();
+    let err_sha = assembler_empty_sha
+        .push_chunk(ProtoBundleChunk {
+            run_id: "r1".to_string(),
+            bundle_id: "b1".to_string(),
+            chunk_index: 0,
+            total_chunks: 1,
+            total_bytes: 4,
+            bundle_sha256: String::new(),
+            data: vec![1, 2, 3, 4],
+            is_last: true,
+        })
+        .unwrap_err();
+    assert!(matches!(err_sha, DataSyncError::InvalidConfig(_)));
+
+    // 4. verify_inline_proto_bundle rejects empty bundle_sha256, streamed=true, and > 50 MiB.
+    let err_inline_sha = verify_inline_proto_bundle(&ProtoBundle {
+        bundle_id: "b1".to_string(),
+        total_bytes: 4,
+        bundle_sha256: String::new(),
+        descriptor_set_bytes: vec![1, 2, 3, 4],
+        streamed: false,
+    })
+    .unwrap_err();
+    assert!(matches!(err_inline_sha, DataSyncError::InvalidConfig(_)));
+
+    let err_inline_streamed = verify_inline_proto_bundle(&ProtoBundle {
+        bundle_id: "b1".to_string(),
+        total_bytes: 0,
+        bundle_sha256: "a".repeat(64),
+        descriptor_set_bytes: Vec::new(),
+        streamed: true,
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_inline_streamed,
+        DataSyncError::InvalidConfig(_)
+    ));
+
+    let err_inline_big = verify_inline_proto_bundle(&ProtoBundle {
+        bundle_id: "b1".to_string(),
+        total_bytes: DEFAULT_MAX_BUNDLE_BYTES + 1,
+        bundle_sha256: "a".repeat(64),
+        descriptor_set_bytes: Vec::new(),
+        streamed: false,
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_inline_big,
+        DataSyncError::BundleTooLarge { .. }
+    ));
+}
+
+#[test]
+fn secret_set_taint_secrets_redacted_isolated_from_shared_vars_and_worker_spec_filtered() {
+    use loadbench_cluster::data_sync::{
+        SecretSet, WorkerSecretStore, collect_worker_spec_secrets, prepare_worker_spec,
+    };
+    use loadbench_core::config::{EnvOptions, validate_str_with_env};
+
+    let yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+setup:
+  - post: "/login"
+    headers:
+      Authorization: "Bearer ${SETUP_ONLY_SECRET}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/items"
+        headers:
+          X-Custom-Header: "${WORKER_API_SECRET}"
+"#;
+    let env: BTreeMap<String, String> = [
+        ("SETUP_ONLY_SECRET", "setup_only_secret_999"),
+        ("WORKER_API_SECRET", "worker_api_secret_xyz"),
+        ("SHORT_VAR", "abc"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let validated = validate_str_with_env(
+        yaml,
+        &env,
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap();
+    let spec = validated.spec.unwrap();
+    let worker_spec = prepare_worker_spec(&spec).unwrap();
+    let filtered = collect_worker_spec_secrets(&worker_spec, &validated.resolved_secrets);
+    assert_eq!(filtered, vec!["worker_api_secret_xyz".to_string()]);
+    assert!(!filtered.contains(&"setup_only_secret_999".to_string()));
+
+    let set = SecretSet::new(0, Vec::new()).with_taint_secrets(filtered);
+    let dbg = format!("{set:?}");
+    assert!(!dbg.contains("worker_api_secret_xyz"));
+    assert!(dbg.contains("1 redacted secrets"));
+
+    let store = WorkerSecretStore::default();
+    assert!(store.apply_secret_set(set.clone()));
+    // Duplicate version == 0 with identical taint_secrets is idempotent.
+    assert!(!store.apply_secret_set(set));
+    assert!(
+        store
+            .redactor()
+            .is_globally_tainted("worker_api_secret_xyz")
+    );
+    assert!(
+        store.shared_vars().load().iter().count() == 0,
+        "taint_secrets must never populate SharedVars / Rhai req.vars"
+    );
 }

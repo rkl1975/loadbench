@@ -77,6 +77,31 @@ pub enum ClusterError {
 
     #[error("data sync error: {0}")]
     DataSync(#[from] data_sync::DataSyncError),
+
+    #[error(
+        "worker '{worker_id}' is missing required feature '{feature}' (needed for '{capability}'); rebuild worker with '--features {feature}' or '--all-features'"
+    )]
+    FeatureParityMismatch {
+        worker_id: String,
+        feature: String,
+        capability: String,
+    },
+
+    #[error("configuration error: {0}")]
+    Config(#[from] loadbench_core::config::ConfigError),
+
+    #[error("worker registration rejected: {0}")]
+    RegistrationRejected(String),
+
+    #[error("cluster telemetry error: {0}")]
+    TelemetryConfig(String),
+
+    #[cfg(feature = "telemetry")]
+    #[error("telemetry error: {0}")]
+    Telemetry(#[from] loadbench_core::telemetry::TelemetryError),
+
+    #[error("runner error: {0}")]
+    Runner(#[from] loadbench_core::engine::RunnerError),
 }
 
 impl From<tonic::Status> for ClusterError {

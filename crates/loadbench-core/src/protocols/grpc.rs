@@ -383,6 +383,38 @@ pub fn load_descriptor_pool_from_bytes(bytes: &[u8]) -> Result<DescriptorPool, P
         .map_err(|e| ProtocolError::Proto(format!("failed to decode FileDescriptorSet: {e}")))
 }
 
+/// Encode a [`DescriptorPool`] as serialized `FileDescriptorSet` protobuf bytes.
+#[must_use]
+pub fn encode_descriptor_pool(pool: &DescriptorPool) -> Vec<u8> {
+    pool.encode_to_vec()
+}
+
+/// Resolve a `Spec`'s [`GrpcSpecConfig`](crate::config::GrpcSpecConfig) once into serialized
+/// `FileDescriptorSet` bytes (supporting `descriptor_set`, `proto_files`+`include_paths`,
+/// and `reflection: true`).
+pub async fn resolve_grpc_descriptor_bytes(
+    grpc_cfg: &crate::config::GrpcSpecConfig,
+    connector: Arc<ProtocolConnector>,
+    target_uri: &Uri,
+) -> Result<Vec<u8>, ProtocolError> {
+    let pool = if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
+        let bytes = std::fs::read(desc_path)?;
+        load_descriptor_pool_from_bytes(&bytes)?
+    } else if !grpc_cfg.proto_files.is_empty() {
+        load_descriptor_pool_from_proto_files(&grpc_cfg.proto_files, &grpc_cfg.include_paths)?
+    } else if grpc_cfg.reflection {
+        let client =
+            DynamicGrpcClient::connect_with_reflection(connector, target_uri, &[], 0).await?;
+        client.descriptor_pool().clone()
+    } else {
+        return Err(ProtocolError::Proto(
+            "grpc configuration must specify 'proto_files', 'descriptor_set', or 'reflection: true'"
+                .to_string(),
+        ));
+    };
+    Ok(encode_descriptor_pool(&pool))
+}
+
 /// Convert a [`serde_json::Value`] into a [`DynamicMessage`] matching `desc`.
 pub fn json_to_dynamic_message(
     desc: &MessageDescriptor,

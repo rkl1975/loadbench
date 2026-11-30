@@ -19,7 +19,7 @@ use hyper::body::Frame;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
-use loadbench_core::engine::ScenarioRunner;
+use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::{MetricKey, StatusClass};
 use loadbench_core::safety::{
     OperatorCliOverrides, OperatorPolicy, REDACTED, Redactor, SsrfPolicy,
@@ -1603,4 +1603,176 @@ scenarios:
     );
     assert!(ws_snip.contains(REDACTED));
     ws_server.abort();
+}
+
+#[tokio::test]
+async fn ws_connection_pooling_caps_live_connections_skips_zero_and_evicts_broken_sockets() {
+    let (addr, stats, server) = spawn_ws_app_server().await;
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "ws"
+target: "ws://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 4
+    duration: "220ms"
+scenarios:
+  - name: "pooled_ws"
+    steps:
+      - name: "echo"
+        ws:
+          path: "/ws"
+          send_text: '{{"ping":1}}'
+          frames: 1
+          ping_interval: "15ms"
+"#
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let (eff, ssrf) = build_policy(true, None);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+
+    // 1. max_ws_connections = 2 with vus = 4 caps live WS connections <= 2 across many iterations.
+    let runner_capped = ScenarioRunner::new_with_options(
+        spec.clone(),
+        eff.clone(),
+        Some(ssrf.clone()),
+        Redactor::new(),
+        default_transport(Duration::from_secs(2)),
+        Arc::clone(&dns),
+        16,
+        RunnerOptions::default().with_max_ws_connections(2),
+    )
+    .await
+    .unwrap();
+    let res_capped = runner_capped.run_with_details(false).await.unwrap();
+    assert!(
+        res_capped.summary.http_reqs_total >= 4,
+        "expected >= 4 pooled WS iterations, got {}",
+        res_capped.summary.http_reqs_total
+    );
+    assert_eq!(res_capped.summary.http_req_failed, 0);
+    let conns_opened = stats.connections.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&conns_opened),
+        "expected 1..=2 pooled WS connections for max_ws_connections=2, got {conns_opened}"
+    );
+
+    // 2. max_ws_connections = 0 with vus > 0 skips all phases and opens 0 WS connections.
+    let before_zero = stats.connections.load(Ordering::SeqCst);
+    let runner_zero = ScenarioRunner::new_with_options(
+        spec,
+        eff.clone(),
+        Some(ssrf.clone()),
+        Redactor::new(),
+        default_transport(Duration::from_secs(2)),
+        Arc::clone(&dns),
+        16,
+        RunnerOptions::default().with_max_ws_connections(0),
+    )
+    .await
+    .unwrap();
+    let res_zero = runner_zero.run_with_details(false).await.unwrap();
+    assert_eq!(res_zero.summary.http_reqs_total, 0);
+    assert_eq!(stats.connections.load(Ordering::SeqCst), before_zero);
+    server.abort();
+
+    // 3. Server-initiated close mid-run evicts the broken socket and reconnects cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flaky_addr = listener.local_addr().unwrap();
+    let flaky_conns = Arc::new(AtomicUsize::new(0));
+    let flaky_conns_srv = Arc::clone(&flaky_conns);
+    let flaky_server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let conn_idx = flaky_conns_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let _ = ws.send(Message::Text(txt)).await;
+                }
+                if conn_idx == 0 {
+                    // Drop the first connection immediately after serving 1 frame so the next
+                    // pooled reuse detects EOF/close, evicts it, and reconnects on conn_idx >= 1.
+                    let _ = ws.close(None).await;
+                    return;
+                }
+                while let Some(Ok(msg)) = ws.next().await {
+                    match msg {
+                        Message::Text(txt) => {
+                            let _ = ws.send(Message::Text(txt)).await;
+                        }
+                        Message::Ping(p) => {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        Message::Close(_) => {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    let flaky_yaml = format!(
+        r#"
+version: "1"
+kind: "ws"
+target: "ws://{flaky_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "220ms"
+scenarios:
+  - name: "evict_broken"
+    steps:
+      - name: "echo"
+        ws:
+          path: "/ws"
+          send_text: "hello"
+          frames: 1
+"#
+    );
+    let flaky_spec = validate_str_with_env(&flaky_yaml, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let runner_flaky = ScenarioRunner::new_with_options(
+        flaky_spec,
+        eff,
+        Some(ssrf),
+        Redactor::new(),
+        default_transport(Duration::from_secs(2)),
+        dns,
+        16,
+        RunnerOptions::default().with_max_ws_connections(1),
+    )
+    .await
+    .unwrap();
+    let res_flaky = runner_flaky.run_with_details(false).await.unwrap();
+    assert!(
+        flaky_conns.load(Ordering::SeqCst) >= 2,
+        "expected broken pooled socket to be evicted and reconnected, conns={}",
+        flaky_conns.load(Ordering::SeqCst)
+    );
+    let succeeded = res_flaky
+        .summary
+        .http_reqs_total
+        .saturating_sub(res_flaky.summary.http_req_failed);
+    assert!(
+        succeeded >= 2,
+        "expected subsequent iterations to succeed after evicting broken socket, total={}, failed={}",
+        res_flaky.summary.http_reqs_total,
+        res_flaky.summary.http_req_failed
+    );
+
+    flaky_server.abort();
 }

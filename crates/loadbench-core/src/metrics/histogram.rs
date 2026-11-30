@@ -123,6 +123,13 @@ impl LatencyShard {
         &self.hist
     }
 
+    /// Reset buffered samples and overflow count for reuse across pooled steps.
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+    pub(crate) fn reset(&mut self) {
+        self.hist.reset();
+        self.overflow_count = 0;
+    }
+
     /// Serialize this shard using `V2DeflateSerializer` and reset it for reuse.
     pub fn serialize_and_reset(&mut self) -> Result<(Vec<u8>, u64), HistogramError> {
         let mut buf = Vec::new();
@@ -398,6 +405,53 @@ impl HistogramAggregator {
         if stamp.record_metrics {
             self.recorded_counters.add_assign(delta);
         }
+    }
+
+    /// Merge an already-decoded `Histogram<u64>` delta for `(stamp, key)` into this aggregator.
+    ///
+    /// When `include_in_run_total` is `true` and `stamp.record_metrics` is `true`, also adds
+    /// `hist` to `run_total` and `overflow_count` to `self.overflow_count`.
+    pub fn merge_histogram_delta(
+        &mut self,
+        stamp: PhaseStamp,
+        key: MetricKey,
+        hist: &Histogram<u64>,
+        overflow_count: u64,
+        include_in_run_total: bool,
+    ) -> Result<(), HistogramError> {
+        if stamp.record_metrics {
+            if include_in_run_total {
+                self.run_total.add(hist)?;
+                self.overflow_count = self.overflow_count.saturating_add(overflow_count);
+            }
+            let entry = match self.by_key.get_mut(&key) {
+                Some(existing) => existing,
+                None => {
+                    self.by_key.insert(key.clone(), new_u64_aggregate()?);
+                    self.by_key
+                        .get_mut(&key)
+                        .expect("inserted histogram must exist")
+                }
+            };
+            entry.add(hist)?;
+        } else {
+            self.warmup_excluded_samples = self
+                .warmup_excluded_samples
+                .saturating_add(hist.len())
+                .saturating_add(overflow_count);
+        }
+        Ok(())
+    }
+
+    /// Add a pre-decoded `Histogram<u64>` delta directly into `run_total` and `overflow_count`.
+    pub fn add_run_total_histogram(
+        &mut self,
+        hist: &Histogram<u64>,
+        overflow_count: u64,
+    ) -> Result<(), HistogramError> {
+        self.run_total.add(hist)?;
+        self.overflow_count = self.overflow_count.saturating_add(overflow_count);
+        Ok(())
     }
 
     /// Run-total `Histogram<u64>` across all `record_metrics: true` requests.

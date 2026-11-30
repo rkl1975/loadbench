@@ -257,6 +257,25 @@ impl WsConnection {
     pub const fn pongs_received(&self) -> u64 {
         self.pongs_received
     }
+
+    #[must_use]
+    pub(crate) fn is_clean_for_reuse(&self) -> bool {
+        self.in_flight_frames.is_empty() && self.in_flight_pings.is_empty()
+    }
+
+    pub(crate) fn drain_step_ping_rtts(&mut self) -> Vec<Duration> {
+        let mut ping_rtts = Vec::new();
+        for iv in self.ping_rtt_shard.histogram().iter_recorded() {
+            let count = iv.count_at_value();
+            let us = iv.value_iterated_to();
+            for _ in 0..count {
+                ping_rtts.push(Duration::from_micros(us));
+            }
+        }
+        self.ping_rtt_shard.reset();
+        self.frame_rtt_shard.reset();
+        ping_rtts
+    }
 }
 
 /// Aggregated results from [`run_ws_scenario`].

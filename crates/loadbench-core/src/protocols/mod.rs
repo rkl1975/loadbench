@@ -40,11 +40,11 @@ use crate::transport::{
 pub use grpc::{
     CapStdFileResolver, ChainFileResolver, DynamicCodec, DynamicGrpcClient, DynamicGrpcStream,
     GoogleFileResolver, GrpcConfig, GrpcJsonCallOutcome, GrpcRunSummary, GrpcUnaryResponse,
-    ProtoxFile, ProtoxFileResolver, dynamic_message_to_json, grpc_code_to_status_class,
-    json_to_dynamic_message, load_descriptor_pool_from_bytes,
+    ProtoxFile, ProtoxFileResolver, dynamic_message_to_json, encode_descriptor_pool,
+    grpc_code_to_status_class, json_to_dynamic_message, load_descriptor_pool_from_bytes,
     load_descriptor_pool_from_cap_handles, load_descriptor_pool_from_proto_files,
     load_descriptor_pool_from_proto_source, load_descriptor_pool_with_resolver,
-    resolve_method_in_pool,
+    resolve_grpc_descriptor_bytes, resolve_method_in_pool,
 };
 #[cfg(feature = "http3")]
 pub use h3::{

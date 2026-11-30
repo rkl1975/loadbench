@@ -63,7 +63,7 @@ use crate::protocols::{H3Client, H3Config};
 use crate::protocols::{ProtocolConnector, ProtocolError, ssrf_policy_from_effective};
 use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
-    is_sensitive_field_name,
+    is_sensitive_field_name, is_sensitive_header_name,
 };
 #[cfg(feature = "scripting")]
 use crate::scripting::{
@@ -553,10 +553,18 @@ pub struct RunnerOptions {
     pub telemetry_ssrf_policy: Option<SsrfPolicy>,
     /// Whether `telemetry.metrics_server` is permitted (`true` by default; `false` in MCP sandbox).
     pub allow_metrics_server: bool,
+    /// Whether telemetry export/metrics server compilation is enabled (`true` by default; `false` on cluster workers).
+    pub allow_telemetry_export: bool,
     /// Whether Rhai scripting hooks are permitted (`true` by default; `false` in MCP sandbox).
     pub allow_scripting: bool,
     /// Optional operator ceiling on `hooks.max_operations`.
     pub max_hook_operations: Option<u64>,
+    /// Optional cap on pooled gRPC client connections per worker slice.
+    pub max_grpc_connections: Option<usize>,
+    /// Optional cap on pooled WebSocket client connections per worker slice.
+    pub max_ws_connections: Option<usize>,
+    /// Optional pre-seeded lock-free [`SharedVars`] (e.g. cluster worker `WorkerSecretStore::shared_vars`).
+    pub shared_vars: Option<SharedVars>,
 }
 
 impl Default for RunnerOptions {
@@ -566,8 +574,12 @@ impl Default for RunnerOptions {
             grpc_descriptor_pool: None,
             telemetry_ssrf_policy: None,
             allow_metrics_server: true,
+            allow_telemetry_export: true,
             allow_scripting: true,
             max_hook_operations: None,
+            max_grpc_connections: None,
+            max_ws_connections: None,
+            shared_vars: None,
         }
     }
 }
@@ -587,6 +599,13 @@ impl RunnerOptions {
         self
     }
 
+    /// Control whether telemetry export (`RemoteWriteExporter`/`OtlpExporter`/`MetricsServer`) is enabled.
+    #[must_use]
+    pub const fn with_allow_telemetry_export(mut self, allow: bool) -> Self {
+        self.allow_telemetry_export = allow;
+        self
+    }
+
     /// Control whether Rhai scripting hooks are permitted.
     #[must_use]
     pub const fn with_allow_scripting(mut self, allow: bool) -> Self {
@@ -598,6 +617,27 @@ impl RunnerOptions {
     #[must_use]
     pub const fn with_max_hook_operations(mut self, cap: u64) -> Self {
         self.max_hook_operations = Some(cap);
+        self
+    }
+
+    /// Cap the number of pooled gRPC client slots per runner without altering `calls_per_connection`.
+    #[must_use]
+    pub const fn with_max_grpc_connections(mut self, max: usize) -> Self {
+        self.max_grpc_connections = Some(max);
+        self
+    }
+
+    /// Cap the number of pooled WebSocket client slots per runner.
+    #[must_use]
+    pub const fn with_max_ws_connections(mut self, max: usize) -> Self {
+        self.max_ws_connections = Some(max);
+        self
+    }
+
+    /// Provide an external lock-free [`SharedVars`] handle (e.g. updated by cluster `SecretSetUpdate`).
+    #[must_use]
+    pub fn with_shared_vars(mut self, shared_vars: SharedVars) -> Self {
+        self.shared_vars = Some(shared_vars);
         self
     }
 }
@@ -675,7 +715,83 @@ struct GrpcRuntimeState {
     target_uri: http::Uri,
     descriptor_pool: tokio::sync::OnceCell<prost_reflect::DescriptorPool>,
     reflection_enabled: bool,
+    max_connections: Option<usize>,
     clients: GrpcClientPool,
+}
+
+#[cfg(feature = "protocols")]
+impl GrpcRuntimeState {
+    fn slot_id(&self, vu_id: usize) -> usize {
+        match self.max_connections {
+            Some(cap) if cap > 0 => vu_id % cap,
+            _ => vu_id,
+        }
+    }
+}
+
+#[cfg(feature = "protocols")]
+struct CachedWsConnection {
+    uri: http::Uri,
+    headers: HeaderMap,
+    conn: WsConnection,
+}
+
+#[cfg(feature = "protocols")]
+#[derive(Default)]
+struct WsClientPool {
+    slots: RwLock<HashMap<usize, Arc<tokio::sync::Mutex<Option<CachedWsConnection>>>>>,
+}
+
+#[cfg(feature = "protocols")]
+impl WsClientPool {
+    fn slot(&self, slot_id: usize) -> Arc<tokio::sync::Mutex<Option<CachedWsConnection>>> {
+        if let Some(existing) = self
+            .slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&slot_id)
+        {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            guard
+                .entry(slot_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    }
+
+    async fn close_all(&self) {
+        let slots: Vec<_> = self
+            .slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for slot in slots {
+            let mut guard = slot.lock().await;
+            if let Some(mut cached) = guard.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), cached.conn.close()).await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "protocols")]
+struct WsRuntimeState {
+    max_connections: Option<usize>,
+    clients: WsClientPool,
+}
+
+#[cfg(feature = "protocols")]
+impl WsRuntimeState {
+    fn slot_id(&self, vu_id: usize) -> usize {
+        match self.max_connections {
+            Some(cap) if cap > 0 => vu_id % cap,
+            _ => vu_id,
+        }
+    }
 }
 
 struct RunnerRuntime {
@@ -691,6 +807,8 @@ struct RunnerRuntime {
     h3: Option<Arc<H3Client>>,
     #[cfg(feature = "protocols")]
     grpc: Option<GrpcRuntimeState>,
+    #[cfg(feature = "protocols")]
+    ws: Option<WsRuntimeState>,
     ssrf_policy: Option<SsrfPolicy>,
     redactor: Redactor,
     shared_vars: SharedVars,
@@ -717,7 +835,6 @@ struct RunnerRuntime {
     service_hist: Mutex<Histogram<u64>>,
     co_hist: Mutex<Histogram<u64>>,
     histogram_aggregator: Mutex<HistogramAggregator>,
-    #[cfg(feature = "telemetry")]
     active_vus: AtomicU64,
     protocol_in_flight: AtomicU64,
     telemetry_export_errors_total: AtomicU64,
@@ -728,6 +845,8 @@ struct RunnerRuntime {
     allow_scripting: AtomicBool,
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     has_hooks: bool,
+    max_grpc_connections: Option<usize>,
+    max_ws_connections: Option<usize>,
 }
 
 /// End-to-end scenario runner coordinating `setup`, `auth`, `phases`, `teardown`, and metrics.
@@ -870,6 +989,8 @@ impl ScenarioRunner {
         if let Some(hooks) = &spec.hooks {
             crate::config::validate_hooks(hooks, "/hooks")?;
         }
+
+        register_spec_sensitive_headers(&spec, &redactor);
 
         #[cfg(feature = "scripting")]
         let mut hook_cache: HashMap<(String, u64), Arc<RhaiHook>> = HashMap::new();
@@ -1015,7 +1136,18 @@ impl ScenarioRunner {
                 target_uri,
                 descriptor_pool,
                 reflection_enabled: grpc_cfg.reflection,
+                max_connections: options.max_grpc_connections,
                 clients: GrpcClientPool::default(),
+            })
+        } else {
+            None
+        };
+
+        #[cfg(feature = "protocols")]
+        let ws = if spec.kind == SpecKind::Ws && options.max_ws_connections.is_some() {
+            Some(WsRuntimeState {
+                max_connections: options.max_ws_connections,
+                clients: WsClientPool::default(),
             })
         } else {
             None
@@ -1071,6 +1203,12 @@ impl ScenarioRunner {
             });
         }
 
+        let max_grpc_connections = options.max_grpc_connections;
+        let max_ws_connections = options.max_ws_connections;
+        let shared_vars = options
+            .shared_vars
+            .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
+
         let runtime = Arc::new(RunnerRuntime {
             target_base: spec.target.clone(),
             scenarios: compiled_scenarios,
@@ -1084,9 +1222,11 @@ impl ScenarioRunner {
             h3,
             #[cfg(feature = "protocols")]
             grpc,
+            #[cfg(feature = "protocols")]
+            ws,
             ssrf_policy,
             redactor,
-            shared_vars: new_shared_vars(BTreeMap::new()),
+            shared_vars,
             cookies: CookieJarPool::default(),
             feeders,
             limiter: ArcSwap::from_pointee(effective_policy.limiter()),
@@ -1110,7 +1250,6 @@ impl ScenarioRunner {
             service_hist: Mutex::new(service_hist),
             co_hist: Mutex::new(co_hist),
             histogram_aggregator: Mutex::new(histogram_aggregator),
-            #[cfg(feature = "telemetry")]
             active_vus: AtomicU64::new(0),
             protocol_in_flight: AtomicU64::new(0),
             telemetry_export_errors_total: AtomicU64::new(0),
@@ -1120,6 +1259,8 @@ impl ScenarioRunner {
             telemetry,
             allow_scripting: AtomicBool::new(allow_scripting),
             has_hooks,
+            max_grpc_connections,
+            max_ws_connections,
         });
 
         Ok(Self {
@@ -1160,6 +1301,18 @@ impl ScenarioRunner {
         self.runtime
             .telemetry_export_errors_total
             .load(Ordering::Relaxed)
+    }
+
+    /// Current number of active virtual users executing scenario iterations.
+    #[must_use]
+    pub fn active_vus(&self) -> u64 {
+        self.runtime.active_vus.load(Ordering::Relaxed)
+    }
+
+    /// Total number of iterations interrupted by graceful/hard shutdown.
+    #[must_use]
+    pub fn interrupted_iterations_total(&self) -> u64 {
+        self.runtime.pool.shutdown().interrupted_iterations()
     }
 
     /// Local socket address of the bound `/metrics` server while [`Self::run`] is active.
@@ -1473,6 +1626,7 @@ impl ScenarioRunner {
 
         #[cfg(feature = "protocols")]
         if self.spec.kind == SpecKind::Grpc
+            && self.runtime.max_grpc_connections != Some(0)
             && let Err(err) = ensure_grpc_pool(&self.runtime).await
         {
             if let Some(auth) = auth_refresher {
@@ -1527,6 +1681,7 @@ impl ScenarioRunner {
                             };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req.headers);
+                        taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &st.before_request {
@@ -2046,6 +2201,7 @@ impl ScenarioRunner {
                             };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
+                        taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &st.before_request {
@@ -2394,6 +2550,7 @@ impl ScenarioRunner {
                         };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
+                        taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &st.before_request {
@@ -2518,6 +2675,7 @@ impl ScenarioRunner {
 
                         match execute_ws_step(
                             &self.runtime.protocol_connector,
+                            None,
                             &uri,
                             &req_headers,
                             &payload,
@@ -2758,6 +2916,7 @@ impl ScenarioRunner {
                         };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
+                        taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &st.before_request {
@@ -3174,6 +3333,7 @@ impl ScenarioRunner {
 
         #[cfg(feature = "protocols")]
         if self.spec.kind == SpecKind::Grpc
+            && self.runtime.max_grpc_connections != Some(0)
             && let Err(err) = ensure_grpc_pool(&self.runtime).await
         {
             if let Some(auth) = auth_refresher {
@@ -3233,6 +3393,16 @@ impl ScenarioRunner {
             }
             let schedule =
                 build_phase_schedule(phase, phase_idx, self.effective_policy.max_in_flight)?;
+            if phase_has_zero_workload(phase)
+                || phase.max_in_flight == Some(0)
+                || self.effective_policy.max_in_flight == Some(0)
+                || (self.spec.kind == crate::config::SpecKind::Grpc
+                    && self.runtime.max_grpc_connections == Some(0))
+                || (self.spec.kind == crate::config::SpecKind::Ws
+                    && self.runtime.max_ws_connections == Some(0))
+            {
+                continue;
+            }
             let record_metrics = phase.record_metrics;
             let phase_id = phase_idx as u32;
             let rt = Arc::clone(&self.runtime);
@@ -3251,6 +3421,11 @@ impl ScenarioRunner {
             .await;
 
             total_dropped = total_dropped.saturating_add(summary.dropped_iterations);
+        }
+
+        #[cfg(feature = "protocols")]
+        if let Some(ws) = &self.runtime.ws {
+            ws.clients.close_all().await;
         }
 
         cancel_bridge.abort();
@@ -3346,7 +3521,6 @@ async fn execute_iteration(
         tokio::task::yield_now().await;
         return;
     }
-    #[cfg(feature = "telemetry")]
     let _active_vu_guard = AtomicCounterGuard::enter(&rt.active_vus);
     let stamp = PhaseStamp {
         phase_id,
@@ -3468,6 +3642,7 @@ async fn execute_iteration(
 
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req.headers);
+                taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
                 #[cfg(feature = "scripting")]
                 if let Some(hook) = &step.before_request {
@@ -4363,6 +4538,7 @@ async fn execute_iteration(
                 };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
+                taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
                 #[allow(unused_mut)]
                 let mut req_body_vec = serde_json::to_vec(&req_json).ok();
 
@@ -4495,7 +4671,10 @@ async fn execute_iteration(
                                 Ok(outcome) => Ok(outcome),
                                 Err(err) => {
                                     if let Some(grpc_state) = rt.grpc.as_ref() {
-                                        grpc_state.clients.invalidate(vu_id).await;
+                                        grpc_state
+                                            .clients
+                                            .invalidate(grpc_state.slot_id(vu_id))
+                                            .await;
                                     }
                                     Err(err)
                                 }
@@ -4905,6 +5084,7 @@ async fn execute_iteration(
                     };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
+                taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
                 #[cfg(feature = "scripting")]
                 if let Some(hook) = &step.before_request {
@@ -5036,6 +5216,7 @@ async fn execute_iteration(
                         let sig_rx = rt.shutdown_signal.subscribe();
                         let r = execute_ws_step(
                             &rt.protocol_connector,
+                            rt.ws.as_ref(),
                             &uri,
                             &req_headers,
                             &payload,
@@ -5472,6 +5653,7 @@ async fn execute_iteration(
                     };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
+                taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
                 #[cfg(feature = "scripting")]
                 if let Some(hook) = &step.before_request {
@@ -6091,31 +6273,15 @@ async fn tick_opt(ticker: &mut Option<tokio::time::Interval>) {
 
 #[cfg(feature = "protocols")]
 #[allow(clippy::too_many_arguments)]
-async fn execute_ws_step(
-    connector: &ProtocolConnector,
-    uri: &http::Uri,
-    headers: &HeaderMap,
+async fn execute_ws_frames(
+    conn: &mut WsConnection,
     payload: &WsFramePayload,
     frames: usize,
     ping_interval: Option<Duration>,
     send_interval: Option<Duration>,
-    vu_id: u64,
-    mut sig_rx: watch::Receiver<u8>,
-) -> Result<WsStepOutcome, WsAttemptError> {
-    if *sig_rx.borrow() >= 1 {
-        return Err(WsAttemptError::Interrupted);
-    }
-
-    let step_start = Instant::now();
-    let (mut conn, _handshake) = tokio::select! {
-        biased;
-        _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
-        res = WsConnection::connect(connector, uri, headers, vu_id) => {
-            res.map_err(WsAttemptError::Protocol)?
-        }
-    };
-    let upgrade_headers = conn.upgrade_headers().clone();
-
+    request_timeout: Duration,
+    sig_rx: &mut watch::Receiver<u8>,
+) -> Result<(Vec<Duration>, Option<Bytes>, Option<String>), WsAttemptError> {
     let mut ping_ticker = ping_interval
         .filter(|d| !d.is_zero())
         .map(tokio::time::interval);
@@ -6124,7 +6290,6 @@ async fn execute_ws_step(
         ticker.tick().await;
     }
 
-    let request_timeout = connector.timeouts().request;
     let mut frame_rtts = Vec::with_capacity(frames);
     let mut last_frame_payload: Option<Bytes> = None;
     let mut last_frame_text: Option<String> = None;
@@ -6137,8 +6302,7 @@ async fn execute_ws_step(
             loop {
                 tokio::select! {
                     biased;
-                    _ = wait_for_stop(&mut sig_rx) => {
-                        let _ = conn.close().await;
+                    _ = wait_for_stop(sig_rx) => {
                         return Err(WsAttemptError::Interrupted);
                     }
                     _ = &mut sleep => break,
@@ -6185,12 +6349,10 @@ async fn execute_ws_step(
         loop {
             tokio::select! {
                 biased;
-                _ = wait_for_stop(&mut sig_rx) => {
-                    let _ = conn.close().await;
+                _ = wait_for_stop(sig_rx) => {
                     return Err(WsAttemptError::Interrupted);
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    let _ = conn.close().await;
                     return Err(WsAttemptError::Protocol(ProtocolError::Timeout {
                         phase: TimeoutPhase::Request,
                         elapsed: frame_start.elapsed().min(request_timeout),
@@ -6228,6 +6390,98 @@ async fn execute_ws_step(
         }
     }
 
+    Ok((frame_rtts, last_frame_payload, last_frame_text))
+}
+
+#[cfg(feature = "protocols")]
+#[allow(clippy::too_many_arguments)]
+async fn execute_ws_step(
+    connector: &ProtocolConnector,
+    ws_pool: Option<&WsRuntimeState>,
+    uri: &http::Uri,
+    headers: &HeaderMap,
+    payload: &WsFramePayload,
+    frames: usize,
+    ping_interval: Option<Duration>,
+    send_interval: Option<Duration>,
+    vu_id: u64,
+    mut sig_rx: watch::Receiver<u8>,
+) -> Result<WsStepOutcome, WsAttemptError> {
+    if *sig_rx.borrow() >= 1 {
+        return Err(WsAttemptError::Interrupted);
+    }
+
+    let step_start = Instant::now();
+    let mut slot_guard = if let Some(ws_state) = ws_pool {
+        if ws_state.max_connections == Some(0) {
+            return Err(WsAttemptError::Protocol(
+                ProtocolError::MaxInFlightExceeded { max: 0 },
+            ));
+        }
+        let slot = ws_state.clients.slot(ws_state.slot_id(vu_id as usize));
+        let guard = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
+            g = slot.lock_owned() => g,
+        };
+        if *sig_rx.borrow() >= 1 {
+            return Err(WsAttemptError::Interrupted);
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    let mut conn = if let Some(cached) = slot_guard.as_mut().and_then(|g| g.take()) {
+        if cached.uri == *uri && cached.headers == *headers {
+            cached.conn
+        } else {
+            let mut old_conn = cached.conn;
+            let _ = tokio::time::timeout(Duration::from_millis(200), old_conn.close()).await;
+            let (new_conn, _handshake) = tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
+                res = WsConnection::connect(connector, uri, headers, vu_id) => {
+                    res.map_err(WsAttemptError::Protocol)?
+                }
+            };
+            new_conn
+        }
+    } else {
+        let (new_conn, _handshake) = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
+            res = WsConnection::connect(connector, uri, headers, vu_id) => {
+                res.map_err(WsAttemptError::Protocol)?
+            }
+        };
+        new_conn
+    };
+    let upgrade_headers = conn.upgrade_headers().clone();
+    let start_frames_sent = conn.frames_sent();
+    let start_frames_received = conn.frames_received();
+    let start_pings_sent = conn.pings_sent();
+    let start_pongs_received = conn.pongs_received();
+
+    let request_timeout = connector.timeouts().request;
+    let (frame_rtts, last_frame_payload, last_frame_text) = match execute_ws_frames(
+        &mut conn,
+        payload,
+        frames,
+        ping_interval,
+        send_interval,
+        request_timeout,
+        &mut sig_rx,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), conn.close()).await;
+            return Err(err);
+        }
+    };
+
     if conn.pings_sent() > conn.pongs_received() {
         let drain_deadline =
             tokio::time::Instant::now() + request_timeout.min(Duration::from_millis(100));
@@ -6246,25 +6500,34 @@ async fn execute_ws_step(
         }
     }
 
-    let _ = conn.close().await;
+    let ping_rtts = conn.drain_step_ping_rtts();
+    let frames_sent = conn.frames_sent().saturating_sub(start_frames_sent);
+    let frames_received = conn.frames_received().saturating_sub(start_frames_received);
+    let pings_sent = conn.pings_sent().saturating_sub(start_pings_sent);
+    let pongs_received = conn.pongs_received().saturating_sub(start_pongs_received);
 
-    let mut ping_rtts = Vec::new();
-    for iv in conn.ping_rtt_shard().histogram().iter_recorded() {
-        let count = iv.count_at_value();
-        let us = iv.value_iterated_to();
-        for _ in 0..count {
-            ping_rtts.push(Duration::from_micros(us));
+    if let Some(mut guard) = slot_guard {
+        if conn.is_clean_for_reuse() && *sig_rx.borrow() == 0 {
+            *guard = Some(CachedWsConnection {
+                uri: uri.clone(),
+                headers: headers.clone(),
+                conn,
+            });
+        } else {
+            let _ = tokio::time::timeout(Duration::from_millis(200), conn.close()).await;
         }
+    } else {
+        let _ = conn.close().await;
     }
 
     Ok(WsStepOutcome {
         upgrade_headers,
         frame_rtts,
         ping_rtts,
-        frames_sent: conn.frames_sent(),
-        frames_received: conn.frames_received(),
-        pings_sent: conn.pings_sent(),
-        pongs_received: conn.pongs_received(),
+        frames_sent,
+        frames_received,
+        pings_sent,
+        pongs_received,
         last_frame_payload,
         last_frame_text,
         total_duration: step_start.elapsed(),
@@ -6390,11 +6653,15 @@ async fn get_or_connect_grpc_client(
             "gRPC runtime state is not initialized".to_string(),
         ));
     };
+    if grpc_state.max_connections == Some(0) {
+        return Err(ProtocolError::MaxInFlightExceeded { max: 0 });
+    }
     let pool = grpc_state.descriptor_pool.get().cloned().ok_or_else(|| {
         ProtocolError::Proto("gRPC DescriptorPool is not initialized".to_string())
     })?;
 
-    let slot = grpc_state.clients.slot(vu_id);
+    let slot_id = grpc_state.slot_id(vu_id);
+    let slot = grpc_state.clients.slot(slot_id);
     let mut guard = slot.lock().await;
 
     if let Some(entry) = guard.as_mut() {
@@ -6449,6 +6716,66 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &Redactor) {
+    for (k, v) in &step.headers {
+        if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
+            redactor.add_header_secret(v);
+        }
+    }
+    if let Some(grpc) = &step.grpc {
+        for (k, v) in &grpc.metadata {
+            if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
+                redactor.add_header_secret(v);
+            }
+        }
+    }
+    if let Some(ws) = &step.ws {
+        for (k, v) in &ws.headers {
+            if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
+                redactor.add_header_secret(v);
+            }
+        }
+    }
+    if let Some(sse) = &step.sse {
+        for (k, v) in &sse.headers {
+            if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
+                redactor.add_header_secret(v);
+            }
+        }
+    }
+}
+
+fn register_spec_sensitive_headers(spec: &Spec, redactor: &Redactor) {
+    for step in &spec.setup {
+        register_step_sensitive_headers(step, redactor);
+    }
+    for step in &spec.teardown {
+        register_step_sensitive_headers(step, redactor);
+    }
+    if let Some(auth) = &spec.auth {
+        register_step_sensitive_headers(&auth.step, redactor);
+    }
+    for sc in &spec.scenarios {
+        for step in &sc.steps {
+            register_step_sensitive_headers(step, redactor);
+        }
+    }
+}
+
+fn taint_step_request_headers(
+    rt: &RunnerRuntime,
+    headers: &[(String, String)],
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+) {
+    for (k, v) in headers {
+        if (is_sensitive_header_name(k) || is_sensitive_field_name(k))
+            && !rt.redactor.is_globally_tainted(v.trim())
+        {
+            taint_guard.taint_header_secret(k, v);
+        }
+    }
 }
 
 fn taint_and_apply_extracts(
@@ -6581,10 +6908,8 @@ async fn wait_for_hard_stop(rx: &mut watch::Receiver<u8>) {
     }
 }
 
-#[cfg(any(feature = "protocols", feature = "http3", feature = "telemetry"))]
 struct AtomicCounterGuard<'a>(&'a AtomicU64);
 
-#[cfg(any(feature = "protocols", feature = "http3", feature = "telemetry"))]
 impl<'a> AtomicCounterGuard<'a> {
     fn enter(counter: &'a AtomicU64) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -6592,7 +6917,6 @@ impl<'a> AtomicCounterGuard<'a> {
     }
 }
 
-#[cfg(any(feature = "protocols", feature = "http3", feature = "telemetry"))]
 impl Drop for AtomicCounterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -6624,6 +6948,9 @@ fn compile_telemetry_runtime(
     dns: &crate::transport::SharedDnsResolver,
     tls: &crate::transport::TlsOptions,
 ) -> Result<Option<TelemetryRuntime>, RunnerError> {
+    if !options.allow_telemetry_export {
+        return Ok(None);
+    }
     let Some(tel_cfg) = &spec.telemetry else {
         return Ok(None);
     };
@@ -7477,6 +7804,17 @@ fn to_retry_policy(cfg: &RetryConfig) -> RetryPolicy {
         cfg.max_retries.unwrap_or(0) as u32,
         backoff,
     )
+}
+
+fn phase_has_zero_workload(phase: &PhaseConfig) -> bool {
+    match phase.executor {
+        ExecutorKind::ConstantVus => phase.vus == Some(0),
+        ExecutorKind::RampingVus => phase.start_vus == Some(0) && phase.end_vus == Some(0),
+        ExecutorKind::ConstantArrivalRate => phase.rate == Some(0),
+        ExecutorKind::RampingArrivalRate => {
+            phase.start_rate == Some(0) && phase.end_rate == Some(0)
+        }
+    }
 }
 
 fn build_phase_schedule(

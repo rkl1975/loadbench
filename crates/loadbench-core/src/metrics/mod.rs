@@ -70,6 +70,20 @@ impl StatusClass {
             Self::TransportError => "error",
         }
     }
+
+    /// Parse a canonical status class label (`"1xx"`, `"2xx"`, `"3xx"`, `"4xx"`, `"5xx"`, `"error"`).
+    #[must_use]
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s.trim() {
+            "1xx" => Some(Self::Info1xx),
+            "2xx" => Some(Self::Success2xx),
+            "3xx" => Some(Self::Redirect3xx),
+            "4xx" => Some(Self::ClientError4xx),
+            "5xx" => Some(Self::ServerError5xx),
+            "error" => Some(Self::TransportError),
+            _ => None,
+        }
+    }
 }
 
 /// Bounded metric series key (`scenario × step × status_class`, plus optional `phase_id`).

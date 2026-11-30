@@ -7,6 +7,13 @@ license-file.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+protocols = ["loadbench-core/protocols"]
+http3 = ["loadbench-core/http3"]
+telemetry = ["loadbench-core/telemetry"]
+scripting = ["loadbench-core/scripting"]
+
 [dependencies]
 arc-swap.workspace = true
 hdrhistogram.workspace = true

@@ -1,17 +1,19 @@
 //! Lossless `(worker_id, bucket_seq)` deduplicated `HdrHistogram` delta merging
 //! and bounded worker-side unacked delta buffering.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 
 use hdrhistogram::Histogram;
 use hdrhistogram::serialization::{
     Deserializer, Serializer, V2DeflateSerializeError, V2DeflateSerializer,
 };
-use loadbench_core::metrics::histogram::{HistogramError, new_u64_aggregate};
+use loadbench_core::engine::ScenarioRunner;
+use loadbench_core::metrics::histogram::{HistogramAggregator, HistogramError, new_u64_aggregate};
+use loadbench_core::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use thiserror::Error;
 
-use crate::pb::MetricsDeltaMsg;
+use crate::pb::{MetricsDeltaMsg, SeriesMetricsDelta};
 
 /// Default capacity of the worker-side unacked `MetricsDeltaMsg` ring buffer.
 pub const DEFAULT_UNACKED_BUFFER_CAPACITY: usize = 256;
@@ -21,6 +23,9 @@ pub const DEFAULT_UNACKED_BUFFER_CAPACITY: usize = 256;
 pub enum MergeError {
     #[error("worker_id must not be empty")]
     EmptyWorkerId,
+
+    #[error("invalid status_class label '{0}' in SeriesMetricsDelta")]
+    InvalidStatusClass(String),
 
     #[error("histogram construction error: {0}")]
     Histogram(#[from] HistogramError),
@@ -33,6 +38,9 @@ pub enum MergeError {
 
     #[error("failed to merge HdrHistogram delta: {0}")]
     Addition(#[from] hdrhistogram::AdditionError),
+
+    #[error("failed to subtract HdrHistogram delta: {0}")]
+    Subtraction(String),
 }
 
 /// Outcome of applying a [`MetricsDeltaMsg`] to [`ClusterMetricsMerger`].
@@ -68,13 +76,19 @@ pub fn decode_histogram_v2_deflate(bytes: &[u8]) -> Result<Histogram<u64>, Merge
 pub struct ClusterMetricsMerger {
     seen_buckets: HashSet<(String, u64)>,
     run_total_histogram: Histogram<u64>,
+    histogram_aggregator: HistogramAggregator,
     total_http_reqs: u64,
     total_http_req_failed: u64,
     total_policy_throttled: u64,
+    total_retries: u64,
+    total_histogram_overflow: u64,
+    total_interrupted_iterations: u64,
     total_bytes_in: u64,
     total_bytes_out: u64,
     merged_bucket_count: u64,
     duplicate_bucket_count: u64,
+    worker_gauges: HashMap<String, (u64, u64)>,
+    finished_workers: HashSet<String>,
 }
 
 impl ClusterMetricsMerger {
@@ -83,20 +97,26 @@ impl ClusterMetricsMerger {
         Ok(Self {
             seen_buckets: HashSet::new(),
             run_total_histogram: new_u64_aggregate()?,
+            histogram_aggregator: HistogramAggregator::new()?,
             total_http_reqs: 0,
             total_http_req_failed: 0,
             total_policy_throttled: 0,
+            total_retries: 0,
+            total_histogram_overflow: 0,
+            total_interrupted_iterations: 0,
             total_bytes_in: 0,
             total_bytes_out: 0,
             merged_bucket_count: 0,
             duplicate_bucket_count: 0,
+            worker_gauges: HashMap::new(),
+            finished_workers: HashSet::new(),
         })
     }
 
     /// Merge a worker [`MetricsDeltaMsg`] idempotently keyed by `(worker_id, bucket_seq)`.
     ///
-    /// Deserializes the `V2DeflateSerializer` payload before mutating any state so a corrupt
-    /// payload cannot poison deduplication or counter totals.
+    /// Deserializes all `V2DeflateSerializer` payloads and validates all `status_class` labels
+    /// before mutating any state so a corrupt payload cannot poison deduplication or counters.
     pub fn merge_delta(&mut self, msg: &MetricsDeltaMsg) -> Result<MergeOutcome, MergeError> {
         if msg.worker_id.trim().is_empty() {
             return Err(MergeError::EmptyWorkerId);
@@ -108,10 +128,76 @@ impl ClusterMetricsMerger {
             return Ok(MergeOutcome::DuplicateIgnored);
         }
 
-        if !msg.hdr_histogram_v2_deflate.is_empty() {
-            let decoded = decode_histogram_v2_deflate(&msg.hdr_histogram_v2_deflate)?;
-            self.run_total_histogram.add(&decoded)?;
+        let flat_hist = if msg.hdr_histogram_v2_deflate.is_empty() {
+            None
+        } else {
+            Some(decode_histogram_v2_deflate(&msg.hdr_histogram_v2_deflate)?)
+        };
+
+        let mut decoded_series = Vec::with_capacity(msg.series_deltas.len());
+        for s in &msg.series_deltas {
+            let status_class = StatusClass::from_label(&s.status_class)
+                .ok_or_else(|| MergeError::InvalidStatusClass(s.status_class.clone()))?;
+            let hist = if s.hdr_histogram_v2_deflate.is_empty() {
+                new_u64_aggregate()?
+            } else {
+                decode_histogram_v2_deflate(&s.hdr_histogram_v2_deflate)?
+            };
+            decoded_series.push((
+                MetricKey {
+                    scenario: s.scenario.clone(),
+                    step: s.step.clone(),
+                    status_class,
+                    phase_id: None,
+                },
+                hist,
+                s.overflow_count,
+            ));
         }
+
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let has_flat = flat_hist.is_some();
+        let include_series_in_run_total = !has_flat;
+
+        if let Some(ref flat) = flat_hist {
+            self.run_total_histogram.add(flat)?;
+            self.histogram_aggregator
+                .add_run_total_histogram(flat, msg.histogram_overflow_total)?;
+        }
+
+        let mut series_overflow_sum = 0u64;
+        for (mkey, hist, overflow) in decoded_series {
+            series_overflow_sum = series_overflow_sum.saturating_add(overflow);
+            if include_series_in_run_total {
+                self.run_total_histogram.add(&hist)?;
+            }
+            self.histogram_aggregator.merge_histogram_delta(
+                stamp,
+                mkey,
+                &hist,
+                overflow,
+                include_series_in_run_total,
+            )?;
+        }
+        if include_series_in_run_total && msg.histogram_overflow_total > series_overflow_sum {
+            let extra = msg.histogram_overflow_total - series_overflow_sum;
+            let empty_hist = new_u64_aggregate()?;
+            self.histogram_aggregator
+                .add_run_total_histogram(&empty_hist, extra)?;
+        }
+
+        self.histogram_aggregator.record_counters(
+            stamp,
+            CounterDelta {
+                http_reqs_total: msg.http_reqs,
+                retries_total: msg.retries_total,
+                http_req_failed: msg.http_req_failed,
+                policy_throttled_total: msg.policy_throttled_total,
+            },
+        );
 
         self.seen_buckets.insert(key);
         self.total_http_reqs = self.total_http_reqs.saturating_add(msg.http_reqs);
@@ -121,17 +207,45 @@ impl ClusterMetricsMerger {
         self.total_policy_throttled = self
             .total_policy_throttled
             .saturating_add(msg.policy_throttled_total);
+        self.total_retries = self.total_retries.saturating_add(msg.retries_total);
+        self.total_histogram_overflow = self
+            .total_histogram_overflow
+            .saturating_add(msg.histogram_overflow_total.max(series_overflow_sum));
+        self.total_interrupted_iterations = self
+            .total_interrupted_iterations
+            .saturating_add(msg.interrupted_iterations_total);
         self.total_bytes_in = self.total_bytes_in.saturating_add(msg.bytes_in);
         self.total_bytes_out = self.total_bytes_out.saturating_add(msg.bytes_out);
         self.merged_bucket_count = self.merged_bucket_count.saturating_add(1);
 
+        if msg.is_final {
+            self.worker_gauges.remove(&msg.worker_id);
+            self.finished_workers.insert(msg.worker_id.clone());
+        } else {
+            self.worker_gauges.insert(
+                msg.worker_id.clone(),
+                (msg.active_vus, msg.in_flight_requests),
+            );
+        }
+
         Ok(MergeOutcome::Merged)
+    }
+
+    /// Clear live gauges for a dropped/disconnected worker.
+    pub fn remove_worker(&mut self, worker_id: &str) {
+        self.worker_gauges.remove(worker_id);
     }
 
     /// Reference to the merged `Histogram<u64>` run-total aggregate.
     #[must_use]
     pub const fn histogram(&self) -> &Histogram<u64> {
         &self.run_total_histogram
+    }
+
+    /// Reference to the merged per-`(scenario, step, status_class)` [`HistogramAggregator`].
+    #[must_use]
+    pub const fn histogram_aggregator(&self) -> &HistogramAggregator {
+        &self.histogram_aggregator
     }
 
     /// Clone of the merged `Histogram<u64>` run-total aggregate.
@@ -153,6 +267,60 @@ impl ClusterMetricsMerger {
     #[must_use]
     pub const fn total_policy_throttled(&self) -> u64 {
         self.total_policy_throttled
+    }
+
+    #[must_use]
+    pub const fn total_retries(&self) -> u64 {
+        self.total_retries
+    }
+
+    #[must_use]
+    pub const fn total_histogram_overflow(&self) -> u64 {
+        self.total_histogram_overflow
+    }
+
+    #[must_use]
+    pub const fn total_interrupted_iterations(&self) -> u64 {
+        self.total_interrupted_iterations
+    }
+
+    #[must_use]
+    pub fn active_vus(&self) -> u64 {
+        self.worker_gauges
+            .values()
+            .fold(0u64, |acc, (vus, _)| acc.saturating_add(*vus))
+    }
+
+    #[must_use]
+    pub fn in_flight_requests(&self) -> u64 {
+        self.worker_gauges
+            .values()
+            .fold(0u64, |acc, (_, inflight)| acc.saturating_add(*inflight))
+    }
+
+    #[must_use]
+    pub fn finished_worker_count(&self) -> usize {
+        self.finished_workers.len()
+    }
+
+    #[must_use]
+    pub fn is_worker_finished(&self, worker_id: &str) -> bool {
+        self.finished_workers.contains(worker_id)
+    }
+
+    /// Build cluster-wide [`GeneratorHealth`](loadbench_core::telemetry::GeneratorHealth)
+    /// from merged worker gauges and counters.
+    #[cfg(feature = "telemetry")]
+    #[must_use]
+    pub fn generator_health(&self) -> loadbench_core::telemetry::GeneratorHealth {
+        loadbench_core::telemetry::GeneratorHealth {
+            active_vus: self.active_vus(),
+            in_flight_requests: self.in_flight_requests(),
+            retries_total: self.total_retries,
+            policy_throttled_total: self.total_policy_throttled,
+            histogram_overflow_total: self.total_histogram_overflow,
+            interrupted_iterations_total: self.total_interrupted_iterations,
+        }
     }
 
     #[must_use]
@@ -275,6 +443,159 @@ impl BoundedDeltaBuffer {
     }
 }
 
+/// Worker-side incremental delta extractor reading non-destructively from
+/// [`ScenarioRunner::histogram_aggregator`] via `Histogram::subtract`.
+#[derive(Debug)]
+pub struct WorkerMetricsDeltaExtractor {
+    prev_by_key: HashMap<MetricKey, Histogram<u64>>,
+    prev_http_reqs: u64,
+    prev_http_req_failed: u64,
+    prev_retries: u64,
+    prev_policy_throttled: u64,
+    prev_overflow: u64,
+    prev_interrupted: u64,
+    last_gauges: (u64, u64),
+    next_bucket_seq: u64,
+}
+
+impl Default for WorkerMetricsDeltaExtractor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerMetricsDeltaExtractor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prev_by_key: HashMap::new(),
+            prev_http_reqs: 0,
+            prev_http_req_failed: 0,
+            prev_retries: 0,
+            prev_policy_throttled: 0,
+            prev_overflow: 0,
+            prev_interrupted: 0,
+            last_gauges: (0, 0),
+            next_bucket_seq: 1,
+        }
+    }
+
+    /// Extract incremental series and counter deltas from `runner` without mutating
+    /// `runner`'s internal `HistogramAggregator`.
+    ///
+    /// Returns `Ok(None)` when `!is_final` and nothing has changed since the last extraction.
+    pub fn extract_from_runner(
+        &mut self,
+        runner: &ScenarioRunner,
+        worker_id: &str,
+        run_id: &str,
+        elapsed_ms: u64,
+        is_final: bool,
+    ) -> Result<Option<MetricsDeltaMsg>, MergeError> {
+        let live = runner.live_metrics();
+        let active_vus = if is_final { 0 } else { runner.active_vus() };
+        let in_flight_requests = if is_final { 0 } else { live.in_flight_requests };
+        let interrupted_total = runner.interrupted_iterations_total();
+
+        let (recorded, overflow_total, series_deltas) = {
+            let agg = runner
+                .histogram_aggregator()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let recorded = agg.recorded_counters();
+            let overflow_total = agg.overflow_count();
+
+            let mut series_deltas = Vec::new();
+            for (key, current) in agg.iter_by_key() {
+                if let Some(prev) = self.prev_by_key.get_mut(key) {
+                    if current.len() > prev.len() {
+                        let mut delta = current.clone();
+                        delta
+                            .subtract(&*prev)
+                            .map_err(|e| MergeError::Subtraction(format!("{e:?}")))?;
+                        let encoded = encode_histogram_v2_deflate(&delta)?;
+                        prev.add(&delta)?;
+                        series_deltas.push(SeriesMetricsDelta {
+                            scenario: key.scenario.clone(),
+                            step: key.step.clone(),
+                            status_class: key.status_class.as_str().to_string(),
+                            hdr_histogram_v2_deflate: encoded,
+                            overflow_count: 0,
+                        });
+                    }
+                } else if !current.is_empty() {
+                    let encoded = encode_histogram_v2_deflate(current)?;
+                    self.prev_by_key.insert(key.clone(), current.clone());
+                    series_deltas.push(SeriesMetricsDelta {
+                        scenario: key.scenario.clone(),
+                        step: key.step.clone(),
+                        status_class: key.status_class.as_str().to_string(),
+                        hdr_histogram_v2_deflate: encoded,
+                        overflow_count: 0,
+                    });
+                }
+            }
+            (recorded, overflow_total, series_deltas)
+        };
+
+        let delta_reqs = recorded.http_reqs_total.saturating_sub(self.prev_http_reqs);
+        let delta_failed = recorded
+            .http_req_failed
+            .saturating_sub(self.prev_http_req_failed);
+        let delta_retries = recorded.retries_total.saturating_sub(self.prev_retries);
+        let delta_throttled = recorded
+            .policy_throttled_total
+            .saturating_sub(self.prev_policy_throttled);
+        let delta_overflow = overflow_total.saturating_sub(self.prev_overflow);
+        let delta_interrupted = interrupted_total.saturating_sub(self.prev_interrupted);
+
+        let gauges = (active_vus, in_flight_requests);
+        let has_changes = delta_reqs > 0
+            || delta_failed > 0
+            || delta_retries > 0
+            || delta_throttled > 0
+            || delta_overflow > 0
+            || delta_interrupted > 0
+            || !series_deltas.is_empty()
+            || gauges != self.last_gauges;
+
+        if !is_final && !has_changes {
+            return Ok(None);
+        }
+
+        self.prev_http_reqs = recorded.http_reqs_total;
+        self.prev_http_req_failed = recorded.http_req_failed;
+        self.prev_retries = recorded.retries_total;
+        self.prev_policy_throttled = recorded.policy_throttled_total;
+        self.prev_overflow = overflow_total;
+        self.prev_interrupted = interrupted_total;
+        self.last_gauges = gauges;
+
+        let bucket_seq = self.next_bucket_seq;
+        self.next_bucket_seq = self.next_bucket_seq.saturating_add(1);
+
+        Ok(Some(MetricsDeltaMsg {
+            worker_id: worker_id.to_string(),
+            run_id: run_id.to_string(),
+            bucket_seq,
+            elapsed_ms,
+            http_reqs: delta_reqs,
+            http_req_failed: delta_failed,
+            policy_throttled_total: delta_throttled,
+            bytes_in: 0,
+            bytes_out: 0,
+            hdr_histogram_v2_deflate: Vec::new(),
+            series_deltas,
+            active_vus,
+            in_flight_requests,
+            retries_total: delta_retries,
+            histogram_overflow_total: delta_overflow,
+            interrupted_iterations_total: delta_interrupted,
+            is_final,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use loadbench_core::metrics::histogram::new_u32_shard;
@@ -304,6 +625,13 @@ mod tests {
             bytes_in: 200,
             bytes_out: 100,
             hdr_histogram_v2_deflate: bytes1,
+            series_deltas: Vec::new(),
+            active_vus: 0,
+            in_flight_requests: 0,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
         };
         let msg2 = MetricsDeltaMsg {
             worker_id: "worker-2".to_string(),
@@ -316,6 +644,13 @@ mod tests {
             bytes_in: 100,
             bytes_out: 50,
             hdr_histogram_v2_deflate: bytes2,
+            series_deltas: Vec::new(),
+            active_vus: 0,
+            in_flight_requests: 0,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
         };
 
         assert_eq!(merger.merge_delta(&msg1).unwrap(), MergeOutcome::Merged);
@@ -349,6 +684,13 @@ mod tests {
                 bytes_in: 0,
                 bytes_out: 0,
                 hdr_histogram_v2_deflate: Vec::new(),
+                series_deltas: Vec::new(),
+                active_vus: 0,
+                in_flight_requests: 0,
+                retries_total: 0,
+                histogram_overflow_total: 0,
+                interrupted_iterations_total: 0,
+                is_final: false,
             });
             assert!(outcome.buffered_len <= 3);
         }
@@ -361,5 +703,269 @@ mod tests {
         assert_eq!(acked, 2);
         assert_eq!(buf.len(), 1);
         assert_eq!(buf.pending().front().unwrap().bucket_seq, 5);
+    }
+
+    #[test]
+    fn series_deltas_merge_without_double_counting_run_total() {
+        let mut h_2xx = new_u32_shard().unwrap();
+        h_2xx.record(1_000).unwrap();
+        h_2xx.record(2_000).unwrap();
+        let enc_2xx = encode_histogram_v2_deflate(&h_2xx).unwrap();
+
+        let mut h_5xx = new_u32_shard().unwrap();
+        h_5xx.record(8_000).unwrap();
+        let enc_5xx = encode_histogram_v2_deflate(&h_5xx).unwrap();
+
+        let mut merger = ClusterMetricsMerger::new().unwrap();
+
+        // Case 1: series_deltas only (hdr_histogram_v2_deflate empty) -> adds to run_total + by_key.
+        let msg_series_only = MetricsDeltaMsg {
+            worker_id: "w1".to_string(),
+            run_id: "r1".to_string(),
+            bucket_seq: 1,
+            elapsed_ms: 500,
+            http_reqs: 3,
+            http_req_failed: 1,
+            policy_throttled_total: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            hdr_histogram_v2_deflate: Vec::new(),
+            series_deltas: vec![
+                SeriesMetricsDelta {
+                    scenario: "checkout".to_string(),
+                    step: "pay".to_string(),
+                    status_class: "2xx".to_string(),
+                    hdr_histogram_v2_deflate: enc_2xx.clone(),
+                    overflow_count: 0,
+                },
+                SeriesMetricsDelta {
+                    scenario: "checkout".to_string(),
+                    step: "pay".to_string(),
+                    status_class: "5xx".to_string(),
+                    hdr_histogram_v2_deflate: enc_5xx,
+                    overflow_count: 1,
+                },
+            ],
+            active_vus: 4,
+            in_flight_requests: 2,
+            retries_total: 1,
+            histogram_overflow_total: 1,
+            interrupted_iterations_total: 0,
+            is_final: false,
+        };
+        assert_eq!(
+            merger.merge_delta(&msg_series_only).unwrap(),
+            MergeOutcome::Merged
+        );
+        assert_eq!(merger.histogram().len(), 3);
+        assert_eq!(merger.histogram_aggregator().run_total().len(), 3);
+        assert_eq!(merger.active_vus(), 4);
+        assert_eq!(merger.in_flight_requests(), 2);
+
+        // Case 2: Both flat histogram and series_deltas present -> must NOT double-count run_total.
+        let mut h_flat = new_u32_shard().unwrap();
+        h_flat.record(3_000).unwrap();
+        let enc_flat = encode_histogram_v2_deflate(&h_flat).unwrap();
+
+        let msg_both = MetricsDeltaMsg {
+            worker_id: "w2".to_string(),
+            run_id: "r1".to_string(),
+            bucket_seq: 1,
+            elapsed_ms: 500,
+            http_reqs: 1,
+            http_req_failed: 0,
+            policy_throttled_total: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            hdr_histogram_v2_deflate: enc_flat.clone(),
+            series_deltas: vec![SeriesMetricsDelta {
+                scenario: "checkout".to_string(),
+                step: "pay".to_string(),
+                status_class: "2xx".to_string(),
+                hdr_histogram_v2_deflate: enc_flat,
+                overflow_count: 0,
+            }],
+            active_vus: 2,
+            in_flight_requests: 1,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
+        };
+        assert_eq!(merger.merge_delta(&msg_both).unwrap(), MergeOutcome::Merged);
+        assert_eq!(merger.histogram().len(), 4);
+        assert_eq!(merger.histogram_aggregator().run_total().len(), 4);
+        assert_eq!(
+            merger
+                .histogram_aggregator()
+                .by_key(&MetricKey {
+                    scenario: "checkout".to_string(),
+                    step: "pay".to_string(),
+                    status_class: StatusClass::Success2xx,
+                    phase_id: None,
+                })
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(merger.active_vus(), 6);
+
+        // Corrupt status_class must fail atomically without mutating seen_buckets or counters.
+        let msg_bad = MetricsDeltaMsg {
+            worker_id: "w3".to_string(),
+            run_id: "r1".to_string(),
+            bucket_seq: 1,
+            elapsed_ms: 500,
+            http_reqs: 100,
+            http_req_failed: 0,
+            policy_throttled_total: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            hdr_histogram_v2_deflate: Vec::new(),
+            series_deltas: vec![SeriesMetricsDelta {
+                scenario: "s".to_string(),
+                step: "st".to_string(),
+                status_class: "bogus".to_string(),
+                hdr_histogram_v2_deflate: enc_2xx,
+                overflow_count: 0,
+            }],
+            active_vus: 99,
+            in_flight_requests: 0,
+            retries_total: 0,
+            histogram_overflow_total: 0,
+            interrupted_iterations_total: 0,
+            is_final: false,
+        };
+        assert!(matches!(
+            merger.merge_delta(&msg_bad).unwrap_err(),
+            MergeError::InvalidStatusClass(_)
+        ));
+        assert_eq!(merger.total_http_reqs(), 4);
+        assert_eq!(merger.active_vus(), 6);
+
+        // Removing w1 clears w1's gauges.
+        merger.remove_worker("w1");
+        assert_eq!(merger.active_vus(), 2);
+        assert_eq!(merger.in_flight_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_metrics_delta_extractor_subtracts_incrementally_without_mutating_runner() {
+        use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+        use loadbench_core::engine::ScenarioRunner;
+        use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
+        use loadbench_core::safety::{OperatorPolicy, Redactor};
+        use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig};
+        use std::sync::Arc;
+
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "get_root"
+        get: "/"
+"#;
+        let spec = validate_str_with_env(
+            yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+        let effective = OperatorPolicy::default().intersect(&spec.safety);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let runner = ScenarioRunner::new(
+            spec,
+            effective,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            dns,
+            DEFAULT_ERROR_RING_CAPACITY,
+        )
+        .await
+        .unwrap();
+
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let key = MetricKey {
+            scenario: "s1".to_string(),
+            step: "get_root".to_string(),
+            status_class: StatusClass::Success2xx,
+            phase_id: None,
+        };
+        {
+            let mut agg = runner.histogram_aggregator().lock().unwrap();
+            agg.record_sample(stamp, key.clone(), 1_200).unwrap();
+            agg.record_counters(
+                stamp,
+                CounterDelta {
+                    http_reqs_total: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut extractor = WorkerMetricsDeltaExtractor::new();
+        let d1 = extractor
+            .extract_from_runner(&runner, "w1", "r1", 100, false)
+            .unwrap()
+            .expect("first delta");
+        assert_eq!(d1.bucket_seq, 1);
+        assert_eq!(d1.http_reqs, 1);
+        assert_eq!(d1.series_deltas.len(), 1);
+        assert!(!d1.is_final);
+
+        // Record a second sample and extract final delta.
+        {
+            let mut agg = runner.histogram_aggregator().lock().unwrap();
+            agg.record_sample(stamp, key.clone(), 4_500).unwrap();
+            agg.record_counters(
+                stamp,
+                CounterDelta {
+                    http_reqs_total: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let d2 = extractor
+            .extract_from_runner(&runner, "w1", "r1", 200, true)
+            .unwrap()
+            .expect("final delta");
+        assert_eq!(d2.bucket_seq, 2);
+        assert_eq!(d2.http_reqs, 1);
+        assert!(d2.is_final);
+
+        // Runner's internal aggregator must remain untouched (still 2 samples).
+        assert_eq!(
+            runner
+                .histogram_aggregator()
+                .lock()
+                .unwrap()
+                .by_key(&key)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let mut merger = ClusterMetricsMerger::new().unwrap();
+        merger.merge_delta(&d1).unwrap();
+        merger.merge_delta(&d2).unwrap();
+        assert_eq!(merger.total_http_reqs(), 2);
+        assert_eq!(merger.histogram().len(), 2);
+        assert_eq!(merger.finished_worker_count(), 1);
     }
 }

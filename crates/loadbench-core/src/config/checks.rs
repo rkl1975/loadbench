@@ -18,6 +18,12 @@ pub enum CheckFailure {
     GrpcStatusMismatch { expected: u16, actual: i32 },
     #[error("grpc_status check failed: gRPC status unavailable")]
     MissingGrpcStatus,
+    #[error("SSE event count {actual} is less than min_events {min}")]
+    TooFewEvents { min: usize, actual: usize },
+    #[error("SSE event count {actual} exceeds max_events {max}")]
+    TooManyEvents { max: usize, actual: usize },
+    #[error("event count check failed: SSE event count unavailable")]
+    MissingEventCount,
     #[error("jsonpath check '{expr}' failed: response body is not valid JSON")]
     MissingJsonBody { expr: String },
     #[error("invalid jsonpath '{expr}': {reason}")]
@@ -261,6 +267,26 @@ pub fn evaluate_check_with_protocol(
     grpc_status: Option<i32>,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
+    evaluate_check_full(check, status_code, grpc_status, None, json_body)
+}
+
+/// Evaluate a [`CheckConfig`] against an HTTP status code, SSE event count, and optional JSON body.
+pub fn evaluate_check_with_events(
+    check: &CheckConfig,
+    status_code: Option<u16>,
+    events_total: Option<usize>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    evaluate_check_full(check, status_code, None, events_total, json_body)
+}
+
+fn evaluate_check_full(
+    check: &CheckConfig,
+    status_code: Option<u16>,
+    grpc_status: Option<i32>,
+    events_total: Option<usize>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
     if let Some(expected_status) = check.status {
         match status_code {
             Some(actual) if actual == expected_status => {}
@@ -284,6 +310,20 @@ pub fn evaluate_check_with_protocol(
                 });
             }
             None => return Err(CheckFailure::MissingGrpcStatus),
+        }
+    }
+
+    if check.min_events.is_some() || check.max_events.is_some() {
+        let actual = events_total.ok_or(CheckFailure::MissingEventCount)?;
+        if let Some(min) = check.min_events
+            && actual < min
+        {
+            return Err(CheckFailure::TooFewEvents { min, actual });
+        }
+        if let Some(max) = check.max_events
+            && actual > max
+        {
+            return Err(CheckFailure::TooManyEvents { max, actual });
         }
     }
 
@@ -435,6 +475,31 @@ mod tests {
         assert_eq!(
             evaluate_check_with_protocol(&check, None, None, Some(&body)),
             Err(CheckFailure::MissingGrpcStatus)
+        );
+    }
+
+    #[test]
+    fn evaluate_check_with_events_validates_event_bounds() {
+        let check = CheckConfig {
+            status: Some(200),
+            min_events: Some(2),
+            max_events: Some(4),
+            ..Default::default()
+        };
+        evaluate_check_with_events(&check, Some(200), Some(2), None).unwrap();
+        evaluate_check_with_events(&check, Some(200), Some(4), None).unwrap();
+
+        assert_eq!(
+            evaluate_check_with_events(&check, Some(200), Some(1), None),
+            Err(CheckFailure::TooFewEvents { min: 2, actual: 1 })
+        );
+        assert_eq!(
+            evaluate_check_with_events(&check, Some(200), Some(5), None),
+            Err(CheckFailure::TooManyEvents { max: 4, actual: 5 })
+        );
+        assert_eq!(
+            evaluate_check_with_events(&check, Some(200), None, None),
+            Err(CheckFailure::MissingEventCount)
         );
     }
 }

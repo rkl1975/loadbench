@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+#[cfg(feature = "protocols")]
+use bytes::Bytes;
 use hdrhistogram::Histogram;
 use http::HeaderMap;
 use rand::Rng;
@@ -15,18 +17,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::watch;
+#[cfg(feature = "protocols")]
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::{
     AbortOnConfig, ConfigError, ExecutorKind, ExtractFailurePolicy, PhaseConfig, RetryConfig, Spec,
     SpecKind, parse_duration,
 };
-#[cfg(feature = "protocols")]
-use crate::engine::lifecycle::evaluate_compiled_grpc_checks;
 use crate::engine::lifecycle::{
     AuthRefresher, CompiledExtractor, CompiledStep, CompiledStepKind, LifecycleError, SharedVars,
     ShutdownSignal, TeardownReport, evaluate_compiled_checks, execute_compiled_step,
     extract_from_json_partial, join_target_and_path, new_shared_vars, run_setup, run_teardown,
     start_auth_refresh,
+};
+#[cfg(feature = "protocols")]
+use crate::engine::lifecycle::{
+    WsFramePayload, evaluate_compiled_checks_with_protocol, evaluate_compiled_grpc_checks,
+    evaluate_compiled_sse_checks,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
 use crate::engine::retry::{
@@ -40,8 +47,9 @@ use crate::metrics::histogram::{
 use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 #[cfg(feature = "protocols")]
 use crate::protocols::{
-    DynamicGrpcClient, grpc_code_to_status_class, load_descriptor_pool_from_bytes,
-    load_descriptor_pool_from_proto_files, resolve_method_in_pool,
+    DynamicGrpcClient, SseConfig, SseStreamSummary, WsConnection, grpc_code_to_status_class,
+    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files, resolve_method_in_pool,
+    run_sse_stream,
 };
 #[cfg(any(feature = "protocols", feature = "http3"))]
 use crate::protocols::{ProtocolConnector, ProtocolError, ssrf_policy_from_effective};
@@ -50,6 +58,8 @@ use crate::safety::{
     is_sensitive_field_name,
 };
 use crate::thresholds::{ThresholdExpr, ThresholdMetric, ThresholdValue};
+#[cfg(feature = "protocols")]
+use crate::transport::TimeoutPhase;
 use crate::transport::{
     ShutdownController, TransportConfig, TransportError, TransportPool, VuCookieJar,
 };
@@ -676,7 +686,10 @@ impl ScenarioRunner {
         let _ = &options;
         crate::config::check_spec_features(&spec)?;
 
-        if !matches!(spec.kind, SpecKind::Http | SpecKind::Grpc) {
+        if !matches!(
+            spec.kind,
+            SpecKind::Http | SpecKind::Grpc | SpecKind::Ws | SpecKind::Sse
+        ) {
             let kind_str = match spec.kind {
                 SpecKind::Http => "http",
                 SpecKind::Grpc => "grpc",
@@ -1094,10 +1107,29 @@ impl ScenarioRunner {
                         let preview = join_target_and_path(&self.runtime.target_base, method);
                         rendered_preview_urls.push(self.runtime.redactor.scrub_url(&preview));
                     }
-                    CompiledStepKind::Ws { raw_path, .. }
-                    | CompiledStepKind::Sse { raw_path, .. } => {
-                        let preview = join_target_and_path(&self.runtime.target_base, raw_path);
-                        rendered_preview_urls.push(self.runtime.redactor.scrub_url(&preview));
+                    CompiledStepKind::Ws { raw_path, .. } => {
+                        if let Ok((_, _, _, url)) = st
+                            .compiled
+                            .render_ws_request(&self.runtime.target_base, &ctx)
+                        {
+                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
+                        } else {
+                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(
+                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                            ));
+                        }
+                    }
+                    CompiledStepKind::Sse { raw_path, .. } => {
+                        if let Ok((_, _, _, _, url)) = st
+                            .compiled
+                            .render_sse_request(&self.runtime.target_base, &ctx)
+                        {
+                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
+                        } else {
+                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(
+                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                            ));
+                        }
                     }
                 }
             }
@@ -1417,6 +1449,298 @@ impl ScenarioRunner {
                             }
                         }
                     }
+                    #[cfg(feature = "protocols")]
+                    CompiledStepKind::Ws {
+                        frames,
+                        ping_interval,
+                        send_interval,
+                        ..
+                    } => {
+                        let (uri, req_headers, payload, url) = match st
+                            .compiled
+                            .render_ws_request(&self.runtime.target_base, &ctx)
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "WS".to_string(),
+                                    url: taint_guard.scrub_url(&self.runtime.target_base),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        };
+                        let req_hdrs = header_map_to_pairs(&req_headers);
+                        let sig_rx = self.runtime.shutdown_signal.subscribe();
+
+                        match execute_ws_step(
+                            &self.runtime.protocol_connector,
+                            &uri,
+                            &req_headers,
+                            &payload,
+                            *frames,
+                            *ping_interval,
+                            *send_interval,
+                            0,
+                            sig_rx,
+                        )
+                        .await
+                        {
+                            Ok(ws_out) => {
+                                let json_body: Option<Value> = ws_out
+                                    .last_frame_payload
+                                    .as_deref()
+                                    .and_then(|b| serde_json::from_slice(b).ok());
+                                let extract_err = taint_and_apply_extracts(
+                                    &mut taint_guard,
+                                    &mut ctx,
+                                    &st.compiled.label,
+                                    &st.compiled.extracts,
+                                    json_body.as_ref(),
+                                );
+                                let mut step_err = None;
+                                if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
+                                    &st.compiled.checks,
+                                    None,
+                                    None,
+                                    json_body.as_ref(),
+                                ) {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                }
+                                if let Some(ext_err) = extract_err {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                }
+
+                                let last_frame = ws_out.last_frame_text.as_deref().map(|s| {
+                                    let scrubbed = taint_guard.scrub_str(s);
+                                    truncate_utf8(&scrubbed, 512).to_owned()
+                                });
+                                let summary_json = serde_json::json!({
+                                    "frames_sent": ws_out.frames_sent,
+                                    "frames_received": ws_out.frames_received,
+                                    "pings_sent": ws_out.pings_sent,
+                                    "pongs_received": ws_out.pongs_received,
+                                    "last_frame": last_frame,
+                                });
+                                let body_snip = serde_json::to_string(&summary_json)
+                                    .ok()
+                                    .map(|s| taint_guard.scrub_str(truncate_utf8(&s, 1024)));
+                                let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
+
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "WS".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: Some(101),
+                                    duration_ms: ws_out.total_duration.as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: taint_guard.scrub_headers(&resp_hdrs),
+                                    response_body_snippet: body_snip,
+                                    error: step_err,
+                                });
+                            }
+                            Err(WsAttemptError::Protocol(ProtocolError::WsUpgradeHttp {
+                                status,
+                                headers,
+                                body_snippet,
+                                message,
+                            })) => {
+                                all_ok = false;
+                                let resp_hdrs = header_map_to_pairs(&headers);
+                                let body_snip = body_snippet
+                                    .as_deref()
+                                    .map(|s| taint_guard.scrub_str(truncate_utf8(s, 1024)));
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "WS".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: Some(status),
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: taint_guard.scrub_headers(&resp_hdrs),
+                                    response_body_snippet: body_snip,
+                                    error: Some(taint_guard.scrub_str(&message)),
+                                });
+                                break;
+                            }
+                            Err(err) => {
+                                all_ok = false;
+                                let err_msg = match err {
+                                    WsAttemptError::Interrupted => "interrupted".to_string(),
+                                    WsAttemptError::Protocol(e) => e.to_string(),
+                                };
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "WS".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err_msg)),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "protocols")]
+                    CompiledStepKind::Sse {
+                        max_events,
+                        collect_events,
+                        ..
+                    } => {
+                        let (method, uri, req_headers, req_body, url) = match st
+                            .compiled
+                            .render_sse_request(&self.runtime.target_base, &ctx)
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(&self.runtime.target_base),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        };
+                        let req_hdrs = header_map_to_pairs(&req_headers);
+                        let sse_cfg = SseConfig {
+                            uri,
+                            method,
+                            headers: req_headers,
+                            body: req_body,
+                            max_events: *max_events,
+                            collect_events: *collect_events,
+                            scenario: sc.name.clone(),
+                            step: st.compiled.label.clone(),
+                        };
+                        let mut sig_rx = self.runtime.shutdown_signal.subscribe();
+                        let sse_res = tokio::select! {
+                            biased;
+                            _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
+                            res = run_sse_stream(&self.runtime.protocol_connector, &sse_cfg, 0) => {
+                                res.map_err(SseAttemptError::Protocol)
+                            }
+                        };
+
+                        match sse_res {
+                            Ok(summary) => {
+                                let status = summary.status.as_u16();
+                                let json_body = sse_summary_to_json(&summary);
+                                let extract_err = taint_and_apply_extracts(
+                                    &mut taint_guard,
+                                    &mut ctx,
+                                    &st.compiled.label,
+                                    &st.compiled.extracts,
+                                    json_body.as_ref(),
+                                );
+                                let mut step_err = None;
+                                if let Err(chk_err) = evaluate_compiled_sse_checks(
+                                    &st.compiled.checks,
+                                    status,
+                                    summary.events_total as usize,
+                                    json_body.as_ref(),
+                                ) {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                } else if !summary.completed_cleanly {
+                                    all_ok = false;
+                                    step_err =
+                                        Some("SSE stream terminated prematurely".to_string());
+                                } else if st.compiled.checks.is_empty() && status >= 400 {
+                                    all_ok = false;
+                                    step_err = Some(format!("HTTP {status}"));
+                                }
+                                if let Some(ext_err) = extract_err {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                }
+
+                                let last_event_data = summary
+                                    .events
+                                    .last()
+                                    .and_then(|ev| std::str::from_utf8(&ev.data).ok())
+                                    .map(|s| {
+                                        let scrubbed = taint_guard.scrub_str(s);
+                                        truncate_utf8(&scrubbed, 512).to_owned()
+                                    })
+                                    .or_else(|| {
+                                        summary.raw_error_body.as_deref().map(|b| {
+                                            let raw = String::from_utf8_lossy(b);
+                                            let scrubbed = taint_guard.scrub_str(&raw);
+                                            truncate_utf8(&scrubbed, 512).to_owned()
+                                        })
+                                    });
+                                let summary_json = serde_json::json!({
+                                    "events_total": summary.events_total,
+                                    "ttfe_ms": summary.ttfe.map(|d| d.as_secs_f64() * 1000.0),
+                                    "completed_cleanly": summary.completed_cleanly,
+                                    "bytes_received": summary.bytes_received,
+                                    "last_event_data": last_event_data,
+                                });
+                                let body_snip = serde_json::to_string(&summary_json)
+                                    .ok()
+                                    .map(|s| taint_guard.scrub_str(truncate_utf8(&s, 1024)));
+                                let resp_hdrs = header_map_to_pairs(&summary.response_headers);
+
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: Some(status),
+                                    duration_ms: summary.stream_duration.as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: taint_guard.scrub_headers(&resp_hdrs),
+                                    response_body_snippet: body_snip,
+                                    error: step_err,
+                                });
+                            }
+                            Err(err) => {
+                                all_ok = false;
+                                let err_msg = match err {
+                                    SseAttemptError::Interrupted => "interrupted".to_string(),
+                                    SseAttemptError::Protocol(e) => e.to_string(),
+                                };
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err_msg)),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "protocols"))]
                     _ => {
                         all_ok = false;
                         trace_steps.push(SmokeStepTrace {
@@ -1720,6 +2044,9 @@ async fn execute_iteration(
                 let (req, url) = match step.compiled.render_request(&rt.target_base, &ctx) {
                     Ok(r) => r,
                     Err(err) => {
+                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
                         record_step_error(
                             &rt,
                             scenario_idx,
@@ -1739,6 +2066,7 @@ async fn execute_iteration(
                             &rt.histogram_aggregator,
                             stamp,
                             CounterDelta {
+                                http_reqs_total: 1,
                                 http_req_failed: 1,
                                 ..Default::default()
                             },
@@ -1983,6 +2311,9 @@ async fn execute_iteration(
                 let (req_headers, req_json) = match step.compiled.render_grpc_request(&ctx) {
                     Ok(r) => r,
                     Err(err) => {
+                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
                         record_step_error(
                             &rt,
                             scenario_idx,
@@ -2002,6 +2333,7 @@ async fn execute_iteration(
                             &rt.histogram_aggregator,
                             stamp,
                             CounterDelta {
+                                http_reqs_total: 1,
                                 http_req_failed: 1,
                                 ..Default::default()
                             },
@@ -2268,6 +2600,643 @@ async fn execute_iteration(
                     }
                 }
             }
+            #[cfg(feature = "protocols")]
+            CompiledStepKind::Ws {
+                frames,
+                ping_interval,
+                send_interval,
+                ..
+            } => {
+                let (uri, req_headers, payload, url) =
+                    match step.compiled.render_ws_request(&rt.target_base, &ctx) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "WS",
+                                &rt.target_base,
+                                None,
+                                &err.to_string(),
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                            record_agg_counters(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                CounterDelta {
+                                    http_reqs_total: 1,
+                                    http_req_failed: 1,
+                                    ..Default::default()
+                                },
+                            );
+                            break;
+                        }
+                    };
+                let req_hdrs = header_map_to_pairs(&req_headers);
+                let req_body_bytes = match &payload {
+                    WsFramePayload::Text(t) => Some(t.as_bytes()),
+                    WsFramePayload::Binary(b) => Some(b.as_ref()),
+                };
+
+                let attempt_start = Instant::now();
+                let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
+                    let rt = Arc::clone(&rt);
+                    let uri = uri.clone();
+                    let req_headers = req_headers.clone();
+                    let payload = payload.clone();
+                    let frames = *frames;
+                    let ping_interval = *ping_interval;
+                    let send_interval = *send_interval;
+                    async move {
+                        let sig_rx = rt.shutdown_signal.subscribe();
+                        let r = execute_ws_step(
+                            &rt.protocol_connector,
+                            &uri,
+                            &req_headers,
+                            &payload,
+                            frames,
+                            ping_interval,
+                            send_interval,
+                            vu_id as u64,
+                            sig_rx,
+                        )
+                        .await;
+                        let outcome = match &r {
+                            Ok(_) => AttemptOutcome {
+                                status: Some(101),
+                                retry_after: None,
+                                transport_error: false,
+                            },
+                            Err(WsAttemptError::Protocol(ProtocolError::WsUpgradeHttp {
+                                status,
+                                headers,
+                                ..
+                            })) => AttemptOutcome {
+                                status: Some(*status),
+                                retry_after: parse_retry_after(headers),
+                                transport_error: false,
+                            },
+                            Err(WsAttemptError::Protocol(_)) => AttemptOutcome {
+                                status: None,
+                                retry_after: None,
+                                transport_error: true,
+                            },
+                            Err(WsAttemptError::Interrupted) => AttemptOutcome {
+                                status: None,
+                                retry_after: None,
+                                transport_error: false,
+                            },
+                        };
+                        (r, outcome)
+                    }
+                })
+                .await;
+
+                if matches!(retry_res.final_output, Err(WsAttemptError::Interrupted)) {
+                    break;
+                }
+
+                if retry_res.retries_total > 0 {
+                    rt.retries_total
+                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
+                }
+                rt.http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+                sc_metrics
+                    .http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+
+                match retry_res.final_output {
+                    Ok(ws_out) => {
+                        for frame_rtt in &ws_out.frame_rtts {
+                            let sample = iter_ctx.clock.record_step(step_idx, *frame_rtt);
+                            if record_metrics {
+                                record_latency(&rt.service_hist, sample.service_latency);
+                                record_latency(&rt.co_hist, sample.co_corrected_latency);
+                                record_latency(&sc_metrics.service_hist, sample.service_latency);
+                                record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
+                            }
+                            record_agg_sample(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                MetricKey {
+                                    scenario: scenario.name.clone(),
+                                    step: step.compiled.label.clone(),
+                                    status_class: StatusClass::Success2xx,
+                                    phase_id: None,
+                                },
+                                sample.service_latency,
+                            );
+                        }
+                        for ping_rtt in &ws_out.ping_rtts {
+                            record_agg_sample(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                MetricKey {
+                                    scenario: scenario.name.clone(),
+                                    step: format!("{}:ping", step.compiled.label),
+                                    status_class: StatusClass::Success2xx,
+                                    phase_id: None,
+                                },
+                                *ping_rtt,
+                            );
+                        }
+                        rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+
+                        let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
+                        let resp_body_bytes = ws_out.last_frame_payload.as_deref();
+                        let json_body: Option<Value> =
+                            resp_body_bytes.and_then(|b| serde_json::from_slice(b).ok());
+                        // Extract and taint `secret: true` fields before recording any step errors.
+                        let extract_err = taint_and_apply_extracts(
+                            &mut taint_guard,
+                            &mut ctx,
+                            &step.compiled.label,
+                            &step.compiled.extracts,
+                            json_body.as_ref(),
+                        );
+
+                        if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
+                            &step.compiled.checks,
+                            None,
+                            None,
+                            json_body.as_ref(),
+                        ) {
+                            step_failed = true;
+                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "WS",
+                                &url,
+                                Some(101),
+                                &chk_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        }
+
+                        if let Some(ext_err) = extract_err {
+                            let count_failure = !step_failed;
+                            step_failed = true;
+                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error_with_count(
+                                &rt,
+                                scenario_idx,
+                                count_failure,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "WS",
+                                &url,
+                                Some(101),
+                                &ext_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
+                                aborted_by_extract = true;
+                            }
+                        }
+
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: u64::from(step_failed),
+                                policy_throttled_total: 0,
+                            },
+                        );
+                    }
+                    Err(WsAttemptError::Interrupted) => {
+                        break;
+                    }
+                    Err(WsAttemptError::Protocol(ProtocolError::WsUpgradeHttp {
+                        status,
+                        headers,
+                        body_snippet,
+                        message,
+                    })) => {
+                        let status_class = StatusClass::from_status(Some(status));
+                        increment_status_class_counter(&rt, status_class);
+                        step_failed = true;
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class,
+                                phase_id: None,
+                            },
+                            attempt_start.elapsed(),
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: 1,
+                                policy_throttled_total: 0,
+                            },
+                        );
+                        let resp_hdrs = header_map_to_pairs(&headers);
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            "WS",
+                            &url,
+                            Some(status),
+                            &message,
+                            &req_hdrs,
+                            req_body_bytes,
+                            &resp_hdrs,
+                            body_snippet.as_deref().map(str::as_bytes),
+                        );
+                    }
+                    Err(WsAttemptError::Protocol(err)) => {
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        step_failed = true;
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class: StatusClass::TransportError,
+                                phase_id: None,
+                            },
+                            attempt_start.elapsed(),
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: 1,
+                                policy_throttled_total: 0,
+                            },
+                        );
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            "WS",
+                            &url,
+                            None,
+                            &err.to_string(),
+                            &req_hdrs,
+                            req_body_bytes,
+                            &[],
+                            None,
+                        );
+                    }
+                }
+            }
+            #[cfg(feature = "protocols")]
+            CompiledStepKind::Sse {
+                max_events,
+                collect_events,
+                ..
+            } => {
+                let (method, uri, req_headers, req_body, url) =
+                    match step.compiled.render_sse_request(&rt.target_base, &ctx) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &rt.target_base,
+                                None,
+                                &err.to_string(),
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                            record_agg_counters(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                CounterDelta {
+                                    http_reqs_total: 1,
+                                    http_req_failed: 1,
+                                    ..Default::default()
+                                },
+                            );
+                            break;
+                        }
+                    };
+                let req_hdrs = header_map_to_pairs(&req_headers);
+                let req_body_bytes = req_body.as_deref();
+
+                let attempt_start = Instant::now();
+                let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
+                    let rt = Arc::clone(&rt);
+                    let sse_cfg = SseConfig {
+                        uri: uri.clone(),
+                        method: method.clone(),
+                        headers: req_headers.clone(),
+                        body: req_body.clone(),
+                        max_events: *max_events,
+                        collect_events: *collect_events,
+                        scenario: scenario.name.clone(),
+                        step: step.compiled.label.clone(),
+                    };
+                    async move {
+                        let mut sig_rx = rt.shutdown_signal.subscribe();
+                        let r = tokio::select! {
+                            biased;
+                            _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
+                            res = run_sse_stream(&rt.protocol_connector, &sse_cfg, vu_id as u64) => {
+                                res.map_err(SseAttemptError::Protocol)
+                            }
+                        };
+                        let outcome = match &r {
+                            Ok(summary) => AttemptOutcome {
+                                status: Some(summary.status.as_u16()),
+                                retry_after: parse_retry_after(&summary.response_headers),
+                                transport_error: false,
+                            },
+                            Err(SseAttemptError::Protocol(_)) => AttemptOutcome {
+                                status: None,
+                                retry_after: None,
+                                transport_error: true,
+                            },
+                            Err(SseAttemptError::Interrupted) => AttemptOutcome {
+                                status: None,
+                                retry_after: None,
+                                transport_error: false,
+                            },
+                        };
+                        (r, outcome)
+                    }
+                })
+                .await;
+
+                if matches!(retry_res.final_output, Err(SseAttemptError::Interrupted)) {
+                    break;
+                }
+
+                if retry_res.retries_total > 0 {
+                    rt.retries_total
+                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
+                }
+                rt.http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+                sc_metrics
+                    .http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+
+                match retry_res.final_output {
+                    Ok(summary) => {
+                        let sample = iter_ctx
+                            .clock
+                            .record_step(step_idx, summary.stream_duration);
+                        if record_metrics {
+                            record_latency(&rt.service_hist, sample.service_latency);
+                            record_latency(&rt.co_hist, sample.co_corrected_latency);
+                            record_latency(&sc_metrics.service_hist, sample.service_latency);
+                            record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
+                        }
+
+                        let status = summary.status.as_u16();
+                        let status_class = StatusClass::from_status(Some(status));
+                        increment_status_class_counter(&rt, status_class);
+
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class,
+                                phase_id: None,
+                            },
+                            sample.service_latency,
+                        );
+                        if let Some(ttfe) = summary.ttfe {
+                            record_agg_sample(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                MetricKey {
+                                    scenario: scenario.name.clone(),
+                                    step: format!("{}:ttfe", step.compiled.label),
+                                    status_class,
+                                    phase_id: None,
+                                },
+                                ttfe,
+                            );
+                        }
+                        for iv in summary.inter_event_shard.histogram().iter_recorded() {
+                            let count = iv.count_at_value();
+                            let us = iv.value_iterated_to();
+                            for _ in 0..count {
+                                record_agg_sample(
+                                    &rt.histogram_aggregator,
+                                    stamp,
+                                    MetricKey {
+                                        scenario: scenario.name.clone(),
+                                        step: format!("{}:inter_event", step.compiled.label),
+                                        status_class,
+                                        phase_id: None,
+                                    },
+                                    Duration::from_micros(us),
+                                );
+                            }
+                        }
+
+                        let resp_hdrs = header_map_to_pairs(&summary.response_headers);
+                        let json_body = sse_summary_to_json(&summary);
+                        let resp_body_vec = summary
+                            .raw_error_body
+                            .as_ref()
+                            .map(|b| b.to_vec())
+                            .or_else(|| json_body.as_ref().and_then(|v| serde_json::to_vec(v).ok()))
+                            .or_else(|| summary.events.last().map(|ev| ev.data.to_vec()));
+                        let resp_body_bytes = resp_body_vec.as_deref();
+
+                        // Extract and taint `secret: true` fields before recording any step errors.
+                        let extract_err = taint_and_apply_extracts(
+                            &mut taint_guard,
+                            &mut ctx,
+                            &step.compiled.label,
+                            &step.compiled.extracts,
+                            json_body.as_ref(),
+                        );
+
+                        if let Err(chk_err) = evaluate_compiled_sse_checks(
+                            &step.compiled.checks,
+                            status,
+                            summary.events_total as usize,
+                            json_body.as_ref(),
+                        ) {
+                            step_failed = true;
+                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                &chk_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        } else if !summary.completed_cleanly {
+                            step_failed = true;
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                "SSE stream terminated prematurely",
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        } else if step.compiled.checks.is_empty() && status >= 400 {
+                            step_failed = true;
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                &format!("HTTP status {status}"),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        }
+
+                        if let Some(ext_err) = extract_err {
+                            let count_failure = !step_failed;
+                            step_failed = true;
+                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error_with_count(
+                                &rt,
+                                scenario_idx,
+                                count_failure,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                &ext_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
+                                aborted_by_extract = true;
+                            }
+                        }
+
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: u64::from(step_failed),
+                                policy_throttled_total: 0,
+                            },
+                        );
+                    }
+                    Err(SseAttemptError::Interrupted) => {
+                        break;
+                    }
+                    Err(SseAttemptError::Protocol(err)) => {
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        step_failed = true;
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class: StatusClass::TransportError,
+                                phase_id: None,
+                            },
+                            attempt_start.elapsed(),
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: 1,
+                                policy_throttled_total: 0,
+                            },
+                        );
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            step.compiled.method_str(),
+                            &url,
+                            None,
+                            &err.to_string(),
+                            &req_hdrs,
+                            req_body_bytes,
+                            &[],
+                            None,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(feature = "protocols"))]
             _ => {
                 break;
             }
@@ -2312,6 +3281,272 @@ async fn execute_iteration(
 enum GrpcAttemptError {
     Interrupted,
     Protocol(ProtocolError),
+}
+
+#[cfg(feature = "protocols")]
+enum WsAttemptError {
+    Interrupted,
+    Protocol(ProtocolError),
+}
+
+#[cfg(feature = "protocols")]
+enum SseAttemptError {
+    Interrupted,
+    Protocol(ProtocolError),
+}
+
+#[cfg(feature = "protocols")]
+struct WsStepOutcome {
+    upgrade_headers: HeaderMap,
+    frame_rtts: Vec<Duration>,
+    ping_rtts: Vec<Duration>,
+    frames_sent: u64,
+    frames_received: u64,
+    pings_sent: u64,
+    pongs_received: u64,
+    last_frame_payload: Option<Bytes>,
+    last_frame_text: Option<String>,
+    total_duration: Duration,
+}
+
+#[cfg(feature = "protocols")]
+async fn tick_opt(ticker: &mut Option<tokio::time::Interval>) {
+    match ticker {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(feature = "protocols")]
+#[allow(clippy::too_many_arguments)]
+async fn execute_ws_step(
+    connector: &ProtocolConnector,
+    uri: &http::Uri,
+    headers: &HeaderMap,
+    payload: &WsFramePayload,
+    frames: usize,
+    ping_interval: Option<Duration>,
+    send_interval: Option<Duration>,
+    vu_id: u64,
+    mut sig_rx: watch::Receiver<u8>,
+) -> Result<WsStepOutcome, WsAttemptError> {
+    if *sig_rx.borrow() >= 1 {
+        return Err(WsAttemptError::Interrupted);
+    }
+
+    let step_start = Instant::now();
+    let (mut conn, _handshake) = tokio::select! {
+        biased;
+        _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
+        res = WsConnection::connect(connector, uri, headers, vu_id) => {
+            res.map_err(WsAttemptError::Protocol)?
+        }
+    };
+    let upgrade_headers = conn.upgrade_headers().clone();
+
+    let mut ping_ticker = ping_interval
+        .filter(|d| !d.is_zero())
+        .map(tokio::time::interval);
+    if let Some(ticker) = &mut ping_ticker {
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+    }
+
+    let request_timeout = connector.timeouts().request;
+    let mut frame_rtts = Vec::with_capacity(frames);
+    let mut last_frame_payload: Option<Bytes> = None;
+    let mut last_frame_text: Option<String> = None;
+
+    for _ in 0..frames {
+        if let Some(interval) = send_interval {
+            let send_deadline = tokio::time::Instant::now() + interval;
+            let sleep = tokio::time::sleep_until(send_deadline);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut sig_rx) => {
+                        let _ = conn.close().await;
+                        return Err(WsAttemptError::Interrupted);
+                    }
+                    _ = &mut sleep => break,
+                    _ = tick_opt(&mut ping_ticker) => {
+                        conn.send_ping(Bytes::from_static(b"keepalive"))
+                            .await
+                            .map_err(WsAttemptError::Protocol)?;
+                    }
+                    recv = conn.recv_frame() => {
+                        match recv.map_err(WsAttemptError::Protocol)? {
+                            Some(Message::Close(_)) | None => {
+                                return Err(WsAttemptError::Protocol(ProtocolError::WebSocket(
+                                    "WebSocket closed during send_interval".to_string(),
+                                )));
+                            }
+                            Some(
+                                Message::Pong(_)
+                                | Message::Ping(_)
+                                | Message::Text(_)
+                                | Message::Binary(_)
+                                | Message::Frame(_),
+                            ) => continue,
+                        }
+                    }
+                }
+            }
+        }
+
+        let frame_start = Instant::now();
+        match payload {
+            WsFramePayload::Text(t) => {
+                conn.send_text(t.clone())
+                    .await
+                    .map_err(WsAttemptError::Protocol)?;
+            }
+            WsFramePayload::Binary(b) => {
+                conn.send_binary(b.clone())
+                    .await
+                    .map_err(WsAttemptError::Protocol)?;
+            }
+        }
+
+        let deadline = tokio::time::Instant::from_std(frame_start + request_timeout);
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut sig_rx) => {
+                    let _ = conn.close().await;
+                    return Err(WsAttemptError::Interrupted);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = conn.close().await;
+                    return Err(WsAttemptError::Protocol(ProtocolError::Timeout {
+                        phase: TimeoutPhase::Request,
+                        elapsed: frame_start.elapsed().min(request_timeout),
+                    }));
+                }
+                _ = tick_opt(&mut ping_ticker) => {
+                    conn.send_ping(Bytes::from_static(b"keepalive"))
+                        .await
+                        .map_err(WsAttemptError::Protocol)?;
+                }
+                recv = conn.recv_frame() => {
+                    match recv.map_err(WsAttemptError::Protocol)? {
+                        Some(Message::Text(txt)) => {
+                            frame_rtts.push(frame_start.elapsed());
+                            let raw = txt.as_bytes().to_vec();
+                            last_frame_payload = Some(Bytes::from(raw));
+                            last_frame_text = Some(txt.to_string());
+                            break;
+                        }
+                        Some(Message::Binary(bin)) => {
+                            frame_rtts.push(frame_start.elapsed());
+                            last_frame_text = std::str::from_utf8(&bin).ok().map(ToOwned::to_owned);
+                            last_frame_payload = Some(bin);
+                            break;
+                        }
+                        Some(Message::Pong(_) | Message::Ping(_) | Message::Frame(_)) => continue,
+                        Some(Message::Close(_)) | None => {
+                            return Err(WsAttemptError::Protocol(ProtocolError::WebSocket(
+                                "WebSocket closed before expected frame response".to_string(),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if conn.pings_sent() > conn.pongs_received() {
+        let drain_deadline =
+            tokio::time::Instant::now() + request_timeout.min(Duration::from_millis(100));
+        while conn.pings_sent() > conn.pongs_received() {
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut sig_rx) => break,
+                _ = tokio::time::sleep_until(drain_deadline) => break,
+                recv = conn.recv_frame() => {
+                    match recv {
+                        Ok(Some(_)) => continue,
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = conn.close().await;
+
+    let mut ping_rtts = Vec::new();
+    for iv in conn.ping_rtt_shard().histogram().iter_recorded() {
+        let count = iv.count_at_value();
+        let us = iv.value_iterated_to();
+        for _ in 0..count {
+            ping_rtts.push(Duration::from_micros(us));
+        }
+    }
+
+    Ok(WsStepOutcome {
+        upgrade_headers,
+        frame_rtts,
+        ping_rtts,
+        frames_sent: conn.frames_sent(),
+        frames_received: conn.frames_received(),
+        pings_sent: conn.pings_sent(),
+        pongs_received: conn.pongs_received(),
+        last_frame_payload,
+        last_frame_text,
+        total_duration: step_start.elapsed(),
+    })
+}
+
+#[cfg(feature = "protocols")]
+fn sse_summary_to_json(summary: &SseStreamSummary) -> Option<Value> {
+    let mut parsed_events = Vec::new();
+    for ev in &summary.events {
+        if let Ok(val) = serde_json::from_slice::<Value>(&ev.data) {
+            parsed_events.push(val);
+        }
+    }
+    match parsed_events.len() {
+        0 => {
+            if !summary.status.is_success() {
+                summary
+                    .raw_error_body
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            } else {
+                None
+            }
+        }
+        1 => parsed_events.into_iter().next(),
+        _ => Some(Value::Array(parsed_events)),
+    }
+}
+
+#[cfg(feature = "protocols")]
+fn increment_status_class_counter(rt: &RunnerRuntime, status_class: StatusClass) {
+    match status_class {
+        StatusClass::Info1xx => {
+            rt.status_1xx.fetch_add(1, Ordering::Relaxed);
+        }
+        StatusClass::Success2xx => {
+            rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+        }
+        StatusClass::Redirect3xx => {
+            rt.status_3xx.fetch_add(1, Ordering::Relaxed);
+        }
+        StatusClass::ClientError4xx => {
+            rt.status_4xx.fetch_add(1, Ordering::Relaxed);
+        }
+        StatusClass::ServerError5xx => {
+            rt.status_5xx.fetch_add(1, Ordering::Relaxed);
+        }
+        StatusClass::TransportError => {
+            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(feature = "protocols")]
@@ -3299,7 +4534,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_runner_fails_fast_on_disabled_features_before_feeder_io() {
-        use crate::config::{SpecKind, StepConfig};
+        use crate::config::SpecKind;
         use crate::safety::OperatorPolicy;
         use crate::transport::{DnsMode, DnsResolver};
 
@@ -3308,7 +4543,9 @@ mod tests {
 
         #[cfg(not(feature = "protocols"))]
         {
-            use crate::config::{FeederConfig, GrpcStepConfig, SseStepConfig, WsStepConfig};
+            use crate::config::{
+                FeederConfig, GrpcStepConfig, SseStepConfig, StepConfig, WsStepConfig,
+            };
             for (kind, step, expected_cap) in [
                 (
                     SpecKind::Grpc,
@@ -3504,38 +4741,6 @@ mod tests {
                     capability: "hooks",
                     ref path,
                 }) if path == "/hooks"
-            ));
-        }
-
-        #[cfg(feature = "protocols")]
-        {
-            use crate::config::WsStepConfig;
-            let mut spec = base_runner_spec();
-            spec.kind = SpecKind::Ws;
-            spec.target = "wss://ws.example.com".to_string();
-            spec.scenarios[0].steps[0] = StepConfig {
-                ws: Some(WsStepConfig::default()),
-                ..Default::default()
-            };
-            let err = match ScenarioRunner::new_with_feeders(
-                spec,
-                policy.clone(),
-                None,
-                Redactor::new(),
-                TransportConfig::default(),
-                Arc::clone(&dns),
-                16,
-                Vec::new(),
-            )
-            .await
-            {
-                Ok(_) => panic!("pre-Phase-2 ws runtime must return clean error"),
-                Err(e) => e,
-            };
-            assert!(matches!(
-                err,
-                RunnerError::Config(ConfigError::SemanticValidation { ref instance_path, .. })
-                    if instance_path == "/kind"
             ));
         }
 

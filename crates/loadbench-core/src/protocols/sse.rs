@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use hdrhistogram::Histogram;
-use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HOST};
+use http::header::{ACCEPT, ACCEPT_ENCODING, HOST};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::Body;
@@ -259,6 +259,8 @@ impl SseConfig {
 #[derive(Debug)]
 pub struct SseStreamSummary {
     pub status: StatusCode,
+    pub response_headers: HeaderMap,
+    pub raw_error_body: Option<Bytes>,
     pub handshake: HandshakeTimings,
     pub events_total: u64,
     pub bytes_received: u64,
@@ -309,9 +311,6 @@ pub async fn run_sse_stream(
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     // Enforce identity encoding so frames are never compressed and can be sliced zero-copy.
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    if config.body.is_some() && !headers.contains_key(CONTENT_TYPE) {
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    }
 
     let mut builder = Request::builder()
         .method(config.method.clone())
@@ -324,42 +323,58 @@ pub async fn run_sse_stream(
         .body(Full::new(body_bytes))
         .map_err(|e| ProtocolError::Http(e.to_string()))?;
 
+    let stream_timeout = connector.timeouts().request;
     let request_start = Instant::now();
-    let resp = if dial.negotiated_h2 {
-        let (mut sender, conn) = http2::Builder::new(TokioExecutor)
-            .handshake(TokioIo::new(dial.stream))
-            .await
-            .map_err(|e| ProtocolError::Http(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Http(e.to_string()))?;
-        sender
-            .send_request(hyper_req)
-            .await
-            .map_err(|e| ProtocolError::Http(e.to_string()))?
-    } else {
-        let (mut sender, conn) = http1::handshake(TokioIo::new(dial.stream))
-            .await
-            .map_err(|e| ProtocolError::Http(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Http(e.to_string()))?;
-        sender
-            .send_request(hyper_req)
-            .await
-            .map_err(|e| ProtocolError::Http(e.to_string()))?
+    let deadline = tokio::time::Instant::from_std(request_start + stream_timeout);
+
+    let send_fut = async {
+        if dial.negotiated_h2 {
+            let (mut sender, conn) = http2::Builder::new(TokioExecutor)
+                .handshake(TokioIo::new(dial.stream))
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .ready()
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            sender
+                .send_request(hyper_req)
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))
+        } else {
+            let (mut sender, conn) = http1::handshake(TokioIo::new(dial.stream))
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .ready()
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            sender
+                .send_request(hyper_req)
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))
+        }
+    };
+
+    let resp = match tokio::time::timeout_at(deadline, send_fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(ProtocolError::Timeout {
+                phase: TimeoutPhase::Request,
+                elapsed: request_start.elapsed().min(stream_timeout),
+            });
+        }
     };
 
     let (parts, mut incoming) = resp.into_parts();
     let status = parts.status;
+    let response_headers = parts.headers;
 
     let mut framer = SseFramer::new();
     let mut ttfe_shard = LatencyShard::new()?;
@@ -390,7 +405,8 @@ pub async fn run_sse_stream(
     let mut ttfe: Option<Duration> = None;
     let mut prev_event_arrival: Option<Instant> = None;
     let mut collected_events = Vec::new();
-    let stream_timeout = connector.timeouts().request;
+    let mut error_body_buf = BytesMut::new();
+    const MAX_SSE_ERROR_BODY_BYTES: usize = 4096;
 
     let read_fut = async {
         loop {
@@ -401,6 +417,11 @@ pub async fn run_sse_stream(
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
                         bytes_received = bytes_received.saturating_add(data.len() as u64);
+                        if !status.is_success() && error_body_buf.len() < MAX_SSE_ERROR_BODY_BYTES {
+                            let remaining = MAX_SSE_ERROR_BODY_BYTES - error_body_buf.len();
+                            let take = data.len().min(remaining);
+                            error_body_buf.extend_from_slice(&data[..take]);
+                        }
                         let parsed = framer.push_chunk(data, arrival);
                         for ev in parsed {
                             record_sse_event(
@@ -455,7 +476,7 @@ pub async fn run_sse_stream(
         }
     };
 
-    match tokio::time::timeout(stream_timeout, read_fut).await {
+    match tokio::time::timeout_at(deadline, read_fut).await {
         Ok(res) => res?,
         Err(_) => {
             return Err(ProtocolError::Timeout {
@@ -465,6 +486,8 @@ pub async fn run_sse_stream(
         }
     }
     let completed_cleanly = true;
+    let raw_error_body =
+        (!status.is_success() && !error_body_buf.is_empty()).then(|| error_body_buf.freeze());
 
     let stream_duration = request_start.elapsed();
     let secs = stream_duration.as_secs_f64();
@@ -497,6 +520,8 @@ pub async fn run_sse_stream(
 
     Ok(SseStreamSummary {
         status,
+        response_headers,
+        raw_error_body,
         handshake,
         events_total,
         bytes_received,

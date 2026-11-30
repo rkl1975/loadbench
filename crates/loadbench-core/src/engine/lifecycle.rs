@@ -49,6 +49,8 @@ pub enum LifecycleError {
     InvalidHeader { name: String, detail: String },
     #[error("invalid rendered JSON payload in '{field}': {detail}")]
     InvalidJsonPayload { field: String, detail: String },
+    #[error("invalid rendered base64 payload in '{field}': {detail}")]
+    InvalidBase64 { field: String, detail: String },
     #[error("transport error in step '{step}': {source}")]
     Transport {
         step: String,
@@ -85,7 +87,16 @@ pub struct CompiledExtractor {
 pub struct CompiledCheck {
     pub status: Option<u16>,
     pub grpc_status: Option<u16>,
+    pub min_events: Option<usize>,
+    pub max_events: Option<usize>,
     pub jsonpath: Option<CompiledJsonPathCheck>,
+}
+
+/// Rendered frame payload for a WebSocket step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsFramePayload {
+    Text(String),
+    Binary(Bytes),
 }
 
 /// Protocol-specific compiled step payload ready for hot-path rendering and dispatch.
@@ -110,37 +121,37 @@ pub enum CompiledStepKind {
     },
     Ws {
         raw_path: String,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         path_template: CompiledTemplate,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         headers: Vec<(String, CompiledTemplate)>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         send_text: Option<CompiledTemplate>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         send_binary_template: Option<CompiledTemplate>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         send_binary: Option<Bytes>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         frames: usize,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         ping_interval: Option<Duration>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         send_interval: Option<Duration>,
     },
     Sse {
         method: Method,
         raw_path: String,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         path_template: CompiledTemplate,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         headers: Vec<(String, CompiledTemplate)>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         body_template: Option<CompiledTemplate>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         is_json_body: bool,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         max_events: Option<usize>,
-        #[allow(dead_code)]
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         collect_events: bool,
     },
 }
@@ -610,6 +621,130 @@ impl CompiledStep {
 
         Ok((hdrs, payload))
     }
+
+    /// Render a WebSocket step into `(uri, headers, frame_payload, full_url)` using `target_base` and `ctx`.
+    pub fn render_ws_request(
+        &self,
+        target_base: &str,
+        ctx: &TemplateContext,
+    ) -> Result<(Uri, HeaderMap, WsFramePayload, String), LifecycleError> {
+        let CompiledStepKind::Ws {
+            path_template,
+            headers: compiled_headers,
+            send_text,
+            send_binary_template,
+            send_binary,
+            ..
+        } = &self.kind
+        else {
+            return Err(LifecycleError::InvalidMethod {
+                method: self.method_str().to_string(),
+                detail: "render_ws_request is only supported for WebSocket steps".to_string(),
+            });
+        };
+
+        let rendered_path =
+            path_template
+                .render(|k| ctx.get(k))
+                .map_err(|source| LifecycleError::Template {
+                    field: format!("{}/ws/path", self.label),
+                    source,
+                })?;
+        let full_url = join_target_and_path(target_base, &rendered_path);
+        let uri: Uri = full_url.parse().map_err(|e| LifecycleError::InvalidUri {
+            uri: full_url.clone(),
+            detail: format!("{e}"),
+        })?;
+
+        let headers = render_header_map(&self.label, compiled_headers, ctx)?;
+
+        let payload = if let Some(tmpl) = send_text {
+            let text = tmpl
+                .render(|k| ctx.get(k))
+                .map_err(|source| LifecycleError::Template {
+                    field: format!("{}/ws/send_text", self.label),
+                    source,
+                })?;
+            WsFramePayload::Text(text)
+        } else if let Some(tmpl) = send_binary_template {
+            let rendered_b64 =
+                tmpl.render(|k| ctx.get(k))
+                    .map_err(|source| LifecycleError::Template {
+                        field: format!("{}/ws/send_binary_base64", self.label),
+                        source,
+                    })?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&rendered_b64)
+                .map_err(|e| LifecycleError::InvalidBase64 {
+                    field: format!("{}/ws/send_binary_base64", self.label),
+                    detail: e.to_string(),
+                })?;
+            WsFramePayload::Binary(Bytes::from(decoded))
+        } else if let Some(bytes) = send_binary {
+            WsFramePayload::Binary(bytes.clone())
+        } else {
+            WsFramePayload::Binary(Bytes::from_static(b"ping-frame"))
+        };
+
+        Ok((uri, headers, payload, full_url))
+    }
+
+    /// Render an SSE step into `(method, uri, headers, body, full_url)` using `target_base` and `ctx`.
+    pub fn render_sse_request(
+        &self,
+        target_base: &str,
+        ctx: &TemplateContext,
+    ) -> Result<(Method, Uri, HeaderMap, Option<Bytes>, String), LifecycleError> {
+        let CompiledStepKind::Sse {
+            method,
+            path_template,
+            headers: compiled_headers,
+            body_template,
+            is_json_body,
+            ..
+        } = &self.kind
+        else {
+            return Err(LifecycleError::InvalidMethod {
+                method: self.method_str().to_string(),
+                detail: "render_sse_request is only supported for SSE steps".to_string(),
+            });
+        };
+
+        let rendered_path =
+            path_template
+                .render(|k| ctx.get(k))
+                .map_err(|source| LifecycleError::Template {
+                    field: format!("{}/sse/path", self.label),
+                    source,
+                })?;
+        let full_url = join_target_and_path(target_base, &rendered_path);
+        let uri: Uri = full_url.parse().map_err(|e| LifecycleError::InvalidUri {
+            uri: full_url.clone(),
+            detail: format!("{e}"),
+        })?;
+
+        let mut headers = render_header_map(&self.label, compiled_headers, ctx)?;
+        let body = if let Some(body_tmpl) = body_template {
+            let rendered_body =
+                body_tmpl
+                    .render(|k| ctx.get(k))
+                    .map_err(|source| LifecycleError::Template {
+                        field: format!("{}/sse/body", self.label),
+                        source,
+                    })?;
+            if *is_json_body && !headers.contains_key(http::header::CONTENT_TYPE) {
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            Some(Bytes::from(rendered_body))
+        } else {
+            None
+        };
+
+        Ok((method.clone(), uri, headers, body, full_url))
+    }
 }
 
 fn render_header_map(
@@ -645,6 +780,8 @@ fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledChe
     Ok(CompiledCheck {
         status: check.status,
         grpc_status: check.grpc_status,
+        min_events: check.min_events,
+        max_events: check.max_events,
         jsonpath,
     })
 }
@@ -652,7 +789,11 @@ fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledChe
 /// Join `target_base` (e.g. `http://127.0.0.1:8080`) with a rendered `path_or_url`.
 #[must_use]
 pub fn join_target_and_path(target_base: &str, path_or_url: &str) -> String {
-    if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+    if path_or_url.starts_with("http://")
+        || path_or_url.starts_with("https://")
+        || path_or_url.starts_with("ws://")
+        || path_or_url.starts_with("wss://")
+    {
         return path_or_url.to_string();
     }
     let base = target_base.trim_end_matches('/');
@@ -684,11 +825,31 @@ pub fn evaluate_compiled_grpc_checks(
     evaluate_compiled_checks_with_protocol(checks, None, Some(grpc_status), json_body)
 }
 
+/// Evaluate pre-compiled checks against an SSE HTTP status code, event count, and optional parsed JSON body.
+pub fn evaluate_compiled_sse_checks(
+    checks: &[CompiledCheck],
+    status: u16,
+    events_total: usize,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    evaluate_compiled_checks_full(checks, Some(status), None, Some(events_total), json_body)
+}
+
 /// Evaluate pre-compiled checks against HTTP/gRPC status codes and an optional parsed JSON body.
 pub fn evaluate_compiled_checks_with_protocol(
     checks: &[CompiledCheck],
     http_status: Option<u16>,
     grpc_status: Option<i32>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    evaluate_compiled_checks_full(checks, http_status, grpc_status, None, json_body)
+}
+
+fn evaluate_compiled_checks_full(
+    checks: &[CompiledCheck],
+    http_status: Option<u16>,
+    grpc_status: Option<i32>,
+    events_total: Option<usize>,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
     for chk in checks {
@@ -711,6 +872,19 @@ pub fn evaluate_compiled_checks_with_protocol(
                     });
                 }
                 None => return Err(CheckFailure::MissingGrpcStatus),
+            }
+        }
+        if chk.min_events.is_some() || chk.max_events.is_some() {
+            let actual = events_total.ok_or(CheckFailure::MissingEventCount)?;
+            if let Some(min) = chk.min_events
+                && actual < min
+            {
+                return Err(CheckFailure::TooFewEvents { min, actual });
+            }
+            if let Some(max) = chk.max_events
+                && actual > max
+            {
+                return Err(CheckFailure::TooManyEvents { max, actual });
             }
         }
         if let Some(jp) = &chk.jsonpath {

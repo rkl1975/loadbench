@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use http::Uri;
+use http::{HeaderMap, Uri};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
@@ -80,6 +80,13 @@ pub enum ProtocolError {
     },
     #[error("WebSocket error: {0}")]
     WebSocket(String),
+    #[error("WebSocket upgrade rejected with HTTP {status}: {message}")]
+    WsUpgradeHttp {
+        status: u16,
+        headers: Box<HeaderMap>,
+        body_snippet: Option<String>,
+        message: String,
+    },
     #[error("HTTP error: {0}")]
     Http(String),
     #[error("HTTP/3 error: {0}")]

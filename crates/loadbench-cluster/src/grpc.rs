@@ -1,7 +1,7 @@
 //! `tonic` gRPC coordinator server and worker client with mandatory mTLS,
 //! CA-pinned join tokens, `3x` heartbeat dead-man lease, and separate control RPCs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,6 +95,8 @@ pub struct CoordinatorState {
     workers: RwLock<HashMap<String, RegisteredWorker>>,
     planner: Mutex<CoordinatorClusterPlanner>,
     merger: Mutex<ClusterMetricsMerger>,
+    dispatched_workers: RwLock<HashSet<String>>,
+    run_dispatched: AtomicBool,
     secret_set: RwLock<SecretSet>,
     base_taint_secrets: RwLock<Vec<String>>,
     bound_spec_features: RwLock<Option<Vec<(&'static str, &'static str)>>>,
@@ -150,6 +152,8 @@ impl CoordinatorState {
             workers: RwLock::new(HashMap::new()),
             planner: Mutex::new(planner),
             merger: Mutex::new(merger),
+            dispatched_workers: RwLock::new(HashSet::new()),
+            run_dispatched: AtomicBool::new(false),
             secret_set: RwLock::new(SecretSet::default()),
             base_taint_secrets: RwLock::new(Vec::new()),
             bound_spec_features: RwLock::new(None),
@@ -175,7 +179,7 @@ impl CoordinatorState {
             .read()
             .await
             .values()
-            .filter(|w| w.control_tx.is_some())
+            .filter(|w| w.control_tx.as_ref().is_some_and(|tx| !tx.is_closed()))
             .count()
     }
 
@@ -369,17 +373,29 @@ impl CoordinatorState {
         self.merger.lock().await.finished_worker_count()
     }
 
-    /// Returns `true` when at least one worker is registered and all registered workers have
-    /// emitted `is_final = true`.
+    /// Whether `StartRun` has been prepared and dispatched to participating workers.
+    #[must_use]
+    pub fn is_run_dispatched(&self) -> bool {
+        self.run_dispatched.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` when at least one active/dispatched worker is tracked and all such
+    /// workers have emitted `is_final = true`.
     pub async fn all_workers_finished(&self) -> bool {
-        let worker_ids: Vec<String> = {
-            let guard = self.workers.read().await;
-            guard.keys().cloned().collect()
+        let (worker_ids, merger) = if self.run_dispatched.load(Ordering::SeqCst) {
+            let merger = self.merger.lock().await;
+            let dispatched = self.dispatched_workers.read().await;
+            let ids: Vec<String> = dispatched.iter().cloned().collect();
+            (ids, merger)
+        } else {
+            let workers = self.workers.read().await;
+            let merger = self.merger.lock().await;
+            let ids: Vec<String> = workers.keys().cloned().collect();
+            (ids, merger)
         };
         if worker_ids.is_empty() {
             return false;
         }
-        let merger = self.merger.lock().await;
         worker_ids.iter().all(|id| merger.is_worker_finished(id))
     }
 
@@ -442,24 +458,75 @@ impl CoordinatorState {
         delivered
     }
 
+    async fn prepare_start_run_slices(
+        &self,
+        workload: ClusterWorkload,
+        now_ms: u64,
+    ) -> (
+        Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)>,
+        Vec<WorkerSlice>,
+        StartSchedule,
+    ) {
+        let mut workers = self.workers.write().await;
+        let mut merger = self.merger.lock().await;
+        let mut leasers = self.unique_leasers.lock().await;
+        let mut planner = self.planner.lock().await;
+
+        let stale_ids: Vec<String> = workers
+            .iter()
+            .filter_map(|(id, w)| {
+                let open = w.control_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                (!open).then(|| id.clone())
+            })
+            .collect();
+        for id in &stale_ids {
+            workers.remove(id);
+            planner.remove_prerun_worker(id);
+            merger.remove_worker(id);
+            for leaser in leasers.values_mut() {
+                leaser.expire_worker_leases(id, "pre-run unsubscribed/disconnected worker pruned");
+            }
+        }
+
+        planner.set_workload(workload);
+        let slices = planner.compute_slices();
+        let schedule = planner.compute_start_schedule(now_ms);
+        let targets: Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)> = slices
+            .iter()
+            .filter_map(|slice| {
+                workers
+                    .get(&slice.worker_id)
+                    .and_then(|w| w.control_tx.clone())
+                    .map(|tx| (tx, slice.clone()))
+            })
+            .collect();
+        {
+            let mut dispatched = self.dispatched_workers.write().await;
+            *dispatched = targets.iter().map(|(_, s)| s.worker_id.clone()).collect();
+            self.run_dispatched.store(true, Ordering::SeqCst);
+        }
+        (targets, slices, schedule)
+    }
+
     /// Broadcast a `StartRunCommand` sharded (`N / W` + remainder) across active workers.
     ///
     /// If `cmd.start_at_unix_ms == 0`, starts immediately; otherwise preserves the provided
     /// `start_at_unix_ms`. Use [`Self::broadcast_start_run_scheduled`] to compute
     /// RTT-compensated `T_lead = max(500ms, max_rtt / 2 + 100ms)`.
     pub async fn broadcast_start_run(&self, cmd: StartRunCommand) -> u32 {
-        let slices = {
-            let mut planner = self.planner.lock().await;
-            planner.set_workload(ClusterWorkload {
-                rate_per_sec: cmd.rate_per_sec,
-                vus: cmd.vus,
-                max_in_flight: cmd.max_in_flight,
-                max_rps: cmd.max_rps,
-                connections: cmd.connections,
-            });
-            planner.compute_slices()
-        };
-        self.send_sharded_start(&cmd, &slices, cmd.start_at_unix_ms)
+        let (targets, slices, _) = self
+            .prepare_start_run_slices(
+                ClusterWorkload {
+                    rate_per_sec: cmd.rate_per_sec,
+                    vus: cmd.vus,
+                    max_in_flight: cmd.max_in_flight,
+                    max_rps: cmd.max_rps,
+                    connections: cmd.connections,
+                },
+                unix_ms_now(),
+            )
+            .await;
+        self.send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms)
             .await
     }
 
@@ -470,43 +537,31 @@ impl CoordinatorState {
         cmd: StartRunCommand,
     ) -> (u32, StartSchedule) {
         let now_ms = unix_ms_now();
-        let (slices, schedule) = {
-            let mut planner = self.planner.lock().await;
-            planner.set_workload(ClusterWorkload {
-                rate_per_sec: cmd.rate_per_sec,
-                vus: cmd.vus,
-                max_in_flight: cmd.max_in_flight,
-                max_rps: cmd.max_rps,
-                connections: cmd.connections,
-            });
-            let slices = planner.compute_slices();
-            let schedule = planner.compute_start_schedule(now_ms);
-            (slices, schedule)
-        };
+        let (targets, slices, schedule) = self
+            .prepare_start_run_slices(
+                ClusterWorkload {
+                    rate_per_sec: cmd.rate_per_sec,
+                    vus: cmd.vus,
+                    max_in_flight: cmd.max_in_flight,
+                    max_rps: cmd.max_rps,
+                    connections: cmd.connections,
+                },
+                now_ms,
+            )
+            .await;
         let delivered = self
-            .send_sharded_start(&cmd, &slices, schedule.start_at_unix_ms)
+            .send_sharded_start_targets(&cmd, &targets, &slices, schedule.start_at_unix_ms)
             .await;
         (delivered, schedule)
     }
 
-    async fn send_sharded_start(
+    async fn send_sharded_start_targets(
         &self,
         template: &StartRunCommand,
+        targets: &[(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)],
         slices: &[WorkerSlice],
         start_at_unix_ms: u64,
     ) -> u32 {
-        let targets: Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)> = {
-            let guard = self.workers.read().await;
-            slices
-                .iter()
-                .filter_map(|slice| {
-                    guard
-                        .get(&slice.worker_id)
-                        .and_then(|w| w.control_tx.clone())
-                        .map(|tx| (tx, slice.clone()))
-                })
-                .collect()
-        };
         let vu_offsets = assign_global_vu_offsets(slices);
         let mut delivered = 0u32;
         for (tx, slice) in targets {
@@ -578,22 +633,19 @@ impl CoordinatorState {
 
     /// Handle a dropped worker according to `--on-worker-drop abort|continue|rebalance`.
     pub async fn handle_worker_drop(&self, worker_id: &str) -> WorkerDropAction {
-        {
+        let action = {
             let mut workers = self.workers.write().await;
-            workers.remove(worker_id);
-        }
-        {
             let mut merger = self.merger.lock().await;
-            merger.remove_worker(worker_id);
-        }
-        {
             let mut leasers = self.unique_leasers.lock().await;
+            let mut planner = self.planner.lock().await;
+            let mut dispatched = self.dispatched_workers.write().await;
+
+            workers.remove(worker_id);
+            merger.remove_worker(worker_id);
             for leaser in leasers.values_mut() {
                 leaser.expire_worker_leases(worker_id, "worker dropped");
             }
-        }
-        let action = {
-            let mut planner = self.planner.lock().await;
+            dispatched.remove(worker_id);
             planner.handle_worker_drop(worker_id)
         };
         match &action {
@@ -602,12 +654,161 @@ impl CoordinatorState {
             }
             WorkerDropAction::Continue { .. } => {}
             WorkerDropAction::Rebalance { updated_slices } => {
-                let _ = self
-                    .send_sharded_scale_rate(&self.run_id, updated_slices)
-                    .await;
+                let has_arrival_rate = {
+                    let planner = self.planner.lock().await;
+                    planner.workload().rate_per_sec > 0
+                };
+                if has_arrival_rate {
+                    let _ = self
+                        .send_sharded_scale_rate(&self.run_id, updated_slices)
+                        .await;
+                }
             }
         }
         action
+    }
+
+    /// Inspect registered workers for expired `3x` heartbeat leases or closed control streams,
+    /// skipping workers that have already emitted their final `is_final = true` metrics delta.
+    /// Invokes [`Self::handle_worker_drop`] for each dropped worker and returns the resulting actions.
+    pub async fn reap_dropped_workers(&self) -> Vec<(String, WorkerDropAction)> {
+        let now_ms = unix_ms_now();
+        let hb_ms = u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(5_000);
+        let lease_ms = hb_ms.saturating_mul(3).max(1);
+
+        let (candidates, non_dispatched_expired): (Vec<String>, Vec<String>) = {
+            let workers = self.workers.read().await;
+            let planner = self.planner.lock().await;
+            let dispatched = self.dispatched_workers.read().await;
+            let run_dispatched = self.run_dispatched.load(Ordering::SeqCst);
+            let mut active_candidates = Vec::new();
+            let mut non_dispatched = Vec::new();
+            for (id, w) in workers.iter() {
+                let ctrl_closed = w.control_tx.as_ref().is_some_and(mpsc::Sender::is_closed);
+                let lease_expired = now_ms.saturating_sub(w.last_heartbeat_unix_ms) > lease_ms;
+                if ctrl_closed || lease_expired {
+                    let is_participant = if run_dispatched {
+                        dispatched.contains(id)
+                    } else {
+                        w.control_tx.is_some() || planner.is_active_worker(id)
+                    };
+                    if is_participant {
+                        active_candidates.push(id.clone());
+                    } else {
+                        non_dispatched.push(id.clone());
+                    }
+                }
+            }
+            (active_candidates, non_dispatched)
+        };
+
+        if !non_dispatched_expired.is_empty() {
+            let mut workers = self.workers.write().await;
+            let mut merger = self.merger.lock().await;
+            let mut leasers = self.unique_leasers.lock().await;
+            let mut planner = self.planner.lock().await;
+            let dispatched = self.dispatched_workers.read().await;
+            let dispatched_now = self.run_dispatched.load(Ordering::SeqCst);
+            for id in &non_dispatched_expired {
+                let still_non_dispatched = workers.get(id).is_some_and(|w| {
+                    if dispatched_now {
+                        !dispatched.contains(id)
+                    } else {
+                        w.control_tx.is_none() && !planner.is_active_worker(id)
+                    }
+                });
+                if still_non_dispatched {
+                    workers.remove(id);
+                    planner.remove_prerun_worker(id);
+                    merger.remove_worker(id);
+                    for leaser in leasers.values_mut() {
+                        leaser.expire_worker_leases(id, "expired non-dispatched worker pruned");
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut dropped_ids: Vec<String> = {
+            let merger = self.merger.lock().await;
+            candidates
+                .into_iter()
+                .filter(|id| !merger.is_worker_finished(id))
+                .collect()
+        };
+        dropped_ids.sort();
+
+        let mut actions = Vec::with_capacity(dropped_ids.len());
+        for worker_id in dropped_ids {
+            let action = self.handle_worker_drop(&worker_id).await;
+            actions.push((worker_id, action));
+        }
+        actions
+    }
+
+    /// Prune workers whose `control_tx` is already closed or whose `3x` heartbeat lease has
+    /// expired prior to `StartRun`, removing them from `workers`, `planner`, `merger`, and
+    /// `unique_leasers` **without** triggering `OnWorkerDrop::Abort` or `broadcast_stop`.
+    pub async fn prune_prerun_dropped_workers(&self) -> Vec<String> {
+        let now_ms = unix_ms_now();
+        let hb_ms = u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(5_000);
+        let lease_ms = hb_ms.saturating_mul(3).max(1);
+
+        let mut candidates: Vec<String> = {
+            let workers = self.workers.read().await;
+            workers
+                .iter()
+                .filter_map(|(id, w)| {
+                    let ctrl_closed = w.control_tx.as_ref().is_some_and(mpsc::Sender::is_closed);
+                    let lease_expired = now_ms.saturating_sub(w.last_heartbeat_unix_ms) > lease_ms;
+                    (ctrl_closed || lease_expired).then(|| id.clone())
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort();
+
+        let mut pruned = Vec::new();
+        {
+            let mut workers = self.workers.write().await;
+            let mut planner = self.planner.lock().await;
+            let verify_ms = unix_ms_now();
+            for id in candidates {
+                let still_dropped = workers.get(&id).is_some_and(|w| {
+                    let ctrl_closed = w.control_tx.as_ref().is_some_and(mpsc::Sender::is_closed);
+                    let lease_expired =
+                        verify_ms.saturating_sub(w.last_heartbeat_unix_ms) > lease_ms;
+                    ctrl_closed || lease_expired
+                });
+                if still_dropped {
+                    workers.remove(&id);
+                    planner.remove_prerun_worker(&id);
+                    pruned.push(id);
+                }
+            }
+        }
+        if !pruned.is_empty() {
+            {
+                let mut merger = self.merger.lock().await;
+                for id in &pruned {
+                    merger.remove_worker(id);
+                }
+            }
+            {
+                let mut leasers = self.unique_leasers.lock().await;
+                for leaser in leasers.values_mut() {
+                    for id in &pruned {
+                        leaser.expire_worker_leases(id, "pre-run worker pruned");
+                    }
+                }
+            }
+        }
+        pruned
     }
 
     /// Broadcast a `StopCommand` to all connected workers over `ControlStream`.
@@ -700,6 +901,16 @@ impl ClusterService for CoordinatorService {
 
         let bound = self.state.bound_spec_features.read().await;
         let mut workers = self.state.workers.write().await;
+        if self.state.run_dispatched.load(Ordering::SeqCst) {
+            return Ok(Response::new(RegisterWorkerResponse {
+                accepted: false,
+                reason: "run already started".to_string(),
+                run_id: self.state.run_id.clone(),
+                heartbeat_interval_ms: hb_ms,
+                lease_timeout_ms: lease_ms,
+                server_time_unix_ms: unix_ms_now(),
+            }));
+        }
         if let Some(required) = bound.as_ref() {
             for &(feature, capability) in required {
                 if !features.supports(feature) {
@@ -721,6 +932,9 @@ impl ClusterService for CoordinatorService {
         workers
             .entry(req.worker_id.clone())
             .and_modify(|w| {
+                if w.control_tx.as_ref().is_some_and(mpsc::Sender::is_closed) {
+                    w.control_tx = None;
+                }
                 w.last_heartbeat_unix_ms = unix_ms_now();
                 w.features = features;
             })
@@ -733,12 +947,6 @@ impl ClusterService for CoordinatorService {
             });
         drop(workers);
         drop(bound);
-
-        self.state
-            .planner
-            .lock()
-            .await
-            .register_worker(req.worker_id);
 
         Ok(Response::new(RegisterWorkerResponse {
             accepted: true,
@@ -792,8 +1000,13 @@ impl ClusterService for CoordinatorService {
         }
 
         let (tx, rx) = mpsc::channel(32);
+        let worker_id = req.worker_id.clone();
         let bound = self.state.bound_spec_features.read().await;
         let mut workers = self.state.workers.write().await;
+        let mut planner = self.state.planner.lock().await;
+        if self.state.run_dispatched.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("run already started"));
+        }
         if let Some(required) = bound.as_ref().filter(|req| !req.is_empty()) {
             let Some(entry) = workers.get_mut(&req.worker_id) else {
                 return Err(Status::failed_precondition(format!(
@@ -810,6 +1023,7 @@ impl ClusterService for CoordinatorService {
                 }
             }
             entry.control_tx = Some(tx.clone());
+            entry.last_heartbeat_unix_ms = unix_ms_now();
         } else {
             let entry = workers
                 .entry(req.worker_id)
@@ -821,7 +1035,10 @@ impl ClusterService for CoordinatorService {
                     features: CompiledFeatures::default(),
                 });
             entry.control_tx = Some(tx.clone());
+            entry.last_heartbeat_unix_ms = unix_ms_now();
         }
+        planner.register_worker(worker_id);
+        drop(planner);
         drop(workers);
         drop(bound);
 

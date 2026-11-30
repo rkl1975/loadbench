@@ -53,9 +53,9 @@ use tonic::{Request as TonicRequest, Response as TonicResponse, Status as TonicS
 #[cfg(feature = "protocols")]
 use tower_service::Service;
 
-#[cfg(any(feature = "protocols", feature = "http3"))]
+#[cfg(any(feature = "protocols", feature = "http3", feature = "mcp"))]
 use rustls::pki_types::pem::PemObject;
-#[cfg(any(feature = "protocols", feature = "http3"))]
+#[cfg(any(feature = "protocols", feature = "http3", feature = "mcp"))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 #[cfg(feature = "http3")]
@@ -322,7 +322,34 @@ pub async fn spawn_mock_http_router<F>(
 where
     F: Fn(&CapturedHttpRequest) -> MockHttpReply + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0")
+    spawn_mock_http_router_on("127.0.0.1:0", handler).await
+}
+
+pub async fn spawn_mock_http_router_ipv6<F>(
+    handler: F,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<CapturedHttpRequest>>>,
+    JoinHandle<()>,
+)
+where
+    F: Fn(&CapturedHttpRequest) -> MockHttpReply + Send + Sync + 'static,
+{
+    spawn_mock_http_router_on("[::1]:0", handler).await
+}
+
+async fn spawn_mock_http_router_on<F>(
+    bind_addr: &str,
+    handler: F,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<CapturedHttpRequest>>>,
+    JoinHandle<()>,
+)
+where
+    F: Fn(&CapturedHttpRequest) -> MockHttpReply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind(bind_addr)
         .await
         .expect("bind mock http listener");
     let addr = listener.local_addr().expect("mock http local_addr");
@@ -379,10 +406,18 @@ pub async fn try_send_raw_http_request(
     body: &[u8],
 ) -> std::io::Result<(u16, BTreeMap<String, String>, String)> {
     let mut stream = TcpStream::connect(addr).await?;
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    let has_custom_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut req = if has_custom_host {
+        format!(
+            "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    };
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -431,14 +466,14 @@ pub async fn send_raw_http_request(
 // TLS / PKI Test Helpers (rcgen + rustls)
 // ============================================================================
 
-#[cfg(any(feature = "protocols", feature = "http3"))]
+#[cfg(any(feature = "protocols", feature = "http3", feature = "mcp"))]
 pub struct TestPki {
     pub ca_pem: String,
     pub leaf_cert_pem: String,
     pub leaf_key_pem: String,
 }
 
-#[cfg(any(feature = "protocols", feature = "http3"))]
+#[cfg(any(feature = "protocols", feature = "http3", feature = "mcp"))]
 pub fn generate_loopback_pki() -> TestPki {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut ca_params = rcgen::CertificateParams::default();
@@ -464,7 +499,7 @@ pub fn generate_loopback_pki() -> TestPki {
     }
 }
 
-#[cfg(any(feature = "protocols", feature = "http3"))]
+#[cfg(any(feature = "protocols", feature = "http3", feature = "mcp"))]
 pub fn parse_rustls_cert_and_key(
     cert_pem: &str,
     key_pem: &str,
@@ -1194,10 +1229,10 @@ pub async fn spawn_mock_telemetry_collector(
     (addr, received, stop_tx, handle)
 }
 
-#[cfg(feature = "telemetry")]
-struct TokioHyperIo<T>(T);
+#[cfg(any(feature = "telemetry", feature = "mcp"))]
+pub struct TokioHyperIo<T>(pub T);
 
-#[cfg(feature = "telemetry")]
+#[cfg(any(feature = "telemetry", feature = "mcp"))]
 impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TokioHyperIo<T> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -1219,7 +1254,7 @@ impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TokioHyperIo<T> {
     }
 }
 
-#[cfg(feature = "telemetry")]
+#[cfg(any(feature = "telemetry", feature = "mcp"))]
 impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for TokioHyperIo<T> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -1695,6 +1730,15 @@ impl ClusterProc {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     pub async fn wait_for_exit(&mut self, timeout: Duration) -> CliOutput {

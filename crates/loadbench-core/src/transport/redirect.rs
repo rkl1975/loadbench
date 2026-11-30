@@ -250,4 +250,53 @@ mod tests {
         redir_server.abort();
         target_server.abort();
     }
+
+    #[tokio::test]
+    async fn redirect_blocks_nat64_metadata_target() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://[64:ff9b::169.254.169.254]/latest\r\nContent-Length: 0\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dns = Arc::new(DnsResolver::with_static_records(
+            DnsMode::Cache,
+            HashMap::new(),
+        ));
+        let shutdown = ShutdownController::new();
+        let pool = TransportPool::new(TransportConfig::default(), dns, shutdown).unwrap();
+
+        let policy = SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+
+        let req = TransportRequest {
+            method: Method::GET,
+            uri: format!("http://127.0.0.1:{}/start", addr.port())
+                .parse::<Uri>()
+                .unwrap(),
+            headers: HeaderMap::new(),
+            body: RequestBody::Empty,
+        };
+
+        let err = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransportError::Ssrf(SsrfError::BlockedIp {
+                reason: SsrfBlockReason::MetadataLinkLocal,
+                ..
+            })
+        ));
+
+        server.abort();
+    }
 }

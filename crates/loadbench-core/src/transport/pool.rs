@@ -580,10 +580,10 @@ impl TransportPool {
             .to_owned();
         let port = req.uri.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
 
+        let dial_host = host.trim_start_matches('[').trim_end_matches(']');
         if let Some(policy) = ssrf_policy {
             policy.validate_host(&host)?;
-            let stripped = host.trim_start_matches('[').trim_end_matches(']');
-            if let Ok(ip) = stripped.parse::<IpAddr>() {
+            if let Ok(ip) = dial_host.parse::<IpAddr>() {
                 policy.validate_ip(ip, port)?;
             }
         }
@@ -651,7 +651,7 @@ impl TransportPool {
 
         // Cold handshake: DNS -> TCP -> TLS -> hyper::client::conn handshake.
         let (mut sender, handshake) = self
-            .dial_cold(&host, port, use_tls, vu_id, ssrf_policy)
+            .dial_cold(dial_host, port, use_tls, vu_id, ssrf_policy)
             .await?;
         let protocol = sender.protocol();
 
@@ -778,9 +778,10 @@ impl TransportPool {
         vu_id: u64,
         ssrf_policy: Option<&SsrfPolicy>,
     ) -> Result<(ConnSender, HandshakeTimings), TransportError> {
-        let resolved = self.dns.resolve(host, vu_id).await?;
+        let dial_host = host.trim_start_matches('[').trim_end_matches(']');
+        let resolved = self.dns.resolve(dial_host, vu_id).await?;
         let remote_addr = match ssrf_policy {
-            Some(policy) => policy.validate_target(host, port, resolved.ip)?,
+            Some(policy) => policy.validate_target(dial_host, port, resolved.ip)?,
             None => SocketAddr::new(resolved.ip, port),
         };
 
@@ -806,11 +807,12 @@ impl TransportPool {
         }
 
         let tls_start = Instant::now();
-        let server_name =
-            ServerName::try_from(host.to_owned()).map_err(|e| TransportError::TlsHandshake {
+        let server_name = ServerName::try_from(dial_host.to_owned()).map_err(|e| {
+            TransportError::TlsHandshake {
                 host: host.to_owned(),
                 reason: e.to_string(),
-            })?;
+            }
+        })?;
         let connector = TlsConnector::from(Arc::clone(&self.tls_config));
         let tls_timeout = self.config.timeouts.tls;
         let tls_stream =

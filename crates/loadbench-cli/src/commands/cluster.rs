@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use loadbench_cluster::coordinator::OnWorkerDrop;
+use loadbench_cluster::coordinator::{OnWorkerDrop, WorkerDropAction};
 #[cfg(feature = "protocols")]
 use loadbench_cluster::data_sync::ProtoBundleData;
 use loadbench_cluster::data_sync::{
@@ -96,7 +96,7 @@ pub struct CoordinatorArgs {
     #[arg(long, default_value_t = 1)]
     pub min_workers: usize,
     /// Total gRPC/WS connections to shard across workers
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub connections: Option<u64>,
     /// Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
     #[arg(long, value_name = "PATH")]
@@ -179,7 +179,19 @@ fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
         ClusterError::DataSync(ds) if ds.exit_code() == 3 => ExitCode::from(3),
         #[cfg(feature = "telemetry")]
         ClusterError::Telemetry(_) => ExitCode::from(3),
-        ClusterError::Runner(loadbench_core::engine::RunnerError::Config(_)) => ExitCode::from(3),
+        ClusterError::Runner(
+            loadbench_core::engine::RunnerError::Config(_)
+            | loadbench_core::engine::RunnerError::Feeder(_),
+        ) => ExitCode::from(3),
+        #[cfg(feature = "scripting")]
+        ClusterError::Runner(loadbench_core::engine::RunnerError::Scripting(_)) => {
+            ExitCode::from(3)
+        }
+        #[cfg(any(feature = "protocols", feature = "http3"))]
+        ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(
+            loadbench_core::protocols::ProtocolError::Proto(_)
+            | loadbench_core::protocols::ProtocolError::Io(_),
+        )) => ExitCode::from(3),
         _ => ExitCode::from(4),
     }
 }
@@ -265,6 +277,11 @@ fn derive_cluster_workload(
 
 /// Execute `loadbench coordinator`.
 pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
+    if args.connections == Some(0) {
+        eprintln!("error: --connections must be at least 1");
+        return ExitCode::from(3);
+    }
+
     let hb_interval = match parse_duration(&args.heartbeat_interval, "$.heartbeat_interval") {
         Ok(d) => d,
         Err(err) => {
@@ -382,6 +399,25 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             eprintln!("error: {msg}");
             return ExitCode::from(3);
         }
+        #[cfg(feature = "scripting")]
+        {
+            let redactor = Redactor::new();
+            redactor.add_env_secrets(std::env::vars());
+            for secret in &validated.resolved_secrets {
+                redactor.add_global_secret(secret);
+            }
+            if let Err(err) = loadbench_core::engine::validate_spec_rhai_hooks(&spec, &redactor) {
+                match err {
+                    loadbench_core::engine::RunnerError::Config(cfg_err) => {
+                        print_config_error(spec_path, &cfg_err);
+                    }
+                    other => {
+                        eprintln!("error: {}", redactor.scrub_str(&other.to_string()));
+                    }
+                }
+                return ExitCode::from(3);
+            }
+        }
         Some((spec, validated.resolved_secrets))
     } else {
         None
@@ -437,19 +473,60 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         println!("coordinator listening on {bound_addr}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let _ = tokio::signal::ctrl_c().await;
-        let _ = shutdown_tx.send(true);
-        match handle.await {
-            Ok(Ok(())) => ExitCode::SUCCESS,
-            Ok(Err(err)) => {
+        match shutdown_coordinator_server_checked(shutdown_tx, handle).await {
+            None | Some(Ok(Ok(()))) => ExitCode::SUCCESS,
+            Some(Ok(Err(err))) => {
                 eprintln!("error: coordinator exited with error: {err}");
                 ExitCode::from(4)
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 eprintln!("error: coordinator task panicked: {err}");
                 ExitCode::from(4)
             }
         }
     })
+}
+
+async fn shutdown_coordinator_server_checked(
+    shutdown_tx: watch::Sender<bool>,
+    mut server_handle: tokio::task::JoinHandle<Result<(), ClusterError>>,
+) -> Option<Result<Result<(), ClusterError>, tokio::task::JoinError>> {
+    let _ = shutdown_tx.send(true);
+    match tokio::time::timeout(Duration::from_secs(1), &mut server_handle).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            server_handle.abort();
+            let _ = server_handle.await;
+            None
+        }
+    }
+}
+
+async fn shutdown_coordinator_server(
+    shutdown_tx: watch::Sender<bool>,
+    server_handle: tokio::task::JoinHandle<Result<(), ClusterError>>,
+) {
+    let _ = shutdown_coordinator_server_checked(shutdown_tx, server_handle).await;
+}
+
+async fn wait_for_pruned_min_workers(
+    state: &CoordinatorState,
+    min_workers: usize,
+    run_id: &str,
+) -> bool {
+    loop {
+        let _ = state.prune_prerun_dropped_workers().await;
+        if state.connected_control_count().await >= min_workers {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = state.broadcast_stop(run_id, "operator ctrl-c").await;
+                return false;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -640,8 +717,7 @@ async fn execute_coordinator_with_spec(
             Ok(h) => Some(h),
             Err(err) => {
                 eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-                let _ = shutdown_tx.send(true);
-                let _ = server_handle.await;
+                shutdown_coordinator_server(shutdown_tx, server_handle).await;
                 return exit_code_for_cluster_error(&err);
             }
         }
@@ -650,23 +726,13 @@ async fn execute_coordinator_with_spec(
     };
 
     let min_workers = args.min_workers.max(1);
-    loop {
-        if state.connected_control_count().await >= min_workers {
-            break;
+    if !wait_for_pruned_min_workers(&state, min_workers, &run_id).await {
+        #[cfg(feature = "telemetry")]
+        if let Some(h) = telemetry_handle {
+            h.finish(&state, timeouts.graceful_stop).await;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-            _ = tokio::signal::ctrl_c() => {
-                let _ = state.broadcast_stop(&run_id, "operator ctrl-c").await;
-                #[cfg(feature = "telemetry")]
-                if let Some(h) = telemetry_handle {
-                    h.finish(&state, timeouts.graceful_stop).await;
-                }
-                let _ = shutdown_tx.send(true);
-                let _ = server_handle.await;
-                return ExitCode::from(130);
-            }
-        }
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
+        return ExitCode::from(130);
     }
 
     if let Err(err) = state.check_and_bind_feature_parity(&spec).await {
@@ -676,8 +742,7 @@ async fn execute_coordinator_with_spec(
         if let Some(h) = telemetry_handle {
             h.finish(&state, timeouts.graceful_stop).await;
         }
-        let _ = shutdown_tx.send(true);
-        let _ = server_handle.await;
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
         return exit_code_for_cluster_error(&err);
     }
 
@@ -691,8 +756,7 @@ async fn execute_coordinator_with_spec(
             if let Some(h) = telemetry_handle {
                 h.finish(&state, timeouts.graceful_stop).await;
             }
-            let _ = shutdown_tx.send(true);
-            let _ = server_handle.await;
+            shutdown_coordinator_server(shutdown_tx, server_handle).await;
             return ExitCode::from(4);
         }
     };
@@ -718,8 +782,7 @@ async fn execute_coordinator_with_spec(
                 if let Some(h) = telemetry_handle {
                     h.finish(&state, timeouts.graceful_stop).await;
                 }
-                let _ = shutdown_tx.send(true);
-                let _ = server_handle.await;
+                shutdown_coordinator_server(shutdown_tx, server_handle).await;
                 return ExitCode::from(4);
             }
         }
@@ -748,14 +811,25 @@ async fn execute_coordinator_with_spec(
                 if let Some(h) = telemetry_handle {
                     h.finish(&state, timeouts.graceful_stop).await;
                 }
-                let _ = shutdown_tx.send(true);
-                let _ = server_handle.await;
+                shutdown_coordinator_server(shutdown_tx, server_handle).await;
                 return ExitCode::from(4);
             }
         }
     } else {
         None
     };
+
+    if !wait_for_pruned_min_workers(&state, min_workers, &run_id).await {
+        if let Some(auth) = auth_handle {
+            auth.stop().await;
+        }
+        #[cfg(feature = "telemetry")]
+        if let Some(h) = telemetry_handle {
+            h.finish(&state, timeouts.graceful_stop).await;
+        }
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
+        return ExitCode::from(130);
+    }
 
     if let Err(err) = state.check_worker_feature_parity(&spec).await {
         eprintln!("error: {err}");
@@ -770,9 +844,39 @@ async fn execute_coordinator_with_spec(
         if let Some(h) = telemetry_handle {
             h.finish(&state, timeouts.graceful_stop).await;
         }
-        let _ = shutdown_tx.send(true);
-        let _ = server_handle.await;
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
         return exit_code_for_cluster_error(&err);
+    }
+
+    let _ = state.prune_prerun_dropped_workers().await;
+    if state.connected_control_count().await < min_workers {
+        if !wait_for_pruned_min_workers(&state, min_workers, &run_id).await {
+            if let Some(auth) = auth_handle {
+                auth.stop().await;
+            }
+            #[cfg(feature = "telemetry")]
+            if let Some(h) = telemetry_handle {
+                h.finish(&state, timeouts.graceful_stop).await;
+            }
+            shutdown_coordinator_server(shutdown_tx, server_handle).await;
+            return ExitCode::from(130);
+        }
+        if let Err(err) = state.check_worker_feature_parity(&spec).await {
+            eprintln!("error: {err}");
+            if let Some(auth) = auth_handle {
+                auth.stop().await;
+            }
+            let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
+            state
+                .wait_for_control_drain(Duration::from_millis(250))
+                .await;
+            #[cfg(feature = "telemetry")]
+            if let Some(h) = telemetry_handle {
+                h.finish(&state, timeouts.graceful_stop).await;
+            }
+            shutdown_coordinator_server(shutdown_tx, server_handle).await;
+            return exit_code_for_cluster_error(&err);
+        }
     }
 
     let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
@@ -802,14 +906,38 @@ async fn execute_coordinator_with_spec(
 
     let mut ctrl_c_aborted = false;
     loop {
+        let dropped = state.reap_dropped_workers().await;
+        for (worker_id, action) in dropped {
+            match action {
+                WorkerDropAction::Abort { reason } => {
+                    eprintln!("error: {reason}");
+                }
+                WorkerDropAction::Continue { remaining_workers } => {
+                    eprintln!(
+                        "warning: worker '{worker_id}' dropped; continuing with {remaining_workers} remaining worker(s)"
+                    );
+                }
+                WorkerDropAction::Rebalance { updated_slices } => {
+                    eprintln!(
+                        "warning: worker '{worker_id}' dropped; rebalanced workload across {} remaining worker(s)",
+                        updated_slices.len()
+                    );
+                }
+            }
+        }
         if state.all_workers_finished().await || state.is_stopped() {
+            break;
+        }
+        if state.worker_count().await == 0 {
+            eprintln!("error: all active workers dropped before run completion");
+            let _ = state.broadcast_stop(&run_id, "all workers dropped").await;
             break;
         }
         if tokio::time::Instant::now() >= deadline {
             break;
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             _ = tokio::signal::ctrl_c() => {
                 ctrl_c_aborted = true;
                 let _ = state.broadcast_stop(&run_id, "operator ctrl-c").await;
@@ -835,12 +963,13 @@ async fn execute_coordinator_with_spec(
     }
 
     let aborted_by_breaker = !ctrl_c_aborted && state.is_stopped();
-    let _ = state.broadcast_stop(&run_id, "run completed").await;
+    if !state.is_stopped() {
+        let _ = state.broadcast_stop(&run_id, "run completed").await;
+    }
     state
         .wait_for_control_drain(Duration::from_millis(500))
         .await;
-    let _ = shutdown_tx.send(true);
-    let _ = server_handle.await;
+    shutdown_coordinator_server(shutdown_tx, server_handle).await;
 
     coordinator_exit_code(ctrl_c_aborted, aborted_by_breaker)
 }

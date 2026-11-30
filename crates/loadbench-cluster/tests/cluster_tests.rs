@@ -3774,3 +3774,1025 @@ scenarios:
     let _ = coord_tx.send(true);
     let _ = coord_handle.await;
 }
+
+#[tokio::test]
+async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_connection_worker() {
+    use loadbench_cluster::coordinator::{OnWorkerDrop, WorkerDropAction};
+
+    loadbench_core::transport::install_rustls_ring_provider();
+
+    let dir = temp_certs_dir("rebalance_conns");
+    let worker_names = vec!["w-1".to_string(), "w-2".to_string(), "w-3".to_string()];
+    let written = write_cluster_certs(
+        &dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &worker_names,
+    )
+    .expect("write_cluster_certs");
+
+    let ca_pem = std::fs::read(&written.ca_cert).unwrap();
+    let coord_cert = std::fs::read(&written.coordinator_cert).unwrap();
+    let coord_key = std::fs::read(&written.coordinator_key).unwrap();
+
+    let state = Arc::new(CoordinatorState::with_options(
+        "run-rebal-conn-1",
+        Duration::from_millis(100),
+        None,
+        OnWorkerDrop::Rebalance,
+        None,
+    ));
+    let (coord_shutdown_tx, coord_shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        Some(CoordinatorTlsConfig {
+            ca_cert_pem: ca_pem.clone(),
+            server_cert_pem: coord_cert,
+            server_key_pem: coord_key,
+        }),
+        coord_shutdown_rx,
+    )
+    .await
+    .expect("spawn coordinator");
+
+    let endpoint = format!("https://localhost:{}", addr.port());
+    let mut worker_states = Vec::new();
+    let mut worker_handles = Vec::new();
+    for (idx, name) in worker_names.iter().enumerate() {
+        let w_cert = std::fs::read(&written.worker_certs[idx].1).unwrap();
+        let w_key = std::fs::read(&written.worker_certs[idx].2).unwrap();
+        let sec = EndpointSecurityConfig {
+            endpoint: endpoint.clone(),
+            token: None,
+            allow_insecure_http: false,
+            ca_cert_pem: Some(ca_pem.clone()),
+            client_cert_pem: Some(w_cert),
+            client_key_pem: Some(w_key),
+            ca_pin_sha256: None,
+        };
+        let rt_state = Arc::new(WorkerRuntimeState::new(name.clone()));
+        let (_tx, rx) = watch::channel(false);
+        let rt_clone = Arc::clone(&rt_state);
+        let w_name = name.clone();
+        let handle = tokio::spawn(async move {
+            run_worker_session(&sec, w_name, WorkerPolicyCeiling::default(), rt_clone, rx).await
+        });
+        worker_states.push(rt_state);
+        worker_handles.push(handle);
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.connected_control_count().await < 3 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Start with 2 connections across 3 workers -> w-1: (rate=20, conns=1), w-2: (rate=20, conns=1), w-3: (rate=0, conns=0).
+    let delivered = state
+        .broadcast_start_run(StartRunCommand {
+            run_id: "run-rebal-conn-1".to_string(),
+            target_url: "https://api.example.com".to_string(),
+            rate_per_sec: 40,
+            vus: 6,
+            max_in_flight: 10,
+            max_rps: 40,
+            duration_ms: 5_000,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: Some(2),
+        })
+        .await;
+    assert_eq!(delivered, 3);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker_states[0]
+            .effective_rate_per_sec
+            .load(Ordering::SeqCst)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        worker_states[0]
+            .effective_connections
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        worker_states[1]
+            .effective_connections
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        worker_states[2]
+            .effective_connections
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        worker_states[2]
+            .effective_rate_per_sec
+            .load(Ordering::SeqCst),
+        0
+    );
+
+    // Drop connection-holding worker w-1 mid-run -> Rebalance redistributes connections=2 across w-2 and w-3!
+    let action = state.handle_worker_drop("w-1").await;
+    match action {
+        WorkerDropAction::Rebalance { updated_slices } => {
+            assert_eq!(updated_slices.len(), 2);
+            assert_eq!(updated_slices[0].worker_id, "w-2");
+            assert_eq!(updated_slices[0].connections, Some(1));
+            assert_eq!(updated_slices[0].rate_per_sec, 20);
+            assert_eq!(updated_slices[1].worker_id, "w-3");
+            assert_eq!(updated_slices[1].connections, Some(1));
+            assert_eq!(updated_slices[1].rate_per_sec, 20);
+        }
+        other => panic!("expected Rebalance action, got {other:?}"),
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker_states[2]
+            .effective_rate_per_sec
+            .load(Ordering::SeqCst)
+            != 20
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        worker_states[1]
+            .effective_rate_per_sec
+            .load(Ordering::SeqCst),
+        20
+    );
+    assert_eq!(
+        worker_states[2]
+            .effective_rate_per_sec
+            .load(Ordering::SeqCst),
+        20
+    );
+
+    let _ = state.broadcast_stop("run-rebal-conn-1", "test done").await;
+    for h in worker_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    let _ = coord_shutdown_tx.send(true);
+    let _ = coord_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn reap_dropped_workers_handles_lease_expiry_closed_stream_and_ignores_finished() {
+    use loadbench_cluster::coordinator::{OnWorkerDrop, WorkerDropAction};
+    use loadbench_cluster::pb::{
+        CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, MetricsDeltaMsg,
+        RegisterWorkerRequest,
+    };
+
+    let state = Arc::new(CoordinatorState::with_options(
+        "run-reap-unit",
+        Duration::from_millis(50),
+        None,
+        OnWorkerDrop::Continue,
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut c1, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c2, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c3, _) = connect_coordinator_client(&sec).await.unwrap();
+
+    for (client, id) in [
+        (&mut c1, "w-finished"),
+        (&mut c2, "w-closed"),
+        (&mut c3, "w-stale"),
+    ] {
+        client
+            .register_worker(RegisterWorkerRequest {
+                worker_id: id.to_string(),
+                join_token: String::new(),
+                max_rps_cap: 0,
+                max_in_flight_cap: 0,
+                client_time_unix_ms: 1,
+                features: Some(PbCompiledFeatures::default()),
+            })
+            .await
+            .unwrap();
+    }
+
+    let s1 = c1
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-finished".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let s2 = c2
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-closed".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let _s3 = c3
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-stale".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    // w-finished reports is_final = true, then drops its control stream.
+    let final_msg = MetricsDeltaMsg {
+        worker_id: "w-finished".to_string(),
+        run_id: "run-reap-unit".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 100,
+        http_reqs: 5,
+        http_req_failed: 0,
+        policy_throttled_total: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        hdr_histogram_v2_deflate: Vec::new(),
+        series_deltas: Vec::new(),
+        active_vus: 0,
+        in_flight_requests: 0,
+        retries_total: 0,
+        histogram_overflow_total: 0,
+        interrupted_iterations_total: 0,
+        is_final: true,
+    };
+    c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
+        .await
+        .unwrap();
+    drop(s1);
+    drop(c1);
+
+    // w-closed drops its control stream BEFORE finishing (no is_final).
+    drop(s2);
+    drop(c2);
+
+    // Wait > 3 * 50ms = 150ms so w-stale expires its heartbeat lease even with _s3 open.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    let reaped = state.reap_dropped_workers().await;
+    let reaped_ids: Vec<&str> = reaped.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(
+        reaped_ids.contains(&"w-closed"),
+        "expected w-closed to be reaped: {reaped:?}"
+    );
+    assert!(
+        reaped_ids.contains(&"w-stale"),
+        "expected w-stale to be reaped on 3x lease expiry: {reaped:?}"
+    );
+    assert!(
+        !reaped_ids.contains(&"w-finished"),
+        "finished worker must NOT be reaped: {reaped:?}"
+    );
+    assert!(
+        reaped
+            .iter()
+            .all(|(_, a)| matches!(a, WorkerDropAction::Continue { .. }))
+    );
+    assert!(state.all_workers_finished().await);
+
+    let _ = shutdown_tx.send(true);
+    let _ = coord_handle.await;
+}
+
+#[tokio::test]
+async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() {
+    use loadbench_cluster::coordinator::OnWorkerDrop;
+    use loadbench_cluster::pb::{
+        CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, HeartbeatRequest,
+        RegisterWorkerRequest, control_command,
+    };
+
+    let state = Arc::new(CoordinatorState::with_options(
+        "run-prerun-prune",
+        Duration::from_millis(50),
+        None,
+        OnWorkerDrop::Abort,
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut c_closed, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c_stale, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c_live_1, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c_live_2, _) = connect_coordinator_client(&sec).await.unwrap();
+
+    for (client, id) in [
+        (&mut c_closed, "w1-closed"),
+        (&mut c_stale, "w2-stale"),
+        (&mut c_live_1, "w3-live"),
+        (&mut c_live_2, "w4-live"),
+    ] {
+        client
+            .register_worker(RegisterWorkerRequest {
+                worker_id: id.to_string(),
+                join_token: String::new(),
+                max_rps_cap: 0,
+                max_in_flight_cap: 0,
+                client_time_unix_ms: 1,
+                features: Some(PbCompiledFeatures::default()),
+            })
+            .await
+            .unwrap();
+    }
+
+    let s_closed = c_closed
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w1-closed".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let _s_stale = c_stale
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w2-stale".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut s_live_1 = c_live_1
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w3-live".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut s_live_2 = c_live_2
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w4-live".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Drop w1-closed control stream pre-run.
+    drop(s_closed);
+    drop(c_closed);
+
+    // Keep w3-live and w4-live fresh with heartbeats across > 3x 50ms = 150ms so only w2-stale expires.
+    for seq in 1..=5u64 {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        for (client, id) in [(&mut c_live_1, "w3-live"), (&mut c_live_2, "w4-live")] {
+            client
+                .heartbeat(HeartbeatRequest {
+                    worker_id: id.to_string(),
+                    run_id: "run-prerun-prune".to_string(),
+                    seq,
+                    active_vus: 0,
+                    sent_requests: 0,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    let pruned = state.prune_prerun_dropped_workers().await;
+    assert_eq!(
+        pruned,
+        vec!["w1-closed".to_string(), "w2-stale".to_string()]
+    );
+    assert!(
+        !state.is_stopped(),
+        "pre-run pruning must NOT trigger OnWorkerDrop::Abort"
+    );
+    assert_eq!(state.worker_count().await, 2);
+    assert_eq!(state.connected_control_count().await, 2);
+
+    // Broadcast StartRun: only the 2 live workers should receive sharded 50%/50% slices.
+    let (delivered, _sched) = state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: "run-prerun-prune".to_string(),
+            target_url: "https://api.example.com".to_string(),
+            rate_per_sec: 100,
+            vus: 4,
+            max_in_flight: 10,
+            max_rps: 100,
+            duration_ms: 1_000,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: Some(2),
+        })
+        .await;
+    assert_eq!(delivered, 2);
+
+    for stream in [&mut s_live_1, &mut s_live_2] {
+        let cmd = tokio::time::timeout(Duration::from_secs(1), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match cmd.payload {
+            Some(control_command::Payload::StartRun(start)) => {
+                assert_eq!(start.rate_per_sec, 50);
+                assert_eq!(start.vus, 2);
+                assert_eq!(start.connections, Some(1));
+            }
+            other => panic!("expected StartRun payload, got {other:?}"),
+        }
+    }
+
+    assert!(
+        state.reap_dropped_workers().await.is_empty(),
+        "no stale workers should remain for post-start reaper"
+    );
+    assert!(!state.is_stopped());
+
+    drop(_s_stale);
+    drop(c_stale);
+    drop(s_live_1);
+    drop(c_live_1);
+    drop(s_live_2);
+    drop(c_live_2);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle)
+        .await
+        .expect("coordinator server shut down cleanly");
+}
+
+#[tokio::test]
+async fn half_registered_worker_without_control_stream_is_pruned_and_never_aborts() {
+    use loadbench_cluster::coordinator::OnWorkerDrop;
+    use loadbench_cluster::pb::{
+        CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, MetricsDeltaMsg,
+        RegisterWorkerRequest, control_command,
+    };
+
+    let state = Arc::new(CoordinatorState::with_options(
+        "run-half-reg",
+        Duration::from_millis(50),
+        None,
+        OnWorkerDrop::Abort,
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+
+    // 1. w-half calls RegisterWorker and disconnects without ever opening ControlStream.
+    let (mut c_half, _) = connect_coordinator_client(&sec).await.unwrap();
+    let reg_half = c_half
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-half".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures::default()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg_half.accepted);
+    drop(c_half);
+
+    // 2. w-live registers and opens ControlStream.
+    let (mut c_live, _) = connect_coordinator_client(&sec).await.unwrap();
+    let reg_live = c_live
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-live".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 2,
+            features: Some(PbCompiledFeatures::default()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg_live.accepted);
+    let mut s_live = c_live
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-live".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(state.connected_control_count().await, 1);
+
+    // 3. StartRun must prune w-half and assign 100% of workload to w-live.
+    let (delivered, _sched) = state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: "run-half-reg".to_string(),
+            target_url: "https://api.example.com".to_string(),
+            rate_per_sec: 100,
+            vus: 4,
+            max_in_flight: 10,
+            max_rps: 100,
+            duration_ms: 1_000,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: Some(2),
+        })
+        .await;
+    assert_eq!(delivered, 1);
+    assert_eq!(state.worker_count().await, 1);
+
+    let cmd = tokio::time::timeout(Duration::from_secs(1), s_live.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match cmd.payload {
+        Some(control_command::Payload::StartRun(start)) => {
+            assert_eq!(start.rate_per_sec, 100);
+            assert_eq!(start.vus, 4);
+            assert_eq!(start.connections, Some(2));
+        }
+        other => panic!("expected StartRun payload, got {other:?}"),
+    }
+
+    // 4. Even a post-StartRun half-registered worker expiring past 3x heartbeat must not trigger Abort.
+    let (mut c_late_half, _) = connect_coordinator_client(&sec).await.unwrap();
+    c_late_half
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-late-half".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 3,
+            features: Some(PbCompiledFeatures::default()),
+        })
+        .await
+        .unwrap();
+    drop(c_late_half);
+
+    // Keep w-live alive past 3x 50ms = 150ms while w-late-half expires.
+    for seq in 1..=5u64 {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        c_live
+            .heartbeat(loadbench_cluster::pb::HeartbeatRequest {
+                worker_id: "w-live".to_string(),
+                run_id: "run-half-reg".to_string(),
+                seq,
+                active_vus: 4,
+                sent_requests: seq * 10,
+            })
+            .await
+            .unwrap();
+    }
+
+    let reaped = state.reap_dropped_workers().await;
+    assert!(
+        reaped.is_empty(),
+        "half-registered workers must not trigger worker-drop actions: {reaped:?}"
+    );
+    assert!(!state.is_stopped());
+
+    // 5. w-live reports is_final = true; all_workers_finished() must be true immediately.
+    let final_msg = MetricsDeltaMsg {
+        worker_id: "w-live".to_string(),
+        run_id: "run-half-reg".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 100,
+        http_reqs: 10,
+        http_req_failed: 0,
+        policy_throttled_total: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        hdr_histogram_v2_deflate: Vec::new(),
+        series_deltas: Vec::new(),
+        active_vus: 0,
+        in_flight_requests: 0,
+        retries_total: 0,
+        histogram_overflow_total: 0,
+        interrupted_iterations_total: 0,
+        is_final: true,
+    };
+    c_live
+        .stream_metrics(tokio_stream::iter(vec![final_msg]))
+        .await
+        .unwrap();
+    assert!(state.all_workers_finished().await);
+
+    drop(s_live);
+    drop(c_live);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle)
+        .await
+        .expect("coordinator server shut down cleanly");
+}
+
+#[tokio::test]
+async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
+    use loadbench_cluster::coordinator::OnWorkerDrop;
+    use loadbench_cluster::pb::{
+        CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, MetricsDeltaMsg,
+        RegisterWorkerRequest, control_command,
+    };
+
+    // Use a 1s heartbeat (3s dead-man lease) so any fallback to lease expiry is caught immediately.
+    let state = Arc::new(CoordinatorState::with_options(
+        "run-post-start-late",
+        Duration::from_secs(1),
+        None,
+        OnWorkerDrop::Abort,
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+
+    let (mut c_live, _) = connect_coordinator_client(&sec).await.unwrap();
+    let reg_live = c_live
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-live".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures::default()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg_live.accepted);
+    let mut s_live = c_live
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-live".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert!(!state.is_run_dispatched());
+    let (delivered, _sched) = state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: "run-post-start-late".to_string(),
+            target_url: "https://api.example.com".to_string(),
+            rate_per_sec: 100,
+            vus: 2,
+            max_in_flight: 4,
+            max_rps: 100,
+            duration_ms: 500,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: None,
+        })
+        .await;
+    assert_eq!(delivered, 1);
+    assert!(state.is_run_dispatched());
+    assert_eq!(state.worker_count().await, 1);
+
+    let cmd = tokio::time::timeout(Duration::from_secs(1), s_live.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        cmd.payload,
+        Some(control_command::Payload::StartRun(_))
+    ));
+
+    // 1. Post-StartRun RegisterWorker (half-registered) must be rejected without modifying state.
+    let (mut c_late_half, _) = connect_coordinator_client(&sec).await.unwrap();
+    let late_half_resp = c_late_half
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-late-half".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 2,
+            features: Some(PbCompiledFeatures::default()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        !late_half_resp.accepted,
+        "late RegisterWorker must be rejected: {late_half_resp:?}"
+    );
+    assert!(
+        late_half_resp.reason.contains("run already started"),
+        "unexpected reason: {}",
+        late_half_resp.reason
+    );
+    drop(c_late_half);
+    assert_eq!(state.worker_count().await, 1);
+
+    // 2. Post-StartRun direct ControlStream + disconnect must be rejected and never trigger Abort.
+    let (mut c_late_ctrl, _) = connect_coordinator_client(&sec).await.unwrap();
+    let ctrl_err = c_late_ctrl
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-late-ctrl".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(ctrl_err.code(), tonic::Code::FailedPrecondition);
+    assert!(ctrl_err.message().contains("run already started"));
+    drop(c_late_ctrl);
+
+    // 3. Late RegisterWorker attempting to overwrite already-dispatched `w-live` must be rejected.
+    let overwrite_resp = c_live
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-live".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 3,
+            features: Some(PbCompiledFeatures::default()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!overwrite_resp.accepted);
+    assert!(overwrite_resp.reason.contains("run already started"));
+
+    // 4. Real late `run_worker_session` must fail fast with RegistrationRejected and never hang.
+    let late_rt = Arc::new(WorkerRuntimeState::new("w2-late"));
+    let (_late_stop_tx, late_stop_rx) = watch::channel(false);
+    let late_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_worker_session(
+            &sec,
+            "w2-late".to_string(),
+            WorkerPolicyCeiling::default(),
+            late_rt,
+            late_stop_rx,
+        ),
+    )
+    .await
+    .expect("late worker session did not hang");
+    assert!(
+        matches!(late_res, Err(ClusterError::RegistrationRejected(ref r)) if r.contains("run already started")),
+        "expected RegistrationRejected, got {late_res:?}"
+    );
+
+    assert!(state.reap_dropped_workers().await.is_empty());
+    assert!(!state.is_stopped());
+
+    // 5. Dispatched worker w-live finishes; all_workers_finished() must be true immediately.
+    let final_msg = MetricsDeltaMsg {
+        worker_id: "w-live".to_string(),
+        run_id: "run-post-start-late".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 100,
+        http_reqs: 10,
+        http_req_failed: 0,
+        policy_throttled_total: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        hdr_histogram_v2_deflate: Vec::new(),
+        series_deltas: Vec::new(),
+        active_vus: 0,
+        in_flight_requests: 0,
+        retries_total: 0,
+        histogram_overflow_total: 0,
+        interrupted_iterations_total: 0,
+        is_final: true,
+    };
+    c_live
+        .stream_metrics(tokio_stream::iter(vec![final_msg]))
+        .await
+        .unwrap();
+    assert!(state.all_workers_finished().await);
+    assert!(state.reap_dropped_workers().await.is_empty());
+    assert!(!state.is_stopped());
+
+    drop(s_live);
+    drop(c_live);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle)
+        .await
+        .expect("coordinator server shut down cleanly");
+}
+
+#[tokio::test]
+async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
+    use loadbench_cluster::coordinator::{OnWorkerDrop, WorkerDropAction};
+    use loadbench_cluster::pb::{
+        CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, MetricsDeltaMsg,
+        RegisterWorkerRequest,
+    };
+
+    let state = Arc::new(CoordinatorState::with_options(
+        "run-drop-continue",
+        Duration::from_secs(1),
+        None,
+        OnWorkerDrop::Continue,
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut c1, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c2, _) = connect_coordinator_client(&sec).await.unwrap();
+    for (c, id) in [(&mut c1, "w1"), (&mut c2, "w2")] {
+        assert!(
+            c.register_worker(RegisterWorkerRequest {
+                worker_id: id.to_string(),
+                join_token: String::new(),
+                max_rps_cap: 0,
+                max_in_flight_cap: 0,
+                client_time_unix_ms: 1,
+                features: Some(PbCompiledFeatures::default()),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+        );
+    }
+    let _s1 = c1
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w1".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let s2 = c2
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w2".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let (delivered, _) = state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: "run-drop-continue".to_string(),
+            target_url: "https://api.example.com".to_string(),
+            rate_per_sec: 100,
+            vus: 2,
+            max_in_flight: 4,
+            max_rps: 100,
+            duration_ms: 500,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml: String::new(),
+            proto_bundle: None,
+            connections: None,
+        })
+        .await;
+    assert_eq!(delivered, 2);
+
+    // w2 drops its ControlStream mid-run; poll briefly for HTTP/2 stream close propagation.
+    drop(s2);
+    drop(c2);
+    let mut reaped = Vec::new();
+    for _ in 0..50 {
+        reaped = state.reap_dropped_workers().await;
+        if !reaped.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        reaped,
+        vec![(
+            "w2".to_string(),
+            WorkerDropAction::Continue {
+                remaining_workers: 1
+            }
+        )]
+    );
+
+    // Once w1 finishes, all_workers_finished() must be true immediately (w2 was dropped).
+    let final_msg = MetricsDeltaMsg {
+        worker_id: "w1".to_string(),
+        run_id: "run-drop-continue".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 100,
+        http_reqs: 5,
+        http_req_failed: 0,
+        policy_throttled_total: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        hdr_histogram_v2_deflate: Vec::new(),
+        series_deltas: Vec::new(),
+        active_vus: 0,
+        in_flight_requests: 0,
+        retries_total: 0,
+        histogram_overflow_total: 0,
+        interrupted_iterations_total: 0,
+        is_final: true,
+    };
+    c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
+        .await
+        .unwrap();
+    assert!(state.all_workers_finished().await);
+
+    drop(_s1);
+    drop(c1);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle)
+        .await
+        .expect("coordinator server shut down cleanly");
+}

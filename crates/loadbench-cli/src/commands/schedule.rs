@@ -548,7 +548,7 @@ async fn evaluate_iteration_outcome(
         if let Some(webhook_url) = &args.webhook {
             let alert = AlertEvent {
                 run_id: report.run_id.clone(),
-                target: spec.target.clone(),
+                target: redactor.scrub_url(&spec.target),
                 timestamp: report.timestamp.clone(),
                 severity: "critical".to_string(),
                 reason: reason.clone(),

@@ -1090,7 +1090,10 @@ impl ScenarioRunner {
             let target_uri: http::Uri = spec.target.parse().map_err(|e| {
                 RunnerError::Config(ConfigError::SemanticValidation {
                     instance_path: "/target".to_string(),
-                    message: format!("invalid gRPC target URI '{}': {e}", spec.target),
+                    message: format!(
+                        "invalid gRPC target URI '{}': {e}",
+                        redactor.scrub_url(&spec.target)
+                    ),
                 })
             })?;
 
@@ -1527,11 +1530,15 @@ impl ScenarioRunner {
             }
         }
 
+        let mut taint_guard = self.runtime.redactor.ephemeral_guard();
         let mut ctx = (**self.runtime.shared_vars.load()).clone();
         let mut feeder_cols = BTreeMap::new();
         for (name, feeder) in &self.runtime.feeders {
             feeder_cols.insert(name.clone(), feeder.headers().len());
             if let FeederOutcome::Row(row) = feeder.next_row(0).await? {
+                for val in row.sensitive_values() {
+                    taint_guard.add_ephemeral_secret(val);
+                }
                 ctx.insert_feeder_row(name, &row.values);
             }
         }
@@ -1544,9 +1551,9 @@ impl ScenarioRunner {
                         if let Ok((_, url)) =
                             st.compiled.render_request(&self.runtime.target_base, &ctx)
                         {
-                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
+                            rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
-                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(
+                            rendered_preview_urls.push(taint_guard.scrub_url(
                                 &join_target_and_path(&self.runtime.target_base, raw_path),
                             ));
                         }
@@ -1554,16 +1561,16 @@ impl ScenarioRunner {
                     CompiledStepKind::Grpc { method, .. } => {
                         let _ = st.compiled.render_grpc_request(&ctx);
                         let preview = join_target_and_path(&self.runtime.target_base, method);
-                        rendered_preview_urls.push(self.runtime.redactor.scrub_url(&preview));
+                        rendered_preview_urls.push(taint_guard.scrub_url(&preview));
                     }
                     CompiledStepKind::Ws { raw_path, .. } => {
                         if let Ok((_, _, _, url)) = st
                             .compiled
                             .render_ws_request(&self.runtime.target_base, &ctx)
                         {
-                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
+                            rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
-                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(
+                            rendered_preview_urls.push(taint_guard.scrub_url(
                                 &join_target_and_path(&self.runtime.target_base, raw_path),
                             ));
                         }
@@ -1573,9 +1580,9 @@ impl ScenarioRunner {
                             .compiled
                             .render_sse_request(&self.runtime.target_base, &ctx)
                         {
-                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
+                            rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
-                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(
+                            rendered_preview_urls.push(taint_guard.scrub_url(
                                 &join_target_and_path(&self.runtime.target_base, raw_path),
                             ));
                         }
@@ -1585,7 +1592,7 @@ impl ScenarioRunner {
         }
 
         Ok(DryRunSummary {
-            target: self.spec.target.clone(),
+            target: taint_guard.scrub_url(&self.spec.target),
             scenarios: self.runtime.scenarios.len(),
             phases: self.spec.phases.len(),
             feeders: feeder_cols,
@@ -1668,7 +1675,7 @@ impl ScenarioRunner {
                                         scenario: sc.name.clone(),
                                         step: taint_guard.scrub_url(&st.compiled.label),
                                         method: st.compiled.method_str().to_string(),
-                                        url: self.runtime.target_base.clone(),
+                                        url: taint_guard.scrub_url(&self.runtime.target_base),
                                         status: None,
                                         duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
                                         request_headers: Vec::new(),
@@ -7571,6 +7578,35 @@ fn compile_step_hooks(
     })
 }
 
+/// Compile and statically validate all Rhai hooks (including `.rhai` file readability/size
+/// and `jump_to` target step names) across `spec` without creating a full [`ScenarioRunner`].
+#[cfg(feature = "scripting")]
+pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
+    let mut hook_cache: HashMap<(String, u64), Arc<RhaiHook>> = HashMap::new();
+    for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+        let mut step_index_by_name = HashMap::with_capacity(sc.steps.len());
+        for (st_idx, st) in sc.steps.iter().enumerate() {
+            if let Some(name) = st.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                step_index_by_name.entry(name.to_string()).or_insert(st_idx);
+            }
+        }
+        for (st_idx, st) in sc.steps.iter().enumerate() {
+            let path = format!("/scenarios/{sc_idx}/steps/{st_idx}");
+            let _ = compile_step_hooks(
+                spec.hooks.as_ref(),
+                st.hooks.as_ref(),
+                None,
+                &path,
+                &sc.name,
+                &step_index_by_name,
+                redactor,
+                &mut hook_cache,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "scripting")]
 enum HookStepControl {
     Proceed,
@@ -8752,5 +8788,60 @@ mod tests {
         }
 
         let _ = (dns, policy);
+    }
+
+    #[tokio::test]
+    async fn dry_run_and_smoke_error_fallback_scrub_target_url_secrets() {
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.target =
+            "https://svc:literal_pw@api.example.com/v1?api_key=secret_key_val_999&ok=1".to_string();
+        spec.scenarios[0].steps[0].get = Some("/items/{{missing_template_var}}".to_string());
+
+        let redactor = Redactor::new();
+        redactor.add_env_secret("TEST_USER_PW", "literal_pw");
+        redactor.add_env_secret("TEST_API_KEY", "secret_key_val_999");
+
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).expect("dns"));
+        let policy = OperatorPolicy::default().intersect(&spec.safety);
+        let runner = ScenarioRunner::new_with_feeders(
+            spec,
+            policy,
+            None,
+            redactor,
+            TransportConfig::default(),
+            dns,
+            16,
+            Vec::new(),
+        )
+        .await
+        .expect("runner");
+
+        let dry = runner.dry_run().await.expect("dry_run");
+        assert!(
+            !dry.target.contains("secret_key_val_999") && !dry.target.contains("literal_pw"),
+            "dry_run target leaked secret: {}",
+            dry.target
+        );
+        assert_eq!(
+            dry.target,
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&ok=1"
+        );
+
+        let smoke = runner.run_smoke().await.expect("run_smoke");
+        assert!(!smoke.passed);
+        assert_eq!(smoke.steps.len(), 1);
+        assert!(
+            !smoke.steps[0].url.contains("secret_key_val_999")
+                && !smoke.steps[0].url.contains("literal_pw"),
+            "smoke step url leaked secret: {}",
+            smoke.steps[0].url
+        );
+        assert_eq!(
+            smoke.steps[0].url,
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&ok=1"
+        );
     }
 }

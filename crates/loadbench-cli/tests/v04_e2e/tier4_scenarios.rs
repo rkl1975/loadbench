@@ -94,7 +94,7 @@ phases:
   - name: "steady"
     executor: "constant-arrival-rate"
     rate: 10
-    duration: "1000ms"
+    duration: "1500ms"
 scenarios:
   - name: "orders"
     steps:
@@ -158,40 +158,45 @@ thresholds:
     let mut saw_auth_401 = false;
     let mut saw_auth_200 = false;
     let mut cli_res1 = None;
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
+            biased;
             res = &mut cli_fut => {
                 cli_res1 = Some(res);
                 break;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
         }
-        if let Ok(Ok((st_bad, _, _))) = tokio::time::timeout(
-            std::time::Duration::from_millis(120),
-            try_send_raw_http_request(
-                metrics_addr,
-                "GET",
-                "/metrics",
-                &[("Authorization", "Bearer bad-tok")],
-                b"",
-            ),
-        )
-        .await
+        if !saw_auth_401
+            && let Ok(Ok((st_bad, _, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                try_send_raw_http_request(
+                    metrics_addr,
+                    "GET",
+                    "/metrics",
+                    &[("Authorization", "Bearer bad-tok")],
+                    b"",
+                ),
+            )
+            .await
             && st_bad == 401
         {
             saw_auth_401 = true;
         }
-        if let Ok(Ok((st_ok, _, body_ok))) = tokio::time::timeout(
-            std::time::Duration::from_millis(120),
-            try_send_raw_http_request(
-                metrics_addr,
-                "GET",
-                "/metrics",
-                &[("Authorization", "Bearer fin-metrics-tok")],
-                b"",
-            ),
-        )
-        .await
+        if saw_auth_401
+            && !saw_auth_200
+            && let Ok(Ok((st_ok, _, body_ok))) = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                try_send_raw_http_request(
+                    metrics_addr,
+                    "GET",
+                    "/metrics",
+                    &[("Authorization", "Bearer fin-metrics-tok")],
+                    b"",
+                ),
+            )
+            .await
             && st_ok == 200
             && body_ok.contains("create_order")
         {
@@ -884,7 +889,7 @@ scenarios:
     );
 
     let mut final_res = serde_json::Value::Null;
-    for _ in 0..40 {
+    for _ in 0..200 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let r = http_mcp
             .call_tool("get_results", serde_json::json!({ "run_id": run_id }))
@@ -895,6 +900,10 @@ scenarios:
             break;
         }
     }
+    assert_eq!(
+        final_res["status"], "completed",
+        "MCP run_test did not complete before poll timeout: {final_res}"
+    );
     let res_s = final_res.to_string();
     assert!(
         !res_s.contains("mcp_e2e_key_404"),

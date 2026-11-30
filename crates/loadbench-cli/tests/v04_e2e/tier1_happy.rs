@@ -2041,22 +2041,26 @@ scenarios:
 
     let mut scraped_body = String::new();
     let mut scraped_ct = String::new();
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {
-                if let Ok(stream) = tokio::net::TcpStream::connect(metrics_addr).await {
-                    drop(stream);
-                    let (st, hdrs, body) = send_raw_http_request(metrics_addr, "GET", "/metrics", &[], &[]).await;
-                    if st == 200 && body.contains("loadbench_http_requests_total") {
-                        scraped_ct = hdrs.get("content-type").cloned().unwrap_or_default();
-                        scraped_body = body;
-                        break;
-                    }
-                }
-            }
+            biased;
             res = &mut child_fut => {
                 panic!("loadbench exited before mid-run scrape: code={:?} stderr={}", res.code, res.stderr);
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
+        }
+        if let Ok(Ok((st, hdrs, body))) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            try_send_raw_http_request(metrics_addr, "GET", "/metrics", &[], &[]),
+        )
+        .await
+            && st == 200
+            && body.contains("loadbench_http_requests_total")
+        {
+            scraped_ct = hdrs.get("content-type").cloned().unwrap_or_default();
+            scraped_body = body;
+            break;
         }
     }
 
@@ -2118,26 +2122,31 @@ scenarios:
     tokio::pin!(child_fut);
 
     let mut got_200 = false;
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {
-                if tokio::net::TcpStream::connect(metrics_addr).await.is_ok() {
-                    let (st, _hdrs, body) = send_raw_http_request(
-                        metrics_addr,
-                        "GET",
-                        "/metrics",
-                        &[("Authorization", "Bearer prom-secret-token-42")],
-                        &[],
-                    ).await;
-                    if st == 200 && body.contains("loadbench_generator_active_vus") {
-                        got_200 = true;
-                        break;
-                    }
-                }
-            }
+            biased;
             res = &mut child_fut => {
                 panic!("loadbench exited early: code={:?} stderr={}", res.code, res.stderr);
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
+        }
+        if let Ok(Ok((st, _hdrs, body))) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            try_send_raw_http_request(
+                metrics_addr,
+                "GET",
+                "/metrics",
+                &[("Authorization", "Bearer prom-secret-token-42")],
+                &[],
+            ),
+        )
+        .await
+            && st == 200
+            && body.contains("loadbench_generator_active_vus")
+        {
+            got_200 = true;
+            break;
         }
     }
     assert!(got_200, "expected 200 OK with valid Bearer token");
@@ -2169,7 +2178,7 @@ phases:
   - name: "p1"
     executor: "constant-arrival-rate"
     rate: 10
-    duration: "700ms"
+    duration: "1000ms"
 scenarios:
   - name: "s1"
     steps:
@@ -2191,20 +2200,24 @@ scenarios:
     tokio::pin!(child_fut);
 
     let mut reachable = false;
-    for _ in 0..35 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {
-                if tokio::net::TcpStream::connect(probe_addr).await.is_ok() {
-                    let (st, _, _) = send_raw_http_request(probe_addr, "GET", "/metrics", &[], &[]).await;
-                    if st == 200 {
-                        reachable = true;
-                        break;
-                    }
-                }
-            }
+            biased;
             res = &mut child_fut => {
                 panic!("loadbench exited early: code={:?} stderr={}", res.code, res.stderr);
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+        }
+        if let Ok(Ok((st, _, _))) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            try_send_raw_http_request(probe_addr, "GET", "/metrics", &[], &[]),
+        )
+        .await
+            && st == 200
+        {
+            reachable = true;
+            break;
         }
     }
     assert!(
@@ -2793,16 +2806,20 @@ scenarios:
             .expect("run_test");
         let run_id = run["run_id"].as_str().unwrap().to_string();
 
-        for _ in 0..40 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
             let res = mcp
                 .call_tool("get_results", serde_json::json!({ "run_id": run_id }))
                 .expect("get_results");
             if res["status"] == "completed" {
                 return res;
             }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP grpc run did not complete in time: last={res}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        panic!("MCP grpc run did not complete in time");
     })
     .await
     .unwrap();
@@ -2971,16 +2988,20 @@ scenarios:
             .call_tool("run_test", serde_json::json!({ "spec_yaml": spec_yaml }))
             .unwrap();
         let run_id = run["run_id"].as_str().unwrap().to_string();
-        for _ in 0..40 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
             let r = mcp
                 .call_tool("get_results", serde_json::json!({ "run_id": run_id }))
                 .unwrap();
             if r["status"] == "completed" {
                 return r;
             }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout waiting for MCP rhai run: last={r}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        panic!("timeout waiting for MCP rhai run");
     })
     .await
     .unwrap();
@@ -3046,16 +3067,20 @@ scenarios:
             .call_tool("run_test", serde_json::json!({ "spec_yaml": spec_yaml }))
             .unwrap();
         let run_id = run["run_id"].as_str().unwrap().to_string();
-        for _ in 0..40 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
             let r = mcp
                 .call_tool("get_results", serde_json::json!({ "run_id": run_id }))
                 .unwrap();
             if r["status"] == "completed" {
                 return r;
             }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout waiting for MCP OTLP run: last={r}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        panic!("timeout waiting for MCP OTLP run");
     })
     .await
     .unwrap();

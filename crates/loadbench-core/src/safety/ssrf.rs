@@ -359,6 +359,41 @@ impl SsrfPolicy {
         if V6_MULTICAST.contains(&ip) {
             return Some(SsrfBlockReason::Multicast);
         }
+        let segs = ip.segments();
+        // Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052).
+        if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+            return self.classify_v4(embedded_ipv4_from_last_32(segs), port);
+        }
+        // Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215).
+        if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+            if segs[3..6] == [0, 0, 0]
+                && segs[6] != 0
+                && let Some(reason) = self.classify_v4(embedded_ipv4_from_last_32(segs), port)
+            {
+                return Some(reason);
+            }
+            return (!self.allow_private_cidrs).then_some(SsrfBlockReason::PrivateCidr);
+        }
+        // Deprecated IPv4-compatible IPv6 ::/96 (excluding :: and ::1 handled above).
+        if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+            return self.classify_v4(embedded_ipv4_from_last_32(segs), port);
+        }
+        // RFC 2765 / SIIT IPv4-translated ::ffff:0:0:0/96.
+        if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+            return self.classify_v4(embedded_ipv4_from_last_32(segs), port);
+        }
+        // RFC 3056 6to4 2002::/16 (embedded IPv4 in segs[1..3]).
+        if segs[0] == 0x2002 {
+            return self.classify_v4(embedded_ipv4_from_pair(segs[1], segs[2]), port);
+        }
+        // RFC 4380 Teredo 2001:0000::/32 (server IPv4 in segs[2..4], inverted client IPv4 in segs[6..8]).
+        if segs[0] == 0x2001 && segs[1] == 0 {
+            if let Some(reason) = self.classify_v4(embedded_ipv4_from_pair(segs[2], segs[3]), port)
+            {
+                return Some(reason);
+            }
+            return self.classify_v4(embedded_ipv4_from_pair(!segs[6], !segs[7]), port);
+        }
         None
     }
 
@@ -370,6 +405,14 @@ impl SsrfPolicy {
             Some(_) => Some(SsrfBlockReason::LoopbackPortNotAllowed),
         }
     }
+}
+
+fn embedded_ipv4_from_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
+fn embedded_ipv4_from_last_32(segs: [u16; 8]) -> Ipv4Addr {
+    embedded_ipv4_from_pair(segs[6], segs[7])
 }
 
 fn normalize_host(host: &str) -> String {
@@ -716,5 +759,202 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(https_proxy.as_str(), "https://proxy.example.com:8443/");
+    }
+
+    #[test]
+    fn blocks_nat64_local_nat64_and_ipv4_compatible_v6() {
+        let policy = SsrfPolicy::default();
+        let blocked = [
+            (
+                "64:ff9b::169.254.169.254",
+                SsrfBlockReason::MetadataLinkLocal,
+            ),
+            ("64:ff9b::127.0.0.1", SsrfBlockReason::Loopback),
+            ("64:ff9b::10.0.0.1", SsrfBlockReason::PrivateCidr),
+            ("64:ff9b::100.64.0.1", SsrfBlockReason::Cgnat),
+            ("64:ff9b::0.0.0.0", SsrfBlockReason::Unspecified),
+            ("64:ff9b::255.255.255.255", SsrfBlockReason::Broadcast),
+            ("64:ff9b::224.0.0.1", SsrfBlockReason::Multicast),
+            ("64:ff9b:1::1", SsrfBlockReason::PrivateCidr),
+            ("64:ff9b:1::127.0.0.1", SsrfBlockReason::Loopback),
+            (
+                "64:ff9b:1::169.254.169.254",
+                SsrfBlockReason::MetadataLinkLocal,
+            ),
+            ("::127.0.0.1", SsrfBlockReason::Loopback),
+            ("::169.254.169.254", SsrfBlockReason::MetadataLinkLocal),
+            ("::10.0.0.1", SsrfBlockReason::PrivateCidr),
+            ("::100.64.0.1", SsrfBlockReason::Cgnat),
+        ];
+        for (ip_str, expected) in blocked {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert_eq!(
+                policy.validate_ip(ip, 80).unwrap_err(),
+                SsrfError::BlockedIp {
+                    ip,
+                    port: 80,
+                    reason: expected,
+                },
+                "unexpected result for {ip_str}"
+            );
+        }
+
+        // Public NAT64 remains allowed under default policy.
+        assert!(
+            policy
+                .validate_ip("64:ff9b::93.184.216.34".parse().unwrap(), 443)
+                .is_ok()
+        );
+
+        // allow_private_cidrs still blocks embedded metadata and loopback.
+        let private_only = SsrfPolicy {
+            allow_private_cidrs: true,
+            ..Default::default()
+        };
+        assert!(
+            private_only
+                .validate_ip("64:ff9b:1::1".parse().unwrap(), 80)
+                .is_ok()
+        );
+        assert!(matches!(
+            private_only.validate_ip("64:ff9b::169.254.169.254".parse().unwrap(), 80),
+            Err(SsrfError::BlockedIp {
+                reason: SsrfBlockReason::MetadataLinkLocal,
+                ..
+            })
+        ));
+        assert!(matches!(
+            private_only.validate_ip("64:ff9b:1::169.254.169.254".parse().unwrap(), 80),
+            Err(SsrfError::BlockedIp {
+                reason: SsrfBlockReason::MetadataLinkLocal,
+                ..
+            })
+        ));
+        assert!(matches!(
+            private_only.validate_ip("::127.0.0.1".parse().unwrap(), 80),
+            Err(SsrfError::BlockedIp {
+                reason: SsrfBlockReason::Loopback,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn blocks_rfc2765_6to4_and_teredo_embedded_ipv4() {
+        let policy = SsrfPolicy::default();
+        let blocked = [
+            // RFC 2765 / SIIT IPv4-translated ::ffff:0:0:0/96
+            (
+                "::ffff:0:169.254.169.254",
+                SsrfBlockReason::MetadataLinkLocal,
+            ),
+            ("::ffff:0:127.0.0.1", SsrfBlockReason::Loopback),
+            ("::ffff:0:10.0.0.1", SsrfBlockReason::PrivateCidr),
+            ("::ffff:0:100.64.0.1", SsrfBlockReason::Cgnat),
+            // RFC 3056 6to4 2002::/16
+            ("2002:a9fe:a9fe::1", SsrfBlockReason::MetadataLinkLocal),
+            ("2002:7f00:0001::1", SsrfBlockReason::Loopback),
+            ("2002:0a00:0001::1", SsrfBlockReason::PrivateCidr),
+            ("2002:6440:0001::1", SsrfBlockReason::Cgnat),
+            // RFC 4380 Teredo 2001:0000::/32 (client 169.254.169.254 inverted = 5601:5601)
+            (
+                "2001:0:4136:e378:8000:63bf:5601:5601",
+                SsrfBlockReason::MetadataLinkLocal,
+            ),
+            // Teredo server 127.0.0.1
+            ("2001:0:7f00:1::", SsrfBlockReason::Loopback),
+            // Teredo private server 10.0.0.1 with public client (93.184.216.34 inverted = a247:27dd)
+            (
+                "2001:0:0a00:1:8000:63bf:a247:27dd",
+                SsrfBlockReason::PrivateCidr,
+            ),
+        ];
+
+        for (ip_str, expected) in blocked {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert_eq!(
+                policy.validate_ip(ip, 80).unwrap_err(),
+                SsrfError::BlockedIp {
+                    ip,
+                    port: 80,
+                    reason: expected,
+                },
+                "unexpected result for {ip_str}"
+            );
+        }
+
+        // Pre-DNS URL validation also rejects bracketed literals (e.g. telemetry collectors).
+        for url_str in [
+            "http://[::ffff:0:169.254.169.254]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[2001:0:4136:e378:8000:63bf:5601:5601]/",
+        ] {
+            let url = Url::parse(url_str).unwrap();
+            assert!(
+                matches!(
+                    policy.validate_url_pre_dns(&url),
+                    Err(SsrfError::BlockedIp {
+                        reason: SsrfBlockReason::MetadataLinkLocal,
+                        ..
+                    })
+                ),
+                "expected MetadataLinkLocal block for {url_str}"
+            );
+        }
+
+        // Public embedded IPv4 notations remain allowed under default policy.
+        for public_ip in [
+            "::ffff:0:93.184.216.34",
+            "2002:5db8:d822::1",
+            "2001:0:4136:e378:8000:63bf:a247:27dd",
+        ] {
+            assert!(
+                policy.validate_ip(public_ip.parse().unwrap(), 443).is_ok(),
+                "expected public embedded IPv4 {public_ip} to be allowed"
+            );
+        }
+
+        // allow_private_cidrs permits RFC1918 embedded addresses but still blocks metadata & loopback.
+        let private_only = SsrfPolicy {
+            allow_private_cidrs: true,
+            ..Default::default()
+        };
+        assert!(
+            private_only
+                .validate_ip("::ffff:0:10.0.0.1".parse().unwrap(), 80)
+                .is_ok()
+        );
+        assert!(
+            private_only
+                .validate_ip("2002:0a00:0001::1".parse().unwrap(), 80)
+                .is_ok()
+        );
+        assert!(
+            private_only
+                .validate_ip("2001:0:0a00:1:8000:63bf:a247:27dd".parse().unwrap(), 80)
+                .is_ok()
+        );
+        for (ip_str, expected) in [
+            (
+                "::ffff:0:169.254.169.254",
+                SsrfBlockReason::MetadataLinkLocal,
+            ),
+            ("::ffff:0:127.0.0.1", SsrfBlockReason::Loopback),
+            ("2002:a9fe:a9fe::1", SsrfBlockReason::MetadataLinkLocal),
+            ("2002:7f00:0001::1", SsrfBlockReason::Loopback),
+            (
+                "2001:0:4136:e378:8000:63bf:5601:5601",
+                SsrfBlockReason::MetadataLinkLocal,
+            ),
+            ("2001:0:7f00:1::", SsrfBlockReason::Loopback),
+        ] {
+            assert!(
+                matches!(
+                    private_only.validate_ip(ip_str.parse().unwrap(), 80),
+                    Err(SsrfError::BlockedIp { reason, .. }) if reason == expected
+                ),
+                "allow_private_cidrs must still block {ip_str}"
+            );
+        }
     }
 }

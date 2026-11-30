@@ -342,6 +342,15 @@ impl CoordinatorClusterPlanner {
         self.rtt_probes.entry(id).or_default();
     }
 
+    /// Remove a disconnected/expired worker prior to `StartRun` without triggering
+    /// [`OnWorkerDrop::Abort`] or marking the planner aborted.
+    pub fn remove_prerun_worker(&mut self, worker_id: &str) -> bool {
+        let removed = self.active_workers.remove(worker_id);
+        self.current_slices.remove(worker_id);
+        self.rtt_probes.remove(worker_id);
+        removed
+    }
+
     /// Record an RTT probe sample for `worker_id` during `READY`.
     pub fn record_rtt_probe(&mut self, worker_id: &str, rtt: Duration) {
         self.rtt_probes
@@ -457,6 +466,12 @@ impl CoordinatorClusterPlanner {
     #[must_use]
     pub fn active_worker_count(&self) -> usize {
         self.active_workers.len()
+    }
+
+    /// Whether `worker_id` is currently tracked as an active worker.
+    #[must_use]
+    pub fn is_active_worker(&self, worker_id: &str) -> bool {
+        self.active_workers.contains(worker_id)
     }
 }
 

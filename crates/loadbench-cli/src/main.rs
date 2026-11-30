@@ -288,6 +288,7 @@ mod tests {
             allow_hosts: None,
             allow_loopback: false,
             allow_private_cidrs: false,
+            tls_ca: None,
         };
         assert_eq!(execute_worker(&args), ExitCode::from(3));
     }

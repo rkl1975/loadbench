@@ -2,21 +2,44 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Args;
 use loadbench_cluster::coordinator::OnWorkerDrop;
-use loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES;
-use loadbench_cluster::grpc::{
-    CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState, run_worker_session,
-    spawn_coordinator_server,
+#[cfg(feature = "protocols")]
+use loadbench_cluster::data_sync::ProtoBundleData;
+use loadbench_cluster::data_sync::{
+    CoordinatorLifecycleOrchestrator, DEFAULT_MAX_BUNDLE_BYTES, collect_worker_spec_secrets,
+    prepare_worker_spec,
 };
+#[cfg(feature = "protocols")]
+use loadbench_cluster::grpc::resolve_spec_proto_bundle;
+#[cfg(feature = "telemetry")]
+use loadbench_cluster::grpc::{CompiledCoordinatorTelemetry, CoordinatorTelemetryConfig};
+use loadbench_cluster::grpc::{
+    ConnectRetryConfig, CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState,
+    WorkerSessionOptions, run_worker_session_with_options, spawn_coordinator_server,
+};
+use loadbench_cluster::pb::StartRunCommand;
 use loadbench_cluster::{
     ClusterError, EndpointSecurityConfig, ParsedJoinToken, WorkerPolicyCeiling,
     validate_endpoint_security,
 };
-use loadbench_core::config::parse_duration;
-use loadbench_core::safety::OperatorCliOverrides;
+use loadbench_core::config::{
+    self, ConfigError, EnvOptions, ExecutorKind, ProcessEnv, Spec, SpecKind, parse_duration,
+};
+use loadbench_core::engine::lifecycle::ShutdownSignal;
+use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
+use loadbench_core::transport::{
+    DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
+    TransportTimeouts,
+};
 use tokio::sync::watch;
+
+use crate::commands::run::{
+    load_tls_ca_pem, print_config_error, print_unsupported_feature_error,
+    validate_metrics_server_bind,
+};
 
 /// Arguments for `loadbench coordinator`.
 #[derive(Debug, Clone, Args)]
@@ -51,6 +74,33 @@ pub struct CoordinatorArgs {
     /// Maximum local feeder bundle size in bytes before requiring shared/object storage (default 50 MB)
     #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
     pub max_bundle_bytes: u64,
+    /// Optional loadbench.yaml specification to orchestrate across workers
+    #[arg(long, value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+    /// Optional read-only operator safety policy YAML path
+    #[arg(long, value_name = "PATH")]
+    pub policy: Option<PathBuf>,
+    /// Override allowed target/telemetry hosts (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub allow_hosts: Option<Vec<String>>,
+    /// Allow loopback targets/collectors (127.0.0.0/8, ::1)
+    #[arg(long)]
+    pub allow_loopback: bool,
+    /// Allow private RFC1918 / ULA / CGNAT CIDRs
+    #[arg(long)]
+    pub allow_private_cidrs: bool,
+    /// Allow telemetry.metrics_server.bind on non-loopback addresses
+    #[arg(long)]
+    pub allow_non_loopback_metrics: bool,
+    /// Minimum number of workers required before starting `--spec` pre-flight and dispatch
+    #[arg(long, default_value_t = 1)]
+    pub min_workers: usize,
+    /// Total gRPC/WS connections to shard across workers
+    #[arg(long)]
+    pub connections: Option<u64>,
+    /// Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
+    #[arg(long, value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
 }
 
 /// Arguments for `loadbench worker`.
@@ -98,6 +148,119 @@ pub struct WorkerArgs {
     /// Allow private RFC1918 / ULA / CGNAT CIDRs
     #[arg(long)]
     pub allow_private_cidrs: bool,
+    /// Optional PEM-encoded CA certificate bundle to trust for HTTP/gRPC/WS/SSE/HTTP3 targets
+    #[arg(long, value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
+}
+
+fn coordinator_exit_code(ctrl_c_aborted: bool, aborted_by_breaker: bool) -> ExitCode {
+    if ctrl_c_aborted {
+        ExitCode::from(130)
+    } else if aborted_by_breaker {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
+    match err {
+        ClusterError::PolicyViolation(_)
+        | ClusterError::FeatureParityMismatch { .. }
+        | ClusterError::Config(_)
+        | ClusterError::TelemetryConfig(_)
+        | ClusterError::InvalidEndpoint(_, _)
+        | ClusterError::PlaintextTokenRejected(_)
+        | ClusterError::PlaintextDisallowed(_)
+        | ClusterError::MissingTlsCredentials
+        | ClusterError::CaPinMismatch { .. }
+        | ClusterError::InvalidToken(_)
+        | ClusterError::Policy(_) => ExitCode::from(3),
+        ClusterError::DataSync(ds) if ds.exit_code() == 3 => ExitCode::from(3),
+        #[cfg(feature = "telemetry")]
+        ClusterError::Telemetry(_) => ExitCode::from(3),
+        ClusterError::Runner(loadbench_core::engine::RunnerError::Config(_)) => ExitCode::from(3),
+        _ => ExitCode::from(4),
+    }
+}
+
+fn build_ssrf_policy_from_effective(
+    effective: &loadbench_core::safety::EffectivePolicy,
+) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: effective.allow_hosts.clone(),
+        allow_loopback: if effective.cidrs.allow_loopback {
+            Some(effective.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
+        allow_metadata: effective.cidrs.allow_metadata,
+        respect_proxy_env: effective.cidrs.allow_proxy_env,
+        max_redirects: 10,
+    }
+}
+
+fn derive_cluster_workload(
+    spec: &Spec,
+    effective: &loadbench_core::safety::EffectivePolicy,
+    connections_override: Option<u64>,
+) -> (u64, u64, u64, u64, Option<u64>, u64) {
+    let mut peak_rate = 0u64;
+    let mut peak_vus = 0u64;
+    let mut peak_in_flight = 0u64;
+    let mut total_duration_ms = 0u64;
+
+    for phase in &spec.phases {
+        if let Ok(d) = parse_duration(&phase.duration, "/phases/duration") {
+            let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+            total_duration_ms = total_duration_ms.saturating_add(ms);
+        }
+        match phase.executor {
+            ExecutorKind::ConstantArrivalRate => {
+                let r = phase.rate.unwrap_or(1);
+                peak_rate = peak_rate.max(r);
+                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(r.max(64)));
+            }
+            ExecutorKind::RampingArrivalRate => {
+                let r = phase
+                    .start_rate
+                    .unwrap_or(0)
+                    .max(phase.end_rate.unwrap_or(1));
+                peak_rate = peak_rate.max(r);
+                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(r.max(64)));
+            }
+            ExecutorKind::ConstantVus => {
+                let v = phase.vus.unwrap_or(1);
+                peak_vus = peak_vus.max(v);
+                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(v));
+            }
+            ExecutorKind::RampingVus => {
+                let v = phase.start_vus.unwrap_or(0).max(phase.end_vus.unwrap_or(1));
+                peak_vus = peak_vus.max(v);
+                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(v));
+            }
+        }
+    }
+
+    if let Some(cap) = effective.max_in_flight {
+        peak_in_flight = peak_in_flight.min(cap);
+    }
+    let max_rps = effective.max_rps.unwrap_or(0);
+    let connections = if matches!(spec.kind, SpecKind::Grpc | SpecKind::Ws) {
+        Some(connections_override.unwrap_or_else(|| peak_vus.max(peak_in_flight)))
+    } else {
+        None
+    };
+
+    (
+        peak_rate,
+        peak_vus,
+        peak_in_flight,
+        max_rps,
+        connections,
+        total_duration_ms,
+    )
 }
 
 /// Execute `loadbench coordinator`.
@@ -176,6 +339,54 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         }
     };
 
+    let custom_ca_pem = if let Some(ca_path) = &args.tls_ca {
+        match load_tls_ca_pem(ca_path) {
+            Ok(pem) => Some(pem),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
+
+    let spec_and_secrets = if let Some(spec_path) = &args.spec {
+        let validated = match config::validate_file_with_env(
+            spec_path,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                print_config_error(spec_path, &err);
+                return ExitCode::from(3);
+            }
+        };
+        let Some(spec) = validated.spec else {
+            eprintln!("error: failed to materialize typed spec");
+            return ExitCode::from(3);
+        };
+        if let Err(ConfigError::UnsupportedFeature {
+            feature,
+            capability,
+            path,
+        }) = config::check_spec_features(&spec)
+        {
+            print_unsupported_feature_error(feature, capability, &path);
+            return ExitCode::from(3);
+        }
+        if let Err(msg) = validate_metrics_server_bind(&spec, args.allow_non_loopback_metrics) {
+            eprintln!("error: {msg}");
+            return ExitCode::from(3);
+        }
+        Some((spec, validated.resolved_secrets))
+    } else {
+        None
+    };
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -186,6 +397,19 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             return ExitCode::from(4);
         }
     };
+
+    if let Some((spec, resolved_secrets)) = spec_and_secrets {
+        return rt.block_on(execute_coordinator_with_spec(
+            args,
+            spec,
+            &resolved_secrets,
+            hb_interval,
+            tls,
+            token_secret,
+            on_worker_drop,
+            custom_ca_pem,
+        ));
+    }
 
     rt.block_on(async move {
         let run_id = args
@@ -211,6 +435,7 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             };
 
         println!("coordinator listening on {bound_addr}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         let _ = tokio::signal::ctrl_c().await;
         let _ = shutdown_tx.send(true);
         match handle.await {
@@ -227,6 +452,399 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_coordinator_with_spec(
+    args: &CoordinatorArgs,
+    spec: Spec,
+    resolved_secrets: &[String],
+    hb_interval: Duration,
+    tls: Option<CoordinatorTlsConfig>,
+    token_secret: Option<String>,
+    on_worker_drop: OnWorkerDrop,
+    custom_ca_pem: Option<Vec<u8>>,
+) -> ExitCode {
+    let base_policy = if let Some(policy_path) = &args.policy {
+        match OperatorPolicy::from_file(policy_path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        OperatorPolicy::default()
+    };
+
+    let cli_overrides = OperatorCliOverrides {
+        allow_hosts: args.allow_hosts.clone(),
+        max_rps: None,
+        max_in_flight: None,
+        allow_loopback: args.allow_loopback.then_some(true),
+        allow_loopback_ports: None,
+        allow_private_cidrs: args.allow_private_cidrs.then_some(true),
+        allow_metadata: None,
+        allow_proxy_env: None,
+    };
+
+    let op_policy = if args.policy.is_some() {
+        base_policy.intersect_cli(&cli_overrides)
+    } else {
+        OperatorPolicy::from_cli(&cli_overrides)
+    };
+    let effective = op_policy.intersect(&spec.safety);
+    let ssrf_policy = build_ssrf_policy_from_effective(&effective);
+
+    let timeouts = match (
+        spec.timeouts.connect_duration(),
+        spec.timeouts.tls_duration(),
+        spec.timeouts.request_duration(),
+        spec.timeouts.graceful_stop_duration(),
+    ) {
+        (Ok(connect), Ok(tls), Ok(request), Ok(graceful_stop)) => TransportTimeouts {
+            connect,
+            tls,
+            request,
+            graceful_stop,
+        },
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let mut transport_config = TransportConfig {
+        pool_mode: PoolMode::PerVu,
+        timeouts,
+        ..TransportConfig::default()
+    };
+    transport_config.tls.custom_ca_pem = custom_ca_pem;
+
+    let dns = match DnsResolver::new(DnsMode::Cache) {
+        Ok(d) => Arc::new(d),
+        Err(err) => {
+            eprintln!("error: failed to initialize DNS resolver: {err}");
+            return ExitCode::from(4);
+        }
+    };
+
+    let redactor = Redactor::new();
+    redactor.add_env_secrets(std::env::vars());
+
+    #[cfg(feature = "telemetry")]
+    let compiled_telemetry = if let Some(tel_cfg) = &spec.telemetry {
+        match CompiledCoordinatorTelemetry::compile(CoordinatorTelemetryConfig {
+            telemetry: tel_cfg.clone(),
+            operator_policy: op_policy.clone(),
+            allow_non_loopback_metrics: args.allow_non_loopback_metrics,
+            redactor: redactor.clone(),
+            dns: Arc::clone(&dns),
+            tls: transport_config.tls.clone(),
+        }) {
+            Ok(compiled) => Some(compiled),
+            Err(err) => {
+                eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                return exit_code_for_cluster_error(&err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let worker_spec = match prepare_worker_spec(&spec) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let worker_env_secrets = collect_worker_spec_secrets(&worker_spec, resolved_secrets);
+    let spec_yaml = match serde_json::to_string(&worker_spec) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to serialize worker spec: {err}");
+            return ExitCode::from(3);
+        }
+    };
+
+    #[cfg(feature = "protocols")]
+    let proto_bundle_data: Option<ProtoBundleData> = match resolve_spec_proto_bundle(
+        &spec,
+        ssrf_policy.clone(),
+        timeouts,
+        Arc::clone(&dns),
+        &transport_config.tls,
+        args.max_bundle_bytes,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return exit_code_for_cluster_error(&err);
+        }
+    };
+    #[cfg(not(feature = "protocols"))]
+    let proto_bundle_proto = None;
+
+    let run_id = args
+        .run_id
+        .clone()
+        .unwrap_or_else(loadbench_cluster::new_id);
+
+    let abort_on_eval = match &spec.safety.abort_on {
+        Some(cfg) => match loadbench_core::thresholds::AbortOnEvaluator::from_config(cfg) {
+            Ok(eval) => Some(eval),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        },
+        None => None,
+    };
+
+    let state = Arc::new(CoordinatorState::with_options(
+        run_id.clone(),
+        hb_interval,
+        token_secret,
+        on_worker_drop,
+        abort_on_eval,
+    ));
+    if !worker_env_secrets.is_empty() {
+        state.set_env_taint_secrets(worker_env_secrets).await;
+    }
+
+    #[cfg(feature = "protocols")]
+    let proto_bundle_proto = if let Some(bundle) = proto_bundle_data {
+        let pb = bundle.to_proto_bundle();
+        state.register_proto_bundle(bundle).await;
+        Some(pb)
+    } else {
+        None
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (bound_addr, server_handle) =
+        match spawn_coordinator_server(args.listen, Arc::clone(&state), tls, shutdown_rx).await {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: failed to start coordinator: {err}");
+                return ExitCode::from(4);
+            }
+        };
+    println!("coordinator listening on {bound_addr}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    #[cfg(feature = "telemetry")]
+    let telemetry_handle = if let Some(compiled) = compiled_telemetry {
+        match compiled.start(Arc::clone(&state)).await {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                let _ = shutdown_tx.send(true);
+                let _ = server_handle.await;
+                return exit_code_for_cluster_error(&err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let min_workers = args.min_workers.max(1);
+    loop {
+        if state.connected_control_count().await >= min_workers {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = state.broadcast_stop(&run_id, "operator ctrl-c").await;
+                #[cfg(feature = "telemetry")]
+                if let Some(h) = telemetry_handle {
+                    h.finish(&state, timeouts.graceful_stop).await;
+                }
+                let _ = shutdown_tx.send(true);
+                let _ = server_handle.await;
+                return ExitCode::from(130);
+            }
+        }
+    }
+
+    if let Err(err) = state.check_and_bind_feature_parity(&spec).await {
+        eprintln!("error: {err}");
+        let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
+        #[cfg(feature = "telemetry")]
+        if let Some(h) = telemetry_handle {
+            h.finish(&state, timeouts.graceful_stop).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        return exit_code_for_cluster_error(&err);
+    }
+
+    let shutdown_ctrl = ShutdownController::new();
+    let pool = match TransportPool::new(transport_config, dns, Arc::clone(&shutdown_ctrl)) {
+        Ok(p) => Arc::new(p),
+        Err(err) => {
+            eprintln!("error: failed to build coordinator transport pool: {err}");
+            let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
+            #[cfg(feature = "telemetry")]
+            if let Some(h) = telemetry_handle {
+                h.finish(&state, timeouts.graceful_stop).await;
+            }
+            let _ = shutdown_tx.send(true);
+            let _ = server_handle.await;
+            return ExitCode::from(4);
+        }
+    };
+    let orchestrator = CoordinatorLifecycleOrchestrator::new(
+        spec.target.clone(),
+        pool,
+        Some(ssrf_policy),
+        redactor.clone(),
+    );
+
+    if !spec.setup.is_empty() {
+        match orchestrator.run_setup_once(&spec.setup).await {
+            Ok(secret_set) => {
+                state.broadcast_secret_set(secret_set).await;
+            }
+            Err(err) => {
+                eprintln!(
+                    "error: coordinator setup failed: {}",
+                    redactor.scrub_str(&err.to_string())
+                );
+                let _ = state.broadcast_stop(&run_id, "setup failed").await;
+                #[cfg(feature = "telemetry")]
+                if let Some(h) = telemetry_handle {
+                    h.finish(&state, timeouts.graceful_stop).await;
+                }
+                let _ = shutdown_tx.send(true);
+                let _ = server_handle.await;
+                return ExitCode::from(4);
+            }
+        }
+    }
+
+    let auth_handle = if let Some(auth_cfg) = &spec.auth {
+        let rt_handle = tokio::runtime::Handle::current();
+        let coord_cb = Arc::clone(&state);
+        match orchestrator
+            .start_auth_refresh(auth_cfg, move |secret_set| {
+                let coord = Arc::clone(&coord_cb);
+                rt_handle.spawn(async move {
+                    coord.broadcast_secret_set(secret_set).await;
+                });
+            })
+            .await
+        {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!(
+                    "error: coordinator auth failed: {}",
+                    redactor.scrub_str(&err.to_string())
+                );
+                let _ = state.broadcast_stop(&run_id, "auth failed").await;
+                #[cfg(feature = "telemetry")]
+                if let Some(h) = telemetry_handle {
+                    h.finish(&state, timeouts.graceful_stop).await;
+                }
+                let _ = shutdown_tx.send(true);
+                let _ = server_handle.await;
+                return ExitCode::from(4);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = state.check_worker_feature_parity(&spec).await {
+        eprintln!("error: {err}");
+        if let Some(auth) = auth_handle {
+            auth.stop().await;
+        }
+        let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
+        state
+            .wait_for_control_drain(Duration::from_millis(250))
+            .await;
+        #[cfg(feature = "telemetry")]
+        if let Some(h) = telemetry_handle {
+            h.finish(&state, timeouts.graceful_stop).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        return exit_code_for_cluster_error(&err);
+    }
+
+    let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
+        derive_cluster_workload(&spec, &effective, args.connections);
+
+    let _ = state
+        .broadcast_start_run_scheduled(StartRunCommand {
+            run_id: run_id.clone(),
+            target_url: spec.target.clone(),
+            rate_per_sec,
+            vus,
+            max_in_flight,
+            max_rps,
+            duration_ms: total_duration_ms,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml,
+            proto_bundle: proto_bundle_proto,
+            connections,
+        })
+        .await;
+
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(total_duration_ms)
+        + timeouts.graceful_stop
+        + Duration::from_secs(30);
+
+    let mut ctrl_c_aborted = false;
+    loop {
+        if state.all_workers_finished().await || state.is_stopped() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                ctrl_c_aborted = true;
+                let _ = state.broadcast_stop(&run_id, "operator ctrl-c").await;
+                break;
+            }
+        }
+    }
+
+    if let Some(auth) = auth_handle {
+        auth.stop().await;
+    }
+
+    if !spec.teardown.is_empty() {
+        let signal = ShutdownSignal::new(Arc::clone(&shutdown_ctrl), shutdown_ctrl);
+        let _ = orchestrator
+            .run_teardown_once(&spec.teardown, timeouts.graceful_stop, &signal)
+            .await;
+    }
+
+    #[cfg(feature = "telemetry")]
+    if let Some(h) = telemetry_handle {
+        h.finish(&state, timeouts.graceful_stop).await;
+    }
+
+    let aborted_by_breaker = !ctrl_c_aborted && state.is_stopped();
+    let _ = state.broadcast_stop(&run_id, "run completed").await;
+    state
+        .wait_for_control_drain(Duration::from_millis(500))
+        .await;
+    let _ = shutdown_tx.send(true);
+    let _ = server_handle.await;
+
+    coordinator_exit_code(ctrl_c_aborted, aborted_by_breaker)
+}
+
 /// Execute `loadbench worker`.
 pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
     let security = match build_worker_security_config(args) {
@@ -241,6 +859,18 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::from(3);
     }
+
+    let tls_ca_pem = if let Some(ca_path) = &args.tls_ca {
+        match load_tls_ca_pem(ca_path) {
+            Ok(pem) => Some(pem),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
 
     let overrides = OperatorCliOverrides {
         allow_hosts: args.allow_hosts.clone(),
@@ -287,15 +917,26 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
             let _ = shutdown_tx.send(true);
         });
 
-        match run_worker_session(&security, worker_id, policy_ceiling, state, shutdown_rx).await {
+        let session_opts = WorkerSessionOptions {
+            tls_ca_pem,
+            metrics_flush_interval: None,
+        };
+
+        match run_worker_session_with_options(
+            &security,
+            worker_id,
+            policy_ceiling,
+            state,
+            shutdown_rx,
+            ConnectRetryConfig::default(),
+            session_opts,
+        )
+        .await
+        {
             Ok(()) => ExitCode::SUCCESS,
-            Err(ClusterError::PolicyViolation(msg)) => {
-                eprintln!("error: {msg}");
-                ExitCode::from(3)
-            }
             Err(err) => {
                 eprintln!("error: {err}");
-                ExitCode::from(4)
+                exit_code_for_cluster_error(&err)
             }
         }
     })
@@ -315,4 +956,513 @@ fn build_worker_security_config(args: &WorkerArgs) -> Result<EndpointSecurityCon
         client_key_pem,
         ca_pin_sha256: args.ca_pin.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_coordinator_args(listen: SocketAddr, spec: Option<PathBuf>) -> CoordinatorArgs {
+        CoordinatorArgs {
+            listen,
+            ca: None,
+            cert: None,
+            key: None,
+            token: None,
+            heartbeat_interval: "1s".to_string(),
+            allow_insecure_http: true,
+            run_id: Some("cli-test-run".to_string()),
+            on_worker_drop: "abort".to_string(),
+            max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
+            spec,
+            policy: None,
+            allow_hosts: None,
+            allow_loopback: false,
+            allow_private_cidrs: false,
+            allow_non_loopback_metrics: false,
+            min_workers: 1,
+            connections: None,
+            tls_ca: None,
+        }
+    }
+
+    #[test]
+    fn cli_coordinator_and_worker_invalid_tls_ca_exit_3() {
+        let mut c_args = base_coordinator_args("127.0.0.1:0".parse().unwrap(), None);
+        c_args.tls_ca = Some(PathBuf::from("/nonexistent_loadbench_ca_12345.pem"));
+        assert_eq!(execute_coordinator(&c_args), ExitCode::from(3));
+
+        let w_args = WorkerArgs {
+            connect: "http://127.0.0.1:50051".to_string(),
+            ca: None,
+            cert: None,
+            key: None,
+            token: None,
+            ca_pin: None,
+            worker_id: Some("w1".to_string()),
+            allow_insecure_http: true,
+            policy: None,
+            max_rps: None,
+            max_in_flight: None,
+            allow_hosts: None,
+            allow_loopback: false,
+            allow_private_cidrs: false,
+            tls_ca: Some(PathBuf::from("/nonexistent_loadbench_ca_12345.pem")),
+        };
+        assert_eq!(execute_worker(&w_args), ExitCode::from(3));
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn cli_coordinator_telemetry_ssrf_and_non_loopback_metrics_exit_3() {
+        let dir = std::env::temp_dir().join(format!("lb_cli_coord_tel_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ssrf_spec = dir.join("ssrf_tel.yaml");
+        std::fs::write(
+            &ssrf_spec,
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+telemetry:
+  prometheus_remote_write:
+    endpoint: "http://127.0.0.1:9999/api/v1/write"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        )
+        .unwrap();
+        let args_ssrf = base_coordinator_args("127.0.0.1:0".parse().unwrap(), Some(ssrf_spec));
+        assert_eq!(execute_coordinator(&args_ssrf), ExitCode::from(3));
+
+        let non_loopback_spec = dir.join("non_loopback_ms.yaml");
+        std::fs::write(
+            &non_loopback_spec,
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+telemetry:
+  metrics_server:
+    bind: "0.0.0.0:9090"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        )
+        .unwrap();
+        let args_nl =
+            base_coordinator_args("127.0.0.1:0".parse().unwrap(), Some(non_loopback_spec));
+        assert_eq!(execute_coordinator(&args_nl), ExitCode::from(3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "protocols")]
+    #[test]
+    fn cli_coordinator_feature_parity_mismatch_exits_3() {
+        use loadbench_cluster::grpc::{ConnectRetryConfig, connect_coordinator_client_with_retry};
+        use loadbench_cluster::pb::{
+            CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, RegisterWorkerRequest,
+        };
+
+        let dir = std::env::temp_dir().join(format!("lb_cli_coord_parity_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proto_path = dir.join("echo.proto");
+        std::fs::write(
+            &proto_path,
+            r#"syntax = "proto3";
+package test.echo.v1;
+service EchoService { rpc Echo(EchoMsg) returns (EchoMsg); }
+message EchoMsg { string message = 1; }
+"#,
+        )
+        .unwrap();
+
+        let spec_path = dir.join("grpc.yaml");
+        std::fs::write(
+            &spec_path,
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://127.0.0.1:50055"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "test.echo.v1.EchoService/Echo"
+"#,
+                proto_path.display()
+            ),
+        )
+        .unwrap();
+
+        // Pick a free ephemeral port for the coordinator CLI invocation.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut args = base_coordinator_args(addr, Some(spec_path));
+        args.allow_loopback = true;
+
+        let worker_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let sec = EndpointSecurityConfig {
+                    endpoint: format!("http://{addr}"),
+                    token: None,
+                    allow_insecure_http: true,
+                    ca_cert_pem: None,
+                    client_cert_pem: None,
+                    client_key_pem: None,
+                    ca_pin_sha256: None,
+                };
+                let retry_cfg = ConnectRetryConfig {
+                    max_attempts: 40,
+                    initial_backoff: Duration::from_millis(25),
+                    max_backoff: Duration::from_millis(100),
+                    max_elapsed: Duration::from_secs(5),
+                    connect_timeout: Duration::from_secs(1),
+                };
+                let (mut client, _) = connect_coordinator_client_with_retry(&sec, retry_cfg)
+                    .await
+                    .unwrap();
+                client
+                    .register_worker(RegisterWorkerRequest {
+                        worker_id: "slim-worker-cli".to_string(),
+                        join_token: String::new(),
+                        max_rps_cap: 0,
+                        max_in_flight_cap: 0,
+                        client_time_unix_ms: 1,
+                        features: Some(PbCompiledFeatures {
+                            protocols: false,
+                            http3: false,
+                            telemetry: false,
+                            scripting: false,
+                        }),
+                    })
+                    .await
+                    .unwrap();
+                let mut stream = client
+                    .control_stream(ControlSubscribeRequest {
+                        worker_id: "slim-worker-cli".to_string(),
+                        join_token: String::new(),
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let _ = tokio::time::timeout(Duration::from_secs(3), stream.message()).await;
+            });
+        });
+
+        let code = execute_coordinator(&args);
+        let _ = worker_thread.join();
+        assert_eq!(code, ExitCode::from(3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_exit_code_distinguishes_ctrl_c_130_from_breaker_2() {
+        assert_eq!(coordinator_exit_code(false, false), ExitCode::SUCCESS);
+        assert_eq!(coordinator_exit_code(false, true), ExitCode::from(2));
+        assert_eq!(coordinator_exit_code(true, false), ExitCode::from(130));
+        assert_eq!(coordinator_exit_code(true, true), ExitCode::from(130));
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn cli_distributed_http3_merges_step_and_quic_handshake_series() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use loadbench_cluster::data_sync::prepare_worker_spec;
+        use loadbench_cluster::grpc::{
+            CoordinatorState, WorkerRuntimeState, WorkerSessionOptions,
+            run_worker_session_with_options, spawn_coordinator_server,
+        };
+        use loadbench_cluster::pb::StartRunCommand;
+        use loadbench_cluster::{EndpointSecurityConfig, WorkerPolicyCeiling};
+        use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+        use loadbench_core::metrics::{MetricKey, StatusClass};
+        use loadbench_core::safety::OperatorCliOverrides;
+        use loadbench_core::transport::install_rustls_ring_provider;
+        use quinn::crypto::rustls::QuicServerConfig;
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            install_rustls_ring_provider();
+            let cert = rcgen::generate_simple_self_signed(vec![
+                "127.0.0.1".to_owned(),
+                "localhost".to_owned(),
+            ])
+            .expect("generate self-signed h3 cert");
+            let cert_pem = cert.cert.pem();
+            let key_pem = cert.key_pair.serialize_pem();
+            let certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("parse cert pem");
+            let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
+
+            let mut server_tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server tls config");
+            server_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let quic_server_cfg =
+                QuicServerConfig::try_from(server_tls).expect("quic server config");
+            let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            let server_endpoint =
+                quinn::Endpoint::server(server_cfg, bind_addr).expect("bind h3 server");
+            let h3_addr = server_endpoint.local_addr().expect("local addr");
+            let h3_hits = Arc::new(AtomicUsize::new(0));
+            let h3_hits_srv = Arc::clone(&h3_hits);
+            let server_handle = tokio::spawn(async move {
+                while let Some(incoming) = server_endpoint.accept().await {
+                    let hits = Arc::clone(&h3_hits_srv);
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.await else {
+                            return;
+                        };
+                        let Ok(mut h3_conn) =
+                            h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                        else {
+                            return;
+                        };
+                        while let Ok(Some(resolver)) = h3_conn.accept().await {
+                            let Ok((_req, mut stream)) = resolver.resolve_request().await else {
+                                break;
+                            };
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(())
+                                .unwrap();
+                            if stream.send_response(resp).await.is_err() {
+                                break;
+                            }
+                            if stream
+                                .send_data(Bytes::from_static(br#"{"ok":true}"#))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let _ = stream.finish().await;
+                        }
+                    });
+                }
+            });
+
+            let dir =
+                std::env::temp_dir().join(format!("lb_cli_h3_cluster_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let ca_path = dir.join("h3_ca.pem");
+            std::fs::write(&ca_path, cert_pem.as_bytes()).unwrap();
+            let tls_ca_pem = load_tls_ca_pem(&ca_path).unwrap();
+
+            let yaml = format!(
+                r#"
+version: "1"
+kind: "http3"
+target: "https://{h3_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "350ms"
+scenarios:
+  - name: "h3_flow"
+    steps:
+      - name: "ping"
+        get: "/ping"
+        checks:
+          - status: 200
+"#
+            );
+            let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+                .unwrap()
+                .spec
+                .unwrap();
+            let worker_spec = prepare_worker_spec(&spec).unwrap();
+            let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+
+            let coord_state = Arc::new(CoordinatorState::new(
+                "run-cli-h3",
+                Duration::from_millis(100),
+                None,
+            ));
+            let (coord_tx, coord_rx) = watch::channel(false);
+            let (coord_addr, coord_handle) = spawn_coordinator_server(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&coord_state),
+                None,
+                coord_rx,
+            )
+            .await
+            .unwrap();
+
+            let sec = EndpointSecurityConfig {
+                endpoint: format!("http://{coord_addr}"),
+                token: None,
+                allow_insecure_http: true,
+                ca_cert_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                ca_pin_sha256: None,
+            };
+            let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+                None,
+                &OperatorCliOverrides {
+                    allow_loopback: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let mut w_handles = Vec::new();
+            for id in ["w1", "w2"] {
+                let s = sec.clone();
+                let c = ceiling.clone();
+                let st = Arc::new(WorkerRuntimeState::new(id));
+                let (_tx, rx) = watch::channel(false);
+                let opts = WorkerSessionOptions {
+                    tls_ca_pem: Some(tls_ca_pem.clone()),
+                    metrics_flush_interval: Some(Duration::from_millis(50)),
+                };
+                w_handles.push(tokio::spawn(async move {
+                    run_worker_session_with_options(
+                        &s,
+                        id.to_string(),
+                        c,
+                        st,
+                        rx,
+                        ConnectRetryConfig::default(),
+                        opts,
+                    )
+                    .await
+                }));
+            }
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while coord_state.connected_control_count().await < 2 {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            coord_state
+                .check_and_bind_feature_parity(&spec)
+                .await
+                .unwrap();
+
+            coord_state
+                .broadcast_start_run_scheduled(StartRunCommand {
+                    run_id: "run-cli-h3".to_string(),
+                    target_url: spec.target.clone(),
+                    rate_per_sec: 0,
+                    vus: 2,
+                    max_in_flight: 2,
+                    max_rps: 0,
+                    duration_ms: 350,
+                    start_at_unix_ms: 0,
+                    global_vu_offset: 0,
+                    spec_yaml,
+                    proto_bundle: None,
+                    connections: None,
+                })
+                .await;
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !coord_state.all_workers_finished().await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(h3_hits.load(Ordering::SeqCst) >= 2);
+            assert!(coord_state.total_http_reqs() >= 2);
+            assert_eq!(coord_state.total_http_failed(), 0);
+
+            let (step_count, handshake_count) = coord_state
+                .with_merger(|merger| {
+                    let agg = merger.histogram_aggregator();
+                    let step_len = agg
+                        .by_key(&MetricKey {
+                            scenario: "h3_flow".to_string(),
+                            step: "ping".to_string(),
+                            status_class: StatusClass::Success2xx,
+                            phase_id: None,
+                        })
+                        .map_or(0, |h| h.len());
+                    let hs_len = agg
+                        .by_key(&MetricKey {
+                            scenario: "h3_flow".to_string(),
+                            step: "ping:quic_handshake".to_string(),
+                            status_class: StatusClass::Success2xx,
+                            phase_id: None,
+                        })
+                        .map_or(0, |h| h.len());
+                    (step_len, hs_len)
+                })
+                .await;
+            assert!(
+                step_count >= 2,
+                "expected >= 2 h3 step samples, got {step_count}"
+            );
+            assert!(
+                handshake_count >= 2,
+                "expected >= 2 h3 quic_handshake samples, got {handshake_count}"
+            );
+
+            let _ = coord_state.broadcast_stop("run-cli-h3", "done").await;
+            for h in w_handles {
+                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            }
+            let _ = coord_tx.send(true);
+            let _ = coord_handle.await;
+            server_handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
 }

@@ -8,7 +8,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
+use loadbench_core::config::{CompiledFeatures, Spec, SpecKind};
+use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
+use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
+use loadbench_core::safety::{EffectivePolicy, SsrfPolicy};
+#[cfg(feature = "telemetry")]
+use loadbench_core::safety::{
+    OperatorPolicy, Redactor, canonicalize_ip, ssrf_policy_for_telemetry,
+};
+#[cfg(feature = "telemetry")]
+use loadbench_core::telemetry::{
+    MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig, RemoteWriteExporter,
+    TelemetrySnapshot,
+};
 use loadbench_core::thresholds::AbortOnEvaluator;
+use loadbench_core::transport::{
+    DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -20,19 +36,23 @@ use crate::coordinator::{
     ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop, StartSchedule, WorkerDropAction,
     WorkerSlice,
 };
+#[cfg(feature = "protocols")]
+use crate::data_sync::verify_inline_proto_bundle;
 use crate::data_sync::{
-    FeederBundle, FeederBundleAssembler, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
+    DEFAULT_MAX_BUNDLE_BYTES, DataSyncError, FeederBundle, FeederBundleAssembler,
+    ProtoBundleAssembler, ProtoBundleData, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
     assign_global_vu_offsets,
 };
-use crate::merge::{ClusterMetricsMerger, MergeOutcome};
+use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
 use crate::pb::cluster_service_client::ClusterServiceClient;
 use crate::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::pb::{
-    AckUniqueBatchRequest, AckUniqueBatchResponse, ControlAck, ControlCommand,
-    ControlSubscribeRequest, FeederBundleChunk, FeederBundleRequest, HeartbeatPingCommand,
-    HeartbeatRequest, HeartbeatResponse, LeaseUniqueBatchRequest, LeaseUniqueBatchResponse,
-    MetricsAck, MetricsDeltaMsg, RegisterWorkerRequest, RegisterWorkerResponse, ScaleRateCommand,
-    ScaleRateRequest, StartRunCommand, StopCommand, StopRequest, control_command,
+    AckUniqueBatchRequest, AckUniqueBatchResponse, CompiledFeatures as PbCompiledFeatures,
+    ControlAck, ControlCommand, ControlSubscribeRequest, FeederBundleChunk, FeederBundleRequest,
+    HeartbeatPingCommand, HeartbeatRequest, HeartbeatResponse, LeaseUniqueBatchRequest,
+    LeaseUniqueBatchResponse, MetricsAck, MetricsDeltaMsg, ProtoBundleChunk, ProtoBundleRequest,
+    RegisterWorkerRequest, RegisterWorkerResponse, ScaleRateCommand, ScaleRateRequest,
+    StartRunCommand, StopCommand, StopRequest, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -60,6 +80,7 @@ struct RegisteredWorker {
     last_heartbeat_unix_ms: u64,
     active_vus: u64,
     sent_requests: u64,
+    features: CompiledFeatures,
 }
 
 /// Shared coordinator state.
@@ -75,10 +96,16 @@ pub struct CoordinatorState {
     planner: Mutex<CoordinatorClusterPlanner>,
     merger: Mutex<ClusterMetricsMerger>,
     secret_set: RwLock<SecretSet>,
+    base_taint_secrets: RwLock<Vec<String>>,
+    bound_spec_features: RwLock<Option<Vec<(&'static str, &'static str)>>>,
     feeder_bundles: RwLock<HashMap<String, FeederBundle>>,
+    proto_bundles: RwLock<HashMap<String, ProtoBundleData>>,
     unique_leasers: Mutex<HashMap<String, UniqueBatchLeaser>>,
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
+    telemetry_export_errors_total: AtomicU64,
+    #[cfg(feature = "telemetry")]
+    active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
 
 impl CoordinatorState {
@@ -124,10 +151,16 @@ impl CoordinatorState {
             planner: Mutex::new(planner),
             merger: Mutex::new(merger),
             secret_set: RwLock::new(SecretSet::default()),
+            base_taint_secrets: RwLock::new(Vec::new()),
+            bound_spec_features: RwLock::new(None),
             feeder_bundles: RwLock::new(HashMap::new()),
+            proto_bundles: RwLock::new(HashMap::new()),
             unique_leasers: Mutex::new(HashMap::new()),
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
+            telemetry_export_errors_total: AtomicU64::new(0),
+            #[cfg(feature = "telemetry")]
+            active_metrics_server_addr: std::sync::Mutex::new(None),
         }
     }
 
@@ -174,8 +207,45 @@ impl CoordinatorState {
         self.merger.lock().await.duplicate_bucket_count()
     }
 
-    /// Store and broadcast a [`SecretSet`] update to all connected workers.
-    pub async fn broadcast_secret_set(&self, secret_set: SecretSet) -> u32 {
+    /// Set coordinator-resolved `${ENV_VAR}` taint secrets (filtered to `worker_spec`)
+    /// and broadcast the merged [`SecretSet`] to connected workers.
+    pub async fn set_env_taint_secrets(&self, secrets: Vec<String>) -> u32 {
+        let mut deduped = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for secret in secrets {
+            if secret.chars().count() >= loadbench_core::safety::MIN_TAINT_LEN
+                && seen.insert(secret.clone())
+            {
+                deduped.push(secret);
+            }
+        }
+        {
+            let mut base_guard = self.base_taint_secrets.write().await;
+            *base_guard = deduped.clone();
+        }
+        let merged = {
+            let mut guard = self.secret_set.write().await;
+            guard.taint_secrets = deduped;
+            guard.clone()
+        };
+        let proto = merged.to_proto();
+        self.broadcast_control(control_command::Payload::SecretSet(proto))
+            .await
+    }
+
+    /// Store and broadcast a [`SecretSet`] update to all connected workers,
+    /// preserving any coordinator-configured `base_taint_secrets`.
+    pub async fn broadcast_secret_set(&self, mut secret_set: SecretSet) -> u32 {
+        let base_taints = self.base_taint_secrets.read().await.clone();
+        if !base_taints.is_empty() {
+            let mut seen: std::collections::BTreeSet<String> =
+                secret_set.taint_secrets.iter().cloned().collect();
+            for s in base_taints {
+                if seen.insert(s.clone()) {
+                    secret_set.taint_secrets.push(s);
+                }
+            }
+        }
         let proto = secret_set.to_proto();
         {
             let mut guard = self.secret_set.write().await;
@@ -191,6 +261,153 @@ impl CoordinatorState {
             .write()
             .await
             .insert(bundle.feeder_name.clone(), bundle);
+    }
+
+    /// Register a chunked [`ProtoBundleData`] for worker download via `StreamProtoBundle`.
+    pub async fn register_proto_bundle(&self, bundle: ProtoBundleData) {
+        self.proto_bundles
+            .write()
+            .await
+            .insert(bundle.bundle_id.clone(), bundle);
+    }
+
+    /// Verify both coordinator compiled features (`check_spec_features`) and every registered
+    /// worker's compiled features against all optional capabilities required by `spec`
+    /// (`protocols`, `http3`, `telemetry`, `scripting`).
+    pub async fn check_worker_feature_parity(&self, spec: &Spec) -> Result<(), ClusterError> {
+        loadbench_core::config::check_spec_features(spec)?;
+        let required = loadbench_core::config::required_spec_features(spec);
+        if required.is_empty() {
+            return Ok(());
+        }
+
+        let mut registered: Vec<(String, CompiledFeatures)> = {
+            let guard = self.workers.read().await;
+            guard
+                .iter()
+                .map(|(id, w)| (id.clone(), w.features))
+                .collect()
+        };
+        registered.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (worker_id, features) in registered {
+            for (feature, capability, _) in &required {
+                if !features.supports(feature) {
+                    return Err(ClusterError::FeatureParityMismatch {
+                        worker_id,
+                        feature: (*feature).to_string(),
+                        capability: (*capability).to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically verify worker feature parity against `spec` and bind `required_spec_features`
+    /// so subsequent late-joining workers missing required features are rejected at `register_worker`
+    /// and `control_stream` (closing the pre-flight -> `broadcast_start_run_scheduled` TOCTOU window).
+    pub async fn check_and_bind_feature_parity(&self, spec: &Spec) -> Result<(), ClusterError> {
+        loadbench_core::config::check_spec_features(spec)?;
+        let required = loadbench_core::config::required_spec_features(spec);
+
+        let mut bound_guard = self.bound_spec_features.write().await;
+        let workers_guard = self.workers.read().await;
+
+        if !required.is_empty() {
+            let mut registered: Vec<(String, CompiledFeatures)> = workers_guard
+                .iter()
+                .map(|(id, w)| (id.clone(), w.features))
+                .collect();
+            registered.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (worker_id, features) in registered {
+                for (feature, capability, _) in &required {
+                    if !features.supports(feature) {
+                        return Err(ClusterError::FeatureParityMismatch {
+                            worker_id,
+                            feature: (*feature).to_string(),
+                            capability: (*capability).to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let pairs: Vec<(&'static str, &'static str)> =
+            required.into_iter().map(|(f, c, _)| (f, c)).collect();
+        *bound_guard = Some(pairs);
+        Ok(())
+    }
+
+    /// Wait briefly for connected `ControlStream` receivers to drain/disconnect after `broadcast_stop`.
+    pub async fn wait_for_control_drain(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let any_open = {
+                let guard = self.workers.read().await;
+                guard
+                    .values()
+                    .filter_map(|w| w.control_tx.as_ref())
+                    .any(|tx| !tx.is_closed())
+            };
+            if !any_open || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Total number of non-fatal coordinator telemetry export errors encountered.
+    #[must_use]
+    pub fn telemetry_export_errors_total(&self) -> u64 {
+        self.telemetry_export_errors_total.load(Ordering::Relaxed)
+    }
+
+    /// Number of workers that have emitted their final `is_final = true` metrics delta.
+    pub async fn finished_worker_count(&self) -> usize {
+        self.merger.lock().await.finished_worker_count()
+    }
+
+    /// Returns `true` when at least one worker is registered and all registered workers have
+    /// emitted `is_final = true`.
+    pub async fn all_workers_finished(&self) -> bool {
+        let worker_ids: Vec<String> = {
+            let guard = self.workers.read().await;
+            guard.keys().cloned().collect()
+        };
+        if worker_ids.is_empty() {
+            return false;
+        }
+        let merger = self.merger.lock().await;
+        worker_ids.iter().all(|id| merger.is_worker_finished(id))
+    }
+
+    /// Read the merged [`ClusterMetricsMerger`] state via closure.
+    pub async fn with_merger<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&ClusterMetricsMerger) -> R,
+    {
+        let guard = self.merger.lock().await;
+        f(&guard)
+    }
+
+    /// Local socket address of the coordinator's `/metrics` HTTP server while active.
+    #[cfg(feature = "telemetry")]
+    #[must_use]
+    pub fn metrics_server_addr(&self) -> Option<SocketAddr> {
+        *self
+            .active_metrics_server_addr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Build a merged [`TelemetrySnapshot`] across all workers from coordinator state.
+    #[cfg(feature = "telemetry")]
+    pub async fn build_telemetry_snapshot(&self, region: &str) -> TelemetrySnapshot {
+        let merger = self.merger.lock().await;
+        let health = merger.generator_health();
+        TelemetrySnapshot::from_aggregator(merger.histogram_aggregator(), region, health)
     }
 
     /// Register a [`UniqueBatchLeaser`] for dynamic `unique` feeder batch leasing.
@@ -238,6 +455,7 @@ impl CoordinatorState {
                 vus: cmd.vus,
                 max_in_flight: cmd.max_in_flight,
                 max_rps: cmd.max_rps,
+                connections: cmd.connections,
             });
             planner.compute_slices()
         };
@@ -245,7 +463,7 @@ impl CoordinatorState {
             .await
     }
 
-    /// Shard `rate`, `vus`, `max_in_flight`, and `max_rps` across active workers and
+    /// Shard `rate`, `vus`, `max_in_flight`, `max_rps`, and `connections` across active workers and
     /// schedule a synchronized RTT-compensated start (`T_lead = max(500ms, max_rtt / 2 + 100ms)`).
     pub async fn broadcast_start_run_scheduled(
         &self,
@@ -259,6 +477,7 @@ impl CoordinatorState {
                 vus: cmd.vus,
                 max_in_flight: cmd.max_in_flight,
                 max_rps: cmd.max_rps,
+                connections: cmd.connections,
             });
             let slices = planner.compute_slices();
             let schedule = planner.compute_start_schedule(now_ms);
@@ -305,6 +524,9 @@ impl CoordinatorState {
                     duration_ms: template.duration_ms,
                     start_at_unix_ms,
                     global_vu_offset,
+                    spec_yaml: template.spec_yaml.clone(),
+                    proto_bundle: template.proto_bundle.clone(),
+                    connections: slice.connections,
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -359,6 +581,10 @@ impl CoordinatorState {
         {
             let mut workers = self.workers.write().await;
             workers.remove(worker_id);
+        }
+        {
+            let mut merger = self.merger.lock().await;
+            merger.remove_worker(worker_id);
         }
         {
             let mut leasers = self.unique_leasers.lock().await;
@@ -462,20 +688,51 @@ impl ClusterService for CoordinatorService {
 
         let hb_ms = u64::try_from(self.state.heartbeat_interval.as_millis()).unwrap_or(5_000);
         let lease_ms = hb_ms.saturating_mul(3);
+        let features = req
+            .features
+            .map(|f| CompiledFeatures {
+                protocols: f.protocols,
+                http3: f.http3,
+                telemetry: f.telemetry,
+                scripting: f.scripting,
+            })
+            .unwrap_or_default();
 
+        let bound = self.state.bound_spec_features.read().await;
         let mut workers = self.state.workers.write().await;
+        if let Some(required) = bound.as_ref() {
+            for &(feature, capability) in required {
+                if !features.supports(feature) {
+                    return Ok(Response::new(RegisterWorkerResponse {
+                        accepted: false,
+                        reason: format!(
+                            "worker '{}' is missing required feature '{}' (needed for '{}')",
+                            req.worker_id, feature, capability
+                        ),
+                        run_id: self.state.run_id.clone(),
+                        heartbeat_interval_ms: hb_ms,
+                        lease_timeout_ms: lease_ms,
+                        server_time_unix_ms: unix_ms_now(),
+                    }));
+                }
+            }
+        }
+
         workers
             .entry(req.worker_id.clone())
             .and_modify(|w| {
                 w.last_heartbeat_unix_ms = unix_ms_now();
+                w.features = features;
             })
             .or_insert(RegisteredWorker {
                 control_tx: None,
                 last_heartbeat_unix_ms: unix_ms_now(),
                 active_vus: 0,
                 sent_requests: 0,
+                features,
             });
         drop(workers);
+        drop(bound);
 
         self.state
             .planner
@@ -535,20 +792,41 @@ impl ClusterService for CoordinatorService {
         }
 
         let (tx, rx) = mpsc::channel(32);
+        let bound = self.state.bound_spec_features.read().await;
         let mut workers = self.state.workers.write().await;
-        let entry = workers
-            .entry(req.worker_id)
-            .or_insert_with(|| RegisteredWorker {
-                control_tx: None,
-                last_heartbeat_unix_ms: unix_ms_now(),
-                active_vus: 0,
-                sent_requests: 0,
-            });
-        entry.control_tx = Some(tx.clone());
+        if let Some(required) = bound.as_ref().filter(|req| !req.is_empty()) {
+            let Some(entry) = workers.get_mut(&req.worker_id) else {
+                return Err(Status::failed_precondition(format!(
+                    "worker '{}' must register before opening control stream",
+                    req.worker_id
+                )));
+            };
+            for &(feature, capability) in required {
+                if !entry.features.supports(feature) {
+                    return Err(Status::failed_precondition(format!(
+                        "worker '{}' is missing required feature '{}' (needed for '{}')",
+                        req.worker_id, feature, capability
+                    )));
+                }
+            }
+            entry.control_tx = Some(tx.clone());
+        } else {
+            let entry = workers
+                .entry(req.worker_id)
+                .or_insert_with(|| RegisteredWorker {
+                    control_tx: None,
+                    last_heartbeat_unix_ms: unix_ms_now(),
+                    active_vus: 0,
+                    sent_requests: 0,
+                    features: CompiledFeatures::default(),
+                });
+            entry.control_tx = Some(tx.clone());
+        }
         drop(workers);
+        drop(bound);
 
         let current_secrets = self.state.secret_set.read().await.clone();
-        if current_secrets.version > 0 {
+        if current_secrets.version > 0 || !current_secrets.taint_secrets.is_empty() {
             let seq = self.state.command_seq.fetch_add(1, Ordering::SeqCst);
             let _ = tx
                 .send(Ok(ControlCommand {
@@ -684,6 +962,40 @@ impl ClusterService for CoordinatorService {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
+    type StreamProtoBundleStream = ReceiverStream<Result<ProtoBundleChunk, Status>>;
+
+    async fn stream_proto_bundle(
+        &self,
+        request: Request<ProtoBundleRequest>,
+    ) -> Result<Response<Self::StreamProtoBundleStream>, Status> {
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        let chunks = {
+            let bundles = self.state.proto_bundles.read().await;
+            let Some(bundle) = bundles.get(&req.bundle_id) else {
+                return Err(Status::not_found(format!(
+                    "unknown proto bundle '{}'",
+                    req.bundle_id
+                )));
+            };
+            bundle.to_proto_chunks(&run_id)
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            for chunk in chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
     async fn lease_unique_batch(
         &self,
         request: Request<LeaseUniqueBatchRequest>,
@@ -793,21 +1105,65 @@ pub async fn spawn_coordinator_server(
 }
 
 /// Live worker runtime state observable by callers and tests.
-#[derive(Debug)]
 pub struct WorkerRuntimeState {
     pub worker_id: String,
     pub effective_rate_per_sec: AtomicU64,
     pub effective_vus: AtomicU64,
     pub effective_max_in_flight: AtomicU64,
     pub effective_max_rps: AtomicU64,
+    pub effective_connections: AtomicU64,
     pub global_vu_offset: AtomicU64,
     pub scheduled_start_at_unix_ms: AtomicU64,
     pub partitioned: AtomicBool,
     pub local_abort_tripped: AtomicBool,
     pub aborted: AtomicBool,
     pub lease_expired: AtomicBool,
+    pub run_completed: AtomicBool,
     pub stop_reason: std::sync::Mutex<Option<String>>,
+    pub run_error: std::sync::Mutex<Option<String>>,
+    pub active_runner: std::sync::Mutex<Option<Arc<ScenarioRunner>>>,
     pub secret_store: WorkerSecretStore,
+}
+
+impl std::fmt::Debug for WorkerRuntimeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerRuntimeState")
+            .field("worker_id", &self.worker_id)
+            .field(
+                "effective_rate_per_sec",
+                &self.effective_rate_per_sec.load(Ordering::Relaxed),
+            )
+            .field("effective_vus", &self.effective_vus.load(Ordering::Relaxed))
+            .field(
+                "effective_max_in_flight",
+                &self.effective_max_in_flight.load(Ordering::Relaxed),
+            )
+            .field(
+                "effective_max_rps",
+                &self.effective_max_rps.load(Ordering::Relaxed),
+            )
+            .field(
+                "effective_connections",
+                &self.effective_connections.load(Ordering::Relaxed),
+            )
+            .field(
+                "global_vu_offset",
+                &self.global_vu_offset.load(Ordering::Relaxed),
+            )
+            .field(
+                "scheduled_start_at_unix_ms",
+                &self.scheduled_start_at_unix_ms.load(Ordering::Relaxed),
+            )
+            .field("partitioned", &self.partitioned.load(Ordering::Relaxed))
+            .field(
+                "local_abort_tripped",
+                &self.local_abort_tripped.load(Ordering::Relaxed),
+            )
+            .field("aborted", &self.aborted.load(Ordering::Relaxed))
+            .field("lease_expired", &self.lease_expired.load(Ordering::Relaxed))
+            .field("run_completed", &self.run_completed.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl WorkerRuntimeState {
@@ -819,13 +1175,17 @@ impl WorkerRuntimeState {
             effective_vus: AtomicU64::new(0),
             effective_max_in_flight: AtomicU64::new(0),
             effective_max_rps: AtomicU64::new(0),
+            effective_connections: AtomicU64::new(0),
             global_vu_offset: AtomicU64::new(0),
             scheduled_start_at_unix_ms: AtomicU64::new(0),
             partitioned: AtomicBool::new(false),
             local_abort_tripped: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
+            run_completed: AtomicBool::new(false),
             stop_reason: std::sync::Mutex::new(None),
+            run_error: std::sync::Mutex::new(None),
+            active_runner: std::sync::Mutex::new(None),
             secret_store: WorkerSecretStore::default(),
         }
     }
@@ -839,6 +1199,15 @@ impl WorkerRuntimeState {
             *guard = Some(reason.into());
         }
     }
+}
+
+/// Optional worker execution settings passed to [`run_worker_session_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct WorkerSessionOptions {
+    /// Custom target CA PEM bundle (`--tls-ca`) for HTTP/gRPC/WS/SSE/HTTP3 target connections.
+    pub tls_ca_pem: Option<Vec<u8>>,
+    /// Periodic `StreamMetrics` delta flush interval (defaults to `200ms`).
+    pub metrics_flush_interval: Option<Duration>,
 }
 
 /// Configuration for bounded coordinator connection retries during cluster startup.
@@ -1089,8 +1458,31 @@ pub async fn run_worker_session_with_retry(
     worker_id: String,
     policy_ceiling: WorkerPolicyCeiling,
     runtime_state: Arc<WorkerRuntimeState>,
+    external_shutdown: watch::Receiver<bool>,
+    retry_config: ConnectRetryConfig,
+) -> Result<(), ClusterError> {
+    run_worker_session_with_options(
+        security,
+        worker_id,
+        policy_ceiling,
+        runtime_state,
+        external_shutdown,
+        retry_config,
+        WorkerSessionOptions::default(),
+    )
+    .await
+}
+
+/// Run the worker control + heartbeat + `3x` dead-man lease + workload execution loop
+/// with explicit [`ConnectRetryConfig`] and [`WorkerSessionOptions`].
+pub async fn run_worker_session_with_options(
+    security: &EndpointSecurityConfig,
+    worker_id: String,
+    policy_ceiling: WorkerPolicyCeiling,
+    runtime_state: Arc<WorkerRuntimeState>,
     mut external_shutdown: watch::Receiver<bool>,
     retry_config: ConnectRetryConfig,
+    session_options: WorkerSessionOptions,
 ) -> Result<(), ClusterError> {
     let Some((mut client, token_secret)) =
         connect_coordinator_client_inner(security, retry_config, Some(&mut external_shutdown))
@@ -1100,6 +1492,7 @@ pub async fn run_worker_session_with_retry(
         return Ok(());
     };
     let token = token_secret.unwrap_or_default();
+    let compiled = CompiledFeatures::current();
 
     let mut reg_req = Request::new(RegisterWorkerRequest {
         worker_id: worker_id.clone(),
@@ -1107,6 +1500,12 @@ pub async fn run_worker_session_with_retry(
         max_rps_cap: policy_ceiling.policy.max_rps.unwrap_or(0),
         max_in_flight_cap: policy_ceiling.policy.max_in_flight.unwrap_or(0),
         client_time_unix_ms: unix_ms_now(),
+        features: Some(PbCompiledFeatures {
+            protocols: compiled.protocols,
+            http3: compiled.http3,
+            telemetry: compiled.telemetry,
+            scripting: compiled.scripting,
+        }),
     });
     if !token.is_empty()
         && let Ok(val) = MetadataValue::try_from(token.as_str())
@@ -1116,7 +1515,10 @@ pub async fn run_worker_session_with_retry(
 
     let reg_resp = client.register_worker(reg_req).await?.into_inner();
     if !reg_resp.accepted {
-        return Err(ClusterError::InvalidToken(reg_resp.reason));
+        if reg_resp.reason.to_ascii_lowercase().contains("token") {
+            return Err(ClusterError::InvalidToken(reg_resp.reason));
+        }
+        return Err(ClusterError::RegistrationRejected(reg_resp.reason));
     }
 
     let hb_interval = Duration::from_millis(reg_resp.heartbeat_interval_ms.max(10));
@@ -1147,12 +1549,18 @@ pub async fn run_worker_session_with_retry(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    let (active_vus, sent_requests) = hb_state
+                        .active_runner
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|r| (r.active_vus(), r.live_metrics().http_reqs_total)))
+                        .unwrap_or((0, 0));
                     let resp = hb_client.heartbeat(HeartbeatRequest {
                         worker_id: hb_worker_id.clone(),
                         run_id: hb_run_id.clone(),
                         seq,
-                        active_vus: 0,
-                        sent_requests: 0,
+                        active_vus,
+                        sent_requests,
                     }).await;
                     seq = seq.saturating_add(1);
                     match resp {
@@ -1161,6 +1569,7 @@ pub async fn run_worker_session_with_retry(
                             let inner = r.into_inner();
                             if inner.abort {
                                 hb_state.set_stopped(inner.abort_reason, false);
+                                trigger_active_runner_stop(&hb_state);
                                 let _ = hb_abort_tx.send(true);
                                 break;
                             }
@@ -1198,6 +1607,7 @@ pub async fn run_worker_session_with_retry(
                             format!("dead-man lease expired after {:?}", watchdog_lease.lease_timeout()),
                             true,
                         );
+                        trigger_active_runner_stop(&watchdog_state);
                         let _ = watchdog_abort_tx.send(true);
                         break;
                     }
@@ -1211,15 +1621,26 @@ pub async fn run_worker_session_with_retry(
         }
     });
 
+    let (run_err_tx, mut run_err_rx) = mpsc::channel::<ClusterError>(4);
+    let mut active_run_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut result = Ok(());
     loop {
         tokio::select! {
+            Some(err) = run_err_rx.recv() => {
+                runtime_state.set_stopped(err.to_string(), false);
+                trigger_active_runner_stop(&runtime_state);
+                let _ = abort_tx.send(true);
+                result = Err(err);
+                break;
+            }
             msg = control_stream.message() => {
                 match msg {
                     Ok(Some(cmd)) => {
                         match cmd.payload {
                             Some(control_command::Payload::StartRun(start)) => {
-                                if let Err(err) = policy_ceiling.check_target_url(&start.target_url) {
+                                if !start.target_url.is_empty()
+                                    && let Err(err) = policy_ceiling.check_target_url(&start.target_url)
+                                {
                                     runtime_state.set_stopped(err.to_string(), false);
                                     let _ = abort_tx.send(true);
                                     result = Err(err);
@@ -1228,19 +1649,65 @@ pub async fn run_worker_session_with_retry(
                                 let clamped_rate = policy_ceiling.clamp_rate(start.rate_per_sec);
                                 let clamped_in_flight = policy_ceiling.clamp_in_flight(start.max_in_flight);
                                 let clamped_max_rps = policy_ceiling.clamp_rate(start.max_rps);
+                                let clamped_connections = start
+                                    .connections
+                                    .map(|c| policy_ceiling.clamp_in_flight(c));
                                 runtime_state.effective_rate_per_sec.store(clamped_rate, Ordering::SeqCst);
                                 runtime_state.effective_vus.store(start.vus, Ordering::SeqCst);
                                 runtime_state.effective_max_in_flight.store(clamped_in_flight, Ordering::SeqCst);
                                 runtime_state.effective_max_rps.store(clamped_max_rps, Ordering::SeqCst);
+                                runtime_state
+                                    .effective_connections
+                                    .store(clamped_connections.unwrap_or(0), Ordering::SeqCst);
                                 runtime_state.global_vu_offset.store(start.global_vu_offset, Ordering::SeqCst);
                                 runtime_state.scheduled_start_at_unix_ms.store(start.start_at_unix_ms, Ordering::SeqCst);
+
+                                if !start.spec_yaml.is_empty() {
+                                    if let Some(prev) = active_run_task.take() {
+                                        trigger_active_runner_stop(&runtime_state);
+                                        let _ = prev.await;
+                                    }
+                                    let run_client = client.clone();
+                                    let run_worker_id = worker_id.clone();
+                                    let run_policy = policy_ceiling.clone();
+                                    let run_state = Arc::clone(&runtime_state);
+                                    let run_abort_rx = abort_rx.clone();
+                                    let run_opts = session_options.clone();
+                                    let err_tx = run_err_tx.clone();
+                                    active_run_task = Some(tokio::spawn(async move {
+                                        if let Err(err) = execute_worker_spec_run(
+                                            run_client,
+                                            run_worker_id,
+                                            run_policy,
+                                            run_state.clone(),
+                                            start,
+                                            clamped_rate,
+                                            clamped_in_flight,
+                                            clamped_max_rps,
+                                            clamped_connections,
+                                            run_opts,
+                                            run_abort_rx,
+                                        ).await {
+                                            if let Ok(mut g) = run_state.run_error.lock() {
+                                                *g = Some(err.to_string());
+                                            }
+                                            let _ = err_tx.send(err).await;
+                                        }
+                                    }));
+                                }
                             }
                             Some(control_command::Payload::ScaleRate(scale)) => {
                                 let clamped = policy_ceiling.clamp_rate(scale.new_rate_per_sec);
                                 runtime_state.effective_rate_per_sec.store(clamped, Ordering::SeqCst);
+                                if let Ok(guard) = runtime_state.active_runner.lock()
+                                    && let Some(runner) = guard.as_ref()
+                                {
+                                    runner.set_max_rps(Some(clamped));
+                                }
                             }
                             Some(control_command::Payload::Stop(stop)) => {
                                 runtime_state.set_stopped(stop.reason, false);
+                                trigger_active_runner_stop(&runtime_state);
                                 let _ = abort_tx.send(true);
                                 break;
                             }
@@ -1263,6 +1730,7 @@ pub async fn run_worker_session_with_retry(
             }
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
+                    trigger_active_runner_stop(&runtime_state);
                     if runtime_state.lease_expired.load(Ordering::SeqCst) {
                         result = Err(ClusterError::LeaseExpired(lease.lease_timeout()));
                     }
@@ -1272,6 +1740,7 @@ pub async fn run_worker_session_with_retry(
             _ = external_shutdown.changed() => {
                 if *external_shutdown.borrow() {
                     runtime_state.set_stopped("shutdown signal", false);
+                    trigger_active_runner_stop(&runtime_state);
                     let _ = abort_tx.send(true);
                     break;
                 }
@@ -1280,9 +1749,899 @@ pub async fn run_worker_session_with_retry(
     }
 
     let _ = abort_tx.send(true);
+    trigger_active_runner_stop(&runtime_state);
+    if let Some(handle) = active_run_task {
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
     let _ = hb_task.await;
     let _ = watchdog_task.await;
     result
+}
+
+fn trigger_active_runner_stop(runtime_state: &WorkerRuntimeState) {
+    if let Ok(guard) = runtime_state.active_runner.lock()
+        && let Some(runner) = guard.as_ref()
+    {
+        runner.shutdown_signal().trigger_graceful_stop();
+    }
+}
+
+fn ssrf_policy_from_effective_policy(effective: &EffectivePolicy) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: effective.allow_hosts.clone(),
+        allow_loopback: if effective.cidrs.allow_loopback {
+            Some(effective.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
+        allow_metadata: effective.cidrs.allow_metadata,
+        respect_proxy_env: effective.cidrs.allow_proxy_env,
+        max_redirects: 10,
+    }
+}
+
+fn scale_phase_value(orig: u64, peak: u64, slice: u64) -> u64 {
+    if slice == 0 || orig == 0 {
+        return 0;
+    }
+    if peak == 0 || orig == peak {
+        return slice;
+    }
+    ((u128::from(orig) * u128::from(slice) + (u128::from(peak) / 2)) / u128::from(peak))
+        .min(u128::from(slice)) as u64
+}
+
+fn apply_slice_to_worker_spec(
+    spec: &mut Spec,
+    clamped_rate: u64,
+    vus: u64,
+    clamped_in_flight: u64,
+    clamped_max_rps: u64,
+) {
+    use loadbench_core::config::ExecutorKind;
+
+    let mut peak_vus = 0u64;
+    let mut peak_rate = 0u64;
+    for phase in &spec.phases {
+        if let Some(v) = phase.vus {
+            peak_vus = peak_vus.max(v);
+        }
+        if let Some(v) = phase.start_vus {
+            peak_vus = peak_vus.max(v);
+        }
+        if let Some(v) = phase.end_vus {
+            peak_vus = peak_vus.max(v);
+        }
+        if let Some(r) = phase.rate {
+            peak_rate = peak_rate.max(r);
+        }
+        if let Some(r) = phase.start_rate {
+            peak_rate = peak_rate.max(r);
+        }
+        if let Some(r) = phase.end_rate {
+            peak_rate = peak_rate.max(r);
+        }
+    }
+
+    for phase in &mut spec.phases {
+        match phase.executor {
+            ExecutorKind::ConstantVus => {
+                let orig = phase.vus.unwrap_or(vus);
+                phase.vus = Some(scale_phase_value(orig, peak_vus, vus));
+            }
+            ExecutorKind::RampingVus => {
+                let orig_s = phase.start_vus.unwrap_or(0);
+                let orig_e = phase.end_vus.unwrap_or(vus);
+                phase.start_vus = Some(scale_phase_value(orig_s, peak_vus, vus));
+                phase.end_vus = Some(scale_phase_value(orig_e, peak_vus, vus));
+            }
+            ExecutorKind::ConstantArrivalRate => {
+                let orig = phase.rate.unwrap_or(clamped_rate);
+                phase.rate = Some(scale_phase_value(orig, peak_rate, clamped_rate));
+            }
+            ExecutorKind::RampingArrivalRate => {
+                let orig_s = phase.start_rate.unwrap_or(0);
+                let orig_e = phase.end_rate.unwrap_or(clamped_rate);
+                phase.start_rate = Some(scale_phase_value(orig_s, peak_rate, clamped_rate));
+                phase.end_rate = Some(scale_phase_value(orig_e, peak_rate, clamped_rate));
+            }
+        }
+        if clamped_in_flight > 0
+            || phase.max_in_flight.is_some()
+            || spec.safety.max_in_flight.is_some()
+        {
+            phase.max_in_flight = Some(
+                phase
+                    .max_in_flight
+                    .map_or(clamped_in_flight, |v| v.min(clamped_in_flight)),
+            );
+        }
+    }
+
+    if spec.safety.max_rps.is_some() || clamped_max_rps > 0 {
+        spec.safety.max_rps = Some(
+            spec.safety
+                .max_rps
+                .map_or(clamped_max_rps, |v| v.min(clamped_max_rps)),
+        );
+    }
+    if spec.safety.max_in_flight.is_some() || clamped_in_flight > 0 {
+        spec.safety.max_in_flight = Some(
+            spec.safety
+                .max_in_flight
+                .map_or(clamped_in_flight, |v| v.min(clamped_in_flight)),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_worker_spec_run(
+    mut client: ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: String,
+    policy_ceiling: WorkerPolicyCeiling,
+    runtime_state: Arc<WorkerRuntimeState>,
+    start: StartRunCommand,
+    clamped_rate: u64,
+    clamped_in_flight: u64,
+    clamped_max_rps: u64,
+    clamped_connections: Option<u64>,
+    session_options: WorkerSessionOptions,
+    mut abort_rx: watch::Receiver<bool>,
+) -> Result<(), ClusterError> {
+    let mut worker_spec: Spec = serde_json::from_str(&start.spec_yaml).map_err(|e| {
+        ClusterError::DataSync(crate::data_sync::DataSyncError::InvalidConfig(format!(
+            "invalid serialized worker spec: {e}"
+        )))
+    })?;
+    policy_ceiling.check_target_url(&worker_spec.target)?;
+    // Defense in depth: workers never run lifecycle steps or export telemetry directly.
+    worker_spec.setup.clear();
+    worker_spec.teardown.clear();
+    worker_spec.auth = None;
+    worker_spec.telemetry = None;
+
+    apply_slice_to_worker_spec(
+        &mut worker_spec,
+        clamped_rate,
+        start.vus,
+        clamped_in_flight,
+        clamped_max_rps,
+    );
+
+    #[cfg(feature = "protocols")]
+    let preloaded_descriptor_pool = if let Some(bundle) = &start.proto_bundle {
+        let bytes = if bundle.streamed {
+            fetch_verified_proto_bundle(&mut client, &worker_id, &start.run_id, bundle).await?
+        } else {
+            verify_inline_proto_bundle(bundle)?
+        };
+        Some(
+            loadbench_core::protocols::load_descriptor_pool_from_bytes(&bytes).map_err(|e| {
+                ClusterError::DataSync(crate::data_sync::DataSyncError::InvalidConfig(format!(
+                    "failed to decode ProtoBundle descriptor set: {e}"
+                )))
+            })?,
+        )
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "protocols"))]
+    if start.proto_bundle.is_some() {
+        return Err(ClusterError::Config(
+            loadbench_core::config::ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "grpc",
+                path: "/grpc".to_string(),
+            },
+        ));
+    }
+    #[cfg(not(feature = "protocols"))]
+    let _ = &mut client;
+
+    let effective = policy_ceiling.policy.intersect(&worker_spec.safety);
+    let ssrf_policy = ssrf_policy_from_effective_policy(&effective);
+    let timeouts = TransportTimeouts {
+        connect: worker_spec.timeouts.connect_duration()?,
+        tls: worker_spec.timeouts.tls_duration()?,
+        request: worker_spec.timeouts.request_duration()?,
+        graceful_stop: worker_spec.timeouts.graceful_stop_duration()?,
+    };
+    let mut transport_config = TransportConfig {
+        pool_mode: PoolMode::PerVu,
+        timeouts,
+        ..TransportConfig::default()
+    };
+    transport_config.tls.custom_ca_pem = session_options.tls_ca_pem;
+
+    let dns = Arc::new(
+        DnsResolver::new(DnsMode::Cache)
+            .map_err(|e| ClusterError::Io(std::io::Error::other(e.to_string())))?,
+    );
+
+    let mut runner_options = RunnerOptions::default()
+        .with_allow_telemetry_export(false)
+        .with_allow_metrics_server(false)
+        .with_allow_scripting(true)
+        .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
+    if let Some(max_ops) = policy_ceiling.policy.max_hook_operations {
+        runner_options = runner_options.with_max_hook_operations(max_ops);
+    }
+    if let Some(conn_cap) = clamped_connections {
+        let cap = usize::try_from(conn_cap).unwrap_or(usize::MAX);
+        match worker_spec.kind {
+            SpecKind::Grpc => {
+                runner_options = runner_options.with_max_grpc_connections(cap);
+            }
+            SpecKind::Ws => {
+                runner_options = runner_options.with_max_ws_connections(cap);
+            }
+            _ => {}
+        }
+    }
+    #[cfg(feature = "protocols")]
+    {
+        runner_options.grpc_descriptor_pool = preloaded_descriptor_pool;
+    }
+
+    let runner = Arc::new(
+        ScenarioRunner::new_with_options(
+            worker_spec,
+            effective,
+            Some(ssrf_policy),
+            runtime_state.secret_store.redactor().clone(),
+            transport_config,
+            dns,
+            DEFAULT_ERROR_RING_CAPACITY,
+            runner_options,
+        )
+        .await?,
+    );
+
+    if let Ok(mut guard) = runtime_state.active_runner.lock() {
+        *guard = Some(Arc::clone(&runner));
+    }
+
+    if *abort_rx.borrow() {
+        runner.shutdown_signal().trigger_graceful_stop();
+        if let Ok(mut guard) = runtime_state.active_runner.lock() {
+            *guard = None;
+        }
+        return Ok(());
+    }
+
+    // Wait until coordinated RTT-compensated start timestamp if scheduled in the future.
+    let now_ms = unix_ms_now();
+    if start.start_at_unix_ms > now_ms {
+        let wait_dur = Duration::from_millis(start.start_at_unix_ms - now_ms);
+        tokio::select! {
+            _ = tokio::time::sleep(wait_dur) => {}
+            _ = abort_rx.changed() => {
+                if *abort_rx.borrow() {
+                    if let Ok(mut guard) = runtime_state.active_runner.lock() {
+                        *guard = None;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let run_started = Instant::now();
+    let (metrics_tx, metrics_rx) = mpsc::channel::<MetricsDeltaMsg>(64);
+    let mut stream_client = client.clone();
+    let stream_handle = tokio::spawn(async move {
+        stream_client
+            .stream_metrics(ReceiverStream::new(metrics_rx))
+            .await
+    });
+
+    let extractor = Arc::new(Mutex::new(WorkerMetricsDeltaExtractor::new()));
+    let flush_interval = session_options
+        .metrics_flush_interval
+        .unwrap_or(Duration::from_millis(200))
+        .max(Duration::from_millis(20));
+
+    let (stop_metrics_tx, mut stop_metrics_rx) = watch::channel(false);
+    let periodic_runner = Arc::clone(&runner);
+    let periodic_extractor = Arc::clone(&extractor);
+    let periodic_tx = metrics_tx.clone();
+    let periodic_worker_id = worker_id.clone();
+    let periodic_run_id = start.run_id.clone();
+    let periodic_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(flush_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                changed = stop_metrics_rx.changed() => {
+                    if changed.is_err() || *stop_metrics_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let maybe_msg = {
+                        let mut ext = periodic_extractor.lock().await;
+                        ext.extract_from_runner(
+                            &periodic_runner,
+                            &periodic_worker_id,
+                            &periodic_run_id,
+                            elapsed_ms,
+                            false,
+                        )
+                    };
+                    if let Ok(Some(msg)) = maybe_msg
+                        && periodic_tx.send(msg).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let run_res = runner.run(false).await;
+
+    let _ = stop_metrics_tx.send(true);
+    let _ = periodic_handle.await;
+
+    let final_elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let final_msg = {
+        let mut ext = extractor.lock().await;
+        ext.extract_from_runner(&runner, &worker_id, &start.run_id, final_elapsed_ms, true)
+    };
+    if let Ok(Some(msg)) = final_msg {
+        let _ = metrics_tx.send(msg).await;
+    }
+    drop(metrics_tx);
+    let _ = stream_handle.await;
+
+    if let Ok(mut guard) = runtime_state.active_runner.lock() {
+        *guard = None;
+    }
+    runtime_state.run_completed.store(true, Ordering::SeqCst);
+
+    run_res.map(|_| ()).map_err(ClusterError::Runner)
+}
+
+/// Resolve `spec.grpc` once on the coordinator into a bounded [`ProtoBundleData`]
+/// (supporting `descriptor_set`, `proto_files`+`include_paths`, and `reflection: true`).
+#[cfg(feature = "protocols")]
+pub async fn resolve_spec_proto_bundle(
+    spec: &Spec,
+    ssrf_policy: SsrfPolicy,
+    timeouts: TransportTimeouts,
+    dns: loadbench_core::transport::SharedDnsResolver,
+    tls: &loadbench_core::transport::TlsOptions,
+    max_bundle_bytes: u64,
+) -> Result<Option<ProtoBundleData>, ClusterError> {
+    if spec.kind != SpecKind::Grpc {
+        return Ok(None);
+    }
+    let Some(grpc_cfg) = &spec.grpc else {
+        return Err(ClusterError::Config(
+            loadbench_core::config::ConfigError::SemanticValidation {
+                instance_path: "/grpc".to_string(),
+                message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
+            },
+        ));
+    };
+    let target_uri: tonic::transport::Uri = spec.target.parse().map_err(|e| {
+        ClusterError::Config(loadbench_core::config::ConfigError::SemanticValidation {
+            instance_path: "/target".to_string(),
+            message: format!("invalid gRPC target URI '{}': {e}", spec.target),
+        })
+    })?;
+    let connector = Arc::new(
+        loadbench_core::protocols::ProtocolConnector::with_ssrf_policy(
+            dns,
+            ssrf_policy,
+            timeouts,
+            tls,
+        )
+        .map_err(|e| ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(e)))?,
+    );
+    let bytes =
+        loadbench_core::protocols::resolve_grpc_descriptor_bytes(grpc_cfg, connector, &target_uri)
+            .await
+            .map_err(|e| ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(e)))?;
+    let bundle = ProtoBundleData::from_bytes("grpc-descriptors", &bytes, max_bundle_bytes)?;
+    Ok(Some(bundle))
+}
+
+/// Download and reassemble a `<= 1 MB`-chunked gRPC `ProtoBundle` from the coordinator.
+pub async fn fetch_proto_bundle(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    bundle_id: &str,
+) -> Result<Vec<u8>, ClusterError> {
+    let mut stream = client
+        .stream_proto_bundle(ProtoBundleRequest {
+            worker_id: worker_id.to_string(),
+            run_id: run_id.to_string(),
+            bundle_id: bundle_id.to_string(),
+        })
+        .await?
+        .into_inner();
+
+    let mut assembler = ProtoBundleAssembler::new();
+    while let Some(chunk) = stream.message().await? {
+        if let Some(bytes) = assembler.push_chunk(chunk)? {
+            return Ok(bytes);
+        }
+    }
+
+    Err(ClusterError::DataSync(
+        crate::data_sync::DataSyncError::InvalidConfig(format!(
+            "proto bundle stream '{bundle_id}' ended before final chunk"
+        )),
+    ))
+}
+
+/// Download and reassemble a `<= 1 MB`-chunked gRPC `ProtoBundle` from the coordinator,
+/// cross-checking expected `total_bytes`, non-empty `bundle_sha256`, and bounded size
+/// against `StartRunCommand.proto_bundle`.
+pub async fn fetch_verified_proto_bundle(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    expected: &crate::pb::ProtoBundle,
+) -> Result<Vec<u8>, ClusterError> {
+    if expected.bundle_sha256.trim().is_empty() {
+        return Err(ClusterError::DataSync(DataSyncError::InvalidConfig(
+            "ProtoBundle must include a non-empty bundle_sha256".to_string(),
+        )));
+    }
+    let mut assembler = ProtoBundleAssembler::with_expected(
+        DEFAULT_MAX_BUNDLE_BYTES,
+        expected.total_bytes,
+        &expected.bundle_sha256,
+    )?;
+
+    let mut stream = client
+        .stream_proto_bundle(ProtoBundleRequest {
+            worker_id: worker_id.to_string(),
+            run_id: run_id.to_string(),
+            bundle_id: expected.bundle_id.clone(),
+        })
+        .await?
+        .into_inner();
+
+    while let Some(chunk) = stream.message().await? {
+        if let Some(bytes) = assembler.push_chunk(chunk)? {
+            return Ok(bytes);
+        }
+    }
+
+    Err(ClusterError::DataSync(DataSyncError::IncompleteBundle {
+        received: assembler.received_bytes(),
+        expected: expected.total_bytes,
+    }))
+}
+
+/// Coordinator-side telemetry exporter configuration (`#[cfg(feature = "telemetry")]`).
+#[cfg(feature = "telemetry")]
+#[derive(Clone)]
+pub struct CoordinatorTelemetryConfig {
+    pub telemetry: loadbench_core::config::TelemetryConfig,
+    pub operator_policy: OperatorPolicy,
+    pub allow_non_loopback_metrics: bool,
+    pub redactor: Redactor,
+    pub dns: loadbench_core::transport::SharedDnsResolver,
+    pub tls: loadbench_core::transport::TlsOptions,
+}
+
+#[cfg(feature = "telemetry")]
+struct CompiledCoordRemoteWrite {
+    interval: Duration,
+    exporter: Arc<RemoteWriteExporter>,
+}
+
+#[cfg(feature = "telemetry")]
+struct CompiledCoordOtlp {
+    interval: Duration,
+    exporter: Arc<OtlpExporter>,
+}
+
+#[cfg(feature = "telemetry")]
+struct CompiledCoordMetricsServer {
+    bind: SocketAddr,
+    auth_token: Option<String>,
+}
+
+/// Validated, pre-compiled coordinator telemetry sinks ready to start exporting.
+#[cfg(feature = "telemetry")]
+pub struct CompiledCoordinatorTelemetry {
+    region: String,
+    redactor: Redactor,
+    remote_write: Option<CompiledCoordRemoteWrite>,
+    otlp: Option<CompiledCoordOtlp>,
+    metrics_server: Option<CompiledCoordMetricsServer>,
+}
+
+#[cfg(feature = "telemetry")]
+impl CompiledCoordinatorTelemetry {
+    /// Validate and construct telemetry exporters against `ssrf_policy_for_telemetry(&operator_policy)`.
+    pub fn compile(cfg: CoordinatorTelemetryConfig) -> Result<Self, ClusterError> {
+        let tel_cfg = &cfg.telemetry;
+        if let Some(ms) = &tel_cfg.metrics_server
+            && let Some(tok) = &ms.auth_token
+        {
+            cfg.redactor.add_global_secret(tok);
+        }
+        if let Some(rw) = &tel_cfg.prometheus_remote_write {
+            for val in rw.headers.values() {
+                cfg.redactor.add_header_secret(val);
+            }
+        }
+        if let Some(otlp) = &tel_cfg.otlp {
+            for val in otlp.headers.values() {
+                cfg.redactor.add_header_secret(val);
+            }
+        }
+
+        let telemetry_ssrf = ssrf_policy_for_telemetry(&cfg.operator_policy);
+
+        let remote_write = if let Some(rw) = &tel_cfg.prometheus_remote_write {
+            let timeout = loadbench_core::config::parse_duration(
+                &rw.timeout,
+                "/telemetry/prometheus_remote_write/timeout",
+            )?;
+            let interval = loadbench_core::config::parse_duration(
+                &rw.interval,
+                "/telemetry/prometheus_remote_write/interval",
+            )?;
+            if timeout.is_zero() || interval.is_zero() {
+                return Err(ClusterError::TelemetryConfig(
+                    "telemetry.prometheus_remote_write timeout and interval must be > 0"
+                        .to_string(),
+                ));
+            }
+            let headers: Vec<(String, String)> = rw
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let exporter = RemoteWriteExporter::new_with_transport(
+                RemoteWriteConfig {
+                    endpoint: rw.endpoint.clone(),
+                    headers,
+                    timeout,
+                },
+                telemetry_ssrf.clone(),
+                Arc::clone(&cfg.dns),
+                cfg.tls.clone(),
+                cfg.redactor.clone(),
+            )?;
+            Some(CompiledCoordRemoteWrite {
+                interval,
+                exporter: Arc::new(exporter),
+            })
+        } else {
+            None
+        };
+
+        let otlp = if let Some(otlp_cfg) = &tel_cfg.otlp {
+            let timeout = loadbench_core::config::parse_duration(
+                &otlp_cfg.timeout,
+                "/telemetry/otlp/timeout",
+            )?;
+            let interval = loadbench_core::config::parse_duration(
+                &otlp_cfg.interval,
+                "/telemetry/otlp/interval",
+            )?;
+            if timeout.is_zero() || interval.is_zero() {
+                return Err(ClusterError::TelemetryConfig(
+                    "telemetry.otlp timeout and interval must be > 0".to_string(),
+                ));
+            }
+            let headers: Vec<(String, String)> = otlp_cfg
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let exporter = OtlpExporter::new_with_transport(
+                OtlpConfig {
+                    endpoint: otlp_cfg.endpoint.clone(),
+                    headers,
+                    timeout,
+                },
+                telemetry_ssrf,
+                Arc::clone(&cfg.dns),
+                cfg.tls.clone(),
+                cfg.redactor.clone(),
+            )?;
+            Some(CompiledCoordOtlp {
+                interval,
+                exporter: Arc::new(exporter),
+            })
+        } else {
+            None
+        };
+
+        let metrics_server = if let Some(ms) = &tel_cfg.metrics_server {
+            let bind: SocketAddr = ms.bind.parse().map_err(|err| {
+                ClusterError::TelemetryConfig(format!(
+                    "invalid SocketAddr '{}' for telemetry.metrics_server.bind: {err}",
+                    ms.bind
+                ))
+            })?;
+            if !cfg.allow_non_loopback_metrics && !canonicalize_ip(bind.ip()).is_loopback() {
+                return Err(ClusterError::TelemetryConfig(format!(
+                    "telemetry.metrics_server.bind '{}' is non-loopback; pass --allow-non-loopback-metrics to permit non-loopback binding",
+                    ms.bind
+                )));
+            }
+            Some(CompiledCoordMetricsServer {
+                bind,
+                auth_token: ms.auth_token.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            region: tel_cfg.region.clone(),
+            redactor: cfg.redactor,
+            remote_write,
+            otlp,
+            metrics_server,
+        })
+    }
+
+    /// Bind optional `/metrics` server and spawn periodic Remote Write / OTLP export tasks
+    /// using `MissedTickBehavior::Skip`.
+    pub async fn start(
+        self,
+        state: Arc<CoordinatorState>,
+    ) -> Result<CoordinatorTelemetryHandle, ClusterError> {
+        let initial_snapshot = state.build_telemetry_snapshot(&self.region).await;
+        let snapshot_lock = Arc::new(RwLock::new(initial_snapshot));
+
+        let metrics_server = if let Some(ms_cfg) = &self.metrics_server {
+            let server = MetricsServer::bind_with_auth(
+                ms_cfg.bind,
+                Arc::clone(&snapshot_lock),
+                ms_cfg.auth_token.clone(),
+            )
+            .await?;
+            let local_addr = server.local_addr();
+            *state
+                .active_metrics_server_addr
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(local_addr);
+            Some(server)
+        } else {
+            None
+        };
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut tasks = Vec::new();
+
+        if let Some(rw) = &self.remote_write {
+            let st_c = Arc::clone(&state);
+            let snap_c = Arc::clone(&snapshot_lock);
+            let exporter = Arc::clone(&rw.exporter);
+            let redactor = self.redactor.clone();
+            let region = self.region.clone();
+            let interval = rw.interval;
+            let mut rx = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + interval;
+                let mut ticker = tokio::time::interval_at(start, interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            let snapshot = st_c.build_telemetry_snapshot(&region).await;
+                            {
+                                let mut guard = snap_c.write().await;
+                                *guard = snapshot.clone();
+                            }
+                            let export_res = tokio::select! {
+                                biased;
+                                changed = rx.changed() => {
+                                    if changed.is_err() || *rx.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                res = exporter.export(&snapshot) => res,
+                            };
+                            if let Err(err) = export_res {
+                                st_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
+                                let scrubbed = redactor.scrub_str(&err.to_string());
+                                eprintln!("warning: coordinator prometheus_remote_write export failed: {scrubbed}");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        if let Some(otlp) = &self.otlp {
+            let st_c = Arc::clone(&state);
+            let snap_c = Arc::clone(&snapshot_lock);
+            let exporter = Arc::clone(&otlp.exporter);
+            let redactor = self.redactor.clone();
+            let region = self.region.clone();
+            let interval = otlp.interval;
+            let mut rx = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + interval;
+                let mut ticker = tokio::time::interval_at(start, interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            let snapshot = st_c.build_telemetry_snapshot(&region).await;
+                            {
+                                let mut guard = snap_c.write().await;
+                                *guard = snapshot.clone();
+                            }
+                            let export_res = tokio::select! {
+                                biased;
+                                changed = rx.changed() => {
+                                    if changed.is_err() || *rx.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                res = exporter.export(&snapshot) => res,
+                            };
+                            if let Err(err) = export_res {
+                                st_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
+                                let scrubbed = redactor.scrub_str(&err.to_string());
+                                eprintln!("warning: coordinator otlp export failed: {scrubbed}");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        if metrics_server.is_some() {
+            let st_c = Arc::clone(&state);
+            let snap_c = Arc::clone(&snapshot_lock);
+            let region = self.region.clone();
+            let mut rx = stop_rx;
+            tasks.push(tokio::spawn(async move {
+                let refresh = Duration::from_millis(100);
+                let start = tokio::time::Instant::now() + refresh;
+                let mut ticker = tokio::time::interval_at(start, refresh);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            let snapshot = st_c.build_telemetry_snapshot(&region).await;
+                            let mut guard = snap_c.write().await;
+                            *guard = snapshot;
+                        }
+                    }
+                }
+            }));
+        }
+
+        Ok(CoordinatorTelemetryHandle {
+            region: self.region,
+            redactor: self.redactor,
+            remote_write: self.remote_write.map(|r| r.exporter),
+            otlp: self.otlp.map(|o| o.exporter),
+            snapshot_lock,
+            metrics_server,
+            stop_tx,
+            tasks,
+        })
+    }
+}
+
+/// Active coordinator-side telemetry export handle.
+#[cfg(feature = "telemetry")]
+pub struct CoordinatorTelemetryHandle {
+    region: String,
+    redactor: Redactor,
+    remote_write: Option<Arc<RemoteWriteExporter>>,
+    otlp: Option<Arc<OtlpExporter>>,
+    snapshot_lock: Arc<RwLock<TelemetrySnapshot>>,
+    metrics_server: Option<MetricsServer>,
+    stop_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(feature = "telemetry")]
+impl CoordinatorTelemetryHandle {
+    /// Stop periodic exporters, perform a `graceful_stop`-bounded final `TelemetrySnapshot`
+    /// export flush across configured sinks, and shut down `/metrics`.
+    pub async fn finish(self, state: &Arc<CoordinatorState>, graceful_stop: Duration) {
+        let _ = self.stop_tx.send(true);
+        for handle in self.tasks {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(250), handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
+
+        let final_snapshot = state.build_telemetry_snapshot(&self.region).await;
+        {
+            let mut guard = self.snapshot_lock.write().await;
+            *guard = final_snapshot.clone();
+        }
+
+        if self.remote_write.is_some() || self.otlp.is_some() {
+            let flush_fut = async {
+                let rw_fut = async {
+                    if let Some(rw) = &self.remote_write
+                        && let Err(err) = rw.export(&final_snapshot).await
+                    {
+                        state
+                            .telemetry_export_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let scrubbed = self.redactor.scrub_str(&err.to_string());
+                        eprintln!(
+                            "warning: final coordinator prometheus_remote_write export failed: {scrubbed}"
+                        );
+                    }
+                };
+                let otlp_fut = async {
+                    if let Some(otlp) = &self.otlp
+                        && let Err(err) = otlp.export(&final_snapshot).await
+                    {
+                        state
+                            .telemetry_export_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let scrubbed = self.redactor.scrub_str(&err.to_string());
+                        eprintln!("warning: final coordinator otlp export failed: {scrubbed}");
+                    }
+                };
+                tokio::join!(rw_fut, otlp_fut);
+            };
+            if tokio::time::timeout(graceful_stop, flush_fut)
+                .await
+                .is_err()
+            {
+                state
+                    .telemetry_export_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "warning: final coordinator telemetry flush timed out after {:?}",
+                    graceful_stop
+                );
+            }
+        }
+
+        if let Some(server) = self.metrics_server {
+            server.shutdown().await;
+            *state
+                .active_metrics_server_addr
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
 }
 
 /// Download and reassemble a `<= 1 MB`-chunked feeder bundle from the coordinator.

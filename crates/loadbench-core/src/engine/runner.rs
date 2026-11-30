@@ -532,6 +532,8 @@ impl ScenarioRunner {
         dns: crate::transport::SharedDnsResolver,
         error_ring_capacity: usize,
     ) -> Result<Self, RunnerError> {
+        crate::config::check_spec_features(&spec)?;
+
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
             let opts = crate::feeders::FeederOptions {
@@ -566,6 +568,22 @@ impl ScenarioRunner {
         error_ring_capacity: usize,
         feeders: Vec<(String, Arc<Feeder>)>,
     ) -> Result<Self, RunnerError> {
+        crate::config::check_spec_features(&spec)?;
+
+        if spec.kind != crate::config::SpecKind::Http {
+            let kind_str = match spec.kind {
+                crate::config::SpecKind::Http => "http",
+                crate::config::SpecKind::Grpc => "grpc",
+                crate::config::SpecKind::Ws => "ws",
+                crate::config::SpecKind::Sse => "sse",
+                crate::config::SpecKind::Http3 => "http3",
+            };
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/kind".to_string(),
+                message: format!("runtime execution for kind '{kind_str}' is not yet implemented"),
+            }));
+        }
+
         let mut compiled_scenarios = Vec::with_capacity(spec.scenarios.len());
         for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
             let mut steps = Vec::with_capacity(sc.steps.len());
@@ -2260,5 +2278,320 @@ mod tests {
         let sig2 = ShutdownSignal::new(ShutdownController::new(), ShutdownController::new());
         assert_eq!(sig2.handle_sigint(), 1);
         assert!(sig2.sigint_triggered());
+    }
+
+    fn base_runner_spec() -> Spec {
+        use crate::config::{ScenarioConfig, SpecKind, StepConfig};
+
+        Spec {
+            version: "1".to_string(),
+            kind: SpecKind::Http,
+            target: "https://staging.example.com".to_string(),
+            timeouts: Default::default(),
+            safety: Default::default(),
+            setup: Vec::new(),
+            teardown: Vec::new(),
+            auth: None,
+            grpc: None,
+            telemetry: None,
+            hooks: None,
+            feeders: BTreeMap::new(),
+            phases: vec![PhaseConfig {
+                name: "p1".to_string(),
+                executor: ExecutorKind::ConstantArrivalRate,
+                rate: Some(5),
+                start_rate: None,
+                end_rate: None,
+                vus: None,
+                start_vus: None,
+                end_vus: None,
+                duration: "1s".to_string(),
+                max_in_flight: None,
+                record_metrics: true,
+            }],
+            thresholds: Vec::new(),
+            scenarios: vec![ScenarioConfig {
+                name: "s1".to_string(),
+                weight: None,
+                on_extract_failure: ExtractFailurePolicy::AbortIteration,
+                retry_on: None,
+                steps: vec![StepConfig {
+                    get: Some("/healthz".to_string()),
+                    ..Default::default()
+                }],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_runner_fails_fast_on_disabled_features_before_feeder_io() {
+        use crate::config::{GrpcStepConfig, SpecKind, StepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let policy = OperatorPolicy::default().intersect(&Default::default());
+
+        #[cfg(not(feature = "protocols"))]
+        {
+            use crate::config::{FeederConfig, SseStepConfig, WsStepConfig};
+            for (kind, step, expected_cap) in [
+                (
+                    SpecKind::Grpc,
+                    StepConfig {
+                        grpc: Some(GrpcStepConfig {
+                            method: "orders.v1.OrderService/Create".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    "grpc",
+                ),
+                (
+                    SpecKind::Ws,
+                    StepConfig {
+                        ws: Some(WsStepConfig::default()),
+                        ..Default::default()
+                    },
+                    "ws",
+                ),
+                (
+                    SpecKind::Sse,
+                    StepConfig {
+                        sse: Some(SseStepConfig {
+                            path: "/events".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    "sse",
+                ),
+            ] {
+                let mut spec = base_runner_spec();
+                spec.kind = kind;
+                spec.scenarios[0].steps[0] = step;
+                // Non-existent feeder path proves ScenarioRunner::new checks features BEFORE feeder I/O.
+                spec.feeders.insert(
+                    "missing".to_string(),
+                    FeederConfig {
+                        path: "/nonexistent/loadbench_must_not_open.csv".to_string(),
+                        mode: Default::default(),
+                        on_exhausted: Default::default(),
+                        sensitive_columns: Vec::new(),
+                    },
+                );
+
+                let err_new = match ScenarioRunner::new(
+                    spec.clone(),
+                    policy.clone(),
+                    None,
+                    Redactor::new(),
+                    TransportConfig::default(),
+                    Arc::clone(&dns),
+                    16,
+                )
+                .await
+                {
+                    Ok(_) => panic!("disabled protocols must fail in ScenarioRunner::new"),
+                    Err(e) => e,
+                };
+                assert!(matches!(
+                    err_new,
+                    RunnerError::Config(ConfigError::UnsupportedFeature {
+                        feature: "protocols",
+                        capability,
+                        ref path,
+                    }) if capability == expected_cap && path == "/kind"
+                ));
+
+                let err_feeders = match ScenarioRunner::new_with_feeders(
+                    spec,
+                    policy.clone(),
+                    None,
+                    Redactor::new(),
+                    TransportConfig::default(),
+                    Arc::clone(&dns),
+                    16,
+                    Vec::new(),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        panic!("disabled protocols must fail in ScenarioRunner::new_with_feeders")
+                    }
+                    Err(e) => e,
+                };
+                assert!(matches!(
+                    err_feeders,
+                    RunnerError::Config(ConfigError::UnsupportedFeature {
+                        feature: "protocols",
+                        capability,
+                        ref path,
+                    }) if capability == expected_cap && path == "/kind"
+                ));
+            }
+        }
+
+        #[cfg(not(feature = "http3"))]
+        {
+            use crate::config::FeederConfig;
+            let mut spec = base_runner_spec();
+            spec.kind = SpecKind::Http3;
+            spec.feeders.insert(
+                "missing".to_string(),
+                FeederConfig {
+                    path: "/nonexistent/loadbench_must_not_open.csv".to_string(),
+                    mode: Default::default(),
+                    on_exhausted: Default::default(),
+                    sensitive_columns: Vec::new(),
+                },
+            );
+            let err = match ScenarioRunner::new(
+                spec,
+                policy.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                16,
+            )
+            .await
+            {
+                Ok(_) => panic!("disabled http3 must fail before feeder I/O"),
+                Err(e) => e,
+            };
+            assert!(matches!(
+                err,
+                RunnerError::Config(ConfigError::UnsupportedFeature {
+                    feature: "http3",
+                    capability: "http3",
+                    ref path,
+                }) if path == "/kind"
+            ));
+        }
+
+        #[cfg(not(feature = "telemetry"))]
+        {
+            use crate::config::TelemetryConfig;
+            let mut spec = base_runner_spec();
+            spec.telemetry = Some(TelemetryConfig::default());
+            let err = match ScenarioRunner::new_with_feeders(
+                spec,
+                policy.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                16,
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(_) => panic!("disabled telemetry must fail"),
+                Err(e) => e,
+            };
+            assert!(matches!(
+                err,
+                RunnerError::Config(ConfigError::UnsupportedFeature {
+                    feature: "telemetry",
+                    capability: "telemetry",
+                    ref path,
+                }) if path == "/telemetry"
+            ));
+        }
+
+        #[cfg(not(feature = "scripting"))]
+        {
+            use crate::config::HooksConfig;
+            let mut spec = base_runner_spec();
+            spec.hooks = Some(HooksConfig {
+                max_operations: Some(100),
+                ..Default::default()
+            });
+            let err = match ScenarioRunner::new_with_feeders(
+                spec,
+                policy.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                16,
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(_) => panic!("disabled scripting must fail"),
+                Err(e) => e,
+            };
+            assert!(matches!(
+                err,
+                RunnerError::Config(ConfigError::UnsupportedFeature {
+                    feature: "scripting",
+                    capability: "hooks",
+                    ref path,
+                }) if path == "/hooks"
+            ));
+        }
+
+        #[cfg(feature = "protocols")]
+        {
+            let mut spec = base_runner_spec();
+            spec.kind = SpecKind::Grpc;
+            spec.scenarios[0].steps[0] = StepConfig {
+                grpc: Some(GrpcStepConfig {
+                    method: "orders.v1.OrderService/Create".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let err = match ScenarioRunner::new_with_feeders(
+                spec,
+                policy.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                16,
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(_) => panic!("pre-Phase-2 grpc runtime must return clean error"),
+                Err(e) => e,
+            };
+            assert!(matches!(
+                err,
+                RunnerError::Config(ConfigError::SemanticValidation { ref instance_path, .. })
+                    if instance_path == "/kind"
+            ));
+        }
+
+        #[cfg(feature = "http3")]
+        {
+            let mut spec = base_runner_spec();
+            spec.kind = SpecKind::Http3;
+            let err = match ScenarioRunner::new_with_feeders(
+                spec,
+                policy.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                16,
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(_) => panic!("pre-Phase-2 http3 runtime must not fall back to HTTP/1.1"),
+                Err(e) => e,
+            };
+            assert!(matches!(
+                err,
+                RunnerError::Config(ConfigError::SemanticValidation { ref instance_path, .. })
+                    if instance_path == "/kind"
+            ));
+        }
+
+        let _ = (dns, policy);
     }
 }

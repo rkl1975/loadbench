@@ -14,9 +14,9 @@ use commands::certs::{CertsArgs, execute_certs};
 use commands::cluster::{CoordinatorArgs, WorkerArgs, execute_coordinator, execute_worker};
 #[cfg(feature = "object-store")]
 use commands::index::{IndexArgs, execute_index};
-use commands::run::{RunArgs, execute_run};
+use commands::run::{RunArgs, execute_run, print_config_error};
 use commands::schedule::{ScheduleArgs, execute_schedule};
-use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv};
+use loadbench_core::config::{self, EnvOptions, ProcessEnv};
 use loadbench_core::importers::curl;
 
 #[derive(Parser)]
@@ -123,40 +123,8 @@ fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode 
             println!("valid: {}", path.display());
             ExitCode::SUCCESS
         }
-        Err(ConfigError::SchemaValidation(violations)) => {
-            for v in violations {
-                match v.span {
-                    Some(span) => eprintln!(
-                        "{}:{}:{}: [{}] {}",
-                        path.display(),
-                        span.line,
-                        span.col,
-                        v.instance_path,
-                        v.message
-                    ),
-                    None => eprintln!("{}: [{}] {}", path.display(), v.instance_path, v.message),
-                }
-            }
-            ExitCode::from(3)
-        }
-        Err(ConfigError::EnvResolution(violations)) => {
-            for v in violations {
-                match v.span {
-                    Some(span) => eprintln!(
-                        "{}:{}:{}: [{}] {}",
-                        path.display(),
-                        span.line,
-                        span.col,
-                        v.instance_path,
-                        v.message
-                    ),
-                    None => eprintln!("{}: [{}] {}", path.display(), v.instance_path, v.message),
-                }
-            }
-            ExitCode::from(3)
-        }
         Err(err) => {
-            eprintln!("error: {err}");
+            print_config_error(path, &err);
             ExitCode::from(3)
         }
     }
@@ -322,5 +290,194 @@ mod tests {
             allow_private_cidrs: false,
         };
         assert_eq!(execute_worker(&args), ExitCode::from(3));
+    }
+
+    #[test]
+    fn cli_validate_gates_optional_features_and_validates_semantics() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let grpc_path = dir.join(format!("loadbench_val_grpc_{pid}.yaml"));
+        std::fs::write(
+            &grpc_path,
+            "version: \"1\"\nkind: \"grpc\"\ntarget: \"https://grpc.example.com:443\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - grpc:\n          method: \"orders.v1.OrderService/Create\"\n        checks:\n          - grpc_status: 0\n",
+        )
+        .unwrap();
+
+        let ws_path = dir.join(format!("loadbench_val_ws_{pid}.yaml"));
+        std::fs::write(
+            &ws_path,
+            "version: \"1\"\nkind: \"ws\"\ntarget: \"wss://ws.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - ws:\n          send_text: \"hello\"\n          ping_interval: \"10s\"\n",
+        )
+        .unwrap();
+
+        let sse_path = dir.join(format!("loadbench_val_sse_{pid}.yaml"));
+        std::fs::write(
+            &sse_path,
+            "version: \"1\"\nkind: \"sse\"\ntarget: \"https://sse.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/events\"\n        checks:\n          - status: 200\n          - min_events: 1\n",
+        )
+        .unwrap();
+
+        let h3_path = dir.join(format!("loadbench_val_h3_{pid}.yaml"));
+        std::fs::write(
+            &h3_path,
+            "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let tel_path = dir.join(format!("loadbench_val_tel_{pid}.yaml"));
+        std::fs::write(
+            &tel_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  metrics_server:\n    bind: \"127.0.0.1:9090\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let hooks_path = dir.join(format!("loadbench_val_hooks_{pid}.yaml"));
+        std::fs::write(
+            &hooks_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nhooks:\n  before_request: \"fn before_request(req) {}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let expected_protocols = if cfg!(feature = "protocols") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&grpc_path, false), expected_protocols);
+        assert_eq!(run_validate(&ws_path, false), expected_protocols);
+        assert_eq!(run_validate(&sse_path, false), expected_protocols);
+
+        let expected_h3 = if cfg!(feature = "http3") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&h3_path, false), expected_h3);
+
+        let expected_tel = if cfg!(feature = "telemetry") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&tel_path, false), expected_tel);
+
+        let expected_hooks = if cfg!(feature = "scripting") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&hooks_path, false), expected_hooks);
+
+        // Semantically invalid ws spec (wrong target scheme) always exits 3 regardless of feature flags.
+        let bad_ws_path = dir.join(format!("loadbench_val_bad_ws_{pid}.yaml"));
+        std::fs::write(
+            &bad_ws_path,
+            "version: \"1\"\nkind: \"ws\"\ntarget: \"https://not-ws.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - ws:\n          send_text: \"hello\"\n",
+        )
+        .unwrap();
+        assert_eq!(run_validate(&bad_ws_path, false), ExitCode::from(3));
+
+        for p in [
+            grpc_path,
+            ws_path,
+            sse_path,
+            h3_path,
+            tel_path,
+            hooks_path,
+            bad_ws_path,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn cli_validate_allow_unresolved_env_enforces_feature_gates_and_duration_placeholders() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let grpc_env_path = dir.join(format!("loadbench_val_env_grpc_{pid}.yaml"));
+        std::fs::write(
+            &grpc_env_path,
+            "version: \"1\"\nkind: \"grpc\"\ntarget: \"https://grpc.example.com:443\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - grpc:\n          method: \"orders.v1.OrderService/Create\"\n",
+        )
+        .unwrap();
+
+        let h3_env_path = dir.join(format!("loadbench_val_env_h3_{pid}.yaml"));
+        std::fs::write(
+            &h3_env_path,
+            "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: \"${UNSET_VUS}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let tel_env_path = dir.join(format!("loadbench_val_env_tel_{pid}.yaml"));
+        std::fs::write(
+            &tel_env_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  otlp:\n    endpoint: \"https://otel.example.com/v1/metrics\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let hooks_env_path = dir.join(format!("loadbench_val_env_hooks_{pid}.yaml"));
+        std::fs::write(
+            &hooks_env_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nhooks:\n  max_operations: \"${UNSET_MAX_OPS}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let duration_env_path = dir.join(format!("loadbench_val_env_dur_{pid}.yaml"));
+        std::fs::write(
+            &duration_env_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntimeouts:\n  connect: \"${CONNECT_TIMEOUT}\"\nsafety:\n  abort_on:\n    error_rate: 0.1\n    window: \"${ABORT_WIN}\"\nauth:\n  refresh_interval: \"${REFRESH}\"\n  step:\n    post: \"/auth\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"${PHASE_DUR}\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let bad_sem_env_path = dir.join(format!("loadbench_val_env_bad_sem_{pid}.yaml"));
+        std::fs::write(
+            &bad_sem_env_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"0s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+
+        let expected_protocols = if cfg!(feature = "protocols") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&grpc_env_path, true), expected_protocols);
+
+        let expected_h3 = if cfg!(feature = "http3") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&h3_env_path, true), expected_h3);
+
+        let expected_tel = if cfg!(feature = "telemetry") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&tel_env_path, true), expected_tel);
+
+        let expected_hooks = if cfg!(feature = "scripting") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+        assert_eq!(run_validate(&hooks_env_path, true), expected_hooks);
+
+        assert_eq!(run_validate(&duration_env_path, true), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&bad_sem_env_path, true), ExitCode::from(3));
+
+        for p in [
+            grpc_env_path,
+            h3_env_path,
+            tel_env_path,
+            hooks_env_path,
+            duration_env_path,
+            bad_sem_env_path,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

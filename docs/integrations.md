@@ -9,13 +9,13 @@ Enabled with `--features mcp` ([`crates/loadbench-mcp/`](../crates/loadbench-mcp
 ### Transports & Authentication
 
 - **`stdio` (default for IDE / Desktop agents):** Strict JSON-RPC 2.0 frames on `stdout`; all diagnostic logs go strictly to `stderr`. Ready-to-use template: [`examples/mcp-client-config.json`](../examples/mcp-client-config.json).
-- **Streamable HTTP (`--http 127.0.0.1:8080`):** Powered by `rmcp` + `axum` + `tower` with mandatory bearer token (`--bearer-token` / `LOADBENCH_MCP_TOKEN`) or mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`), plus strict `Host` and `Origin` validation returning `401`/`403` before any tool runs. Notice `--allow-hosts` on `loadbench mcp` controls allowed HTTP `Host` headers and is **isolated** from workload SSRF `allow_hosts`.
+- **Streamable HTTP (`--http 127.0.0.1:8080`):** Powered by `rmcp` + `axum` + `tower` with mandatory bearer token (`--bearer-token` / `LOADBENCH_MCP_TOKEN`) or mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`), plus strict HTTP/2 `:authority`, duplicate/desynced `Host`, and `Origin` validation (`mcp/src/http_auth.rs`) returning `401`/`403` before any tool runs. Notice `--allow-hosts` on `loadbench mcp` controls allowed HTTP `Host` headers and is **isolated** from workload SSRF `allow_hosts`.
 
 ### Sandboxing Guarantees ([`sandbox.rs`](../crates/loadbench-mcp/src/sandbox.rs))
 
-- **Symlink-Safe Path Jail (`cap-std`):** Every file path (`feeders.path`, `baseline_path`, certs/keys, multipart files) is canonicalized and opened inside `--workspace-root`; `../../etc/passwd` or escaping symlinks are rejected.
+- **Symlink-Safe Path Jail (`cap-std`):** Every file/dir path (`feeders.path`, `baseline_path`, certs/keys, multipart files, `grpc.proto_files`, `grpc.descriptor_set` capped at `MAX_JAILED_READ_BYTES = 16 MiB`, and `grpc.include_paths` via `CapStdFileResolver` + `WorkspaceJail::open_dir`) is canonicalized and opened post-env-interpolation inside `--workspace-root`; `../../etc/passwd` or escaping symlinks are rejected. When `--allow-rhai` is set, `hooks.before_request.path` and `hooks.after_response.path` are context-scoped and jailed via `WorkspaceJail` (without breaking `ws.path` or `sse.path`).
 - **Explicit Environment Allowlist (`--env-allow`):** Empty by default (`AWS_*`, `GCP_*`, `AZURE_*` ambient credentials are completely inaccessible to MCP specs unless explicitly allowlisted).
-- **Capability Restrictions:** `setup`/`teardown`, `rhai` scripting hooks, and remote `object_store` URIs are disabled by default unless `--allow-setup-teardown`, `--allow-rhai`, or `--allow-object-store` is passed.
+- **Capability Restrictions:** `setup`/`teardown`, `rhai` scripting hooks (`RHAI_FORBIDDEN_KEYS` checked pre-env-interpolation), remote `object_store` URIs, and `telemetry.metrics_server` (`allow_metrics_server: false`) are disabled by default. Telemetry collector endpoints validate against `--policy` / operator CIDRs (`ssrf_policy_for_telemetry`).
 - **Untrusted Body Framing & Clamping:** Captured target response snippets are wrapped in `<untrusted_response_body>` framing, and `scale_load` is clamped to `--policy` `max_rps`.
 
 ### MCP Tool Reference (7 Tools)
@@ -79,18 +79,17 @@ loadbench schedule \
 
 ## 5. Telemetry & Grafana (`--features telemetry`)
 
-Implemented as `loadbench-core` Rust library APIs in [`crates/loadbench-core/src/telemetry/mod.rs`](../crates/loadbench-core/src/telemetry/mod.rs) (`MetricsServer`, `RemoteWriteExporter`, `OtlpExporter`, `TelemetrySnapshot`; not yet wired to `loadbench-cli` flags), tagged by `scenario`, `step`, `status_class`, and `region`:
+Declaratively wired via top-level `telemetry:` in `loadbench.yaml` across `loadbench run`, `loadbench schedule`, and `loadbench coordinator --spec` (implemented in [`crates/loadbench-core/src/telemetry/mod.rs`](../crates/loadbench-core/src/telemetry/mod.rs)), tagged by `scenario`, `step` (including protocol sub-series `:ping`, `:ttfe`, `:inter_event`, `:quic_handshake` via `protocol_series_multiplier`), `status_class`, and `region`:
 
-- **Prometheus Scrape Endpoint (`/metrics`):** Text exposition format (`0.0.4`).
-- **Prometheus Remote Write:** Snappy-compressed (`snap`) protobuf (`prost`) pushed via `loadbench`'s SSRF-pinned `hyper` client (zero `reqwest`).
-- **OTLP Export:** OpenTelemetry protobuf over HTTP (`prost` + `hyper` + `rustls`/`ring`).
-- **Pre-built Grafana Dashboard:** Import [`dashboards/loadbench-grafana.json`](../dashboards/loadbench-grafana.json) for RPS, latency quantiles, status distributions, and generator health.
+- **Prometheus Scrape Endpoint (`/metrics`):** `MetricsServer::bind_with_auth` emits text exposition (`0.0.4`), defaults to `127.0.0.1:9090` (non-loopback binds require CLI `--allow-non-loopback-metrics`), and verifies optional `auth_token` Bearer headers in constant time via `ring::constant_time::verify_slices_are_equal`.
+- **Prometheus Remote Write & OTLP Export:** Snappy-compressed (`snap`) Remote Write and OpenTelemetry OTLP/HTTP protobuf (`prost` + `hyper` + `rustls`/`ring`, zero `reqwest`) run on a non-blocking `MissedTickBehavior::Skip` background loop with a bounded `graceful_stop` final flush, `Redactor`-scrubbed error bodies (`"x-otlp-key"` redacted), and collector URLs validated against `ssrf_policy_for_telemetry(&OperatorPolicy)`.
+- **Pre-built Grafana Dashboard:** Import [`dashboards/loadbench-grafana.json`](../dashboards/loadbench-grafana.json) for RPS, latency quantiles, status distributions, and generator health (`examples/telemetry-and-hooks.yaml` shows the full YAML block).
 
 ---
 
-## 6. GitHub Action (`loadbench-action@v0.3.0`)
+## 6. GitHub Action (`loadbench-action`)
 
-Implemented in [`action/action.yml`](../action/action.yml):
+Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`):
 
 ```yaml
 - uses: rkl1975/loadbench/action@v0.3.0
@@ -101,7 +100,7 @@ Implemented in [`action/action.yml`](../action/action.yml):
     junit-output: junit-diff.xml
     markdown-output: pr-summary.md
     min-samples: "100"
-    version: "v0.3.0"
+    version: "latest"
 ```
 
 Outputs `exit-code` (`0–4`), `json-output`, `junit-output`, and `markdown-output` for direct PR comment workflows and test-result annotations.

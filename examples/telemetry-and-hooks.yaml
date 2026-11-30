@@ -1,0 +1,87 @@
+version: "1"
+kind: "http"
+target: "https://api.staging.example.com"
+
+safety:
+  # Target allowlist only; telemetry collector hosts use operator_policy (--policy / --allow-hosts).
+  allow_hosts:
+    - "api.staging.example.com"
+  max_rps: 100
+  max_in_flight: 50
+
+telemetry:
+  region: "us-east-1"
+  metrics_server:
+    # Loopback bind by default; non-loopback binds require --allow-non-loopback-metrics.
+    bind: "127.0.0.1:9090"
+    # Optional Bearer auth for /metrics:
+    # auth_token: "${METRICS_SCRAPE_TOKEN}"
+  prometheus_remote_write:
+    endpoint: "https://prometheus.staging.example.com/api/v1/write"
+    # headers:
+    #   Authorization: "Bearer ${PROM_WRITE_TOKEN}"
+    timeout: "10s"
+    interval: "10s"
+  otlp:
+    endpoint: "https://otel.staging.example.com/v1/metrics"
+    headers:
+      x-telemetry-source: "loadbench-example"
+      # x-otlp-key: "${OTLP_API_KEY}"
+    timeout: "10s"
+    interval: "10s"
+
+hooks:
+  max_operations: 5000
+  before_request:
+    # Hook paths resolve relative to the current working directory (run from repo root).
+    path: "./examples/hooks/sign-request.rhai"
+
+phases:
+  - name: "signed_traffic"
+    executor: "constant-arrival-rate"
+    rate: 25
+    duration: "30s"
+    max_in_flight: 50
+
+scenarios:
+  - name: "signed_workflow"
+    steps:
+      - name: "submit_order"
+        post: "/api/v1/orders"
+        headers:
+          Content-Type: "application/json"
+        json:
+          sku: "sku-42"
+          request_id: "{{uuid()}}"
+        hooks:
+          max_operations: 2000
+          after_response: |
+            fn after_response(resp) {
+              let req_id = resp.header("X-Request-Id");
+              if req_id != "" {
+                resp.set_var("last_request_id", req_id);
+              }
+              if resp.status == 429 {
+                return resp.jump_to("rate_limited_fallback");
+              }
+              if resp.status >= 500 {
+                return resp.abort("upstream 5xx");
+              }
+            }
+        checks:
+          - status: 201
+      - name: "rate_limited_fallback"
+        get: "/health"
+        hooks:
+          before_request: |
+            fn before_request(req) {
+              if req.get_var("skip_fallback") == "true" {
+                return req.skip();
+              }
+            }
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 250ms"
+  - "http_req_failed < 0.01"

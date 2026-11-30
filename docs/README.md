@@ -36,12 +36,12 @@ flowchart LR
 | Document | Contents |
 | :--- | :--- |
 | [**Getting Started**](./getting-started.md) | Shell installer, Homebrew tap, Docker/GHCR, Cargo feature matrix, 5-minute quickstart, and first CI regression gate |
-| [**YAML v1 Reference**](./yaml-reference.md) | Complete YAML 1.2 & embedded JSON Schema v1 reference: `phases`, `scenarios`, `steps`, `extract`, `checks`, `feeders`, `${ENV}`, thresholds, `abort_on` |
+| [**YAML v1 Reference**](./yaml-reference.md) | Complete YAML 1.2 & embedded JSON Schema v1 reference: `kind` (`http\|grpc\|ws\|sse\|http3`), `grpc`, `telemetry`, `hooks`, `phases`, `scenarios`, `steps`, `extract`, `checks`, `feeders`, `${ENV}`, thresholds, `abort_on` |
 | [**CLI Reference**](./cli-reference.md) | All 12 subcommands (`run`, `schedule`, `validate`, `diff`, `init`, `report`, `index`, `mcp`, `certs`, `coordinator`, `worker`, `ui`) and exit codes `0–4` |
-| [**Protocols & Scripting**](./protocols-and-scripting.md) | HTTP/1.1 & HTTP/2, HTTP/3 (QUIC & `Alt-Svc`), Dynamic gRPC (`protox`/`prost-reflect`), WebSockets, General SSE, and sandboxed `rhai` hooks |
+| [**Protocols & Scripting**](./protocols-and-scripting.md) | Declarative YAML + CLI & `loadbench-core` support for HTTP/1.1 & HTTP/2, HTTP/3 (QUIC & `Alt-Svc`), Dynamic gRPC (`protox`/`prost-reflect`), WebSockets, General SSE, and sandboxed `rhai` hooks |
 | [**Security & Safety**](./security-and-safety.md) | Immutable `--policy`, canonical SSRF IP pinning, redirect validation, `Redactor` secret-taint scrubbing, and OS `TIME_WAIT`/`ulimit` pre-flight |
-| [**Distributed Cluster**](./distributed-cluster.md) | mTLS coordinator/workers, `loadbench certs`, 3x dead-man lease, RTT start sync, `N/W` sharding, lossless `hdrhistogram` merging, K8s & Compose |
-| [**Integrations**](./integrations.md) | Sandboxed MCP server (`stdio` / HTTP), Embedded Web Dashboard (`loadbench ui`), `ratatui` TUI, `loadbench schedule` alerts, Prometheus/OTLP, GitHub Action |
+| [**Distributed Cluster**](./distributed-cluster.md) | mTLS coordinator/workers (`coordinator --spec`), `loadbench certs`, 3x dead-man lease, RTT start sync, `N/W` sharding, lossless `hdrhistogram` merging, K8s & Compose |
+| [**Integrations**](./integrations.md) | Sandboxed MCP server (`stdio` / HTTP), Embedded Web Dashboard (`loadbench ui`), `ratatui` TUI, `loadbench schedule` alerts, declarative Prometheus/OTLP telemetry, GitHub Action |
 | [**Architecture & Contributing**](./architecture-and-contributing.md) | Workspace crate map, monotonic pacer & histogram internals, `deny.toml` rules, ADR index, benchmarks (`scripts/bench.sh`), release runbook |
-| [**Troubleshooting & FAQ**](./troubleshooting.md) | Diagnosing exit codes `0–4`, SSRF blocks, `TIME_WAIT`/`EADDRNOTAVAIL`, MCP jail errors, cluster TLS pins, and Docker BuildKit caching |
-| [**Architecture Decision Records**](./adr/README.md) | Accepted MADR records (`ADR-0001` through `ADR-0009`) explaining core design trade-offs |
+| [**Troubleshooting & FAQ**](./troubleshooting.md) | Diagnosing exit codes `0–4`, disabled Cargo feature errors, SSRF blocks, `TIME_WAIT`/`EADDRNOTAVAIL`, MCP jail errors, cluster TLS pins, and Docker BuildKit caching |
+| [**Architecture Decision Records**](./adr/README.md) | Accepted MADR records (`ADR-0001` through `ADR-0010`) explaining core design trade-offs |

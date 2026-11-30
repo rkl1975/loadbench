@@ -1,0 +1,49 @@
+version: "1"
+kind: "grpc"
+target: "https://grpc.staging.example.com:443"
+
+safety:
+  allow_hosts:
+    - "grpc.staging.example.com"
+  max_rps: 200
+  max_in_flight: 64
+
+grpc:
+  # Paths resolve relative to the current working directory (run from repo root).
+  # You can also supply a pre-compiled FileDescriptorSet (`descriptor_set`) or set `reflection: true`.
+  proto_files:
+    - "./examples/proto/echo.proto"
+  include_paths:
+    - "./examples/proto"
+  reflection: false
+
+phases:
+  - name: "steady_grpc"
+    executor: "constant-arrival-rate"
+    rate: 40
+    duration: "30s"
+    max_in_flight: 64
+
+scenarios:
+  - name: "grpc_echo_flow"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "echo.v1.EchoService/Echo"
+          metadata:
+            x-request-id: "{{uuid()}}"
+          json:
+            message: "hello-{{uuid()}}"
+            request_id: "{{uuid()}}"
+          calls_per_connection: 16
+        extract:
+          echoed_message: "$.message"
+        checks:
+          - grpc_status: 0
+          - jsonpath: "$.message"
+            min_len: 1
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 150ms"
+  - "http_req_failed < 0.01"
+  - "dropped_iterations == 0"

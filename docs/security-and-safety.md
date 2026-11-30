@@ -32,6 +32,7 @@ allow_hosts:
   - "*.staging.internal"
 max_rps: 200
 max_in_flight: 100
+max_hook_operations: 5000
 cidrs:
   allow_loopback: false
   allow_private_cidrs: false
@@ -41,10 +42,11 @@ cidrs:
 
 ### Intersection Rules ([`safety/policy.rs`](../crates/loadbench-core/src/safety/policy.rs))
 
-- **Strict schema (`#[serde(deny_unknown_fields)]`):** Typos or unknown keys in `--policy` fail immediately with exit `3`.
+- **Strict schema (`#[serde(deny_unknown_fields)]`):** Typos or unknown keys in `--policy` fail immediately with exit `3` (`max_hook_operations: 0` is also rejected).
 - **Monotonic narrowing (`operator_policy ∩ cli ∩ spec.safety`):**
   - `max_rps` = `min(policy, cli, spec)` (`0` sheds all traffic).
   - `max_in_flight` = `min(policy, cli, spec)`.
+  - `max_hook_operations` = `min(policy, spec.hooks.max_operations).clamp(1, 10_000)` (caps Rhai execution per hook invocation).
   - `allow_hosts` = normalized pattern intersection (`EffectivePolicy::is_host_allowed` rejects all hosts when empty; `SsrfPolicy::validate_host` only restricts hostnames when `allow_hosts` is non-empty).
   - `cidrs.*` = logical `AND` (`allow_private_cidrs: true` **never** implies `allow_metadata: true`).
 - **Non-blocking `MaxRpsLimiter`:** Uses `governor` wait-free `check()`, immediately shedding excess traffic and incrementing `policy_throttled_total` without distorting latency histograms. Assert `policy_throttled_total == 0` in CI thresholds to catch over-throttled runs.
@@ -54,10 +56,10 @@ cidrs:
 ## 2. Canonical SSRF IP Pinning ([`safety/ssrf.rs`](../crates/loadbench-core/src/safety/ssrf.rs))
 
 - **Default Denied CIDRs:** Loopback (`127.0.0.0/8`, `::1`), RFC1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast, and broadcast.
-- **IPv4-Mapped IPv6 Canonicalization:** `::ffff:127.0.0.1` and `::ffff:169.254.169.254` are unwrapped to IPv4 before CIDR evaluation so dual-stack bypasses fail.
+- **IPv4-Mapped & Tunneled IPv6 Canonicalization:** Unwraps IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`), NAT64 (`64:ff9b::/96`), local-use NAT64 (`64:ff9b:1::/48`), IPv4-compatible IPv6 (`::/96`), SIIT IPv4-translated (`::ffff:0:0:0/96`), 6to4 (`2002::/16`), and Teredo (`2001:0000::/32`) before CIDR evaluation so IPv6 tunnel bypasses fail.
 - **Port-scoped loopback (`cidrs.allow_loopback_ports`):** Configured in `--policy` YAML (`CidrPermissions`), allowing local tests to permit only specific ports (e.g. `8080`, `9090`) instead of all localhost services.
 - **Proxy Isolation (`cidrs.allow_proxy_env` & `cidrs.allow_metadata`):** `HTTP_PROXY` / `HTTPS_PROXY` environment variables and cloud metadata CIDRs are **ignored/denied by default** unless enabled via `--policy` YAML (`CidrPermissions`), preventing SSRF escapes through corporate proxies.
-- **Redirect & Protocol Pinning:** HTTP redirect hops ([`transport/redirect.rs`](../crates/loadbench-core/src/transport/redirect.rs)), WebSocket upgrades, SSE streams, Dynamic gRPC channels, `quinn` HTTP/3 UDP dials, `object_store` Range GETs, and `loadbench schedule` webhook alerts all share the same SSRF validator and pin the exact resolved IP per connection.
+- **Redirect, Protocol & Telemetry Pinning:** HTTP redirect hops ([`transport/redirect.rs`](../crates/loadbench-core/src/transport/redirect.rs)), WebSocket upgrades, SSE streams, Dynamic gRPC channels (`ProtocolConnector::with_ssrf_policy`), `quinn` HTTP/3 UDP dials, and `object_store` Range GETs all share the same SSRF validator and pin the exact resolved IP per connection. Telemetry collectors (`prometheus_remote_write`, `otlp`) and `loadbench schedule` alert webhooks validate against `ssrf_policy_for_telemetry(&OperatorPolicy)`—strictly derived from `operator_policy.cidrs` + `operator_policy.allow_hosts`, never `spec.safety.allow_hosts`—while embedded `/metrics` (`MetricsServer::bind_with_auth`) defaults to `127.0.0.1:9090`, requires `--allow-non-loopback-metrics` for non-loopback binds, and verifies optional Bearer tokens in constant time via `ring::constant_time::verify_slices_are_equal`.
 
 ---
 
@@ -66,7 +68,7 @@ cidrs:
 Secrets resolved from `${ENV_VAR}`, extracted via `auth` / `extract` (`secret: true`), read from `feeders.*.sensitive_columns`, or propagated in cluster `SecretSet` updates are tracked by `Redactor` and `EphemeralTaintGuard`:
 
 - **Normalized multi-variant matching:** Scrubs raw secrets alongside URL-encoded, JSON-escaped, and base64-encoded variants whenever lengths meet `MIN_TAINT_LEN` (`6` characters).
-- **Sensitive headers, query parameters & extracted fields:** Automatically redacts sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`), sensitive query params (`key`, `api_key`, `token`, `sig`), and extracted variables whose names match `token|jwt|secret|password|key|cookie` to `[REDACTED]`.
+- **Sensitive headers, query parameters, URL userinfo & telemetry errors:** Automatically redacts sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-Otlp-Key`), sensitive query params (`key`, `api_key`, `token`, `sig`), URL authority userinfo (`scheme://user[:pass]@host` via `scrub_url_userinfo_in_text`), and extracted variables whose names match `token|jwt|secret|password|key|cookie` to `[REDACTED]`. `TelemetryError::CollectorHttpStatus` bodies and Rhai hook diagnostics are also scrubbed via `Redactor` and bounded before logging.
 - **Universal sink coverage:** Applies before storing in `ErrorRingBuffer` (strictly capped at `64` entries), printing `--smoke` traces, rendering HTML/JSON/NDJSON/JUnit/Markdown reports, sending MCP responses (which also frame external response bodies as untrusted data), and dispatching `schedule` alerts.
 
 ---

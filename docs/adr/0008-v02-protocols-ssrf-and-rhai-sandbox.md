@@ -6,7 +6,7 @@
 - **Related Issues / PRs:** #27 (F7), #28 (S7.1a), #37 (S7.1b), #29 (S7.2), #30 (S7.3)
 - **Affected Subsystems:** `loadbench-core` (SSRF connector, safety policy), `loadbench-cli`, `loadbench-mcp`, `v0.2` (`protocols`, `telemetry`, `scripting`)
 
-> **v0.3.0 Implementation Note:** In `v0.3.0`, OTLP/HTTP protobuf export is implemented directly using `prost` over `TransportPool` (`crates/loadbench-core/src/telemetry/mod.rs`, without `opentelemetry-otlp`), and `rhai` hooks (`crates/loadbench-core/src/scripting/rhai_hook.rs`) execute synchronously via a thread-local `Engine` with `set_max_operations` (`10_000`) rather than `spawn_blocking`. Also, `protocols`, `telemetry`, and `scripting` are currently `loadbench-core` library APIs (v1 YAML supports `kind: "http"` only).
+> **v0.3.0 Implementation Note:** In `v0.3.0`, OTLP/HTTP protobuf export is implemented directly using `prost` over `TransportPool` (`crates/loadbench-core/src/telemetry/mod.rs`, without `opentelemetry-otlp`), and `rhai` hooks (`crates/loadbench-core/src/scripting/rhai_hook.rs`) execute synchronously via a thread-local `Engine` with `set_max_operations` (`10_000`) rather than `spawn_blocking`. *(Superseded for YAML/CLI wiring in `v0.4.0` by [ADR-0010](./0010-v04-protocol-telemetry-and-scripting-wiring.md), which wires `grpc`, `ws`, `sse`, `http3`, `telemetry`, and `hooks` into `loadbench.yaml`, `ScenarioRunner`, `loadbench mcp`, and `loadbench-cluster`.)*
 
 ---
 

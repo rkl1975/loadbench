@@ -1,0 +1,37 @@
+version: "1"
+kind: "sse"
+target: "https://stream.staging.example.com"
+
+safety:
+  allow_hosts:
+    - "stream.staging.example.com"
+  max_in_flight: 50
+
+phases:
+  - name: "steady_sse"
+    executor: "constant-vus"
+    vus: 5
+    duration: "30s"
+
+scenarios:
+  - name: "stream_deployments"
+    steps:
+      - name: "subscribe_events"
+        sse:
+          method: "POST"
+          path: "/v1/events"
+          headers:
+            x-stream-client: "loadbench-example"
+          json:
+            channel: "deployments"
+            request_id: "{{uuid()}}"
+          max_events: 10
+          collect_events: true
+        checks:
+          - status: 200
+          - min_events: 1
+          - max_events: 10
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 2000ms"
+  - "http_req_failed < 0.01"

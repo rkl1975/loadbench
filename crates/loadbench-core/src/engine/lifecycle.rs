@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use serde_json::Value;
@@ -16,7 +17,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::checks::{CheckFailure, CompiledJsonPathCheck, compile_jsonpath};
-use crate::config::{AuthConfig, CheckConfig, ConfigError, ExtractConfig, StepConfig};
+use crate::config::{
+    AuthConfig, CheckConfig, ConfigError, ExtractConfig, SpecKind, StepConfig, parse_duration,
+};
 use crate::feeders::template::{CompiledTemplate, TemplateContext, TemplateError};
 use crate::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
 use crate::transport::{
@@ -44,6 +47,8 @@ pub enum LifecycleError {
     InvalidUri { uri: String, detail: String },
     #[error("invalid HTTP header '{name}': {detail}")]
     InvalidHeader { name: String, detail: String },
+    #[error("invalid rendered JSON payload in '{field}': {detail}")]
+    InvalidJsonPayload { field: String, detail: String },
     #[error("transport error in step '{step}': {source}")]
     Transport {
         step: String,
@@ -79,76 +84,378 @@ pub struct CompiledExtractor {
 #[derive(Debug, Clone)]
 pub struct CompiledCheck {
     pub status: Option<u16>,
+    pub grpc_status: Option<u16>,
     pub jsonpath: Option<CompiledJsonPathCheck>,
 }
 
-/// Pre-compiled HTTP step ready for zero-reparse hot-path rendering and evaluation.
+/// Protocol-specific compiled step payload ready for hot-path rendering and dispatch.
+#[derive(Debug, Clone)]
+pub enum CompiledStepKind {
+    Http {
+        method: Method,
+        raw_path: String,
+        path_template: CompiledTemplate,
+        headers: Vec<(String, CompiledTemplate)>,
+        body_template: Option<CompiledTemplate>,
+        is_json_body: bool,
+    },
+    Grpc {
+        method: String,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        metadata: Vec<(String, CompiledTemplate)>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        payload_template: Option<CompiledTemplate>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        calls_per_connection: Option<usize>,
+    },
+    Ws {
+        raw_path: String,
+        #[allow(dead_code)]
+        path_template: CompiledTemplate,
+        #[allow(dead_code)]
+        headers: Vec<(String, CompiledTemplate)>,
+        #[allow(dead_code)]
+        send_text: Option<CompiledTemplate>,
+        #[allow(dead_code)]
+        send_binary_template: Option<CompiledTemplate>,
+        #[allow(dead_code)]
+        send_binary: Option<Bytes>,
+        #[allow(dead_code)]
+        frames: usize,
+        #[allow(dead_code)]
+        ping_interval: Option<Duration>,
+        #[allow(dead_code)]
+        send_interval: Option<Duration>,
+    },
+    Sse {
+        method: Method,
+        raw_path: String,
+        #[allow(dead_code)]
+        path_template: CompiledTemplate,
+        #[allow(dead_code)]
+        headers: Vec<(String, CompiledTemplate)>,
+        #[allow(dead_code)]
+        body_template: Option<CompiledTemplate>,
+        #[allow(dead_code)]
+        is_json_body: bool,
+        #[allow(dead_code)]
+        max_events: Option<usize>,
+        #[allow(dead_code)]
+        collect_events: bool,
+    },
+}
+
+/// Pre-compiled protocol step ready for zero-reparse hot-path rendering and evaluation.
 #[derive(Debug, Clone)]
 pub struct CompiledStep {
     pub label: String,
-    pub method: Method,
-    pub raw_path: String,
-    pub path_template: CompiledTemplate,
-    pub headers: Vec<(String, CompiledTemplate)>,
-    pub body_template: Option<CompiledTemplate>,
-    pub is_json_body: bool,
+    pub kind: CompiledStepKind,
     pub extracts: Vec<CompiledExtractor>,
     pub checks: Vec<CompiledCheck>,
 }
 
 impl CompiledStep {
-    /// Compile a [`StepConfig`] into a [`CompiledStep`].
+    /// Compile an HTTP [`StepConfig`] into a [`CompiledStep`].
     pub fn compile(
         step: &StepConfig,
         step_idx: usize,
         instance_path: &str,
     ) -> Result<Self, LifecycleError> {
-        let (method_str, raw_path) = step.http_method_and_path(instance_path)?;
-        let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
-            LifecycleError::InvalidMethod {
-                method: method_str.to_string(),
-                detail: e.to_string(),
-            }
-        })?;
-        let label =
-            crate::metrics::derive_step_label(step.name.as_deref(), step_idx, method_str, raw_path);
-        let path_template =
-            CompiledTemplate::compile(raw_path).map_err(|source| LifecycleError::Template {
-                field: format!("{instance_path}/path"),
-                source,
-            })?;
+        Self::compile_for_kind(SpecKind::Http, step, step_idx, instance_path)
+    }
 
-        let mut headers = Vec::with_capacity(step.headers.len());
-        for (k, v) in &step.headers {
-            let tmpl = CompiledTemplate::compile(v).map_err(|source| LifecycleError::Template {
-                field: format!("{instance_path}/headers/{k}"),
-                source,
-            })?;
-            headers.push((k.clone(), tmpl));
-        }
-
-        let (body_template, is_json_body) = if let Some(json_val) = &step.json {
-            let serialized =
-                serde_json::to_string(json_val).map_err(|e| ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/json"),
-                    message: format!("failed to serialize json body: {e}"),
+    /// Compile a [`StepConfig`] for a specific [`SpecKind`] into a [`CompiledStep`].
+    pub fn compile_for_kind(
+        spec_kind: SpecKind,
+        step: &StepConfig,
+        step_idx: usize,
+        instance_path: &str,
+    ) -> Result<Self, LifecycleError> {
+        let (label, kind) = match spec_kind {
+            SpecKind::Http | SpecKind::Http3 => {
+                let (method_str, raw_path) = step.http_method_and_path(instance_path)?;
+                let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
+                    LifecycleError::InvalidMethod {
+                        method: method_str.to_string(),
+                        detail: e.to_string(),
+                    }
                 })?;
-            let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
-                LifecycleError::Template {
-                    field: format!("{instance_path}/json"),
-                    source,
+                let label = crate::metrics::derive_step_label(
+                    step.name.as_deref(),
+                    step_idx,
+                    method_str,
+                    raw_path,
+                );
+                let path_template = CompiledTemplate::compile(raw_path).map_err(|source| {
+                    LifecycleError::Template {
+                        field: format!("{instance_path}/path"),
+                        source,
+                    }
+                })?;
+
+                let mut headers = Vec::with_capacity(step.headers.len());
+                for (k, v) in &step.headers {
+                    let tmpl = CompiledTemplate::compile(v).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/headers/{k}"),
+                            source,
+                        }
+                    })?;
+                    headers.push((k.clone(), tmpl));
                 }
-            })?;
-            (Some(tmpl), true)
-        } else if let Some(raw_body) = &step.body {
-            let tmpl =
-                CompiledTemplate::compile(raw_body).map_err(|source| LifecycleError::Template {
-                    field: format!("{instance_path}/body"),
-                    source,
+
+                let (body_template, is_json_body) = if let Some(json_val) = &step.json {
+                    let serialized = serde_json::to_string(json_val).map_err(|e| {
+                        ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/json"),
+                            message: format!("failed to serialize json body: {e}"),
+                        }
+                    })?;
+                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/json"),
+                            source,
+                        }
+                    })?;
+                    (Some(tmpl), true)
+                } else if let Some(raw_body) = &step.body {
+                    let tmpl = CompiledTemplate::compile(raw_body).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/body"),
+                            source,
+                        }
+                    })?;
+                    (Some(tmpl), false)
+                } else {
+                    (None, false)
+                };
+
+                (
+                    label,
+                    CompiledStepKind::Http {
+                        method,
+                        raw_path: raw_path.to_string(),
+                        path_template,
+                        headers,
+                        body_template,
+                        is_json_body,
+                    },
+                )
+            }
+            SpecKind::Grpc => {
+                let Some(grpc) = &step.grpc else {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: instance_path.to_string(),
+                        message: "step must define 'grpc' block when kind is 'grpc'".to_string(),
+                    }
+                    .into());
+                };
+                let label = crate::metrics::derive_step_label(
+                    step.name.as_deref(),
+                    step_idx,
+                    "GRPC",
+                    &grpc.method,
+                );
+                let mut metadata = Vec::with_capacity(grpc.metadata.len());
+                for (k, v) in &grpc.metadata {
+                    let tmpl = CompiledTemplate::compile(v).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/grpc/metadata/{k}"),
+                            source,
+                        }
+                    })?;
+                    metadata.push((k.clone(), tmpl));
+                }
+                let payload_template = if let Some(json_val) = &grpc.json {
+                    let serialized = serde_json::to_string(json_val).map_err(|e| {
+                        ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/grpc/json"),
+                            message: format!("failed to serialize grpc json payload: {e}"),
+                        }
+                    })?;
+                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/grpc/json"),
+                            source,
+                        }
+                    })?;
+                    Some(tmpl)
+                } else {
+                    None
+                };
+                (
+                    label,
+                    CompiledStepKind::Grpc {
+                        method: grpc.method.clone(),
+                        metadata,
+                        payload_template,
+                        calls_per_connection: grpc.calls_per_connection,
+                    },
+                )
+            }
+            SpecKind::Ws => {
+                let Some(ws) = &step.ws else {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: instance_path.to_string(),
+                        message: "step must define 'ws' block when kind is 'ws'".to_string(),
+                    }
+                    .into());
+                };
+                let raw_path = ws.path.as_deref().unwrap_or("/");
+                let label = crate::metrics::derive_step_label(
+                    step.name.as_deref(),
+                    step_idx,
+                    "WS",
+                    raw_path,
+                );
+                let path_template = CompiledTemplate::compile(raw_path).map_err(|source| {
+                    LifecycleError::Template {
+                        field: format!("{instance_path}/ws/path"),
+                        source,
+                    }
                 })?;
-            (Some(tmpl), false)
-        } else {
-            (None, false)
+                let mut headers = Vec::with_capacity(ws.headers.len());
+                for (k, v) in &ws.headers {
+                    let tmpl = CompiledTemplate::compile(v).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/ws/headers/{k}"),
+                            source,
+                        }
+                    })?;
+                    headers.push((k.clone(), tmpl));
+                }
+                let send_text = ws
+                    .send_text
+                    .as_deref()
+                    .map(|raw| {
+                        CompiledTemplate::compile(raw).map_err(|source| LifecycleError::Template {
+                            field: format!("{instance_path}/ws/send_text"),
+                            source,
+                        })
+                    })
+                    .transpose()?;
+                let (send_binary_template, send_binary) = match ws.send_binary_base64.as_deref() {
+                    Some(b64) if b64.contains("{{") => {
+                        let tmpl = CompiledTemplate::compile(b64).map_err(|source| {
+                            LifecycleError::Template {
+                                field: format!("{instance_path}/ws/send_binary_base64"),
+                                source,
+                            }
+                        })?;
+                        (Some(tmpl), None)
+                    }
+                    Some(b64) => {
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| ConfigError::SemanticValidation {
+                                instance_path: format!("{instance_path}/ws/send_binary_base64"),
+                                message: format!("ws.send_binary_base64 is not valid base64: {e}"),
+                            })?;
+                        (None, Some(Bytes::from(decoded)))
+                    }
+                    None => (None, None),
+                };
+                let ping_interval = ws
+                    .ping_interval
+                    .as_deref()
+                    .map(|raw| parse_duration(raw, &format!("{instance_path}/ws/ping_interval")))
+                    .transpose()?;
+                let send_interval = ws
+                    .send_interval
+                    .as_deref()
+                    .map(|raw| parse_duration(raw, &format!("{instance_path}/ws/send_interval")))
+                    .transpose()?;
+                (
+                    label,
+                    CompiledStepKind::Ws {
+                        raw_path: raw_path.to_string(),
+                        path_template,
+                        headers,
+                        send_text,
+                        send_binary_template,
+                        send_binary,
+                        frames: ws.frames.unwrap_or(1),
+                        ping_interval,
+                        send_interval,
+                    },
+                )
+            }
+            SpecKind::Sse => {
+                let Some(sse) = &step.sse else {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: instance_path.to_string(),
+                        message: "step must define 'sse' block when kind is 'sse'".to_string(),
+                    }
+                    .into());
+                };
+                let method_str = sse.method.as_deref().unwrap_or("GET");
+                let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
+                    LifecycleError::InvalidMethod {
+                        method: method_str.to_string(),
+                        detail: e.to_string(),
+                    }
+                })?;
+                let label = crate::metrics::derive_step_label(
+                    step.name.as_deref(),
+                    step_idx,
+                    method_str,
+                    &sse.path,
+                );
+                let path_template = CompiledTemplate::compile(&sse.path).map_err(|source| {
+                    LifecycleError::Template {
+                        field: format!("{instance_path}/sse/path"),
+                        source,
+                    }
+                })?;
+                let mut headers = Vec::with_capacity(sse.headers.len());
+                for (k, v) in &sse.headers {
+                    let tmpl = CompiledTemplate::compile(v).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/sse/headers/{k}"),
+                            source,
+                        }
+                    })?;
+                    headers.push((k.clone(), tmpl));
+                }
+                let (body_template, is_json_body) = if let Some(json_val) = &sse.json {
+                    let serialized = serde_json::to_string(json_val).map_err(|e| {
+                        ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/sse/json"),
+                            message: format!("failed to serialize sse json body: {e}"),
+                        }
+                    })?;
+                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/sse/json"),
+                            source,
+                        }
+                    })?;
+                    (Some(tmpl), true)
+                } else if let Some(raw_body) = &sse.body {
+                    let tmpl = CompiledTemplate::compile(raw_body).map_err(|source| {
+                        LifecycleError::Template {
+                            field: format!("{instance_path}/sse/body"),
+                            source,
+                        }
+                    })?;
+                    (Some(tmpl), false)
+                } else {
+                    (None, false)
+                };
+                (
+                    label,
+                    CompiledStepKind::Sse {
+                        method,
+                        raw_path: sse.path.clone(),
+                        path_template,
+                        headers,
+                        body_template,
+                        is_json_body,
+                        max_events: sse.max_events,
+                        collect_events: sse.collect_events,
+                    },
+                )
+            }
         };
 
         let mut extracts = Vec::with_capacity(step.extract.len());
@@ -172,59 +479,72 @@ impl CompiledStep {
 
         Ok(Self {
             label,
-            method,
-            raw_path: raw_path.to_string(),
-            path_template,
-            headers,
-            body_template,
-            is_json_body,
+            kind,
             extracts,
             checks,
         })
     }
 
-    /// Render this step into a [`TransportRequest`] using `target_base` and `ctx`.
+    /// Canonical method tag for traces and error records (`"GET"`, `"GRPC"`, `"WS"`, etc.).
+    #[must_use]
+    pub fn method_str(&self) -> &str {
+        match &self.kind {
+            CompiledStepKind::Http { method, .. } => method.as_str(),
+            CompiledStepKind::Grpc { .. } => "GRPC",
+            CompiledStepKind::Ws { .. } => "WS",
+            CompiledStepKind::Sse { method, .. } => method.as_str(),
+        }
+    }
+
+    /// Raw target path or gRPC method identifier for preview URLs and diagnostics.
+    #[must_use]
+    pub fn raw_target_path(&self) -> &str {
+        match &self.kind {
+            CompiledStepKind::Http { raw_path, .. } => raw_path,
+            CompiledStepKind::Grpc { method, .. } => method,
+            CompiledStepKind::Ws { raw_path, .. } => raw_path,
+            CompiledStepKind::Sse { raw_path, .. } => raw_path,
+        }
+    }
+
+    /// Render an HTTP step into a [`TransportRequest`] using `target_base` and `ctx`.
     pub fn render_request(
         &self,
         target_base: &str,
         ctx: &TemplateContext,
     ) -> Result<(TransportRequest, String), LifecycleError> {
-        let rendered_path = self
-            .path_template
-            .render(|k| ctx.get(k))
-            .map_err(|source| LifecycleError::Template {
-                field: format!("{}/path", self.label),
-                source,
-            })?;
+        let CompiledStepKind::Http {
+            method,
+            path_template,
+            headers: compiled_headers,
+            body_template,
+            is_json_body,
+            ..
+        } = &self.kind
+        else {
+            return Err(LifecycleError::InvalidMethod {
+                method: self.method_str().to_string(),
+                detail: "render_request is only supported for HTTP/HTTP3 steps".to_string(),
+            });
+        };
+
+        let rendered_path =
+            path_template
+                .render(|k| ctx.get(k))
+                .map_err(|source| LifecycleError::Template {
+                    field: format!("{}/path", self.label),
+                    source,
+                })?;
         let full_url = join_target_and_path(target_base, &rendered_path);
         let uri: Uri = full_url.parse().map_err(|e| LifecycleError::InvalidUri {
             uri: full_url.clone(),
             detail: format!("{e}"),
         })?;
 
-        let mut headers = HeaderMap::new();
-        for (name, tmpl) in &self.headers {
-            let val_str =
-                tmpl.render(|k| ctx.get(k))
-                    .map_err(|source| LifecycleError::Template {
-                        field: format!("{}/headers/{name}", self.label),
-                        source,
-                    })?;
-            let hdr_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-                LifecycleError::InvalidHeader {
-                    name: name.clone(),
-                    detail: e.to_string(),
-                }
-            })?;
-            let hdr_val =
-                HeaderValue::from_str(&val_str).map_err(|e| LifecycleError::InvalidHeader {
-                    name: name.clone(),
-                    detail: e.to_string(),
-                })?;
-            headers.insert(hdr_name, hdr_val);
-        }
+        let headers = render_header_map(&self.label, compiled_headers, ctx)?;
 
-        let body = if let Some(body_tmpl) = &self.body_template {
+        let mut headers = headers;
+        let body = if let Some(body_tmpl) = body_template {
             let rendered_body =
                 body_tmpl
                     .render(|k| ctx.get(k))
@@ -232,7 +552,7 @@ impl CompiledStep {
                         field: format!("{}/body", self.label),
                         source,
                     })?;
-            if self.is_json_body && !headers.contains_key(http::header::CONTENT_TYPE) {
+            if *is_json_body && !headers.contains_key(http::header::CONTENT_TYPE) {
                 headers.insert(
                     http::header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -245,7 +565,7 @@ impl CompiledStep {
 
         Ok((
             TransportRequest {
-                method: self.method.clone(),
+                method: method.clone(),
                 uri,
                 headers,
                 body,
@@ -253,12 +573,78 @@ impl CompiledStep {
             full_url,
         ))
     }
+
+    /// Render a gRPC step's metadata headers and JSON request payload using `ctx`.
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+    pub fn render_grpc_request(
+        &self,
+        ctx: &TemplateContext,
+    ) -> Result<(HeaderMap, Value), LifecycleError> {
+        let CompiledStepKind::Grpc {
+            metadata,
+            payload_template,
+            ..
+        } = &self.kind
+        else {
+            return Err(LifecycleError::InvalidMethod {
+                method: self.method_str().to_string(),
+                detail: "render_grpc_request is only supported for gRPC steps".to_string(),
+            });
+        };
+
+        let hdrs = render_header_map(&self.label, metadata, ctx)?;
+        let payload = if let Some(tmpl) = payload_template {
+            let rendered =
+                tmpl.render(|k| ctx.get(k))
+                    .map_err(|source| LifecycleError::Template {
+                        field: format!("{}/grpc/json", self.label),
+                        source,
+                    })?;
+            serde_json::from_str(&rendered).map_err(|e| LifecycleError::InvalidJsonPayload {
+                field: format!("{}/grpc/json", self.label),
+                detail: e.to_string(),
+            })?
+        } else {
+            serde_json::json!({})
+        };
+
+        Ok((hdrs, payload))
+    }
+}
+
+fn render_header_map(
+    step_label: &str,
+    compiled_headers: &[(String, CompiledTemplate)],
+    ctx: &TemplateContext,
+) -> Result<HeaderMap, LifecycleError> {
+    let mut headers = HeaderMap::new();
+    for (name, tmpl) in compiled_headers {
+        let val_str = tmpl
+            .render(|k| ctx.get(k))
+            .map_err(|source| LifecycleError::Template {
+                field: format!("{step_label}/headers/{name}"),
+                source,
+            })?;
+        let hdr_name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| LifecycleError::InvalidHeader {
+                name: name.clone(),
+                detail: e.to_string(),
+            })?;
+        let hdr_val =
+            HeaderValue::from_str(&val_str).map_err(|e| LifecycleError::InvalidHeader {
+                name: name.clone(),
+                detail: e.to_string(),
+            })?;
+        headers.insert(hdr_name, hdr_val);
+    }
+    Ok(headers)
 }
 
 fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledCheck, ConfigError> {
     let jsonpath = CompiledJsonPathCheck::compile(check, instance_path)?;
     Ok(CompiledCheck {
         status: check.status,
+        grpc_status: check.grpc_status,
         jsonpath,
     })
 }
@@ -286,14 +672,46 @@ pub fn evaluate_compiled_checks(
     status: u16,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
+    evaluate_compiled_checks_with_protocol(checks, Some(status), None, json_body)
+}
+
+/// Evaluate pre-compiled checks against a gRPC status code and optional parsed JSON body.
+pub fn evaluate_compiled_grpc_checks(
+    checks: &[CompiledCheck],
+    grpc_status: i32,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    evaluate_compiled_checks_with_protocol(checks, None, Some(grpc_status), json_body)
+}
+
+/// Evaluate pre-compiled checks against HTTP/gRPC status codes and an optional parsed JSON body.
+pub fn evaluate_compiled_checks_with_protocol(
+    checks: &[CompiledCheck],
+    http_status: Option<u16>,
+    grpc_status: Option<i32>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
     for chk in checks {
-        if let Some(expected) = chk.status
-            && status != expected
-        {
-            return Err(CheckFailure::StatusMismatch {
-                expected,
-                actual: status,
-            });
+        if let Some(expected) = chk.status {
+            match http_status {
+                Some(actual) if actual == expected => {}
+                Some(actual) => {
+                    return Err(CheckFailure::StatusMismatch { expected, actual });
+                }
+                None => return Err(CheckFailure::MissingStatus),
+            }
+        }
+        if let Some(expected_grpc) = chk.grpc_status {
+            match grpc_status {
+                Some(actual) if actual == i32::from(expected_grpc) => {}
+                Some(actual) => {
+                    return Err(CheckFailure::GrpcStatusMismatch {
+                        expected: expected_grpc,
+                        actual,
+                    });
+                }
+                None => return Err(CheckFailure::MissingGrpcStatus),
+            }
         }
         if let Some(jp) = &chk.jsonpath {
             let body = json_body.ok_or_else(|| CheckFailure::MissingJsonBody {
@@ -311,41 +729,70 @@ pub fn extract_from_json(
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
 ) -> Result<Vec<(String, String, bool)>, LifecycleError> {
-    if extracts.is_empty() {
-        return Ok(Vec::new());
+    let (out, first_err) = extract_from_json_partial(step_label, extracts, json_body);
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(out),
     }
-    let body = json_body.ok_or_else(|| LifecycleError::Extract {
-        step: step_label.to_string(),
-        var: extracts[0].name.clone(),
-        reason: "response body is not valid JSON".to_string(),
-    })?;
+}
+
+/// Extract JSONPath variables from `json_body`, collecting all matched `(name, value, is_secret)`
+/// entries along with the first [`LifecycleError`] if any extractor failed.
+///
+/// Collecting partial matches allows callers to taint `secret: true` variables into
+/// `EphemeralTaintGuard` even when another extractor on the same step fails.
+pub fn extract_from_json_partial(
+    step_label: &str,
+    extracts: &[CompiledExtractor],
+    json_body: Option<&Value>,
+) -> (Vec<(String, String, bool)>, Option<LifecycleError>) {
+    if extracts.is_empty() {
+        return (Vec::new(), None);
+    }
+    let Some(body) = json_body else {
+        return (
+            Vec::new(),
+            Some(LifecycleError::Extract {
+                step: step_label.to_string(),
+                var: extracts[0].name.clone(),
+                reason: "response body is not valid JSON".to_string(),
+            }),
+        );
+    };
 
     let mut out = Vec::with_capacity(extracts.len());
+    let mut first_err: Option<LifecycleError> = None;
     for ext in extracts {
         let nodes = ext.path.query(body);
         let Some(first) = nodes.first() else {
-            return Err(LifecycleError::Extract {
-                step: step_label.to_string(),
-                var: ext.name.clone(),
-                reason: format!("jsonpath '{}' matched 0 nodes", ext.expr),
-            });
+            if first_err.is_none() {
+                first_err = Some(LifecycleError::Extract {
+                    step: step_label.to_string(),
+                    var: ext.name.clone(),
+                    reason: format!("jsonpath '{}' matched 0 nodes", ext.expr),
+                });
+            }
+            continue;
         };
         let value_str = match first {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
             Value::Bool(b) => b.to_string(),
             Value::Null => {
-                return Err(LifecycleError::Extract {
-                    step: step_label.to_string(),
-                    var: ext.name.clone(),
-                    reason: format!("jsonpath '{}' matched null", ext.expr),
-                });
+                if first_err.is_none() {
+                    first_err = Some(LifecycleError::Extract {
+                        step: step_label.to_string(),
+                        var: ext.name.clone(),
+                        reason: format!("jsonpath '{}' matched null", ext.expr),
+                    });
+                }
+                continue;
             }
             other => serde_json::to_string(other).unwrap_or_default(),
         };
         out.push((ext.name.clone(), value_str, ext.secret));
     }
-    Ok(out)
+    (out, first_err)
 }
 
 /// Execute a single compiled HTTP step on `pool` (using `execute_with_redirects` when `ssrf_policy`

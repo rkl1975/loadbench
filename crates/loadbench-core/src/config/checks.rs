@@ -14,6 +14,10 @@ pub enum CheckFailure {
     StatusMismatch { expected: u16, actual: u16 },
     #[error("status check failed: HTTP status unavailable")]
     MissingStatus,
+    #[error("grpc_status check failed: expected {expected}, got {actual}")]
+    GrpcStatusMismatch { expected: u16, actual: i32 },
+    #[error("grpc_status check failed: gRPC status unavailable")]
+    MissingGrpcStatus,
     #[error("jsonpath check '{expr}' failed: response body is not valid JSON")]
     MissingJsonBody { expr: String },
     #[error("invalid jsonpath '{expr}': {reason}")]
@@ -247,6 +251,16 @@ pub fn evaluate_check(
     status_code: Option<u16>,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
+    evaluate_check_with_protocol(check, status_code, None, json_body)
+}
+
+/// Evaluate a [`CheckConfig`] against an HTTP status code, gRPC status code, and optional JSON body.
+pub fn evaluate_check_with_protocol(
+    check: &CheckConfig,
+    status_code: Option<u16>,
+    grpc_status: Option<i32>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
     if let Some(expected_status) = check.status {
         match status_code {
             Some(actual) if actual == expected_status => {}
@@ -257,6 +271,19 @@ pub fn evaluate_check(
                 });
             }
             None => return Err(CheckFailure::MissingStatus),
+        }
+    }
+
+    if let Some(expected_grpc) = check.grpc_status {
+        match grpc_status {
+            Some(actual) if actual == i32::from(expected_grpc) => {}
+            Some(actual) => {
+                return Err(CheckFailure::GrpcStatusMismatch {
+                    expected: expected_grpc,
+                    actual,
+                });
+            }
+            None => return Err(CheckFailure::MissingGrpcStatus),
         }
     }
 
@@ -386,5 +413,28 @@ mod tests {
             validate_check(&bad_matches, "/scenarios/0/steps/0/checks/0"),
             Err(ConfigError::SemanticValidation { .. })
         ));
+    }
+
+    #[test]
+    fn evaluate_check_with_protocol_validates_grpc_status() {
+        let check = CheckConfig {
+            grpc_status: Some(5),
+            jsonpath: Some("$.detail".to_string()),
+            ..Default::default()
+        };
+        let body = serde_json::json!({"detail": "missing"});
+        evaluate_check_with_protocol(&check, None, Some(5), Some(&body)).unwrap();
+
+        assert_eq!(
+            evaluate_check_with_protocol(&check, None, Some(0), Some(&body)),
+            Err(CheckFailure::GrpcStatusMismatch {
+                expected: 5,
+                actual: 0,
+            })
+        );
+        assert_eq!(
+            evaluate_check_with_protocol(&check, None, None, Some(&body)),
+            Err(CheckFailure::MissingGrpcStatus)
+        );
     }
 }

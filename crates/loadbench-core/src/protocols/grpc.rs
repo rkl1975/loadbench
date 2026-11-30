@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::future::Future;
-use std::io;
-use std::path::Path;
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -23,7 +23,10 @@ use prost_reflect::prost_types::{FileDescriptorProto, FileDescriptorSet};
 use prost_reflect::{
     DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor, ReflectMessage,
 };
-use protox::file::{File, FileResolver, GoogleFileResolver};
+pub use protox::file::{
+    ChainFileResolver, File as ProtoxFile, FileResolver as ProtoxFileResolver, GoogleFileResolver,
+};
+use protox::file::{File, FileResolver};
 use serde::de::DeserializeSeed;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -139,13 +142,37 @@ impl Codec for DynamicCodec {
     }
 }
 
+/// Maximum bytes read per `.proto` file when compiling from `cap_std` handles (16 MiB).
+const MAX_CAP_PROTO_BYTES: usize = 16 * 1024 * 1024;
+
 /// Compile `.proto` files on disk into a [`DescriptorPool`] using `protox` (zero `protoc` binary).
 pub fn load_descriptor_pool_from_proto_files<P1: AsRef<Path>, P2: AsRef<Path>>(
     files: &[P1],
     includes: &[P2],
 ) -> Result<DescriptorPool, ProtocolError> {
-    let mut compiler = protox::Compiler::new(includes)
+    let mut effective_includes: Vec<PathBuf> =
+        includes.iter().map(|p| p.as_ref().to_path_buf()).collect();
+    if effective_includes.is_empty() {
+        let mut seen = HashSet::new();
+        for file in files {
+            let dir = file
+                .as_ref()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            if seen.insert(dir.clone()) {
+                effective_includes.push(dir);
+            }
+        }
+        if effective_includes.is_empty() {
+            effective_includes.push(PathBuf::from("."));
+        }
+    }
+
+    let mut compiler = protox::Compiler::new(&effective_includes)
         .map_err(|e| ProtocolError::Proto(format!("failed to initialize protox compiler: {e}")))?;
+    compiler.include_imports(true);
     compiler.include_source_info(false);
     compiler
         .open_files(files)
@@ -153,6 +180,166 @@ pub fn load_descriptor_pool_from_proto_files<P1: AsRef<Path>, P2: AsRef<Path>>(
     let fds = compiler.file_descriptor_set();
     DescriptorPool::from_file_descriptor_set(fds)
         .map_err(|e| ProtocolError::Proto(format!("invalid descriptor set: {e}")))
+}
+
+/// Compile `.proto` files into a [`DescriptorPool`] using a custom [`protox::file::FileResolver`].
+pub fn load_descriptor_pool_with_resolver<R, P>(
+    resolver: R,
+    files: &[P],
+) -> Result<DescriptorPool, ProtocolError>
+where
+    R: FileResolver + 'static,
+    P: AsRef<Path>,
+{
+    let mut compiler = protox::Compiler::with_file_resolver(resolver);
+    compiler.include_imports(true);
+    compiler.include_source_info(false);
+    compiler
+        .open_files(files)
+        .map_err(|e| ProtocolError::Proto(format!("failed to compile .proto files: {e}")))?;
+    let fds = compiler.file_descriptor_set();
+    DescriptorPool::from_file_descriptor_set(fds)
+        .map_err(|e| ProtocolError::Proto(format!("invalid descriptor set: {e}")))
+}
+
+/// [`protox::file::FileResolver`] backed strictly by pre-opened `cap_std::fs` handles (zero `std::fs` I/O).
+pub struct CapStdFileResolver {
+    preloaded: HashMap<String, String>,
+    include_dirs: Vec<cap_std::fs::Dir>,
+    fallback: GoogleFileResolver,
+}
+
+impl CapStdFileResolver {
+    /// Build a [`CapStdFileResolver`] by reading pre-opened `files` (capped at 16 MiB each)
+    /// and cloning `include_dirs` handles for import lookup.
+    pub fn new(
+        files: &[(&str, cap_std::fs::File)],
+        include_dirs: &[cap_std::fs::Dir],
+    ) -> Result<Self, ProtocolError> {
+        let mut preloaded = HashMap::with_capacity(files.len());
+        for (raw_name, file) in files {
+            let norm = normalize_cap_proto_name(raw_name)?;
+            let contents = read_cap_file_bounded(&norm, file)?;
+            preloaded.insert(norm, contents);
+        }
+
+        let mut dirs = Vec::with_capacity(include_dirs.len());
+        for dir in include_dirs {
+            dirs.push(dir.try_clone().map_err(ProtocolError::Io)?);
+        }
+
+        Ok(Self {
+            preloaded,
+            include_dirs: dirs,
+            fallback: GoogleFileResolver::new(),
+        })
+    }
+}
+
+impl FileResolver for CapStdFileResolver {
+    fn resolve_path(&self, path: &Path) -> Option<String> {
+        let raw = path.to_string_lossy();
+        let norm = normalize_cap_proto_name(&raw).ok()?;
+        if self.preloaded.contains_key(&norm) {
+            Some(norm)
+        } else {
+            None
+        }
+    }
+
+    fn open_file(&self, name: &str) -> Result<File, protox::Error> {
+        if let Some(source) = self.preloaded.get(name) {
+            return File::from_source(name, source);
+        }
+
+        if let Ok(rel_name) = normalize_cap_proto_name(name) {
+            if let Some(source) = self.preloaded.get(&rel_name) {
+                return File::from_source(name, source);
+            }
+            for dir in &self.include_dirs {
+                if let Ok(file) = dir.open(&rel_name) {
+                    let contents = read_cap_file_bounded(&rel_name, &file).map_err(|e| {
+                        protox::Error::new(format!("failed to read '{name}' via cap_std: {e}"))
+                    })?;
+                    return File::from_source(name, &contents);
+                }
+            }
+        }
+
+        self.fallback.open_file(name)
+    }
+}
+
+/// Compile `.proto` files into a [`DescriptorPool`] strictly from `cap_std` file/dir handles
+/// (zero `std::fs` path access).
+pub fn load_descriptor_pool_from_cap_handles(
+    files: &[(&str, cap_std::fs::File)],
+    include_dirs: &[cap_std::fs::Dir],
+) -> Result<DescriptorPool, ProtocolError> {
+    let mut normalized_names = Vec::with_capacity(files.len());
+    for (raw_name, _) in files {
+        normalized_names.push(normalize_cap_proto_name(raw_name)?);
+    }
+    let resolver = CapStdFileResolver::new(files, include_dirs)?;
+    load_descriptor_pool_with_resolver(resolver, &normalized_names)
+}
+
+fn normalize_cap_proto_name(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::Proto(
+            "proto path must not be empty".to_string(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => {
+                let s_str = s
+                    .to_str()
+                    .ok_or_else(|| ProtocolError::Proto(format!("non-UTF-8 proto path '{raw}'")))?;
+                parts.push(s_str);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ProtocolError::Proto(format!(
+                    "disallowed path component in proto path '{raw}'"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(ProtocolError::Proto(format!("invalid proto path '{raw}'")));
+    }
+    Ok(parts.join("/"))
+}
+
+fn read_cap_file_bounded(name: &str, file: &cap_std::fs::File) -> Result<String, ProtocolError> {
+    let meta = file.metadata().map_err(ProtocolError::Io)?;
+    if !meta.is_file() {
+        return Err(ProtocolError::Proto(format!(
+            "proto path '{name}' is not a regular file"
+        )));
+    }
+    if meta.len() > MAX_CAP_PROTO_BYTES as u64 {
+        return Err(ProtocolError::Proto(format!(
+            "proto file '{name}' exceeds maximum allowed size ({MAX_CAP_PROTO_BYTES} bytes)"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut handle = file.try_clone().map_err(ProtocolError::Io)?;
+    handle
+        .by_ref()
+        .take((MAX_CAP_PROTO_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(ProtocolError::Io)?;
+    if buf.len() > MAX_CAP_PROTO_BYTES {
+        return Err(ProtocolError::Proto(format!(
+            "proto file '{name}' exceeds maximum allowed size ({MAX_CAP_PROTO_BYTES} bytes)"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ProtocolError::Proto(format!("proto file '{name}' is not valid UTF-8: {e}")))
 }
 
 struct InMemoryFileResolver {
@@ -345,6 +532,66 @@ fn normalize_grpc_uri(uri: &Uri) -> Result<Uri, ProtocolError> {
         .map_err(|_| ProtocolError::InvalidUri(uri.to_string()))
 }
 
+/// Map a gRPC status code (`tonic::Code as i32`) to a bounded [`StatusClass`].
+///
+/// - `0` (`Ok`) -> [`StatusClass::Success2xx`]
+/// - Client error codes (`3` `InvalidArgument`, `5` `NotFound`, `6` `AlreadyExists`,
+///   `7` `PermissionDenied`, `9` `FailedPrecondition`, `11` `OutOfRange`, `16` `Unauthenticated`)
+///   -> [`StatusClass::ClientError4xx`]
+/// - Server/transient/unknown codes (`1`, `2`, `4`, `8`, `10`, `12`, `13`, `14`, `15`, `_`)
+///   -> [`StatusClass::ServerError5xx`]
+#[must_use]
+pub const fn grpc_code_to_status_class(code: i32) -> StatusClass {
+    match code {
+        0 => StatusClass::Success2xx,
+        3 | 5 | 6 | 7 | 9 | 11 | 16 => StatusClass::ClientError4xx,
+        _ => StatusClass::ServerError5xx,
+    }
+}
+
+/// Resolve a gRPC method inside `pool` by `"package.Service/Method"`, `"/package.Service/Method"`,
+/// or `"package.Service.Method"`.
+pub fn resolve_method_in_pool(
+    pool: &DescriptorPool,
+    method: &str,
+) -> Result<MethodDescriptor, ProtocolError> {
+    let trimmed = method.trim_start_matches('/');
+    let (service_name, method_name) = if let Some((svc, m)) = trimmed.split_once('/') {
+        (svc, m)
+    } else if let Some((svc, m)) = trimmed.rsplit_once('.') {
+        (svc, m)
+    } else {
+        return Err(ProtocolError::Proto(format!(
+            "invalid gRPC method identifier '{method}'; expected 'package.Service/Method'"
+        )));
+    };
+
+    let service = pool.get_service_by_name(service_name).ok_or_else(|| {
+        ProtocolError::Proto(format!(
+            "gRPC service '{service_name}' not found in descriptors"
+        ))
+    })?;
+    service
+        .methods()
+        .find(|m| m.name() == method_name)
+        .ok_or_else(|| {
+            ProtocolError::Proto(format!(
+                "gRPC method '{method_name}' not found on service '{service_name}'"
+            ))
+        })
+}
+
+/// Outcome of a dynamic gRPC unary JSON call, preserving elapsed latency and metadata
+/// even when the server returns a non-OK `tonic::Status`.
+#[derive(Debug, Clone)]
+pub struct GrpcJsonCallOutcome {
+    pub status_code: i32,
+    pub status_message: String,
+    pub response_json: Option<serde_json::Value>,
+    pub metadata: HeaderMap,
+    pub latency: Duration,
+}
+
 /// Response from a unary or client-streaming dynamic gRPC call.
 #[derive(Debug, Clone)]
 pub struct GrpcUnaryResponse {
@@ -469,8 +716,29 @@ impl DynamicGrpcClient {
             last_error: Arc::clone(&last_error),
         };
 
-        let endpoint = Endpoint::from_shared(target_uri.to_string())
+        // Pass an `http://` URI to `Endpoint` because `PinnedGrpcConnector` already handles
+        // TLS via `ProtocolConnector::dial_pinned`; preserve `target_uri` as `origin` so
+        // HTTP/2 `:scheme` and `:authority` reflect the actual target scheme (`http` or `https`).
+        let endpoint_uri = Uri::builder()
+            .scheme("http")
+            .authority(
+                target_uri
+                    .authority()
+                    .ok_or_else(|| ProtocolError::InvalidUri(target_uri.to_string()))?
+                    .as_str(),
+            )
+            .path_and_query(
+                target_uri
+                    .path_and_query()
+                    .map(PathAndQuery::as_str)
+                    .unwrap_or("/"),
+            )
+            .build()
+            .map_err(|_| ProtocolError::InvalidUri(target_uri.to_string()))?;
+
+        let endpoint = Endpoint::from_shared(endpoint_uri.to_string())
             .map_err(|e| ProtocolError::InvalidUri(format!("{target_uri}: {e}")))?
+            .origin(target_uri)
             .connect_timeout(timeouts.connect)
             .timeout(timeouts.request);
 
@@ -502,30 +770,7 @@ impl DynamicGrpcClient {
     /// Resolve a gRPC method by either `"package.Service/Method"`, `"/package.Service/Method"`,
     /// or `"package.Service.Method"`.
     pub fn resolve_method(&self, method: &str) -> Result<MethodDescriptor, ProtocolError> {
-        let trimmed = method.trim_start_matches('/');
-        let (service_name, method_name) = if let Some((svc, m)) = trimmed.split_once('/') {
-            (svc, m)
-        } else if let Some((svc, m)) = trimmed.rsplit_once('.') {
-            (svc, m)
-        } else {
-            return Err(ProtocolError::Proto(format!(
-                "invalid gRPC method identifier '{method}'; expected 'package.Service/Method'"
-            )));
-        };
-
-        let service = self.pool.get_service_by_name(service_name).ok_or_else(|| {
-            ProtocolError::Proto(format!(
-                "gRPC service '{service_name}' not found in descriptors"
-            ))
-        })?;
-        service
-            .methods()
-            .find(|m| m.name() == method_name)
-            .ok_or_else(|| {
-                ProtocolError::Proto(format!(
-                    "gRPC method '{method_name}' not found on service '{service_name}'"
-                ))
-            })
+        resolve_method_in_pool(&self.pool, method)
     }
 
     /// Invoke a unary gRPC call using a [`DynamicMessage`] request.
@@ -576,6 +821,57 @@ impl DynamicGrpcClient {
         let resp = self.unary(method, payload, metadata).await?;
         let json = dynamic_message_to_json(&resp.message)?;
         Ok((json, resp.metadata, resp.latency))
+    }
+
+    /// Invoke a unary gRPC call using a [`serde_json::Value`] request, returning a
+    /// [`GrpcJsonCallOutcome`] that preserves latency and metadata on non-OK `tonic::Status`.
+    pub async fn unary_json_outcome(
+        &self,
+        method: &str,
+        request_json: &serde_json::Value,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<GrpcJsonCallOutcome, ProtocolError> {
+        self.connector.limiter().check()?;
+        let _permit = self.connector.acquire_in_flight_permit()?;
+
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let payload = json_to_dynamic_message(&desc.input(), request_json)?;
+        let codec = DynamicCodec::from_method(&desc);
+        let req = build_tonic_request(payload, metadata)?;
+
+        let started = Instant::now();
+        let mut client = Grpc::new(self.channel.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
+
+        match client.unary(req, path, codec).await {
+            Ok(response) => {
+                let latency = started.elapsed();
+                let resp_headers = metadata_to_headers(response.metadata());
+                let json = dynamic_message_to_json(&response.into_inner())?;
+                Ok(GrpcJsonCallOutcome {
+                    status_code: Code::Ok as i32,
+                    status_message: String::new(),
+                    response_json: Some(json),
+                    metadata: resp_headers,
+                    latency,
+                })
+            }
+            Err(status) => {
+                let latency = started.elapsed();
+                let resp_headers = metadata_to_headers(status.metadata());
+                Ok(GrpcJsonCallOutcome {
+                    status_code: status.code() as i32,
+                    status_message: status.message().to_owned(),
+                    response_json: None,
+                    metadata: resp_headers,
+                    latency,
+                })
+            }
+        }
     }
 
     /// Invoke a server-streaming gRPC call.
@@ -795,47 +1091,66 @@ async fn fetch_reflection_v1(
         services.iter().map(|s| (*s).to_owned()).collect()
     };
 
-    let reqs: Vec<V1ReflectionRequest> = target_services
+    let mut seen_names = HashSet::new();
+    let mut files = Vec::new();
+    let mut pending_reqs: Vec<V1ReflectionRequest> = target_services
         .into_iter()
         .map(|sym| V1ReflectionRequest {
             host: String::new(),
             message_request: Some(V1MessageRequest::FileContainingSymbol(sym)),
         })
         .collect();
+    let mut requested_files = HashSet::new();
 
-    let mut resp = client
-        .server_reflection_info(futures_util::stream::iter(reqs))
-        .await
-        .map_err(status_to_protocol_error)?
-        .into_inner();
+    while !pending_reqs.is_empty() {
+        let mut resp = client
+            .server_reflection_info(futures_util::stream::iter(std::mem::take(
+                &mut pending_reqs,
+            )))
+            .await
+            .map_err(status_to_protocol_error)?
+            .into_inner();
 
-    let mut seen_names = HashSet::new();
-    let mut files = Vec::new();
-    while let Some(msg) = resp.next().await {
-        let msg = msg.map_err(status_to_protocol_error)?;
-        match msg.message_response {
-            Some(V1MessageResponse::FileDescriptorResponse(fd_resp)) => {
-                for raw in fd_resp.file_descriptor_proto {
-                    let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
-                        ProtocolError::Proto(format!("invalid reflection FileDescriptorProto: {e}"))
-                    })?;
-                    let name = fdp.name.clone().unwrap_or_default();
-                    if seen_names.insert(name) {
-                        files.push(fdp);
+        while let Some(msg) = resp.next().await {
+            let msg = msg.map_err(status_to_protocol_error)?;
+            match msg.message_response {
+                Some(V1MessageResponse::FileDescriptorResponse(fd_resp)) => {
+                    for raw in fd_resp.file_descriptor_proto {
+                        let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
+                            ProtocolError::Proto(format!(
+                                "invalid reflection FileDescriptorProto: {e}"
+                            ))
+                        })?;
+                        let name = fdp.name.clone().unwrap_or_default();
+                        if seen_names.insert(name) {
+                            for dep in &fdp.dependency {
+                                if !seen_names.contains(dep) && requested_files.insert(dep.clone())
+                                {
+                                    pending_reqs.push(V1ReflectionRequest {
+                                        host: String::new(),
+                                        message_request: Some(V1MessageRequest::FileByFilename(
+                                            dep.clone(),
+                                        )),
+                                    });
+                                }
+                            }
+                            files.push(fdp);
+                        }
                     }
                 }
+                Some(V1MessageResponse::ErrorResponse(err)) => {
+                    return Err(ProtocolError::GrpcStatus {
+                        code: err.error_code,
+                        message: err.error_message,
+                    });
+                }
+                _ => {}
             }
-            Some(V1MessageResponse::ErrorResponse(err)) => {
-                return Err(ProtocolError::GrpcStatus {
-                    code: err.error_code,
-                    message: err.error_message,
-                });
-            }
-            _ => {}
         }
     }
 
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: files })
+    let sorted = topo_sort_descriptors(files);
+    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
         .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
 }
 
@@ -880,48 +1195,109 @@ async fn fetch_reflection_v1alpha(
         services.iter().map(|s| (*s).to_owned()).collect()
     };
 
-    let reqs: Vec<V1AlphaReflectionRequest> = target_services
+    let mut seen_names = HashSet::new();
+    let mut files = Vec::new();
+    let mut pending_reqs: Vec<V1AlphaReflectionRequest> = target_services
         .into_iter()
         .map(|sym| V1AlphaReflectionRequest {
             host: String::new(),
             message_request: Some(V1AlphaMessageRequest::FileContainingSymbol(sym)),
         })
         .collect();
+    let mut requested_files = HashSet::new();
 
-    let mut resp = client
-        .server_reflection_info(futures_util::stream::iter(reqs))
-        .await
-        .map_err(status_to_protocol_error)?
-        .into_inner();
+    while !pending_reqs.is_empty() {
+        let mut resp = client
+            .server_reflection_info(futures_util::stream::iter(std::mem::take(
+                &mut pending_reqs,
+            )))
+            .await
+            .map_err(status_to_protocol_error)?
+            .into_inner();
 
-    let mut seen_names = HashSet::new();
-    let mut files = Vec::new();
-    while let Some(msg) = resp.next().await {
-        let msg = msg.map_err(status_to_protocol_error)?;
-        match msg.message_response {
-            Some(V1AlphaMessageResponse::FileDescriptorResponse(fd_resp)) => {
-                for raw in fd_resp.file_descriptor_proto {
-                    let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
-                        ProtocolError::Proto(format!("invalid reflection FileDescriptorProto: {e}"))
-                    })?;
-                    let name = fdp.name.clone().unwrap_or_default();
-                    if seen_names.insert(name) {
-                        files.push(fdp);
+        while let Some(msg) = resp.next().await {
+            let msg = msg.map_err(status_to_protocol_error)?;
+            match msg.message_response {
+                Some(V1AlphaMessageResponse::FileDescriptorResponse(fd_resp)) => {
+                    for raw in fd_resp.file_descriptor_proto {
+                        let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
+                            ProtocolError::Proto(format!(
+                                "invalid reflection FileDescriptorProto: {e}"
+                            ))
+                        })?;
+                        let name = fdp.name.clone().unwrap_or_default();
+                        if seen_names.insert(name) {
+                            for dep in &fdp.dependency {
+                                if !seen_names.contains(dep) && requested_files.insert(dep.clone())
+                                {
+                                    pending_reqs.push(V1AlphaReflectionRequest {
+                                        host: String::new(),
+                                        message_request: Some(
+                                            V1AlphaMessageRequest::FileByFilename(dep.clone()),
+                                        ),
+                                    });
+                                }
+                            }
+                            files.push(fdp);
+                        }
                     }
                 }
+                Some(V1AlphaMessageResponse::ErrorResponse(err)) => {
+                    return Err(ProtocolError::GrpcStatus {
+                        code: err.error_code,
+                        message: err.error_message,
+                    });
+                }
+                _ => {}
             }
-            Some(V1AlphaMessageResponse::ErrorResponse(err)) => {
-                return Err(ProtocolError::GrpcStatus {
-                    code: err.error_code,
-                    message: err.error_message,
-                });
-            }
-            _ => {}
         }
     }
 
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: files })
+    let sorted = topo_sort_descriptors(files);
+    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
         .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+}
+
+fn topo_sort_descriptors(files: Vec<FileDescriptorProto>) -> Vec<FileDescriptorProto> {
+    fn visit(
+        name: &str,
+        by_name: &mut HashMap<String, FileDescriptorProto>,
+        visiting: &mut HashSet<String>,
+        out: &mut Vec<FileDescriptorProto>,
+    ) {
+        if !visiting.insert(name.to_owned()) {
+            return;
+        }
+        let deps = by_name
+            .get(name)
+            .map(|f| f.dependency.clone())
+            .unwrap_or_default();
+        for dep in deps {
+            if by_name.contains_key(&dep) {
+                visit(&dep, by_name, visiting, out);
+            }
+        }
+        if let Some(fdp) = by_name.remove(name) {
+            out.push(fdp);
+        }
+    }
+
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| f.name.clone().unwrap_or_default())
+        .collect();
+    let mut by_name: HashMap<String, FileDescriptorProto> = files
+        .into_iter()
+        .map(|f| (f.name.clone().unwrap_or_default(), f))
+        .collect();
+    let mut visiting = HashSet::new();
+    let mut out = Vec::with_capacity(by_name.len());
+    for name in names {
+        if by_name.contains_key(&name) {
+            visit(&name, &mut by_name, &mut visiting, &mut out);
+        }
+    }
+    out
 }
 
 /// Configuration for a dynamic gRPC unary load scenario.
@@ -1064,4 +1440,93 @@ pub async fn run_grpc_scenario(
         aggregator,
         elapsed: run_start.elapsed(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_code_maps_to_expected_status_class() {
+        assert_eq!(grpc_code_to_status_class(0), StatusClass::Success2xx);
+        for client_code in [3, 5, 6, 7, 9, 11, 16] {
+            assert_eq!(
+                grpc_code_to_status_class(client_code),
+                StatusClass::ClientError4xx,
+                "code {client_code} should map to ClientError4xx"
+            );
+        }
+        for server_code in [1, 2, 4, 8, 10, 12, 13, 14, 15, 99] {
+            assert_eq!(
+                grpc_code_to_status_class(server_code),
+                StatusClass::ServerError5xx,
+                "code {server_code} should map to ServerError5xx"
+            );
+        }
+    }
+
+    #[test]
+    fn load_descriptor_pool_from_proto_files_and_cap_handles_support_imports() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loadbench_proto_cap_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test proto dir");
+
+        let common_proto = dir.join("common.proto");
+        let orders_proto = dir.join("orders.proto");
+        std::fs::write(
+            &common_proto,
+            r#"
+syntax = "proto3";
+package common.v1;
+message Meta { string request_id = 1; }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &orders_proto,
+            r#"
+syntax = "proto3";
+package orders.v1;
+import "google/protobuf/empty.proto";
+import "common.proto";
+message CreateOrderRequest { common.v1.Meta meta = 1; }
+service OrderService {
+  rpc CreateOrder (CreateOrderRequest) returns (google.protobuf.Empty);
+}
+"#,
+        )
+        .unwrap();
+
+        // Empty include_paths should still succeed by falling back to parent directories.
+        let pool_empty_inc =
+            load_descriptor_pool_from_proto_files(&[&orders_proto], &[] as &[&Path])
+                .expect("empty include_paths should fall back to parent dir");
+        resolve_method_in_pool(&pool_empty_inc, "orders.v1.OrderService/CreateOrder")
+            .expect("resolve method");
+
+        // Explicit include_paths works too.
+        let pool_with_inc = load_descriptor_pool_from_proto_files(&[&orders_proto], &[&dir])
+            .expect("explicit include_paths");
+        resolve_method_in_pool(&pool_with_inc, "/orders.v1.OrderService/CreateOrder")
+            .expect("resolve method with leading slash");
+
+        // cap_std handle compilation (zero std::fs calls inside loader).
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(&dir, cap_std::ambient_authority()).unwrap();
+        let cap_file = cap_dir.open("orders.proto").unwrap();
+        let inc_dir = cap_dir.try_clone().unwrap();
+        let cap_pool =
+            load_descriptor_pool_from_cap_handles(&[("./orders.proto", cap_file)], &[inc_dir])
+                .expect("cap_std handle loading with imports");
+        resolve_method_in_pool(&cap_pool, "orders.v1.OrderService/CreateOrder")
+            .expect("resolve method from cap_std pool");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

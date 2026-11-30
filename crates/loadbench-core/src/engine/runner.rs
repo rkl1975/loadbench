@@ -18,12 +18,15 @@ use tokio::sync::watch;
 
 use crate::config::{
     AbortOnConfig, ConfigError, ExecutorKind, ExtractFailurePolicy, PhaseConfig, RetryConfig, Spec,
-    parse_duration,
+    SpecKind, parse_duration,
 };
+#[cfg(feature = "protocols")]
+use crate::engine::lifecycle::evaluate_compiled_grpc_checks;
 use crate::engine::lifecycle::{
-    AuthRefresher, CompiledStep, LifecycleError, SharedVars, ShutdownSignal, TeardownReport,
-    evaluate_compiled_checks, execute_compiled_step, extract_from_json, new_shared_vars, run_setup,
-    run_teardown, start_auth_refresh,
+    AuthRefresher, CompiledExtractor, CompiledStep, CompiledStepKind, LifecycleError, SharedVars,
+    ShutdownSignal, TeardownReport, evaluate_compiled_checks, execute_compiled_step,
+    extract_from_json_partial, join_target_and_path, new_shared_vars, run_setup, run_teardown,
+    start_auth_refresh,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
 use crate::engine::retry::{
@@ -31,7 +34,17 @@ use crate::engine::retry::{
 };
 use crate::feeders::{Feeder, FeederError, FeederOutcome};
 use crate::metrics::error_ring::{ErrorRecord, ErrorRingBuffer, RawErrorSample};
-use crate::metrics::histogram::{HISTOGRAM_MAX_US, HISTOGRAM_MIN_US, new_u64_aggregate};
+use crate::metrics::histogram::{
+    HISTOGRAM_MAX_US, HISTOGRAM_MIN_US, HistogramAggregator, new_u64_aggregate,
+};
+use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
+#[cfg(feature = "protocols")]
+use crate::protocols::{
+    DynamicGrpcClient, grpc_code_to_status_class, load_descriptor_pool_from_bytes,
+    load_descriptor_pool_from_proto_files, resolve_method_in_pool,
+};
+#[cfg(any(feature = "protocols", feature = "http3"))]
+use crate::protocols::{ProtocolConnector, ProtocolError, ssrf_policy_from_effective};
 use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
     is_sensitive_field_name,
@@ -55,6 +68,9 @@ pub enum RunnerError {
     Feeder(#[from] FeederError),
     #[error(transparent)]
     Transport(#[from] TransportError),
+    #[cfg(any(feature = "protocols", feature = "http3"))]
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
     #[error("scenario list must not be empty")]
     EmptyScenarios,
     #[error("histogram initialization error: {0}")]
@@ -479,6 +495,61 @@ struct ScenarioMetricsRuntime {
     co_hist: Mutex<Histogram<u64>>,
 }
 
+/// Optional configuration overrides for constructing a [`ScenarioRunner`].
+#[derive(Debug, Clone, Default)]
+pub struct RunnerOptions {
+    /// Pre-loaded gRPC [`DescriptorPool`](prost_reflect::DescriptorPool)
+    /// (e.g. compiled via `cap_std` in MCP mode or `ProtoBundle` in cluster workers).
+    #[cfg(feature = "protocols")]
+    pub grpc_descriptor_pool: Option<prost_reflect::DescriptorPool>,
+}
+
+#[cfg(feature = "protocols")]
+struct CachedGrpcClient {
+    client: DynamicGrpcClient,
+    calls_used: usize,
+}
+
+#[cfg(feature = "protocols")]
+#[derive(Default)]
+struct GrpcClientPool {
+    clients: RwLock<HashMap<usize, Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>>>>,
+}
+
+#[cfg(feature = "protocols")]
+impl GrpcClientPool {
+    fn slot(&self, vu_id: usize) -> Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>> {
+        if let Some(existing) = self
+            .clients
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&vu_id)
+        {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            guard
+                .entry(vu_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    }
+
+    async fn invalidate(&self, vu_id: usize) {
+        let slot = self.slot(vu_id);
+        let mut guard = slot.lock().await;
+        *guard = None;
+    }
+}
+
+#[cfg(feature = "protocols")]
+struct GrpcRuntimeState {
+    target_uri: http::Uri,
+    descriptor_pool: tokio::sync::OnceCell<prost_reflect::DescriptorPool>,
+    reflection_enabled: bool,
+    clients: GrpcClientPool,
+}
+
 struct RunnerRuntime {
     target_base: String,
     scenarios: Vec<CompiledScenario>,
@@ -486,6 +557,11 @@ struct RunnerRuntime {
     selector: WeightedSelector,
     pool: Arc<TransportPool>,
     teardown_pool: Arc<TransportPool>,
+    #[cfg(any(feature = "protocols", feature = "http3"))]
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+    protocol_connector: Arc<ProtocolConnector>,
+    #[cfg(feature = "protocols")]
+    grpc: Option<GrpcRuntimeState>,
     ssrf_policy: Option<SsrfPolicy>,
     redactor: Redactor,
     shared_vars: SharedVars,
@@ -511,6 +587,7 @@ struct RunnerRuntime {
     feeder_exhausted_error: AtomicBool,
     service_hist: Mutex<Histogram<u64>>,
     co_hist: Mutex<Histogram<u64>>,
+    histogram_aggregator: Mutex<HistogramAggregator>,
 }
 
 /// End-to-end scenario runner coordinating `setup`, `auth`, `phases`, `teardown`, and metrics.
@@ -568,15 +645,44 @@ impl ScenarioRunner {
         error_ring_capacity: usize,
         feeders: Vec<(String, Arc<Feeder>)>,
     ) -> Result<Self, RunnerError> {
+        Self::new_with_feeders_and_options(
+            spec,
+            effective_policy,
+            ssrf_policy,
+            redactor,
+            transport_config,
+            dns,
+            error_ring_capacity,
+            feeders,
+            RunnerOptions::default(),
+        )
+        .await
+    }
+
+    /// Construct a [`ScenarioRunner`] using pre-opened [`Feeder`] instances and [`RunnerOptions`]
+    /// (e.g. pre-loaded `cap_std` gRPC descriptors for MCP or `ProtoBundle` for cluster workers).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_feeders_and_options(
+        spec: Spec,
+        effective_policy: EffectivePolicy,
+        ssrf_policy: Option<SsrfPolicy>,
+        redactor: Redactor,
+        transport_config: TransportConfig,
+        dns: crate::transport::SharedDnsResolver,
+        error_ring_capacity: usize,
+        feeders: Vec<(String, Arc<Feeder>)>,
+        options: RunnerOptions,
+    ) -> Result<Self, RunnerError> {
+        let _ = &options;
         crate::config::check_spec_features(&spec)?;
 
-        if spec.kind != crate::config::SpecKind::Http {
+        if !matches!(spec.kind, SpecKind::Http | SpecKind::Grpc) {
             let kind_str = match spec.kind {
-                crate::config::SpecKind::Http => "http",
-                crate::config::SpecKind::Grpc => "grpc",
-                crate::config::SpecKind::Ws => "ws",
-                crate::config::SpecKind::Sse => "sse",
-                crate::config::SpecKind::Http3 => "http3",
+                SpecKind::Http => "http",
+                SpecKind::Grpc => "grpc",
+                SpecKind::Ws => "ws",
+                SpecKind::Sse => "sse",
+                SpecKind::Http3 => "http3",
             };
             return Err(RunnerError::Config(ConfigError::SemanticValidation {
                 instance_path: "/kind".to_string(),
@@ -589,7 +695,7 @@ impl ScenarioRunner {
             let mut steps = Vec::with_capacity(sc.steps.len());
             for (st_idx, st) in sc.steps.iter().enumerate() {
                 let path = format!("/scenarios/{sc_idx}/steps/{st_idx}");
-                let compiled = CompiledStep::compile(st, st_idx, &path)?;
+                let compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
                 let think_time = st
                     .think_time
                     .as_deref()
@@ -610,6 +716,81 @@ impl ScenarioRunner {
         }
 
         let selector = WeightedSelector::from_scenarios(&compiled_scenarios)?;
+
+        #[cfg(any(feature = "protocols", feature = "http3"))]
+        let protocol_connector = {
+            let effective_ssrf = ssrf_policy_from_effective(&effective_policy);
+            let connector_ssrf = ssrf_policy.clone().unwrap_or(effective_ssrf);
+            Arc::new(ProtocolConnector::with_ssrf_policy(
+                Arc::clone(&dns),
+                connector_ssrf,
+                transport_config.timeouts,
+                &transport_config.tls,
+            )?)
+        };
+
+        #[cfg(feature = "protocols")]
+        let grpc = if spec.kind == SpecKind::Grpc {
+            let Some(grpc_cfg) = &spec.grpc else {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: "/grpc".to_string(),
+                    message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
+                }));
+            };
+            let target_uri: http::Uri = spec.target.parse().map_err(|e| {
+                RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: "/target".to_string(),
+                    message: format!("invalid gRPC target URI '{}': {e}", spec.target),
+                })
+            })?;
+
+            let local_pool = if let Some(preloaded) = options.grpc_descriptor_pool {
+                Some(preloaded)
+            } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
+                let bytes = std::fs::read(desc_path).map_err(|e| {
+                    RunnerError::Config(ConfigError::SemanticValidation {
+                        instance_path: "/grpc/descriptor_set".to_string(),
+                        message: format!("failed to read descriptor_set '{desc_path}': {e}"),
+                    })
+                })?;
+                Some(load_descriptor_pool_from_bytes(&bytes)?)
+            } else if !grpc_cfg.proto_files.is_empty() {
+                Some(load_descriptor_pool_from_proto_files(
+                    &grpc_cfg.proto_files,
+                    &grpc_cfg.include_paths,
+                )?)
+            } else {
+                None
+            };
+
+            let descriptor_pool = if let Some(pool) = local_pool {
+                for sc in &compiled_scenarios {
+                    for st in &sc.steps {
+                        if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
+                            resolve_method_in_pool(&pool, method)?;
+                        }
+                    }
+                }
+                tokio::sync::OnceCell::new_with(Some(pool))
+            } else {
+                if !grpc_cfg.reflection {
+                    return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                        instance_path: "/grpc".to_string(),
+                        message: "grpc configuration must specify 'proto_files', 'descriptor_set', or 'reflection: true'".to_string(),
+                    }));
+                }
+                tokio::sync::OnceCell::new()
+            };
+
+            Some(GrpcRuntimeState {
+                target_uri,
+                descriptor_pool,
+                reflection_enabled: grpc_cfg.reflection,
+                clients: GrpcClientPool::default(),
+            })
+        } else {
+            None
+        };
 
         let workload_shutdown = ShutdownController::new();
         let teardown_shutdown = ShutdownController::new();
@@ -633,6 +814,8 @@ impl ScenarioRunner {
         let service_hist =
             new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?;
         let co_hist = new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?;
+        let histogram_aggregator =
+            HistogramAggregator::new().map_err(|e| RunnerError::Histogram(e.to_string()))?;
         let mut scenario_metrics = Vec::with_capacity(compiled_scenarios.len());
         for _ in &compiled_scenarios {
             scenario_metrics.push(ScenarioMetricsRuntime {
@@ -654,6 +837,10 @@ impl ScenarioRunner {
             selector,
             pool: Arc::new(pool),
             teardown_pool: Arc::new(teardown_pool),
+            #[cfg(any(feature = "protocols", feature = "http3"))]
+            protocol_connector,
+            #[cfg(feature = "protocols")]
+            grpc,
             ssrf_policy,
             redactor,
             shared_vars: new_shared_vars(BTreeMap::new()),
@@ -679,6 +866,7 @@ impl ScenarioRunner {
             feeder_exhausted_error: AtomicBool::new(false),
             service_hist: Mutex::new(service_hist),
             co_hist: Mutex::new(co_hist),
+            histogram_aggregator: Mutex::new(histogram_aggregator),
         });
 
         Ok(Self {
@@ -686,6 +874,12 @@ impl ScenarioRunner {
             effective_policy,
             runtime,
         })
+    }
+
+    /// Access the run-level [`HistogramAggregator`] (e.g. for telemetry snapshots and testing).
+    #[must_use]
+    pub fn histogram_aggregator(&self) -> &Mutex<HistogramAggregator> {
+        &self.runtime.histogram_aggregator
     }
 
     /// Access the two-stage [`ShutdownSignal`] (e.g. to simulate `SIGINT` in tests).
@@ -883,14 +1077,28 @@ impl ScenarioRunner {
         let mut rendered_preview_urls = Vec::new();
         for sc in &self.runtime.scenarios {
             for st in &sc.steps {
-                if let Ok((_, url)) = st.compiled.render_request(&self.runtime.target_base, &ctx) {
-                    rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
-                } else {
-                    rendered_preview_urls.push(format!(
-                        "{}{}",
-                        self.runtime.target_base.trim_end_matches('/'),
-                        st.compiled.raw_path
-                    ));
+                match &st.compiled.kind {
+                    CompiledStepKind::Http { raw_path, .. } => {
+                        if let Ok((_, url)) =
+                            st.compiled.render_request(&self.runtime.target_base, &ctx)
+                        {
+                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(&url));
+                        } else {
+                            rendered_preview_urls.push(self.runtime.redactor.scrub_url(
+                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                            ));
+                        }
+                    }
+                    CompiledStepKind::Grpc { method, .. } => {
+                        let _ = st.compiled.render_grpc_request(&ctx);
+                        let preview = join_target_and_path(&self.runtime.target_base, method);
+                        rendered_preview_urls.push(self.runtime.redactor.scrub_url(&preview));
+                    }
+                    CompiledStepKind::Ws { raw_path, .. }
+                    | CompiledStepKind::Sse { raw_path, .. } => {
+                        let preview = join_target_and_path(&self.runtime.target_base, raw_path);
+                        rendered_preview_urls.push(self.runtime.redactor.scrub_url(&preview));
+                    }
                 }
             }
         }
@@ -934,6 +1142,16 @@ impl ScenarioRunner {
             None
         };
 
+        #[cfg(feature = "protocols")]
+        if self.spec.kind == SpecKind::Grpc
+            && let Err(err) = ensure_grpc_pool(&self.runtime).await
+        {
+            if let Some(auth) = auth_refresher {
+                auth.stop().await;
+            }
+            return Err(err);
+        }
+
         let mut trace_steps = Vec::new();
         let mut all_ok = true;
         if let Some(sc) = self.runtime.scenarios.first() {
@@ -951,105 +1169,272 @@ impl ScenarioRunner {
 
             for st in &sc.steps {
                 let step_start = Instant::now();
-                let (req, url) = match st.compiled.render_request(&self.runtime.target_base, &ctx) {
-                    Ok(r) => r,
-                    Err(err) => {
+                match &st.compiled.kind {
+                    CompiledStepKind::Http { .. } => {
+                        let (req, url) =
+                            match st.compiled.render_request(&self.runtime.target_base, &ctx) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: st.compiled.method_str().to_string(),
+                                        url: self.runtime.target_base.clone(),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: Vec::new(),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err.to_string())),
+                                    });
+                                    break;
+                                }
+                            };
+                        let req_hdrs = header_map_to_pairs(&req.headers);
+
+                        match execute_compiled_step(
+                            &self.runtime.pool,
+                            0,
+                            0,
+                            req,
+                            Some(&cookies),
+                            self.runtime.ssrf_policy.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(resp) => {
+                                let status = resp.status.as_u16();
+                                let json_body: Option<Value> =
+                                    serde_json::from_slice(&resp.body).ok();
+                                let extract_err = taint_and_apply_extracts(
+                                    &mut taint_guard,
+                                    &mut ctx,
+                                    &st.compiled.label,
+                                    &st.compiled.extracts,
+                                    json_body.as_ref(),
+                                );
+                                let mut step_err = None;
+                                if let Err(chk_err) = evaluate_compiled_checks(
+                                    &st.compiled.checks,
+                                    status,
+                                    json_body.as_ref(),
+                                ) {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                } else if st.compiled.checks.is_empty() && status >= 400 {
+                                    all_ok = false;
+                                    step_err = Some(format!("HTTP {status}"));
+                                }
+
+                                if let Some(ext_err) = extract_err {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                }
+
+                                let resp_hdrs = header_map_to_pairs(&resp.headers);
+                                let body_snip = if resp.body.is_empty() {
+                                    None
+                                } else {
+                                    let s = String::from_utf8_lossy(
+                                        &resp.body[..resp.body.len().min(1024)],
+                                    );
+                                    Some(taint_guard.scrub_str(&s))
+                                };
+
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: Some(status),
+                                    duration_ms: resp.duration.as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: taint_guard.scrub_headers(&resp_hdrs),
+                                    response_body_snippet: body_snip,
+                                    error: step_err,
+                                });
+                            }
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "protocols")]
+                    CompiledStepKind::Grpc {
+                        method,
+                        calls_per_connection,
+                        ..
+                    } => {
+                        let url = join_target_and_path(&self.runtime.target_base, method);
+                        let (req_headers, req_json) = match st.compiled.render_grpc_request(&ctx) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "GRPC".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        };
+                        let req_hdrs = header_map_to_pairs(&req_headers);
+
+                        let client = match get_or_connect_grpc_client(
+                            &self.runtime,
+                            0,
+                            *calls_per_connection,
+                        )
+                        .await
+                        {
+                            Ok(c) => c,
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "GRPC".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        };
+
+                        match client
+                            .unary_json_outcome(method, &req_json, Some(&req_headers))
+                            .await
+                        {
+                            Ok(outcome) => {
+                                let status_u16 = u16::try_from(outcome.status_code).ok();
+                                let extract_err = taint_and_apply_extracts(
+                                    &mut taint_guard,
+                                    &mut ctx,
+                                    &st.compiled.label,
+                                    &st.compiled.extracts,
+                                    outcome.response_json.as_ref(),
+                                );
+                                let mut step_err = None;
+                                if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                                    &st.compiled.checks,
+                                    outcome.status_code,
+                                    outcome.response_json.as_ref(),
+                                ) {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                } else if st.compiled.checks.is_empty() && outcome.status_code != 0
+                                {
+                                    all_ok = false;
+                                    let msg = if outcome.status_message.is_empty() {
+                                        format!("gRPC status {}", outcome.status_code)
+                                    } else {
+                                        format!(
+                                            "gRPC status {}: {}",
+                                            outcome.status_code, outcome.status_message
+                                        )
+                                    };
+                                    step_err = Some(taint_guard.scrub_str(&msg));
+                                }
+
+                                if let Some(ext_err) = extract_err {
+                                    all_ok = false;
+                                    step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
+                                }
+
+                                let resp_hdrs = header_map_to_pairs(&outcome.metadata);
+                                let body_snip =
+                                    if let Some(json) = &outcome.response_json {
+                                        serde_json::to_string(json).ok().map(|s| {
+                                            let trunc = truncate_utf8(&s, 1024);
+                                            taint_guard.scrub_str(trunc)
+                                        })
+                                    } else if !outcome.status_message.is_empty() {
+                                        Some(taint_guard.scrub_str(truncate_utf8(
+                                            &outcome.status_message,
+                                            1024,
+                                        )))
+                                    } else {
+                                        None
+                                    };
+
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "GRPC".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: status_u16,
+                                    duration_ms: outcome.latency.as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: taint_guard.scrub_headers(&resp_hdrs),
+                                    response_body_snippet: body_snip,
+                                    error: step_err,
+                                });
+                            }
+                            Err(err) => {
+                                if let Some(grpc_state) = self.runtime.grpc.as_ref() {
+                                    grpc_state.clients.invalidate(0).await;
+                                }
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "GRPC".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: taint_guard.scrub_headers(&req_hdrs),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
                         all_ok = false;
                         trace_steps.push(SmokeStepTrace {
                             scenario: sc.name.clone(),
                             step: taint_guard.scrub_url(&st.compiled.label),
-                            method: st.compiled.method.to_string(),
-                            url: self.runtime.target_base.clone(),
+                            method: st.compiled.method_str().to_string(),
+                            url: taint_guard.scrub_url(&join_target_and_path(
+                                &self.runtime.target_base,
+                                st.compiled.raw_target_path(),
+                            )),
                             status: None,
                             duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
                             request_headers: Vec::new(),
                             response_headers: Vec::new(),
                             response_body_snippet: None,
-                            error: Some(taint_guard.scrub_str(&err.to_string())),
-                        });
-                        break;
-                    }
-                };
-                let req_hdrs = header_map_to_pairs(&req.headers);
-
-                match execute_compiled_step(
-                    &self.runtime.pool,
-                    0,
-                    0,
-                    req,
-                    Some(&cookies),
-                    self.runtime.ssrf_policy.as_ref(),
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status.as_u16();
-                        let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
-                        let mut step_err = None;
-                        if let Err(chk_err) = evaluate_compiled_checks(
-                            &st.compiled.checks,
-                            status,
-                            json_body.as_ref(),
-                        ) {
-                            all_ok = false;
-                            step_err = Some(taint_guard.scrub_str(&chk_err.to_string()));
-                        } else if st.compiled.checks.is_empty() && status >= 400 {
-                            all_ok = false;
-                            step_err = Some(format!("HTTP {status}"));
-                        }
-
-                        match extract_from_json(
-                            &st.compiled.label,
-                            &st.compiled.extracts,
-                            json_body.as_ref(),
-                        ) {
-                            Ok(extracted) => {
-                                for (name, val, is_secret) in extracted {
-                                    taint_guard.taint_extract(&name, &val, is_secret);
-                                    ctx.insert(name, val);
-                                }
-                            }
-                            Err(ext_err) => {
-                                all_ok = false;
-                                step_err = Some(taint_guard.scrub_str(&ext_err.to_string()));
-                            }
-                        }
-
-                        let resp_hdrs = header_map_to_pairs(&resp.headers);
-                        let body_snip = if resp.body.is_empty() {
-                            None
-                        } else {
-                            let s =
-                                String::from_utf8_lossy(&resp.body[..resp.body.len().min(1024)]);
-                            Some(taint_guard.scrub_str(&s))
-                        };
-
-                        trace_steps.push(SmokeStepTrace {
-                            scenario: sc.name.clone(),
-                            step: taint_guard.scrub_url(&st.compiled.label),
-                            method: st.compiled.method.to_string(),
-                            url: taint_guard.scrub_url(&url),
-                            status: Some(status),
-                            duration_ms: resp.duration.as_secs_f64() * 1000.0,
-                            request_headers: taint_guard.scrub_headers(&req_hdrs),
-                            response_headers: taint_guard.scrub_headers(&resp_hdrs),
-                            response_body_snippet: body_snip,
-                            error: step_err,
-                        });
-                    }
-                    Err(err) => {
-                        all_ok = false;
-                        trace_steps.push(SmokeStepTrace {
-                            scenario: sc.name.clone(),
-                            step: taint_guard.scrub_url(&st.compiled.label),
-                            method: st.compiled.method.to_string(),
-                            url: taint_guard.scrub_url(&url),
-                            status: None,
-                            duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                            request_headers: taint_guard.scrub_headers(&req_hdrs),
-                            response_headers: Vec::new(),
-                            response_body_snippet: None,
-                            error: Some(taint_guard.scrub_str(&err.to_string())),
+                            error: Some(
+                                "protocol execution is not enabled in this build".to_string(),
+                            ),
                         });
                         break;
                     }
@@ -1115,6 +1500,19 @@ impl ScenarioRunner {
             None
         };
 
+        #[cfg(feature = "protocols")]
+        if self.spec.kind == SpecKind::Grpc
+            && let Err(err) = ensure_grpc_pool(&self.runtime).await
+        {
+            if let Some(auth) = auth_refresher {
+                auth.stop().await;
+            }
+            if let Some(h) = ctrl_c_handle {
+                h.abort();
+            }
+            return Err(err);
+        }
+
         let (pacer_cancel_tx, pacer_cancel_rx) = watch::channel(false);
         let mut sig_rx = self.runtime.shutdown_signal.subscribe();
         let cancel_bridge = tokio::spawn(async move {
@@ -1137,6 +1535,7 @@ impl ScenarioRunner {
             let schedule =
                 build_phase_schedule(phase, phase_idx, self.effective_policy.max_in_flight)?;
             let record_metrics = phase.record_metrics;
+            let phase_id = phase_idx as u32;
             let rt = Arc::clone(&self.runtime);
 
             let summary = run_phase(
@@ -1146,7 +1545,7 @@ impl ScenarioRunner {
                 move |iter_ctx| {
                     let rt = Arc::clone(&rt);
                     async move {
-                        execute_iteration(rt, iter_ctx, record_metrics).await;
+                        execute_iteration(rt, iter_ctx, phase_id, record_metrics).await;
                     }
                 },
             )
@@ -1237,8 +1636,13 @@ impl ScenarioRunner {
 async fn execute_iteration(
     rt: Arc<RunnerRuntime>,
     mut iter_ctx: crate::engine::pacer::IterationContext,
+    phase_id: u32,
     record_metrics: bool,
 ) {
+    let stamp = PhaseStamp {
+        phase_id,
+        record_metrics,
+    };
     let scenario_idx = {
         let mut rng = rand::rng();
         rt.selector.select(&mut rng)
@@ -1297,212 +1701,585 @@ async fn execute_iteration(
         }
         if rt.limiter.load().check().is_err() {
             rt.policy_throttled_total.fetch_add(1, Ordering::Relaxed);
+            record_agg_counters(
+                &rt.histogram_aggregator,
+                stamp,
+                CounterDelta {
+                    policy_throttled_total: 1,
+                    ..Default::default()
+                },
+            );
             continue;
         }
 
-        let (req, url) = match step.compiled.render_request(&rt.target_base, &ctx) {
-            Ok(r) => r,
-            Err(err) => {
-                record_step_error(
-                    &rt,
-                    scenario_idx,
-                    &taint_guard,
-                    &scenario.name,
-                    &step.compiled.label,
-                    step.compiled.method.as_ref(),
-                    &rt.target_base,
-                    None,
-                    &err.to_string(),
-                    &[],
-                    None,
-                    &[],
-                    None,
-                );
-                break;
-            }
-        };
-
-        let req_hdrs = header_map_to_pairs(&req.headers);
-        let req_body_bytes = match &req.body {
-            crate::transport::RequestBody::Bytes(b) => Some(b.as_ref()),
-            _ => None,
-        };
-
-        let pool = Arc::clone(&rt.pool);
-        let ssrf = rt.ssrf_policy.as_ref();
-        let cookies_ref = Some(cookies.as_ref());
-        let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
-            let req = req.clone();
-            let pool = Arc::clone(&pool);
-            async move {
-                let r =
-                    execute_compiled_step(&pool, vu_id as u64, vu_id, req, cookies_ref, ssrf).await;
-                let outcome = match &r {
-                    Ok(resp) => AttemptOutcome {
-                        status: Some(resp.status.as_u16()),
-                        retry_after: parse_retry_after(&resp.headers),
-                        transport_error: false,
-                    },
-                    Err(_) => AttemptOutcome {
-                        status: None,
-                        retry_after: None,
-                        transport_error: true,
-                    },
-                };
-                (r, outcome)
-            }
-        })
-        .await;
-
-        if retry_res.retries_total > 0 {
-            rt.retries_total
-                .fetch_add(retry_res.retries_total, Ordering::Relaxed);
-        }
-        rt.http_reqs_total
-            .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-        sc_metrics
-            .http_reqs_total
-            .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-        let outcome = retry_res.final_output;
-
         let mut step_failed = false;
-        match outcome {
-            Ok(resp) => {
-                let sample = iter_ctx.clock.record_step(step_idx, resp.duration);
-                if record_metrics {
-                    record_latency(&rt.service_hist, sample.service_latency);
-                    record_latency(&rt.co_hist, sample.co_corrected_latency);
-                    record_latency(&sc_metrics.service_hist, sample.service_latency);
-                    record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
-                }
+        let mut aborted_by_extract = false;
 
-                let status = resp.status.as_u16();
-                match status {
-                    100..=199 => {
-                        rt.status_1xx.fetch_add(1, Ordering::Relaxed);
-                    }
-                    200..=299 => {
-                        rt.status_2xx.fetch_add(1, Ordering::Relaxed);
-                    }
-                    300..=399 => {
-                        rt.status_3xx.fetch_add(1, Ordering::Relaxed);
-                    }
-                    400..=499 => {
-                        rt.status_4xx.fetch_add(1, Ordering::Relaxed);
-                    }
-                    500..=599 => {
-                        rt.status_5xx.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-                let resp_hdrs = header_map_to_pairs(&resp.headers);
-                let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
-
-                if let Err(chk_err) =
-                    evaluate_compiled_checks(&step.compiled.checks, status, json_body.as_ref())
-                {
-                    step_failed = true;
-                    rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
-                    record_step_error(
-                        &rt,
-                        scenario_idx,
-                        &taint_guard,
-                        &scenario.name,
-                        &step.compiled.label,
-                        step.compiled.method.as_ref(),
-                        &url,
-                        Some(status),
-                        &chk_err.to_string(),
-                        &req_hdrs,
-                        req_body_bytes,
-                        &resp_hdrs,
-                        Some(&resp.body),
-                    );
-                } else if step.compiled.checks.is_empty() && status >= 400 {
-                    step_failed = true;
-                    record_step_error(
-                        &rt,
-                        scenario_idx,
-                        &taint_guard,
-                        &scenario.name,
-                        &step.compiled.label,
-                        step.compiled.method.as_ref(),
-                        &url,
-                        Some(status),
-                        &format!("HTTP status {status}"),
-                        &req_hdrs,
-                        req_body_bytes,
-                        &resp_hdrs,
-                        Some(&resp.body),
-                    );
-                }
-
-                match extract_from_json(
-                    &step.compiled.label,
-                    &step.compiled.extracts,
-                    json_body.as_ref(),
-                ) {
-                    Ok(extracted) => {
-                        for (name, val, is_secret) in extracted {
-                            taint_guard.taint_extract(&name, &val, is_secret);
-                            if is_secret || is_sensitive_field_name(&name) {
-                                // Ensure extracted secret is also scrubbed if needed.
-                                taint_guard.add_ephemeral_secret(&val);
-                            }
-                            ctx.insert(name, val);
-                        }
-                    }
-                    Err(ext_err) => {
-                        step_failed = true;
-                        rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
+        match &step.compiled.kind {
+            CompiledStepKind::Http { .. } => {
+                let (req, url) = match step.compiled.render_request(&rt.target_base, &ctx) {
+                    Ok(r) => r,
+                    Err(err) => {
                         record_step_error(
                             &rt,
                             scenario_idx,
                             &taint_guard,
                             &scenario.name,
                             &step.compiled.label,
-                            step.compiled.method.as_ref(),
+                            step.compiled.method_str(),
+                            &rt.target_base,
+                            None,
+                            &err.to_string(),
+                            &[],
+                            None,
+                            &[],
+                            None,
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_req_failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                        break;
+                    }
+                };
+
+                let req_hdrs = header_map_to_pairs(&req.headers);
+                let req_body_bytes = match &req.body {
+                    crate::transport::RequestBody::Bytes(b) => Some(b.as_ref()),
+                    _ => None,
+                };
+
+                let pool = Arc::clone(&rt.pool);
+                let ssrf = rt.ssrf_policy.as_ref();
+                let cookies_ref = Some(cookies.as_ref());
+                let attempt_start = Instant::now();
+                let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
+                    let req = req.clone();
+                    let pool = Arc::clone(&pool);
+                    async move {
+                        let r = execute_compiled_step(
+                            &pool,
+                            vu_id as u64,
+                            vu_id,
+                            req,
+                            cookies_ref,
+                            ssrf,
+                        )
+                        .await;
+                        let outcome = match &r {
+                            Ok(resp) => AttemptOutcome {
+                                status: Some(resp.status.as_u16()),
+                                retry_after: parse_retry_after(&resp.headers),
+                                transport_error: false,
+                            },
+                            Err(_) => AttemptOutcome {
+                                status: None,
+                                retry_after: None,
+                                transport_error: true,
+                            },
+                        };
+                        (r, outcome)
+                    }
+                })
+                .await;
+
+                if retry_res.retries_total > 0 {
+                    rt.retries_total
+                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
+                }
+                rt.http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+                sc_metrics
+                    .http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+                let outcome = retry_res.final_output;
+
+                match outcome {
+                    Ok(resp) => {
+                        let sample = iter_ctx.clock.record_step(step_idx, resp.duration);
+                        if record_metrics {
+                            record_latency(&rt.service_hist, sample.service_latency);
+                            record_latency(&rt.co_hist, sample.co_corrected_latency);
+                            record_latency(&sc_metrics.service_hist, sample.service_latency);
+                            record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
+                        }
+
+                        let status = resp.status.as_u16();
+                        match status {
+                            100..=199 => {
+                                rt.status_1xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            200..=299 => {
+                                rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            300..=399 => {
+                                rt.status_3xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            400..=499 => {
+                                rt.status_4xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            500..=599 => {
+                                rt.status_5xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class: StatusClass::from_status(Some(status)),
+                                phase_id: None,
+                            },
+                            sample.service_latency,
+                        );
+
+                        let resp_hdrs = header_map_to_pairs(&resp.headers);
+                        let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
+                        // Extract and taint `secret: true` fields before recording any step errors
+                        // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
+                        let extract_err = taint_and_apply_extracts(
+                            &mut taint_guard,
+                            &mut ctx,
+                            &step.compiled.label,
+                            &step.compiled.extracts,
+                            json_body.as_ref(),
+                        );
+
+                        if let Err(chk_err) = evaluate_compiled_checks(
+                            &step.compiled.checks,
+                            status,
+                            json_body.as_ref(),
+                        ) {
+                            step_failed = true;
+                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                &chk_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                Some(&resp.body),
+                            );
+                        } else if step.compiled.checks.is_empty() && status >= 400 {
+                            step_failed = true;
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                &format!("HTTP status {status}"),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                Some(&resp.body),
+                            );
+                        }
+
+                        if let Some(ext_err) = extract_err {
+                            let count_failure = !step_failed;
+                            step_failed = true;
+                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error_with_count(
+                                &rt,
+                                scenario_idx,
+                                count_failure,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                step.compiled.method_str(),
+                                &url,
+                                Some(status),
+                                &ext_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                Some(&resp.body),
+                            );
+                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
+                                aborted_by_extract = true;
+                            }
+                        }
+
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: u64::from(step_failed),
+                                policy_throttled_total: 0,
+                            },
+                        );
+                    }
+                    Err(TransportError::Interrupted) => {
+                        break;
+                    }
+                    Err(err) => {
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        step_failed = true;
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class: StatusClass::TransportError,
+                                phase_id: None,
+                            },
+                            attempt_start.elapsed(),
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: 1,
+                                policy_throttled_total: 0,
+                            },
+                        );
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            step.compiled.method_str(),
                             &url,
-                            Some(status),
-                            &ext_err.to_string(),
+                            None,
+                            &err.to_string(),
                             &req_hdrs,
                             req_body_bytes,
-                            &resp_hdrs,
-                            Some(&resp.body),
+                            &[],
+                            None,
                         );
-                        if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
-                            if let Some(tracker) = &rt.abort_on
-                                && tracker.record(true)
-                            {
-                                rt.shutdown_signal.trigger_graceful_stop();
-                            }
-                            break;
-                        }
                     }
                 }
             }
-            Err(TransportError::Interrupted) => {
+            #[cfg(feature = "protocols")]
+            CompiledStepKind::Grpc {
+                method,
+                calls_per_connection,
+                ..
+            } => {
+                let url = join_target_and_path(&rt.target_base, method);
+                let (req_headers, req_json) = match step.compiled.render_grpc_request(&ctx) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            "GRPC",
+                            &url,
+                            None,
+                            &err.to_string(),
+                            &[],
+                            None,
+                            &[],
+                            None,
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_req_failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                        break;
+                    }
+                };
+                let req_hdrs = header_map_to_pairs(&req_headers);
+                let req_body_vec = serde_json::to_vec(&req_json).ok();
+                let req_body_bytes = req_body_vec.as_deref();
+
+                let attempt_start = Instant::now();
+                let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
+                    let rt = Arc::clone(&rt);
+                    let req_headers = req_headers.clone();
+                    let req_json = req_json.clone();
+                    let calls_per_connection = *calls_per_connection;
+                    async move {
+                        let mut sig_rx = rt.shutdown_signal.subscribe();
+                        let call_fut = async {
+                            let client =
+                                get_or_connect_grpc_client(&rt, vu_id, calls_per_connection)
+                                    .await?;
+                            match client
+                                .unary_json_outcome(method, &req_json, Some(&req_headers))
+                                .await
+                            {
+                                Ok(outcome) => Ok(outcome),
+                                Err(err) => {
+                                    if let Some(grpc_state) = rt.grpc.as_ref() {
+                                        grpc_state.clients.invalidate(vu_id).await;
+                                    }
+                                    Err(err)
+                                }
+                            }
+                        };
+
+                        let r = tokio::select! {
+                            biased;
+                            _ = wait_for_stop(&mut sig_rx) => Err(GrpcAttemptError::Interrupted),
+                            res = call_fut => res.map_err(GrpcAttemptError::Protocol),
+                        };
+
+                        let outcome = match &r {
+                            Ok(call) => AttemptOutcome {
+                                status: u16::try_from(call.status_code).ok(),
+                                retry_after: None,
+                                transport_error: false,
+                            },
+                            Err(_) => AttemptOutcome {
+                                status: None,
+                                retry_after: None,
+                                transport_error: true,
+                            },
+                        };
+                        (r, outcome)
+                    }
+                })
+                .await;
+
+                if matches!(retry_res.final_output, Err(GrpcAttemptError::Interrupted)) {
+                    break;
+                }
+
+                if retry_res.retries_total > 0 {
+                    rt.retries_total
+                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
+                }
+                rt.http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+                sc_metrics
+                    .http_reqs_total
+                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
+
+                match retry_res.final_output {
+                    Ok(call) => {
+                        let sample = iter_ctx.clock.record_step(step_idx, call.latency);
+                        if record_metrics {
+                            record_latency(&rt.service_hist, sample.service_latency);
+                            record_latency(&rt.co_hist, sample.co_corrected_latency);
+                            record_latency(&sc_metrics.service_hist, sample.service_latency);
+                            record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
+                        }
+
+                        let status_class = grpc_code_to_status_class(call.status_code);
+                        match status_class {
+                            StatusClass::Info1xx => {
+                                rt.status_1xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            StatusClass::Success2xx => {
+                                rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            StatusClass::Redirect3xx => {
+                                rt.status_3xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            StatusClass::ClientError4xx => {
+                                rt.status_4xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            StatusClass::ServerError5xx => {
+                                rt.status_5xx.fetch_add(1, Ordering::Relaxed);
+                            }
+                            StatusClass::TransportError => {
+                                rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class,
+                                phase_id: None,
+                            },
+                            sample.service_latency,
+                        );
+
+                        let status_u16 = u16::try_from(call.status_code).ok();
+                        let resp_hdrs = header_map_to_pairs(&call.metadata);
+                        let resp_body_vec = call
+                            .response_json
+                            .as_ref()
+                            .and_then(|v| serde_json::to_vec(v).ok())
+                            .or_else(|| {
+                                (!call.status_message.is_empty())
+                                    .then(|| call.status_message.as_bytes().to_vec())
+                            });
+                        let resp_body_bytes = resp_body_vec.as_deref();
+                        // Extract and taint `secret: true` fields before recording any step errors
+                        // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
+                        let extract_err = taint_and_apply_extracts(
+                            &mut taint_guard,
+                            &mut ctx,
+                            &step.compiled.label,
+                            &step.compiled.extracts,
+                            call.response_json.as_ref(),
+                        );
+
+                        if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                            &step.compiled.checks,
+                            call.status_code,
+                            call.response_json.as_ref(),
+                        ) {
+                            step_failed = true;
+                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "GRPC",
+                                &url,
+                                status_u16,
+                                &chk_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        } else if step.compiled.checks.is_empty() && call.status_code != 0 {
+                            step_failed = true;
+                            let msg = if call.status_message.is_empty() {
+                                format!("gRPC status {}", call.status_code)
+                            } else {
+                                format!("gRPC status {}: {}", call.status_code, call.status_message)
+                            };
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "GRPC",
+                                &url,
+                                status_u16,
+                                &msg,
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        }
+
+                        if let Some(ext_err) = extract_err {
+                            let count_failure = !step_failed;
+                            step_failed = true;
+                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
+                            record_step_error_with_count(
+                                &rt,
+                                scenario_idx,
+                                count_failure,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "GRPC",
+                                &url,
+                                status_u16,
+                                &ext_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
+                                aborted_by_extract = true;
+                            }
+                        }
+
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: u64::from(step_failed),
+                                policy_throttled_total: 0,
+                            },
+                        );
+                    }
+                    Err(GrpcAttemptError::Interrupted) => {
+                        break;
+                    }
+                    Err(GrpcAttemptError::Protocol(err)) => {
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        step_failed = true;
+                        record_agg_sample(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            MetricKey {
+                                scenario: scenario.name.clone(),
+                                step: step.compiled.label.clone(),
+                                status_class: StatusClass::TransportError,
+                                phase_id: None,
+                            },
+                            attempt_start.elapsed(),
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: retry_res.http_reqs_total,
+                                retries_total: retry_res.retries_total,
+                                http_req_failed: 1,
+                                policy_throttled_total: 0,
+                            },
+                        );
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            "GRPC",
+                            &url,
+                            None,
+                            &err.to_string(),
+                            &req_hdrs,
+                            req_body_bytes,
+                            &[],
+                            None,
+                        );
+                    }
+                }
+            }
+            _ => {
                 break;
             }
-            Err(err) => {
-                rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                step_failed = true;
-                record_step_error(
-                    &rt,
-                    scenario_idx,
-                    &taint_guard,
-                    &scenario.name,
-                    &step.compiled.label,
-                    step.compiled.method.as_ref(),
-                    &url,
-                    None,
-                    &err.to_string(),
-                    &req_hdrs,
-                    req_body_bytes,
-                    &[],
-                    None,
-                );
+        }
+
+        if aborted_by_extract {
+            if let Some(tracker) = &rt.abort_on
+                && tracker.record(true)
+            {
+                rt.shutdown_signal.trigger_graceful_stop();
             }
+            break;
         }
 
         if let Some(tracker) = &rt.abort_on
@@ -1531,6 +2308,166 @@ async fn execute_iteration(
     rt.completed_iterations.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(feature = "protocols")]
+enum GrpcAttemptError {
+    Interrupted,
+    Protocol(ProtocolError),
+}
+
+#[cfg(feature = "protocols")]
+async fn ensure_grpc_pool(rt: &RunnerRuntime) -> Result<(), RunnerError> {
+    let Some(grpc_state) = rt.grpc.as_ref() else {
+        return Ok(());
+    };
+    if grpc_state.descriptor_pool.get().is_some() {
+        return Ok(());
+    }
+    if !grpc_state.reflection_enabled {
+        return Err(RunnerError::Protocol(ProtocolError::Proto(
+            "gRPC descriptors unavailable and reflection is disabled".to_string(),
+        )));
+    }
+    let scenarios = &rt.scenarios;
+    let first_calls_per_conn =
+        scenarios
+            .iter()
+            .flat_map(|s| s.steps.iter())
+            .find_map(|st| match &st.compiled.kind {
+                CompiledStepKind::Grpc {
+                    calls_per_connection,
+                    ..
+                } => *calls_per_connection,
+                _ => None,
+            });
+    let pool = grpc_state
+        .descriptor_pool
+        .get_or_try_init(|| async {
+            let client = DynamicGrpcClient::connect_with_reflection(
+                Arc::clone(&rt.protocol_connector),
+                &grpc_state.target_uri,
+                &[],
+                0,
+            )
+            .await?;
+            let pool = client.descriptor_pool().clone();
+            for sc in scenarios {
+                for st in &sc.steps {
+                    if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
+                        resolve_method_in_pool(&pool, method)?;
+                    }
+                }
+            }
+            if first_calls_per_conn != Some(1) {
+                let slot = grpc_state.clients.slot(0);
+                let mut guard = slot.lock().await;
+                if guard.is_none() {
+                    *guard = Some(CachedGrpcClient {
+                        client,
+                        calls_used: 0,
+                    });
+                }
+            }
+            Ok::<prost_reflect::DescriptorPool, ProtocolError>(pool)
+        })
+        .await?;
+    let _ = pool;
+    Ok(())
+}
+
+#[cfg(feature = "protocols")]
+async fn get_or_connect_grpc_client(
+    rt: &RunnerRuntime,
+    vu_id: usize,
+    calls_per_connection: Option<usize>,
+) -> Result<DynamicGrpcClient, ProtocolError> {
+    let Some(grpc_state) = rt.grpc.as_ref() else {
+        return Err(ProtocolError::Grpc(
+            "gRPC runtime state is not initialized".to_string(),
+        ));
+    };
+    let pool = grpc_state.descriptor_pool.get().cloned().ok_or_else(|| {
+        ProtocolError::Proto("gRPC DescriptorPool is not initialized".to_string())
+    })?;
+
+    let slot = grpc_state.clients.slot(vu_id);
+    let mut guard = slot.lock().await;
+
+    if let Some(entry) = guard.as_mut() {
+        let under_limit = calls_per_connection.is_none_or(|limit| entry.calls_used < limit);
+        if under_limit {
+            entry.calls_used = entry.calls_used.saturating_add(1);
+            return Ok(entry.client.clone());
+        }
+        *guard = None;
+    }
+
+    let client = DynamicGrpcClient::connect(
+        Arc::clone(&rt.protocol_connector),
+        &grpc_state.target_uri,
+        pool,
+        vu_id as u64,
+    )
+    .await?;
+
+    if calls_per_connection != Some(1) {
+        *guard = Some(CachedGrpcClient {
+            client: client.clone(),
+            calls_used: 1,
+        });
+    }
+    Ok(client)
+}
+
+fn record_agg_sample(
+    agg: &Mutex<HistogramAggregator>,
+    stamp: PhaseStamp,
+    key: MetricKey,
+    latency: Duration,
+) {
+    let us = (latency.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
+    let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = guard.record_sample(stamp, key, us);
+}
+
+fn record_agg_counters(agg: &Mutex<HistogramAggregator>, stamp: PhaseStamp, delta: CounterDelta) {
+    let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
+    guard.record_counters(stamp, delta);
+}
+
+#[cfg(feature = "protocols")]
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn taint_and_apply_extracts(
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    step_label: &str,
+    extracts: &[CompiledExtractor],
+    json_body: Option<&Value>,
+) -> Option<LifecycleError> {
+    let (extracted, extract_err) = extract_from_json_partial(step_label, extracts, json_body);
+    for (name, val, is_secret) in &extracted {
+        taint_guard.taint_extract(name, val, *is_secret);
+        if *is_secret || is_sensitive_field_name(name) {
+            taint_guard.add_ephemeral_secret(val);
+        }
+    }
+    if extract_err.is_none() {
+        for (name, val, _) in extracted {
+            ctx.insert(name, val);
+        }
+    }
+    extract_err
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_step_error(
     rt: &RunnerRuntime,
@@ -1547,9 +2484,46 @@ fn record_step_error(
     resp_hdrs: &[(String, String)],
     resp_body: Option<&[u8]>,
 ) {
-    rt.http_req_failed.fetch_add(1, Ordering::Relaxed);
-    if let Some(sc_metrics) = rt.scenario_metrics.get(scenario_idx) {
-        sc_metrics.http_req_failed.fetch_add(1, Ordering::Relaxed);
+    record_step_error_with_count(
+        rt,
+        scenario_idx,
+        true,
+        taint_guard,
+        scenario,
+        step,
+        method,
+        url,
+        status,
+        error,
+        req_hdrs,
+        req_body,
+        resp_hdrs,
+        resp_body,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_step_error_with_count(
+    rt: &RunnerRuntime,
+    scenario_idx: usize,
+    increment_failed: bool,
+    taint_guard: &EphemeralTaintGuard<'_>,
+    scenario: &str,
+    step: &str,
+    method: &str,
+    url: &str,
+    status: Option<u16>,
+    error: &str,
+    req_hdrs: &[(String, String)],
+    req_body: Option<&[u8]>,
+    resp_hdrs: &[(String, String)],
+    resp_body: Option<&[u8]>,
+) {
+    if increment_failed {
+        rt.http_req_failed.fetch_add(1, Ordering::Relaxed);
+        if let Some(sc_metrics) = rt.scenario_metrics.get(scenario_idx) {
+            sc_metrics.http_req_failed.fetch_add(1, Ordering::Relaxed);
+        }
     }
     rt.error_ring.record_with_guard(
         RawErrorSample {
@@ -2325,7 +3299,7 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_runner_fails_fast_on_disabled_features_before_feeder_io() {
-        use crate::config::{GrpcStepConfig, SpecKind, StepConfig};
+        use crate::config::{SpecKind, StepConfig};
         use crate::safety::OperatorPolicy;
         use crate::transport::{DnsMode, DnsResolver};
 
@@ -2334,7 +3308,7 @@ mod tests {
 
         #[cfg(not(feature = "protocols"))]
         {
-            use crate::config::{FeederConfig, SseStepConfig, WsStepConfig};
+            use crate::config::{FeederConfig, GrpcStepConfig, SseStepConfig, WsStepConfig};
             for (kind, step, expected_cap) in [
                 (
                     SpecKind::Grpc,
@@ -2535,13 +3509,12 @@ mod tests {
 
         #[cfg(feature = "protocols")]
         {
+            use crate::config::WsStepConfig;
             let mut spec = base_runner_spec();
-            spec.kind = SpecKind::Grpc;
+            spec.kind = SpecKind::Ws;
+            spec.target = "wss://ws.example.com".to_string();
             spec.scenarios[0].steps[0] = StepConfig {
-                grpc: Some(GrpcStepConfig {
-                    method: "orders.v1.OrderService/Create".to_string(),
-                    ..Default::default()
-                }),
+                ws: Some(WsStepConfig::default()),
                 ..Default::default()
             };
             let err = match ScenarioRunner::new_with_feeders(
@@ -2556,7 +3529,7 @@ mod tests {
             )
             .await
             {
-                Ok(_) => panic!("pre-Phase-2 grpc runtime must return clean error"),
+                Ok(_) => panic!("pre-Phase-2 ws runtime must return clean error"),
                 Err(e) => e,
             };
             assert!(matches!(

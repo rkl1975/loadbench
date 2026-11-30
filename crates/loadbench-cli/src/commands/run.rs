@@ -605,7 +605,7 @@ fn should_use_tui(tui_flag: bool, no_tui_flag: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn minimal_spec(thresholds: Vec<String>) -> Spec {
@@ -924,5 +924,200 @@ mod tests {
 
         let args = default_run_args(PathBuf::from("ws.yaml"));
         assert_eq!(run_async(&args, ws_spec).await, ExitCode::from(3));
+    }
+
+    #[cfg(feature = "protocols")]
+    pub(crate) async fn spawn_h2c_grpc_echo_server() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        fn build_h2_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+            let len = payload.len();
+            let mut out = Vec::with_capacity(9 + len);
+            out.push(((len >> 16) & 0xff) as u8);
+            out.push(((len >> 8) & 0xff) as u8);
+            out.push((len & 0xff) as u8);
+            out.push(frame_type);
+            out.push(flags);
+            out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if stream.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    // Send empty server SETTINGS frame
+                    let _ = stream.write_all(&build_h2_frame(0x04, 0x00, 0, &[])).await;
+                    let _ = stream.flush().await;
+
+                    let mut hdr_buf = [0u8; 9];
+                    while stream.read_exact(&mut hdr_buf).await.is_ok() {
+                        let len = ((hdr_buf[0] as usize) << 16)
+                            | ((hdr_buf[1] as usize) << 8)
+                            | (hdr_buf[2] as usize);
+                        let ftype = hdr_buf[3];
+                        let flags = hdr_buf[4];
+                        let stream_id = u32::from_be_bytes([
+                            hdr_buf[5] & 0x7f,
+                            hdr_buf[6],
+                            hdr_buf[7],
+                            hdr_buf[8],
+                        ]);
+                        let mut payload = vec![0u8; len];
+                        if len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        if ftype == 0x04 && (flags & 0x01) == 0 {
+                            // SETTINGS -> send SETTINGS ACK
+                            let _ = stream.write_all(&build_h2_frame(0x04, 0x01, 0, &[])).await;
+                            let _ = stream.flush().await;
+                        } else if ftype == 0x06 && (flags & 0x01) == 0 {
+                            // PING -> send PING ACK
+                            let _ = stream
+                                .write_all(&build_h2_frame(0x06, 0x01, 0, &payload))
+                                .await;
+                            let _ = stream.flush().await;
+                        } else if (ftype == 0x00 || ftype == 0x01)
+                            && (flags & 0x01) != 0
+                            && stream_id > 0
+                        {
+                            hits_conn.fetch_add(1, Ordering::SeqCst);
+                            // Response HEADERS: :status 200 (0x88), content-type: application/grpc
+                            let mut resp_hpack = vec![0x88, 0x0f, 0x10, 16];
+                            resp_hpack.extend_from_slice(b"application/grpc");
+                            // DATA: 5-byte gRPC prefix (4 bytes proto: EchoReply { message: "ok" })
+                            let grpc_body = [0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, b'o', b'k'];
+                            // Trailers HEADERS: grpc-status: 0
+                            let mut trailers = vec![0x00, 11];
+                            trailers.extend_from_slice(b"grpc-status");
+                            trailers.push(1);
+                            trailers.push(b'0');
+
+                            let mut out = Vec::new();
+                            out.extend_from_slice(&build_h2_frame(
+                                0x01,
+                                0x04,
+                                stream_id,
+                                &resp_hpack,
+                            ));
+                            out.extend_from_slice(&build_h2_frame(
+                                0x00, 0x00, stream_id, &grpc_body,
+                            ));
+                            out.extend_from_slice(&build_h2_frame(
+                                0x01, 0x05, stream_id, &trailers,
+                            ));
+                            if stream.write_all(&out).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, hits, handle)
+    }
+
+    #[cfg(feature = "protocols")]
+    #[test]
+    fn cli_execute_run_supports_grpc_dry_run_smoke_and_output_json() {
+        use std::sync::atomic::Ordering;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (addr, hits, handle) = spawn_h2c_grpc_echo_server().await;
+                let _ = tx.send((addr, hits));
+                let _ = stop_rx.await;
+                handle.abort();
+            });
+        });
+        let (addr, hits) = rx.recv().unwrap();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let proto_path = dir.join(format!("loadbench_cli_echo_{pid}.proto"));
+        std::fs::write(
+            &proto_path,
+            "syntax = \"proto3\";\npackage test.echo.v1;\nmessage EchoRequest { string message = 1; }\nmessage EchoReply { string message = 1; }\nservice EchoService { rpc Echo (EchoRequest) returns (EchoReply); }\n",
+        )
+        .unwrap();
+
+        // 1. --dry-run with reflection: true makes zero dials and exits 0.
+        let refl_yaml_path = dir.join(format!("loadbench_cli_grpc_refl_{pid}.yaml"));
+        std::fs::write(
+            &refl_yaml_path,
+            format!(
+                "version: \"1\"\nkind: \"grpc\"\ntarget: \"http://{addr}\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - grpc:\n          method: \"test.echo.v1.EchoService/Echo\"\n          json:\n            message: \"hi\"\n"
+            ),
+        )
+        .unwrap();
+        let mut dry_args = default_run_args(refl_yaml_path.clone());
+        dry_args.dry_run = true;
+        assert_eq!(execute_run(&dry_args), ExitCode::SUCCESS);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. --smoke and full run with --output-json using .proto file.
+        let yaml_path = dir.join(format!("loadbench_cli_grpc_{pid}.yaml"));
+        let out_json_path = dir.join(format!("loadbench_cli_grpc_out_{pid}.json"));
+        std::fs::write(
+            &yaml_path,
+            format!(
+                "version: \"1\"\nkind: \"grpc\"\ntarget: \"http://{addr}\"\ngrpc:\n  proto_files: [\"{}\"]\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"120ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"echo\"\n        grpc:\n          method: \"test.echo.v1.EchoService/Echo\"\n          metadata:\n            authorization: \"Bearer cli_secret_token_999\"\n          json:\n            message: \"hello\"\n        checks:\n          - grpc_status: 0\n          - jsonpath: \"$.message\"\n            min_len: 1\n",
+                proto_path.display()
+            ),
+        )
+        .unwrap();
+
+        let mut smoke_args = default_run_args(yaml_path.clone());
+        smoke_args.smoke = true;
+        smoke_args.allow_loopback = true;
+        assert_eq!(execute_run(&smoke_args), ExitCode::SUCCESS);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let mut run_args = default_run_args(yaml_path.clone());
+        run_args.allow_loopback = true;
+        run_args.output_json = Some(out_json_path.clone());
+        assert_eq!(execute_run(&run_args), ExitCode::SUCCESS);
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+
+        let report_raw = std::fs::read_to_string(&out_json_path).unwrap();
+        let report_val: serde_json::Value = serde_json::from_str(&report_raw).unwrap();
+        assert!(report_val["summary"]["http_reqs_total"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            report_val["summary"]["http_req_failed"].as_u64().unwrap(),
+            0
+        );
+
+        let _ = std::fs::remove_file(&proto_path);
+        let _ = std::fs::remove_file(&refl_yaml_path);
+        let _ = std::fs::remove_file(&yaml_path);
+        let _ = std::fs::remove_file(&out_json_path);
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
     }
 }

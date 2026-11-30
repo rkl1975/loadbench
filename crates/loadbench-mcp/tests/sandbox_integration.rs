@@ -458,6 +458,7 @@ async fn async_run_lifecycle_scale_load_clamping_stop_results_and_diff() {
         allow_hosts: Some(vec!["127.0.0.1".to_string()]),
         max_rps: Some(25),
         max_in_flight: Some(4),
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![addr.port()],

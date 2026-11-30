@@ -124,6 +124,7 @@ fn loopback_connector(server_port: u16, cert_pem: String) -> Arc<ProtocolConnect
         allow_hosts: vec!["127.0.0.1".to_owned()],
         max_rps: None,
         max_in_flight: None,
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![server_port],
@@ -254,6 +255,7 @@ async fn h3_integration_enforces_ssrf_and_policy_checks() {
         allow_hosts: Vec::new(),
         max_rps: None,
         max_in_flight: None,
+        max_hook_operations: None,
         cidrs: CidrPermissions::default(),
         abort_on: None,
     };
@@ -304,6 +306,7 @@ async fn h3_integration_enforces_ssrf_and_policy_checks() {
         allow_hosts: vec!["127.0.0.1".to_owned()],
         max_rps: None,
         max_in_flight: None,
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![9443],
@@ -379,6 +382,7 @@ async fn h3_integration_request_timeout_closes_connection_and_releases_permit() 
         allow_hosts: vec!["127.0.0.1".to_owned()],
         max_rps: None,
         max_in_flight: Some(1),
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![server_addr.port()],
@@ -542,6 +546,7 @@ async fn h3_client_pools_lazy_v4_and_v6_endpoints_across_requests() {
             allow_hosts: vec!["::1".to_owned()],
             max_rps: None,
             max_in_flight: None,
+            max_hook_operations: None,
             cidrs: CidrPermissions {
                 allow_loopback: true,
                 allow_loopback_ports: vec![v6_addr.port()],
@@ -590,6 +595,7 @@ async fn h3_client_canonicalizes_v4_mapped_ipv6_and_enforces_pre_bind_ssrf() {
         allow_hosts: Vec::new(),
         max_rps: None,
         max_in_flight: None,
+        max_hook_operations: None,
         cidrs: CidrPermissions::default(),
         abort_on: None,
     };
@@ -651,6 +657,7 @@ async fn h3_client_canonicalizes_v4_mapped_ipv6_and_enforces_pre_bind_ssrf() {
         allow_hosts: vec!["localhost".to_owned()],
         max_rps: None,
         max_in_flight: None,
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: vec![server_addr.port()],

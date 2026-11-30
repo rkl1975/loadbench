@@ -691,6 +691,7 @@ mod tests {
             allow_hosts: Vec::new(),
             max_rps: None,
             max_in_flight: None,
+            max_hook_operations: None,
             cidrs: CidrPermissions::default(),
             abort_on: None,
         }
@@ -760,6 +761,7 @@ mod tests {
             allow_hosts: vec!["api.example.com".to_owned()],
             max_rps: None,
             max_in_flight: Some(1),
+            max_hook_operations: None,
             cidrs: CidrPermissions {
                 allow_loopback: true,
                 ..Default::default()
@@ -806,6 +808,7 @@ mod tests {
             allow_hosts: vec!["api.example.com".to_owned()],
             max_rps: Some(1),
             max_in_flight: None,
+            max_hook_operations: None,
             cidrs: CidrPermissions::default(),
             abort_on: None,
         };
@@ -894,6 +897,7 @@ mod tests {
             allow_hosts: vec!["127.0.0.1".to_owned()],
             max_rps: None,
             max_in_flight: None,
+            max_hook_operations: None,
             cidrs: CidrPermissions {
                 allow_loopback: true,
                 allow_loopback_ports: vec![server_addr.port()],

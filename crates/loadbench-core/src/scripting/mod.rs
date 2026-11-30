@@ -4,6 +4,7 @@
 pub mod rhai_hook;
 
 pub use rhai_hook::{
-    BranchAction, HookRequest, HookResponse, RhaiHook, RhaiHookConfig, RhaiHookError,
-    base64_encode, hmac_sha256_base64, hmac_sha256_hex, sha256_hex,
+    BranchAction, DEFAULT_MAX_OPERATIONS, HookRequest, HookResponse, RhaiHook, RhaiHookConfig,
+    RhaiHookError, base64_encode, hmac_sha256_base64, hmac_sha256_hex, sha256_hex,
+    unix_timestamp_ms,
 };

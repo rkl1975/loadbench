@@ -112,6 +112,8 @@ pub struct OperatorPolicy {
     #[serde(default)]
     pub max_in_flight: Option<u64>,
     #[serde(default)]
+    pub max_hook_operations: Option<u64>,
+    #[serde(default)]
     pub cidrs: CidrPermissions,
 }
 
@@ -134,6 +136,11 @@ impl OperatorPolicy {
         let json = marked_to_json(&docs[0], 0)?;
         let mut policy: Self = serde_json::from_value(json)
             .map_err(|e| SafetyPolicyError::Deserialize(e.to_string()))?;
+        if policy.max_hook_operations == Some(0) {
+            return Err(SafetyPolicyError::Deserialize(
+                "max_hook_operations must be greater than 0".to_string(),
+            ));
+        }
         if let Some(hosts) = &mut policy.allow_hosts {
             *hosts = normalize_host_list(hosts);
         }
@@ -156,6 +163,7 @@ impl OperatorPolicy {
             allow_hosts: cli.allow_hosts.as_deref().map(normalize_host_list),
             max_rps: cli.max_rps,
             max_in_flight: cli.max_in_flight,
+            max_hook_operations: None,
             cidrs: CidrPermissions {
                 allow_loopback: cli.allow_loopback.unwrap_or(false),
                 allow_loopback_ports: cli
@@ -203,6 +211,7 @@ impl OperatorPolicy {
             allow_hosts,
             max_rps: min_option(self.max_rps, cli.max_rps),
             max_in_flight: min_option(self.max_in_flight, cli.max_in_flight),
+            max_hook_operations: self.max_hook_operations,
             cidrs: self.cidrs.intersect(&cli_cidrs),
         }
     }
@@ -220,6 +229,7 @@ impl OperatorPolicy {
             allow_hosts,
             max_rps: min_option(self.max_rps, spec.max_rps),
             max_in_flight: min_option(self.max_in_flight, spec.max_in_flight),
+            max_hook_operations: self.max_hook_operations,
             cidrs: self.cidrs.clone(),
             abort_on: spec.abort_on.clone(),
         }
@@ -250,6 +260,7 @@ pub struct EffectivePolicy {
     pub allow_hosts: Vec<String>,
     pub max_rps: Option<u64>,
     pub max_in_flight: Option<u64>,
+    pub max_hook_operations: Option<u64>,
     pub cidrs: CidrPermissions,
     pub abort_on: Option<AbortOnConfig>,
 }
@@ -584,6 +595,7 @@ max_rps: 100
             allow_hosts: Some(vec!["*.staging.example.com".to_string()]),
             max_rps: Some(500),
             max_in_flight: Some(50),
+            max_hook_operations: None,
             cidrs: CidrPermissions {
                 allow_loopback: false,
                 allow_loopback_ports: vec![],
@@ -659,6 +671,7 @@ cidrs:
             allow_hosts: vec!["a.example.com".to_string()],
             max_rps: Some(10),
             max_in_flight: None,
+            max_hook_operations: None,
             cidrs: CidrPermissions::default(),
             abort_on: None,
         };
@@ -728,6 +741,7 @@ cidrs:
             allow_hosts: Some(vec!["otel.internal.example.com".to_string()]),
             max_rps: Some(100),
             max_in_flight: Some(10),
+            max_hook_operations: None,
             cidrs: CidrPermissions {
                 allow_loopback: true,
                 allow_loopback_ports: vec![4318],
@@ -757,5 +771,23 @@ cidrs:
                 .validate_host("any.collector.example.com")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn operator_policy_parses_and_intersects_max_hook_operations_and_rejects_zero() {
+        let op = OperatorPolicy::from_yaml_str("max_hook_operations: 2000\n")
+            .expect("valid max_hook_operations");
+        assert_eq!(op.max_hook_operations, Some(2000));
+
+        let effective = op.intersect(&SafetyConfig::default());
+        assert_eq!(effective.max_hook_operations, Some(2000));
+
+        let err = OperatorPolicy::from_yaml_str("max_hook_operations: 0\n")
+            .expect_err("max_hook_operations: 0 must be rejected");
+        assert!(matches!(err, SafetyPolicyError::Deserialize(_)));
+
+        let cli = OperatorCliOverrides::default();
+        let intersected_cli = op.intersect_cli(&cli);
+        assert_eq!(intersected_cli.max_hook_operations, Some(2000));
     }
 }

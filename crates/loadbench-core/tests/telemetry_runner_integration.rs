@@ -523,6 +523,7 @@ async fn telemetry_ssrf_n1_and_allow_metrics_server_rejected_at_startup_and_dry_
         allow_hosts: None,
         max_rps: None,
         max_in_flight: None,
+        max_hook_operations: None,
         cidrs: CidrPermissions {
             allow_loopback: true,
             allow_loopback_ports: Vec::new(),

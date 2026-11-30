@@ -365,14 +365,22 @@ impl Drop for TerminalGuard {
 pub async fn run_with_tui(
     runner: Arc<ScenarioRunner>,
     target: String,
-) -> Result<RunSummary, String> {
+) -> Result<RunSummary, crate::commands::run::RunOutcomeError> {
     if !is_interactive_tty() {
-        return runner.run(true).await.map_err(|e| e.to_string());
+        return runner
+            .run(true)
+            .await
+            .map_err(crate::commands::run::RunOutcomeError::Runner);
     }
 
     let mut terminal = match TerminalGuard::enter() {
         Ok(t) => t,
-        Err(_) => return runner.run(true).await.map_err(|e| e.to_string()),
+        Err(_) => {
+            return runner
+                .run(true)
+                .await
+                .map_err(crate::commands::run::RunOutcomeError::Runner);
+        }
     };
     let _guard = TerminalGuard;
 
@@ -393,8 +401,8 @@ pub async fn run_with_tui(
                 state.update(runner.live_metrics(), elapsed, 0.0);
                 let _ = terminal.draw(|f| render_frame(f, &state));
                 break match res {
-                    Ok(inner) => inner.map_err(|e| e.to_string()),
-                    Err(join_err) => Err(join_err.to_string()),
+                    Ok(inner) => inner.map_err(crate::commands::run::RunOutcomeError::Runner),
+                    Err(join_err) => Err(crate::commands::run::RunOutcomeError::Other(join_err.to_string())),
                 };
             }
             _ = ticker.tick() => {

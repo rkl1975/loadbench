@@ -814,8 +814,7 @@ scenarios:
     );
 
     // 4. Post-env resolution of JAILED_PATH_KEYS must catch allowlisted env traversal
-    // even if a placeholder file named "${EVIL_PATH}" exists in the workspace.
-    std::fs::write(workspace.join("${EVIL_PATH}"), "{}").unwrap();
+    // without needing any pre-env placeholder file on disk.
     let post_env_path_yaml = r#"
 version: "1"
 kind: "http"
@@ -896,4 +895,2053 @@ scenarios:
     assert_eq!(res["effective_policy"]["max_in_flight"], 7);
 
     let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[tokio::test]
+async fn rhai_disabled_rejects_top_and_step_hooks_pre_and_post_env_and_runner_with_allow_scripting_false()
+ {
+    let workspace = unique_temp_dir("rhai_reject");
+    std::fs::write(workspace.join("hook.rhai"), "fn run() {}").unwrap();
+
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let registry = RunRegistry::new();
+
+    let cases = [
+        // Top-level hooks (inline)
+        r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+hooks:
+  before_request: "req.set_header(\"X-Test\", \"1\");"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        // Top-level hooks (path)
+        r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+hooks:
+  after_response:
+    path: "hook.rhai"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        // Step-level hooks
+        r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+        hooks:
+          before_request: "req.set_header(\"X-Step\", \"1\");"
+"#,
+        // Step-level after_response / rhai keys
+        r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+        after_response: "resp.status"
+"#,
+        r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+rhai:
+  script: "1 + 1"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+    ];
+
+    for yaml in cases {
+        for allow_unresolved_env in [false, true] {
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": yaml,
+                        "allow_unresolved_env": allow_unresolved_env
+                    })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], false, "expected rejection for:\n{yaml}");
+            assert!(
+                res["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("rhai scripting hooks are rejected"),
+                "expected RhaiDisabled error, got {res}"
+            );
+        }
+
+        let err = dispatch_tool(
+            "run_test",
+            to_obj(serde_json::json!({ "spec_yaml": yaml })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("rhai scripting hooks are rejected"),
+            "expected RhaiDisabled in run_test, got {}",
+            err.message
+        );
+    }
+
+    // Verify extract.*.path is NOT blocked by JAILED_PATH_KEYS (Swarm Note N2)
+    let extract_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/login"
+        extract:
+          token:
+            path: "$.auth.token"
+            secret: true
+"#;
+    let res = parse_tool_json(
+        dispatch_tool(
+            "validate_spec",
+            to_obj(serde_json::json!({ "spec_yaml": extract_yaml })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        res["valid"], true,
+        "extract.*.path must not be jailed: {res}"
+    );
+
+    // Direct ScenarioRunner::with_allow_scripting(false) defense-in-depth check
+    {
+        use loadbench_core::config::{self, EnvOptions, ProcessEnv};
+        use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
+        use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
+        use loadbench_core::safety::Redactor;
+        use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig};
+        use std::sync::Arc;
+
+        let plain_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+        let spec = config::validate_str_with_env(plain_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let effective = OperatorPolicy::default().intersect(&spec.safety);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let runner = ScenarioRunner::new_with_feeders_and_options(
+            spec,
+            effective,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            dns,
+            DEFAULT_ERROR_RING_CAPACITY,
+            Vec::new(),
+            RunnerOptions::default().with_allow_scripting(false),
+        )
+        .await
+        .unwrap()
+        .with_allow_scripting(false);
+        assert!(runner.dry_run().await.is_ok());
+    }
+
+    let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[test]
+fn workspace_jail_enforces_regular_file_dir_and_bytes_capped_boundaries() {
+    let base = unique_temp_dir("jail_ops");
+    let workspace = base.join("workspace");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(workspace.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(workspace.join("sub/hello.bin"), b"\x00\x01\x02hello").unwrap();
+    std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("esc_file")).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("esc_dir")).unwrap();
+    }
+
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let jail = sandbox.jail();
+
+    // open_file rejects directory and outside symlink
+    assert!(matches!(
+        jail.open_file("sub", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+    #[cfg(unix)]
+    assert!(matches!(
+        jail.open_file("esc_file", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+
+    // open_dir accepts "." and "sub", rejects regular files, traversal, abs, s3://, and symlink escapes
+    let root_dir = jail.open_dir(".", false).expect("open_dir('.')");
+    assert!(root_dir.open("sub/hello.bin").is_ok());
+    jail.validate_dir_readable("sub", false)
+        .expect("validate_dir_readable('sub')");
+    assert!(matches!(
+        jail.open_dir("sub/hello.bin", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        jail.open_dir("../outside", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        jail.open_dir("/etc", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        jail.open_dir("s3://bucket/inc", false),
+        Err(SandboxError::ObjectStoreDisabled(_))
+    ));
+    #[cfg(unix)]
+    assert!(matches!(
+        jail.open_dir("esc_dir", false),
+        Err(SandboxError::PathTraversal { .. })
+    ));
+
+    // read_bytes_capped handles binary bytes and enforces max_bytes
+    let bytes = jail
+        .read_bytes_capped("sub/hello.bin", false, 32)
+        .expect("read_bytes_capped");
+    assert_eq!(bytes, b"\x00\x01\x02hello");
+    assert!(matches!(
+        jail.read_bytes_capped("sub/hello.bin", false, 4),
+        Err(SandboxError::FileTooLarge { max_bytes: 4, .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(feature = "protocols")]
+mod protocol_sandbox_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct GrpcOkBody {
+        sent_data: bool,
+        sent_trailers: bool,
+    }
+
+    impl hyper::body::Body for GrpcOkBody {
+        type Data = bytes::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if !self.sent_data {
+                self.sent_data = true;
+                return Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                    bytes::Bytes::from_static(&[0, 0, 0, 0, 0]),
+                ))));
+            }
+            if !self.sent_trailers {
+                self.sent_trailers = true;
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                return Poll::Ready(Some(Ok(hyper::body::Frame::trailers(trailers))));
+            }
+            Poll::Ready(None)
+        }
+    }
+
+    async fn spawn_mock_grpc_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/grpc")
+                                .body(GrpcOkBody {
+                                    sent_data: false,
+                                    sent_trailers: false,
+                                })
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
+                });
+            }
+        });
+        addr
+    }
+
+    const COMMON_PROTO: &str = r#"
+syntax = "proto3";
+package common.v1;
+message Meta { string request_id = 1; }
+"#;
+
+    const ORDERS_PROTO: &str = r#"
+syntax = "proto3";
+package orders.v1;
+import "common.proto";
+message CreateOrderRequest { common.v1.Meta meta = 1; }
+message CreateOrderReply {}
+service OrderService {
+  rpc CreateOrder (CreateOrderRequest) returns (CreateOrderReply);
+}
+"#;
+
+    #[tokio::test]
+    async fn grpc_proto_include_paths_and_descriptor_set_are_jailed_and_run_without_std_fs() {
+        let base = unique_temp_dir("grpc_jail");
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(workspace.join("protos")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(workspace.join("protos/common.proto"), COMMON_PROTO).unwrap();
+        std::fs::write(workspace.join("protos/orders.proto"), ORDERS_PROTO).unwrap();
+        std::fs::write(workspace.join("regular_file.txt"), "not a dir").unwrap();
+
+        std::fs::write(outside.join("evil.proto"), ORDERS_PROTO).unwrap();
+        let pool = loadbench_core::protocols::load_descriptor_pool_from_proto_files(
+            &[workspace.join("protos/orders.proto")],
+            &[workspace.join("protos")],
+        )
+        .unwrap();
+        let binpb_bytes = pool.encode_to_vec();
+        std::fs::write(workspace.join("orders.binpb"), &binpb_bytes).unwrap();
+        std::fs::write(outside.join("evil.binpb"), &binpb_bytes).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("evil.proto"), workspace.join("escape.proto"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join("evil.binpb"), workspace.join("escape.binpb"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, workspace.join("escape_inc")).unwrap();
+        }
+
+        // Confirm process CWD != workspace_root and does not contain "protos" or "orders.binpb".
+        let cwd = std::env::current_dir().unwrap();
+        assert_ne!(cwd, workspace);
+        assert!(!cwd.join("protos/orders.proto").exists());
+        assert!(!cwd.join("orders.binpb").exists());
+
+        let addr = spawn_mock_grpc_server().await;
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("GOOD_PROTO".to_string(), "protos/orders.proto".to_string());
+        env_vars.insert(
+            "EVIL_PROTO".to_string(),
+            "../outside/evil.proto".to_string(),
+        );
+        env_vars.insert("EVIL_INC".to_string(), "../outside".to_string());
+        env_vars.insert("EVIL_DESC".to_string(), "../outside/evil.binpb".to_string());
+        let env_allow: BTreeSet<String> = env_vars.keys().cloned().collect();
+
+        let policy = OperatorPolicy {
+            allow_hosts: Some(vec!["127.0.0.1".to_string()]),
+            max_rps: Some(50),
+            max_in_flight: Some(4),
+            max_hook_operations: None,
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![addr.port()],
+                ..Default::default()
+            },
+        };
+        let sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                operator_policy: policy,
+                env_allow: env_allow.clone(),
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow, env_vars),
+        )
+        .unwrap();
+        let registry = RunRegistry::new();
+
+        // 1. Rejection checks for proto_files, include_paths, descriptor_set
+        let bad_specs = [
+            // ../ traversal in proto_files
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["../outside/evil.proto"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // absolute path in proto_files
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["/etc/passwd"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // directory passed as proto_files
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["protos"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // file passed as include_paths
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["protos/orders.proto"]
+  include_paths: ["regular_file.txt"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // directory passed as descriptor_set
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  descriptor_set: "protos"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // ${ENV_VAR} traversal in proto_files
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["${{EVIL_PROTO}}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // ${ENV_VAR} traversal in include_paths
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["protos/orders.proto"]
+  include_paths: ["${{EVIL_INC}}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            // ${ENV_VAR} traversal in descriptor_set
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  descriptor_set: "${{EVIL_DESC}}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+        ];
+
+        for bad_yaml in &bad_specs {
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": bad_yaml,
+                        "allow_unresolved_env": true
+                    })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], false, "expected rejection for:\n{bad_yaml}");
+            assert!(
+                res["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("sandbox path violation"),
+                "expected path violation, got {res}"
+            );
+        }
+
+        #[cfg(unix)]
+        for escape_yaml in [
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["escape.proto"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["protos/orders.proto"]
+  include_paths: ["escape_inc"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+            format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  descriptor_set: "escape.binpb"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            ),
+        ] {
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({ "spec_yaml": escape_yaml })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], false);
+            assert!(
+                res["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cap-std"),
+                "expected cap-std symlink rejection, got {res}"
+            );
+        }
+
+        // 2. include_paths: ["."] validates cleanly
+        let dot_inc_yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["protos/orders.proto"]
+  include_paths: ["."]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+        );
+        let dot_res = parse_tool_json(
+            dispatch_tool(
+                "validate_spec",
+                to_obj(serde_json::json!({ "spec_yaml": dot_inc_yaml })),
+                &sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            dot_res["valid"], true,
+            "expected valid dot include: {dot_res}"
+        );
+
+        // 3. E2E run_test with ${GOOD_PROTO} + omitted include_paths (parent fallback) AND descriptor_set
+        let grpc_proto_yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["${{GOOD_PROTO}}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "80ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+          json:
+            meta:
+              request_id: "req-1"
+        checks:
+          - grpc_status: 0
+"#
+        );
+        let grpc_binpb_yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  descriptor_set: "orders.binpb"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "80ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+          json:
+            meta:
+              request_id: "req-2"
+        checks:
+          - grpc_status: 0
+"#
+        );
+
+        for yaml in [grpc_proto_yaml, grpc_binpb_yaml] {
+            let start = parse_tool_json(
+                dispatch_tool(
+                    "run_test",
+                    to_obj(serde_json::json!({ "spec_yaml": yaml })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            let run_id = start["run_id"].as_str().unwrap().to_string();
+            let mut completed = Value::Null;
+            for _ in 0..60 {
+                let r = parse_tool_json(
+                    dispatch_tool(
+                        "get_results",
+                        to_obj(serde_json::json!({ "run_id": run_id })),
+                        &sandbox,
+                        &registry,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                if r["status"] == "completed" || r["status"] == "failed" {
+                    completed = r;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                completed["status"], "completed",
+                "grpc run failed: {completed}"
+            );
+            assert!(
+                completed["summary"]["http_reqs_total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 1,
+                "expected >= 1 gRPC call: {completed}"
+            );
+            assert_eq!(
+                completed["summary"]["http_req_failed"], 0,
+                "unexpected failures: {completed}"
+            );
+        }
+
+        // 4. Swarm Note N2 non-regression: ws.path and sse.path are NOT rejected by JAILED_PATH_KEYS
+        for allow_rhai in [false, true] {
+            let n2_sandbox = McpSandbox::new(McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                allow_rhai,
+                ..Default::default()
+            })
+            .unwrap();
+            let ws_yaml = r#"
+version: "1"
+kind: "ws"
+target: "wss://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - ws:
+          path: "/v1/stream"
+          send_text: "ping"
+"#;
+            let sse_yaml = r#"
+version: "1"
+kind: "sse"
+target: "https://staging.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - sse:
+          path: "/v1/events"
+"#;
+            for yaml in [ws_yaml, sse_yaml] {
+                let res = parse_tool_json(
+                    dispatch_tool(
+                        "validate_spec",
+                        to_obj(serde_json::json!({ "spec_yaml": yaml })),
+                        &n2_sandbox,
+                        &registry,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                assert_eq!(res["valid"], true, "ws/sse path must not be jailed: {res}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(feature = "scripting")]
+mod scripting_sandbox_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn hooks_path_is_context_scoped_jailed_and_executes_without_std_fs() {
+        let base = unique_temp_dir("rhai_jail");
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(workspace.join("hooks")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(
+            workspace.join("hooks/before.rhai"),
+            r#"req.set_header("X-Jailed-Hook", "from-cap-std");"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("hooks/after.rhai"),
+            r#"let _s = resp.status;"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("secret.rhai"),
+            r#"req.set_header("X-Escape", "1");"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.rhai"), workspace.join("escape.rhai"))
+            .unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        assert_ne!(cwd, workspace);
+        assert!(!cwd.join("hooks/before.rhai").exists());
+
+        let seen_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_headers);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            if let Some(val) = req.headers().get("x-jailed-hook")
+                                && let Ok(s) = val.to_str()
+                            {
+                                seen.lock().unwrap().push(s.to_string());
+                            }
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(http_body_util::Full::new(bytes::Bytes::from("ok")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
+                });
+            }
+        });
+
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert(
+            "EVIL_RHAI".to_string(),
+            "../outside/secret.rhai".to_string(),
+        );
+        env_vars.insert("GOOD_RHAI".to_string(), "hooks/before.rhai".to_string());
+        let env_allow: BTreeSet<String> = env_vars.keys().cloned().collect();
+
+        let policy = OperatorPolicy {
+            allow_hosts: Some(vec!["127.0.0.1".to_string()]),
+            max_rps: Some(50),
+            max_in_flight: Some(4),
+            max_hook_operations: Some(5_000),
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![addr.port()],
+                ..Default::default()
+            },
+        };
+        let sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                operator_policy: policy,
+                env_allow: env_allow.clone(),
+                allow_rhai: true,
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow, env_vars),
+        )
+        .unwrap();
+        let registry = RunRegistry::new();
+
+        // 1. Rejection of traversal, absolute, s3://, and post-env ${EVIL_RHAI}
+        for bad_path in [
+            "../outside/secret.rhai",
+            "/etc/passwd",
+            "s3://bucket/hook.rhai",
+            "${EVIL_RHAI}",
+        ] {
+            let bad_yaml = format!(
+                r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+hooks:
+  before_request:
+    path: "{bad_path}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#
+            );
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": bad_yaml,
+                        "allow_unresolved_env": true
+                    })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], false, "expected rejection for {bad_path}");
+        }
+
+        #[cfg(unix)]
+        {
+            let esc_yaml = format!(
+                r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+        hooks:
+          before_request:
+            path: "escape.rhai"
+"#
+            );
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({ "spec_yaml": esc_yaml })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], false);
+            assert!(
+                res["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cap-std"),
+                "expected cap-std rejection, got {res}"
+            );
+        }
+
+        // 2. E2E execution of hooks.*.path + extract.*.path non-regression when CWD != workspace_root
+        let good_yaml = format!(
+            r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+hooks:
+  before_request:
+    path: "${{GOOD_RHAI}}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "80ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+        hooks:
+          after_response:
+            path: "hooks/after.rhai"
+"#
+        );
+        let start = parse_tool_json(
+            dispatch_tool(
+                "run_test",
+                to_obj(serde_json::json!({ "spec_yaml": good_yaml })),
+                &sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        let run_id = start["run_id"].as_str().unwrap().to_string();
+        let mut completed = Value::Null;
+        for _ in 0..60 {
+            let r = parse_tool_json(
+                dispatch_tool(
+                    "get_results",
+                    to_obj(serde_json::json!({ "run_id": run_id })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            if r["status"] == "completed" || r["status"] == "failed" {
+                completed = r;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            completed["status"], "completed",
+            "hook run failed: {completed}"
+        );
+        assert!(
+            seen_headers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v == "from-cap-std"),
+            "expected X-Jailed-Hook header from jailed .rhai script"
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn runner_options_with_allow_scripting_false_rejects_hooked_spec() {
+        use loadbench_core::config::{self, EnvOptions, ProcessEnv};
+        use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
+        use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
+        use loadbench_core::safety::Redactor;
+        use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig};
+
+        let hooked_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+hooks:
+  before_request: "req.set_header(\"X-Blocked\", \"1\");"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+        let spec = config::validate_str_with_env(hooked_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let effective = OperatorPolicy::default().intersect(&spec.safety);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let res = ScenarioRunner::new_with_feeders_and_options(
+            spec,
+            effective,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            dns,
+            DEFAULT_ERROR_RING_CAPACITY,
+            Vec::new(),
+            RunnerOptions::default().with_allow_scripting(false),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "ScenarioRunner with allow_scripting(false) must reject hooked spec"
+        );
+    }
+}
+
+#[cfg(feature = "telemetry")]
+mod telemetry_sandbox_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn metrics_server_is_disabled_by_default_and_telemetry_ssrf_enforces_operator_policy() {
+        let workspace = unique_temp_dir("telemetry_ssrf");
+
+        // Spawn mock HTTP target AND mock collector on loopback
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = target_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(http_body_util::Full::new(bytes::Bytes::from("ok")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
+                });
+            }
+        });
+
+        let collector_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&collector_hits);
+        let collector_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = collector_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = collector_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(http_body_util::Full::new(bytes::Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
+                });
+            }
+        });
+
+        // 1. Default allow_metrics_server: false rejects telemetry.metrics_server (even {})
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert(
+            "SECRET_TOKEN".to_string(),
+            "super-secret-telemetry-tok".to_string(),
+        );
+        let env_allow: BTreeSet<String> = env_vars.keys().cloned().collect();
+
+        let default_sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                env_allow: env_allow.clone(),
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow.clone(), env_vars.clone()),
+        )
+        .unwrap();
+        let registry = RunRegistry::new();
+
+        let metrics_server_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+telemetry:
+  metrics_server: {}
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+        for allow_unresolved_env in [false, true] {
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": metrics_server_yaml,
+                        "allow_unresolved_env": allow_unresolved_env
+                    })),
+                    &default_sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], false);
+            assert!(
+                res["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("metrics_server is disabled"),
+                "expected MetricsServerDisabled, got {res}"
+            );
+        }
+        let err = dispatch_tool(
+            "run_test",
+            to_obj(serde_json::json!({ "spec_yaml": metrics_server_yaml })),
+            &default_sandbox,
+            &registry,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("metrics_server is disabled"));
+
+        // 2. allow_metrics_server: true permits metrics_server
+        let ms_allowed_sandbox = McpSandbox::new(McpSandboxConfig {
+            workspace_root: workspace.clone(),
+            allow_metrics_server: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let ms_res = parse_tool_json(
+            dispatch_tool(
+                "validate_spec",
+                to_obj(serde_json::json!({ "spec_yaml": metrics_server_yaml })),
+                &ms_allowed_sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            ms_res["valid"], true,
+            "expected metrics_server allowed: {ms_res}"
+        );
+
+        // 3. Telemetry SSRF (Swarm Note N1):
+        //    - Default operator policy blocks 127.0.0.1, 169.254.169.254, 10.0.0.1 EVEN IF listed in spec.safety.allow_hosts
+        //    - Operator policy with allow_hosts also blocks disallowed hostnames (evil.example.com) EVEN IF listed in spec.safety.allow_hosts
+        //    - Redacts ${SECRET_TOKEN} from rejected collector URL errors
+        let restricted_host_sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                operator_policy: OperatorPolicy {
+                    allow_hosts: Some(vec!["trusted-collector.example.com".to_string()]),
+                    ..Default::default()
+                },
+                env_allow: env_allow.clone(),
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow, env_vars),
+        )
+        .unwrap();
+
+        for (sb, bad_endpoint) in [
+            (
+                &default_sandbox,
+                "http://127.0.0.1:9091/api/v1/write?tok=${SECRET_TOKEN}",
+            ),
+            (
+                &default_sandbox,
+                "http://169.254.169.254/latest/meta-data?tok=${SECRET_TOKEN}",
+            ),
+            (
+                &default_sandbox,
+                "http://10.0.0.1:4318/v1/metrics?tok=${SECRET_TOKEN}",
+            ),
+            (
+                &restricted_host_sandbox,
+                "https://evil.example.com/ingest?tok=${SECRET_TOKEN}",
+            ),
+        ] {
+            for section in ["prometheus_remote_write", "otlp"] {
+                let bad_tel_yaml = format!(
+                    r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+safety:
+  allow_hosts:
+    - "staging.example.com"
+    - "127.0.0.1"
+    - "169.254.169.254"
+    - "10.0.0.1"
+    - "evil.example.com"
+telemetry:
+  {section}:
+    endpoint: "{bad_endpoint}"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#
+                );
+                let res = parse_tool_json(
+                    dispatch_tool(
+                        "validate_spec",
+                        to_obj(serde_json::json!({ "spec_yaml": bad_tel_yaml })),
+                        sb,
+                        &registry,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                assert_eq!(
+                    res["valid"], false,
+                    "expected telemetry SSRF rejection for {section} {bad_endpoint}"
+                );
+                let err_str = res["error"].as_str().unwrap_or_default();
+                assert!(
+                    err_str.contains("SSRF"),
+                    "expected SSRF error for {bad_endpoint}, got {res}"
+                );
+                assert!(
+                    !err_str.contains("super-secret-telemetry-tok"),
+                    "secret leaked in validate_spec error: {err_str}"
+                );
+
+                let run_err = dispatch_tool(
+                    "run_test",
+                    to_obj(serde_json::json!({ "spec_yaml": bad_tel_yaml })),
+                    sb,
+                    &registry,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    !run_err.message.contains("super-secret-telemetry-tok"),
+                    "secret leaked in run_test error: {}",
+                    run_err.message
+                );
+            }
+        }
+
+        // 4. OperatorPolicy permits collector host ("collector.internal.example") even when NOT in
+        //    spec.safety.allow_hosts (which only lists "staging.example.com"), and does NOT widen
+        //    effective_policy.allow_hosts.
+        let split_host_sandbox = McpSandbox::new(McpSandboxConfig {
+            workspace_root: workspace.clone(),
+            operator_policy: OperatorPolicy {
+                allow_hosts: Some(vec![
+                    "staging.example.com".to_string(),
+                    "collector.internal.example".to_string(),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let split_host_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+safety:
+  allow_hosts:
+    - "staging.example.com"
+telemetry:
+  prometheus_remote_write:
+    endpoint: "https://collector.internal.example/api/v1/write"
+  otlp:
+    endpoint: "https://collector.internal.example/v1/metrics"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#;
+        let split_res = parse_tool_json(
+            dispatch_tool(
+                "validate_spec",
+                to_obj(serde_json::json!({ "spec_yaml": split_host_yaml })),
+                &split_host_sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            split_res["valid"], true,
+            "collector host in operator_policy must pass without being in spec.safety.allow_hosts: {split_res}"
+        );
+        assert_eq!(
+            split_res["effective_policy"]["allow_hosts"],
+            serde_json::json!(["staging.example.com"])
+        );
+
+        // 5. E2E telemetry export in run_test when collector is permitted by operator_policy
+        let tel_policy = OperatorPolicy {
+            allow_hosts: Some(vec!["127.0.0.1".to_string()]),
+            max_rps: Some(50),
+            max_in_flight: Some(4),
+            max_hook_operations: None,
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![target_addr.port(), collector_addr.port()],
+                ..Default::default()
+            },
+        };
+        let collector_sandbox = McpSandbox::new(McpSandboxConfig {
+            workspace_root: workspace.clone(),
+            operator_policy: tel_policy,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let e2e_tel_yaml = format!(
+            r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+safety:
+  allow_hosts:
+    - "127.0.0.1"
+telemetry:
+  prometheus_remote_write:
+    endpoint: "http://{collector_addr}/api/v1/write"
+    interval: "50ms"
+  otlp:
+    endpoint: "http://{collector_addr}/v1/metrics"
+    interval: "50ms"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "120ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#
+        );
+        let val_res = parse_tool_json(
+            dispatch_tool(
+                "validate_spec",
+                to_obj(serde_json::json!({ "spec_yaml": e2e_tel_yaml })),
+                &collector_sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            val_res["valid"], true,
+            "collector host in operator_policy must pass: {val_res}"
+        );
+
+        let start = parse_tool_json(
+            dispatch_tool(
+                "run_test",
+                to_obj(serde_json::json!({ "spec_yaml": e2e_tel_yaml })),
+                &collector_sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        let run_id = start["run_id"].as_str().unwrap().to_string();
+        let mut completed = Value::Null;
+        for _ in 0..60 {
+            let r = parse_tool_json(
+                dispatch_tool(
+                    "get_results",
+                    to_obj(serde_json::json!({ "run_id": run_id })),
+                    &collector_sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            if r["status"] == "completed" || r["status"] == "failed" {
+                completed = r;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            completed["status"], "completed",
+            "telemetry run failed: {completed}"
+        );
+        assert!(
+            collector_hits.load(Ordering::Relaxed) >= 2,
+            "expected remote_write + otlp exports to reach mock collector"
+        );
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    async fn allow_unresolved_env_telemetry_endpoints_enforce_host_and_port_ssrf_consistently() {
+        let workspace = unique_temp_dir("telemetry_unresolved");
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert(
+            "SECRET_TOKEN".to_string(),
+            "unresolved-test-secret-xyz".to_string(),
+        );
+        let env_allow: BTreeSet<String> = env_vars.keys().cloned().collect();
+
+        let default_sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                env_allow: env_allow.clone(),
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow.clone(), env_vars.clone()),
+        )
+        .unwrap();
+        let allow_host_sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                operator_policy: OperatorPolicy {
+                    allow_hosts: Some(vec!["trusted-collector.example.com".to_string()]),
+                    ..Default::default()
+                },
+                env_allow: env_allow.clone(),
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow, env_vars),
+        )
+        .unwrap();
+        let registry = RunRegistry::new();
+
+        // 1. Both concrete typed fields (`rate: 5`, `validated.spec.is_some()`) and unresolved
+        //    typed fields (`rate: "${RPS}"`, `validated.spec.is_none()`) must accept unresolved
+        //    telemetry endpoint host/port placeholders when allow_unresolved_env == true,
+        //    and reject them when allow_unresolved_env == false or in run_test.
+        for rate_expr in ["5", "\"${RPS}\""] {
+            let parameterized_yaml = format!(
+                r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+telemetry:
+  prometheus_remote_write:
+    endpoint: "https://${{PROM_HOST}}:${{PROM_PORT}}/api/v1/write"
+  otlp:
+    endpoint: "https://${{OTLP_HOST}}/v1/metrics"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: {rate_expr}
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#
+            );
+
+            let res_allowed = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": parameterized_yaml,
+                        "allow_unresolved_env": true
+                    })),
+                    &default_sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                res_allowed["valid"], true,
+                "expected validate_spec(allow_unresolved_env=true) to accept parameterized endpoints (rate={rate_expr}): {res_allowed}"
+            );
+
+            let res_allowed_with_host_policy = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": parameterized_yaml,
+                        "allow_unresolved_env": true
+                    })),
+                    &allow_host_sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                res_allowed_with_host_policy["valid"], true,
+                "expected validate_spec(allow_unresolved_env=true) with operator_policy.allow_hosts to accept parameterized endpoints (rate={rate_expr}): {res_allowed_with_host_policy}"
+            );
+
+            let res_strict = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": parameterized_yaml,
+                        "allow_unresolved_env": false
+                    })),
+                    &default_sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                res_strict["valid"], false,
+                "expected validate_spec(allow_unresolved_env=false) to reject parameterized endpoints (rate={rate_expr})"
+            );
+
+            let run_err = dispatch_tool(
+                "run_test",
+                to_obj(serde_json::json!({ "spec_yaml": parameterized_yaml })),
+                &default_sandbox,
+                &registry,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                !run_err.message.is_empty(),
+                "expected run_test to reject unresolved endpoints"
+            );
+        }
+
+        // 2. Literal SSRF host with unresolved port placeholder (`:${UNSET_PORT}`) must be
+        //    rejected under allow_unresolved_env == true for BOTH concrete `vus: 1` AND
+        //    unresolved `vus: "${UNSET_VUS}"`, as well as allow_unresolved_env == false.
+        for vus_expr in ["1", "\"${UNSET_VUS}\""] {
+            for (sb, section, bad_endpoint) in [
+                (
+                    &default_sandbox,
+                    "otlp",
+                    "http://169.254.169.254:${UNSET_PORT}/metrics",
+                ),
+                (
+                    &default_sandbox,
+                    "prometheus_remote_write",
+                    "http://169.254.169.254:${UNSET_PORT}/metrics",
+                ),
+                (
+                    &default_sandbox,
+                    "otlp",
+                    "http://[::1]:${UNSET_PORT}/metrics",
+                ),
+                (
+                    &default_sandbox,
+                    "otlp",
+                    "http://user:${SECRET_TOKEN}@169.254.169.254:${UNSET_PORT}/metrics",
+                ),
+                (
+                    &allow_host_sandbox,
+                    "otlp",
+                    "https://evil.example.com:${UNSET_PORT}/v1/metrics",
+                ),
+            ] {
+                let ssrf_yaml = format!(
+                    r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+safety:
+  allow_hosts:
+    - "staging.example.com"
+    - "169.254.169.254"
+    - "::1"
+    - "evil.example.com"
+telemetry:
+  {section}:
+    endpoint: "{bad_endpoint}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: {vus_expr}
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#
+                );
+                for allow_unresolved in [true, false] {
+                    let res = parse_tool_json(
+                        dispatch_tool(
+                            "validate_spec",
+                            to_obj(serde_json::json!({
+                                "spec_yaml": ssrf_yaml,
+                                "allow_unresolved_env": allow_unresolved
+                            })),
+                            sb,
+                            &registry,
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    assert_eq!(
+                        res["valid"], false,
+                        "expected SSRF rejection for {section} {bad_endpoint} (vus={vus_expr}, allow_unresolved={allow_unresolved}): {res}"
+                    );
+                    let err_str = res["error"].as_str().unwrap_or_default();
+                    assert!(
+                        !err_str.contains("unresolved-test-secret-xyz"),
+                        "secret leaked in error: {err_str}"
+                    );
+                }
+            }
+
+            // Trusted host with unresolved port is accepted under allow_unresolved_env == true
+            let trusted_yaml = format!(
+                r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+telemetry:
+  prometheus_remote_write:
+    endpoint: "https://trusted-collector.example.com:${{PROM_PORT}}/api/v1/write"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: {vus_expr}
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#
+            );
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": trusted_yaml,
+                        "allow_unresolved_env": true
+                    })),
+                    &allow_host_sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                res["valid"], true,
+                "expected trusted host with unresolved port to pass (vus={vus_expr}): {res}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    async fn allow_unresolved_env_telemetry_rejects_whatwg_backslash_ssrf_vectors() {
+        let workspace = unique_temp_dir("telemetry_backslash_ssrf");
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert(
+            "PASS".to_string(),
+            "backslash-secret-password-999".to_string(),
+        );
+        let env_allow: BTreeSet<String> = env_vars.keys().cloned().collect();
+
+        let default_sandbox = McpSandbox::with_env(
+            McpSandboxConfig {
+                workspace_root: workspace.clone(),
+                env_allow: env_allow.clone(),
+                ..Default::default()
+            },
+            SandboxEnv::from_map(env_allow, env_vars),
+        )
+        .unwrap();
+        let registry = RunRegistry::new();
+
+        for vus_expr in ["1", "\"${UNSET_VUS}\""] {
+            for (section, bad_endpoint) in [
+                ("otlp", r"http://169.254.169.254\${X}/metrics"),
+                ("otlp", r"http://169.254.169.254\@${X}/metrics"),
+                ("otlp", r"http://169.254.169.254\user:${PASS}@${X}/metrics"),
+                ("otlp", r"http:\\169.254.169.254:${UNSET_PORT}/metrics"),
+                ("otlp", r"http:\169.254.169.254:${UNSET_PORT}/metrics"),
+                (
+                    "prometheus_remote_write",
+                    r"http://169.254.169.254\${X}/metrics",
+                ),
+                (
+                    "prometheus_remote_write",
+                    r"http:\\169.254.169.254:${UNSET_PORT}/metrics",
+                ),
+                ("otlp", r"foo?next=http://169.254.169.254&x=${UNSET}"),
+            ] {
+                let spec_yaml = format!(
+                    r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+safety:
+  allow_hosts:
+    - "staging.example.com"
+    - "169.254.169.254"
+telemetry:
+  {section}:
+    endpoint: '{bad_endpoint}'
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: {vus_expr}
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#
+                );
+                for allow_unresolved in [true, false] {
+                    let res = parse_tool_json(
+                        dispatch_tool(
+                            "validate_spec",
+                            to_obj(serde_json::json!({
+                                "spec_yaml": spec_yaml,
+                                "allow_unresolved_env": allow_unresolved
+                            })),
+                            &default_sandbox,
+                            &registry,
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    assert_eq!(
+                        res["valid"], false,
+                        "expected SSRF/invalid URL rejection for {section} '{bad_endpoint}' (vus={vus_expr}, allow_unresolved={allow_unresolved}): {res}"
+                    );
+                    let err_str = res["error"].as_str().unwrap_or_default();
+                    assert!(
+                        !err_str.contains("backslash-secret-password-999"),
+                        "secret leaked in error: {err_str}"
+                    );
+                }
+            }
+
+            // Parameterized OTLP host/port (both forward-slash and WHATWG backslash) must pass
+            // under allow_unresolved_env=true and fail under allow_unresolved_env=false.
+            for ok_endpoint in [
+                "https://${OTLP_HOST}/v1/metrics",
+                "https://${OTLP_HOST}:${OTLP_PORT}/v1/metrics",
+                r"http:\\${OTLP_HOST}:${OTLP_PORT}/metrics",
+            ] {
+                let spec_yaml = format!(
+                    r#"
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+telemetry:
+  otlp:
+    endpoint: '{ok_endpoint}'
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: {vus_expr}
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/ok"
+"#
+                );
+                let res_true = parse_tool_json(
+                    dispatch_tool(
+                        "validate_spec",
+                        to_obj(serde_json::json!({
+                            "spec_yaml": spec_yaml,
+                            "allow_unresolved_env": true
+                        })),
+                        &default_sandbox,
+                        &registry,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                assert_eq!(
+                    res_true["valid"], true,
+                    "expected unresolved host endpoint '{ok_endpoint}' to pass with allow_unresolved_env=true (vus={vus_expr}): {res_true}"
+                );
+                let res_false = parse_tool_json(
+                    dispatch_tool(
+                        "validate_spec",
+                        to_obj(serde_json::json!({
+                            "spec_yaml": spec_yaml,
+                            "allow_unresolved_env": false
+                        })),
+                        &default_sandbox,
+                        &registry,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                assert_eq!(
+                    res_false["valid"], false,
+                    "expected unresolved host endpoint '{ok_endpoint}' to fail with allow_unresolved_env=false (vus={vus_expr}): {res_false}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
 }

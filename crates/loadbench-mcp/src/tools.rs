@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use loadbench_core::config::ConfigError;
-use loadbench_core::engine::{DetailedRunSummary, LiveMetricsSnapshot, ScenarioRunner};
+use loadbench_core::engine::{
+    DetailedRunSummary, LiveMetricsSnapshot, RunnerOptions, ScenarioRunner,
+};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::SsrfPolicy;
+use loadbench_core::safety::{Redactor, SsrfPolicy, ssrf_policy_for_telemetry};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
 };
@@ -319,30 +321,41 @@ fn json_text_result(payload: serde_json::Value) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(payload.to_string())])
 }
 
-fn validate_error_to_payload(err: SandboxError) -> serde_json::Value {
+fn validate_error_to_payload(err: SandboxError, redactor: &Redactor) -> serde_json::Value {
     match err {
         SandboxError::Config(ConfigError::SchemaValidation(violations)) => {
             let items: Vec<_> = violations
                 .into_iter()
-                .map(|v| serde_json::json!({ "path": v.instance_path, "message": v.message }))
+                .map(|v| {
+                    serde_json::json!({
+                        "path": v.instance_path,
+                        "message": redactor.scrub_str(&v.message),
+                    })
+                })
                 .collect();
             serde_json::json!({ "valid": false, "violations": items })
         }
         SandboxError::Config(ConfigError::EnvResolution(violations)) => {
             let items: Vec<_> = violations
                 .into_iter()
-                .map(|v| serde_json::json!({ "path": v.instance_path, "message": v.message }))
+                .map(|v| {
+                    serde_json::json!({
+                        "path": v.instance_path,
+                        "message": redactor.scrub_str(&v.message),
+                    })
+                })
                 .collect();
             serde_json::json!({ "valid": false, "violations": items })
         }
         other => serde_json::json!({
             "valid": false,
-            "error": other.to_string(),
+            "error": redactor.scrub_str(&other.to_string()),
         }),
     }
 }
 
 fn handle_validate_spec(params: ValidateSpecParams, sandbox: &McpSandbox) -> CallToolResult {
+    let redactor = sandbox.env().build_redactor();
     match sandbox.validate_spec_yaml(&params.spec_yaml, params.allow_unresolved_env) {
         Ok(res) => json_text_result(serde_json::json!({
             "valid": true,
@@ -356,7 +369,7 @@ fn handle_validate_spec(params: ValidateSpecParams, sandbox: &McpSandbox) -> Cal
                 "allow_metadata": res.effective_policy.cidrs.allow_metadata,
             }
         })),
-        Err(err) => json_text_result(validate_error_to_payload(err)),
+        Err(err) => json_text_result(validate_error_to_payload(err, &redactor)),
     }
 }
 
@@ -365,23 +378,31 @@ async fn handle_run_test(
     sandbox: &McpSandbox,
     registry: &RunRegistry,
 ) -> Result<CallToolResult, McpError> {
+    let redactor = sandbox.env().build_redactor();
     let validated = match sandbox.validate_spec_yaml(&params.spec_yaml, false) {
         Ok(v) => v,
         Err(err) => {
             return Err(McpError::invalid_params(
-                format!("spec rejected by MCP sandbox: {err}"),
+                redactor.scrub_str(&format!("spec rejected by MCP sandbox: {err}")),
                 None,
             ));
         }
     };
 
-    let Some(spec) = validated.validated.spec else {
+    let Some(mut spec) = validated.validated.spec else {
         return Err(McpError::internal_error(
             "validated spec missing typed Spec",
             None,
         ));
     };
     let effective = validated.effective_policy;
+
+    if let Err(err) = sandbox.resolve_jailed_hooks(&mut spec) {
+        return Err(McpError::invalid_params(
+            redactor.scrub_str(&format!("hook script rejected by MCP sandbox: {err}")),
+            None,
+        ));
+    }
 
     let ssrf_policy = SsrfPolicy {
         allow_hosts: effective.allow_hosts.clone(),
@@ -409,7 +430,10 @@ async fn handle_run_test(
             graceful_stop,
         },
         (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-            return Err(McpError::invalid_params(e.to_string(), None));
+            return Err(McpError::invalid_params(
+                redactor.scrub_str(&e.to_string()),
+                None,
+            ));
         }
     };
 
@@ -423,16 +447,36 @@ async fn handle_run_test(
         .map(Arc::new)
         .map_err(|e| McpError::internal_error(format!("DNS resolver init failed: {e}"), None))?;
 
-    let feeders = sandbox
-        .open_jailed_feeders(&spec)
-        .await
-        .map_err(|e| McpError::invalid_params(format!("feeder open failed: {e}"), None))?;
+    let feeders = sandbox.open_jailed_feeders(&spec).await.map_err(|e| {
+        McpError::invalid_params(
+            redactor.scrub_str(&format!("feeder open failed: {e}")),
+            None,
+        )
+    })?;
 
-    let redactor = sandbox.env().build_redactor();
+    let mut runner_options = RunnerOptions::default()
+        .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&sandbox.config().operator_policy))
+        .with_allow_metrics_server(sandbox.config().allow_metrics_server)
+        .with_allow_scripting(sandbox.config().allow_rhai);
+    if let Some(max_ops) = sandbox.config().operator_policy.max_hook_operations {
+        runner_options = runner_options.with_max_hook_operations(max_ops);
+    }
+    #[cfg(feature = "protocols")]
+    {
+        sandbox
+            .attach_jailed_grpc_descriptor_pool(&spec, &mut runner_options)
+            .map_err(|e| {
+                McpError::invalid_params(
+                    redactor.scrub_str(&format!("gRPC descriptor load failed: {e}")),
+                    None,
+                )
+            })?;
+    }
+
     let target = redactor.scrub_url(&spec.target);
     let redactor_clone = redactor.clone();
 
-    let runner = ScenarioRunner::new_with_feeders(
+    let runner = ScenarioRunner::new_with_feeders_and_options(
         spec,
         effective.clone(),
         Some(ssrf_policy),
@@ -441,9 +485,16 @@ async fn handle_run_test(
         dns,
         DEFAULT_ERROR_RING_CAPACITY,
         feeders,
+        runner_options,
     )
     .await
-    .map_err(|e| McpError::invalid_params(format!("runner init failed: {e}"), None))?;
+    .map_err(|e| {
+        McpError::invalid_params(
+            redactor_clone.scrub_str(&format!("runner init failed: {e}")),
+            None,
+        )
+    })?
+    .with_allow_scripting(sandbox.config().allow_rhai);
 
     let runner = Arc::new(runner);
     let run_id = Uuid::new_v4().to_string();

@@ -2,6 +2,7 @@
 //! `--policy` intersection & `scale_load` clamping, capability gating
 //! (`setup`/`teardown`, `rhai`, remote `object_store` URIs), and untrusted response body framing.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -9,12 +10,18 @@ use std::sync::Arc;
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File as CapFile};
+#[cfg(feature = "protocols")]
+use loadbench_core::config::SpecKind;
 use loadbench_core::config::{
-    self, ConfigError, EnvLookup, EnvOptions, MAX_YAML_BYTES, Spec, ValidatedSpec,
+    self, ConfigError, EnvLookup, EnvOptions, HooksConfig, MAX_YAML_BYTES, RhaiScriptSource, Spec,
+    ValidatedSpec,
 };
 use loadbench_core::feeders::{Feeder, FeederError};
 use loadbench_core::metrics::ErrorRecord;
-use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Redactor, SafetyPolicyError};
+use loadbench_core::safety::{
+    EffectivePolicy, OperatorPolicy, Redactor, SafetyPolicyError, SsrfPolicy,
+    ssrf_policy_for_telemetry,
+};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,7 +45,11 @@ const JAILED_PATH_KEYS: &[&str] = &[
     "key",
     "multipart_file",
     "file_path",
+    "proto_files",
+    "descriptor_set",
 ];
+
+const JAILED_DIR_KEYS: &[&str] = &["include_paths"];
 
 /// Errors raised by the MCP sandbox during validation, path jailing, or execution setup.
 #[derive(Debug, Error)]
@@ -59,6 +70,10 @@ pub enum SandboxError {
     RhaiDisabled,
     #[error("setup and teardown blocks are disabled in MCP mode unless explicitly allowlisted")]
     SetupTeardownDisabled,
+    #[error("telemetry.metrics_server is disabled in MCP mode unless explicitly allowlisted")]
+    MetricsServerDisabled,
+    #[error("telemetry collector URL rejected by MCP SSRF policy: {0}")]
+    TelemetrySsrf(String),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -67,6 +82,9 @@ pub enum SandboxError {
     YamlParse(String),
     #[error(transparent)]
     Feeder(#[from] FeederError),
+    #[cfg(feature = "protocols")]
+    #[error(transparent)]
+    Protocol(#[from] loadbench_core::protocols::ProtocolError),
 }
 
 /// Configuration for [`McpSandbox`].
@@ -84,6 +102,8 @@ pub struct McpSandboxConfig {
     pub allow_rhai: bool,
     /// Allow remote `object_store` URIs in MCP specs (default `false`).
     pub allow_object_store: bool,
+    /// Allow `telemetry.metrics_server` in MCP specs (default `false`).
+    pub allow_metrics_server: bool,
 }
 
 impl Default for McpSandboxConfig {
@@ -95,6 +115,7 @@ impl Default for McpSandboxConfig {
             allow_setup_teardown: false,
             allow_rhai: false,
             allow_object_store: false,
+            allow_metrics_server: false,
         }
     }
 }
@@ -196,70 +217,85 @@ impl WorkspaceJail {
         &self.root
     }
 
-    /// Validate that `raw_path` is a relative, non-escaping path inside the workspace jail,
+    /// Validate that `raw_path` is a relative, non-escaping regular file inside the workspace jail,
     /// and open it via `cap-std` (`Dir::open`) to prevent symlink escapes and TOCTOU races.
     pub fn open_file(
         &self,
         raw_path: &str,
         allow_object_store: bool,
     ) -> Result<CapFile, SandboxError> {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "path must be non-empty and must not contain NUL bytes".to_string(),
-            });
-        }
+        let rel = validate_jail_relative_path(
+            raw_path,
+            allow_object_store,
+            "remote URI cannot be opened as a local workspace file",
+        )?;
 
-        let lower = trimmed.to_ascii_lowercase();
-        if REMOTE_URI_SCHEMES
-            .iter()
-            .any(|scheme| lower.starts_with(scheme))
-        {
-            if !allow_object_store {
-                return Err(SandboxError::ObjectStoreDisabled(raw_path.to_string()));
-            }
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "remote URI cannot be opened as a local workspace file".to_string(),
-            });
-        }
-
-        let rel = Path::new(trimmed);
-        if rel.is_absolute() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "absolute paths are forbidden outside --workspace-root".to_string(),
-            });
-        }
-
-        for component in rel.components() {
-            if matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            ) {
-                return Err(SandboxError::PathTraversal {
-                    path: raw_path.to_string(),
-                    reason: "parent directory traversal ('..') is forbidden".to_string(),
-                });
-            }
-        }
-
-        self.dir
+        let file = self
+            .dir
             .open(rel)
             .map_err(|err| SandboxError::PathTraversal {
                 path: raw_path.to_string(),
                 reason: format!("cap-std rejected path under workspace root: {err}"),
-            })
+            })?;
+
+        let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: format!("failed to inspect jailed file metadata: {err}"),
+        })?;
+        if !meta.is_file() {
+            return Err(SandboxError::PathTraversal {
+                path: raw_path.to_string(),
+                reason: "path must refer to a regular file".to_string(),
+            });
+        }
+
+        Ok(file)
     }
 
-    /// Verify that `raw_path` is readable inside the workspace jail.
+    /// Verify that `raw_path` is a readable regular file inside the workspace jail.
     pub fn validate_readable(
         &self,
         raw_path: &str,
         allow_object_store: bool,
     ) -> Result<(), SandboxError> {
         let _ = self.open_file(raw_path, allow_object_store)?;
+        Ok(())
+    }
+
+    /// Validate that `raw_path` is a relative, non-escaping directory inside the workspace jail,
+    /// and open it via `cap-std` (`Dir::open_dir`) to prevent symlink escapes and TOCTOU races.
+    pub fn open_dir(&self, raw_path: &str, allow_object_store: bool) -> Result<Dir, SandboxError> {
+        let rel = validate_jail_relative_path(
+            raw_path,
+            allow_object_store,
+            "remote URI cannot be opened as a local workspace directory",
+        )?;
+
+        if rel.components().all(|c| matches!(c, Component::CurDir)) {
+            return self
+                .dir
+                .try_clone()
+                .map_err(|err| SandboxError::PathTraversal {
+                    path: raw_path.to_string(),
+                    reason: format!("cap-std rejected directory path under workspace root: {err}"),
+                });
+        }
+
+        self.dir
+            .open_dir(rel)
+            .map_err(|err| SandboxError::PathTraversal {
+                path: raw_path.to_string(),
+                reason: format!("cap-std rejected directory path under workspace root: {err}"),
+            })
+    }
+
+    /// Verify that `raw_path` is a readable directory inside the workspace jail.
+    pub fn validate_dir_readable(
+        &self,
+        raw_path: &str,
+        allow_object_store: bool,
+    ) -> Result<(), SandboxError> {
+        let _ = self.open_dir(raw_path, allow_object_store)?;
         Ok(())
     }
 
@@ -272,14 +308,14 @@ impl WorkspaceJail {
         self.read_to_string_capped(raw_path, allow_object_store, MAX_JAILED_READ_BYTES)
     }
 
-    /// Read a regular UTF-8 file inside the workspace jail via `cap-std`, enforcing a strict
-    /// `max_bytes` upper bound on both metadata length and bytes read.
-    pub fn read_to_string_capped(
+    /// Read raw bytes from a regular file inside the workspace jail via `cap-std`, enforcing a
+    /// strict `max_bytes` upper bound on both metadata length and bytes read.
+    pub fn read_bytes_capped(
         &self,
         raw_path: &str,
         allow_object_store: bool,
         max_bytes: usize,
-    ) -> Result<String, SandboxError> {
+    ) -> Result<Vec<u8>, SandboxError> {
         let file = self.open_file(raw_path, allow_object_store)?;
         let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
             path: raw_path.to_string(),
@@ -312,11 +348,73 @@ impl WorkspaceJail {
             });
         }
 
+        Ok(buf)
+    }
+
+    /// Read a regular UTF-8 file inside the workspace jail via `cap-std`, enforcing a strict
+    /// `max_bytes` upper bound on both metadata length and bytes read.
+    pub fn read_to_string_capped(
+        &self,
+        raw_path: &str,
+        allow_object_store: bool,
+        max_bytes: usize,
+    ) -> Result<String, SandboxError> {
+        let buf = self.read_bytes_capped(raw_path, allow_object_store, max_bytes)?;
         String::from_utf8(buf).map_err(|err| SandboxError::PathTraversal {
             path: raw_path.to_string(),
             reason: format!("jailed file is not valid UTF-8: {err}"),
         })
     }
+}
+
+fn validate_jail_relative_path<'a>(
+    raw_path: &'a str,
+    allow_object_store: bool,
+    remote_reason: &str,
+) -> Result<&'a Path, SandboxError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: "path must be non-empty and must not contain NUL bytes".to_string(),
+        });
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if REMOTE_URI_SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        if !allow_object_store {
+            return Err(SandboxError::ObjectStoreDisabled(raw_path.to_string()));
+        }
+        return Err(SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: remote_reason.to_string(),
+        });
+    }
+
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: "absolute paths are forbidden outside --workspace-root".to_string(),
+        });
+    }
+
+    for component in rel.components() {
+        if matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(SandboxError::PathTraversal {
+                path: raw_path.to_string(),
+                reason: "parent directory traversal ('..') is forbidden".to_string(),
+            });
+        }
+    }
+
+    Ok(rel)
 }
 
 /// Result of validating a spec inside [`McpSandbox`].
@@ -438,10 +536,13 @@ impl McpSandbox {
             },
         )?;
 
-        self.enforce_document_capabilities(&validated.document.value)?;
+        self.enforce_document_capabilities(
+            &validated.document.value,
+            validated.has_unresolved_env,
+        )?;
 
         let effective_policy = if let Some(spec) = &validated.spec {
-            self.enforce_spec_capabilities(spec)?;
+            self.enforce_spec_capabilities(spec, validated.has_unresolved_env)?;
             self.config.operator_policy.intersect(&spec.safety)
         } else {
             let doc_safety = safety_config_from_document(&validated.document.value);
@@ -452,6 +553,147 @@ impl McpSandbox {
             validated,
             effective_policy,
         })
+    }
+
+    /// Resolve all `hooks.*.path` entries inside `spec` via [`WorkspaceJail`] (`cap-std`) and
+    /// inline them into `RhaiScriptSource::script` so `ScenarioRunner` never opens `.rhai` paths
+    /// with `std::fs`.
+    pub fn resolve_jailed_hooks(&self, spec: &mut Spec) -> Result<(), SandboxError> {
+        if !self.config.allow_rhai {
+            if spec_has_hooks(spec) {
+                return Err(SandboxError::RhaiDisabled);
+            }
+            return Ok(());
+        }
+
+        if let Some(hooks) = spec.hooks.as_mut() {
+            self.resolve_hooks_config(hooks, "/hooks")?;
+        }
+        for (idx, step) in spec.setup.iter_mut().enumerate() {
+            if let Some(hooks) = step.hooks.as_mut() {
+                self.resolve_hooks_config(hooks, &format!("/setup/{idx}/hooks"))?;
+            }
+        }
+        for (idx, step) in spec.teardown.iter_mut().enumerate() {
+            if let Some(hooks) = step.hooks.as_mut() {
+                self.resolve_hooks_config(hooks, &format!("/teardown/{idx}/hooks"))?;
+            }
+        }
+        if let Some(auth) = spec.auth.as_mut()
+            && let Some(hooks) = auth.step.hooks.as_mut()
+        {
+            self.resolve_hooks_config(hooks, "/auth/step/hooks")?;
+        }
+        for (s_idx, scenario) in spec.scenarios.iter_mut().enumerate() {
+            for (st_idx, step) in scenario.steps.iter_mut().enumerate() {
+                if let Some(hooks) = step.hooks.as_mut() {
+                    self.resolve_hooks_config(
+                        hooks,
+                        &format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"),
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn resolve_hooks_config(
+        &self,
+        hooks: &mut HooksConfig,
+        instance_path: &str,
+    ) -> Result<(), SandboxError> {
+        for (field_name, slot) in [
+            ("before_request", &mut hooks.before_request),
+            ("after_response", &mut hooks.after_response),
+        ] {
+            if let Some(src) = slot
+                && let Some(path) = src.path.as_deref()
+            {
+                let script = self.jail.read_to_string_capped(
+                    path,
+                    self.config.allow_object_store,
+                    MAX_YAML_BYTES,
+                )?;
+                if script.trim().is_empty() {
+                    return Err(SandboxError::Config(ConfigError::SemanticValidation {
+                        instance_path: format!("{instance_path}/{field_name}/path"),
+                        message: format!("rhai script '{path}' cannot be empty"),
+                    }));
+                }
+                *src = RhaiScriptSource {
+                    script: Some(script),
+                    path: None,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Load a `kind: grpc` spec's `.binpb` `descriptor_set` or `.proto` `proto_files` +
+    /// `include_paths` strictly via `WorkspaceJail` (`cap-std`) handles and attach the resulting
+    /// `DescriptorPool` to `options.grpc_descriptor_pool` so `ScenarioRunner` never touches `std::fs`.
+    #[cfg(feature = "protocols")]
+    pub fn attach_jailed_grpc_descriptor_pool(
+        &self,
+        spec: &Spec,
+        options: &mut loadbench_core::engine::RunnerOptions,
+    ) -> Result<(), SandboxError> {
+        if spec.kind != SpecKind::Grpc {
+            return Ok(());
+        }
+        let Some(grpc_cfg) = &spec.grpc else {
+            return Ok(());
+        };
+
+        if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
+            let bytes = self.jail.read_bytes_capped(
+                desc_path,
+                self.config.allow_object_store,
+                MAX_JAILED_READ_BYTES,
+            )?;
+            let pool = loadbench_core::protocols::load_descriptor_pool_from_bytes(&bytes)?;
+            options.grpc_descriptor_pool = Some(pool);
+            return Ok(());
+        }
+
+        if !grpc_cfg.proto_files.is_empty() {
+            let mut opened_files = Vec::with_capacity(grpc_cfg.proto_files.len());
+            for path in &grpc_cfg.proto_files {
+                let file = self.jail.open_file(path, self.config.allow_object_store)?;
+                opened_files.push((path.as_str(), file));
+            }
+
+            let mut include_dirs = Vec::new();
+            if !grpc_cfg.include_paths.is_empty() {
+                for inc in &grpc_cfg.include_paths {
+                    include_dirs.push(self.jail.open_dir(inc, self.config.allow_object_store)?);
+                }
+            } else {
+                let mut seen_parents = BTreeSet::new();
+                for path in &grpc_cfg.proto_files {
+                    let parent = Path::new(path.trim())
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".".to_string());
+                    if seen_parents.insert(parent.clone()) {
+                        include_dirs.push(
+                            self.jail
+                                .open_dir(&parent, self.config.allow_object_store)?,
+                        );
+                    }
+                }
+            }
+
+            let pool = loadbench_core::protocols::load_descriptor_pool_from_cap_handles(
+                &opened_files,
+                &include_dirs,
+            )?;
+            options.grpc_descriptor_pool = Some(pool);
+        }
+
+        Ok(())
     }
 
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
@@ -499,11 +741,23 @@ impl McpSandbox {
         }
     }
 
-    fn enforce_spec_capabilities(&self, spec: &Spec) -> Result<(), SandboxError> {
+    fn enforce_spec_capabilities(
+        &self,
+        spec: &Spec,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
         if !self.config.allow_setup_teardown
             && (!spec.setup.is_empty() || !spec.teardown.is_empty())
         {
             return Err(SandboxError::SetupTeardownDisabled);
+        }
+
+        if !self.config.allow_rhai && spec_has_hooks(spec) {
+            return Err(SandboxError::RhaiDisabled);
+        }
+
+        if self.config.allow_rhai {
+            self.validate_spec_hook_paths(spec)?;
         }
 
         for cfg in spec.feeders.values() {
@@ -511,10 +765,95 @@ impl McpSandbox {
                 .validate_readable(&cfg.path, self.config.allow_object_store)?;
         }
 
+        if let Some(grpc) = &spec.grpc {
+            for path in &grpc.proto_files {
+                self.jail
+                    .validate_readable(path, self.config.allow_object_store)?;
+            }
+            for inc in &grpc.include_paths {
+                self.jail
+                    .validate_dir_readable(inc, self.config.allow_object_store)?;
+            }
+            if let Some(desc) = &grpc.descriptor_set {
+                self.jail
+                    .validate_readable(desc, self.config.allow_object_store)?;
+            }
+        }
+
+        if let Some(tel) = &spec.telemetry {
+            if !self.config.allow_metrics_server && tel.metrics_server.is_some() {
+                return Err(SandboxError::MetricsServerDisabled);
+            }
+            let tel_policy = ssrf_policy_for_telemetry(&self.config.operator_policy);
+            let redactor = self.env.build_redactor();
+            if let Some(ms) = &tel.metrics_server
+                && let Some(tok) = &ms.auth_token
+            {
+                redactor.add_global_secret(tok);
+            }
+            if let Some(rw) = &tel.prometheus_remote_write {
+                for val in rw.headers.values() {
+                    redactor.add_header_secret(val);
+                }
+                validate_telemetry_endpoint(
+                    &rw.endpoint,
+                    &tel_policy,
+                    &redactor,
+                    has_unresolved_env,
+                )?;
+            }
+            if let Some(otlp) = &tel.otlp {
+                for val in otlp.headers.values() {
+                    redactor.add_header_secret(val);
+                }
+                validate_telemetry_endpoint(
+                    &otlp.endpoint,
+                    &tel_policy,
+                    &redactor,
+                    has_unresolved_env,
+                )?;
+            }
+        }
+
         Ok(())
     }
 
-    fn enforce_document_capabilities(&self, doc: &serde_json::Value) -> Result<(), SandboxError> {
+    fn validate_spec_hook_paths(&self, spec: &Spec) -> Result<(), SandboxError> {
+        let check_hooks = |hooks: Option<&HooksConfig>| -> Result<(), SandboxError> {
+            if let Some(h) = hooks {
+                for slot in [&h.before_request, &h.after_response].into_iter().flatten() {
+                    if let Some(path) = slot.path.as_deref() {
+                        self.jail
+                            .validate_readable(path, self.config.allow_object_store)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        check_hooks(spec.hooks.as_ref())?;
+        for step in &spec.setup {
+            check_hooks(step.hooks.as_ref())?;
+        }
+        for step in &spec.teardown {
+            check_hooks(step.hooks.as_ref())?;
+        }
+        if let Some(auth) = &spec.auth {
+            check_hooks(auth.step.hooks.as_ref())?;
+        }
+        for scenario in &spec.scenarios {
+            for step in &scenario.steps {
+                check_hooks(step.hooks.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_document_capabilities(
+        &self,
+        doc: &serde_json::Value,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
         if !self.config.allow_setup_teardown {
             let has_setup = doc
                 .get("setup")
@@ -538,10 +877,49 @@ impl McpSandbox {
             }
         }
 
-        self.scan_json_value(doc)
+        if let Some(tel) = doc.get("telemetry").filter(|v| !v.is_null()) {
+            if !self.config.allow_metrics_server
+                && tel.get("metrics_server").is_some_and(|v| !v.is_null())
+            {
+                return Err(SandboxError::MetricsServerDisabled);
+            }
+            let tel_policy = ssrf_policy_for_telemetry(&self.config.operator_policy);
+            let redactor = self.env.build_redactor();
+            if let Some(tok) = tel
+                .get("metrics_server")
+                .and_then(|v| v.get("auth_token"))
+                .and_then(serde_json::Value::as_str)
+            {
+                redactor.add_global_secret(tok);
+            }
+            for section in ["prometheus_remote_write", "otlp"] {
+                if let Some(cfg) = tel.get(section).filter(|v| !v.is_null()) {
+                    if let Some(hdrs) = cfg.get("headers").and_then(serde_json::Value::as_object) {
+                        for val in hdrs.values().filter_map(serde_json::Value::as_str) {
+                            redactor.add_header_secret(val);
+                        }
+                    }
+                    if let Some(endpoint) = cfg.get("endpoint").and_then(serde_json::Value::as_str)
+                    {
+                        validate_telemetry_endpoint(
+                            endpoint,
+                            &tel_policy,
+                            &redactor,
+                            has_unresolved_env,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        self.scan_json_value_with_ctx(doc, HookScanCtx::None)
     }
 
-    fn scan_json_value(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
+    fn scan_json_value_with_ctx(
+        &self,
+        value: &serde_json::Value,
+        hook_ctx: HookScanCtx,
+    ) -> Result<(), SandboxError> {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, v) in map {
@@ -550,23 +928,79 @@ impl McpSandbox {
                     {
                         return Err(SandboxError::RhaiDisabled);
                     }
-                    if JAILED_PATH_KEYS.contains(&key_lower.as_str())
+                    if JAILED_PATH_KEYS.contains(&key_lower.as_str()) {
+                        self.validate_json_file_paths(v)?;
+                    }
+                    if JAILED_DIR_KEYS.contains(&key_lower.as_str()) {
+                        self.validate_json_dir_paths(v)?;
+                    }
+                    // Swarm Note N2: never add "path" globally to JAILED_PATH_KEYS;
+                    // context-scope WorkspaceJail::open_file strictly to hooks.*.path.
+                    if self.config.allow_rhai
+                        && hook_ctx == HookScanCtx::InHookSourceObject
+                        && key_lower == "path"
                         && let Some(path_val) = v.as_str()
                     {
                         self.jail
                             .validate_readable(path_val, self.config.allow_object_store)?;
                     }
-                    self.scan_json_value(v)?;
+
+                    let next_ctx = if key_lower == "hooks" {
+                        HookScanCtx::InHooksObject
+                    } else if hook_ctx == HookScanCtx::InHooksObject
+                        && (key_lower == "before_request" || key_lower == "after_response")
+                    {
+                        HookScanCtx::InHookSourceObject
+                    } else {
+                        HookScanCtx::None
+                    };
+                    self.scan_json_value_with_ctx(v, next_ctx)?;
                 }
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    self.scan_json_value(item)?;
+                    self.scan_json_value_with_ctx(item, HookScanCtx::None)?;
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn validate_json_file_paths(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
+        match value {
+            serde_json::Value::String(path_val) => self
+                .jail
+                .validate_readable(path_val, self.config.allow_object_store),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(path_val) = item.as_str() {
+                        self.jail
+                            .validate_readable(path_val, self.config.allow_object_store)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_json_dir_paths(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
+        match value {
+            serde_json::Value::String(dir_val) => self
+                .jail
+                .validate_dir_readable(dir_val, self.config.allow_object_store),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(dir_val) = item.as_str() {
+                        self.jail
+                            .validate_dir_readable(dir_val, self.config.allow_object_store)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn preflight_yaml_scan(&self, spec_yaml: &str) -> Result<(), SandboxError> {
@@ -597,12 +1031,6 @@ impl McpSandbox {
                         {
                             return Err(SandboxError::RhaiDisabled);
                         }
-                        if JAILED_PATH_KEYS.contains(&key_lower.as_str())
-                            && let YamlData::Value(Scalar::String(path_val)) = &v.data
-                        {
-                            self.jail
-                                .validate_readable(path_val, self.config.allow_object_store)?;
-                        }
                     }
                     self.scan_yaml_node(v)?;
                 }
@@ -615,6 +1043,184 @@ impl McpSandbox {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookScanCtx {
+    None,
+    InHooksObject,
+    InHookSourceObject,
+}
+
+fn spec_has_hooks(spec: &Spec) -> bool {
+    spec.hooks.is_some()
+        || spec.setup.iter().any(|s| s.hooks.is_some())
+        || spec.teardown.iter().any(|s| s.hooks.is_some())
+        || spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some())
+        || spec
+            .scenarios
+            .iter()
+            .any(|sc| sc.steps.iter().any(|st| st.hooks.is_some()))
+}
+
+fn is_unresolved_port_placeholder(port_part: &str) -> bool {
+    let Some(rest) = port_part.strip_prefix(':') else {
+        return false;
+    };
+    if !rest.contains("${") {
+        return false;
+    }
+    let mut i = 0;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"${") {
+            let Some(close_rel) = rest[i + 2..].find('}') else {
+                return false;
+            };
+            if close_rel == 0 {
+                return false;
+            }
+            let inner = &rest[i + 2..i + 2 + close_rel];
+            if inner.contains('{') {
+                return false;
+            }
+            i += 2 + close_rel + 1;
+        } else if bytes[i].is_ascii_digit() {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_scheme_template(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme.contains("${")
+        && !scheme.contains(['/', '\\', '?', '#'])
+        && !scheme.chars().any(char::is_whitespace)
+}
+
+fn prepare_unresolved_telemetry_url(raw_url: &str) -> Option<Cow<'_, str>> {
+    // Let WHATWG `url::Url` be the single source of truth whenever the URL already parses cleanly.
+    // Only defer validation if the parsed scheme or host itself contains an unresolved `${...}`.
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        if !parsed.scheme().contains("${") && !parsed.host_str().is_some_and(|h| h.contains("${")) {
+            return Some(Cow::Borrowed(raw_url));
+        }
+        return None;
+    }
+
+    let trimmed = raw_url.trim_matches(|c: char| c.is_ascii_control() || c == ' ');
+    let Some((scheme, after_colon)) = trimmed.split_once(':') else {
+        let head = trimmed
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or(trimmed);
+        return (!head.contains("${")).then_some(Cow::Borrowed(raw_url));
+    };
+
+    if is_scheme_template(scheme) {
+        return None;
+    }
+
+    if !is_valid_url_scheme(scheme) {
+        let head = trimmed
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or(trimmed);
+        return (!head.contains("${")).then_some(Cow::Borrowed(raw_url));
+    }
+
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Some(Cow::Borrowed(raw_url));
+    }
+
+    // WHATWG special schemes (`http` / `https`) ignore any leading `/` or `\` after `:` and
+    // terminate authority at `/`, `\`, `?`, or `#`.
+    let auth_rel = after_colon.trim_start_matches(['/', '\\']);
+    let auth_offset = trimmed.len() - auth_rel.len();
+    let auth_end = auth_rel
+        .find(['/', '\\', '?', '#'])
+        .map_or(trimmed.len(), |i| auth_offset + i);
+    let authority = &trimmed[auth_offset..auth_end];
+    let host_port_start = authority
+        .rfind('@')
+        .map_or(auth_offset, |at| auth_offset + at + 1);
+    let host_port = &trimmed[host_port_start..auth_end];
+
+    let (host_part, port_part) = if host_port.starts_with('[') {
+        if let Some(close) = host_port.find(']') {
+            (&host_port[..=close], &host_port[close + 1..])
+        } else {
+            (host_port, "")
+        }
+    } else if let Some(colon) = host_port.find(':') {
+        (&host_port[..colon], &host_port[colon..])
+    } else {
+        (host_port, "")
+    };
+
+    if host_part.contains("${") {
+        return None;
+    }
+
+    if is_unresolved_port_placeholder(port_part) {
+        let port_start = host_port_start + host_part.len();
+        let candidate = format!("{}:1{}", &trimmed[..port_start], &trimmed[auth_end..]);
+        if url::Url::parse(&candidate).is_ok() {
+            return Some(Cow::Owned(candidate));
+        }
+    }
+
+    Some(Cow::Borrowed(raw_url))
+}
+
+fn validate_telemetry_endpoint(
+    raw_url: &str,
+    policy: &SsrfPolicy,
+    redactor: &Redactor,
+    has_unresolved_env: bool,
+) -> Result<(), SandboxError> {
+    let effective_url: Cow<'_, str> = if has_unresolved_env && raw_url.contains("${") {
+        match prepare_unresolved_telemetry_url(raw_url) {
+            Some(url) => url,
+            None => return Ok(()),
+        }
+    } else {
+        Cow::Borrowed(raw_url)
+    };
+    #[cfg(feature = "telemetry")]
+    {
+        loadbench_core::telemetry::validate_collector_url(effective_url.as_ref(), policy)
+            .map(|_| ())
+            .map_err(|err| SandboxError::TelemetrySsrf(redactor.scrub_str(&err.to_string())))
+    }
+    #[cfg(not(feature = "telemetry"))]
+    {
+        let parsed = url::Url::parse(effective_url.as_ref()).map_err(|err| {
+            SandboxError::TelemetrySsrf(
+                redactor.scrub_str(&format!("invalid telemetry URL '{raw_url}': {err}")),
+            )
+        })?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(SandboxError::TelemetrySsrf(redactor.scrub_str(&format!(
+                    "unsupported scheme '{other}' in telemetry URL '{raw_url}' (expected http or https)"
+                ))));
+            }
+        }
+        policy
+            .validate_url_pre_dns(&parsed)
+            .map_err(|err| SandboxError::TelemetrySsrf(redactor.scrub_str(&err.to_string())))
     }
 }
 
@@ -642,4 +1248,185 @@ fn safety_config_from_document(doc: &serde_json::Value) -> loadbench_core::confi
         safety.abort_on = Some(abort_on);
     }
     safety
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_telemetry_endpoint_validates_literal_hosts_and_ports() {
+        let mut policy_cfg = OperatorPolicy::default();
+        let default_policy = ssrf_policy_for_telemetry(&policy_cfg);
+        let redactor = Redactor::new();
+        redactor.add_global_secret("super-secret-val");
+
+        // Unresolved host/scheme placeholders are skipped only when allow_unresolved_env = true.
+        for ok_unresolved in [
+            "https://${OTLP_HOST}/v1/metrics",
+            "https://${PROM_HOST}:${PROM_PORT}/api/v1/write",
+            "${OTLP_URL}",
+            "${SCHEME}://169.254.169.254/metrics",
+        ] {
+            assert!(
+                validate_telemetry_endpoint(ok_unresolved, &default_policy, &redactor, true)
+                    .is_ok(),
+                "expected unresolved host/url to pass with has_unresolved_env=true: {ok_unresolved}"
+            );
+        }
+        for invalid_when_resolved in [
+            "https://${PROM_HOST}:${PROM_PORT}/api/v1/write",
+            "${OTLP_URL}",
+            "${SCHEME}://169.254.169.254/metrics",
+        ] {
+            assert!(
+                validate_telemetry_endpoint(
+                    invalid_when_resolved,
+                    &default_policy,
+                    &redactor,
+                    false
+                )
+                .is_err(),
+                "expected unresolved host/url to fail with has_unresolved_env=false: {invalid_when_resolved}"
+            );
+        }
+
+        // Literal SSRF IPs with unresolved port/path/userinfo must still be rejected.
+        for ssrf_url in [
+            "http://169.254.169.254:${UNSET_PORT}/metrics",
+            "http://169.254.169.254:${UNSET_PORT}",
+            "http://169.254.169.254/${UNSET_TOKEN}",
+            "http://[::1]:${UNSET_PORT}/metrics",
+            "http://[::ffff:169.254.169.254]:${UNSET_PORT}/metrics",
+            "http://user:super-secret-val@169.254.169.254:${UNSET_PORT}/metrics",
+        ] {
+            let err = validate_telemetry_endpoint(ssrf_url, &default_policy, &redactor, true)
+                .expect_err(&format!("expected SSRF rejection for {ssrf_url}"));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("super-secret-val"),
+                "secret leaked in error: {msg}"
+            );
+        }
+
+        // OperatorPolicy.allow_hosts permits unresolved host placeholder and matching host with
+        // unresolved port, while rejecting disallowed literal hosts with unresolved port.
+        policy_cfg.allow_hosts = Some(vec!["trusted.example.com".to_string()]);
+        let allow_host_policy = ssrf_policy_for_telemetry(&policy_cfg);
+        assert!(
+            validate_telemetry_endpoint(
+                "https://${OTLP_HOST}/v1/metrics",
+                &allow_host_policy,
+                &redactor,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_telemetry_endpoint(
+                "https://trusted.example.com:${PROM_PORT}/api/v1/write",
+                &allow_host_policy,
+                &redactor,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_telemetry_endpoint(
+                "https://evil.example.com:${PROM_PORT}/api/v1/write",
+                &allow_host_policy,
+                &redactor,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unresolved_telemetry_endpoint_rejects_whatwg_backslash_and_query_differentials() {
+        let policy_cfg = OperatorPolicy::default();
+        let default_policy = ssrf_policy_for_telemetry(&policy_cfg);
+        let redactor = Redactor::new();
+        redactor.add_global_secret("super-secret-val");
+
+        for bad_url in [
+            r"http://169.254.169.254\${X}/metrics",
+            r"http://169.254.169.254\@${X}/metrics",
+            r"http://169.254.169.254\user:super-secret-val@${X}/metrics",
+            r"http:\\169.254.169.254:${UNSET_PORT}/metrics",
+            r"http:\169.254.169.254:${UNSET_PORT}/metrics",
+            r"http:/\169.254.169.254:${UNSET_PORT}/metrics",
+            r"http:\/169.254.169.254:${UNSET_PORT}/metrics",
+            r"HTTP:\\169.254.169.254:${UNSET_PORT}/metrics",
+            r"http://169.254.169.254:${UNSET_PORT}\${X}/metrics",
+            r"http:169.254.169.254:${UNSET_PORT}/metrics",
+            r"foo?next=http://169.254.169.254&x=${UNSET}",
+            r"foo?next=${S}://169.254.169.254",
+            r"foo\${UNSET}",
+            r"ftp://${HOST}:${PORT}/metrics",
+            r"javascript:${X}",
+        ] {
+            for has_unresolved_env in [true, false] {
+                let err = validate_telemetry_endpoint(
+                    bad_url,
+                    &default_policy,
+                    &redactor,
+                    has_unresolved_env,
+                )
+                .expect_err(&format!(
+                    "expected rejection for {bad_url} (has_unresolved_env={has_unresolved_env})"
+                ));
+                let msg = err.to_string();
+                assert!(
+                    !msg.contains("super-secret-val"),
+                    "secret leaked in error: {msg}"
+                );
+            }
+        }
+
+        let allow_host_cfg = OperatorPolicy {
+            allow_hosts: Some(vec!["trusted.example.com".to_string()]),
+            ..Default::default()
+        };
+        let allow_host_policy = ssrf_policy_for_telemetry(&allow_host_cfg);
+
+        for ok_unresolved in [
+            r"http:\\${OTLP_HOST}:${OTLP_PORT}/metrics",
+            r"http:\\${OTLP_HOST}/metrics",
+            "https://${OTLP_HOST}/v1/metrics",
+            "https://${OTLP_HOST}:${OTLP_PORT}/v1/metrics",
+        ] {
+            assert!(
+                validate_telemetry_endpoint(ok_unresolved, &default_policy, &redactor, true)
+                    .is_ok(),
+                "expected unresolved host placeholder to pass with has_unresolved_env=true: {ok_unresolved}"
+            );
+            assert!(
+                validate_telemetry_endpoint(ok_unresolved, &allow_host_policy, &redactor, true)
+                    .is_ok(),
+                "expected unresolved host placeholder to pass allow_hosts with has_unresolved_env=true: {ok_unresolved}"
+            );
+            assert!(
+                validate_telemetry_endpoint(ok_unresolved, &allow_host_policy, &redactor, false)
+                    .is_err(),
+                "expected unresolved host placeholder to fail allow_hosts with has_unresolved_env=false: {ok_unresolved}"
+            );
+        }
+
+        for invalid_port_when_resolved in [
+            r"http:\\${OTLP_HOST}:${OTLP_PORT}/metrics",
+            "https://${OTLP_HOST}:${OTLP_PORT}/v1/metrics",
+        ] {
+            assert!(
+                validate_telemetry_endpoint(
+                    invalid_port_when_resolved,
+                    &default_policy,
+                    &redactor,
+                    false
+                )
+                .is_err(),
+                "expected unresolved port placeholder to fail with has_unresolved_env=false: {invalid_port_when_resolved}"
+            );
+        }
+    }
 }

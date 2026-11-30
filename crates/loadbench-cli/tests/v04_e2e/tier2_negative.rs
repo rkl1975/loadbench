@@ -1234,11 +1234,17 @@ thresholds:
         None,
     )
     .await;
-    assert!(
-        matches!(r1.code, Some(1) | Some(3) | Some(4)),
-        "expected clean failure exit code, got {:?}: stdout={}, stderr={}",
+    assert_eq!(
+        r1.code,
+        Some(3),
+        "expected startup config/proto exit 3 on unknown gRPC method, got {:?}: stdout={}, stderr={}",
         r1.code,
         r1.stdout,
+        r1.stderr
+    );
+    assert!(
+        r1.stderr.contains("DoesNotExist") || r1.stderr.contains("not found"),
+        "expected unknown method name in stderr: {}",
         r1.stderr
     );
 
@@ -1273,21 +1279,34 @@ thresholds:
             proto_path.parent().unwrap().display(),
         ),
     );
+    let bad_json_rep = tmp.path().join("bad_json_type_report.json");
     let r2 = run_cli_async(
         vec![
             "run".into(),
             "--allow-loopback".into(),
+            "--output-json".into(),
+            bad_json_rep.to_str().unwrap().into(),
             bad_json_type.to_str().unwrap().into(),
         ],
         vec![],
         None,
     )
     .await;
-    assert!(
-        matches!(r2.code, Some(1) | Some(3) | Some(4)),
-        "expected clean error on protobuf JSON mismatch, got {:?}: stderr={}",
+    assert_eq!(
+        r2.code,
+        Some(1),
+        "expected threshold failure exit 1 on protobuf JSON mismatch, got {:?}: stderr={}",
         r2.code,
         r2.stderr
+    );
+    let r2_report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bad_json_rep).unwrap()).unwrap();
+    let r2_errors = r2_report["errors"].to_string();
+    assert!(
+        r2_errors.contains("JSON payload does not match message")
+            || r2_errors.contains("CreateOrderRequest")
+            || r2_errors.contains("protobuf"),
+        "expected protobuf JSON conversion error in report[errors]: {r2_errors}"
     );
 
     grpc_srv.abort();
@@ -2023,7 +2042,25 @@ thresholds:
             None,
         )
         .await;
-        assert_ne!(res.code, Some(0), "SSE SSRF {target} exited 0");
+        assert_eq!(
+            res.code,
+            Some(1),
+            "SSE SSRF {target} expected exit 1: stderr={}",
+            res.stderr
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let failed = report["summary"]["http_req_failed"].as_u64().unwrap();
+        let total = report["summary"]["http_reqs_total"].as_u64().unwrap();
+        assert!(
+            total > 0 && failed == total,
+            "SSE SSRF {target} expected all requests failed: {report}"
+        );
+        let errors_str = report["errors"].to_string().to_ascii_lowercase();
+        assert!(
+            errors_str.contains("ssrf") || errors_str.contains("blocked"),
+            "SSE SSRF {target} expected SSRF error in report[errors]: {errors_str}"
+        );
     }
 
     assert!(cap.lock().await.is_empty());
@@ -2134,7 +2171,25 @@ thresholds:
             None,
         )
         .await;
-        assert_ne!(res.code, Some(0), "H3 SSRF {target} unexpectedly exited 0");
+        assert_eq!(
+            res.code,
+            Some(1),
+            "H3 SSRF {target} expected exit 1: stderr={}",
+            res.stderr
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let failed = report["summary"]["http_req_failed"].as_u64().unwrap();
+        let total = report["summary"]["http_reqs_total"].as_u64().unwrap();
+        assert!(
+            total > 0 && failed == total,
+            "H3 SSRF {target} expected all requests failed: {report}"
+        );
+        let errors_str = report["errors"].to_string().to_ascii_lowercase();
+        assert!(
+            errors_str.contains("ssrf") || errors_str.contains("blocked"),
+            "H3 SSRF {target} expected SSRF error in report[errors]: {errors_str}"
+        );
     }
 
     assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -2447,9 +2502,19 @@ scenarios:
             None,
         );
         assert_eq!(r.code, Some(3), "{name} stderr={}", r.stderr);
+        assert!(
+            r.stderr.contains("--allow-non-loopback-metrics"),
+            "{name} expected --allow-non-loopback-metrics hint in stderr: {}",
+            r.stderr
+        );
 
         let r2 = run_cli(&["run", spec_path.to_str().unwrap()], &[], None);
         assert_eq!(r2.code, Some(3), "{name} run stderr={}", r2.stderr);
+        assert!(
+            r2.stderr.contains("--allow-non-loopback-metrics"),
+            "{name} run expected --allow-non-loopback-metrics hint in stderr: {}",
+            r2.stderr
+        );
     }
 }
 
@@ -2499,71 +2564,76 @@ scenarios:
     tokio::pin!(child_fut);
 
     let mut probed = false;
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {
-                if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                    let (c_none, _, _) = send_raw_http_request(addr, "GET", "/metrics", &[], b"").await;
-                    assert_eq!(c_none, 401);
-
-                    let (c_wrong, _, _) = send_raw_http_request(
-                        addr,
-                        "GET",
-                        "/metrics",
-                        &[("Authorization", "Bearer wrong")],
-                        b"",
-                    )
-                    .await;
-                    assert_eq!(c_wrong, 401);
-
-                    let (c_basic, _, _) = send_raw_http_request(
-                        addr,
-                        "GET",
-                        "/metrics",
-                        &[("Authorization", "Basic dG9wLXNlY3JldC0xMjM=")],
-                        b"",
-                    )
-                    .await;
-                    assert_eq!(c_basic, 401);
-
-                    let (c_post, _, _) = send_raw_http_request(
-                        addr,
-                        "POST",
-                        "/metrics",
-                        &[("Authorization", "Bearer top-secret-123")],
-                        b"",
-                    )
-                    .await;
-                    assert_eq!(c_post, 405);
-
-                    let (c_healthz, _, _) = send_raw_http_request(
-                        addr,
-                        "GET",
-                        "/healthz",
-                        &[("Authorization", "Bearer top-secret-123")],
-                        b"",
-                    )
-                    .await;
-                    assert_eq!(c_healthz, 404);
-
-                    let (c_ok, _, body_ok) = send_raw_http_request(
-                        addr,
-                        "GET",
-                        "/metrics",
-                        &[("Authorization", "Bearer top-secret-123")],
-                        b"",
-                    )
-                    .await;
-                    assert_eq!(c_ok, 200);
-                    assert!(body_ok.contains("loadbench_"));
-
-                    probed = true;
-                    break;
-                }
-            }
+            biased;
             res = &mut child_fut => {
                 panic!("loadbench exited before /metrics auth probes: code={:?} stderr={}", res.code, res.stderr);
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
+        }
+        if let Ok(Ok((c_none, _, _))) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            try_send_raw_http_request(addr, "GET", "/metrics", &[], b""),
+        )
+        .await
+        {
+            assert_eq!(c_none, 401);
+
+            let (c_wrong, _, _) = send_raw_http_request(
+                addr,
+                "GET",
+                "/metrics",
+                &[("Authorization", "Bearer wrong")],
+                b"",
+            )
+            .await;
+            assert_eq!(c_wrong, 401);
+
+            let (c_basic, _, _) = send_raw_http_request(
+                addr,
+                "GET",
+                "/metrics",
+                &[("Authorization", "Basic dG9wLXNlY3JldC0xMjM=")],
+                b"",
+            )
+            .await;
+            assert_eq!(c_basic, 401);
+
+            let (c_post, _, _) = send_raw_http_request(
+                addr,
+                "POST",
+                "/metrics",
+                &[("Authorization", "Bearer top-secret-123")],
+                b"",
+            )
+            .await;
+            assert_eq!(c_post, 405);
+
+            let (c_healthz, _, _) = send_raw_http_request(
+                addr,
+                "GET",
+                "/healthz",
+                &[("Authorization", "Bearer top-secret-123")],
+                b"",
+            )
+            .await;
+            assert_eq!(c_healthz, 404);
+
+            let (c_ok, _, body_ok) = send_raw_http_request(
+                addr,
+                "GET",
+                "/metrics",
+                &[("Authorization", "Bearer top-secret-123")],
+                b"",
+            )
+            .await;
+            assert_eq!(c_ok, 200);
+            assert!(body_ok.contains("loadbench_"));
+
+            probed = true;
+            break;
         }
     }
     assert!(probed, "timed out waiting to probe /metrics auth");
@@ -3038,9 +3108,9 @@ hooks:
       }}
 phases:
   - name: "p1"
-    executor: "constant-arrival-rate"
-    rate: 1
-    duration: "500ms"
+    executor: "constant-vus"
+    vus: 1
+    duration: "150ms"
 scenarios:
   - name: "s1"
     steps:
@@ -3069,20 +3139,26 @@ thresholds:
     .await
     .expect("JumpToStep infinite loop bounded and finished promptly");
 
-    assert_ne!(
+    assert_eq!(
         res.code,
-        Some(0),
-        "expected failure after exceeding 64 jump cap"
+        Some(1),
+        "expected threshold failure exit 1 after exceeding 64 jump cap: stderr={}",
+        res.stderr
     );
     let hits = cap.lock().await.len();
-    // 1 initial execution + up to 64 jumps = <= 65 requests before aborting iteration
+    // Each iteration performs 1 initial execution + 64 jumps = 65 requests before aborting iteration
     assert!(
-        (60..=66).contains(&hits),
-        "expected ~65 step executions before 64-jump cap aborted iteration, got {hits}"
+        hits >= 65,
+        "expected at least 65 step executions before 64-jump cap aborted iteration, got {hits}"
     );
     let report: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
-    assert!(!report["errors"].as_array().unwrap().is_empty());
+    let errors = report["errors"].as_array().unwrap();
+    assert!(!errors.is_empty());
+    assert!(
+        errors.iter().any(|e| e.to_string().contains("64")),
+        "expected 64-jump cap error in report[errors]: {errors:?}"
+    );
 
     http_srv.abort();
 }
@@ -3193,6 +3269,20 @@ scenarios:
         )
         .await;
         assert_ne!(r.code, Some(0), "{name} unexpectedly succeeded");
+        if name == "eval.yaml" {
+            assert!(
+                r.stderr.contains("eval"),
+                "{name} expected 'eval' diagnostic in stderr: {}",
+                r.stderr
+            );
+        } else {
+            assert!(
+                r.stderr.contains("open_file") || r.stdout.contains("open_file"),
+                "{name} expected 'open_file' diagnostic in stderr/stdout: stderr={} stdout={}",
+                r.stderr,
+                r.stdout
+            );
+        }
     }
 
     // Opaque-box MCP CLI verification: default `loadbench mcp` (without --allow-rhai) rejects hooks.
@@ -3523,6 +3613,14 @@ scenarios:
         val_rhai["valid"], false,
         "rhai path traversal not rejected: {val_rhai}"
     );
+    let run_rhai_err = rhai_client
+        .call_tool("run_test", serde_json::json!({ "spec_yaml": rhai_escape }))
+        .expect_err("run_test must reject rhai path traversal");
+    assert_eq!(
+        run_rhai_err["code"].as_i64(),
+        Some(-32602),
+        "err={run_rhai_err}"
+    );
 }
 
 #[cfg(feature = "mcp")]
@@ -3655,8 +3753,13 @@ scenarios:
         .call_tool("validate_spec", serde_json::json!({ "spec_yaml": spec }))
         .unwrap();
     assert_eq!(
-        val["valid"], true,
-        "validate_spec checks readability only; run_test enforces 16MiB cap: {val}"
+        val["valid"], false,
+        "validate_spec must enforce 16MiB cap matching run_test: {val}"
+    );
+    let val_str = val.to_string();
+    assert!(
+        val_str.contains("16777216") && val_str.contains("exceeds maximum allowed size"),
+        "expected FileTooLarge violation in validate_spec: {val}"
     );
 
     let err = client
@@ -3920,8 +4023,8 @@ scenarios:
     .await;
 
     assert!(
-        matches!(coord_res.code, Some(3) | Some(4)) && coord_res.stderr.contains("missing.proto"),
-        "expected coordinator preflight failure (exit 3/4) naming missing.proto: stdout={}, stderr={}",
+        coord_res.code == Some(3) && coord_res.stderr.contains("missing.proto"),
+        "expected coordinator preflight failure (exit 3) naming missing.proto: stdout={}, stderr={}",
         coord_res.stdout,
         coord_res.stderr
     );
@@ -3948,8 +4051,8 @@ async fn t2_a10_03_cluster_workload_connections_sharding_edge_cases() {
 
     let (ws_addr, ws_cnt, ws_cap, ws_srv) = spawn_ws_echo_server(None).await;
 
-    // 2 VUs sharded across 3 expected workers => deterministic slices [1, 1, 0],
-    // so w-c receives 0 VUs without crashing or dividing by zero.
+    // 6 VUs + --connections 2 across 3 workers => uncapped VUs would be [2, 2, 2] (6 WS conns),
+    // while --connections 2 caps to [1, 1, 0] connections across [3, 3, 0] VUs.
     let ws_spec = tmp.write_file(
         "ws_shard_edge.yaml",
         format!(
@@ -3963,7 +4066,7 @@ safety:
 phases:
   - name: "p1"
     executor: "constant-vus"
-    vus: 2
+    vus: 6
     duration: "500ms"
 scenarios:
   - name: "s1"
@@ -4008,7 +4111,7 @@ scenarios:
         invalid_policy_res
     );
 
-    // Edge case 2: --connections 2 + 2 VUs across 3 workers => [1, 1, 0], run completes cleanly.
+    // Edge case 2: --connections 2 + 6 VUs across 3 workers => [1, 1, 0] conns ([3, 3, 0] VUs), run completes cleanly.
     let mut coord = ClusterProc::spawn(
         &[
             "coordinator",

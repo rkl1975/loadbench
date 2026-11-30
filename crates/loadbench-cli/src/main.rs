@@ -119,7 +119,26 @@ fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode 
             allow_unresolved_env,
         },
     ) {
-        Ok(_) => {
+        Ok(validated) => {
+            #[cfg(feature = "scripting")]
+            if let Some(spec) = &validated.spec {
+                let redactor = loadbench_core::safety::Redactor::new();
+                redactor.add_env_secrets(std::env::vars());
+                if let Err(err) = loadbench_core::engine::validate_spec_rhai_hooks(spec, &redactor)
+                {
+                    match err {
+                        loadbench_core::engine::RunnerError::Config(cfg_err) => {
+                            print_config_error(path, &cfg_err);
+                        }
+                        other => {
+                            eprintln!("error: {}", redactor.scrub_str(&other.to_string()));
+                        }
+                    }
+                    return ExitCode::from(3);
+                }
+            }
+            #[cfg(not(feature = "scripting"))]
+            let _ = &validated;
             println!("valid: {}", path.display());
             ExitCode::SUCCESS
         }

@@ -2945,3 +2945,147 @@ scenarios:
         let _ = std::fs::remove_dir_all(workspace);
     }
 }
+
+#[tokio::test]
+async fn validate_spec_enforces_size_caps_matching_run_test() {
+    let workspace = unique_temp_dir("validate_caps");
+    let protos_dir = workspace.join("protos");
+    let hooks_dir = workspace.join("hooks");
+    std::fs::create_dir_all(&protos_dir).unwrap();
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+
+    let over_16mib = vec![b'a'; 16 * 1024 * 1024 + 32];
+    std::fs::write(protos_dir.join("big.binpb"), &over_16mib).unwrap();
+    std::fs::write(protos_dir.join("big.proto"), &over_16mib).unwrap();
+    let over_1mib = vec![b'/'; 1024 * 1024 + 32];
+    std::fs::write(hooks_dir.join("big.rhai"), &over_1mib).unwrap();
+
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace.clone(),
+        allow_rhai: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let registry = RunRegistry::new();
+    let _ = (&sandbox, &registry);
+
+    #[cfg(feature = "protocols")]
+    for (field, file) in [
+        ("descriptor_set: \"protos/big.binpb\"", "big.binpb"),
+        ("proto_files: [\"protos/big.proto\"]", "big.proto"),
+    ] {
+        let spec_yaml = format!(
+            r#"
+version: "1"
+kind: "grpc"
+target: "https://api.example.com:443"
+grpc:
+  {field}
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+          json: {{}}
+"#
+        );
+        for allow_unresolved in [false, true] {
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": spec_yaml,
+                        "allow_unresolved_env": allow_unresolved
+                    })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                res["valid"], false,
+                "validate_spec must reject oversized {file} (allow_unresolved={allow_unresolved}): {res}"
+            );
+            assert!(
+                res.to_string().contains("16777216"),
+                "expected 16 MiB cap message for {file}: {res}"
+            );
+        }
+        let err = dispatch_tool(
+            "run_test",
+            to_obj(serde_json::json!({ "spec_yaml": spec_yaml })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .expect_err("run_test must reject oversized gRPC file");
+        assert!(
+            err.message.contains("16777216"),
+            "unexpected run_test error for {file}: {err:?}"
+        );
+    }
+
+    #[cfg(feature = "scripting")]
+    {
+        let rhai_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+hooks:
+  before_request:
+    path: "hooks/big.rhai"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+        for allow_unresolved in [false, true] {
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({
+                        "spec_yaml": rhai_yaml,
+                        "allow_unresolved_env": allow_unresolved
+                    })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                res["valid"], false,
+                "validate_spec must reject >1MiB .rhai (allow_unresolved={allow_unresolved}): {res}"
+            );
+            assert!(
+                res.to_string().contains("1048576"),
+                "expected 1 MiB cap message for big.rhai: {res}"
+            );
+        }
+        let err = dispatch_tool(
+            "run_test",
+            to_obj(serde_json::json!({ "spec_yaml": rhai_yaml })),
+            &sandbox,
+            &registry,
+        )
+        .await
+        .expect_err("run_test must reject >1MiB .rhai");
+        assert!(
+            err.message.contains("1048576"),
+            "unexpected run_test error for big.rhai: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(workspace);
+}

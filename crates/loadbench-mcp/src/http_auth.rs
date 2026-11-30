@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::Body;
-use axum::http::{HeaderValue, Request, Response, StatusCode, header};
+use axum::http::{HeaderValue, Request, Response, StatusCode, Version, header};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -168,6 +168,28 @@ impl HttpAuthConfig {
         hosts
     }
 
+    /// Replace `:0` placeholder port entries in `allowed_hosts` with the resolved bound `port`.
+    pub fn resolve_ephemeral_port(&mut self, actual_port: u16) {
+        if actual_port == 0 {
+            return;
+        }
+        let mut updated = Vec::with_capacity(self.allowed_hosts.len());
+        for host in self.allowed_hosts.drain(..) {
+            let candidate = if let Some(prefix) = host.strip_suffix(":0") {
+                format!("{prefix}:{actual_port}")
+            } else {
+                host
+            };
+            if !updated
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&candidate))
+            {
+                updated.push(candidate);
+            }
+        }
+        self.allowed_hosts = updated;
+    }
+
     /// Ensure at least one authentication mechanism (bearer token or mTLS) is enabled.
     pub fn validate(&self) -> Result<(), HttpAuthError> {
         let has_token = self
@@ -264,12 +286,22 @@ where
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
-            // 1. Validate `Host` header (403 Forbidden if missing or not allowlisted).
-            let host_ok = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|h| config.host_allowed(h));
+            // 1. Validate request authority (`Host` header and/or HTTP/2+ `:authority` pseudo-header).
+            //    Reject with 403 Forbidden if missing, duplicated, mismatched, or not allowlisted.
+            let mut host_vals = req.headers().get_all(header::HOST).iter();
+            let uri_authority = req.uri().authority().map(|a| a.as_str());
+            let is_h2_or_h3 = matches!(req.version(), Version::HTTP_2 | Version::HTTP_3);
+            let host_ok = match (host_vals.next(), host_vals.next()) {
+                (Some(_), Some(_)) => false,
+                (Some(v), None) => v.to_str().ok().is_some_and(|h| {
+                    config.host_allowed(h)
+                        && uri_authority.is_none_or(|auth| h.eq_ignore_ascii_case(auth))
+                }),
+                (None, _) if is_h2_or_h3 => {
+                    uri_authority.is_some_and(|auth| config.host_allowed(auth))
+                }
+                (None, _) => false,
+            };
             if !host_ok {
                 return Ok(json_error_response(
                     StatusCode::FORBIDDEN,
@@ -279,20 +311,20 @@ where
                 ));
             }
 
-            // 2. Validate `Origin` header if present (403 Forbidden if disallowed).
-            if let Some(origin_val) = req.headers().get(header::ORIGIN) {
-                let origin_ok = origin_val
-                    .to_str()
-                    .ok()
-                    .is_some_and(|o| config.origin_allowed(o));
-                if !origin_ok {
-                    return Ok(json_error_response(
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        "disallowed Origin header",
-                        false,
-                    ));
-                }
+            // 2. Validate `Origin` header if present (403 Forbidden if duplicated or disallowed).
+            let mut origin_vals = req.headers().get_all(header::ORIGIN).iter();
+            let origin_ok = match (origin_vals.next(), origin_vals.next()) {
+                (None, _) => true,
+                (Some(v), None) => v.to_str().ok().is_some_and(|o| config.origin_allowed(o)),
+                (Some(_), Some(_)) => false,
+            };
+            if !origin_ok {
+                return Ok(json_error_response(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "disallowed Origin header",
+                    false,
+                ));
             }
 
             // 3. Enforce Bearer token or mTLS authentication (401 Unauthorized).

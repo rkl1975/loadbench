@@ -16,6 +16,8 @@ pub use pacer::{
     PacerConfig, PhaseSchedule, PhaseSummary, SHARD_THRESHOLD_RPS, StepSample, VuSlot, VuSlotPool,
     run_phase,
 };
+#[cfg(feature = "scripting")]
+pub use runner::validate_spec_rhai_hooks;
 pub use runner::{
     DetailedRunSummary, DryRunSummary, LatencyStatsMs, LiveMetricsSnapshot,
     MAX_STEP_JUMPS_PER_ITERATION, RunSummary, RunThresholdOutcome, RunnerError, RunnerOptions,

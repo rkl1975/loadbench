@@ -262,6 +262,34 @@ impl WorkspaceJail {
         Ok(())
     }
 
+    /// Verify that `raw_path` is a readable regular file inside the workspace jail whose
+    /// byte length does not exceed `max_bytes`.
+    pub fn validate_readable_capped(
+        &self,
+        raw_path: &str,
+        allow_object_store: bool,
+        max_bytes: usize,
+    ) -> Result<(), SandboxError> {
+        let file = self.open_file(raw_path, allow_object_store)?;
+        let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
+            path: raw_path.to_string(),
+            reason: format!("failed to inspect jailed file metadata: {err}"),
+        })?;
+        if !meta.is_file() {
+            return Err(SandboxError::PathTraversal {
+                path: raw_path.to_string(),
+                reason: "path must refer to a regular file".to_string(),
+            });
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(SandboxError::FileTooLarge {
+                path: raw_path.to_string(),
+                max_bytes,
+            });
+        }
+        Ok(())
+    }
+
     /// Validate that `raw_path` is a relative, non-escaping directory inside the workspace jail,
     /// and open it via `cap-std` (`Dir::open_dir`) to prevent symlink escapes and TOCTOU races.
     pub fn open_dir(&self, raw_path: &str, allow_object_store: bool) -> Result<Dir, SandboxError> {
@@ -767,16 +795,22 @@ impl McpSandbox {
 
         if let Some(grpc) = &spec.grpc {
             for path in &grpc.proto_files {
-                self.jail
-                    .validate_readable(path, self.config.allow_object_store)?;
+                self.jail.validate_readable_capped(
+                    path,
+                    self.config.allow_object_store,
+                    MAX_JAILED_READ_BYTES,
+                )?;
             }
             for inc in &grpc.include_paths {
                 self.jail
                     .validate_dir_readable(inc, self.config.allow_object_store)?;
             }
             if let Some(desc) = &grpc.descriptor_set {
-                self.jail
-                    .validate_readable(desc, self.config.allow_object_store)?;
+                self.jail.validate_readable_capped(
+                    desc,
+                    self.config.allow_object_store,
+                    MAX_JAILED_READ_BYTES,
+                )?;
             }
         }
 
@@ -823,8 +857,11 @@ impl McpSandbox {
             if let Some(h) = hooks {
                 for slot in [&h.before_request, &h.after_response].into_iter().flatten() {
                     if let Some(path) = slot.path.as_deref() {
-                        self.jail
-                            .validate_readable(path, self.config.allow_object_store)?;
+                        self.jail.validate_readable_capped(
+                            path,
+                            self.config.allow_object_store,
+                            MAX_YAML_BYTES,
+                        )?;
                     }
                 }
             }
@@ -929,7 +966,11 @@ impl McpSandbox {
                         return Err(SandboxError::RhaiDisabled);
                     }
                     if JAILED_PATH_KEYS.contains(&key_lower.as_str()) {
-                        self.validate_json_file_paths(v)?;
+                        if matches!(key_lower.as_str(), "proto_files" | "descriptor_set") {
+                            self.validate_json_file_paths_capped(v, MAX_JAILED_READ_BYTES)?;
+                        } else {
+                            self.validate_json_file_paths(v)?;
+                        }
                     }
                     if JAILED_DIR_KEYS.contains(&key_lower.as_str()) {
                         self.validate_json_dir_paths(v)?;
@@ -941,8 +982,11 @@ impl McpSandbox {
                         && key_lower == "path"
                         && let Some(path_val) = v.as_str()
                     {
-                        self.jail
-                            .validate_readable(path_val, self.config.allow_object_store)?;
+                        self.jail.validate_readable_capped(
+                            path_val,
+                            self.config.allow_object_store,
+                            MAX_YAML_BYTES,
+                        )?;
                     }
 
                     let next_ctx = if key_lower == "hooks" {
@@ -977,6 +1021,33 @@ impl McpSandbox {
                     if let Some(path_val) = item.as_str() {
                         self.jail
                             .validate_readable(path_val, self.config.allow_object_store)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_json_file_paths_capped(
+        &self,
+        value: &serde_json::Value,
+        max_bytes: usize,
+    ) -> Result<(), SandboxError> {
+        match value {
+            serde_json::Value::String(path_val) => self.jail.validate_readable_capped(
+                path_val,
+                self.config.allow_object_store,
+                max_bytes,
+            ),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(path_val) = item.as_str() {
+                        self.jail.validate_readable_capped(
+                            path_val,
+                            self.config.allow_object_store,
+                            max_bytes,
+                        )?;
                     }
                 }
                 Ok(())

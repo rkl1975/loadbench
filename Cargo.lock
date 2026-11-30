@@ -1752,6 +1752,7 @@ dependencies = [
  "snap",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-tungstenite",
  "tonic",

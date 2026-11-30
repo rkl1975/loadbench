@@ -204,12 +204,15 @@ pub fn build_http_router(
 /// Run the MCP server over Streamable HTTP (plain HTTP with bearer token, or HTTPS with mTLS).
 pub async fn serve_http(
     server: LoadbenchMcpServer,
-    config: HttpServerConfig,
+    mut config: HttpServerConfig,
 ) -> Result<(), McpServerError> {
     config.auth.validate()?;
-    let router = build_http_router(server, config.auth)?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    if config.bind_addr.port() == 0 {
+        config.auth.resolve_ephemeral_port(local_addr.port());
+    }
+    let router = build_http_router(server, config.auth)?;
 
     if let Some(mtls) = config.mtls {
         let rustls_config = mtls.build_rustls_server_config()?;

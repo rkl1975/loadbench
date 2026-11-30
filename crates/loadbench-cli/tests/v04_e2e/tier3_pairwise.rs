@@ -149,7 +149,7 @@ phases:
   - name: "p1"
     executor: "constant-arrival-rate"
     rate: 8
-    duration: "1000ms"
+    duration: "1500ms"
 scenarios:
   - name: "s1"
     steps:
@@ -196,17 +196,20 @@ thresholds:
     // Scrape /metrics mid-run
     let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
     let mut scraped_body = String::new();
-    let mut cli_res = None;
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
+            biased;
             res = &mut cli_fut => {
-                cli_res = Some(res);
-                break;
+                panic!(
+                    "loadbench exited before /metrics scrape succeeded: code={:?} stdout={} stderr={}",
+                    res.code, res.stdout, res.stderr
+                );
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
         }
         if let Ok(Ok((200, _, body))) = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(250),
             try_send_raw_http_request(metrics_addr, "GET", "/metrics", &[], b""),
         )
         .await
@@ -217,11 +220,12 @@ thresholds:
             break;
         }
     }
+    assert!(
+        !scraped_body.is_empty(),
+        "timed out waiting to scrape /metrics before deadline"
+    );
 
-    let out = match cli_res {
-        Some(r) => r,
-        None => cli_fut.await,
-    };
+    let out = cli_fut.await;
     assert_eq!(
         out.code,
         Some(0),
@@ -369,7 +373,7 @@ phases:
   - name: "p1"
     executor: "constant-arrival-rate"
     rate: 6
-    duration: "1000ms"
+    duration: "1500ms"
 scenarios:
   - name: "s1"
     steps:
@@ -398,17 +402,20 @@ thresholds:
 
     let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
     let mut scraped = String::new();
-    let mut cli_res = None;
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
+            biased;
             res = &mut cli_fut => {
-                cli_res = Some(res);
-                break;
+                panic!(
+                    "loadbench exited before /metrics scrape succeeded: code={:?} stdout={} stderr={}",
+                    res.code, res.stdout, res.stderr
+                );
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
         }
         if let Ok(Ok((200, _, body))) = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(250),
             try_send_raw_http_request(metrics_addr, "GET", "/metrics", &[], b""),
         )
         .await
@@ -419,11 +426,12 @@ thresholds:
             break;
         }
     }
+    assert!(
+        !scraped.is_empty(),
+        "timed out waiting to scrape /metrics before deadline"
+    );
 
-    let out = match cli_res {
-        Some(r) => r,
-        None => cli_fut.await,
-    };
+    let out = cli_fut.await;
     assert_eq!(out.code, Some(0), "stderr={}", out.stderr);
     assert!(scraped.contains("llm_stream\""), "scraped={scraped}");
     assert!(scraped.contains("llm_stream:ttfe"), "scraped={scraped}");
@@ -470,7 +478,7 @@ phases:
   - name: "p1"
     executor: "constant-arrival-rate"
     rate: 6
-    duration: "1000ms"
+    duration: "1500ms"
 scenarios:
   - name: "s1"
     steps:
@@ -500,8 +508,10 @@ thresholds:
     let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
     let mut scraped = String::new();
     let mut cli_res = None;
-    for _ in 0..40 {
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < poll_deadline {
         tokio::select! {
+            biased;
             res = &mut cli_fut => {
                 cli_res = Some(res);
                 break;
@@ -509,7 +519,7 @@ thresholds:
             _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
         }
         if let Ok(Ok((200, _, body))) = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(250),
             try_send_raw_http_request(metrics_addr, "GET", "/metrics", &[], b""),
         )
         .await
@@ -1026,17 +1036,21 @@ scenarios:
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
 
-    let mut results = serde_json::Value::Null;
-    for _ in 0..40 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let results = loop {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let r = client
             .call_tool("get_results", serde_json::json!({ "run_id": run_id }))
             .unwrap();
         if r["status"] != "running" {
-            results = r;
-            break;
+            break r;
         }
-    }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for t3_10 MCP run: last={r}"
+        );
+    };
+    assert_eq!(results["status"], "completed", "results={results}");
     let res_text = results.to_string();
     assert!(
         !res_text.contains("mcp_api_key_secret_310"),

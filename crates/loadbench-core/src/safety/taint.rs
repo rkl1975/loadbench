@@ -17,6 +17,7 @@ pub const MIN_TAINT_LEN: usize = 6;
 
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
+    "proxy-authorization",
     "cookie",
     "set-cookie",
     "x-api-key",
@@ -370,8 +371,69 @@ impl Drop for EphemeralTaintGuard<'_> {
 
 fn scrub_text_with_variants(input: &str, global: &[String], ephemeral: &[String]) -> String {
     let mut out = apply_variants(input, global, ephemeral);
+    out = scrub_url_userinfo_in_text(&out);
     out = scrub_query_params_in_text(&out);
     out = scrub_inline_headers_in_text(&out);
+    out
+}
+
+fn is_url_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+/// Scrub URL authority userinfo (`scheme://user[:pass]@host`) in arbitrary text.
+fn scrub_url_userinfo_in_text(input: &str) -> String {
+    if !input.contains("://") || !input.contains('@') {
+        return input.to_string();
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"://") && i > 0 {
+            let mut scheme_start = i;
+            while scheme_start > 0 && is_url_scheme_char(bytes[scheme_start - 1]) {
+                scheme_start -= 1;
+            }
+            let valid_scheme = scheme_start < i
+                && bytes[scheme_start].is_ascii_alphabetic()
+                && (scheme_start == 0 || !is_url_scheme_char(bytes[scheme_start - 1]));
+
+            if valid_scheme {
+                let auth_start = i + 3;
+                let auth_end = input[auth_start..]
+                    .find(|c: char| {
+                        c == '/'
+                            || c == '\\'
+                            || c == '?'
+                            || c == '#'
+                            || c.is_whitespace()
+                            || c == '"'
+                            || c == '\''
+                            || c == ')'
+                            || c == '>'
+                            || c == '<'
+                    })
+                    .map_or(input.len(), |rel| auth_start + rel);
+
+                if let Some(at_rel) = input[auth_start..auth_end].rfind('@') {
+                    let at_abs = auth_start + at_rel;
+                    if at_abs > auth_start {
+                        out.push_str("://");
+                        out.push_str(REDACTED);
+                        i = at_abs;
+                        continue;
+                    }
+                }
+            }
+        }
+        let next_char_len = input[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&input[i..i + next_char_len]);
+        i += next_char_len;
+    }
+
     out
 }
 
@@ -850,6 +912,63 @@ mod tests {
         assert_eq!(
             redactor.scrub_str("hook_secret_tok_123 tok_val_987654"),
             "hook_secret_tok_123 tok_val_987654"
+        );
+    }
+
+    #[test]
+    fn proxy_authorization_is_sensitive_header_and_scrubbed() {
+        assert!(is_sensitive_header_name("proxy-authorization"));
+        assert!(is_sensitive_header_name("Proxy-Authorization"));
+
+        let redactor = Redactor::new();
+        let headers = vec![
+            (
+                "Proxy-Authorization".to_string(),
+                "Basic dXNlcjpwYXNz".to_string(),
+            ),
+            ("Host".to_string(), "proxy.internal".to_string()),
+        ];
+        assert_eq!(
+            redactor.scrub_headers(&headers),
+            vec![
+                ("Proxy-Authorization".to_string(), "[REDACTED]".to_string()),
+                ("Host".to_string(), "proxy.internal".to_string()),
+            ]
+        );
+
+        let mut hmap = HeaderMap::new();
+        hmap.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("Bearer proxytok"),
+        );
+        redactor.scrub_http_headers(&mut hmap);
+        assert_eq!(hmap.get("proxy-authorization").unwrap(), "[REDACTED]");
+
+        let inline = "GET / HTTP/1.1\nProxy-Authorization: Basic secret123\nHost: example.com";
+        assert_eq!(
+            redactor.scrub_str(inline),
+            "GET / HTTP/1.1\nProxy-Authorization: [REDACTED]\nHost: example.com"
+        );
+    }
+
+    #[test]
+    fn url_userinfo_is_scrubbed_while_paths_and_emails_are_preserved() {
+        let redactor = Redactor::new();
+        assert_eq!(
+            redactor.scrub_url("https://svc:pw@api.example.com/v1?api_key=abc&ok=1"),
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&ok=1"
+        );
+        assert_eq!(
+            redactor.scrub_url("https://tok_only@api.example.com:8443/v1"),
+            "https://[REDACTED]@api.example.com:8443/v1"
+        );
+        assert_eq!(
+            redactor.scrub_str("GET https://u:p@api.example.com/users/alice@example.com failed"),
+            "GET https://[REDACTED]@api.example.com/users/alice@example.com failed"
+        );
+        assert_eq!(
+            redactor.scrub_str("contact alice@example.com for access"),
+            "contact alice@example.com for access"
         );
     }
 }

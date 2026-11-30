@@ -398,7 +398,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             }
             Err(err) => {
                 eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-                ExitCode::from(3)
+                exit_code_for_runner_error(&err)
             }
         };
     }
@@ -409,7 +409,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let run_result = if use_tui {
         #[cfg(feature = "tui")]
         {
-            crate::tui::run_with_tui(Arc::clone(&runner), spec.target.clone())
+            crate::tui::run_with_tui(Arc::clone(&runner), redactor.scrub_url(&spec.target))
                 .await
                 .map(|summary| {
                     let service_latency = runner.service_latency_stats();

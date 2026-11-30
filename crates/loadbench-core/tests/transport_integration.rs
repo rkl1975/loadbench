@@ -511,3 +511,141 @@ async fn h2_alpn_and_pooled_connections_per_host_keying() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn ipv6_loopback_http_and_tls_preserve_bracketed_host_header_and_dial_successfully() {
+    use loadbench_core::safety::SsrfPolicy;
+    use loadbench_core::transport::execute_with_redirects;
+
+    // 1. Plain HTTP over [::1]:<port>
+    let http_listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let seen_host = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let seen_host_srv = Arc::clone(&seen_host);
+    let http_srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = http_listener.accept().await {
+            let host_out = Arc::clone(&seen_host_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tcp.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    for line in req.split("\r\n") {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("host")
+                        {
+                            *host_out.lock().await = Some(v.trim().to_string());
+                        }
+                    }
+                    if tcp
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nipv6-ok")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let pool = TransportPool::new(
+        TransportConfig::default(),
+        Arc::clone(&dns),
+        ShutdownController::new(),
+    )
+    .unwrap();
+    let policy = SsrfPolicy {
+        allow_loopback: Some(Vec::new()),
+        ..Default::default()
+    };
+
+    let req = TransportRequest {
+        method: Method::GET,
+        uri: format!("http://[::1]:{}/v6", http_addr.port())
+            .parse::<Uri>()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let resp = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.body, Bytes::from_static(b"ipv6-ok"));
+    assert_eq!(
+        seen_host.lock().await.as_deref(),
+        Some(format!("[::1]:{}", http_addr.port()).as_str())
+    );
+    http_srv.abort();
+
+    // 2. HTTPS/TLS over [::1]:<port> (verifies ServerName::try_from strips brackets for IPv6 SAN)
+    let pki = generate_test_pki("::1");
+    install_rustls_ring_provider();
+    let server_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(&pki.server_cert_pem)
+            .map(|c| c.unwrap())
+            .collect();
+    let server_key = PrivateKeyDer::from_pem_slice(&pki.server_key_pem).unwrap();
+    let mut tls_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(server_certs, server_key)
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let tls_listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = tls_listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tls.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nipv6-tls-ok")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let tls_pool = TransportPool::new(
+        TransportConfig {
+            tls: TlsOptions {
+                custom_ca_pem: Some(pki.ca_pem),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        dns,
+        ShutdownController::new(),
+    )
+    .unwrap();
+    let tls_req = TransportRequest {
+        method: Method::GET,
+        uri: format!("https://[::1]:{}/tls", tls_addr.port())
+            .parse::<Uri>()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let tls_resp = execute_with_redirects(&tls_pool, 0, 0, tls_req, None, &policy)
+        .await
+        .unwrap();
+    assert_eq!(tls_resp.status, StatusCode::OK);
+    assert_eq!(tls_resp.body, Bytes::from_static(b"ipv6-tls-ok"));
+    tls_srv.abort();
+}

@@ -1,0 +1,44 @@
+version: "1"
+kind: "http3"
+target: "https://quic.staging.example.com"
+
+timeouts:
+  connect: "5s"
+  tls: "5s"
+  request: "15s"
+  graceful_stop: "5s"
+
+safety:
+  allow_hosts:
+    - "quic.staging.example.com"
+  max_rps: 100
+  max_in_flight: 64
+
+phases:
+  - name: "h3_steady"
+    executor: "constant-arrival-rate"
+    rate: 50
+    duration: "30s"
+    max_in_flight: 64
+
+scenarios:
+  - name: "h3_health_and_post"
+    steps:
+      - name: "health"
+        get: "/healthz"
+        checks:
+          - status: 200
+      - name: "publish_event"
+        post: "/api/v1/events"
+        headers:
+          Content-Type: "application/json"
+        json:
+          id: "{{uuid()}}"
+          source: "http3-quic"
+        checks:
+          - status: 201
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 200ms"
+  - "http_req_failed < 0.01"
+  - "dropped_iterations == 0"

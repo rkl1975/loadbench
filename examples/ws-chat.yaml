@@ -1,0 +1,35 @@
+version: "1"
+kind: "ws"
+target: "wss://ws.staging.example.com"
+
+safety:
+  allow_hosts:
+    - "ws.staging.example.com"
+  max_in_flight: 50
+
+phases:
+  - name: "steady_ws"
+    executor: "constant-vus"
+    vus: 10
+    duration: "30s"
+
+scenarios:
+  - name: "ws_chat_echo"
+    steps:
+      - name: "send_chat_frame"
+        ws:
+          path: "/v1/chat"
+          headers:
+            x-client-id: "vu-{{uuid()}}"
+          send_text: "{\"type\":\"ping\",\"id\":\"{{uuid()}}\"}"
+          frames: 5
+          ping_interval: "10s"
+          send_interval: "100ms"
+        think_time: "50ms"
+        checks:
+          - jsonpath: "$.type"
+            min_len: 1
+
+thresholds:
+  - "http_req_duration{quantile:p95} < 200ms"
+  - "http_req_failed < 0.01"

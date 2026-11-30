@@ -22,8 +22,8 @@
   - Uses closed-form analytical inverse-CDF offsets anchored to a single `tokio::time::Instant` deadline (zero drift from accumulated `sleep()` errors).
   - Automatically recommends sharded pacers above `5,000` iter/sec and tracks open-loop VU slots (`VuSlotPool`) cleanly without unbounded task spawning (`dropped_iterations` counted explicitly).
 - **Coordinated Omission Separation:** Records both upstream **service latency** (`http_req_service_duration`) and **CO-corrected iteration latency** (`iteration_co_duration`, measuring from scheduled `t_arrival` across multi-step scenarios while excluding `think_time` from service duration).
-- **Lazy Sharded Metrics ([`metrics/histogram.rs`](../crates/loadbench-core/src/metrics/histogram.rs)):**
-  - Workers record microsecond samples into wait-free thread/task-local `Histogram<u32>` shards and flush deltas across a bounded channel to a `Histogram<u64>` aggregator (preventing integer overflow past `u32::MAX` samples and clamping out-of-range spikes via `overflow_count` in `metrics/histogram.rs`, exposed as `histogram_overflow_count` in `RunReport`—currently populated as `0` in `commands/run.rs`—and `histogram_overflow_total` in `TelemetrySnapshot`).
+- **Lazy Sharded Metrics ([`metrics/histogram.rs`](../crates/loadbench-core/src/metrics/histogram.rs) & [`metrics/mod.rs`](../crates/loadbench-core/src/metrics/mod.rs)):**
+  - Workers record microsecond samples into wait-free thread/task-local `Histogram<u32>` shards and flush deltas across a bounded channel to a `Histogram<u64>` aggregator (preventing integer overflow past `u32::MAX` samples and clamping out-of-range spikes via `overflow_count` in `metrics/histogram.rs`, exposed as `histogram_overflow_count` in `RunReport` and `histogram_overflow_total` in `TelemetrySnapshot`), while `protocol_series_multiplier` accounts for protocol sub-series (`2x` WS/HTTP3, `3x` SSE) in pre-flight cardinality checks.
 
 ---
 
@@ -32,7 +32,7 @@
 All builds must keep zero external C/C++ cryptographic/compression libraries so cross-compiled static Linux `musl` binaries work everywhere:
 
 - **TLS / Crypto:** Always pin `rustls` to `ring` (`default-features = false`, `features = ["ring", ...]` or `tls-ring`).
-- **Banned crates:** `openssl-sys`, `aws-lc-sys`, `reqwest`, `memmap2`, `serde_yaml`, `curl-sys`, `onig_sys`, `libz-sys`.
+- **Banned crates:** `openssl-sys`, `aws-lc-sys`, `reqwest`, `memmap2`, `serde_yaml`, `curl-sys`, `onig_sys`, `libz-sys`, and `libsqlite3-sys` (`RunHistoryStore` uses pure-Rust atomic `history-index.json` + per-run `RunReport` JSON persistence specifically to avoid SQLite C dependencies and preserve static `musl` portability; see [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md)).
 - **Keep specs out of Git:** Any `*spec*.md` file is gitignored (`git ls-files '*spec*.md'` must remain empty).
 
 ---
@@ -63,7 +63,7 @@ Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/ben
 
 ### Architecture Decision Records
 
-Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0009`). Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
+Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0010`). Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
 
 ### Release Process ([`.github/workflows/stage.yml`](../.github/workflows/stage.yml) & [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 

@@ -2,7 +2,7 @@
 
 Beyond core **HTTP/1.1 & HTTP/2**, `loadbench` provides zero-C-dependency **HTTP/3 (QUIC)**, **Dynamic gRPC**, **WebSockets**, **General SSE**, and **sandboxed `rhai` scripting**. Every protocol connector routes all DNS resolution, IP canonicalization, CIDR filtering, and `max_rps` throttling through `loadbench-core`'s immutable safety pipeline.
 
-> **v0.3.0 Scope Note:** In `v0.3.0`, HTTP/3 (`--features http3`), Dynamic gRPC / WebSockets / SSE (`--features protocols`), and `rhai` scripting (`--features scripting`) are implemented as **Rust library APIs in `loadbench-core`**. Declarative `loadbench.yaml` v1 specs and `loadbench run` currently support `kind: "http"` only (no `rhai` hook keys in v1 YAML yet).
+> **v0.4.0 Declarative Wiring:** All protocols (`kind: "http" | "grpc" | "ws" | "sse" | "http3"`) and sandboxed Rhai `hooks:` (`before_request` / `after_response`) are wired directly into `loadbench.yaml`, `ScenarioRunner`, `loadbench validate`, `loadbench run` (including `--dry-run`, `--smoke`, `--tls-ca`), `loadbench schedule`, and `loadbench coordinator --spec`. Each capability remains feature-gated (`protocols`, `http3`, `telemetry`, `scripting`) so slim default builds reject disabled features with exit code `3` (`ConfigError::UnsupportedFeature`). See [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md) and [`examples/`](../examples/).
 
 ---
 
@@ -21,11 +21,12 @@ The default engine builds explicit HTTP/1.1 and HTTP/2 client pools over `hyper`
 
 Implemented in [`crates/loadbench-core/src/protocols/h3.rs`](../crates/loadbench-core/src/protocols/h3.rs) using pure-Rust `quinn` (`runtime-tokio` + `rustls-ring`), `h3`, and `h3-quinn`:
 
-- **SSRF-pinned UDP dial:** Resolves DNS via `DnsResolver`, canonicalizes the target IP against `SsrfPolicy` and `EffectivePolicy.allow_hosts`, and enforces `MaxRpsLimiter` (`governor`) + concurrency semaphores before binding UDP sockets.
+- **SSRF-pinned UDP dial & pooled `H3Client`:** `H3Client::new` pools lazy IPv4 (`0.0.0.0:0`) and IPv6 (`[::]:0`) `quinn::Endpoint`s per client instance and routes dials through `ProtocolConnector::with_ssrf_policy` (`EffectivePolicy` + canonical SSRF IP validation) while `ScenarioRunner`'s `MaxRpsLimiter` remains the single RPS gate.
+- **Declarative YAML (`kind: "http3"`):** Uses standard HTTP step fields (`get`/`post`/`put`/`patch`/`delete`/`head`, `headers`, `json`, `body`, `extract`, `checks` with `status`/`jsonpath`, `hooks`) with `https://` targets (see [`examples/http3-quic.yaml`](../examples/http3-quic.yaml)). Supports `--dry-run` (no UDP socket bound) and `--smoke` (captures negotiated ALPN and `Alt-Svc`).
 - **ALPN & `Alt-Svc` support:**
   - Verifies ALPN negotiation (`h3`).
   - `parse_alt_svc` / `parse_alt_svc_headers` / `supports_h3_alt_svc` parse `Alt-Svc` headers (`h3=":443"; ma=86400`, `h3-29=...`).
-- **Split QUIC Timing Breakdown:** `H3TimingRecorder` records **QUIC/TLS handshake latency** separately from **H3 stream request latency** into `Histogram<u32>` shards and merges them into `Histogram<u64>` run aggregates (`H3RunSummary`).
+- **Split QUIC Timing Breakdown:** `H3TimingRecorder` records **QUIC/TLS handshake latency** (`<step>:quic_handshake` telemetry series, `2x` `protocol_series_multiplier`) separately from **H3 stream request latency** (`<step>`) into `Histogram<u32>` shards and `Histogram<u64>` run aggregates (`service_hist`, `co_hist`, `H3RunSummary`).
 - **RAII Connection Hygiene:** `H3ConnectionGuard` ensures bounded graceful shutdown and UDP endpoint cleanup even on cancelled futures or early errors.
 
 ---
@@ -34,13 +35,14 @@ Implemented in [`crates/loadbench-core/src/protocols/h3.rs`](../crates/loadbench
 
 Implemented in [`crates/loadbench-core/src/protocols/grpc.rs`](../crates/loadbench-core/src/protocols/grpc.rs) with **zero `protoc` binary required** at build time or runtime:
 
+- **Declarative YAML (`kind: "grpc"`):** Configure top-level `grpc:` (`proto_files`, `include_paths`, `descriptor_set`, `reflection: true|false`) and per-step `grpc: { method, metadata, json, calls_per_connection }` with `checks:` supporting `grpc_status` (`0..=16`) and `jsonpath` (see [`examples/grpc-echo.yaml`](../examples/grpc-echo.yaml)). Supports `--dry-run` (compiles local `.proto`/`.binpb` and verifies methods without dialing) and `--smoke` (prints redacted gRPC JSON response).
 - **Schema sources:**
-  1. **Local `.proto` files / source strings:** Compiled on the fly via pure-Rust `protox` into `prost-reflect::DescriptorPool`.
-  2. **FileDescriptorSet bytes:** Loaded directly via `load_descriptor_pool_from_bytes`.
+  1. **Local `.proto` files / source strings:** Compiled on the fly via pure-Rust `protox` into `prost-reflect::DescriptorPool` (using `cap_std`-backed `CapStdFileResolver` in MCP mode and `ProtoBundle` streaming in cluster mode).
+  2. **FileDescriptorSet bytes:** Loaded directly via `load_descriptor_pool_from_bytes` or `load_descriptor_pool_from_cap_handles`.
   3. **gRPC Server Reflection (`v1` with `v1alpha` fallback):** Discovers remote services and message descriptors dynamically via `tonic-reflection`.
-- **Dynamic serialization:** `DynamicCodec` encodes JSON payloads into `prost_reflect::DynamicMessage` protobuf frames and decodes protobuf responses back into JSON.
-- **Call patterns:** Unary, server-streaming, client-streaming, and bidirectional streaming (`GrpcConfig`, `DynamicGrpcClient`, `GrpcRunSummary`).
-- **Security:** `tonic` channels connect exclusively through `ProtocolConnector::dial_pinned` (`safety::ssrf` + `EffectivePolicy`).
+- **Dynamic serialization & status mapping:** `DynamicCodec` encodes JSON payloads into `prost_reflect::DynamicMessage` protobuf frames and decodes protobuf responses back into JSON. `ScenarioRunner` calls `DynamicGrpcClient::unary_json_outcome`, preserving non-OK gRPC statuses for `grpc_status` checks and mapping them via `grpc_code_to_status_class` (`0 -> 2xx`, `3|5|6|7|9|11|16 -> 4xx`, others -> `5xx`).
+- **Call patterns:** Unary declarative steps in `ScenarioRunner`, plus unary, server-streaming, client-streaming, and bidirectional streaming in `loadbench-core` (`GrpcConfig`, `DynamicGrpcClient`, `GrpcRunSummary`).
+- **Security:** `tonic` channels connect exclusively through `ProtocolConnector::with_ssrf_policy` / `dial_pinned` (`safety::ssrf` + `EffectivePolicy`), with `ScenarioRunner`'s `MaxRpsLimiter` as the sole RPS gate.
 
 ---
 
@@ -48,9 +50,10 @@ Implemented in [`crates/loadbench-core/src/protocols/grpc.rs`](../crates/loadben
 
 Implemented in [`crates/loadbench-core/src/protocols/ws.rs`](../crates/loadbench-core/src/protocols/ws.rs) via `tokio-tungstenite` (`rustls-tls-webpki-roots` / `ring`):
 
-- **Capabilities:** Connection scaling across VUs, configurable `ping`/`pong` keepalive intervals, text/binary frame exchange, and per-frame Round-Trip Time (RTT) recording.
-- **Metrics:** Records WebSocket handshake duration and per-message frame RTT into `Histogram<u32>` shards and `Histogram<u64>` run aggregates (`WsRunSummary`).
-- **SSRF enforcement:** `ws://` and `wss://` dials resolve and validate target IPs through `ProtocolConnector` before upgrading HTTP.
+- **Declarative YAML (`kind: "ws"`):** Use `ws://` or `wss://` `target` and per-step `ws: { path, headers, send_text | send_binary_base64, frames, ping_interval, send_interval }` with `jsonpath` checks against the last received JSON frame (see [`examples/ws-chat.yaml`](../examples/ws-chat.yaml)).
+- **Capabilities:** Connection scaling across VUs, configurable `ping`/`pong` keepalive intervals, text/binary frame exchange, and per-frame Round-Trip Time (RTT) recording (`--dry-run` validates templates; `--smoke` captures frame summary).
+- **Metrics:** Records WebSocket frame RTT (`<step>`) into `service_hist` / `co_hist` and Ping/Pong RTT (`<step>:ping`, `2x` `protocol_series_multiplier`) into `HistogramAggregator` (`WsRunSummary`).
+- **SSRF enforcement:** `ws://` and `wss://` dials resolve and validate target IPs through `ProtocolConnector::with_ssrf_policy` before upgrading HTTP.
 
 ---
 
@@ -58,9 +61,10 @@ Implemented in [`crates/loadbench-core/src/protocols/ws.rs`](../crates/loadbench
 
 Implemented in [`crates/loadbench-core/src/protocols/sse.rs`](../crates/loadbench-core/src/protocols/sse.rs) as a zero-copy SSE framer directly over `hyper`:
 
+- **Declarative YAML (`kind: "sse"`):** Configure per-step `sse: { method: "GET" | "POST", path, headers, json | body, max_events, collect_events }` and `checks:` supporting `status`, `min_events`, `max_events`, and `jsonpath` (see [`examples/sse-events.yaml`](../examples/sse-events.yaml)).
 - Sends `Accept-Encoding: identity` so intermediates do not buffer or chunk-compress event streams.
 - Timestamps events **at `poll_frame()` arrival** (avoiding post-stream aggregation distortion).
-- Captures **TTFE (Time To First Event)**, **inter-event latency**, **event throughput (events/sec)**, and **stream completion counts** (`SseStreamSummary`, `SseFramer`).
+- Captures total stream duration (`<step>`), **TTFE (Time To First Event)** (`<step>:ttfe`), **inter-event latency** (`<step>:inter_event`, `3x` `protocol_series_multiplier`), **event throughput (events/sec)**, and **stream completion counts** (`SseStreamSummary`, `SseFramer`; `--smoke` prints event count + TTFE).
 
 ---
 
@@ -68,14 +72,15 @@ Implemented in [`crates/loadbench-core/src/protocols/sse.rs`](../crates/loadbenc
 
 Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/loadbench-core/src/scripting/rhai_hook.rs) using pure-Rust `rhai` (`sync` feature only):
 
+- **Declarative YAML (`hooks:`):** Configure `hooks:` at top level and/or per step (step overrides spec) using inline string shorthand, `{ script: "..." }`, or `{ path: "./script.rhai" }`, with optional `max_operations` (`1..=10_000`, also bounded by `OperatorPolicy.max_hook_operations`; see [`examples/telemetry-and-hooks.yaml`](../examples/telemetry-and-hooks.yaml)). `loadbench validate` compiles hooks and verifies static `jump_to` target step names via `validate_spec_rhai_hooks`.
 - **Deterministic Thread-Local Engine:** One pre-configured `rhai::Engine` per runtime thread with compiled AST hooks.
 - **Strict Sandbox:**
   - **Zero filesystem access** (`std::fs` / file modules disabled).
   - **Zero network access** and zero `eval` module.
-  - **Execution & structural limits (`RhaiHookConfig` defaults):** `set_max_operations` (`10_000` ops) terminates runaway infinite loops immediately without starving Tokio worker threads, alongside `max_call_levels: 16`, `max_expr_depth: 32`, `max_function_expr_depth: 32`, `max_string_size: 65_536` (`64 KiB`), `max_array_size: 1024`, and `max_map_size: 1024` (with `print`/`debug` silenced).
+  - **Execution & structural limits (`RhaiHookConfig` defaults):** `set_max_operations` (`10_000` ops default, clamped `1..=10_000` with `OperatorPolicy.max_hook_operations`) terminates runaway infinite loops immediately without starving Tokio worker threads, alongside `max_call_levels: 16`, `max_expr_depth: 32`, `max_function_expr_depth: 32`, `max_string_size: 65_536` (`64 KiB`), `max_array_size: 1024`, and `max_map_size: 1024` (with `print`/`debug` silenced). `MAX_STEP_JUMPS_PER_ITERATION = 64` guards against infinite `jump_to` loops.
 - **Built-In Request/Response Helpers:**
-  - `before_request`: Read/mutate `method`, `path`, `headers`, `body`, and `vars`, and compute pure-Rust `ring` digests/signatures (`hmac_sha256_hex`, `hmac_sha256_base64`, `sha256_hex`, `base64_encode`).
-  - `after_response`: Inspect `status`/`body`/`headers`/`vars` and return dynamic `BranchAction` decisions via `skip()`, `jump_to(step)`, `abort(reason)`, or string/map directives.
-- **MCP Mode Safety:** `rhai` hooks are **disabled by default** when running via `loadbench mcp` unless explicitly enabled with `--allow-rhai` (which lifts the MCP sandbox preflight check for forward-looking hook keys `rhai`, `hooks`, `before_request`, `after_response`; v1 YAML specs still restrict `kind` to `"http"`).
+  - `before_request`: Read/mutate `method`, `path`, `headers` (case-insensitive `header`/`set_header`/`remove_header`), `body`, and `vars`, and compute pure-Rust `ring` digests/timestamps (`hmac_sha256_hex`, `hmac_sha256_base64`, `sha256_hex`, `base64_encode`, `unix_timestamp_ms`).
+  - `after_response`: Inspect `status`/`body`/`headers` (case-insensitive `header`)/`vars` and return dynamic `BranchAction` decisions via `skip()`, `jump_to(step)`, `abort(reason)`, or string/map directives.
+- **MCP Mode Safety:** `rhai` hooks are **disabled by default** when running via `loadbench mcp` (`ScenarioRunner::with_allow_scripting(false)`) unless explicitly enabled with `--allow-rhai` (which lifts the `RHAI_FORBIDDEN_KEYS` check and jails `hooks.before_request.path` / `hooks.after_response.path` via context-scoped `WorkspaceJail` inside `--workspace-root`).
 
-> See [`crates/loadbench-core/tests/`](../crates/loadbench-core/tests/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete end-to-end Rust test examples of each protocol.
+> See [`examples/`](../examples/) and [`crates/loadbench-core/tests/`](../crates/loadbench-core/tests/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete example specs and end-to-end Rust tests of each protocol.

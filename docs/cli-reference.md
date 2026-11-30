@@ -4,7 +4,7 @@
 Usage: loadbench <COMMAND>
 ```
 
-Every subcommand below is verified against `loadbench --help` (`v0.3.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
+Every subcommand below is verified against `loadbench --help` (`v0.4.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
 
 ---
 
@@ -52,6 +52,8 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--diff-format <FMT>` | `markdown` | Baseline diff output format (`markdown`, `json`, `junit`) |
 | `--tui` | `false` | Enable live `ratatui` TUI (automatically enabled on interactive TTYs when built with `tui`; auto-disabled if stdout/stderr is non-TTY) |
 | `--no-tui` | `false` | Explicitly disable live TUI even on a TTY |
+| `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
+| `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
 
 ---
 
@@ -76,6 +78,8 @@ Usage: loadbench schedule [OPTIONS] [SPEC]
 | `--allow-private-cidrs` | `false` | Allow private RFC1918 / ULA / CGNAT CIDRs |
 | `--allow-hosts <HOSTS>` | none | Override allowed target hosts (comma-separated) |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
+| `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
+| `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
 
 ---
 
@@ -89,6 +93,7 @@ Usage: loadbench validate [OPTIONS] [SPEC]
 
 - `[SPEC]` defaults to `loadbench.yaml`.
 - `--allow-unresolved-env` permits `${ENV_VAR}` placeholders to remain unset during offline CI schema checks.
+- Also checks Cargo feature availability (`check_spec_features` / `check_value_features` for `protocols`, `http3`, `telemetry`, and `scripting`) and validates Rhai hooks (`validate_spec_rhai_hooks`: `.rhai` path readability/size, AST compilation, and `jump_to` target step names), exiting `3` on disabled features or invalid hooks.
 
 ---
 
@@ -179,6 +184,8 @@ Usage: loadbench mcp [OPTIONS]
 | `--allow-rhai` | `false` | Explicit opt-in to allow `rhai` scripting hooks in MCP specs |
 | `--allow-object-store` | `false` | Explicit opt-in to allow remote `object_store` URIs in MCP specs |
 
+> **Note:** In MCP mode, `telemetry.metrics_server` is disabled (`allow_metrics_server: false`), telemetry collector URLs are governed by `--policy` / operator CIDRs (never `spec.safety.allow_hosts`), and `grpc.proto_files`, `grpc.descriptor_set`, `grpc.include_paths`, plus context-scoped `hooks.*.path` (when `--allow-rhai` is enabled) are jailed via `cap-std`.
+
 ---
 
 ## `loadbench certs`, `coordinator`, and `worker` (`--features cluster`)
@@ -204,6 +211,15 @@ Usage: loadbench coordinator [OPTIONS]
 - `--on-worker-drop <MODE>` (`abort`, `continue`, or `rebalance`; default `abort`)
 - `--max-bundle-bytes <N>` (default `52428800` / 50 MB)
 - `--run-id <ID>`, `--allow-insecure-http` (dev only)
+- `--spec <PATH>` — Optional `loadbench.yaml` specification to orchestrate across workers (enforces worker `CompiledFeatures` parity, distributes `ProtoBundle`, exports coordinator telemetry)
+- `--policy <PATH>` — Optional read-only operator safety policy YAML path
+- `--allow-hosts <ALLOW_HOSTS>` — Override allowed target/telemetry hosts (comma-separated)
+- `--allow-loopback` — Allow loopback targets/collectors (`127.0.0.0/8`, `::1`)
+- `--allow-private-cidrs` — Allow private RFC1918 / ULA / CGNAT CIDRs
+- `--allow-non-loopback-metrics` — Allow `telemetry.metrics_server.bind` on non-loopback addresses
+- `--min-workers <N>` (default `1`) — Minimum number of workers required before starting `--spec` pre-flight and dispatch
+- `--connections <N>` — Total gRPC/WS connections to shard across workers
+- `--tls-ca <PATH>` — Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
 
 ### `loadbench worker`
 
@@ -212,7 +228,7 @@ Usage: loadbench worker [OPTIONS] --connect <URL>
 ```
 
 - `--connect <URL>` (required), `--ca <CA>`, `--cert <CERT>`, `--key <KEY>`, `--token <TOKEN>` (supports `ca256:<sha256>:<secret>`), `--ca-pin <SHA256>`, `--worker-id <ID>`, `--allow-insecure-http`
-- `--policy`, `--max-rps`, `--max-in-flight`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`
+- `--policy`, `--max-rps`, `--max-in-flight`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--tls-ca <PATH>`
 
 ---
 
@@ -236,4 +252,4 @@ Usage: loadbench ui [OPTIONS]
 | `LOADBENCH_UI_TOKEN` | `loadbench ui` | Bearer auth secret when `--bearer-token` is omitted |
 | `RUST_TEST_THREADS` | `cargo test` | Set to `1` locally to eliminate CPU contention on microsecond timer tests |
 
-**Exit Codes (`0–4`):** `0` Pass, `1` Threshold/Regression fail, `2` `abort_on` or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error, `4` Internal/Cluster error.
+**Exit Codes (`0–4`):** `0` Pass, `1` Threshold/Regression fail, `2` `abort_on` or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `protocols`/`http3`/`telemetry`/`scripting`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, and cluster feature-parity mismatches), `4` Internal/Cluster error.

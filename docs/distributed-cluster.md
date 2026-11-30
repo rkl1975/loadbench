@@ -49,14 +49,18 @@ Output includes PEM files (`ca.crt`, `ca.key`, `coordinator.crt`, `coordinator.k
 ## 2. Running Coordinator & Workers Locally
 
 ```bash
-# Terminal 1: Start Coordinator
+# Terminal 1: Start Coordinator with declarative spec orchestration
 loadbench coordinator \
   --listen 0.0.0.0:50051 \
   --ca ./certs/ca.crt \
   --cert ./certs/coordinator.crt \
   --key ./certs/coordinator.key \
   --token "cluster-secret" \
-  --on-worker-drop rebalance
+  --on-worker-drop rebalance \
+  --min-workers 2 \
+  --connections 32 \
+  --policy ./examples/operator-policy.yaml \
+  --spec ./examples/grpc-echo.yaml
 
 # Terminal 2 & 3: Join Workers
 loadbench worker \
@@ -69,30 +73,33 @@ loadbench worker \
   --worker-id worker-1
 ```
 
-> **v0.3.0 Scope Note:** `loadbench coordinator` and `loadbench worker` CLI subcommands start the mTLS gRPC coordinator server and worker session. Spec-driven `setup`/`auth`/feeder lifecycle orchestration (`CoordinatorLifecycleOrchestrator`, `broadcast_start_run_scheduled`, `UniqueBatchLeaser`) is implemented in the `loadbench-cluster` Rust crate API (`crates/loadbench-cluster/src/coordinator.rs`, `data_sync.rs`, `grpc.rs`).
+> **Declarative `--spec` Orchestration (`v0.4.0`):** Passing `--spec <PATH>` (alongside `--policy`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-non-loopback-metrics`, `--min-workers`, `--connections`, and `--tls-ca` on coordinator/workers) drives `CoordinatorLifecycleOrchestrator` directly from the CLI across all `SpecKind`s (`http`, `grpc`, `ws`, `sse`, `http3`), `hooks`, and `telemetry`.
 
 ---
 
-## 3. Protocol & Pacing Guarantees
+## 3. Protocol, Feature-Parity & Pacing Guarantees
 
+- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol or scripting capability fail fast (exit `3`) rather than mis-executing work.
 - **3x Heartbeat Dead-Man Lease:** Default `--heartbeat-interval` is `5s` (`15s` lease). Workers automatically abort and clean up if coordinator heartbeats expire, preventing orphaned traffic floods during network splits.
 - **RTT-Compensated Synchronized Start:** Before traffic begins, the coordinator runs 3 RTT probes per worker and sets $T_{\text{lead}} = \max(500\text{ ms}, \text{max\_rtt}/2 + 100\text{ ms})$ using saturating subtraction so all workers fire at the same wall-clock boundary.
-- **Work Sharding & Rebalancing (`--on-worker-drop`):**
-  - Splits `rate`, `vus`, `max_in_flight`, and `safety.max_rps` evenly across $W$ active workers ($N/W$ with remainder distributed across the lowest indices).
+- **Work & Connection Sharding & Rebalancing (`--on-worker-drop`, `--connections`):**
+  - Splits `rate`, `vus`, `max_in_flight`, `safety.max_rps`, and `--connections` (`ClusterWorkload.connections` for gRPC/WS pools) evenly across $W$ active workers ($N/W$ with remainder distributed across the lowest indices).
   - Supports `--on-worker-drop` policies: `abort` (default), `continue`, or `rebalance` (dynamically resharding across surviving workers and pushing updated `ScaleRate` control RPCs).
-- **Lossless `hdrhistogram` Merging ([`merge.rs`](../crates/loadbench-cluster/src/merge.rs)):**
-  - Workers serialize per-interval `Histogram<u32>` shards using `V2DeflateSerializer` tagged with `(worker_id, bucket_seq)`.
-  - Coordinator deduplicates retried deltas by `(worker_id, bucket_seq)` and merges losslessly into a `Histogram<u64>` run aggregate.
+- **Lossless `hdrhistogram` & Series Delta Merging ([`merge.rs`](../crates/loadbench-cluster/src/merge.rs)):**
+  - Workers serialize per-interval `Histogram<u32>` shards and protocol sub-series (`SeriesMetricsDelta` in `MetricsDeltaMsg.series_deltas`) using `V2DeflateSerializer` tagged with `(worker_id, bucket_seq)`.
+  - Coordinator deduplicates retried deltas by `(worker_id, bucket_seq)` and merges losslessly into a `Histogram<u64>` run aggregate and coordinator `HistogramAggregator` without double-counting `run_total`.
   - Unacknowledged deltas sit in `BoundedDeltaBuffer` so worker memory stays strictly capped under coordinator backpressure.
 - **Global & Partition `abort_on`:** Coordinator evaluates `abort_on` across merged cluster deltas; partitioned workers retain `WorkerLocalAbortFallback` so sustained `5xx` floods still trip safely.
+- **Coordinator Telemetry Export (`CompiledCoordinatorTelemetry`):** When `spec.telemetry` is set on a `--spec` run, the coordinator exports aggregated cluster metrics via `RemoteWriteExporter`, `OtlpExporter`, and `MetricsServer::bind_with_auth` using `ssrf_policy_for_telemetry(&operator_policy)`, `MissedTickBehavior::Skip`, and graceful-stop final flush (`--allow-non-loopback-metrics` required for non-loopback `/metrics` binds).
 
 ---
 
-## 4. Data Sync, `SecretSet` & Object-Store Range Feeders
+## 4. Data Sync, `ProtoBundle`, `SecretSet` & Object-Store Range Feeders
 
-### Coordinator Lifecycle & Chunked Bundles ([`data_sync.rs`](../crates/loadbench-cluster/src/data_sync.rs))
+### Coordinator Lifecycle, `ProtoBundle` & Chunked Bundles ([`data_sync.rs`](../crates/loadbench-cluster/src/data_sync.rs))
 
-- `setup`, `teardown`, and `auth.refresh_interval` execute **once** on the coordinator (not multiplied $W$ times across workers).
+- `setup`, `teardown`, and `auth.refresh_interval` execute **once** on the coordinator (not multiplied $W$ times across workers). `prepare_worker_spec` strips `setup`, `teardown`, `auth`, and `telemetry` before dispatching specs to workers (never exposing collector credentials to workers) and inlines `hooks.*.path` into `RhaiScriptSource::script`.
+- For `kind: grpc`, the coordinator compiles/resolves the `DescriptorPool` once and ships a `ProtoBundle` to workers—inline (`<= 1 MiB`) in `StartRunCommand.proto_bundle` or streamed via `StreamProtoBundle` (`<= 50 MiB`, SHA-256-verified)—so workers need zero local `.proto` files.
 - Extracted auth tokens & secrets propagate via `SecretSet` into worker `arc-swap` taint sets (`Redactor` + `SharedVars`).
 - Local feeder files $\le 50\text{ MB}$ (`--max-bundle-bytes`) stream to workers in $\le 1\text{ MB}$ SHA-256-verified gRPC chunks. Files $> 50\text{ MB}$ without shared/object storage fail fast with exit `3`.
 - **`per_vu` & `unique` Modes:** Coordinator assigns disjoint `global_vu_offset` ranges for `per_vu` feeders and runs `UniqueBatchLeaser` (with crashed-lease quarantine) for zero duplicate row consumption.

@@ -18,7 +18,7 @@ Install a specific version or custom directory:
 
 ```bash
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | \
-  bash -s -- --version v0.3.0 --install-dir "$HOME/.local/bin"
+  bash -s -- --version latest --install-dir "$HOME/.local/bin"
 ```
 
 ### Homebrew (Private Tap)
@@ -56,10 +56,10 @@ cargo build --release -p loadbench-cli --all-features
 | `mcp` | Sandboxed Model Context Protocol server (`rmcp` + `axum` + `cap-std`) | `mcp` |
 | `cluster` | Distributed coordinator/worker (`tonic` mTLS, lossless `hdrhistogram` merging) | `certs`, `coordinator`, `worker` |
 | `object-store` | SSRF-pinned HTTP Range GET feeders & `.idx` hot-row cache | `index` |
-| `protocols` | Dynamic gRPC (`protox`/`prost-reflect`), WebSockets, General SSE | *(via `protocols` API)* |
-| `http3` | HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`) | *(via `protocols::h3` API)* |
-| `telemetry` | Prometheus `/metrics` & Remote Write, OTLP/HTTP protobuf | *(via `telemetry` API)* |
-| `scripting` | Sandboxed `rhai` (`sync`) `before_request` / `after_response` hooks | *(via `scripting` API)* |
+| `protocols` | Dynamic gRPC (`protox`/`prost-reflect`), WebSockets, General SSE | `kind: grpc \| ws \| sse` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
+| `http3` | HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`) | `kind: http3` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
+| `telemetry` | Prometheus `/metrics` & Remote Write, OTLP/HTTP protobuf | `telemetry:` block in `loadbench.yaml` (`run`, `schedule`, `coordinator --spec`, `--allow-non-loopback-metrics`) |
+| `scripting` | Sandboxed `rhai` (`sync`) `before_request` / `after_response` hooks | `hooks:` block in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
 | `tui` | Live `ratatui` terminal UI (`--tui`, auto-disabled on non-TTY) | `run --tui` |
 | `dashboard` | Embedded `axum` + `rust-embed` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |
 
@@ -147,7 +147,7 @@ loadbench diff \
 | `0` | Pass — run completed and all thresholds / baseline diffs passed |
 | `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
 | `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
-| `3` | Configuration / Input / Policy error — invalid YAML, JSON Schema violation, missing `${ENV}`, invalid `--policy`, SSRF/policy rejection, or invalid CLI arguments |
+| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`), invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
 | `4` | Runtime / Cluster error — internal execution or distributed transport failure |
 
 ---

@@ -21,6 +21,7 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "set-cookie",
     "x-api-key",
     "x-auth-token",
+    "x-otlp-key",
 ];
 
 const SENSITIVE_QUERY_PARAMS: &[&str] = &["key", "api_key", "token", "sig"];
@@ -186,6 +187,30 @@ impl Redactor {
         guard.insert(value)
     }
 
+    /// Add a header secret value (`>= 6` chars) to the global taint set, also registering
+    /// any stripped `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
+    pub fn add_header_secret(&self, value: &str) -> bool {
+        let trimmed = value.trim();
+        let mut added = self.add_global_secret(trimmed);
+        if trimmed != value {
+            added |= self.add_global_secret(value);
+        }
+        for scheme in ["bearer", "basic"] {
+            if let Some(head) = trimmed.get(..scheme.len())
+                && head.eq_ignore_ascii_case(scheme)
+            {
+                let rest = &trimmed[scheme.len()..];
+                if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    let token = rest.trim();
+                    if !token.is_empty() {
+                        added |= self.add_global_secret(token);
+                    }
+                }
+            }
+        }
+        added
+    }
+
     /// Returns `true` if `raw` is currently in the global taint set.
     pub fn is_globally_tainted(&self, raw: &str) -> bool {
         let guard = self.global.read().expect("redactor lock poisoned");
@@ -217,7 +242,7 @@ impl Redactor {
     /// Scrub a list of `(name, value)` HTTP headers.
     ///
     /// Sensitive header names (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`,
-    /// `X-Auth-Token`, case-insensitive) have their entire value replaced with `[REDACTED]`.
+    /// `X-Auth-Token`, `X-OTLP-Key`, case-insensitive) have their entire value replaced with `[REDACTED]`.
     /// All other header values are scrubbed for tainted substrings.
     pub fn scrub_headers(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
         let guard = self.global.read().expect("redactor lock poisoned");
@@ -716,5 +741,65 @@ mod tests {
             guard.scrub_str(ring_entry),
             "GET https://example.com/v1?api_key=[REDACTED]\nCookie: [REDACTED]\nBody: [REDACTED]"
         );
+    }
+
+    #[test]
+    fn x_otlp_key_is_sensitive_header_and_scrubbed_regardless_of_length() {
+        assert!(is_sensitive_header_name("x-otlp-key"));
+        assert!(is_sensitive_header_name("X-OTLP-KEY"));
+
+        let redactor = Redactor::new();
+        let headers = vec![
+            ("X-OTLP-Key".to_string(), "abc".to_string()),
+            (
+                "Content-Type".to_string(),
+                "application/x-protobuf".to_string(),
+            ),
+        ];
+        let scrubbed = redactor.scrub_headers(&headers);
+        assert_eq!(
+            scrubbed,
+            vec![
+                ("X-OTLP-Key".to_string(), "[REDACTED]".to_string()),
+                (
+                    "Content-Type".to_string(),
+                    "application/x-protobuf".to_string()
+                ),
+            ]
+        );
+
+        let mut hmap = HeaderMap::new();
+        hmap.insert("x-otlp-key", HeaderValue::from_static("tiny"));
+        redactor.scrub_http_headers(&mut hmap);
+        assert_eq!(hmap.get("x-otlp-key").unwrap(), "[REDACTED]");
+
+        let json = json!({ "x-otlp-key": "xyz", "ok": "val" });
+        let scrubbed_json = redactor.scrub_json(&json);
+        assert_eq!(scrubbed_json["x-otlp-key"], "[REDACTED]");
+        assert_eq!(scrubbed_json["ok"], "val");
+
+        let inline = "POST /v1/metrics\nX-OTLP-Key: short_val\nHost: otel";
+        assert_eq!(
+            redactor.scrub_str(inline),
+            "POST /v1/metrics\nX-OTLP-Key: [REDACTED]\nHost: otel"
+        );
+    }
+
+    #[test]
+    fn add_header_secret_registers_bearer_and_basic_tokens() {
+        let redactor = Redactor::new();
+        assert!(redactor.add_header_secret("Bearer prom_tok_987654"));
+        assert!(redactor.add_header_secret("basic dXNlcjpwYXNzMTIz"));
+        assert!(!redactor.add_header_secret("short"));
+        // "Bearer abc" has >= 6 chars as a full header value, while "abc" (< 6 chars) is not tainted.
+        assert!(redactor.add_header_secret("Bearer abc"));
+        assert!(!redactor.is_globally_tainted("abc"));
+        assert_eq!(redactor.scrub_str("abc"), "abc");
+
+        let msg = "failed with token prom_tok_987654 and basic dXNlcjpwYXNzMTIz";
+        let scrubbed = redactor.scrub_str(msg);
+        assert!(!scrubbed.contains("prom_tok_987654"));
+        assert!(!scrubbed.contains("dXNlcjpwYXNzMTIz"));
+        assert_eq!(scrubbed, "failed with token [REDACTED] and [REDACTED]");
     }
 }

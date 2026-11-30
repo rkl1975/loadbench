@@ -5,9 +5,12 @@ use std::sync::Arc;
 
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec};
-use loadbench_core::engine::{DetailedRunSummary, RunnerError, ScenarioRunner};
+use loadbench_core::engine::{DetailedRunSummary, RunnerError, RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
+use loadbench_core::safety::{
+    OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy, canonicalize_ip,
+    ssrf_policy_for_telemetry,
+};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
 };
@@ -63,6 +66,34 @@ pub struct RunArgs {
     /// Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets
     #[arg(long, value_name = "PATH")]
     pub tls_ca: Option<PathBuf>,
+    /// Allow telemetry.metrics_server.bind on non-loopback addresses
+    #[arg(long)]
+    pub allow_non_loopback_metrics: bool,
+}
+
+pub(crate) fn validate_metrics_server_bind(
+    spec: &Spec,
+    allow_non_loopback: bool,
+) -> Result<(), String> {
+    let Some(tel) = &spec.telemetry else {
+        return Ok(());
+    };
+    let Some(ms) = &tel.metrics_server else {
+        return Ok(());
+    };
+    let addr: std::net::SocketAddr = ms.bind.parse().map_err(|err| {
+        format!(
+            "invalid SocketAddr '{}' for telemetry.metrics_server.bind: {err}",
+            ms.bind
+        )
+    })?;
+    if !allow_non_loopback && !canonicalize_ip(addr.ip()).is_loopback() {
+        return Err(format!(
+            "telemetry.metrics_server.bind '{}' is non-loopback; pass --allow-non-loopback-metrics to permit non-loopback binding",
+            ms.bind
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn load_tls_ca_pem(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -277,7 +308,26 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let redactor = Redactor::new();
     redactor.add_env_secrets(std::env::vars());
 
-    let runner = match ScenarioRunner::new(
+    if let Err(ConfigError::UnsupportedFeature {
+        feature,
+        capability,
+        path,
+    }) = config::check_spec_features(&spec)
+    {
+        print_unsupported_feature_error(feature, capability, &path);
+        return ExitCode::from(3);
+    }
+
+    if let Err(msg) = validate_metrics_server_bind(&spec, args.allow_non_loopback_metrics) {
+        eprintln!("error: {msg}");
+        return ExitCode::from(3);
+    }
+
+    let runner_options = RunnerOptions::default()
+        .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&op_policy))
+        .with_allow_metrics_server(true);
+
+    let runner = match ScenarioRunner::new_with_options(
         spec.clone(),
         effective,
         Some(ssrf_policy),
@@ -285,6 +335,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         transport_config,
         dns,
         DEFAULT_ERROR_RING_CAPACITY,
+        runner_options,
     )
     .await
     {
@@ -298,7 +349,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             return ExitCode::from(3);
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
             return ExitCode::from(3);
         }
     };
@@ -312,7 +363,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
                 ExitCode::from(3)
             }
         };
@@ -331,7 +382,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 }
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
                 ExitCode::from(3)
             }
         };
@@ -444,7 +495,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.scrub_str(&err));
             ExitCode::from(4)
         }
     }
@@ -881,6 +932,7 @@ pub(crate) mod tests {
             tui: false,
             no_tui: true,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         }
     }
 
@@ -1710,5 +1762,112 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&out_json_path);
         let _ = stop_tx.send(());
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn validate_metrics_server_bind_enforces_loopback_unless_flag_set() {
+        let base_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/\"\n";
+        let base_spec = config::validate_str_with_env(
+            base_yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        let make_spec = |bind: &str| {
+            let mut spec = base_spec.clone();
+            spec.telemetry = Some(config::TelemetryConfig {
+                metrics_server: Some(config::MetricsServerSpecConfig {
+                    bind: bind.to_string(),
+                    auth_token: None,
+                }),
+                ..Default::default()
+            });
+            spec
+        };
+
+        assert!(validate_metrics_server_bind(&make_spec("127.0.0.1:9090"), false).is_ok());
+        assert!(validate_metrics_server_bind(&make_spec("[::1]:9090"), false).is_ok());
+        assert!(validate_metrics_server_bind(&make_spec("[::ffff:127.0.0.1]:9090"), false).is_ok());
+
+        for non_loopback in ["0.0.0.0:9090", "[::]:9090", "192.168.1.10:9090"] {
+            assert!(
+                validate_metrics_server_bind(&make_spec(non_loopback), false).is_err(),
+                "{non_loopback} must be rejected without flag"
+            );
+            assert!(
+                validate_metrics_server_bind(&make_spec(non_loopback), true).is_ok(),
+                "{non_loopback} must be permitted with flag"
+            );
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn execute_run_exits_3_for_non_loopback_metrics_and_telemetry_ssrf() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 1. Non-loopback metrics_server.bind without --allow-non-loopback-metrics -> exit 3
+        //    in normal run, --dry-run, and --smoke.
+        for bind in ["0.0.0.0:9090", "[::]:9090"] {
+            let path = dir.join(format!(
+                "loadbench_run_non_loopback_{pid}_{}.yaml",
+                bind.replace([':', '[', ']'], "_")
+            ));
+            let yaml = format!(
+                "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  metrics_server:\n    bind: \"{bind}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n"
+            );
+            std::fs::write(&path, yaml).unwrap();
+
+            for (dry, smoke) in [(false, false), (true, false), (false, true)] {
+                let mut args = default_run_args(path.clone());
+                args.dry_run = dry;
+                args.smoke = smoke;
+                assert_eq!(
+                    execute_run(&args),
+                    ExitCode::from(3),
+                    "bind={bind} dry={dry} smoke={smoke}"
+                );
+            }
+
+            // With --allow-non-loopback-metrics, --dry-run passes validation (no bind in dry_run).
+            let mut allowed_dry = default_run_args(path.clone());
+            allowed_dry.dry_run = true;
+            allowed_dry.allow_non_loopback_metrics = true;
+            assert_eq!(execute_run(&allowed_dry), ExitCode::SUCCESS);
+
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // 2. Telemetry SSRF (metadata IP) fails run and --dry-run with exit code 3.
+        let ssrf_path = dir.join(format!("loadbench_run_tel_ssrf_{pid}.yaml"));
+        std::fs::write(
+            &ssrf_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nsafety:\n  allow_hosts: [\"api.example.com\", \"169.254.169.254\"]\ntelemetry:\n  otlp:\n    endpoint: \"http://169.254.169.254/v1/metrics\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+        for dry in [false, true] {
+            let mut args = default_run_args(ssrf_path.clone());
+            args.dry_run = dry;
+            assert_eq!(execute_run(&args), ExitCode::from(3));
+        }
+        let _ = std::fs::remove_file(&ssrf_path);
+
+        // 3. Swarm Note N1: spec.safety.allow_hosts does NOT block external telemetry collector in --dry-run.
+        let n1_path = dir.join(format!("loadbench_run_tel_n1_{pid}.yaml"));
+        std::fs::write(
+            &n1_path,
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nsafety:\n  allow_hosts: [\"api.example.com\"]\ntelemetry:\n  prometheus_remote_write:\n    endpoint: \"https://prom.collector.example.org/api/v1/write\"\n  otlp:\n    endpoint: \"https://otel.collector.example.org/v1/metrics\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+        )
+        .unwrap();
+        let mut n1_dry = default_run_args(n1_path.clone());
+        n1_dry.dry_run = true;
+        assert_eq!(execute_run(&n1_dry), ExitCode::SUCCESS);
+        let _ = std::fs::remove_file(&n1_path);
     }
 }

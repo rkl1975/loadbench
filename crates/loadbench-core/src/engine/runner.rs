@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f64::consts::PI;
+#[cfg(feature = "telemetry")]
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -61,6 +63,11 @@ use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
     is_sensitive_field_name,
 };
+#[cfg(feature = "telemetry")]
+use crate::telemetry::{
+    GeneratorHealth, MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig,
+    RemoteWriteExporter, TelemetryError, TelemetrySnapshot, validate_collector_url,
+};
 use crate::thresholds::{ThresholdExpr, ThresholdMetric, ThresholdValue};
 #[cfg(feature = "protocols")]
 use crate::transport::TimeoutPhase;
@@ -85,6 +92,9 @@ pub enum RunnerError {
     #[cfg(any(feature = "protocols", feature = "http3"))]
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
+    #[cfg(feature = "telemetry")]
+    #[error(transparent)]
+    Telemetry(#[from] TelemetryError),
     #[error("scenario list must not be empty")]
     EmptyScenarios,
     #[error("histogram initialization error: {0}")]
@@ -510,12 +520,75 @@ struct ScenarioMetricsRuntime {
 }
 
 /// Optional configuration overrides for constructing a [`ScenarioRunner`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RunnerOptions {
     /// Pre-loaded gRPC [`DescriptorPool`](prost_reflect::DescriptorPool)
     /// (e.g. compiled via `cap_std` in MCP mode or `ProtoBundle` in cluster workers).
     #[cfg(feature = "protocols")]
     pub grpc_descriptor_pool: Option<prost_reflect::DescriptorPool>,
+    /// Optional SSRF policy for telemetry collector endpoints (Swarm Note N1: derived strictly
+    /// from `OperatorPolicy::allow_hosts` + `OperatorPolicy::cidrs`, never `spec.safety.allow_hosts`).
+    /// When `None`, falls back to `effective_policy.cidrs` with `allow_hosts: Vec::new()`.
+    pub telemetry_ssrf_policy: Option<SsrfPolicy>,
+    /// Whether `telemetry.metrics_server` is permitted (`true` by default; `false` in MCP sandbox).
+    pub allow_metrics_server: bool,
+}
+
+impl Default for RunnerOptions {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "protocols")]
+            grpc_descriptor_pool: None,
+            telemetry_ssrf_policy: None,
+            allow_metrics_server: true,
+        }
+    }
+}
+
+impl RunnerOptions {
+    /// Set the telemetry collector SSRF policy (Swarm Note N1).
+    #[must_use]
+    pub fn with_telemetry_ssrf_policy(mut self, policy: SsrfPolicy) -> Self {
+        self.telemetry_ssrf_policy = Some(policy);
+        self
+    }
+
+    /// Control whether `telemetry.metrics_server` is permitted.
+    #[must_use]
+    pub const fn with_allow_metrics_server(mut self, allow: bool) -> Self {
+        self.allow_metrics_server = allow;
+        self
+    }
+}
+
+#[cfg(feature = "telemetry")]
+struct CompiledRemoteWrite {
+    endpoint: String,
+    interval: Duration,
+    exporter: Arc<RemoteWriteExporter>,
+}
+
+#[cfg(feature = "telemetry")]
+struct CompiledOtlp {
+    endpoint: String,
+    interval: Duration,
+    exporter: Arc<OtlpExporter>,
+}
+
+#[cfg(feature = "telemetry")]
+struct CompiledMetricsServer {
+    bind: SocketAddr,
+    auth_token: Option<String>,
+}
+
+#[cfg(feature = "telemetry")]
+struct TelemetryRuntime {
+    region: String,
+    ssrf_policy: SsrfPolicy,
+    remote_write: Option<CompiledRemoteWrite>,
+    otlp: Option<CompiledOtlp>,
+    metrics_server: Option<CompiledMetricsServer>,
+    active_metrics_server_addr: Mutex<Option<SocketAddr>>,
 }
 
 #[cfg(feature = "protocols")]
@@ -603,6 +676,14 @@ struct RunnerRuntime {
     service_hist: Mutex<Histogram<u64>>,
     co_hist: Mutex<Histogram<u64>>,
     histogram_aggregator: Mutex<HistogramAggregator>,
+    #[cfg(feature = "telemetry")]
+    active_vus: AtomicU64,
+    protocol_in_flight: AtomicU64,
+    telemetry_export_errors_total: AtomicU64,
+    #[cfg(feature = "telemetry")]
+    allow_metrics_server: bool,
+    #[cfg(feature = "telemetry")]
+    telemetry: Option<TelemetryRuntime>,
 }
 
 /// End-to-end scenario runner coordinating `setup`, `auth`, `phases`, `teardown`, and metrics.
@@ -624,6 +705,31 @@ impl ScenarioRunner {
         dns: crate::transport::SharedDnsResolver,
         error_ring_capacity: usize,
     ) -> Result<Self, RunnerError> {
+        Self::new_with_options(
+            spec,
+            effective_policy,
+            ssrf_policy,
+            redactor,
+            transport_config,
+            dns,
+            error_ring_capacity,
+            RunnerOptions::default(),
+        )
+        .await
+    }
+
+    /// Construct a [`ScenarioRunner`] with explicit [`RunnerOptions`], opening configured feeders.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_options(
+        spec: Spec,
+        effective_policy: EffectivePolicy,
+        ssrf_policy: Option<SsrfPolicy>,
+        redactor: Redactor,
+        transport_config: TransportConfig,
+        dns: crate::transport::SharedDnsResolver,
+        error_ring_capacity: usize,
+        options: RunnerOptions,
+    ) -> Result<Self, RunnerError> {
         crate::config::check_spec_features(&spec)?;
 
         let mut feeders = Vec::with_capacity(spec.feeders.len());
@@ -635,7 +741,7 @@ impl ScenarioRunner {
             let feeder = Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?;
             feeders.push((name.clone(), Arc::new(feeder)));
         }
-        Self::new_with_feeders(
+        Self::new_with_feeders_and_options(
             spec,
             effective_policy,
             ssrf_policy,
@@ -644,6 +750,7 @@ impl ScenarioRunner {
             dns,
             error_ring_capacity,
             feeders,
+            options,
         )
         .await
     }
@@ -686,7 +793,7 @@ impl ScenarioRunner {
         dns: crate::transport::SharedDnsResolver,
         error_ring_capacity: usize,
         feeders: Vec<(String, Arc<Feeder>)>,
-        options: RunnerOptions,
+        #[allow(unused_mut)] mut options: RunnerOptions,
     ) -> Result<Self, RunnerError> {
         let _ = &options;
         crate::config::check_spec_features(&spec)?;
@@ -754,7 +861,7 @@ impl ScenarioRunner {
                 })
             })?;
 
-            let local_pool = if let Some(preloaded) = options.grpc_descriptor_pool {
+            let local_pool = if let Some(preloaded) = options.grpc_descriptor_pool.take() {
                 Some(preloaded)
             } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
                 let bytes = std::fs::read(desc_path).map_err(|e| {
@@ -806,6 +913,18 @@ impl ScenarioRunner {
         let teardown_shutdown = ShutdownController::new();
         let shutdown_signal =
             ShutdownSignal::new(workload_shutdown.clone(), teardown_shutdown.clone());
+
+        #[cfg(feature = "telemetry")]
+        let allow_metrics_server = options.allow_metrics_server;
+        #[cfg(feature = "telemetry")]
+        let telemetry = compile_telemetry_runtime(
+            &spec,
+            &effective_policy,
+            &options,
+            &redactor,
+            &dns,
+            &transport_config.tls,
+        )?;
 
         let mut pool =
             TransportPool::new(transport_config.clone(), dns.clone(), workload_shutdown)?;
@@ -879,6 +998,14 @@ impl ScenarioRunner {
             service_hist: Mutex::new(service_hist),
             co_hist: Mutex::new(co_hist),
             histogram_aggregator: Mutex::new(histogram_aggregator),
+            #[cfg(feature = "telemetry")]
+            active_vus: AtomicU64::new(0),
+            protocol_in_flight: AtomicU64::new(0),
+            telemetry_export_errors_total: AtomicU64::new(0),
+            #[cfg(feature = "telemetry")]
+            allow_metrics_server,
+            #[cfg(feature = "telemetry")]
+            telemetry,
         });
 
         Ok(Self {
@@ -892,6 +1019,25 @@ impl ScenarioRunner {
     #[must_use]
     pub fn histogram_aggregator(&self) -> &Mutex<HistogramAggregator> {
         &self.runtime.histogram_aggregator
+    }
+
+    /// Total number of non-fatal telemetry export or flush errors encountered.
+    #[must_use]
+    pub fn telemetry_export_errors_total(&self) -> u64 {
+        self.runtime
+            .telemetry_export_errors_total
+            .load(Ordering::Relaxed)
+    }
+
+    /// Local socket address of the bound `/metrics` server while [`Self::run`] is active.
+    #[cfg(feature = "telemetry")]
+    #[must_use]
+    pub fn metrics_server_addr(&self) -> Option<SocketAddr> {
+        self.runtime.telemetry.as_ref().and_then(|tel| {
+            *tel.active_metrics_server_addr
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        })
     }
 
     /// Access the two-stage [`ShutdownSignal`] (e.g. to simulate `SIGINT` in tests).
@@ -954,7 +1100,8 @@ impl ScenarioRunner {
             status_4xx: self.runtime.status_4xx.load(Ordering::Relaxed),
             status_5xx: self.runtime.status_5xx.load(Ordering::Relaxed),
             status_transport_error: self.runtime.status_transport_error.load(Ordering::Relaxed),
-            in_flight_requests: self.runtime.pool.shutdown().in_flight() as u64,
+            in_flight_requests: (self.runtime.pool.shutdown().in_flight() as u64)
+                .saturating_add(self.runtime.protocol_in_flight.load(Ordering::Relaxed)),
             open_pool_connections: self.runtime.pool.open_connections() as u64,
             max_rps: self.runtime.limiter.load().max_rps(),
             aborted_by_circuit_breaker: self
@@ -1077,6 +1224,22 @@ impl ScenarioRunner {
     /// Execute `--dry-run`: compile everything, pull 1 preview row from each feeder,
     /// render step templates without sending any network traffic.
     pub async fn dry_run(&self) -> Result<DryRunSummary, RunnerError> {
+        #[cfg(feature = "telemetry")]
+        if let Some(tel) = &self.runtime.telemetry {
+            if !self.runtime.allow_metrics_server && tel.metrics_server.is_some() {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: "/telemetry/metrics_server".to_string(),
+                    message: "telemetry.metrics_server is disabled by runner policy".to_string(),
+                }));
+            }
+            if let Some(rw) = &tel.remote_write {
+                validate_collector_url(&rw.endpoint, &tel.ssrf_policy)?;
+            }
+            if let Some(otlp) = &tel.otlp {
+                validate_collector_url(&otlp.endpoint, &tel.ssrf_policy)?;
+            }
+        }
+
         let mut ctx = (**self.runtime.shared_vars.load()).clone();
         let mut feeder_cols = BTreeMap::new();
         for (name, feeder) in &self.runtime.feeders {
@@ -1953,6 +2116,33 @@ impl ScenarioRunner {
             return Err(err);
         }
 
+        let graceful_stop = match self.spec.timeouts.graceful_stop_duration() {
+            Ok(d) => d,
+            Err(err) => {
+                if let Some(auth) = auth_refresher {
+                    auth.stop().await;
+                }
+                if let Some(h) = ctrl_c_handle {
+                    h.abort();
+                }
+                return Err(err.into());
+            }
+        };
+
+        #[cfg(feature = "telemetry")]
+        let telemetry_handle = match start_telemetry_run(&self.runtime).await {
+            Ok(h) => h,
+            Err(err) => {
+                if let Some(auth) = auth_refresher {
+                    auth.stop().await;
+                }
+                if let Some(h) = ctrl_c_handle {
+                    h.abort();
+                }
+                return Err(err.into());
+            }
+        };
+
         let (pacer_cancel_tx, pacer_cancel_rx) = watch::channel(false);
         let mut sig_rx = self.runtime.shutdown_signal.subscribe();
         let cancel_bridge = tokio::spawn(async move {
@@ -1999,7 +2189,11 @@ impl ScenarioRunner {
             auth.stop().await;
         }
 
-        let graceful_stop = self.spec.timeouts.graceful_stop_duration()?;
+        #[cfg(feature = "telemetry")]
+        if let Some(handle) = telemetry_handle {
+            handle.finish(&self.runtime, graceful_stop).await;
+        }
+
         let teardown_report = run_teardown(
             &self.spec.teardown,
             &self.runtime.target_base,
@@ -2083,6 +2277,8 @@ async fn execute_iteration(
         tokio::task::yield_now().await;
         return;
     }
+    #[cfg(feature = "telemetry")]
+    let _active_vu_guard = AtomicCounterGuard::enter(&rt.active_vus);
     let stamp = PhaseStamp {
         phase_id,
         record_metrics,
@@ -2217,6 +2413,7 @@ async fn execute_iteration(
                             step: step.compiled.label.clone(),
                         };
                         async move {
+                            let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                             let mut sig_rx = rt.shutdown_signal.subscribe();
                             let r = tokio::select! {
                                 biased;
@@ -2722,6 +2919,7 @@ async fn execute_iteration(
                     let req_json = req_json.clone();
                     let calls_per_connection = *calls_per_connection;
                     async move {
+                        let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let mut sig_rx = rt.shutdown_signal.subscribe();
                         let call_fut = async {
                             let client =
@@ -3027,6 +3225,7 @@ async fn execute_iteration(
                     let ping_interval = *ping_interval;
                     let send_interval = *send_interval;
                     async move {
+                        let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let sig_rx = rt.shutdown_signal.subscribe();
                         let r = execute_ws_step(
                             &rt.protocol_connector,
@@ -3345,6 +3544,7 @@ async fn execute_iteration(
                         step: step.compiled.label.clone(),
                     };
                     async move {
+                        let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let mut sig_rx = rt.shutdown_signal.subscribe();
                         let r = tokio::select! {
                             biased;
@@ -4179,6 +4379,449 @@ async fn wait_for_stop(rx: &mut watch::Receiver<u8>) {
     while *rx.borrow() == 0 {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+async fn wait_for_hard_stop(rx: &mut watch::Receiver<u8>) {
+    while *rx.borrow() < 2 {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(any(feature = "protocols", feature = "http3", feature = "telemetry"))]
+struct AtomicCounterGuard<'a>(&'a AtomicU64);
+
+#[cfg(any(feature = "protocols", feature = "http3", feature = "telemetry"))]
+impl<'a> AtomicCounterGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+#[cfg(any(feature = "protocols", feature = "http3", feature = "telemetry"))]
+impl Drop for AtomicCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "telemetry")]
+fn fallback_telemetry_ssrf_policy(effective: &EffectivePolicy) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: Vec::new(),
+        allow_loopback: if effective.cidrs.allow_loopback {
+            Some(effective.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
+        allow_metadata: effective.cidrs.allow_metadata,
+        respect_proxy_env: effective.cidrs.allow_proxy_env,
+        ..SsrfPolicy::default()
+    }
+}
+
+#[cfg(feature = "telemetry")]
+fn compile_telemetry_runtime(
+    spec: &Spec,
+    effective_policy: &EffectivePolicy,
+    options: &RunnerOptions,
+    redactor: &Redactor,
+    dns: &crate::transport::SharedDnsResolver,
+    tls: &crate::transport::TlsOptions,
+) -> Result<Option<TelemetryRuntime>, RunnerError> {
+    let Some(tel_cfg) = &spec.telemetry else {
+        return Ok(None);
+    };
+
+    if !options.allow_metrics_server && tel_cfg.metrics_server.is_some() {
+        return Err(RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: "/telemetry/metrics_server".to_string(),
+            message: "telemetry.metrics_server is disabled by runner policy".to_string(),
+        }));
+    }
+
+    if let Some(ms) = &tel_cfg.metrics_server
+        && let Some(tok) = &ms.auth_token
+    {
+        redactor.add_global_secret(tok);
+    }
+    if let Some(rw) = &tel_cfg.prometheus_remote_write {
+        for val in rw.headers.values() {
+            redactor.add_header_secret(val);
+        }
+    }
+    if let Some(otlp) = &tel_cfg.otlp {
+        for val in otlp.headers.values() {
+            redactor.add_header_secret(val);
+        }
+    }
+
+    let telemetry_ssrf = options
+        .telemetry_ssrf_policy
+        .clone()
+        .unwrap_or_else(|| fallback_telemetry_ssrf_policy(effective_policy));
+
+    let remote_write = if let Some(rw) = &tel_cfg.prometheus_remote_write {
+        let timeout = parse_duration(&rw.timeout, "/telemetry/prometheus_remote_write/timeout")?;
+        let interval = parse_duration(&rw.interval, "/telemetry/prometheus_remote_write/interval")?;
+        if timeout.is_zero() || interval.is_zero() {
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/telemetry/prometheus_remote_write".to_string(),
+                message: "telemetry.prometheus_remote_write timeout and interval must be > 0"
+                    .to_string(),
+            }));
+        }
+        let headers: Vec<(String, String)> = rw
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let exporter = RemoteWriteExporter::new_with_transport(
+            RemoteWriteConfig {
+                endpoint: rw.endpoint.clone(),
+                headers,
+                timeout,
+            },
+            telemetry_ssrf.clone(),
+            Arc::clone(dns),
+            tls.clone(),
+            redactor.clone(),
+        )?;
+        Some(CompiledRemoteWrite {
+            endpoint: rw.endpoint.clone(),
+            interval,
+            exporter: Arc::new(exporter),
+        })
+    } else {
+        None
+    };
+
+    let otlp = if let Some(otlp_cfg) = &tel_cfg.otlp {
+        let timeout = parse_duration(&otlp_cfg.timeout, "/telemetry/otlp/timeout")?;
+        let interval = parse_duration(&otlp_cfg.interval, "/telemetry/otlp/interval")?;
+        if timeout.is_zero() || interval.is_zero() {
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/telemetry/otlp".to_string(),
+                message: "telemetry.otlp timeout and interval must be > 0".to_string(),
+            }));
+        }
+        let headers: Vec<(String, String)> = otlp_cfg
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let exporter = OtlpExporter::new_with_transport(
+            OtlpConfig {
+                endpoint: otlp_cfg.endpoint.clone(),
+                headers,
+                timeout,
+            },
+            telemetry_ssrf.clone(),
+            Arc::clone(dns),
+            tls.clone(),
+            redactor.clone(),
+        )?;
+        Some(CompiledOtlp {
+            endpoint: otlp_cfg.endpoint.clone(),
+            interval,
+            exporter: Arc::new(exporter),
+        })
+    } else {
+        None
+    };
+
+    let metrics_server = if let Some(ms) = &tel_cfg.metrics_server {
+        let bind: SocketAddr = ms.bind.parse().map_err(|err| {
+            RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/telemetry/metrics_server/bind".to_string(),
+                message: format!(
+                    "invalid SocketAddr '{}' for telemetry.metrics_server.bind: {err}",
+                    ms.bind
+                ),
+            })
+        })?;
+        Some(CompiledMetricsServer {
+            bind,
+            auth_token: ms.auth_token.clone(),
+        })
+    } else {
+        None
+    };
+
+    Ok(Some(TelemetryRuntime {
+        region: tel_cfg.region.clone(),
+        ssrf_policy: telemetry_ssrf,
+        remote_write,
+        otlp,
+        metrics_server,
+        active_metrics_server_addr: Mutex::new(None),
+    }))
+}
+
+#[cfg(feature = "telemetry")]
+fn build_telemetry_snapshot(rt: &RunnerRuntime, region: &str) -> TelemetrySnapshot {
+    let health = GeneratorHealth {
+        active_vus: rt.active_vus.load(Ordering::Relaxed),
+        in_flight_requests: (rt.pool.shutdown().in_flight() as u64)
+            .saturating_add(rt.protocol_in_flight.load(Ordering::Relaxed)),
+        retries_total: rt.retries_total.load(Ordering::Relaxed),
+        policy_throttled_total: rt.policy_throttled_total.load(Ordering::Relaxed),
+        histogram_overflow_total: 0,
+        interrupted_iterations_total: rt.pool.shutdown().interrupted_iterations(),
+    };
+    let agg = rt
+        .histogram_aggregator
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    TelemetrySnapshot::from_aggregator(&agg, region, health)
+}
+
+#[cfg(feature = "telemetry")]
+struct TelemetryRunHandle {
+    snapshot_lock: Arc<tokio::sync::RwLock<TelemetrySnapshot>>,
+    metrics_server: Option<MetricsServer>,
+    stop_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(feature = "telemetry")]
+async fn start_telemetry_run(
+    rt: &Arc<RunnerRuntime>,
+) -> Result<Option<TelemetryRunHandle>, TelemetryError> {
+    let Some(tel) = &rt.telemetry else {
+        return Ok(None);
+    };
+
+    let initial_snapshot = build_telemetry_snapshot(rt, &tel.region);
+    let snapshot_lock = Arc::new(tokio::sync::RwLock::new(initial_snapshot));
+
+    let metrics_server = if let Some(ms_cfg) = &tel.metrics_server {
+        let server = MetricsServer::bind_with_auth(
+            ms_cfg.bind,
+            Arc::clone(&snapshot_lock),
+            ms_cfg.auth_token.clone(),
+        )
+        .await?;
+        let local_addr = server.local_addr();
+        *tel.active_metrics_server_addr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(local_addr);
+        Some(server)
+    } else {
+        None
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut tasks = Vec::new();
+
+    if let Some(rw) = &tel.remote_write {
+        let rt_c = Arc::clone(rt);
+        let snap_c = Arc::clone(&snapshot_lock);
+        let exporter = Arc::clone(&rw.exporter);
+        let region = tel.region.clone();
+        let interval = rw.interval;
+        let mut rx = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + interval;
+            let mut ticker = tokio::time::interval_at(start, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let snapshot = build_telemetry_snapshot(&rt_c, &region);
+                        {
+                            let mut guard = snap_c.write().await;
+                            *guard = snapshot.clone();
+                        }
+                        let export_res = tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = exporter.export(&snapshot) => res,
+                        };
+                        if let Err(err) = export_res {
+                            rt_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
+                            let scrubbed = rt_c.redactor.scrub_str(&err.to_string());
+                            eprintln!("warning: prometheus_remote_write telemetry export failed: {scrubbed}");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    if let Some(otlp) = &tel.otlp {
+        let rt_c = Arc::clone(rt);
+        let snap_c = Arc::clone(&snapshot_lock);
+        let exporter = Arc::clone(&otlp.exporter);
+        let region = tel.region.clone();
+        let interval = otlp.interval;
+        let mut rx = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + interval;
+            let mut ticker = tokio::time::interval_at(start, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let snapshot = build_telemetry_snapshot(&rt_c, &region);
+                        {
+                            let mut guard = snap_c.write().await;
+                            *guard = snapshot.clone();
+                        }
+                        let export_res = tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = exporter.export(&snapshot) => res,
+                        };
+                        if let Err(err) = export_res {
+                            rt_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
+                            let scrubbed = rt_c.redactor.scrub_str(&err.to_string());
+                            eprintln!("warning: otlp telemetry export failed: {scrubbed}");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    if metrics_server.is_some() {
+        let rt_c = Arc::clone(rt);
+        let snap_c = Arc::clone(&snapshot_lock);
+        let region = tel.region.clone();
+        let mut rx = stop_rx;
+        tasks.push(tokio::spawn(async move {
+            let refresh_interval = Duration::from_millis(100);
+            let start = tokio::time::Instant::now() + refresh_interval;
+            let mut ticker = tokio::time::interval_at(start, refresh_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let snapshot = build_telemetry_snapshot(&rt_c, &region);
+                        let mut guard = snap_c.write().await;
+                        *guard = snapshot;
+                    }
+                }
+            }
+        }));
+    }
+
+    Ok(Some(TelemetryRunHandle {
+        snapshot_lock,
+        metrics_server,
+        stop_tx,
+        tasks,
+    }))
+}
+
+#[cfg(feature = "telemetry")]
+impl TelemetryRunHandle {
+    async fn finish(self, rt: &Arc<RunnerRuntime>, graceful_stop: Duration) {
+        let _ = self.stop_tx.send(true);
+        for handle in self.tasks {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(250), handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
+
+        let Some(tel) = &rt.telemetry else {
+            return;
+        };
+
+        let final_snapshot = build_telemetry_snapshot(rt, &tel.region);
+        {
+            let mut guard = self.snapshot_lock.write().await;
+            *guard = final_snapshot.clone();
+        }
+
+        if tel.remote_write.is_some() || tel.otlp.is_some() {
+            let mut sig_rx = rt.shutdown_signal.subscribe();
+            let flush_fut = async {
+                let rw_fut = async {
+                    if let Some(rw) = &tel.remote_write
+                        && let Err(err) = rw.exporter.export(&final_snapshot).await
+                    {
+                        rt.telemetry_export_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let scrubbed = rt.redactor.scrub_str(&err.to_string());
+                        eprintln!(
+                            "warning: final prometheus_remote_write telemetry export failed: {scrubbed}"
+                        );
+                    }
+                };
+                let otlp_fut = async {
+                    if let Some(otlp) = &tel.otlp
+                        && let Err(err) = otlp.exporter.export(&final_snapshot).await
+                    {
+                        rt.telemetry_export_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let scrubbed = rt.redactor.scrub_str(&err.to_string());
+                        eprintln!("warning: final otlp telemetry export failed: {scrubbed}");
+                    }
+                };
+                tokio::join!(rw_fut, otlp_fut);
+            };
+            tokio::select! {
+                biased;
+                _ = wait_for_hard_stop(&mut sig_rx) => {
+                    rt.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("warning: final telemetry flush aborted by hard stop");
+                }
+                res = tokio::time::timeout(graceful_stop, flush_fut) => {
+                    if res.is_err() {
+                        rt.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "warning: final telemetry flush timed out after {:?}",
+                            graceful_stop
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(server) = self.metrics_server {
+            server.shutdown().await;
+            *tel.active_metrics_server_addr
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
 }

@@ -7,9 +7,11 @@ use std::time::{Instant, SystemTime};
 
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec};
-use loadbench_core::engine::{DetailedRunSummary, RunnerError, ScenarioRunner};
+use loadbench_core::engine::{DetailedRunSummary, RunnerError, RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
+use loadbench_core::safety::{
+    OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy, ssrf_policy_for_telemetry,
+};
 use loadbench_core::schedule::{AlertDispatcher, AlertEvent, AlertFormat, CronExpr};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
@@ -19,7 +21,7 @@ use loadbench_core::transport::{
 use crate::commands::diff::DiffFormat;
 use crate::commands::run::{
     build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff, load_tls_ca_pem,
-    print_config_error, print_unsupported_feature_error,
+    print_config_error, print_unsupported_feature_error, validate_metrics_server_bind,
 };
 
 /// Arguments for `loadbench schedule`.
@@ -61,6 +63,9 @@ pub struct ScheduleArgs {
     /// Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets
     #[arg(long, value_name = "PATH")]
     pub tls_ca: Option<PathBuf>,
+    /// Allow telemetry.metrics_server.bind on non-loopback addresses
+    #[arg(long)]
+    pub allow_non_loopback_metrics: bool,
 }
 
 /// Execute `loadbench schedule`.
@@ -125,18 +130,7 @@ pub fn execute_schedule(args: &ScheduleArgs) -> ExitCode {
 }
 
 fn build_webhook_ssrf_policy(op_policy: &OperatorPolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: op_policy.allow_hosts.clone().unwrap_or_default(),
-        allow_loopback: if op_policy.cidrs.allow_loopback {
-            Some(op_policy.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: op_policy.cidrs.allow_private_cidrs,
-        allow_metadata: op_policy.cidrs.allow_metadata,
-        respect_proxy_env: op_policy.cidrs.allow_proxy_env,
-        ..SsrfPolicy::default()
-    }
+    ssrf_policy_for_telemetry(op_policy)
 }
 
 fn should_exit_cron_loop(code: ExitCode) -> bool {
@@ -210,7 +204,45 @@ async fn schedule_async(
     };
     let effective = op_policy.intersect(&spec.safety);
     let ssrf_policy = build_ssrf_policy(&effective);
+    let telemetry_ssrf_policy = ssrf_policy_for_telemetry(&op_policy);
     let webhook_ssrf_policy = build_webhook_ssrf_policy(&op_policy);
+
+    if let Err(ConfigError::UnsupportedFeature {
+        feature,
+        capability,
+        path,
+    }) = config::check_spec_features(&spec)
+    {
+        print_unsupported_feature_error(feature, capability, &path);
+        return ExitCode::from(3);
+    }
+
+    if let Err(msg) = validate_metrics_server_bind(&spec, args.allow_non_loopback_metrics) {
+        eprintln!("error: {msg}");
+        return ExitCode::from(3);
+    }
+
+    #[cfg(feature = "telemetry")]
+    if let Some(tel) = &spec.telemetry {
+        if let Some(rw) = &tel.prometheus_remote_write
+            && let Err(err) = loadbench_core::telemetry::validate_collector_url(
+                &rw.endpoint,
+                &telemetry_ssrf_policy,
+            )
+        {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return ExitCode::from(3);
+        }
+        if let Some(otlp) = &tel.otlp
+            && let Err(err) = loadbench_core::telemetry::validate_collector_url(
+                &otlp.endpoint,
+                &telemetry_ssrf_policy,
+            )
+        {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return ExitCode::from(3);
+        }
+    }
 
     let timeouts = match (
         spec.timeouts.connect_duration(),
@@ -264,6 +296,7 @@ async fn schedule_async(
             &spec,
             &effective,
             &ssrf_policy,
+            &telemetry_ssrf_policy,
             &transport_config,
             &dns,
             &redactor,
@@ -307,6 +340,7 @@ async fn schedule_async(
             &spec,
             &effective,
             &ssrf_policy,
+            &telemetry_ssrf_policy,
             &transport_config,
             &dns,
             &redactor,
@@ -328,6 +362,7 @@ async fn run_single_iteration(
     spec: &Spec,
     effective: &loadbench_core::safety::EffectivePolicy,
     ssrf_policy: &SsrfPolicy,
+    telemetry_ssrf_policy: &SsrfPolicy,
     transport_config: &TransportConfig,
     dns: &loadbench_core::transport::SharedDnsResolver,
     redactor: &Redactor,
@@ -335,7 +370,10 @@ async fn run_single_iteration(
     alert_format: AlertFormat,
     install_ctrl_c: bool,
 ) -> ExitCode {
-    let runner = match ScenarioRunner::new(
+    let runner_options = RunnerOptions::default()
+        .with_telemetry_ssrf_policy(telemetry_ssrf_policy.clone())
+        .with_allow_metrics_server(true);
+    let runner = match ScenarioRunner::new_with_options(
         spec.clone(),
         effective.clone(),
         Some(ssrf_policy.clone()),
@@ -343,6 +381,7 @@ async fn run_single_iteration(
         transport_config.clone(),
         Arc::clone(dns),
         DEFAULT_ERROR_RING_CAPACITY,
+        runner_options,
     )
     .await
     {
@@ -356,7 +395,7 @@ async fn run_single_iteration(
             return ExitCode::from(3);
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
             return ExitCode::from(3);
         }
     };
@@ -389,7 +428,7 @@ async fn run_single_iteration(
     let detailed = match run_result {
         Ok(d) => d,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
             return ExitCode::from(4);
         }
     };
@@ -615,6 +654,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         let redactor = Redactor::new();
@@ -721,7 +761,7 @@ mod tests {
             ShutdownController::new(),
         )
         .expect("alert pool")
-        .with_ssrf_policy(webhook_ssrf_policy);
+        .with_ssrf_policy(webhook_ssrf_policy.clone());
         let dispatcher = AlertDispatcher::new(alert_pool, redactor.clone());
         let transport_config = TransportConfig {
             pool_mode: PoolMode::PerVu,
@@ -741,6 +781,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         let code = run_single_iteration(
@@ -748,6 +789,7 @@ mod tests {
             &spec,
             &effective,
             &target_ssrf_policy,
+            &webhook_ssrf_policy,
             &transport_config,
             &dns,
             &redactor,
@@ -808,6 +850,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         let redactor = Redactor::new();
@@ -927,6 +970,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         let started = Instant::now();
@@ -1005,6 +1049,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
@@ -1108,6 +1153,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         let code = evaluate_iteration_outcome(
@@ -1175,6 +1221,7 @@ mod tests {
                 allow_hosts: None,
                 min_samples: 100,
                 tls_ca: None,
+                allow_non_loopback_metrics: false,
             };
             let code = execute_schedule(&args);
             let _ = std::fs::remove_file(&path);
@@ -1200,6 +1247,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
 
         #[cfg(not(feature = "http3"))]
@@ -1250,6 +1298,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: Some(missing_ca),
+            allow_non_loopback_metrics: false,
         };
         let started = Instant::now();
         assert_eq!(
@@ -1326,6 +1375,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
         let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
         let _ = std::fs::remove_file(&proto_path);
@@ -1369,6 +1419,7 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: None,
+            allow_non_loopback_metrics: false,
         };
         let ws_code =
             schedule_async(&args, ws_spec, None, AlertFormat::Generic, Redactor::new()).await;
@@ -1431,11 +1482,150 @@ mod tests {
             allow_hosts: None,
             min_samples: 100,
             tls_ca: Some(ca_path.clone()),
+            allow_non_loopback_metrics: false,
         };
         let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
         let _ = std::fs::remove_file(&ca_path);
         handle.abort();
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn schedule_async_exits_3_for_non_loopback_metrics_and_telemetry_ssrf_before_cron_sleep()
+    {
+        // 1. Non-loopback metrics_server.bind exits 3 immediately in both --once and --cron.
+        let non_loopback_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  metrics_server:\n    bind: \"0.0.0.0:9090\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/\"\n";
+        let non_loopback_spec = config::validate_str_with_env(
+            non_loopback_yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        for once in [true, false] {
+            let args = ScheduleArgs {
+                spec: PathBuf::from("tel.yaml"),
+                cron: (!once).then(|| "0 0 1 1 *".to_string()),
+                webhook: None,
+                alert_format: "generic".to_string(),
+                baseline: None,
+                once,
+                policy: None,
+                allow_loopback: true,
+                allow_private_cidrs: false,
+                allow_hosts: None,
+                min_samples: 100,
+                tls_ca: None,
+                allow_non_loopback_metrics: false,
+            };
+            let started = Instant::now();
+            let code = schedule_async(
+                &args,
+                non_loopback_spec.clone(),
+                (!once).then(|| CronExpr::parse("0 0 1 1 *").unwrap()),
+                AlertFormat::Generic,
+                Redactor::new(),
+            )
+            .await;
+            assert_eq!(code, ExitCode::from(3), "once={once}");
+            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        }
+
+        // 2. Telemetry SSRF (metadata IP) exits 3 immediately in both --once and --cron before sleeping.
+        let ssrf_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nsafety:\n  allow_hosts: [\"api.example.com\", \"169.254.169.254\"]\ntelemetry:\n  otlp:\n    endpoint: \"http://169.254.169.254/v1/metrics\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/\"\n";
+        let ssrf_spec = config::validate_str_with_env(
+            ssrf_yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        for once in [true, false] {
+            let args = ScheduleArgs {
+                spec: PathBuf::from("tel_ssrf.yaml"),
+                cron: (!once).then(|| "0 0 1 1 *".to_string()),
+                webhook: None,
+                alert_format: "generic".to_string(),
+                baseline: None,
+                once,
+                policy: None,
+                allow_loopback: true,
+                allow_private_cidrs: false,
+                allow_hosts: None,
+                min_samples: 100,
+                tls_ca: None,
+                allow_non_loopback_metrics: false,
+            };
+            let started = Instant::now();
+            let code = schedule_async(
+                &args,
+                ssrf_spec.clone(),
+                (!once).then(|| CronExpr::parse("0 0 1 1 *").unwrap()),
+                AlertFormat::Generic,
+                Redactor::new(),
+            )
+            .await;
+            assert_eq!(code, ExitCode::from(3), "once={once}");
+            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn schedule_async_once_exports_telemetry_and_allows_loopback_metrics_server() {
+        let (target_addr, _target_reqs, target_handle) = spawn_mock_http_server("200 OK").await;
+        let (collector_addr, collector_reqs, collector_handle) =
+            spawn_mock_http_server("204 No Content").await;
+
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:{}\"\nsafety:\n  allow_hosts: [\"127.0.0.1\"]\ntelemetry:\n  otlp:\n    endpoint: \"http://127.0.0.1:{}/v1/metrics\"\n    interval: \"5s\"\n  metrics_server:\n    bind: \"127.0.0.1:0\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n",
+            target_addr.port(),
+            collector_addr.port()
+        );
+        let spec = config::validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+
+        let args = ScheduleArgs {
+            spec: PathBuf::from("tel_ok.yaml"),
+            cron: None,
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: None,
+            allow_non_loopback_metrics: false,
+        };
+        let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            !collector_reqs.lock().await.is_empty(),
+            "expected final OTLP flush from schedule --once"
+        );
+
+        target_handle.abort();
+        collector_handle.abort();
     }
 }

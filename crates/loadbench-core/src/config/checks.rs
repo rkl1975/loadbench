@@ -177,11 +177,35 @@ pub fn compile_jsonpath(expr: &str, instance_path: &str) -> Result<JsonPath, Con
 pub fn validate_check(check: &CheckConfig, instance_path: &str) -> Result<(), ConfigError> {
     let has_len_bounds = check.min_len.is_some() || check.max_len.is_some();
     let has_match_bounds = check.min_matches.is_some() || check.max_matches.is_some();
+    let has_event_bounds = check.min_events.is_some() || check.max_events.is_some();
 
-    if check.status.is_none() && check.jsonpath.is_none() {
+    if check.status.is_none()
+        && check.grpc_status.is_none()
+        && !has_event_bounds
+        && check.jsonpath.is_none()
+    {
         return Err(ConfigError::SemanticValidation {
             instance_path: instance_path.to_string(),
-            message: "check must specify 'status' and/or 'jsonpath'".to_string(),
+            message: "check must specify 'status', 'grpc_status', 'min_events'/'max_events', and/or 'jsonpath'"
+                .to_string(),
+        });
+    }
+
+    if let Some(grpc_status) = check.grpc_status
+        && grpc_status > 16
+    {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: format!("{instance_path}/grpc_status"),
+            message: format!("grpc_status ({grpc_status}) must be between 0 and 16"),
+        });
+    }
+
+    if let (Some(min), Some(max)) = (check.min_events, check.max_events)
+        && min > max
+    {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("min_events ({min}) cannot exceed max_events ({max})"),
         });
     }
 
@@ -256,4 +280,111 @@ pub fn evaluate_check(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_check_accepts_protocol_only_checks_and_bounds() {
+        let grpc_ok = CheckConfig {
+            grpc_status: Some(0),
+            ..Default::default()
+        };
+        validate_check(&grpc_ok, "/scenarios/0/steps/0/checks/0").unwrap();
+
+        let grpc_max_ok = CheckConfig {
+            grpc_status: Some(16),
+            ..Default::default()
+        };
+        validate_check(&grpc_max_ok, "/scenarios/0/steps/0/checks/0").unwrap();
+
+        let grpc_out_of_range = CheckConfig {
+            grpc_status: Some(17),
+            ..Default::default()
+        };
+        let err = validate_check(&grpc_out_of_range, "/scenarios/0/steps/0/checks/0")
+            .expect_err("grpc_status > 16 must fail");
+        match err {
+            ConfigError::SemanticValidation { instance_path, .. } => {
+                assert_eq!(instance_path, "/scenarios/0/steps/0/checks/0/grpc_status");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let min_events_only = CheckConfig {
+            min_events: Some(1),
+            ..Default::default()
+        };
+        validate_check(&min_events_only, "/scenarios/0/steps/0/checks/0").unwrap();
+
+        let max_events_only = CheckConfig {
+            max_events: Some(5),
+            ..Default::default()
+        };
+        validate_check(&max_events_only, "/scenarios/0/steps/0/checks/0").unwrap();
+
+        let equal_events = CheckConfig {
+            min_events: Some(3),
+            max_events: Some(3),
+            ..Default::default()
+        };
+        validate_check(&equal_events, "/scenarios/0/steps/0/checks/0").unwrap();
+
+        let inverted_events = CheckConfig {
+            min_events: Some(5),
+            max_events: Some(2),
+            ..Default::default()
+        };
+        let err = validate_check(&inverted_events, "/scenarios/0/steps/0/checks/1")
+            .expect_err("min_events > max_events must fail");
+        match err {
+            ConfigError::SemanticValidation { instance_path, .. } => {
+                assert_eq!(instance_path, "/scenarios/0/steps/0/checks/1");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_check_rejects_empty_and_preserves_jsonpath_bounds() {
+        let empty = CheckConfig::default();
+        assert!(matches!(
+            validate_check(&empty, "/scenarios/0/steps/0/checks/0"),
+            Err(ConfigError::SemanticValidation { .. })
+        ));
+
+        let missing_jsonpath = CheckConfig {
+            status: Some(200),
+            min_len: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_check(&missing_jsonpath, "/scenarios/0/steps/0/checks/0"),
+            Err(ConfigError::SemanticValidation { .. })
+        ));
+
+        let bad_len = CheckConfig {
+            jsonpath: Some("$.items".to_string()),
+            min_len: Some(5),
+            max_len: Some(2),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_check(&bad_len, "/scenarios/0/steps/0/checks/0"),
+            Err(ConfigError::SemanticValidation { .. })
+        ));
+
+        let bad_matches = CheckConfig {
+            jsonpath: Some("$.items[*]".to_string()),
+            min_matches: Some(4),
+            max_matches: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_check(&bad_matches, "/scenarios/0/steps/0/checks/0"),
+            Err(ConfigError::SemanticValidation { .. })
+        ));
+    }
 }

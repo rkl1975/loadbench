@@ -342,8 +342,33 @@ fn coerce_scalar(
     }
 }
 
+fn step_subpath<'a>(segs: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    match segs {
+        ["scenarios", _, "steps", _, rest @ ..]
+        | ["setup", _, rest @ ..]
+        | ["teardown", _, rest @ ..]
+        | ["auth", "step", rest @ ..] => Some(rest),
+        _ => None,
+    }
+}
+
 fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
     let segs: Vec<&str> = pointer.split('/').skip(1).collect();
+
+    if let Some(step_rest) = step_subpath(segs.as_slice()) {
+        match step_rest {
+            ["hooks", "max_operations"] => return ScalarCoercionKind::Integer,
+            ["grpc", "calls_per_connection"] => return ScalarCoercionKind::Integer,
+            ["ws", "frames"] => return ScalarCoercionKind::Integer,
+            ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,
+            ["sse", "max_events"] => return ScalarCoercionKind::Integer,
+            ["sse", "collect_events"] => return ScalarCoercionKind::Boolean,
+            ["checks", _, "grpc_status" | "min_events" | "max_events"] => {
+                return ScalarCoercionKind::Integer;
+            }
+            _ => {}
+        }
+    }
 
     match segs.as_slice() {
         ["timeouts", "connect" | "tls" | "request" | "graceful_stop"] => {
@@ -354,6 +379,13 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
         ["safety", "abort_on", "window"] => ScalarCoercionKind::Duration,
         ["safety", "abort_on", "min_samples"] => ScalarCoercionKind::Integer,
         ["auth", "refresh_interval"] => ScalarCoercionKind::Duration,
+        ["grpc", "reflection"] => ScalarCoercionKind::Boolean,
+        [
+            "telemetry",
+            "prometheus_remote_write" | "otlp",
+            "timeout" | "interval",
+        ] => ScalarCoercionKind::Duration,
+        ["hooks", "max_operations"] => ScalarCoercionKind::Integer,
         [
             "phases",
             _,
@@ -383,4 +415,142 @@ pub(crate) fn redact_resolved_values(message: &str, resolved_values: &[String]) 
         }
     }
     sanitized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v04_pointers_resolve_expected_coercion_kinds_and_preserve_header_keys() {
+        assert_eq!(
+            coercion_kind_for_pointer("/telemetry/prometheus_remote_write/timeout"),
+            ScalarCoercionKind::Duration
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/telemetry/prometheus_remote_write/interval"),
+            ScalarCoercionKind::Duration
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/telemetry/otlp/timeout"),
+            ScalarCoercionKind::Duration
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/telemetry/otlp/interval"),
+            ScalarCoercionKind::Duration
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/hooks/max_operations"),
+            ScalarCoercionKind::Integer
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/grpc/reflection"),
+            ScalarCoercionKind::Boolean
+        );
+
+        for prefix in [
+            "/scenarios/0/steps/0",
+            "/setup/0",
+            "/teardown/0",
+            "/auth/step",
+        ] {
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/hooks/max_operations")),
+                ScalarCoercionKind::Integer
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/grpc/calls_per_connection")),
+                ScalarCoercionKind::Integer
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/ws/frames")),
+                ScalarCoercionKind::Integer
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/ws/ping_interval")),
+                ScalarCoercionKind::Duration
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/ws/send_interval")),
+                ScalarCoercionKind::Duration
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/sse/max_events")),
+                ScalarCoercionKind::Integer
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/sse/collect_events")),
+                ScalarCoercionKind::Boolean
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/checks/0/grpc_status")),
+                ScalarCoercionKind::Integer
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/checks/0/min_events")),
+                ScalarCoercionKind::Integer
+            );
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("{prefix}/checks/0/max_events")),
+                ScalarCoercionKind::Integer
+            );
+        }
+
+        // Map keys named like typed sibling fields must stay StringOnly.
+        assert_eq!(
+            coercion_kind_for_pointer("/telemetry/prometheus_remote_write/headers/timeout"),
+            ScalarCoercionKind::StringOnly
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/telemetry/otlp/headers/interval"),
+            ScalarCoercionKind::StringOnly
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/scenarios/0/steps/0/grpc/metadata/calls_per_connection"),
+            ScalarCoercionKind::StringOnly
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/scenarios/0/steps/0/ws/headers/ping_interval"),
+            ScalarCoercionKind::StringOnly
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/scenarios/0/steps/0/sse/headers/max_events"),
+            ScalarCoercionKind::StringOnly
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/scenarios/0/steps/0/sse/headers/collect_events"),
+            ScalarCoercionKind::StringOnly
+        );
+    }
+
+    #[test]
+    fn resolve_and_coerce_rejects_invalid_v04_scalars_without_echoing_secrets() {
+        let doc = serde_json::json!({
+            "grpc": { "reflection": "${GRPC_REFL}" },
+            "telemetry": {
+                "otlp": {
+                    "endpoint": "https://otel.example.com/v1/metrics",
+                    "timeout": "${OTLP_TIMEOUT}"
+                }
+            }
+        });
+        let spans = HashMap::new();
+        let bad_bool = HashMap::from([
+            ("GRPC_REFL".to_string(), "yes-secret-flag".to_string()),
+            ("OTLP_TIMEOUT".to_string(), "10s".to_string()),
+        ]);
+        let err = resolve_and_coerce(&doc, &spans, &bad_bool, EnvOptions::default())
+            .expect_err("non-boolean reflection env must fail");
+        let rendered = format!("{err:?}");
+        assert!(!rendered.contains("yes-secret-flag"));
+
+        let bad_dur = HashMap::from([
+            ("GRPC_REFL".to_string(), "true".to_string()),
+            ("OTLP_TIMEOUT".to_string(), "invalid-secret-dur".to_string()),
+        ]);
+        let err2 = resolve_and_coerce(&doc, &spans, &bad_dur, EnvOptions::default())
+            .expect_err("non-duration timeout env must fail");
+        let rendered2 = format!("{err2:?}");
+        assert!(!rendered2.contains("invalid-secret-dur"));
+    }
 }

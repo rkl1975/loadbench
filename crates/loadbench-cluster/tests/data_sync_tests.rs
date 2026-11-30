@@ -100,6 +100,7 @@ fn make_step(name: &str, path: &str, extract_var: &str) -> StepConfig {
         extract,
         checks: Vec::new(),
         think_time: None,
+        ..Default::default()
     }
 }
 

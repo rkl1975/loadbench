@@ -12,7 +12,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["http"]
+      "enum": ["http", "grpc", "ws", "sse", "http3"]
     },
     "target": {
       "$ref": "#/$defs/stringOrEnv"
@@ -65,6 +65,68 @@
         "refresh_interval": { "$ref": "#/$defs/durationOrEnv" },
         "step": { "$ref": "#/$defs/step" }
       }
+    },
+    "grpc": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "proto_files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stringOrEnv" }
+        },
+        "include_paths": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stringOrEnv" }
+        },
+        "descriptor_set": { "$ref": "#/$defs/stringOrEnv" },
+        "reflection": { "$ref": "#/$defs/boolOrEnv" }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "region": { "$ref": "#/$defs/stringOrEnv" },
+        "prometheus_remote_write": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["endpoint"],
+          "properties": {
+            "endpoint": { "$ref": "#/$defs/stringOrEnv" },
+            "headers": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "timeout": { "$ref": "#/$defs/durationOrEnv" },
+            "interval": { "$ref": "#/$defs/durationOrEnv" }
+          }
+        },
+        "otlp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["endpoint"],
+          "properties": {
+            "endpoint": { "$ref": "#/$defs/stringOrEnv" },
+            "headers": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "timeout": { "$ref": "#/$defs/durationOrEnv" },
+            "interval": { "$ref": "#/$defs/durationOrEnv" }
+          }
+        },
+        "metrics_server": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bind": { "$ref": "#/$defs/stringOrEnv" },
+            "auth_token": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        }
+      }
+    },
+    "hooks": {
+      "$ref": "#/$defs/hooksConfig"
     },
     "feeders": {
       "type": "object",
@@ -191,6 +253,86 @@
         { "$ref": "#/$defs/envPlaceholder" }
       ]
     },
+    "rhaiSource": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["script"],
+          "properties": {
+            "script": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path"],
+          "properties": {
+            "path": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        }
+      ]
+    },
+    "hooksConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "before_request": { "$ref": "#/$defs/rhaiSource" },
+        "after_response": { "$ref": "#/$defs/rhaiSource" },
+        "max_operations": { "$ref": "#/$defs/intOrEnv" }
+      }
+    },
+    "grpcStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method"],
+      "properties": {
+        "method": { "$ref": "#/$defs/stringOrEnv" },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "json": {},
+        "calls_per_connection": { "$ref": "#/$defs/intOrEnv" }
+      }
+    },
+    "wsStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "$ref": "#/$defs/stringOrEnv" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "send_text": { "$ref": "#/$defs/stringOrEnv" },
+        "send_binary_base64": { "$ref": "#/$defs/stringOrEnv" },
+        "frames": { "$ref": "#/$defs/intOrEnv" },
+        "ping_interval": { "$ref": "#/$defs/durationOrEnv" },
+        "send_interval": { "$ref": "#/$defs/durationOrEnv" }
+      }
+    },
+    "sseStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["GET", "POST"]
+        },
+        "path": { "$ref": "#/$defs/stringOrEnv" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "json": {},
+        "body": { "type": "string" },
+        "max_events": { "$ref": "#/$defs/intOrEnv" },
+        "collect_events": { "$ref": "#/$defs/boolOrEnv" }
+      }
+    },
     "step": {
       "type": "object",
       "additionalProperties": false,
@@ -208,6 +350,10 @@
         },
         "json": {},
         "body": { "type": "string" },
+        "grpc": { "$ref": "#/$defs/grpcStep" },
+        "ws": { "$ref": "#/$defs/wsStep" },
+        "sse": { "$ref": "#/$defs/sseStep" },
+        "hooks": { "$ref": "#/$defs/hooksConfig" },
         "think_time": { "type": "string", "minLength": 1 },
         "extract": {
           "type": "object",
@@ -233,6 +379,14 @@
             "additionalProperties": false,
             "properties": {
               "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+              "grpc_status": {
+                "oneOf": [
+                  { "type": "integer", "minimum": 0, "maximum": 16 },
+                  { "$ref": "#/$defs/envPlaceholder" }
+                ]
+              },
+              "min_events": { "$ref": "#/$defs/intOrEnv" },
+              "max_events": { "$ref": "#/$defs/intOrEnv" },
               "jsonpath": { "type": "string", "minLength": 1 },
               "min_len": { "type": "integer", "minimum": 0 },
               "max_len": { "type": "integer", "minimum": 0 },

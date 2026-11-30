@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec};
-use loadbench_core::engine::{DetailedRunSummary, ScenarioRunner};
+use loadbench_core::engine::{DetailedRunSummary, RunnerError, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
 use loadbench_core::transport::{
@@ -62,6 +62,74 @@ pub struct RunArgs {
     pub no_tui: bool,
 }
 
+pub(crate) fn print_unsupported_feature_error(feature: &str, capability: &str, path: &str) {
+    eprintln!(
+        "error[config]: unsupported feature at [{path}]: '{feature}' support for '{capability}' is not compiled into this binary."
+    );
+    eprintln!(
+        "hint: rebuild with `--features {feature}` (or `--all-features`), or use the full release binary."
+    );
+}
+
+pub(crate) fn print_config_error(spec_path: &std::path::Path, err: &ConfigError) {
+    match err {
+        ConfigError::SchemaValidation(violations) => {
+            for v in violations {
+                match v.span {
+                    Some(span) => eprintln!(
+                        "{}:{}:{}: [{}] {}",
+                        spec_path.display(),
+                        span.line,
+                        span.col,
+                        v.instance_path,
+                        v.message
+                    ),
+                    None => {
+                        eprintln!(
+                            "{}: [{}] {}",
+                            spec_path.display(),
+                            v.instance_path,
+                            v.message
+                        )
+                    }
+                }
+            }
+        }
+        ConfigError::EnvResolution(violations) => {
+            for v in violations {
+                match v.span {
+                    Some(span) => eprintln!(
+                        "{}:{}:{}: [{}] {}",
+                        spec_path.display(),
+                        span.line,
+                        span.col,
+                        v.instance_path,
+                        v.message
+                    ),
+                    None => {
+                        eprintln!(
+                            "{}: [{}] {}",
+                            spec_path.display(),
+                            v.instance_path,
+                            v.message
+                        )
+                    }
+                }
+            }
+        }
+        ConfigError::UnsupportedFeature {
+            feature,
+            capability,
+            path,
+        } => {
+            print_unsupported_feature_error(feature, capability, path);
+        }
+        other => {
+            eprintln!("error: {other}");
+        }
+    }
+}
+
 /// Execute `loadbench run`.
 pub fn execute_run(args: &RunArgs) -> ExitCode {
     let validated = match config::validate_file_with_env(
@@ -72,30 +140,8 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
         },
     ) {
         Ok(v) => v,
-        Err(ConfigError::SchemaValidation(violations)) => {
-            for v in violations {
-                eprintln!(
-                    "{}: [{}] {}",
-                    args.spec.display(),
-                    v.instance_path,
-                    v.message
-                );
-            }
-            return ExitCode::from(3);
-        }
-        Err(ConfigError::EnvResolution(violations)) => {
-            for v in violations {
-                eprintln!(
-                    "{}: [{}] {}",
-                    args.spec.display(),
-                    v.instance_path,
-                    v.message
-                );
-            }
-            return ExitCode::from(3);
-        }
         Err(err) => {
-            eprintln!("error: {err}");
+            print_config_error(&args.spec, &err);
             return ExitCode::from(3);
         }
     };
@@ -215,6 +261,14 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     .await
     {
         Ok(r) => r,
+        Err(RunnerError::Config(ConfigError::UnsupportedFeature {
+            feature,
+            capability,
+            path,
+        })) => {
+            print_unsupported_feature_error(feature, capability, &path);
+            return ExitCode::from(3);
+        }
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(3);
@@ -775,5 +829,100 @@ mod tests {
         assert!(report.timestamp.ends_with('Z'));
 
         server.abort();
+    }
+
+    fn default_run_args(spec: PathBuf) -> RunArgs {
+        RunArgs {
+            spec,
+            dry_run: false,
+            smoke: false,
+            policy: None,
+            allow_loopback: false,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            max_rps: None,
+            max_in_flight: None,
+            output_json: None,
+            baseline: None,
+            min_samples: 100,
+            diff_format: "markdown".to_string(),
+            tui: false,
+            no_tui: true,
+        }
+    }
+
+    #[test]
+    fn execute_run_exits_3_for_disabled_features_including_dry_run_and_smoke() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let cases = [
+            (
+                "grpc",
+                "version: \"1\"\nkind: \"grpc\"\ntarget: \"https://grpc.example.com:443\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - grpc:\n          method: \"orders.v1.OrderService/Create\"\n",
+            ),
+            (
+                "ws",
+                "version: \"1\"\nkind: \"ws\"\ntarget: \"wss://ws.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - ws:\n          send_text: \"ping\"\n",
+            ),
+            (
+                "sse",
+                "version: \"1\"\nkind: \"sse\"\ntarget: \"https://sse.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/events\"\n",
+            ),
+            (
+                "http3",
+                "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+            ),
+            (
+                "telemetry",
+                "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  otlp:\n    endpoint: \"https://otel.example.com/v1/metrics\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+            ),
+            (
+                "hooks",
+                "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nhooks:\n  before_request: \"fn before_request(req) {}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+            ),
+        ];
+
+        for (label, yaml) in cases {
+            let path = dir.join(format!("loadbench_run_gate_{pid}_{label}.yaml"));
+            std::fs::write(&path, yaml).unwrap();
+
+            for (dry_run, smoke) in [(false, false), (true, false), (false, true)] {
+                let mut args = default_run_args(path.clone());
+                args.dry_run = dry_run;
+                args.smoke = smoke;
+                // In both slim builds (UnsupportedFeature) and pre-Phase-2 protocol builds (guard),
+                // non-ready specs fail cleanly with ExitCode::from(3).
+                if matches!(label, "grpc" | "ws" | "sse") && !cfg!(feature = "protocols")
+                    || label == "http3" && !cfg!(feature = "http3")
+                    || label == "telemetry" && !cfg!(feature = "telemetry")
+                    || label == "hooks" && !cfg!(feature = "scripting")
+                {
+                    assert_eq!(
+                        execute_run(&args),
+                        ExitCode::from(3),
+                        "{label} (dry_run={dry_run}, smoke={smoke}) must exit 3"
+                    );
+                }
+            }
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_async_exits_3_for_ws_and_disabled_features() {
+        use loadbench_core::config::{SpecKind, StepConfig, WsStepConfig};
+
+        let mut ws_spec = minimal_spec(Vec::new());
+        ws_spec.kind = SpecKind::Ws;
+        ws_spec.target = "wss://ws.example.com".to_string();
+        ws_spec.scenarios[0].steps[0] = StepConfig {
+            ws: Some(WsStepConfig::default()),
+            ..Default::default()
+        };
+
+        let args = default_run_args(PathBuf::from("ws.yaml"));
+        assert_eq!(run_async(&args, ws_spec).await, ExitCode::from(3));
     }
 }

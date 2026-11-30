@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec};
-use loadbench_core::engine::{DetailedRunSummary, ScenarioRunner};
+use loadbench_core::engine::{DetailedRunSummary, RunnerError, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
 use loadbench_core::schedule::{AlertDispatcher, AlertEvent, AlertFormat, CronExpr};
@@ -18,7 +18,8 @@ use loadbench_core::transport::{
 
 use crate::commands::diff::DiffFormat;
 use crate::commands::run::{
-    build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff,
+    build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff, print_config_error,
+    print_unsupported_feature_error,
 };
 
 /// Arguments for `loadbench schedule`.
@@ -92,30 +93,8 @@ pub fn execute_schedule(args: &ScheduleArgs) -> ExitCode {
         },
     ) {
         Ok(v) => v,
-        Err(ConfigError::SchemaValidation(violations)) => {
-            for v in violations {
-                eprintln!(
-                    "{}: [{}] {}",
-                    args.spec.display(),
-                    v.instance_path,
-                    v.message
-                );
-            }
-            return ExitCode::from(3);
-        }
-        Err(ConfigError::EnvResolution(violations)) => {
-            for v in violations {
-                eprintln!(
-                    "{}: [{}] {}",
-                    args.spec.display(),
-                    v.instance_path,
-                    v.message
-                );
-            }
-            return ExitCode::from(3);
-        }
         Err(err) => {
-            eprintln!("error: {err}");
+            print_config_error(&args.spec, &err);
             return ExitCode::from(3);
         }
     };
@@ -352,6 +331,14 @@ async fn run_single_iteration(
     .await
     {
         Ok(r) => r,
+        Err(RunnerError::Config(ConfigError::UnsupportedFeature {
+            feature,
+            capability,
+            path,
+        })) => {
+            print_unsupported_feature_error(feature, capability, &path);
+            return ExitCode::from(3);
+        }
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(3);
@@ -1120,5 +1107,86 @@ mod tests {
         );
 
         hook_handle.abort();
+    }
+
+    #[test]
+    fn execute_schedule_exits_3_for_disabled_features() {
+        let cases = [
+            (
+                "grpc",
+                !cfg!(feature = "protocols"),
+                "version: \"1\"\nkind: \"grpc\"\ntarget: \"https://grpc.example.com:443\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - grpc:\n          method: \"orders.v1.OrderService/Create\"\n",
+            ),
+            (
+                "http3",
+                !cfg!(feature = "http3"),
+                "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+            ),
+            (
+                "telemetry",
+                !cfg!(feature = "telemetry"),
+                "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  metrics_server:\n    bind: \"127.0.0.1:9090\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+            ),
+            (
+                "hooks",
+                !cfg!(feature = "scripting"),
+                "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nhooks:\n  after_response: \"fn after_response(res) {}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
+            ),
+        ];
+
+        for (label, should_be_disabled, yaml) in cases {
+            if !should_be_disabled {
+                continue;
+            }
+            let path = unique_temp_path(&format!("loadbench_schedule_gate_{label}"), "yaml");
+            std::fs::write(&path, yaml).unwrap();
+            let args = ScheduleArgs {
+                spec: path.clone(),
+                cron: None,
+                webhook: None,
+                alert_format: "generic".to_string(),
+                baseline: None,
+                once: true,
+                policy: None,
+                allow_loopback: false,
+                allow_private_cidrs: false,
+                allow_hosts: None,
+                min_samples: 100,
+            };
+            let code = execute_schedule(&args);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(code, ExitCode::from(3), "{label} must exit 3");
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_async_once_exits_3_for_disabled_protocol_spec() {
+        use loadbench_core::config::{SpecKind, StepConfig, WsStepConfig};
+
+        let mut ws_spec = build_spec("https://ws.example.com", "http_req_failed < 0.01");
+        ws_spec.kind = SpecKind::Ws;
+        ws_spec.target = "wss://ws.example.com".to_string();
+        ws_spec.scenarios[0].steps[0] = StepConfig {
+            ws: Some(WsStepConfig::default()),
+            ..Default::default()
+        };
+
+        let args = ScheduleArgs {
+            spec: PathBuf::from("ws.yaml"),
+            cron: None,
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: false,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+        };
+        assert_eq!(
+            schedule_async(&args, ws_spec, None, AlertFormat::Generic, Redactor::new()).await,
+            ExitCode::from(3)
+        );
     }
 }

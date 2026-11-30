@@ -17,7 +17,10 @@ pub use checks::{
     CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_check, validate_check,
 };
 pub use env::{EnvLookup, EnvOptions, EnvViolation, ProcessEnv, resolve_and_coerce};
-pub use lifecycle::{AuthConfig, Setup, Teardown, validate_lifecycle, validate_step};
+pub use lifecycle::{
+    AuthConfig, Setup, Teardown, validate_hooks, validate_lifecycle, validate_step,
+    validate_step_for_kind,
+};
 pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
     FeederConfig, FeederMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig, MetricsServerSpecConfig,
@@ -105,10 +108,31 @@ pub enum ConfigError {
         instance_path: String,
         message: String,
     },
+    #[error(
+        "unsupported feature at [{path}]: '{feature}' is disabled in this build for '{capability}'; rebuild with '--features {feature}' or '--all-features'"
+    )]
+    UnsupportedFeature {
+        feature: &'static str,
+        capability: &'static str,
+        path: String,
+    },
     #[error("failed to deserialize typed spec: {0}")]
     Deserialization(String),
     #[error(transparent)]
     LabelCardinality(#[from] crate::metrics::CardinalityError),
+}
+
+impl ConfigError {
+    /// Return the primary [`SourceSpan`] associated with this error, if any.
+    #[must_use]
+    pub fn span(&self) -> Option<SourceSpan> {
+        match self {
+            Self::UnsupportedYaml { span, .. } => Some(*span),
+            Self::SchemaValidation(violations) => violations.iter().find_map(|v| v.span),
+            Self::EnvResolution(violations) => violations.iter().find_map(|v| v.span),
+            _ => None,
+        }
+    }
 }
 
 /// Read and validate a `loadbench.yaml` file from disk, including `${ENV_VAR}` resolution,
@@ -165,9 +189,16 @@ pub fn validate_str_with_env(
         validate_spec(&parsed)?;
         Some(parsed)
     } else if let Ok(parsed) = serde_json::from_value::<Spec>(resolved.value.clone()) {
-        validate_spec(&parsed)?;
+        check_spec_features(&parsed)?;
+        validate_spec_semantics_inner(&parsed, true)?;
         Some(parsed)
     } else {
+        check_value_features(&resolved.value)?;
+        let mut normalized = resolved.value.clone();
+        normalize_unresolved_placeholders_for_semantics(&mut normalized);
+        let parsed: Spec = serde_json::from_value(normalized)
+            .map_err(|e| ConfigError::Deserialization(e.to_string()))?;
+        validate_spec_semantics_inner(&parsed, true)?;
         None
     };
 
@@ -255,12 +286,465 @@ fn validate_against_schema(
     Ok(())
 }
 
-/// Run semantic validation on a deserialized [`Spec`].
+/// Verify that every optional capability used by [`Spec`] is compiled into this build.
+///
+/// Always fails fast with [`ConfigError::UnsupportedFeature`] instead of silently ignoring
+/// disabled features (`protocols`, `http3`, `telemetry`, `scripting`).
+pub fn check_spec_features(spec: &Spec) -> Result<(), ConfigError> {
+    if !cfg!(feature = "protocols") {
+        match spec.kind {
+            SpecKind::Grpc => {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "protocols",
+                    capability: "grpc",
+                    path: "/kind".to_string(),
+                });
+            }
+            SpecKind::Ws => {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "protocols",
+                    capability: "ws",
+                    path: "/kind".to_string(),
+                });
+            }
+            SpecKind::Sse => {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "protocols",
+                    capability: "sse",
+                    path: "/kind".to_string(),
+                });
+            }
+            SpecKind::Http | SpecKind::Http3 => {}
+        }
+
+        if spec.grpc.is_some() {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "grpc",
+                path: "/grpc".to_string(),
+            });
+        }
+
+        for (idx, step) in spec.setup.iter().enumerate() {
+            check_step_protocol_features(step, &format!("/setup/{idx}"))?;
+        }
+        for (idx, step) in spec.teardown.iter().enumerate() {
+            check_step_protocol_features(step, &format!("/teardown/{idx}"))?;
+        }
+        if let Some(auth) = &spec.auth {
+            check_step_protocol_features(&auth.step, "/auth/step")?;
+        }
+        for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+            for (st_idx, step) in scenario.steps.iter().enumerate() {
+                check_step_protocol_features(step, &format!("/scenarios/{s_idx}/steps/{st_idx}"))?;
+            }
+        }
+    }
+
+    if !cfg!(feature = "http3") && spec.kind == SpecKind::Http3 {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "http3",
+            capability: "http3",
+            path: "/kind".to_string(),
+        });
+    }
+
+    if !cfg!(feature = "telemetry")
+        && let Some(tel) = &spec.telemetry
+    {
+        let (capability, path) = if tel.prometheus_remote_write.is_some() {
+            (
+                "prometheus_remote_write",
+                "/telemetry/prometheus_remote_write",
+            )
+        } else if tel.otlp.is_some() {
+            ("otlp", "/telemetry/otlp")
+        } else if tel.metrics_server.is_some() {
+            ("metrics_server", "/telemetry/metrics_server")
+        } else {
+            ("telemetry", "/telemetry")
+        };
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "telemetry",
+            capability,
+            path: path.to_string(),
+        });
+    }
+
+    if !cfg!(feature = "scripting") {
+        if spec.hooks.is_some() {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                path: "/hooks".to_string(),
+            });
+        }
+        for (idx, step) in spec.setup.iter().enumerate() {
+            if step.hooks.is_some() {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "scripting",
+                    capability: "hooks",
+                    path: format!("/setup/{idx}/hooks"),
+                });
+            }
+        }
+        for (idx, step) in spec.teardown.iter().enumerate() {
+            if step.hooks.is_some() {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "scripting",
+                    capability: "hooks",
+                    path: format!("/teardown/{idx}/hooks"),
+                });
+            }
+        }
+        if spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some()) {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                path: "/auth/step/hooks".to_string(),
+            });
+        }
+        for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+            for (st_idx, step) in scenario.steps.iter().enumerate() {
+                if step.hooks.is_some() {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "scripting",
+                        capability: "hooks",
+                        path: format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_step_protocol_features(step: &StepConfig, step_path: &str) -> Result<(), ConfigError> {
+    if step.grpc.is_some() {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "protocols",
+            capability: "grpc",
+            path: format!("{step_path}/grpc"),
+        });
+    }
+    if step.ws.is_some() {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "protocols",
+            capability: "ws",
+            path: format!("{step_path}/ws"),
+        });
+    }
+    if step.sse.is_some() {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "protocols",
+            capability: "sse",
+            path: format!("{step_path}/sse"),
+        });
+    }
+    Ok(())
+}
+
+/// Verify that every optional capability used by a raw JSON spec [`Value`] is compiled into this
+/// build.
+///
+/// Mirrors [`check_spec_features`] for documents that contain unresolved `${ENV_VAR}` placeholders
+/// in typed (`intOrEnv`/`numberOrEnv`/`boolOrEnv`) fields and cannot yet deserialize into [`Spec`].
+pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
+    if !cfg!(feature = "protocols") {
+        if let Some(kind) = value.get("kind").and_then(Value::as_str) {
+            match kind {
+                "grpc" => {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "protocols",
+                        capability: "grpc",
+                        path: "/kind".to_string(),
+                    });
+                }
+                "ws" => {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "protocols",
+                        capability: "ws",
+                        path: "/kind".to_string(),
+                    });
+                }
+                "sse" => {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "protocols",
+                        capability: "sse",
+                        path: "/kind".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if value.get("grpc").is_some_and(|v| !v.is_null()) {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "grpc",
+                path: "/grpc".to_string(),
+            });
+        }
+
+        if let Some(setup) = value.get("setup").and_then(Value::as_array) {
+            for (idx, step) in setup.iter().enumerate() {
+                check_value_step_protocol_features(step, &format!("/setup/{idx}"))?;
+            }
+        }
+        if let Some(teardown) = value.get("teardown").and_then(Value::as_array) {
+            for (idx, step) in teardown.iter().enumerate() {
+                check_value_step_protocol_features(step, &format!("/teardown/{idx}"))?;
+            }
+        }
+        if let Some(auth_step) = value
+            .get("auth")
+            .and_then(|a| a.get("step"))
+            .filter(|v| !v.is_null())
+        {
+            check_value_step_protocol_features(auth_step, "/auth/step")?;
+        }
+        if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
+            for (s_idx, scenario) in scenarios.iter().enumerate() {
+                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                    for (st_idx, step) in steps.iter().enumerate() {
+                        check_value_step_protocol_features(
+                            step,
+                            &format!("/scenarios/{s_idx}/steps/{st_idx}"),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    if !cfg!(feature = "http3") && value.get("kind").and_then(Value::as_str) == Some("http3") {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "http3",
+            capability: "http3",
+            path: "/kind".to_string(),
+        });
+    }
+
+    if !cfg!(feature = "telemetry")
+        && let Some(tel) = value.get("telemetry").filter(|v| !v.is_null())
+    {
+        let (capability, path) = if tel
+            .get("prometheus_remote_write")
+            .is_some_and(|v| !v.is_null())
+        {
+            (
+                "prometheus_remote_write",
+                "/telemetry/prometheus_remote_write",
+            )
+        } else if tel.get("otlp").is_some_and(|v| !v.is_null()) {
+            ("otlp", "/telemetry/otlp")
+        } else if tel.get("metrics_server").is_some_and(|v| !v.is_null()) {
+            ("metrics_server", "/telemetry/metrics_server")
+        } else {
+            ("telemetry", "/telemetry")
+        };
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "telemetry",
+            capability,
+            path: path.to_string(),
+        });
+    }
+
+    if !cfg!(feature = "scripting") {
+        if value.get("hooks").is_some_and(|v| !v.is_null()) {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                path: "/hooks".to_string(),
+            });
+        }
+        if let Some(setup) = value.get("setup").and_then(Value::as_array) {
+            for (idx, step) in setup.iter().enumerate() {
+                if step.get("hooks").is_some_and(|v| !v.is_null()) {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "scripting",
+                        capability: "hooks",
+                        path: format!("/setup/{idx}/hooks"),
+                    });
+                }
+            }
+        }
+        if let Some(teardown) = value.get("teardown").and_then(Value::as_array) {
+            for (idx, step) in teardown.iter().enumerate() {
+                if step.get("hooks").is_some_and(|v| !v.is_null()) {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "scripting",
+                        capability: "hooks",
+                        path: format!("/teardown/{idx}/hooks"),
+                    });
+                }
+            }
+        }
+        if value
+            .get("auth")
+            .and_then(|a| a.get("step"))
+            .and_then(|s| s.get("hooks"))
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                path: "/auth/step/hooks".to_string(),
+            });
+        }
+        if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
+            for (s_idx, scenario) in scenarios.iter().enumerate() {
+                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                    for (st_idx, step) in steps.iter().enumerate() {
+                        if step.get("hooks").is_some_and(|v| !v.is_null()) {
+                            return Err(ConfigError::UnsupportedFeature {
+                                feature: "scripting",
+                                capability: "hooks",
+                                path: format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_value_step_protocol_features(step: &Value, step_path: &str) -> Result<(), ConfigError> {
+    if step.get("grpc").is_some_and(|v| !v.is_null()) {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "protocols",
+            capability: "grpc",
+            path: format!("{step_path}/grpc"),
+        });
+    }
+    if step.get("ws").is_some_and(|v| !v.is_null()) {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "protocols",
+            capability: "ws",
+            path: format!("{step_path}/ws"),
+        });
+    }
+    if step.get("sse").is_some_and(|v| !v.is_null()) {
+        return Err(ConfigError::UnsupportedFeature {
+            feature: "protocols",
+            capability: "sse",
+            path: format!("{step_path}/sse"),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_unresolved_placeholders_for_semantics(value: &mut Value) {
+    normalize_placeholders_at(value, "");
+}
+
+fn normalize_placeholders_at(node: &mut Value, pointer: &str) {
+    match node {
+        Value::String(s) if s.contains("${") => {
+            if let Some(replacement) = placeholder_replacement_for_pointer(pointer) {
+                *node = replacement;
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let child_ptr = format!("{pointer}/{idx}");
+                normalize_placeholders_at(item, &child_ptr);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let child_ptr = format!("{pointer}/{}", escape_json_pointer(k));
+                normalize_placeholders_at(v, &child_ptr);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn step_subpath<'a>(segs: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    match segs {
+        ["scenarios", _, "steps", _, rest @ ..]
+        | ["setup", _, rest @ ..]
+        | ["teardown", _, rest @ ..]
+        | ["auth", "step", rest @ ..] => Some(rest),
+        _ => None,
+    }
+}
+
+fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
+    let segs: Vec<&str> = pointer.split('/').skip(1).collect();
+
+    if let Some(step_rest) = step_subpath(segs.as_slice()) {
+        return match step_rest {
+            ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
+            ["grpc", "calls_per_connection"] => Some(Value::Number(1u64.into())),
+            ["ws", "frames"] => Some(Value::Number(1u64.into())),
+            ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
+            ["sse", "collect_events"] => Some(Value::Bool(true)),
+            ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
+            ["checks", _, "min_events" | "min_len" | "min_matches"] => {
+                Some(Value::Number(0u64.into()))
+            }
+            ["checks", _, "max_events" | "max_len" | "max_matches"] => {
+                Some(Value::Number(usize::MAX.into()))
+            }
+            _ => None,
+        };
+    }
+
+    match segs.as_slice() {
+        ["safety", "max_rps" | "max_in_flight"] => Some(Value::Number(1u64.into())),
+        ["safety", "abort_on", "error_rate"] => Number::from_f64(0.5).map(Value::Number),
+        ["safety", "abort_on", "min_samples"] => Some(Value::Number(1u64.into())),
+        ["grpc", "reflection"] => Some(Value::Bool(true)),
+        ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
+        [
+            "phases",
+            _,
+            "rate" | "start_rate" | "end_rate" | "vus" | "start_vus" | "end_vus" | "max_in_flight",
+        ] => Some(Value::Number(1u64.into())),
+        ["phases", _, "record_metrics"] => Some(Value::Bool(true)),
+        ["scenarios", _, "weight"] => Some(Value::Number(1u64.into())),
+        ["scenarios", _, "retry_on", "max_retries"] => Some(Value::Number(1u64.into())),
+        _ => None,
+    }
+}
+
+/// Run feature-gate checks and full semantic validation on a deserialized [`Spec`].
 pub fn validate_spec(spec: &Spec) -> Result<(), ConfigError> {
-    spec.timeouts.connect_duration()?;
-    spec.timeouts.tls_duration()?;
-    spec.timeouts.request_duration()?;
-    spec.timeouts.graceful_stop_duration()?;
+    check_spec_features(spec)?;
+    validate_spec_semantics(spec)
+}
+
+/// Run semantic validation on a deserialized [`Spec`] independent of compiled Cargo features.
+pub fn validate_spec_semantics(spec: &Spec) -> Result<(), ConfigError> {
+    validate_spec_semantics_inner(spec, false)
+}
+
+fn validate_spec_semantics_inner(
+    spec: &Spec,
+    allow_unresolved_placeholders: bool,
+) -> Result<(), ConfigError> {
+    if !(allow_unresolved_placeholders && spec.target.contains("${")) {
+        validate_target_url(spec.kind, &spec.target)?;
+    }
+
+    if !(allow_unresolved_placeholders && spec.timeouts.connect.contains("${")) {
+        spec.timeouts.connect_duration()?;
+    }
+    if !(allow_unresolved_placeholders && spec.timeouts.tls.contains("${")) {
+        spec.timeouts.tls_duration()?;
+    }
+    if !(allow_unresolved_placeholders && spec.timeouts.request.contains("${")) {
+        spec.timeouts.request_duration()?;
+    }
+    if !(allow_unresolved_placeholders && spec.timeouts.graceful_stop.contains("${")) {
+        spec.timeouts.graceful_stop_duration()?;
+    }
 
     if let Some(abort_on) = &spec.safety.abort_on {
         if !(0.0..=1.0).contains(&abort_on.error_rate) {
@@ -269,24 +753,173 @@ pub fn validate_spec(spec: &Spec) -> Result<(), ConfigError> {
                 message: "error_rate must be between 0.0 and 1.0".to_string(),
             });
         }
-        let window = parse_duration(&abort_on.window, "/safety/abort_on/window")?;
-        if window.is_zero() {
-            return Err(ConfigError::SemanticValidation {
-                instance_path: "/safety/abort_on/window".to_string(),
-                message: "abort_on.window must be greater than 0".to_string(),
-            });
+        if !(allow_unresolved_placeholders && abort_on.window.contains("${")) {
+            let window = parse_duration(&abort_on.window, "/safety/abort_on/window")?;
+            if window.is_zero() {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: "/safety/abort_on/window".to_string(),
+                    message: "abort_on.window must be greater than 0".to_string(),
+                });
+            }
         }
     }
 
-    lifecycle::validate_lifecycle(&spec.setup, &spec.teardown, spec.auth.as_ref())?;
+    match (spec.kind, &spec.grpc) {
+        (SpecKind::Grpc, None) => {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/grpc".to_string(),
+                message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
+            });
+        }
+        (SpecKind::Grpc, Some(grpc_cfg)) => {
+            for (idx, p) in grpc_cfg.proto_files.iter().enumerate() {
+                if p.trim().is_empty() {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: format!("/grpc/proto_files/{idx}"),
+                        message: "grpc.proto_files entries must not be empty".to_string(),
+                    });
+                }
+            }
+            for (idx, inc) in grpc_cfg.include_paths.iter().enumerate() {
+                if inc.trim().is_empty() {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: format!("/grpc/include_paths/{idx}"),
+                        message: "grpc.include_paths entries must not be empty".to_string(),
+                    });
+                }
+            }
+            if let Some(desc) = &grpc_cfg.descriptor_set
+                && desc.trim().is_empty()
+            {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: "/grpc/descriptor_set".to_string(),
+                    message: "grpc.descriptor_set must not be empty".to_string(),
+                });
+            }
+            let has_descriptor = grpc_cfg
+                .descriptor_set
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if grpc_cfg.proto_files.is_empty() && !has_descriptor && !grpc_cfg.reflection {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: "/grpc".to_string(),
+                    message: "grpc configuration must specify non-empty 'proto_files', 'descriptor_set', or 'reflection: true'".to_string(),
+                });
+            }
+        }
+        (_, Some(_)) => {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/grpc".to_string(),
+                message: "'grpc' block is only valid when kind is 'grpc'".to_string(),
+            });
+        }
+        (_, None) => {}
+    }
+
+    if let Some(tel) = &spec.telemetry {
+        if !(allow_unresolved_placeholders && tel.region.contains("${"))
+            && tel.region.trim().is_empty()
+        {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/telemetry/region".to_string(),
+                message: "telemetry.region must not be empty".to_string(),
+            });
+        }
+        if let Some(rw) = &tel.prometheus_remote_write {
+            if !(allow_unresolved_placeholders && rw.endpoint.contains("${")) {
+                validate_http_url(&rw.endpoint, "/telemetry/prometheus_remote_write/endpoint")?;
+            }
+            if !(allow_unresolved_placeholders && rw.timeout.contains("${")) {
+                let dur =
+                    parse_duration(&rw.timeout, "/telemetry/prometheus_remote_write/timeout")?;
+                if dur.is_zero() {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: "/telemetry/prometheus_remote_write/timeout".to_string(),
+                        message: "telemetry.prometheus_remote_write.timeout must be greater than 0"
+                            .to_string(),
+                    });
+                }
+            }
+            if !(allow_unresolved_placeholders && rw.interval.contains("${")) {
+                let dur =
+                    parse_duration(&rw.interval, "/telemetry/prometheus_remote_write/interval")?;
+                if dur.is_zero() {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: "/telemetry/prometheus_remote_write/interval".to_string(),
+                        message:
+                            "telemetry.prometheus_remote_write.interval must be greater than 0"
+                                .to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(otlp) = &tel.otlp {
+            if !(allow_unresolved_placeholders && otlp.endpoint.contains("${")) {
+                validate_http_url(&otlp.endpoint, "/telemetry/otlp/endpoint")?;
+            }
+            if !(allow_unresolved_placeholders && otlp.timeout.contains("${")) {
+                let dur = parse_duration(&otlp.timeout, "/telemetry/otlp/timeout")?;
+                if dur.is_zero() {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: "/telemetry/otlp/timeout".to_string(),
+                        message: "telemetry.otlp.timeout must be greater than 0".to_string(),
+                    });
+                }
+            }
+            if !(allow_unresolved_placeholders && otlp.interval.contains("${")) {
+                let dur = parse_duration(&otlp.interval, "/telemetry/otlp/interval")?;
+                if dur.is_zero() {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: "/telemetry/otlp/interval".to_string(),
+                        message: "telemetry.otlp.interval must be greater than 0".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(ms) = &tel.metrics_server {
+            if !(allow_unresolved_placeholders && ms.bind.contains("${"))
+                && ms.bind.parse::<std::net::SocketAddr>().is_err()
+            {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: "/telemetry/metrics_server/bind".to_string(),
+                    message: format!(
+                        "invalid SocketAddr '{}' for telemetry.metrics_server.bind",
+                        ms.bind
+                    ),
+                });
+            }
+            if let Some(tok) = &ms.auth_token
+                && !(allow_unresolved_placeholders && tok.contains("${"))
+                && tok.trim().is_empty()
+            {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: "/telemetry/metrics_server/auth_token".to_string(),
+                    message: "telemetry.metrics_server.auth_token must not be empty".to_string(),
+                });
+            }
+        }
+    }
+
+    if let Some(hooks) = &spec.hooks {
+        lifecycle::validate_hooks(hooks, "/hooks")?;
+    }
+
+    lifecycle::validate_lifecycle_with_options(
+        &spec.setup,
+        &spec.teardown,
+        spec.auth.as_ref(),
+        allow_unresolved_placeholders,
+    )?;
 
     for (idx, phase) in spec.phases.iter().enumerate() {
-        let dur = parse_duration(&phase.duration, &format!("/phases/{idx}/duration"))?;
-        if dur.is_zero() {
-            return Err(ConfigError::SemanticValidation {
-                instance_path: format!("/phases/{idx}/duration"),
-                message: "phase duration must be greater than 0".to_string(),
-            });
+        if !(allow_unresolved_placeholders && phase.duration.contains("${")) {
+            let dur = parse_duration(&phase.duration, &format!("/phases/{idx}/duration"))?;
+            if dur.is_zero() {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("/phases/{idx}/duration"),
+                    message: "phase duration must be greater than 0".to_string(),
+                });
+            }
         }
         match phase.executor {
             ExecutorKind::ConstantArrivalRate if phase.rate.is_none() => {
@@ -322,10 +955,84 @@ pub fn validate_spec(spec: &Spec) -> Result<(), ConfigError> {
 
     for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
         for (st_idx, step) in scenario.steps.iter().enumerate() {
-            lifecycle::validate_step(step, &format!("/scenarios/{s_idx}/steps/{st_idx}"))?;
+            lifecycle::validate_step_for_kind_with_options(
+                spec.kind,
+                step,
+                &format!("/scenarios/{s_idx}/steps/{st_idx}"),
+                allow_unresolved_placeholders,
+            )?;
         }
     }
 
+    Ok(())
+}
+
+fn spec_kind_name(kind: SpecKind) -> &'static str {
+    match kind {
+        SpecKind::Http => "http",
+        SpecKind::Grpc => "grpc",
+        SpecKind::Ws => "ws",
+        SpecKind::Sse => "sse",
+        SpecKind::Http3 => "http3",
+    }
+}
+
+fn validate_target_url(kind: SpecKind, target: &str) -> Result<(), ConfigError> {
+    let parsed = url::Url::parse(target).map_err(|err| ConfigError::SemanticValidation {
+        instance_path: "/target".to_string(),
+        message: format!("invalid target URL '{target}': {err}"),
+    })?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: "/target".to_string(),
+            message: format!("target URL '{target}' must include a host"),
+        });
+    }
+    let scheme = parsed.scheme();
+    let allowed = match kind {
+        SpecKind::Http | SpecKind::Sse => matches!(scheme, "http" | "https"),
+        SpecKind::Http3 => scheme == "https",
+        SpecKind::Ws => matches!(scheme, "ws" | "wss"),
+        SpecKind::Grpc => matches!(scheme, "http" | "https" | "grpc" | "grpcs"),
+    };
+    if !allowed {
+        let expected = match kind {
+            SpecKind::Http | SpecKind::Sse => "'http' or 'https'",
+            SpecKind::Http3 => "'https'",
+            SpecKind::Ws => "'ws' or 'wss'",
+            SpecKind::Grpc => "'http', 'https', 'grpc', or 'grpcs'",
+        };
+        return Err(ConfigError::SemanticValidation {
+            instance_path: "/target".to_string(),
+            message: format!(
+                "unsupported target URL scheme '{scheme}' for kind '{}'; expected {expected}",
+                spec_kind_name(kind)
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_http_url(raw: &str, instance_path: &str) -> Result<(), ConfigError> {
+    let parsed = url::Url::parse(raw).map_err(|err| ConfigError::SemanticValidation {
+        instance_path: instance_path.to_string(),
+        message: format!("invalid URL '{raw}': {err}"),
+    })?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("URL '{raw}' must include a host"),
+        });
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!(
+                "unsupported URL scheme '{}' at [{instance_path}]; expected 'http' or 'https'",
+                parsed.scheme()
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -945,9 +1652,24 @@ scenarios:
             ("STEP_MAX_OPS".to_string(), "2000".to_string()),
         ]);
 
-        let validated = validate_str_with_env(yaml_http, &env, EnvOptions::default())
-            .expect("http spec with telemetry and hooks must validate end-to-end");
-        let spec = validated.spec.expect("Spec must deserialize");
+        // Unconditional schema + env + semantic validation (independent of Cargo feature flags).
+        let initial_http = validate_str(yaml_http).expect("http pre-coercion schema must pass");
+        let resolved_http = env::resolve_and_coerce(
+            &initial_http.value,
+            &initial_http.spans,
+            &env,
+            EnvOptions::default(),
+        )
+        .expect("http env coercion must pass");
+        validate_against_schema(
+            &resolved_http.value,
+            &initial_http.spans,
+            &resolved_http.resolved_secrets,
+        )
+        .expect("http post-coercion schema must pass");
+        let spec: Spec =
+            serde_json::from_value(resolved_http.value).expect("Spec must deserialize");
+        validate_spec_semantics(&spec).expect("http spec semantics must pass");
         let telemetry = spec.telemetry.as_ref().expect("telemetry present");
         assert_eq!(telemetry.region, "local");
         let rw = telemetry.prometheus_remote_write.as_ref().unwrap();
@@ -990,7 +1712,42 @@ scenarios:
             .expect("round-tripped Spec must deserialize cleanly");
         assert_eq!(round_tripped, spec);
 
-        // HTTP/3 spec validates end-to-end as well.
+        #[cfg(all(feature = "telemetry", feature = "scripting"))]
+        {
+            let validated = validate_str_with_env(yaml_http, &env, EnvOptions::default())
+                .expect("http spec with telemetry and hooks must validate when enabled");
+            assert_eq!(validated.spec.unwrap(), spec);
+        }
+
+        #[cfg(not(feature = "telemetry"))]
+        {
+            let err = validate_str_with_env(yaml_http, &env, EnvOptions::default())
+                .expect_err("telemetry disabled must fail fast");
+            assert!(matches!(
+                err,
+                ConfigError::UnsupportedFeature {
+                    feature: "telemetry",
+                    capability: "prometheus_remote_write",
+                    ref path,
+                } if path == "/telemetry/prometheus_remote_write"
+            ));
+        }
+
+        #[cfg(all(feature = "telemetry", not(feature = "scripting")))]
+        {
+            let err = validate_str_with_env(yaml_http, &env, EnvOptions::default())
+                .expect_err("scripting disabled must fail fast");
+            assert!(matches!(
+                err,
+                ConfigError::UnsupportedFeature {
+                    feature: "scripting",
+                    capability: "hooks",
+                    ref path,
+                } if path == "/hooks"
+            ));
+        }
+
+        // HTTP/3 spec validates semantically unconditionally, and gates on http3/telemetry features.
         let yaml_http3 = r#"
 version: "1"
 kind: "http3"
@@ -1011,11 +1768,33 @@ scenarios:
         checks:
           - status: 200
 "#;
-        let h3_validated = validate_str_with_env(yaml_http3, &env, EnvOptions::default())
-            .expect("http3 spec must validate end-to-end");
-        let h3_spec = h3_validated.spec.expect("http3 Spec must deserialize");
+        let initial_h3 = validate_str(yaml_http3).expect("http3 schema must pass");
+        let h3_spec: Spec =
+            serde_json::from_value(initial_h3.value).expect("http3 Spec must deserialize");
+        validate_spec_semantics(&h3_spec).expect("http3 spec semantics must pass");
         assert_eq!(h3_spec.kind, SpecKind::Http3);
-        assert_eq!(h3_spec.telemetry.unwrap().region, "us-west-2");
+        assert_eq!(h3_spec.telemetry.as_ref().unwrap().region, "us-west-2");
+
+        #[cfg(all(feature = "http3", feature = "telemetry"))]
+        {
+            let h3_validated = validate_str_with_env(yaml_http3, &env, EnvOptions::default())
+                .expect("http3 spec must validate when http3 and telemetry are enabled");
+            assert_eq!(h3_validated.spec.unwrap(), h3_spec);
+        }
+
+        #[cfg(not(feature = "http3"))]
+        {
+            let err = validate_str_with_env(yaml_http3, &env, EnvOptions::default())
+                .expect_err("http3 disabled must fail fast");
+            assert!(matches!(
+                err,
+                ConfigError::UnsupportedFeature {
+                    feature: "http3",
+                    capability: "http3",
+                    ref path,
+                } if path == "/kind"
+            ));
+        }
     }
 
     #[test]
@@ -1416,5 +2195,790 @@ scenarios:
         assert!(!rendered.contains("prom-secret-999"));
         assert!(!rendered.contains("otlp-secret-888"));
         assert!(!rendered.contains("metrics-secret-777"));
+    }
+
+    fn minimal_http_spec() -> Spec {
+        let env: HashMap<String, String> = HashMap::new();
+        validate_str_with_env(VALID_SPEC, &env, EnvOptions::default())
+            .expect("VALID_SPEC must pass")
+            .spec
+            .expect("Spec must materialize")
+    }
+
+    #[test]
+    fn config_error_span_returns_primary_source_span() {
+        let yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://a.test\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: 1\n    duration: \"1s\"\n    record_metrics: yes\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/\"\n";
+        let err = validate_str(yaml).expect_err("must fail schema");
+        let span = err.span().expect("schema error must expose span");
+        assert_eq!(span.line, 9);
+
+        let feature_err = ConfigError::UnsupportedFeature {
+            feature: "telemetry",
+            capability: "otlp",
+            path: "/telemetry/otlp".to_string(),
+        };
+        assert!(feature_err.span().is_none());
+        let msg = feature_err.to_string();
+        assert!(msg.contains("/telemetry/otlp"));
+        assert!(msg.contains("--features telemetry"));
+        assert!(msg.contains("--all-features"));
+    }
+
+    #[test]
+    fn validate_spec_semantics_enforces_target_schemes_grpc_telemetry_hooks_and_lifecycle() {
+        // Target schemes per SpecKind
+        let mut s = minimal_http_spec();
+        s.target = "ws://example.com".to_string();
+        assert!(validate_spec_semantics(&s).is_err());
+        s.target = "not a url".to_string();
+        assert!(validate_spec_semantics(&s).is_err());
+
+        let mut h3 = minimal_http_spec();
+        h3.kind = SpecKind::Http3;
+        h3.target = "http://insecure.example.com".to_string();
+        assert!(validate_spec_semantics(&h3).is_err());
+        h3.target = "https://quic.example.com".to_string();
+        validate_spec_semantics(&h3).unwrap();
+
+        let mut ws = minimal_http_spec();
+        ws.kind = SpecKind::Ws;
+        ws.scenarios[0].steps[0] = StepConfig {
+            ws: Some(WsStepConfig {
+                send_text: Some("hi".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ws.target = "https://ws.example.com".to_string();
+        assert!(validate_spec_semantics(&ws).is_err());
+        ws.target = "wss://ws.example.com".to_string();
+        validate_spec_semantics(&ws).unwrap();
+
+        let mut sse = minimal_http_spec();
+        sse.kind = SpecKind::Sse;
+        sse.scenarios[0].steps[0] = StepConfig {
+            sse: Some(SseStepConfig {
+                path: "/events".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sse.target = "wss://sse.example.com".to_string();
+        assert!(validate_spec_semantics(&sse).is_err());
+        sse.target = "https://sse.example.com".to_string();
+        validate_spec_semantics(&sse).unwrap();
+
+        let mut grpc = minimal_http_spec();
+        grpc.kind = SpecKind::Grpc;
+        grpc.target = "grpcs://grpc.example.com:443".to_string();
+        grpc.scenarios[0].steps[0] = StepConfig {
+            grpc: Some(GrpcStepConfig {
+                method: "orders.v1.OrderService/Create".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Missing top-level spec.grpc fails
+        assert!(validate_spec_semantics(&grpc).is_err());
+        // Empty spec.grpc fails
+        grpc.grpc = Some(GrpcSpecConfig::default());
+        assert!(validate_spec_semantics(&grpc).is_err());
+        // Whitespace proto_files entry fails
+        grpc.grpc = Some(GrpcSpecConfig {
+            proto_files: vec!["  ".to_string()],
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&grpc).is_err());
+        // Reflection: true passes
+        grpc.grpc = Some(GrpcSpecConfig {
+            reflection: true,
+            ..Default::default()
+        });
+        validate_spec_semantics(&grpc).unwrap();
+        // Wrong target scheme fails
+        grpc.target = "ws://grpc.example.com".to_string();
+        assert!(validate_spec_semantics(&grpc).is_err());
+
+        // spec.grpc on kind: http fails
+        let mut http_with_grpc_cfg = minimal_http_spec();
+        http_with_grpc_cfg.grpc = Some(GrpcSpecConfig {
+            reflection: true,
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&http_with_grpc_cfg).is_err());
+
+        // Telemetry semantic checks
+        let mut tel = minimal_http_spec();
+        tel.telemetry = Some(TelemetryConfig {
+            region: "  ".to_string(),
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&tel).is_err());
+
+        tel.telemetry = Some(TelemetryConfig {
+            region: "local".to_string(),
+            prometheus_remote_write: Some(RemoteWriteSpecConfig {
+                endpoint: "ftp://prom.example.com".to_string(),
+                headers: Default::default(),
+                timeout: "10s".to_string(),
+                interval: "10s".to_string(),
+            }),
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&tel).is_err());
+
+        tel.telemetry = Some(TelemetryConfig {
+            region: "local".to_string(),
+            otlp: Some(OtlpSpecConfig {
+                endpoint: "https://otel.example.com/v1/metrics".to_string(),
+                headers: Default::default(),
+                timeout: "0s".to_string(),
+                interval: "10s".to_string(),
+            }),
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&tel).is_err());
+
+        tel.telemetry = Some(TelemetryConfig {
+            region: "local".to_string(),
+            metrics_server: Some(MetricsServerSpecConfig {
+                bind: "not-a-socket-addr".to_string(),
+                auth_token: None,
+            }),
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&tel).is_err());
+
+        tel.telemetry = Some(TelemetryConfig {
+            region: "local".to_string(),
+            metrics_server: Some(MetricsServerSpecConfig {
+                bind: "127.0.0.1:9090".to_string(),
+                auth_token: Some("   ".to_string()),
+            }),
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&tel).is_err());
+
+        // Top-level hooks max_operations == 0 fails
+        let mut hooked = minimal_http_spec();
+        hooked.hooks = Some(HooksConfig {
+            max_operations: Some(0),
+            ..Default::default()
+        });
+        assert!(validate_spec_semantics(&hooked).is_err());
+
+        // setup/teardown/auth.step must remain strict HTTP steps (reject ws/grpc/sse), while allowing hooks
+        let mut setup_ws = minimal_http_spec();
+        setup_ws.setup = vec![StepConfig {
+            ws: Some(WsStepConfig::default()),
+            ..Default::default()
+        }];
+        assert!(validate_spec_semantics(&setup_ws).is_err());
+
+        let mut setup_hooks_ok = minimal_http_spec();
+        setup_hooks_ok.setup = vec![StepConfig {
+            post: Some("/seed".to_string()),
+            hooks: Some(HooksConfig {
+                max_operations: Some(500),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        validate_spec_semantics(&setup_hooks_ok).unwrap();
+    }
+
+    #[test]
+    fn allow_unresolved_env_tolerates_env_placeholders_in_target_and_still_rejects_bad_literals() {
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let placeholder_yaml = r#"
+version: "1"
+kind: "http"
+target: "${TARGET_URL}"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: 10
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/health"
+"#;
+        let ok = validate_str_with_env(
+            placeholder_yaml,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("allow_unresolved_env must allow ${TARGET_URL}");
+        assert!(ok.has_unresolved_env);
+
+        let bad_target_yaml = r#"
+version: "1"
+kind: "http"
+target: "ws://wrong-scheme.example.com"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: 10
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/health"
+        headers:
+          Authorization: "Bearer ${UNSET_TOK}"
+"#;
+        let err = validate_str_with_env(
+            bad_target_yaml,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect_err("literal wrong target scheme must still fail with allow_unresolved_env");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/target"
+        ));
+    }
+
+    #[cfg(not(feature = "protocols"))]
+    #[test]
+    fn check_spec_features_rejects_protocols_when_disabled() {
+        for (kind, expected_cap) in [
+            (SpecKind::Grpc, "grpc"),
+            (SpecKind::Ws, "ws"),
+            (SpecKind::Sse, "sse"),
+        ] {
+            let mut s = minimal_http_spec();
+            s.kind = kind;
+            let err = check_spec_features(&s).expect_err("disabled protocols must fail");
+            assert!(matches!(
+                err,
+                ConfigError::UnsupportedFeature {
+                    feature: "protocols",
+                    capability,
+                    ref path,
+                } if capability == expected_cap && path == "/kind"
+            ));
+        }
+
+        let mut s_grpc = minimal_http_spec();
+        s_grpc.grpc = Some(GrpcSpecConfig {
+            reflection: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            check_spec_features(&s_grpc),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "grpc",
+                ref path,
+            }) if path == "/grpc"
+        ));
+
+        let mut s_step_ws = minimal_http_spec();
+        s_step_ws.scenarios[0].steps[0].ws = Some(WsStepConfig::default());
+        assert!(matches!(
+            check_spec_features(&s_step_ws),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "ws",
+                ref path,
+            }) if path == "/scenarios/0/steps/0/ws"
+        ));
+
+        let mut s_setup_sse = minimal_http_spec();
+        s_setup_sse.setup = vec![StepConfig {
+            sse: Some(SseStepConfig::default()),
+            ..Default::default()
+        }];
+        assert!(matches!(
+            check_spec_features(&s_setup_sse),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "sse",
+                ref path,
+            }) if path == "/setup/0/sse"
+        ));
+    }
+
+    #[cfg(not(feature = "http3"))]
+    #[test]
+    fn check_spec_features_rejects_http3_when_disabled() {
+        let mut s = minimal_http_spec();
+        s.kind = SpecKind::Http3;
+        let err = check_spec_features(&s).expect_err("disabled http3 must fail");
+        assert!(matches!(
+            err,
+            ConfigError::UnsupportedFeature {
+                feature: "http3",
+                capability: "http3",
+                ref path,
+            } if path == "/kind"
+        ));
+    }
+
+    #[cfg(not(feature = "telemetry"))]
+    #[test]
+    fn check_spec_features_rejects_telemetry_when_disabled() {
+        let mut s = minimal_http_spec();
+        s.telemetry = Some(TelemetryConfig::default());
+        assert!(matches!(
+            check_spec_features(&s),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "telemetry",
+                capability: "telemetry",
+                ref path,
+            }) if path == "/telemetry"
+        ));
+
+        s.telemetry = Some(TelemetryConfig {
+            otlp: Some(OtlpSpecConfig {
+                endpoint: "https://otel.example.com/v1/metrics".to_string(),
+                headers: Default::default(),
+                timeout: "10s".to_string(),
+                interval: "10s".to_string(),
+            }),
+            ..Default::default()
+        });
+        assert!(matches!(
+            check_spec_features(&s),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "telemetry",
+                capability: "otlp",
+                ref path,
+            }) if path == "/telemetry/otlp"
+        ));
+    }
+
+    #[cfg(not(feature = "scripting"))]
+    #[test]
+    fn check_spec_features_rejects_scripting_when_disabled() {
+        let mut s_top = minimal_http_spec();
+        s_top.hooks = Some(HooksConfig {
+            max_operations: Some(100),
+            ..Default::default()
+        });
+        assert!(matches!(
+            check_spec_features(&s_top),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                ref path,
+            }) if path == "/hooks"
+        ));
+
+        let mut s_step = minimal_http_spec();
+        s_step.scenarios[0].steps[0].hooks = Some(HooksConfig::default());
+        assert!(matches!(
+            check_spec_features(&s_step),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                ref path,
+            }) if path == "/scenarios/0/steps/0/hooks"
+        ));
+
+        let mut s_auth = minimal_http_spec();
+        s_auth.auth = Some(AuthConfig {
+            refresh_interval: "5m".to_string(),
+            step: StepConfig {
+                post: Some("/auth".to_string()),
+                hooks: Some(HooksConfig::default()),
+                ..Default::default()
+            },
+        });
+        assert!(matches!(
+            check_spec_features(&s_auth),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                ref path,
+            }) if path == "/auth/step/hooks"
+        ));
+    }
+
+    #[test]
+    fn allow_unresolved_env_with_unparsed_typed_fields_enforces_feature_gates_and_semantics() {
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let allow_opts = EnvOptions {
+            allow_unresolved_env: true,
+        };
+
+        let grpc_yaml = r#"
+version: "1"
+kind: "grpc"
+target: "https://grpc.example.com:443"
+grpc:
+  reflection: "${UNSET_REFL}"
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: "${UNSET_VUS}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/Create"
+          calls_per_connection: "${UNSET_CALLS}"
+        checks:
+          - grpc_status: "${UNSET_STATUS}"
+"#;
+        let grpc_res = validate_str_with_env(grpc_yaml, &empty_env, allow_opts);
+        #[cfg(not(feature = "protocols"))]
+        assert!(matches!(
+            grpc_res,
+            Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "grpc",
+                ref path,
+            }) if path == "/kind"
+        ));
+        #[cfg(feature = "protocols")]
+        {
+            let validated = grpc_res.expect("grpc with unresolved env placeholders must pass");
+            assert!(validated.has_unresolved_env);
+            assert!(validated.spec.is_none());
+        }
+
+        let ws_yaml = r#"
+version: "1"
+kind: "ws"
+target: "wss://ws.example.com"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - ws:
+          send_text: "hello"
+          frames: "${UNSET_FRAMES}"
+"#;
+        let ws_res = validate_str_with_env(ws_yaml, &empty_env, allow_opts);
+        #[cfg(not(feature = "protocols"))]
+        assert!(matches!(
+            ws_res,
+            Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "ws",
+                ref path,
+            }) if path == "/kind"
+        ));
+        #[cfg(feature = "protocols")]
+        assert!(ws_res.is_ok());
+
+        let sse_yaml = r#"
+version: "1"
+kind: "sse"
+target: "https://sse.example.com"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - sse:
+          path: "/events"
+          max_events: "${UNSET_MAX}"
+        checks:
+          - min_events: 5
+            max_events: "${UNSET_MAX}"
+      - sse:
+          path: "/events2"
+        checks:
+          - min_events: "${UNSET_MIN}"
+            max_events: 5
+"#;
+        let sse_res = validate_str_with_env(sse_yaml, &empty_env, allow_opts);
+        #[cfg(not(feature = "protocols"))]
+        assert!(matches!(
+            sse_res,
+            Err(ConfigError::UnsupportedFeature {
+                feature: "protocols",
+                capability: "sse",
+                ref path,
+            }) if path == "/kind"
+        ));
+        #[cfg(feature = "protocols")]
+        assert!(
+            sse_res.is_ok(),
+            "min_events: 5 + max_events: ${{UNSET_MAX}} must not fail bogus numeric comparison"
+        );
+
+        let h3_yaml = r#"
+version: "1"
+kind: "http3"
+target: "https://quic.example.com"
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: "${UNSET_VUS}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/health"
+"#;
+        let h3_res = validate_str_with_env(h3_yaml, &empty_env, allow_opts);
+        #[cfg(not(feature = "http3"))]
+        assert!(matches!(
+            h3_res,
+            Err(ConfigError::UnsupportedFeature {
+                feature: "http3",
+                capability: "http3",
+                ref path,
+            }) if path == "/kind"
+        ));
+        #[cfg(feature = "http3")]
+        assert!(h3_res.is_ok());
+
+        let tel_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+telemetry:
+  otlp:
+    endpoint: "https://otel.example.com/v1/metrics"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/health"
+"#;
+        let tel_res = validate_str_with_env(tel_yaml, &empty_env, allow_opts);
+        #[cfg(not(feature = "telemetry"))]
+        assert!(matches!(
+            tel_res,
+            Err(ConfigError::UnsupportedFeature {
+                feature: "telemetry",
+                capability: "otlp",
+                ref path,
+            }) if path == "/telemetry/otlp"
+        ));
+        #[cfg(feature = "telemetry")]
+        assert!(tel_res.is_ok());
+
+        let hooks_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+hooks:
+  max_operations: "${UNSET_MAX_OPS}"
+  before_request: "fn before_request(req) {}"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/health"
+"#;
+        let hooks_res = validate_str_with_env(hooks_yaml, &empty_env, allow_opts);
+        #[cfg(not(feature = "scripting"))]
+        assert!(matches!(
+            hooks_res,
+            Err(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                ref path,
+            }) if path == "/hooks"
+        ));
+        #[cfg(feature = "scripting")]
+        assert!(hooks_res.is_ok());
+
+        // Concrete semantic errors must still fail even when rate/vus are unresolved placeholders.
+        let bad_duration_yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "0s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/health"
+"#;
+        let err = validate_str_with_env(bad_duration_yaml, &empty_env, allow_opts)
+            .expect_err("duration: 0s alongside unresolved rate must fail SemanticValidation");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/phases/0/duration"
+        ));
+
+        #[cfg(feature = "http3")]
+        {
+            let bad_h3_target = r#"
+version: "1"
+kind: "http3"
+target: "http://insecure.example.com"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/"
+"#;
+            let err = validate_str_with_env(bad_h3_target, &empty_env, allow_opts)
+                .expect_err("http:// on http3 alongside unresolved rate must fail");
+            assert!(matches!(
+                err,
+                ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/target"
+            ));
+        }
+
+        #[cfg(feature = "scripting")]
+        {
+            let bad_hooks_ops = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+hooks:
+  max_operations: 0
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/"
+"#;
+            let err = validate_str_with_env(bad_hooks_ops, &empty_env, allow_opts)
+                .expect_err("hooks.max_operations: 0 alongside unresolved rate must fail");
+            assert!(matches!(
+                err,
+                ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/hooks/max_operations"
+            ));
+        }
+
+        #[cfg(feature = "protocols")]
+        {
+            let bad_grpc_method = r#"
+version: "1"
+kind: "grpc"
+target: "https://grpc.example.com"
+grpc:
+  reflection: true
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: "${UNSET_VUS}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - grpc:
+          method: "InvalidMethod"
+"#;
+            let err = validate_str_with_env(bad_grpc_method, &empty_env, allow_opts)
+                .expect_err("invalid grpc.method alongside unresolved vus must fail");
+            assert!(matches!(
+                err,
+                ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/scenarios/0/steps/0/grpc/method"
+            ));
+
+            let bad_http_grpc_check = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "p"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/"
+        checks:
+          - grpc_status: "${UNSET_STATUS}"
+"#;
+            let err = validate_str_with_env(bad_http_grpc_check, &empty_env, allow_opts)
+                .expect_err("grpc_status placeholder on kind: http must still fail");
+            assert!(matches!(
+                err,
+                ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/scenarios/0/steps/0/checks/0/grpc_status"
+            ));
+        }
+    }
+
+    #[test]
+    fn allow_unresolved_env_accepts_duration_or_env_placeholders() {
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+timeouts:
+  connect: "${CONNECT_TIMEOUT}"
+  tls: "${TLS_TIMEOUT}"
+  request: "${REQUEST_TIMEOUT}"
+  graceful_stop: "${GRACEFUL_STOP}"
+safety:
+  abort_on:
+    error_rate: 0.25
+    window: "${ABORT_WIN}"
+auth:
+  refresh_interval: "${REFRESH}"
+  step:
+    post: "/auth/token"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 2
+    duration: "${PHASE_DUR}"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/health"
+"#;
+        let validated = validate_str_with_env(
+            yaml,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("durationOrEnv placeholders must pass with allow_unresolved_env: true");
+        assert!(validated.has_unresolved_env);
+        let spec = validated
+            .spec
+            .expect("Spec must still deserialize when only durationOrEnv fields are unresolved");
+        assert!(validate_spec(&spec).is_err());
+
+        // Also passes when combined with an unresolved intOrEnv field.
+        let combined = yaml.replace("vus: 2", "vus: \"${UNSET_VUS}\"");
+        let combined_res = validate_str_with_env(
+            &combined,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("durationOrEnv + intOrEnv placeholders must pass");
+        assert!(combined_res.has_unresolved_env);
+        assert!(combined_res.spec.is_none());
     }
 }

@@ -45,18 +45,89 @@ jobs:
       - name: Run clippy (no-default-features)
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
+      - name: Run clippy (protocols)
+        run: cargo clippy --workspace --all-targets --features protocols -- -D warnings
+
+      - name: Run clippy (http3)
+        run: cargo clippy --workspace --all-targets --features http3 -- -D warnings
+
+      - name: Run clippy (telemetry)
+        run: cargo clippy --workspace --all-targets --features telemetry -- -D warnings
+
+      - name: Run clippy (scripting)
+        run: cargo clippy --workspace --all-targets --features scripting -- -D warnings
+
+      - name: Run clippy (mcp)
+        run: cargo clippy --workspace --all-targets --features mcp -- -D warnings
+
+      - name: Run clippy (cluster)
+        run: cargo clippy --workspace --all-targets --features cluster -- -D warnings
+
       - name: Run clippy (all-features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run tests (no-default-features)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --no-default-features
 
       - name: Run tests
         env:
           RUST_TEST_THREADS: "1"
-        run: cargo test --workspace
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace
+
+      - name: Run tests (protocols)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --features protocols
+
+      - name: Run tests (http3)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --features http3
+
+      - name: Run tests (telemetry)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --features telemetry
+
+      - name: Run tests (scripting)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --features scripting
+
+      - name: Run tests (mcp)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --features mcp
+
+      - name: Run tests (cluster)
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --features cluster
 
       - name: Run tests (all-features)
         env:
           RUST_TEST_THREADS: "1"
-        run: cargo test --workspace --all-features
+        run: |
+          rm -f target/debug/loadbench
+          cargo test --workspace --all-features
 
   security:
     name: Security (gitleaks, deny)

@@ -41,6 +41,7 @@ deny = [
     { name = "curl-sys" },
     { name = "onig_sys" },
     { name = "libz-sys" },
+    { name = "libsqlite3-sys" },
 ]
 
 [sources]

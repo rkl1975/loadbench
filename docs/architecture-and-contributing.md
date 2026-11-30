@@ -48,8 +48,8 @@ RUST_TEST_THREADS=1 just verify
 
 `just verify` executes:
 1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings` (default, `--no-default-features`, and `--all-features`)
-3. `cargo test --workspace` and `cargo test --workspace --all-features`
+2. `cargo clippy --workspace --all-targets -- -D warnings` across default, `--no-default-features`, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
+3. `cargo test --workspace` (with `RUST_TEST_THREADS=1` by default and `rm -f target/debug/loadbench` before each step) across `--no-default-features`, default, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
 4. `cargo deny check` (`advisories`, `bans`, `licenses`, `sources`)
 
 ### Benchmark Suite (`scripts/bench.sh`)

@@ -52,10 +52,22 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+prost = "0.13"
+prost-reflect = { version = "0.14", default-features = false, features = ["serde"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+snap = "1.1"
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-tungstenite.workspace = true
+tonic = { version = "0.13", default-features = false, features = ["tls-ring", "transport", "router", "codegen", "prost"] }
+tonic-reflection = { version = "0.13", default-features = false, features = ["server"] }
+tower-service = "0.3"

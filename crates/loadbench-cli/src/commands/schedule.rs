@@ -1189,4 +1189,50 @@ mod tests {
             ExitCode::from(3)
         );
     }
+
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn schedule_async_once_executes_grpc_spec_and_evaluates_thresholds() {
+        let (addr, hits, handle) = crate::commands::run::tests::spawn_h2c_grpc_echo_server().await;
+        let proto_path = unique_temp_path("loadbench_sched_echo", "proto");
+        std::fs::write(
+            &proto_path,
+            "syntax = \"proto3\";\npackage test.echo.v1;\nmessage EchoRequest { string message = 1; }\nmessage EchoReply { string message = 1; }\nservice EchoService { rpc Echo (EchoRequest) returns (EchoReply); }\n",
+        )
+        .unwrap();
+
+        let yaml = format!(
+            "version: \"1\"\nkind: \"grpc\"\ntarget: \"http://{addr}\"\ngrpc:\n  proto_files: [\"{}\"]\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"echo\"\n        grpc:\n          method: \"test.echo.v1.EchoService/Echo\"\n          json:\n            message: \"sched\"\n        checks:\n          - grpc_status: 0\n          - jsonpath: \"$.message\"\n            min_len: 1\n",
+            proto_path.display()
+        );
+        let spec = config::validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .expect("valid grpc spec")
+        .spec
+        .expect("materialized grpc spec");
+
+        let args = ScheduleArgs {
+            spec: PathBuf::from("grpc.yaml"),
+            cron: None,
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+        };
+        let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
+        let _ = std::fs::remove_file(&proto_path);
+        handle.abort();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
 }

@@ -339,16 +339,65 @@ impl HistogramAggregator {
         }
 
         for (stamp, delta) in payload.counters {
-            self.counters_by_phase
-                .entry(stamp)
-                .or_default()
-                .add_assign(delta);
-            if stamp.record_metrics {
-                self.recorded_counters.add_assign(delta);
-            }
+            self.record_counters(stamp, delta);
         }
 
         Ok(())
+    }
+
+    /// Record a single latency sample in microseconds directly into the aggregator.
+    ///
+    /// Samples stamped `record_metrics: false` are excluded from `run_total` and `by_key`
+    /// and counted in `warmup_excluded_samples`.
+    pub fn record_sample(
+        &mut self,
+        stamp: PhaseStamp,
+        key: MetricKey,
+        latency_us: u64,
+    ) -> Result<(), HistogramError> {
+        if !stamp.record_metrics {
+            self.warmup_excluded_samples = self.warmup_excluded_samples.saturating_add(1);
+            return Ok(());
+        }
+
+        let clamped = if latency_us > HISTOGRAM_MAX_US {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+            HISTOGRAM_MAX_US
+        } else if latency_us < HISTOGRAM_MIN_US {
+            HISTOGRAM_MIN_US
+        } else {
+            latency_us
+        };
+
+        if self.run_total.record(clamped).is_err() {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+        }
+
+        let entry = match self.by_key.get_mut(&key) {
+            Some(existing) => existing,
+            None => {
+                self.by_key.insert(key.clone(), new_u64_aggregate()?);
+                self.by_key
+                    .get_mut(&key)
+                    .expect("inserted histogram must exist")
+            }
+        };
+        if entry.record(clamped).is_err() {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+        }
+
+        Ok(())
+    }
+
+    /// Record counter deltas attributed to `stamp`.
+    pub fn record_counters(&mut self, stamp: PhaseStamp, delta: CounterDelta) {
+        self.counters_by_phase
+            .entry(stamp)
+            .or_default()
+            .add_assign(delta);
+        if stamp.record_metrics {
+            self.recorded_counters.add_assign(delta);
+        }
     }
 
     /// Run-total `Histogram<u64>` across all `record_metrics: true` requests.
@@ -536,5 +585,49 @@ mod tests {
         assert_eq!(overflow, 1);
         assert!(!bytes.is_empty());
         assert!(shard.is_empty());
+    }
+
+    #[test]
+    fn aggregator_record_sample_and_record_counters_respect_phase_stamp() {
+        let mut agg = HistogramAggregator::new().expect("agg");
+        let warmup = PhaseStamp {
+            phase_id: 0,
+            record_metrics: false,
+        };
+        let steady = PhaseStamp {
+            phase_id: 1,
+            record_metrics: true,
+        };
+
+        agg.record_sample(warmup, sample_key("step_a"), 500)
+            .expect("warmup sample");
+        agg.record_counters(
+            warmup,
+            CounterDelta {
+                http_reqs_total: 1,
+                ..Default::default()
+            },
+        );
+
+        agg.record_sample(steady, sample_key("step_a"), 2_000)
+            .expect("steady sample");
+        agg.record_sample(steady, sample_key("step_a"), HISTOGRAM_MAX_US + 10)
+            .expect("overflow sample");
+        agg.record_counters(
+            steady,
+            CounterDelta {
+                http_reqs_total: 2,
+                http_req_failed: 1,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(agg.warmup_excluded_samples(), 1);
+        assert_eq!(agg.overflow_count(), 1);
+        assert_eq!(agg.run_total().len(), 2);
+        assert_eq!(agg.by_key(&sample_key("step_a")).unwrap().len(), 2);
+        assert_eq!(agg.recorded_counters().http_reqs_total, 2);
+        assert_eq!(agg.recorded_counters().http_req_failed, 1);
+        assert_eq!(agg.phase_counters(warmup).http_reqs_total, 1);
     }
 }

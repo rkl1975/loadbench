@@ -246,6 +246,16 @@ async fn handle_request(
             .unwrap());
     }
 
+    if path == "/opaque-secret" {
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"opaqueBlob":"http_opaque_secret_112233"}"#,
+            )))
+            .unwrap());
+    }
+
     Ok(Response::builder()
         .status(StatusCode::NOT_FOUND)
         .body(Full::new(Bytes::new()))
@@ -650,4 +660,93 @@ scenarios:
     assert!(!json.contains("auth_header_secret_777"));
     assert!(!json.contains("resp_cookie_secret_999"));
     assert!(json.contains(REDACTED));
+}
+
+#[tokio::test]
+async fn http_secret_extract_redacted_in_error_ring_on_same_step_check_failure_and_no_double_count()
+{
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml_check_fail = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "80ms"
+scenarios:
+  - name: "s_http_secret"
+    steps:
+      - name: "get_secret"
+        get: "/opaque-secret"
+        extract:
+          opaque:
+            path: "$.opaqueBlob"
+            secret: true
+        checks:
+          - status: 201
+"#
+    );
+
+    let runner1 = build_runner(&yaml_check_fail, 16).await;
+    let summary1 = runner1.run(false).await.expect("run");
+    assert!(summary1.http_reqs_total > 0);
+    assert_eq!(summary1.http_req_failed, summary1.http_reqs_total);
+    assert_eq!(summary1.check_failures_total, summary1.http_reqs_total);
+    assert_eq!(summary1.extract_failures_total, 0);
+    assert!(!summary1.errors.is_empty());
+    let first_snippet = summary1.errors[0]
+        .response_body_snippet
+        .as_deref()
+        .unwrap_or("");
+    assert!(
+        !first_snippet.contains("http_opaque_secret_112233"),
+        "raw secret leaked in HTTP response_body_snippet: {first_snippet}"
+    );
+    assert!(first_snippet.contains(REDACTED));
+
+    let yaml_both_fail = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "80ms"
+scenarios:
+  - name: "s_http_both"
+    steps:
+      - name: "get_secret_both"
+        get: "/opaque-secret"
+        extract:
+          opaque:
+            path: "$.opaqueBlob"
+            secret: true
+          missing_field: "$.doesNotExist"
+        checks:
+          - status: 201
+"#
+    );
+
+    let runner2 = build_runner(&yaml_both_fail, 16).await;
+    let summary2 = runner2.run(false).await.expect("run");
+    assert!(summary2.http_reqs_total > 0);
+    assert_eq!(summary2.check_failures_total, summary2.http_reqs_total);
+    assert_eq!(summary2.extract_failures_total, summary2.http_reqs_total);
+    assert_eq!(
+        summary2.http_req_failed, summary2.http_reqs_total,
+        "HTTP http_req_failed must not double-count when both check and extract fail"
+    );
+    assert!(!summary2.errors.is_empty());
+    for err in &summary2.errors {
+        let snip = err.response_body_snippet.as_deref().unwrap_or("");
+        assert!(!snip.contains("http_opaque_secret_112233"));
+        assert!(snip.contains(REDACTED));
+    }
 }

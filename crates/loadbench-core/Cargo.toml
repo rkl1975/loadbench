@@ -11,6 +11,7 @@ repository.workspace = true
 default = []
 object-store = []
 protocols = [
+    "dep:cap-std",
     "dep:tokio-tungstenite",
     "dep:futures-util",
     "dep:prost",
@@ -30,6 +31,7 @@ http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
 arc-swap.workspace = true
 base64.workspace = true
 bytes.workspace = true
+cap-std = { workspace = true, optional = true }
 cookie_store.workspace = true
 csv.workspace = true
 fake.workspace = true

@@ -6,8 +6,10 @@ pub mod retry;
 pub mod runner;
 
 pub use lifecycle::{
-    AuthRefresher, CompiledCheck, CompiledExtractor, CompiledStep, LifecycleError, SharedVars,
-    ShutdownSignal, TeardownReport, new_shared_vars, run_setup, run_teardown, start_auth_refresh,
+    AuthRefresher, CompiledCheck, CompiledExtractor, CompiledStep, CompiledStepKind,
+    LifecycleError, SharedVars, ShutdownSignal, TeardownReport,
+    evaluate_compiled_checks_with_protocol, evaluate_compiled_grpc_checks, new_shared_vars,
+    run_setup, run_teardown, start_auth_refresh,
 };
 pub use pacer::{
     ArrivalSchedule, DEFAULT_SHARD_COUNT, IterationClock, IterationContext, IterationReport,
@@ -16,7 +18,7 @@ pub use pacer::{
 };
 pub use runner::{
     DetailedRunSummary, DryRunSummary, LatencyStatsMs, LiveMetricsSnapshot, RunSummary,
-    RunThresholdOutcome, RunnerError, ScenarioRunStats, ScenarioRunner, SmokeStepTrace, SmokeTrace,
-    TeardownSummary, ThinkTime, evaluate_run_thresholds, evaluate_run_thresholds_detailed,
-    evaluate_thresholds_with_stats,
+    RunThresholdOutcome, RunnerError, RunnerOptions, ScenarioRunStats, ScenarioRunner,
+    SmokeStepTrace, SmokeTrace, TeardownSummary, ThinkTime, evaluate_run_thresholds,
+    evaluate_run_thresholds_detailed, evaluate_thresholds_with_stats,
 };

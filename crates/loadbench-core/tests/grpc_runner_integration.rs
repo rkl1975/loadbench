@@ -985,6 +985,7 @@ scenarios:
         Vec::new(),
         RunnerOptions {
             grpc_descriptor_pool: Some(cap_pool),
+            ..RunnerOptions::default()
         },
     )
     .await

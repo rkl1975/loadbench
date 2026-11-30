@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use crate::config::{AbortOnConfig, MAX_YAML_BYTES, MAX_YAML_DEPTH, SafetyConfig};
 use crate::metrics::CounterDelta;
+use crate::safety::SsrfPolicy;
 
 /// Errors raised when loading, intersecting, or evaluating operator safety policies.
 #[derive(Debug, Error)]
@@ -222,6 +223,24 @@ impl OperatorPolicy {
             cidrs: self.cidrs.clone(),
             abort_on: spec.abort_on.clone(),
         }
+    }
+}
+
+/// Build an [`SsrfPolicy`] for telemetry collector sinks and alert webhooks strictly from
+/// [`OperatorPolicy`] (`allow_hosts` + `cidrs`), never from `spec.safety.allow_hosts` (Swarm Note N1).
+#[must_use]
+pub fn ssrf_policy_for_telemetry(op_policy: &OperatorPolicy) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: op_policy.allow_hosts.clone().unwrap_or_default(),
+        allow_loopback: if op_policy.cidrs.allow_loopback {
+            Some(op_policy.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: op_policy.cidrs.allow_private_cidrs,
+        allow_metadata: op_policy.cidrs.allow_metadata,
+        respect_proxy_env: op_policy.cidrs.allow_proxy_env,
+        ..SsrfPolicy::default()
     }
 }
 
@@ -701,5 +720,42 @@ cidrs:
         let err = OperatorPolicy::from_yaml_str("unknown_field: 123\n")
             .expect_err("unknown field must fail");
         assert!(matches!(err, SafetyPolicyError::Deserialize(_)));
+    }
+
+    #[test]
+    fn ssrf_policy_for_telemetry_uses_operator_policy_not_spec_allow_hosts() {
+        let op = OperatorPolicy {
+            allow_hosts: Some(vec!["otel.internal.example.com".to_string()]),
+            max_rps: Some(100),
+            max_in_flight: Some(10),
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![4318],
+                allow_private_cidrs: true,
+                allow_metadata: false,
+                allow_proxy_env: true,
+            },
+        };
+        let tel_policy = ssrf_policy_for_telemetry(&op);
+        assert_eq!(
+            tel_policy.allow_hosts,
+            vec!["otel.internal.example.com".to_string()]
+        );
+        assert_eq!(tel_policy.allow_loopback, Some(vec![4318]));
+        assert!(tel_policy.allow_private_cidrs);
+        assert!(!tel_policy.allow_metadata);
+        assert!(tel_policy.respect_proxy_env);
+
+        let op_no_hosts = OperatorPolicy {
+            allow_hosts: None,
+            ..op
+        };
+        let tel_no_hosts = ssrf_policy_for_telemetry(&op_no_hosts);
+        assert!(tel_no_hosts.allow_hosts.is_empty());
+        assert!(
+            tel_no_hosts
+                .validate_host("any.collector.example.com")
+                .is_ok()
+        );
     }
 }

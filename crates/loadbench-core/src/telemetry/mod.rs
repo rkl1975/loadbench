@@ -25,7 +25,8 @@ use url::Url;
 
 use crate::metrics::StatusClass;
 use crate::metrics::histogram::HistogramAggregator;
-use crate::safety::{EffectivePolicy, SsrfError, SsrfPolicy};
+pub use crate::safety::ssrf_policy_for_telemetry;
+use crate::safety::{EffectivePolicy, Redactor, SsrfError, SsrfPolicy};
 use crate::transport::pool::TokioIo;
 use crate::transport::{
     DnsError, DnsMode, DnsResolver, PoolMode, RequestBody, SharedDnsResolver, ShutdownController,
@@ -40,6 +41,11 @@ pub const DEFAULT_LATENCY_BUCKETS_SECS: &[f64] = &[
 
 /// Content-Type for Prometheus text exposition format 0.0.4.
 pub const PROMETHEUS_TEXT_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Maximum byte length for scrubbed [`TelemetryError::CollectorHttpStatus`] error bodies.
+pub const MAX_COLLECTOR_ERROR_BODY_BYTES: usize = 1024;
+
+const MAX_COLLECTOR_SCRUB_INPUT_BYTES: usize = 64 * 1024;
 
 /// Errors returned by telemetry exporters and the `/metrics` HTTP server.
 #[derive(Debug, Error)]
@@ -65,6 +71,7 @@ pub enum TelemetryError {
 }
 
 /// Convert an [`EffectivePolicy`] (`operator_policy ∩ spec`) into an [`SsrfPolicy`].
+#[deprecated(note = "use ssrf_policy_for_telemetry(&OperatorPolicy) instead (Swarm Note N1)")]
 #[must_use]
 pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
     SsrfPolicy {
@@ -419,14 +426,25 @@ pub struct MetricsServer {
 }
 
 impl MetricsServer {
-    /// Bind and start serving `GET /metrics` on `addr`.
+    /// Bind and start serving `GET /metrics` on `addr` without authentication.
     pub async fn bind(
         addr: SocketAddr,
         snapshot: Arc<RwLock<TelemetrySnapshot>>,
     ) -> Result<Self, TelemetryError> {
+        Self::bind_with_auth(addr, snapshot, None).await
+    }
+
+    /// Bind and start serving `GET /metrics` on `addr` with optional Bearer token authentication
+    /// verified in constant time via `ring::constant_time::verify_slices_are_equal`.
+    pub async fn bind_with_auth(
+        addr: SocketAddr,
+        snapshot: Arc<RwLock<TelemetrySnapshot>>,
+        auth_token: Option<String>,
+    ) -> Result<Self, TelemetryError> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let auth_token = auth_token.map(Arc::<str>::from);
 
         let task = tokio::spawn(async move {
             loop {
@@ -442,10 +460,16 @@ impl MetricsServer {
                             break;
                         };
                         let snap = Arc::clone(&snapshot);
+                        let tok = auth_token.clone();
                         tokio::spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let snap = Arc::clone(&snap);
-                                async move { Ok::<_, Infallible>(handle_metrics_request(&req, &snap).await) }
+                                let tok = tok.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        handle_metrics_request(&req, &snap, tok.as_deref()).await,
+                                    )
+                                }
                             });
                             let _ = http1::Builder::new()
                                 .serve_connection(TokioIo::new(stream), svc)
@@ -476,10 +500,51 @@ impl MetricsServer {
     }
 }
 
+fn verify_bearer_auth(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(raw) = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some(prefix) = trimmed.get(..6) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let rest = &trimmed[6..];
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return false;
+    }
+    let provided = rest.trim();
+    if provided.is_empty() {
+        return false;
+    }
+    #[allow(deprecated)]
+    ring::constant_time::verify_slices_are_equal(expected.as_bytes(), provided.as_bytes()).is_ok()
+}
+
 async fn handle_metrics_request(
     req: &Request<Incoming>,
     snapshot: &Arc<RwLock<TelemetrySnapshot>>,
+    auth_token: Option<&str>,
 ) -> Response<Full<Bytes>> {
+    if let Some(expected) = auth_token
+        && !verify_bearer_auth(req.headers(), expected)
+    {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(http::header::WWW_AUTHENTICATE, "Bearer")
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from_static(b"unauthorized\n")))
+            .expect("static 401 response must build");
+    }
+
     if req.uri().path() != "/metrics" {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -726,22 +791,46 @@ pub struct RemoteWriteExporter {
     endpoint: http::Uri,
     headers: HeaderMap,
     pool: TransportPool,
+    redactor: Redactor,
 }
 
 impl RemoteWriteExporter {
-    /// Construct a new [`RemoteWriteExporter`] enforcing `ssrf_policy`.
+    /// Construct a new [`RemoteWriteExporter`] enforcing `ssrf_policy` with default DNS/TLS/redactor.
     pub fn new(config: RemoteWriteConfig, ssrf_policy: SsrfPolicy) -> Result<Self, TelemetryError> {
-        let parsed = validate_collector_url(&config.endpoint, &ssrf_policy)?;
+        let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default())?);
+        Self::new_with_transport(
+            config,
+            ssrf_policy,
+            dns,
+            TlsOptions::default(),
+            Redactor::new(),
+        )
+    }
+
+    /// Construct a new [`RemoteWriteExporter`] sharing the runner's DNS resolver, TLS options,
+    /// and [`Redactor`].
+    pub fn new_with_transport(
+        config: RemoteWriteConfig,
+        ssrf_policy: SsrfPolicy,
+        dns: SharedDnsResolver,
+        tls: TlsOptions,
+        redactor: Redactor,
+    ) -> Result<Self, TelemetryError> {
+        for (_, val) in &config.headers {
+            redactor.add_header_secret(val);
+        }
+        let parsed = validate_collector_url(&config.endpoint, &ssrf_policy)
+            .map_err(|err| scrub_telemetry_error(err, &redactor))?;
         let endpoint: http::Uri =
             parsed
                 .as_str()
                 .parse()
                 .map_err(|err: http::uri::InvalidUri| TelemetryError::InvalidUrl {
-                    url: config.endpoint.clone(),
-                    reason: err.to_string(),
+                    url: redactor.scrub_url(&config.endpoint),
+                    reason: redactor.scrub_str(&err.to_string()),
                 })?;
 
-        let mut headers = build_custom_headers(&config.headers)?;
+        let mut headers = build_custom_headers(&config.headers, &redactor)?;
         headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-protobuf"),
@@ -755,11 +844,12 @@ impl RemoteWriteExporter {
             HeaderValue::from_static("0.1.0"),
         );
 
-        let pool = build_telemetry_pool(config.timeout, ssrf_policy)?;
+        let pool = build_telemetry_pool_with_transport(config.timeout, ssrf_policy, dns, tls)?;
         Ok(Self {
             endpoint,
             headers,
             pool,
+            redactor,
         })
     }
 
@@ -777,7 +867,7 @@ impl RemoteWriteExporter {
         if !resp.status.is_success() {
             return Err(TelemetryError::CollectorHttpStatus {
                 status: resp.status,
-                body: String::from_utf8_lossy(&resp.body).into_owned(),
+                body: format_collector_error_body(&resp.body, &self.redactor),
             });
         }
         Ok(())
@@ -1167,32 +1257,57 @@ pub struct OtlpExporter {
     endpoint: http::Uri,
     headers: HeaderMap,
     pool: TransportPool,
+    redactor: Redactor,
 }
 
 impl OtlpExporter {
-    /// Construct a new [`OtlpExporter`] enforcing `ssrf_policy`.
+    /// Construct a new [`OtlpExporter`] enforcing `ssrf_policy` with default DNS/TLS/redactor.
     pub fn new(config: OtlpConfig, ssrf_policy: SsrfPolicy) -> Result<Self, TelemetryError> {
-        let parsed = validate_collector_url(&config.endpoint, &ssrf_policy)?;
+        let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default())?);
+        Self::new_with_transport(
+            config,
+            ssrf_policy,
+            dns,
+            TlsOptions::default(),
+            Redactor::new(),
+        )
+    }
+
+    /// Construct a new [`OtlpExporter`] sharing the runner's DNS resolver, TLS options,
+    /// and [`Redactor`].
+    pub fn new_with_transport(
+        config: OtlpConfig,
+        ssrf_policy: SsrfPolicy,
+        dns: SharedDnsResolver,
+        tls: TlsOptions,
+        redactor: Redactor,
+    ) -> Result<Self, TelemetryError> {
+        for (_, val) in &config.headers {
+            redactor.add_header_secret(val);
+        }
+        let parsed = validate_collector_url(&config.endpoint, &ssrf_policy)
+            .map_err(|err| scrub_telemetry_error(err, &redactor))?;
         let endpoint: http::Uri =
             parsed
                 .as_str()
                 .parse()
                 .map_err(|err: http::uri::InvalidUri| TelemetryError::InvalidUrl {
-                    url: config.endpoint.clone(),
-                    reason: err.to_string(),
+                    url: redactor.scrub_url(&config.endpoint),
+                    reason: redactor.scrub_str(&err.to_string()),
                 })?;
 
-        let mut headers = build_custom_headers(&config.headers)?;
+        let mut headers = build_custom_headers(&config.headers, &redactor)?;
         headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-protobuf"),
         );
 
-        let pool = build_telemetry_pool(config.timeout, ssrf_policy)?;
+        let pool = build_telemetry_pool_with_transport(config.timeout, ssrf_policy, dns, tls)?;
         Ok(Self {
             endpoint,
             headers,
             pool,
+            redactor,
         })
     }
 
@@ -1210,43 +1325,98 @@ impl OtlpExporter {
         if !resp.status.is_success() {
             return Err(TelemetryError::CollectorHttpStatus {
                 status: resp.status,
-                body: String::from_utf8_lossy(&resp.body).into_owned(),
+                body: format_collector_error_body(&resp.body, &self.redactor),
             });
         }
         Ok(())
     }
 }
 
-fn build_custom_headers(pairs: &[(String, String)]) -> Result<HeaderMap, TelemetryError> {
+fn scrub_telemetry_error(err: TelemetryError, redactor: &Redactor) -> TelemetryError {
+    match err {
+        TelemetryError::InvalidUrl { url, reason } => TelemetryError::InvalidUrl {
+            url: redactor.scrub_url(&url),
+            reason: redactor.scrub_str(&reason),
+        },
+        other => other,
+    }
+}
+
+fn format_collector_error_body(body: &[u8], redactor: &Redactor) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    let slice = &body[..body.len().min(MAX_COLLECTOR_SCRUB_INPUT_BYTES)];
+    let raw = String::from_utf8_lossy(slice);
+    let scrubbed = redactor.scrub_str(&raw);
+    let truncated = truncate_utf8_with_ellipsis(&scrubbed, MAX_COLLECTOR_ERROR_BODY_BYTES);
+    if body.len() > MAX_COLLECTOR_SCRUB_INPUT_BYTES && !truncated.ends_with("...") {
+        truncate_utf8_with_ellipsis(&format!("{truncated}..."), MAX_COLLECTOR_ERROR_BODY_BYTES)
+    } else {
+        truncated
+    }
+}
+
+fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&s[..end]);
+    out.push_str("...");
+    out
+}
+
+fn build_custom_headers(
+    pairs: &[(String, String)],
+    redactor: &Redactor,
+) -> Result<HeaderMap, TelemetryError> {
     let mut headers = HeaderMap::new();
     for (name, value) in pairs {
         let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
             TelemetryError::InvalidHeader {
                 name: name.clone(),
-                reason: err.to_string(),
+                reason: redactor.scrub_str(&err.to_string()),
             }
         })?;
         let header_value =
             HeaderValue::from_str(value).map_err(|err| TelemetryError::InvalidHeader {
                 name: name.clone(),
-                reason: err.to_string(),
+                reason: redactor.scrub_str(&err.to_string()),
             })?;
         headers.insert(header_name, header_value);
     }
     Ok(headers)
 }
 
+#[cfg(test)]
 fn build_telemetry_pool(
     timeout: Duration,
     ssrf_policy: SsrfPolicy,
 ) -> Result<TransportPool, TelemetryError> {
     let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default())?);
+    build_telemetry_pool_with_transport(timeout, ssrf_policy, dns, TlsOptions::default())
+}
+
+fn build_telemetry_pool_with_transport(
+    timeout: Duration,
+    ssrf_policy: SsrfPolicy,
+    dns: SharedDnsResolver,
+    tls: TlsOptions,
+) -> Result<TransportPool, TelemetryError> {
     let shutdown = ShutdownController::new();
     let config = TransportConfig {
         pool_mode: PoolMode::Pooled {
             h2_connections_per_host: 1,
         },
-        tls: TlsOptions::default(),
+        tls,
         timeouts: TransportTimeouts {
             request: timeout,
             ..TransportTimeouts::default()
@@ -1601,5 +1771,268 @@ mod tests {
                 "Grafana dashboard must reference {metric_name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn metrics_server_bind_with_auth_enforces_constant_time_bearer_token() {
+        let snap = Arc::new(RwLock::new(sample_snapshot()));
+        let server = MetricsServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&snap),
+            Some("secret_scrape_token_123".to_string()),
+        )
+        .await
+        .expect("metrics server with auth must bind");
+        let addr = server.local_addr();
+
+        let policy = SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..SsrfPolicy::default()
+        };
+        let pool = build_telemetry_pool(Duration::from_secs(5), policy).expect("pool must build");
+
+        // 1. Missing Authorization -> 401 + WWW-Authenticate: Bearer
+        let resp_missing = pool
+            .execute(
+                0,
+                0,
+                TransportRequest {
+                    method: Method::GET,
+                    uri: format!("http://{addr}/metrics").parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: RequestBody::Empty,
+                },
+                None,
+            )
+            .await
+            .expect("request must succeed");
+        assert_eq!(resp_missing.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp_missing
+                .headers
+                .get(http::header::WWW_AUTHENTICATE)
+                .unwrap(),
+            "Bearer"
+        );
+
+        // 2. Wrong scheme -> 401
+        let mut wrong_scheme = HeaderMap::new();
+        wrong_scheme.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Basic secret_scrape_token_123"),
+        );
+        let resp_scheme = pool
+            .execute(
+                0,
+                0,
+                TransportRequest {
+                    method: Method::GET,
+                    uri: format!("http://{addr}/metrics").parse().unwrap(),
+                    headers: wrong_scheme,
+                    body: RequestBody::Empty,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_scheme.status, StatusCode::UNAUTHORIZED);
+
+        // 3. Mismatched token -> 401
+        let mut wrong_tok = HeaderMap::new();
+        wrong_tok.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong_token_999"),
+        );
+        let resp_wrong = pool
+            .execute(
+                0,
+                0,
+                TransportRequest {
+                    method: Method::GET,
+                    uri: format!("http://{addr}/metrics").parse().unwrap(),
+                    headers: wrong_tok,
+                    body: RequestBody::Empty,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wrong.status, StatusCode::UNAUTHORIZED);
+
+        // 4. Case-insensitive Bearer + matching token -> 200 OK
+        let mut ok_hdrs = HeaderMap::new();
+        ok_hdrs.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("bearer secret_scrape_token_123"),
+        );
+        let resp_ok = pool
+            .execute(
+                0,
+                0,
+                TransportRequest {
+                    method: Method::GET,
+                    uri: format!("http://{addr}/metrics").parse().unwrap(),
+                    headers: ok_hdrs,
+                    body: RequestBody::Empty,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status, StatusCode::OK);
+        let body = String::from_utf8(resp_ok.body.to_vec()).unwrap();
+        assert!(body.contains("loadbench_http_requests_total"));
+
+        server.shutdown().await;
+
+        // 5. Empty expected token must reject all requests with 401
+        let empty_server = MetricsServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&snap),
+            Some(String::new()),
+        )
+        .await
+        .unwrap();
+        let empty_addr = empty_server.local_addr();
+        let empty_policy = SsrfPolicy {
+            allow_loopback: Some(vec![empty_addr.port()]),
+            ..SsrfPolicy::default()
+        };
+        let empty_pool = build_telemetry_pool(Duration::from_secs(5), empty_policy).unwrap();
+        let mut empty_hdrs = HeaderMap::new();
+        empty_hdrs.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer "),
+        );
+        let resp_empty = empty_pool
+            .execute(
+                0,
+                0,
+                TransportRequest {
+                    method: Method::GET,
+                    uri: format!("http://{empty_addr}/metrics").parse().unwrap(),
+                    headers: empty_hdrs,
+                    body: RequestBody::Empty,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status, StatusCode::UNAUTHORIZED);
+        empty_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn collector_http_status_body_is_bounded_and_scrubbed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+
+        let err_payload = format!(
+            "rejected:\nAuthorization: Bearer raw_hdr_tok_987\nx-otlp-key: otlp_secret_456\nsecret=env_secret_val_321\n{}\nend_marker",
+            "é".repeat(2500)
+        );
+        let payload_bytes = Bytes::from(err_payload);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let p = payload_bytes.clone();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |_req: Request<Incoming>| {
+                                let p = p.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                            .body(Full::new(p))
+                                            .unwrap(),
+                                    )
+                                }
+                            });
+                            let _ = http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let allow_policy = SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..SsrfPolicy::default()
+        };
+        let redactor = Redactor::new();
+        redactor.add_global_secret("env_secret_val_321");
+        let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default()).unwrap());
+
+        let rw = RemoteWriteExporter::new_with_transport(
+            RemoteWriteConfig {
+                endpoint: format!("http://{addr}/api/v1/write"),
+                headers: vec![(
+                    "Authorization".to_string(),
+                    "Bearer raw_hdr_tok_987".to_string(),
+                )],
+                timeout: Duration::from_secs(5),
+            },
+            allow_policy.clone(),
+            Arc::clone(&dns),
+            TlsOptions::default(),
+            redactor.clone(),
+        )
+        .unwrap();
+
+        let snap = sample_snapshot();
+        let rw_err = rw.export(&snap).await.expect_err("500 must fail");
+        match rw_err {
+            TelemetryError::CollectorHttpStatus { status, body } => {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(body.len() <= MAX_COLLECTOR_ERROR_BODY_BYTES);
+                assert!(body.ends_with("..."));
+                assert!(!body.contains("raw_hdr_tok_987"));
+                assert!(!body.contains("otlp_secret_456"));
+                assert!(!body.contains("env_secret_val_321"));
+                assert!(body.contains("[REDACTED]"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let otlp = OtlpExporter::new_with_transport(
+            OtlpConfig {
+                endpoint: format!("http://{addr}/v1/metrics"),
+                headers: vec![("x-otlp-key".to_string(), "otlp_secret_456".to_string())],
+                timeout: Duration::from_secs(5),
+            },
+            allow_policy,
+            dns,
+            TlsOptions::default(),
+            redactor,
+        )
+        .unwrap();
+        let otlp_err = otlp.export(&snap).await.expect_err("500 must fail");
+        match otlp_err {
+            TelemetryError::CollectorHttpStatus { status, body } => {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(body.len() <= MAX_COLLECTOR_ERROR_BODY_BYTES);
+                assert!(body.ends_with("..."));
+                assert!(!body.contains("raw_hdr_tok_987"));
+                assert!(!body.contains("otlp_secret_456"));
+                assert!(!body.contains("env_secret_val_321"));
+                assert!(body.contains("[REDACTED]"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let _ = tx.send(true);
+        let _ = handle.await;
     }
 }

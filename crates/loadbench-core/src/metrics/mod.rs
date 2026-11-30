@@ -135,9 +135,41 @@ pub struct CardinalityError {
     pub max: usize,
 }
 
+/// Return the histogram series multiplier per step for a given [`SpecKind`](crate::config::SpecKind).
+///
+/// - `Http` / `Grpc`: `1` (`<step>`)
+/// - `Ws`: `2` (`<step>` + `<step>:ping`)
+/// - `Sse`: `3` (`<step>` + `<step>:ttfe` + `<step>:inter_event`)
+/// - `Http3`: `2` (`<step>` + `<step>:quic_handshake`)
+#[must_use]
+pub const fn protocol_series_multiplier(kind: crate::config::SpecKind) -> usize {
+    match kind {
+        crate::config::SpecKind::Http | crate::config::SpecKind::Grpc => 1,
+        crate::config::SpecKind::Ws | crate::config::SpecKind::Http3 => 2,
+        crate::config::SpecKind::Sse => 3,
+    }
+}
+
 /// Estimate total metric label series (`sum(steps_per_scenario) × status_class [× phases]`).
 #[must_use]
 pub fn estimate_label_cardinality(
+    steps_per_scenario: &[usize],
+    phase_count: usize,
+    include_phase_timings: bool,
+) -> usize {
+    estimate_label_cardinality_for_kind(
+        crate::config::SpecKind::Http,
+        steps_per_scenario,
+        phase_count,
+        include_phase_timings,
+    )
+}
+
+/// Estimate total metric label series accounting for protocol sub-series multipliers
+/// (`sum(steps_per_scenario) × protocol_multiplier × status_class [× phases]`).
+#[must_use]
+pub fn estimate_label_cardinality_for_kind(
+    kind: crate::config::SpecKind,
     steps_per_scenario: &[usize],
     phase_count: usize,
     include_phase_timings: bool,
@@ -146,7 +178,8 @@ pub fn estimate_label_cardinality(
         .iter()
         .copied()
         .fold(0usize, usize::saturating_add);
-    let base = total_steps.saturating_mul(STATUS_CLASS_COUNT);
+    let series_steps = total_steps.saturating_mul(protocol_series_multiplier(kind));
+    let base = series_steps.saturating_mul(STATUS_CLASS_COUNT);
     if include_phase_timings {
         base.saturating_mul(phase_count.max(1))
     } else {
@@ -161,8 +194,29 @@ pub fn validate_label_cardinality(
     include_phase_timings: bool,
     max_cardinality: usize,
 ) -> Result<usize, CardinalityError> {
-    let estimated =
-        estimate_label_cardinality(steps_per_scenario, phase_count, include_phase_timings);
+    validate_label_cardinality_for_kind(
+        crate::config::SpecKind::Http,
+        steps_per_scenario,
+        phase_count,
+        include_phase_timings,
+        max_cardinality,
+    )
+}
+
+/// Validate that estimated label cardinality for `kind` is within `max_cardinality`.
+pub fn validate_label_cardinality_for_kind(
+    kind: crate::config::SpecKind,
+    steps_per_scenario: &[usize],
+    phase_count: usize,
+    include_phase_timings: bool,
+    max_cardinality: usize,
+) -> Result<usize, CardinalityError> {
+    let estimated = estimate_label_cardinality_for_kind(
+        kind,
+        steps_per_scenario,
+        phase_count,
+        include_phase_timings,
+    );
     if estimated > max_cardinality {
         return Err(CardinalityError {
             estimated,
@@ -178,6 +232,13 @@ pub fn validate_spec_json_cardinality(
     include_phase_timings: bool,
     max_cardinality: usize,
 ) -> Result<usize, CardinalityError> {
+    let kind = match spec.get("kind").and_then(Value::as_str).map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("grpc") => crate::config::SpecKind::Grpc,
+        Some(s) if s.eq_ignore_ascii_case("ws") => crate::config::SpecKind::Ws,
+        Some(s) if s.eq_ignore_ascii_case("sse") => crate::config::SpecKind::Sse,
+        Some(s) if s.eq_ignore_ascii_case("http3") => crate::config::SpecKind::Http3,
+        _ => crate::config::SpecKind::Http,
+    };
     let steps_per_scenario: Vec<usize> = spec
         .get("scenarios")
         .and_then(Value::as_array)
@@ -193,7 +254,8 @@ pub fn validate_spec_json_cardinality(
         .and_then(Value::as_array)
         .map_or(1, Vec::len);
 
-    validate_label_cardinality(
+    validate_label_cardinality_for_kind(
+        kind,
         &steps_per_scenario,
         phase_count,
         include_phase_timings,
@@ -230,5 +292,52 @@ mod tests {
             .expect_err("over-cap cardinality must fail");
         assert_eq!(err.estimated, 120);
         assert_eq!(err.max, 100);
+    }
+
+    #[test]
+    fn protocol_multipliers_and_spec_json_cardinality_enforce_ws_sse_http3() {
+        use crate::config::SpecKind;
+        use serde_json::json;
+
+        assert_eq!(protocol_series_multiplier(SpecKind::Http), 1);
+        assert_eq!(protocol_series_multiplier(SpecKind::Grpc), 1);
+        assert_eq!(protocol_series_multiplier(SpecKind::Ws), 2);
+        assert_eq!(protocol_series_multiplier(SpecKind::Sse), 3);
+        assert_eq!(protocol_series_multiplier(SpecKind::Http3), 2);
+
+        // 1 scenario with 2 steps: base = 2 * 6 = 12.
+        // http / grpc => 12; ws / http3 => 24; sse => 36.
+        for (kind, expected) in [
+            ("http", 12usize),
+            ("grpc", 12usize),
+            ("ws", 24usize),
+            ("http3", 24usize),
+            ("sse", 36usize),
+        ] {
+            let spec = json!({
+                "kind": kind,
+                "phases": [{ "name": "p1" }],
+                "scenarios": [{ "name": "s1", "steps": [{}, {}] }],
+            });
+            assert_eq!(
+                validate_spec_json_cardinality(&spec, false, expected),
+                Ok(expected),
+                "kind={kind} exact cap"
+            );
+            let err = validate_spec_json_cardinality(&spec, false, expected - 1)
+                .expect_err("over-cap must fail");
+            assert_eq!(err.estimated, expected, "kind={kind} estimated");
+
+            // With include_phase_timings = true and 2 phases => expected * 2.
+            let spec_2phases = json!({
+                "kind": kind,
+                "phases": [{ "name": "p1" }, { "name": "p2" }],
+                "scenarios": [{ "name": "s1", "steps": [{}, {}] }],
+            });
+            assert_eq!(
+                validate_spec_json_cardinality(&spec_2phases, true, expected * 2),
+                Ok(expected * 2)
+            );
+        }
     }
 }

@@ -18,8 +18,8 @@ use loadbench_core::transport::{
 
 use crate::commands::diff::DiffFormat;
 use crate::commands::run::{
-    build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff, print_config_error,
-    print_unsupported_feature_error,
+    build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff, load_tls_ca_pem,
+    print_config_error, print_unsupported_feature_error,
 };
 
 /// Arguments for `loadbench schedule`.
@@ -58,6 +58,9 @@ pub struct ScheduleArgs {
     /// Minimum sample count required before evaluating baseline regression thresholds
     #[arg(long, default_value_t = 100)]
     pub min_samples: u64,
+    /// Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets
+    #[arg(long, value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
 }
 
 /// Execute `loadbench schedule`.
@@ -157,6 +160,18 @@ async fn schedule_async(
         return ExitCode::from(3);
     }
 
+    let custom_ca_pem = if let Some(ca_path) = &args.tls_ca {
+        match load_tls_ca_pem(ca_path) {
+            Ok(pem) => Some(pem),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
+
     let base_policy = if let Some(policy_path) = &args.policy {
         match OperatorPolicy::from_file(policy_path) {
             Ok(p) => p,
@@ -215,11 +230,12 @@ async fn schedule_async(
         }
     };
 
-    let transport_config = TransportConfig {
+    let mut transport_config = TransportConfig {
         pool_mode: PoolMode::PerVu,
         timeouts,
         ..TransportConfig::default()
     };
+    transport_config.tls.custom_ca_pem = custom_ca_pem;
 
     let dns = match DnsResolver::new(DnsMode::Cache) {
         Ok(d) => Arc::new(d),
@@ -598,6 +614,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
         let redactor = Redactor::new();
@@ -723,6 +740,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
         let code = run_single_iteration(
@@ -789,6 +807,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
         let redactor = Redactor::new();
@@ -907,6 +926,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
         let started = Instant::now();
@@ -984,6 +1004,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
         let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
@@ -1086,6 +1107,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
         let code = evaluate_iteration_outcome(
@@ -1152,6 +1174,7 @@ mod tests {
                 allow_private_cidrs: false,
                 allow_hosts: None,
                 min_samples: 100,
+                tls_ca: None,
             };
             let code = execute_schedule(&args);
             let _ = std::fs::remove_file(&path);
@@ -1159,6 +1182,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(not(feature = "http3"), not(feature = "protocols")))]
     #[tokio::test]
     async fn schedule_async_once_exits_3_for_disabled_protocol_spec() {
         use loadbench_core::config::SpecKind;
@@ -1175,14 +1199,18 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
 
-        let mut h3_spec = build_spec("https://quic.example.com", "http_req_failed < 0.01");
-        h3_spec.kind = SpecKind::Http3;
-        assert_eq!(
-            schedule_async(&args, h3_spec, None, AlertFormat::Generic, Redactor::new()).await,
-            ExitCode::from(3)
-        );
+        #[cfg(not(feature = "http3"))]
+        {
+            let mut h3_spec = build_spec("https://quic.example.com", "http_req_failed < 0.01");
+            h3_spec.kind = SpecKind::Http3;
+            assert_eq!(
+                schedule_async(&args, h3_spec, None, AlertFormat::Generic, Redactor::new()).await,
+                ExitCode::from(3)
+            );
+        }
 
         #[cfg(not(feature = "protocols"))]
         {
@@ -1199,6 +1227,64 @@ mod tests {
                 ExitCode::from(3)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_async_exits_3_immediately_for_unreadable_or_invalid_tls_ca() {
+        let (target_addr, target_reqs, target_handle) = spawn_mock_http_server("200 OK").await;
+        let target_url = format!("http://127.0.0.1:{}", target_addr.port());
+        let spec = build_spec(&target_url, "http_req_failed < 0.01");
+
+        let missing_ca = unique_temp_path("loadbench_sched_missing_ca", "pem");
+        let _ = std::fs::remove_file(&missing_ca);
+        let missing_args = ScheduleArgs {
+            spec: PathBuf::from("loadbench.yaml"),
+            cron: Some("0 0 1 1 *".to_string()),
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: false,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: Some(missing_ca),
+        };
+        let started = Instant::now();
+        assert_eq!(
+            schedule_async(
+                &missing_args,
+                spec.clone(),
+                Some(CronExpr::parse("0 0 1 1 *").unwrap()),
+                AlertFormat::Generic,
+                Redactor::new(),
+            )
+            .await,
+            ExitCode::from(3)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(target_reqs.lock().await.is_empty());
+
+        let invalid_ca = unique_temp_path("loadbench_sched_invalid_ca", "pem");
+        std::fs::write(&invalid_ca, "not valid pem").unwrap();
+        let invalid_args = ScheduleArgs {
+            tls_ca: Some(invalid_ca.clone()),
+            ..missing_args
+        };
+        let code = schedule_async(
+            &invalid_args,
+            spec,
+            Some(CronExpr::parse("0 0 1 1 *").unwrap()),
+            AlertFormat::Generic,
+            Redactor::new(),
+        )
+        .await;
+        let _ = std::fs::remove_file(&invalid_ca);
+        assert_eq!(code, ExitCode::from(3));
+        assert!(target_reqs.lock().await.is_empty());
+
+        target_handle.abort();
     }
 
     #[cfg(feature = "protocols")]
@@ -1239,6 +1325,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
         let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
         let _ = std::fs::remove_file(&proto_path);
@@ -1281,6 +1368,7 @@ mod tests {
             allow_private_cidrs: false,
             allow_hosts: None,
             min_samples: 100,
+            tls_ca: None,
         };
         let ws_code =
             schedule_async(&args, ws_spec, None, AlertFormat::Generic, Redactor::new()).await;
@@ -1307,5 +1395,47 @@ mod tests {
         sse_handle.abort();
         assert_eq!(sse_code, ExitCode::SUCCESS);
         assert!(sse_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    async fn schedule_async_once_executes_http3_spec_with_tls_ca_and_evaluates_thresholds() {
+        let (addr, cert_pem, hits, handle) = crate::commands::run::tests::spawn_h3_echo_server();
+        let ca_path = unique_temp_path("loadbench_sched_h3_ca", "pem");
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http3\"\ntarget: \"https://{addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"120ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"health\"\n        get: \"/healthz\"\n        checks:\n          - status: 200\n          - jsonpath: \"$.path\"\n            min_len: 1\n"
+        );
+        let spec = config::validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .expect("valid http3 spec")
+        .spec
+        .expect("materialized http3 spec");
+
+        let args = ScheduleArgs {
+            spec: PathBuf::from("http3.yaml"),
+            cron: None,
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: Some(ca_path.clone()),
+        };
+        let code = schedule_async(&args, spec, None, AlertFormat::Generic, Redactor::new()).await;
+        let _ = std::fs::remove_file(&ca_path);
+        handle.abort();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 }

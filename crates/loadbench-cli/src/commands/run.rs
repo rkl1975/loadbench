@@ -60,6 +60,21 @@ pub struct RunArgs {
     /// Disable live TUI even when attached to a TTY
     #[arg(long, conflicts_with = "tui")]
     pub no_tui: bool,
+    /// Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets
+    #[arg(long, value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
+}
+
+pub(crate) fn load_tls_ca_pem(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let pem = std::fs::read(path)
+        .map_err(|e| format!("failed to read --tls-ca '{}': {e}", path.display()))?;
+    let opts = loadbench_core::transport::TlsOptions {
+        custom_ca_pem: Some(pem.clone()),
+        ..Default::default()
+    };
+    loadbench_core::transport::validate_tls_options(&opts)
+        .map_err(|e| format!("invalid --tls-ca '{}': {e}", path.display()))?;
+    Ok(pem)
 }
 
 pub(crate) fn print_unsupported_feature_error(feature: &str, capability: &str, path: &str) {
@@ -224,11 +239,24 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         }
     };
 
-    let transport_config = TransportConfig {
+    let custom_ca_pem = if let Some(ca_path) = &args.tls_ca {
+        match load_tls_ca_pem(ca_path) {
+            Ok(pem) => Some(pem),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut transport_config = TransportConfig {
         pool_mode: PoolMode::PerVu,
         timeouts,
         ..TransportConfig::default()
     };
+    transport_config.tls.custom_ca_pem = custom_ca_pem;
 
     let dns = match DnsResolver::new(DnsMode::Cache) {
         Ok(d) => Arc::new(d),
@@ -607,6 +635,10 @@ fn should_use_tui(tui_flag: bool, no_tui_flag: bool) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(not(feature = "http3"))]
+    use h3_quinn as _;
+    #[cfg(not(feature = "http3"))]
+    use rcgen as _;
 
     fn minimal_spec(thresholds: Vec<String>) -> Spec {
         let mut yaml = String::from(
@@ -848,6 +880,7 @@ pub(crate) mod tests {
             diff_format: "markdown".to_string(),
             tui: false,
             no_tui: true,
+            tls_ca: None,
         }
     }
 
@@ -910,14 +943,18 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(any(not(feature = "http3"), not(feature = "protocols")))]
     #[tokio::test]
     async fn run_async_exits_3_for_ws_and_disabled_features() {
         use loadbench_core::config::SpecKind;
 
-        let mut h3_spec = minimal_spec(Vec::new());
-        h3_spec.kind = SpecKind::Http3;
-        let args = default_run_args(PathBuf::from("http3.yaml"));
-        assert_eq!(run_async(&args, h3_spec).await, ExitCode::from(3));
+        #[cfg(not(feature = "http3"))]
+        {
+            let mut h3_spec = minimal_spec(Vec::new());
+            h3_spec.kind = SpecKind::Http3;
+            let args = default_run_args(PathBuf::from("http3.yaml"));
+            assert_eq!(run_async(&args, h3_spec).await, ExitCode::from(3));
+        }
 
         #[cfg(not(feature = "protocols"))]
         {
@@ -932,6 +969,31 @@ pub(crate) mod tests {
             let ws_args = default_run_args(PathBuf::from("ws.yaml"));
             assert_eq!(run_async(&ws_args, ws_spec).await, ExitCode::from(3));
         }
+    }
+
+    #[tokio::test]
+    async fn run_async_exits_3_for_unreadable_or_invalid_tls_ca() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let missing_ca = dir.join(format!("loadbench_missing_ca_{pid}.pem"));
+        let _ = std::fs::remove_file(&missing_ca);
+        let mut missing_args = default_run_args(PathBuf::from("spec.yaml"));
+        missing_args.tls_ca = Some(missing_ca);
+        assert_eq!(
+            run_async(&missing_args, minimal_spec(Vec::new())).await,
+            ExitCode::from(3)
+        );
+
+        let invalid_ca = dir.join(format!("loadbench_invalid_ca_{pid}.pem"));
+        std::fs::write(&invalid_ca, "not a pem certificate").unwrap();
+        let mut invalid_args = default_run_args(PathBuf::from("spec.yaml"));
+        invalid_args.tls_ca = Some(invalid_ca.clone());
+        assert_eq!(
+            run_async(&invalid_args, minimal_spec(Vec::new())).await,
+            ExitCode::from(3)
+        );
+        let _ = std::fs::remove_file(&invalid_ca);
     }
 
     #[cfg(feature = "protocols")]
@@ -1478,6 +1540,174 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&ws_out);
         let _ = std::fs::remove_file(&sse_yaml);
         let _ = std::fs::remove_file(&sse_out);
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn spawn_h3_echo_server() -> (
+        std::net::SocketAddr,
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use loadbench_core::transport::install_rustls_ring_provider;
+        use quinn::crypto::rustls::QuicServerConfig;
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        install_rustls_ring_provider();
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+        ])
+        .expect("generate self-signed cert");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse cert pem");
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
+
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server tls config");
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server_endpoint =
+            quinn::Endpoint::server(server_cfg, bind_addr).expect("bind h3 server");
+        let server_addr = server_endpoint.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let handle = tokio::spawn(async move {
+            while let Some(incoming) = server_endpoint.accept().await {
+                let hits_conn = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                            break;
+                        };
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        let method = req.method().as_str().to_owned();
+                        let path = req.uri().path().to_owned();
+                        let alt_svc_val =
+                            format!(r#"h3=":{port}"; ma=86400"#, port = server_addr.port());
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .header("alt-svc", alt_svc_val)
+                            .body(())
+                            .expect("response");
+                        if stream.send_response(resp).await.is_err() {
+                            break;
+                        }
+                        let payload = serde_json::json!({
+                            "method": method,
+                            "path": path,
+                            "secret_token": "h3_cli_secret_tok_999",
+                        })
+                        .to_string();
+                        if stream.send_data(Bytes::from(payload)).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.finish().await;
+                    }
+                });
+            }
+        });
+
+        (server_addr, cert_pem, hits, handle)
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn cli_execute_run_supports_http3_dry_run_smoke_tls_ca_and_output_json() {
+        use std::sync::atomic::Ordering;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (addr, cert_pem, hits, handle) = spawn_h3_echo_server();
+                let _ = tx.send((addr, cert_pem, hits));
+                let _ = stop_rx.await;
+                handle.abort();
+            });
+        });
+        let (addr, cert_pem, hits) = rx.recv().unwrap();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let ca_path = dir.join(format!("loadbench_cli_h3_ca_{pid}.pem"));
+        let yaml_path = dir.join(format!("loadbench_cli_h3_{pid}.yaml"));
+        let out_json_path = dir.join(format!("loadbench_cli_h3_out_{pid}.json"));
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+        std::fs::write(
+            &yaml_path,
+            format!(
+                "version: \"1\"\nkind: \"http3\"\ntarget: \"https://{addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"120ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"health\"\n        get: \"/healthz\"\n        extract:\n          tok:\n            path: \"$.secret_token\"\n            secret: true\n        checks:\n          - status: 200\n          - jsonpath: \"$.path\"\n            min_len: 1\n"
+            ),
+        )
+        .unwrap();
+
+        // 1. --dry-run makes zero QUIC dials and exits 0.
+        let mut dry_args = default_run_args(yaml_path.clone());
+        dry_args.dry_run = true;
+        dry_args.tls_ca = Some(ca_path.clone());
+        assert_eq!(execute_run(&dry_args), ExitCode::SUCCESS);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. --smoke --allow-loopback --tls-ca executes 1 request and exits 0.
+        let mut smoke_args = default_run_args(yaml_path.clone());
+        smoke_args.smoke = true;
+        smoke_args.allow_loopback = true;
+        smoke_args.tls_ca = Some(ca_path.clone());
+        assert_eq!(execute_run(&smoke_args), ExitCode::SUCCESS);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. Full run --allow-loopback --tls-ca --output-json succeeds and writes valid JSON report.
+        let mut run_args = default_run_args(yaml_path.clone());
+        run_args.allow_loopback = true;
+        run_args.tls_ca = Some(ca_path.clone());
+        run_args.output_json = Some(out_json_path.clone());
+        assert_eq!(execute_run(&run_args), ExitCode::SUCCESS);
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+
+        let report_raw = std::fs::read_to_string(&out_json_path).unwrap();
+        let report_val: serde_json::Value = serde_json::from_str(&report_raw).unwrap();
+        assert!(report_val["summary"]["http_reqs_total"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            report_val["summary"]["http_req_failed"].as_u64().unwrap(),
+            0
+        );
+        assert!(!report_raw.contains("h3_cli_secret_tok_999"));
+
+        let _ = std::fs::remove_file(&ca_path);
+        let _ = std::fs::remove_file(&yaml_path);
+        let _ = std::fs::remove_file(&out_json_path);
         let _ = stop_tx.send(());
         let _ = server_thread.join();
     }

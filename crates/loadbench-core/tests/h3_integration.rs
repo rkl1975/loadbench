@@ -1,6 +1,7 @@
 #![cfg(feature = "http3")]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -436,4 +437,248 @@ async fn h3_integration_request_timeout_closes_connection_and_releases_permit() 
     );
 
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn h3_client_pools_lazy_v4_and_v6_endpoints_across_requests() {
+    let (server_addr, cert_pem, server_handle) = spawn_mock_h3_server(vec![b"h3".to_vec()], 8);
+    let connector = loopback_connector(server_addr.port(), cert_pem.clone());
+    let client = Arc::new(H3Client::new(connector).expect("h3 client"));
+
+    // Endpoints are lazily initialized on first dial.
+    assert_eq!(client.endpoint_local_addrs(), (None, None));
+
+    let uri: Uri = format!("https://127.0.0.1:{}/pool", server_addr.port())
+        .parse()
+        .expect("valid uri");
+
+    // Sequential requests reuse the exact same IPv4 endpoint, leaving IPv6 uninitialized.
+    let resp1 = client
+        .send_request(&H3Config::new(uri.clone()), 0)
+        .await
+        .expect("first h3 request");
+    assert_eq!(resp1.status, StatusCode::OK);
+    let (v4_addr_1, v6_addr_1) = client.endpoint_local_addrs();
+    assert!(v4_addr_1.is_some(), "v4 endpoint must be initialized");
+    assert!(v6_addr_1.is_none(), "v6 endpoint must remain lazy/None");
+
+    let resp2 = client
+        .send_request(&H3Config::new(uri.clone()), 1)
+        .await
+        .expect("second h3 request");
+    assert_eq!(resp2.status, StatusCode::OK);
+    assert_eq!(client.endpoint_local_addrs(), (v4_addr_1, None));
+
+    // Concurrent requests across different VUs reuse the same pooled IPv4 endpoint.
+    let cfg_conc = H3Config::new(uri);
+    let (r3, r4, r5) = tokio::join!(
+        client.send_request(&cfg_conc, 2),
+        client.send_request(&cfg_conc, 3),
+        client.send_request(&cfg_conc, 4),
+    );
+    assert_eq!(r3.expect("concurrent req 3").status, StatusCode::OK);
+    assert_eq!(r4.expect("concurrent req 4").status, StatusCode::OK);
+    assert_eq!(r5.expect("concurrent req 5").status, StatusCode::OK);
+    assert_eq!(client.endpoint_local_addrs(), (v4_addr_1, None));
+
+    // Verify lazy IPv6 endpoint initialization & reuse if the host supports IPv6 loopback.
+    let (v6_cert_pem, v6_certs, v6_key) = {
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["::1".to_owned(), "localhost".to_owned()])
+                .expect("generate v6 self-signed cert");
+        let pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse v6 cert pem");
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse v6 key pem");
+        (pem, certs, key)
+    };
+    let mut server_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(v6_certs, v6_key)
+        .expect("server tls config");
+    server_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
+    let v6_server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+    let v6_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    if let Ok(v6_ep) = quinn::Endpoint::server(v6_server_cfg, v6_bind) {
+        let v6_addr = v6_ep.local_addr().expect("v6 local addr");
+        let v6_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Some(incoming) = v6_ep.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::<h3_quinn::Connection, Bytes>::new(
+                            h3_quinn::Connection::new(conn),
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            break;
+                        };
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .body(())
+                            .expect("resp");
+                        if stream.send_response(resp).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.finish().await;
+                    }
+                });
+            }
+        });
+
+        let v6_policy = EffectivePolicy {
+            allow_hosts: vec!["::1".to_owned()],
+            max_rps: None,
+            max_in_flight: None,
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![v6_addr.port()],
+                ..Default::default()
+            },
+            abort_on: None,
+        };
+        let v6_tls = TlsOptions {
+            custom_ca_pem: Some(v6_cert_pem.into_bytes()),
+            ..Default::default()
+        };
+        let v6_connector = Arc::new(
+            ProtocolConnector::new(test_dns(), &v6_policy, default_timeouts(), &v6_tls)
+                .expect("v6 connector"),
+        );
+        let v6_client = H3Client::new(v6_connector).expect("v6 client");
+        let v6_uri: Uri = format!("https://[::1]:{}/v6", v6_addr.port())
+            .parse()
+            .expect("v6 uri");
+        assert_eq!(v6_client.endpoint_local_addrs(), (None, None));
+        let vr1 = v6_client
+            .send_request(&H3Config::new(v6_uri.clone()), 0)
+            .await
+            .expect("first v6 request");
+        assert_eq!(vr1.status, StatusCode::OK);
+        let (v4_none, v6_first) = v6_client.endpoint_local_addrs();
+        assert!(v4_none.is_none());
+        assert!(v6_first.is_some());
+
+        let vr2 = v6_client
+            .send_request(&H3Config::new(v6_uri), 1)
+            .await
+            .expect("second v6 request");
+        assert_eq!(vr2.status, StatusCode::OK);
+        assert_eq!(v6_client.endpoint_local_addrs(), (None, v6_first));
+        v6_server.abort();
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn h3_client_canonicalizes_v4_mapped_ipv6_and_enforces_pre_bind_ssrf() {
+    // 1. Default SSRF policy blocks ::ffff:127.0.0.1 and ::ffff:169.254.169.254 BEFORE binding UDP sockets.
+    let default_policy = EffectivePolicy {
+        allow_hosts: Vec::new(),
+        max_rps: None,
+        max_in_flight: None,
+        cidrs: CidrPermissions::default(),
+        abort_on: None,
+    };
+    let default_conn = Arc::new(
+        ProtocolConnector::new(
+            test_dns(),
+            &default_policy,
+            default_timeouts(),
+            &TlsOptions::default(),
+        )
+        .expect("connector"),
+    );
+    let blocked_client = H3Client::new(default_conn).expect("blocked client");
+
+    let mapped_loopback_err = blocked_client
+        .send_request(
+            &H3Config::new(Uri::from_static("https://[::ffff:127.0.0.1]:8443/")),
+            0,
+        )
+        .await
+        .expect_err("::ffff:127.0.0.1 must be blocked under default SSRF policy");
+    assert!(matches!(
+        mapped_loopback_err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::Loopback,
+            ..
+        })
+    ));
+
+    let mapped_meta_err = blocked_client
+        .send_request(
+            &H3Config::new(Uri::from_static("https://[::ffff:169.254.169.254]/")),
+            0,
+        )
+        .await
+        .expect_err("::ffff:169.254.169.254 must be blocked under default SSRF policy");
+    assert!(matches!(
+        mapped_meta_err,
+        ProtocolError::Ssrf(SsrfError::BlockedIp {
+            reason: SsrfBlockReason::MetadataLinkLocal,
+            ..
+        })
+    ));
+    assert_eq!(
+        blocked_client.endpoint_local_addrs(),
+        (None, None),
+        "SSRF rejection must happen before binding any UDP endpoint"
+    );
+
+    // 2. Allowed ::ffff:127.0.0.1 canonicalizes to IPv4 and uses v4_endpoint (not v6_endpoint).
+    let (server_addr, cert_pem, server_handle) = spawn_mock_h3_server(vec![b"h3".to_vec()], 1);
+    let mut records = HashMap::new();
+    records.insert(
+        "localhost".to_owned(),
+        vec!["::ffff:127.0.0.1".parse::<IpAddr>().unwrap()],
+    );
+    let mapped_dns = Arc::new(DnsResolver::with_static_records(DnsMode::PerVu, records));
+    let allow_policy = EffectivePolicy {
+        allow_hosts: vec!["localhost".to_owned()],
+        max_rps: None,
+        max_in_flight: None,
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![server_addr.port()],
+            ..Default::default()
+        },
+        abort_on: None,
+    };
+    let tls_opts = TlsOptions {
+        custom_ca_pem: Some(cert_pem.into_bytes()),
+        ..Default::default()
+    };
+    let allow_conn = Arc::new(
+        ProtocolConnector::new(mapped_dns, &allow_policy, default_timeouts(), &tls_opts)
+            .expect("allow connector"),
+    );
+    let allow_client = H3Client::new(allow_conn).expect("allow client");
+    let uri: Uri = format!("https://localhost:{}/mapped", server_addr.port())
+        .parse()
+        .expect("uri");
+    let resp = allow_client
+        .send_request(&H3Config::new(uri), 0)
+        .await
+        .expect("::ffff:127.0.0.1 mapped via DNS should succeed over v4_endpoint");
+    assert_eq!(resp.status, StatusCode::OK);
+    assert!(resp.pinned_addr.is_ipv4());
+    let (v4_used, v6_unused) = allow_client.endpoint_local_addrs();
+    assert!(v4_used.is_some());
+    assert!(v6_unused.is_none());
+
+    server_handle.abort();
 }

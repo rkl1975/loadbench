@@ -166,6 +166,7 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
         allow_setup_teardown: args.allow_setup_teardown,
         allow_rhai: args.allow_rhai,
         allow_object_store: args.allow_object_store,
+        allow_metrics_server: false,
     }) {
         Ok(sb) => sb,
         Err(err) => {

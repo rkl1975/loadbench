@@ -303,6 +303,74 @@ async fn stdio_json_rpc_framing_and_validate_spec_tool() {
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["valid"], true);
 
+    // 5. Call validate_spec with Rhai hooks -> rejected cleanly over JSON-RPC
+    let rhai_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nhooks:\n  before_request: \"req.set_header(\\\"X-Test\\\", \\\"1\\\");\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"";
+    let rhai_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "validate_spec",
+            "arguments": {
+                "spec_yaml": rhai_yaml
+            }
+        }
+    });
+    client_write
+        .write_all(format!("{rhai_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_write.flush().await.unwrap();
+
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let rhai_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(rhai_resp["id"], 4);
+    let rhai_text = rhai_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let rhai_parsed: serde_json::Value = serde_json::from_str(rhai_text).unwrap();
+    assert_eq!(rhai_parsed["valid"], false);
+    assert!(
+        rhai_parsed["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rhai")
+    );
+
+    #[cfg(feature = "telemetry")]
+    {
+        let ms_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\ntelemetry:\n  metrics_server: {}\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"";
+        let ms_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_spec",
+                "arguments": {
+                    "spec_yaml": ms_yaml
+                }
+            }
+        });
+        client_write
+            .write_all(format!("{ms_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ms_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ms_resp["id"], 5);
+        let ms_text = ms_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let ms_parsed: serde_json::Value = serde_json::from_str(ms_text).unwrap();
+        assert_eq!(ms_parsed["valid"], false);
+        assert!(
+            ms_parsed["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("metrics_server")
+        );
+    }
+
     drop(client_write);
     server_handle.await.unwrap().unwrap();
 }

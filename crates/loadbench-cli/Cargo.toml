@@ -27,10 +27,10 @@ dashboard = [
     "dep:tower",
     "dep:uuid",
 ]
-protocols = ["loadbench-core/protocols"]
-http3 = ["loadbench-core/http3"]
-telemetry = ["loadbench-core/telemetry"]
-scripting = ["loadbench-core/scripting"]
+protocols = ["loadbench-core/protocols", "loadbench-mcp?/protocols"]
+http3 = ["loadbench-core/http3", "loadbench-mcp?/http3"]
+telemetry = ["loadbench-core/telemetry", "loadbench-mcp?/telemetry"]
+scripting = ["loadbench-core/scripting", "loadbench-mcp?/scripting"]
 
 [dependencies]
 axum = { version = "0.8", optional = true }

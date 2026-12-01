@@ -39,7 +39,7 @@ use crate::engine::lifecycle::{
 #[cfg(feature = "protocols")]
 use crate::engine::lifecycle::{
     WsFramePayload, evaluate_compiled_checks_with_protocol, evaluate_compiled_grpc_checks,
-    evaluate_compiled_sse_checks,
+    evaluate_compiled_grpc_stream_checks, evaluate_compiled_sse_checks,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
 use crate::engine::retry::{
@@ -53,9 +53,9 @@ use crate::metrics::histogram::{
 use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 #[cfg(feature = "protocols")]
 use crate::protocols::{
-    DynamicGrpcClient, SseConfig, SseStreamSummary, WsConnection, grpc_code_to_status_class,
-    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files, resolve_method_in_pool,
-    run_sse_stream,
+    DynamicGrpcClient, GrpcJsonCallOutcome, GrpcStreamOptions, GrpcStreamOutcome, SseConfig,
+    SseStreamSummary, WsConnection, grpc_code_to_status_class, load_descriptor_pool_from_bytes,
+    load_descriptor_pool_from_proto_files, resolve_method_in_pool, run_sse_stream,
 };
 #[cfg(feature = "http3")]
 use crate::protocols::{H3Client, H3Config};
@@ -833,7 +833,11 @@ struct RunnerRuntime {
     redactor: Redactor,
     shared_vars: SharedVars,
     cookies: CookieJarPool,
+    /// Feeders advanced once per iteration.
     feeders: Vec<(String, Arc<Feeder>)>,
+    /// Feeders drawn message-by-message by streaming gRPC steps.
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+    stream_feeders: HashMap<String, Arc<Feeder>>,
     limiter: ArcSwap<MaxRpsLimiter>,
     policy_throttled_total: AtomicU64,
     abort_on: Option<AbortOnTracker>,
@@ -1313,6 +1317,15 @@ impl ScenarioRunner {
             .shared_vars
             .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
 
+        let (stream_feeders, feeders): (Vec<_>, Vec<_>) =
+            feeders.into_iter().partition(|(name, _)| {
+                spec.scenarios
+                    .iter()
+                    .flat_map(|sc| &sc.steps)
+                    .any(|st| st.grpc.as_ref().and_then(|g| g.stream_feeder.as_ref()) == Some(name))
+            });
+        let stream_feeders: HashMap<String, Arc<Feeder>> = stream_feeders.into_iter().collect();
+
         let runtime = Arc::new(RunnerRuntime {
             target_base: spec.target.clone(),
             scenarios: compiled_scenarios,
@@ -1335,6 +1348,7 @@ impl ScenarioRunner {
             shared_vars,
             cookies: CookieJarPool::default(),
             feeders,
+            stream_feeders,
             limiter: ArcSwap::from_pointee(effective_policy.limiter()),
             policy_throttled_total: AtomicU64::new(0),
             abort_on,
@@ -1666,7 +1680,7 @@ impl ScenarioRunner {
                         }
                     }
                     CompiledStepKind::Grpc { method, .. } => {
-                        let _ = st.compiled.render_grpc_request(&ctx);
+                        let _ = st.compiled.render_grpc_request(&ctx, &[]);
                         let preview = join_target_and_path(
                             st.compiled.target_base(&self.runtime.target_base),
                             method,
@@ -2331,9 +2345,41 @@ impl ScenarioRunner {
                             st.compiled.target_base(&self.runtime.target_base),
                             &rpc_method,
                         );
+                        let rows = match next_stream_rows(
+                            &self.runtime,
+                            &st.compiled,
+                            0,
+                            &mut taint_guard,
+                        )
+                        .await
+                        {
+                            StreamRows::Rows(rows) => rows,
+                            stop_or_error => {
+                                // Smoke must not report success for a step it never ran.
+                                let message = match stop_or_error {
+                                    StreamRows::Error(message) => message,
+                                    _ => "stream_feeder is exhausted (on_exhausted: stop)"
+                                        .to_string(),
+                                };
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "GRPC".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&message)),
+                                });
+                                break;
+                            }
+                        };
                         #[allow(unused_mut)]
                         let (mut req_headers, mut req_json) =
-                            match st.compiled.render_grpc_request(&ctx) {
+                            match st.compiled.render_grpc_request(&ctx, &rows) {
                                 Ok(r) => r,
                                 Err(err) => {
                                     all_ok = false;
@@ -2494,11 +2540,20 @@ impl ScenarioRunner {
                             }
                         };
 
-                        match client
-                            .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
-                            .await
+                        match execute_grpc_call(
+                            &client,
+                            &st.compiled,
+                            &rpc_method,
+                            &req_json,
+                            &req_headers,
+                            true,
+                        )
+                        .await
                         {
-                            Ok(outcome) => {
+                            Ok(GrpcCallResult {
+                                call: outcome,
+                                stream,
+                            }) => {
                                 let status_u16 = u16::try_from(outcome.status_code).ok();
                                 let resp_hdrs = header_map_to_pairs(&outcome.metadata);
                                 let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
@@ -2611,10 +2666,10 @@ impl ScenarioRunner {
                                         outcome.response_json.as_ref(),
                                         &resp_hdrs,
                                     );
-                                    if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                                    if let Err(chk_err) = evaluate_grpc_result_checks(
                                         &st.compiled.checks,
-                                        outcome.status_code,
-                                        outcome.response_json.as_ref(),
+                                        &outcome,
+                                        stream.as_ref(),
                                     ) {
                                         all_ok = false;
                                         step_err =
@@ -4715,41 +4770,76 @@ async fn execute_iteration(
                 #[allow(unused_mut)]
                 let mut url =
                     join_target_and_path(step.compiled.target_base(&rt.target_base), &rpc_method);
+                let stream_rows =
+                    match next_stream_rows(&rt, &step.compiled, vu_id, &mut taint_guard).await {
+                        StreamRows::Rows(rows) => rows,
+                        StreamRows::Stop => {
+                            rt.shutdown_signal.trigger_graceful_stop();
+                            return;
+                        }
+                        StreamRows::Error(message) => {
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "FEEDER",
+                                &url,
+                                None,
+                                &message,
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                            rt.feeder_exhausted_error.store(true, Ordering::SeqCst);
+                            rt.shutdown_signal.trigger_graceful_stop();
+                            return;
+                        }
+                    };
+                #[cfg(feature = "scripting")]
+                let has_after_hook = step.after_response.is_some();
+                #[cfg(not(feature = "scripting"))]
+                let has_after_hook = false;
+                let collect_messages = has_after_hook
+                    || !step.compiled.extracts.is_empty()
+                    || step.compiled.checks.iter().any(|c| c.jsonpath.is_some());
                 #[allow(unused_mut)]
-                let (mut req_headers, mut req_json) = match step.compiled.render_grpc_request(&ctx)
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                        record_step_error(
-                            &rt,
-                            scenario_idx,
-                            &taint_guard,
-                            &scenario.name,
-                            &step.compiled.label,
-                            "GRPC",
-                            &url,
-                            None,
-                            &err.to_string(),
-                            &[],
-                            None,
-                            &[],
-                            None,
-                        );
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: 1,
-                                http_req_failed: 1,
-                                ..Default::default()
-                            },
-                        );
-                        break;
-                    }
-                };
+                let (mut req_headers, mut req_json) =
+                    match step.compiled.render_grpc_request(&ctx, &stream_rows) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "GRPC",
+                                &url,
+                                None,
+                                &err.to_string(),
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                            record_agg_counters(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                CounterDelta {
+                                    http_reqs_total: 1,
+                                    http_req_failed: 1,
+                                    ..Default::default()
+                                },
+                            );
+                            break;
+                        }
+                    };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
@@ -4885,9 +4975,15 @@ async fn execute_iteration(
                                 calls_per_connection,
                             )
                             .await?;
-                            match client
-                                .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
-                                .await
+                            match execute_grpc_call(
+                                &client,
+                                &step.compiled,
+                                &rpc_method,
+                                &req_json,
+                                &req_headers,
+                                collect_messages,
+                            )
+                            .await
                             {
                                 Ok(outcome) => Ok(outcome),
                                 Err(err) => {
@@ -4904,8 +5000,8 @@ async fn execute_iteration(
                         };
 
                         let outcome = match &r {
-                            Ok(call) => AttemptOutcome {
-                                status: u16::try_from(call.status_code).ok(),
+                            Ok(result) => AttemptOutcome {
+                                status: u16::try_from(result.call.status_code).ok(),
                                 retry_after: None,
                                 transport_error: false,
                             },
@@ -4935,7 +5031,7 @@ async fn execute_iteration(
                     .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
 
                 match retry_res.final_output {
-                    Ok(call) => {
+                    Ok(GrpcCallResult { call, stream }) => {
                         let sample = iter_ctx.clock.record_step(step_idx, call.latency);
                         if record_metrics {
                             record_latency(&rt.service_hist, sample.service_latency);
@@ -4978,6 +5074,17 @@ async fn execute_iteration(
                             sample.service_latency,
                         );
 
+                        if let Some(stream) = &stream {
+                            record_grpc_stream_series(
+                                &rt,
+                                stamp,
+                                &scenario.name,
+                                &step.compiled.label,
+                                status_class,
+                                stream,
+                            );
+                        }
+
                         let status_u16 = u16::try_from(call.status_code).ok();
                         let resp_hdrs = header_map_to_pairs(&call.metadata);
                         let resp_body_vec = call
@@ -4992,6 +5099,13 @@ async fn execute_iteration(
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &step.after_response {
+                            // Hooks can abort before extraction runs; taint secret extracts first.
+                            taint_secret_extracts(
+                                &mut taint_guard,
+                                &step.compiled.extracts,
+                                &resp_hdrs,
+                                call.response_json.as_ref(),
+                            );
                             let hook_resp = HookResponse {
                                 status: status_u16.unwrap_or(u16::MAX),
                                 headers: pairs_to_btree(&resp_hdrs),
@@ -5130,10 +5244,10 @@ async fn execute_iteration(
                             &resp_hdrs,
                         );
 
-                        if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                        if let Err(chk_err) = evaluate_grpc_result_checks(
                             &step.compiled.checks,
-                            call.status_code,
-                            call.response_json.as_ref(),
+                            &call,
+                            stream.as_ref(),
                         ) {
                             step_failed = true;
                             rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
@@ -6914,6 +7028,182 @@ fn grpc_target_for<'a>(
         .ok_or_else(|| ProtocolError::Grpc("gRPC runtime state is not initialized".to_string()))
 }
 
+/// Result of one gRPC step attempt; `stream` is set for streaming modes.
+#[cfg(feature = "protocols")]
+struct GrpcCallResult {
+    call: GrpcJsonCallOutcome,
+    stream: Option<GrpcStreamOutcome>,
+}
+
+/// Dispatch a gRPC step by its configured mode.
+///
+/// Streaming responses are exposed to checks and extraction as a JSON array of messages, except
+/// client streaming, whose single reply is exposed as-is.
+#[cfg(feature = "protocols")]
+async fn execute_grpc_call(
+    client: &DynamicGrpcClient,
+    step: &CompiledStep,
+    method: &str,
+    payload: &Value,
+    headers: &HeaderMap,
+    collect_messages: bool,
+) -> Result<GrpcCallResult, ProtocolError> {
+    use crate::config::GrpcMode;
+
+    let CompiledStepKind::Grpc {
+        mode,
+        send_interval,
+        max_messages,
+        ..
+    } = &step.kind
+    else {
+        return Err(ProtocolError::Grpc("step is not a gRPC step".to_string()));
+    };
+    let options = GrpcStreamOptions {
+        max_messages: *max_messages,
+        collect_messages,
+        send_interval: *send_interval,
+    };
+    // A hook may replace the message array with a single object.
+    let requests = match payload {
+        Value::Array(items) => items.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    let mut outcome = match mode {
+        GrpcMode::Unary => {
+            let call = client
+                .unary_json_outcome(method, payload, Some(headers))
+                .await?;
+            return Ok(GrpcCallResult { call, stream: None });
+        }
+        GrpcMode::ServerStreaming => {
+            client
+                .server_streaming_json_outcome(method, payload, Some(headers), options)
+                .await?
+        }
+        GrpcMode::ClientStreaming => {
+            client
+                .client_streaming_json_outcome(method, requests, Some(headers), options)
+                .await?
+        }
+        GrpcMode::BidiStreaming => {
+            client
+                .bidi_streaming_json_outcome(method, requests, Some(headers), options)
+                .await?
+        }
+    };
+    let messages = std::mem::take(&mut outcome.messages);
+    let response_json = match mode {
+        GrpcMode::ClientStreaming => messages.into_iter().next(),
+        _ => collect_messages.then_some(Value::Array(messages)),
+    };
+    Ok(GrpcCallResult {
+        call: GrpcJsonCallOutcome {
+            status_code: outcome.status_code,
+            status_message: outcome.status_message.clone(),
+            response_json,
+            metadata: outcome.metadata.clone(),
+            latency: outcome.latency,
+        },
+        stream: Some(outcome),
+    })
+}
+
+#[cfg(feature = "protocols")]
+fn evaluate_grpc_result_checks(
+    checks: &[crate::engine::lifecycle::CompiledCheck],
+    call: &GrpcJsonCallOutcome,
+    stream: Option<&GrpcStreamOutcome>,
+) -> Result<(), crate::config::CheckFailure> {
+    match stream {
+        Some(stream) => evaluate_compiled_grpc_stream_checks(
+            checks,
+            call.status_code,
+            usize::try_from(stream.message_count).unwrap_or(usize::MAX),
+            call.response_json.as_ref(),
+        ),
+        None => {
+            evaluate_compiled_grpc_checks(checks, call.status_code, call.response_json.as_ref())
+        }
+    }
+}
+
+/// Record `<step>:ttfm` and `<step>:inter_msg` for one streaming gRPC call.
+#[cfg(feature = "protocols")]
+fn record_grpc_stream_series(
+    rt: &RunnerRuntime,
+    stamp: PhaseStamp,
+    scenario: &str,
+    label: &str,
+    status_class: StatusClass,
+    stream: &GrpcStreamOutcome,
+) {
+    let key = |suffix: &str| MetricKey {
+        scenario: scenario.to_string(),
+        step: format!("{label}:{suffix}"),
+        status_class,
+        phase_id: None,
+    };
+    if let Some(ttfm) = stream.ttfm {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key("ttfm"), ttfm);
+    }
+    record_agg_samples(
+        &rt.histogram_aggregator,
+        stamp,
+        &key("inter_msg"),
+        &stream.inter_msg,
+    );
+}
+
+/// Rows drawn from a step's `stream_feeder`.
+#[cfg(feature = "protocols")]
+enum StreamRows {
+    Rows(Vec<BTreeMap<String, String>>),
+    /// `on_exhausted: stop` with no row left for this stream.
+    Stop,
+    Error(String),
+}
+
+/// Draw up to `max_messages` rows. A feeder that runs out part-way yields a shorter stream; the
+/// next attempt reports the exhaustion.
+#[cfg(feature = "protocols")]
+async fn next_stream_rows(
+    rt: &RunnerRuntime,
+    step: &CompiledStep,
+    vu_id: usize,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+) -> StreamRows {
+    let CompiledStepKind::Grpc {
+        stream_feeder: Some(name),
+        max_messages,
+        ..
+    } = &step.kind
+    else {
+        return StreamRows::Rows(Vec::new());
+    };
+    let Some(feeder) = rt.stream_feeders.get(name) else {
+        return StreamRows::Error(format!("stream_feeder '{name}' is not open"));
+    };
+    let mut rows = Vec::new();
+    for _ in 0..max_messages.unwrap_or(1) {
+        match feeder.next_row(vu_id).await {
+            Ok(FeederOutcome::Row(row)) => {
+                for val in row.sensitive_values() {
+                    taint_guard.add_ephemeral_secret(val);
+                }
+                rows.push(row.values);
+            }
+            Ok(_) if !rows.is_empty() => break,
+            Ok(FeederOutcome::ExhaustedStop) => return StreamRows::Stop,
+            Ok(FeederOutcome::ExhaustedError) => {
+                return StreamRows::Error(format!("stream_feeder '{name}' is exhausted"));
+            }
+            Err(err) => return StreamRows::Error(err.to_string()),
+        }
+    }
+    StreamRows::Rows(rows)
+}
+
 /// Drop the cached channel so the next call on this slot and target reconnects.
 #[cfg(feature = "protocols")]
 async fn invalidate_grpc_client(rt: &RunnerRuntime, step: &CompiledStep, vu_id: usize) {
@@ -6980,6 +7270,24 @@ fn record_agg_sample(
     let us = (latency.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
     let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
     let _ = guard.record_sample(stamp, key, us);
+}
+
+/// Record many samples for one series under a single lock.
+#[cfg(feature = "protocols")]
+fn record_agg_samples(
+    agg: &Mutex<HistogramAggregator>,
+    stamp: PhaseStamp,
+    key: &MetricKey,
+    latencies: &[Duration],
+) {
+    if latencies.is_empty() {
+        return;
+    }
+    let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
+    for latency in latencies {
+        let us = (latency.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
+        let _ = guard.record_sample(stamp, key.clone(), us);
+    }
 }
 
 fn record_agg_counters(agg: &Mutex<HistogramAggregator>, stamp: PhaseStamp, delta: CounterDelta) {

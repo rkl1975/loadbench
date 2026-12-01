@@ -29,7 +29,7 @@ pub use protox::file::{
 use protox::file::{File, FileResolver};
 use serde::de::DeserializeSeed;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
@@ -668,10 +668,52 @@ pub struct DynamicGrpcStream {
     metadata: HeaderMap,
     started_at: Instant,
     first_message_at: Option<Instant>,
+    last_message_at: Option<Instant>,
+    last_interval: Option<Duration>,
     message_count: u64,
+    /// Held until the stream is drained or dropped so streams count against `max_in_flight`.
+    _in_flight_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl DynamicGrpcStream {
+    fn new(
+        response: tonic::Response<Streaming<DynamicMessage>>,
+        started_at: Instant,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
+        let metadata = metadata_to_headers(response.metadata());
+        Self {
+            inner: response.into_inner(),
+            metadata,
+            started_at,
+            first_message_at: None,
+            last_message_at: None,
+            last_interval: None,
+            message_count: 0,
+            _in_flight_permit: permit,
+        }
+    }
+
+    async fn next_raw(&mut self) -> Result<Option<DynamicMessage>, Box<Status>> {
+        let msg = self.inner.message().await.map_err(Box::new)?;
+        if msg.is_some() {
+            let now = Instant::now();
+            self.last_interval = self
+                .last_message_at
+                .map(|prev| now.saturating_duration_since(prev));
+            self.first_message_at.get_or_insert(now);
+            self.last_message_at = Some(now);
+            self.message_count += 1;
+        }
+        Ok(msg)
+    }
+
+    /// Interval between the two most recently received messages.
+    #[must_use]
+    pub const fn last_message_interval(&self) -> Option<Duration> {
+        self.last_interval
+    }
+
     /// Initial response metadata headers returned by the gRPC server.
     #[must_use]
     pub fn metadata(&self) -> &HeaderMap {
@@ -680,20 +722,9 @@ impl DynamicGrpcStream {
 
     /// Receive the next [`DynamicMessage`] from the stream, returning `Ok(None)` on clean EOF.
     pub async fn next_message(&mut self) -> Result<Option<DynamicMessage>, ProtocolError> {
-        match self.inner.message().await {
-            Ok(Some(msg)) => {
-                if self.first_message_at.is_none() {
-                    self.first_message_at = Some(Instant::now());
-                }
-                self.message_count += 1;
-                Ok(Some(msg))
-            }
-            Ok(None) => Ok(None),
-            Err(status) => Err(ProtocolError::GrpcStatus {
-                code: status.code() as i32,
-                message: status.message().to_owned(),
-            }),
-        }
+        self.next_raw()
+            .await
+            .map_err(|status| status_to_protocol_error(*status))
     }
 
     /// Collect all remaining messages in the stream.
@@ -717,6 +748,105 @@ impl DynamicGrpcStream {
     pub const fn message_count(&self) -> u64 {
         self.message_count
     }
+}
+
+/// Maximum decoded response messages a [`GrpcStreamOutcome`] retains for checks and extraction.
+pub const MAX_RETAINED_STREAM_MESSAGES: usize = 1_024;
+/// Maximum encoded bytes of retained response messages per call.
+pub const MAX_RETAINED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum inter-message intervals kept per call for `<step>:inter_msg`.
+pub const MAX_INTERVAL_SAMPLES: usize = 10_000;
+
+/// Limits applied while draining a streaming gRPC call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GrpcStreamOptions {
+    /// Stop (and cancel the RPC) after this many received messages.
+    pub max_messages: Option<usize>,
+    /// Retain decoded messages as JSON, up to [`MAX_RETAINED_STREAM_MESSAGES`].
+    pub collect_messages: bool,
+    /// Delay between consecutive outbound messages.
+    pub send_interval: Option<Duration>,
+}
+
+/// Outcome of a streaming gRPC call, preserving partial results, trailers, and non-OK status.
+#[derive(Debug, Clone)]
+pub struct GrpcStreamOutcome {
+    pub status_code: i32,
+    pub status_message: String,
+    /// Retained response messages (empty unless `collect_messages`).
+    pub messages: Vec<serde_json::Value>,
+    /// Total messages received, including those not retained.
+    pub message_count: u64,
+    /// Initial response metadata merged with trailers.
+    pub metadata: HeaderMap,
+    pub latency: Duration,
+    /// Time to first response message.
+    pub ttfm: Option<Duration>,
+    /// Inter-message intervals (first [`MAX_INTERVAL_SAMPLES`]).
+    pub inter_msg: Vec<Duration>,
+    retained_bytes: usize,
+}
+
+impl GrpcStreamOutcome {
+    fn new() -> Result<Self, ProtocolError> {
+        Ok(Self {
+            status_code: Code::Ok as i32,
+            status_message: String::new(),
+            messages: Vec::new(),
+            message_count: 0,
+            metadata: HeaderMap::new(),
+            latency: Duration::ZERO,
+            ttfm: None,
+            inter_msg: Vec::new(),
+            retained_bytes: 0,
+        })
+    }
+
+    fn set_status(&mut self, status: &Status, started: Instant, limit: Duration) {
+        // tonic reports its own endpoint timeout as `Cancelled`; surface it as a deadline.
+        let timed_out = status.code() == Code::Cancelled && started.elapsed() >= limit;
+        self.status_code = if timed_out {
+            Code::DeadlineExceeded as i32
+        } else {
+            status.code() as i32
+        };
+        self.status_message = status.message().to_owned();
+        self.metadata.extend(metadata_to_headers(status.metadata()));
+    }
+
+    fn set_deadline_exceeded(&mut self, limit: Duration) {
+        self.status_code = Code::DeadlineExceeded as i32;
+        self.status_message = format!("stream exceeded timeouts.request ({limit:?})");
+    }
+
+    fn push(&mut self, msg: &DynamicMessage, collect: bool) -> Result<(), ProtocolError> {
+        let size = msg.encoded_len();
+        if collect
+            && self.messages.len() < MAX_RETAINED_STREAM_MESSAGES
+            && self.retained_bytes + size <= MAX_RETAINED_STREAM_BYTES
+        {
+            self.retained_bytes += size;
+            self.messages.push(dynamic_message_to_json(msg)?);
+        }
+        Ok(())
+    }
+}
+
+/// Pace outbound messages: the first is immediate, the rest wait `interval`.
+fn paced_stream(
+    messages: Vec<DynamicMessage>,
+    interval: Option<Duration>,
+) -> impl Stream<Item = DynamicMessage> + Send + 'static {
+    futures_util::stream::iter(messages.into_iter().enumerate()).then(
+        move |(idx, msg)| async move {
+            if idx > 0
+                && let Some(delay) = interval
+            {
+                tokio::time::sleep(delay).await;
+            }
+            msg
+        },
+    )
 }
 
 /// Dynamic gRPC client backed by a [`DescriptorPool`] and an SSRF-pinned [`ProtocolConnector`].
@@ -943,34 +1073,24 @@ impl DynamicGrpcClient {
         payload: DynamicMessage,
         metadata: Option<&HeaderMap>,
     ) -> Result<DynamicGrpcStream, ProtocolError> {
-        self.connector.limiter().check()?;
-        let _permit = self.connector.acquire_in_flight_permit()?;
+        Ok(self.open_server_stream(method, payload, metadata).await?)
+    }
 
-        let desc = self.resolve_method(method)?;
-        let path = method_path(&desc)?;
-        let codec = DynamicCodec::from_method(&desc);
+    async fn open_server_stream(
+        &self,
+        method: &str,
+        payload: DynamicMessage,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<DynamicGrpcStream, StreamCallError> {
+        let (mut client, path, codec, permit) = self.prepare_call(method)?;
         let req = build_tonic_request(payload, metadata)?;
-
         let started_at = Instant::now();
-        let mut client = Grpc::new(self.channel.clone());
-        client
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
-
+        ready(&mut client).await?;
         let response = client
             .server_streaming(req, path, codec)
             .await
-            .map_err(status_to_protocol_error)?;
-
-        let resp_headers = metadata_to_headers(response.metadata());
-        Ok(DynamicGrpcStream {
-            inner: response.into_inner(),
-            metadata: resp_headers,
-            started_at,
-            first_message_at: None,
-            message_count: 0,
-        })
+            .map_err(|status| StreamCallError::Status(Box::new(status)))?;
+        Ok(DynamicGrpcStream::new(response, started_at, permit))
     }
 
     /// Invoke a client-streaming gRPC call.
@@ -983,33 +1103,33 @@ impl DynamicGrpcClient {
     where
         S: Stream<Item = DynamicMessage> + Send + 'static,
     {
-        self.connector.limiter().check()?;
-        let _permit = self.connector.acquire_in_flight_permit()?;
-
-        let desc = self.resolve_method(method)?;
-        let path = method_path(&desc)?;
-        let codec = DynamicCodec::from_method(&desc);
-        let req = build_tonic_request(requests, metadata)?;
-
         let started = Instant::now();
-        let mut client = Grpc::new(self.channel.clone());
-        client
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
-
-        let response = client
-            .client_streaming(req, path, codec)
-            .await
-            .map_err(status_to_protocol_error)?;
-
+        let response = self.call_client_stream(method, requests, metadata).await?;
         let latency = started.elapsed();
-        let resp_headers = metadata_to_headers(response.metadata());
+        let metadata = metadata_to_headers(response.metadata());
         Ok(GrpcUnaryResponse {
             message: response.into_inner(),
-            metadata: resp_headers,
+            metadata,
             latency,
         })
+    }
+
+    async fn call_client_stream<S>(
+        &self,
+        method: &str,
+        requests: S,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<tonic::Response<DynamicMessage>, StreamCallError>
+    where
+        S: Stream<Item = DynamicMessage> + Send + 'static,
+    {
+        let (mut client, path, codec, _permit) = self.prepare_call(method)?;
+        let req = build_tonic_request(requests, metadata)?;
+        ready(&mut client).await?;
+        client
+            .client_streaming(req, path, codec)
+            .await
+            .map_err(|status| StreamCallError::Status(Box::new(status)))
     }
 
     /// Invoke a bidirectional-streaming gRPC call.
@@ -1022,35 +1142,211 @@ impl DynamicGrpcClient {
     where
         S: Stream<Item = DynamicMessage> + Send + 'static,
     {
-        self.connector.limiter().check()?;
-        let _permit = self.connector.acquire_in_flight_permit()?;
+        Ok(self.open_bidi_stream(method, requests, metadata).await?)
+    }
 
-        let desc = self.resolve_method(method)?;
-        let path = method_path(&desc)?;
-        let codec = DynamicCodec::from_method(&desc);
+    async fn open_bidi_stream<S>(
+        &self,
+        method: &str,
+        requests: S,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<DynamicGrpcStream, StreamCallError>
+    where
+        S: Stream<Item = DynamicMessage> + Send + 'static,
+    {
+        let (mut client, path, codec, permit) = self.prepare_call(method)?;
         let req = build_tonic_request(requests, metadata)?;
-
         let started_at = Instant::now();
-        let mut client = Grpc::new(self.channel.clone());
-        client
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
-
+        ready(&mut client).await?;
         let response = client
             .streaming(req, path, codec)
             .await
-            .map_err(status_to_protocol_error)?;
-
-        let resp_headers = metadata_to_headers(response.metadata());
-        Ok(DynamicGrpcStream {
-            inner: response.into_inner(),
-            metadata: resp_headers,
-            started_at,
-            first_message_at: None,
-            message_count: 0,
-        })
+            .map_err(|status| StreamCallError::Status(Box::new(status)))?;
+        Ok(DynamicGrpcStream::new(response, started_at, permit))
     }
+
+    /// Apply policy gates and resolve everything needed to start a streaming call.
+    #[allow(clippy::type_complexity)]
+    fn prepare_call(
+        &self,
+        method: &str,
+    ) -> Result<
+        (
+            Grpc<Channel>,
+            PathAndQuery,
+            DynamicCodec,
+            Option<OwnedSemaphorePermit>,
+        ),
+        ProtocolError,
+    > {
+        self.connector.limiter().check()?;
+        let permit = self.connector.acquire_in_flight_permit()?;
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let codec = DynamicCodec::from_method(&desc);
+        Ok((Grpc::new(self.channel.clone()), path, codec, permit))
+    }
+
+    /// Invoke a server-streaming call with a JSON request, draining it within `timeouts.request`.
+    pub async fn server_streaming_json_outcome(
+        &self,
+        method: &str,
+        request_json: &serde_json::Value,
+        metadata: Option<&HeaderMap>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let desc = self.resolve_method(method)?;
+        let payload = json_to_dynamic_message(&desc.input(), request_json)?;
+        self.drain_outcome(self.open_server_stream(method, payload, metadata), options)
+            .await
+    }
+
+    /// Invoke a bidirectional-streaming call with JSON requests, draining it within
+    /// `timeouts.request`.
+    pub async fn bidi_streaming_json_outcome(
+        &self,
+        method: &str,
+        requests_json: &[serde_json::Value],
+        metadata: Option<&HeaderMap>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let messages = self.encode_requests(method, requests_json)?;
+        let requests = paced_stream(messages, options.send_interval);
+        self.drain_outcome(self.open_bidi_stream(method, requests, metadata), options)
+            .await
+    }
+
+    /// Invoke a client-streaming call with JSON requests, completing within `timeouts.request`.
+    pub async fn client_streaming_json_outcome(
+        &self,
+        method: &str,
+        requests_json: &[serde_json::Value],
+        metadata: Option<&HeaderMap>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let messages = self.encode_requests(method, requests_json)?;
+        let requests = paced_stream(messages, options.send_interval);
+        let mut outcome = GrpcStreamOutcome::new()?;
+        let limit = self.connector.timeouts().request;
+        let started = Instant::now();
+        let call = self.call_client_stream(method, requests, metadata);
+        match tokio::time::timeout(limit, call).await {
+            Err(_) => outcome.set_deadline_exceeded(limit),
+            Ok(Err(StreamCallError::Protocol(err))) => return Err(err),
+            Ok(Err(StreamCallError::Status(status))) => {
+                outcome.set_status(&status, started, limit);
+            }
+            Ok(Ok(response)) => {
+                outcome.metadata = metadata_to_headers(response.metadata());
+                outcome.ttfm = Some(started.elapsed());
+                outcome.message_count = 1;
+                outcome.push(response.get_ref(), options.collect_messages)?;
+            }
+        }
+        outcome.latency = started.elapsed();
+        Ok(outcome)
+    }
+
+    fn encode_requests(
+        &self,
+        method: &str,
+        requests_json: &[serde_json::Value],
+    ) -> Result<Vec<DynamicMessage>, ProtocolError> {
+        let input = self.resolve_method(method)?.input();
+        requests_json
+            .iter()
+            .map(|value| json_to_dynamic_message(&input, value))
+            .collect()
+    }
+
+    async fn drain_outcome(
+        &self,
+        open: impl Future<Output = Result<DynamicGrpcStream, StreamCallError>>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let mut outcome = GrpcStreamOutcome::new()?;
+        let limit = self.connector.timeouts().request;
+        let started = Instant::now();
+        // `outcome` lives outside the timed future so a deadline keeps partial results.
+        let drained = tokio::time::timeout(limit, async {
+            let mut stream = match open.await {
+                Ok(stream) => stream,
+                Err(StreamCallError::Protocol(err)) => return Err(err),
+                Err(StreamCallError::Status(status)) => {
+                    outcome.set_status(&status, started, limit);
+                    return Ok(());
+                }
+            };
+            outcome.metadata = stream.metadata().clone();
+            loop {
+                match stream.next_raw().await {
+                    Ok(Some(msg)) => {
+                        outcome.message_count = stream.message_count();
+                        if outcome.ttfm.is_none() {
+                            outcome.ttfm = stream.time_to_first_message();
+                        }
+                        if let Some(interval) = stream.last_message_interval()
+                            && outcome.inter_msg.len() < MAX_INTERVAL_SAMPLES
+                        {
+                            outcome.inter_msg.push(interval);
+                        }
+                        outcome.push(&msg, options.collect_messages)?;
+                        if options
+                            .max_messages
+                            .is_some_and(|max| outcome.message_count >= max as u64)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Ok(None) => {
+                        if let Ok(Some(trailers)) = stream.inner.trailers().await {
+                            outcome.metadata.extend(metadata_to_headers(&trailers));
+                        }
+                        return Ok(());
+                    }
+                    Err(status) => {
+                        outcome.set_status(&status, started, limit);
+                        return Ok(());
+                    }
+                }
+            }
+        })
+        .await;
+        match drained {
+            Ok(result) => result?,
+            Err(_) => outcome.set_deadline_exceeded(limit),
+        }
+        outcome.latency = started.elapsed();
+        Ok(outcome)
+    }
+}
+
+/// Streaming call failure that keeps the full [`Status`] (including trailers).
+enum StreamCallError {
+    Protocol(ProtocolError),
+    Status(Box<Status>),
+}
+
+impl From<ProtocolError> for StreamCallError {
+    fn from(err: ProtocolError) -> Self {
+        Self::Protocol(err)
+    }
+}
+
+impl From<StreamCallError> for ProtocolError {
+    fn from(err: StreamCallError) -> Self {
+        match err {
+            StreamCallError::Protocol(err) => err,
+            StreamCallError::Status(status) => status_to_protocol_error(*status),
+        }
+    }
+}
+
+async fn ready(client: &mut Grpc<Channel>) -> Result<(), ProtocolError> {
+    client
+        .ready()
+        .await
+        .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))
 }
 
 fn method_path(desc: &MethodDescriptor) -> Result<PathAndQuery, ProtocolError> {

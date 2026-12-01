@@ -181,6 +181,14 @@ pub fn step_json_series_multiplier(kind: crate::config::SpecKind, step: &Value) 
         SpecKind::Mixed => SpecKind::Http,
         single => single,
     };
+    let grpc_mode = step
+        .get("grpc")
+        .and_then(|g| g.get("mode"))
+        .and_then(Value::as_str);
+    // Streaming gRPC records `<step>`, `<step>:ttfm`, and `<step>:inter_msg`.
+    if step_kind == SpecKind::Grpc && grpc_mode.is_some_and(|mode| mode != "unary") {
+        return 3;
+    }
     protocol_series_multiplier(step_kind)
 }
 

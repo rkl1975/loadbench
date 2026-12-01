@@ -193,3 +193,43 @@ fn message_bounds_evaluate_deterministically() {
         Err(CheckFailure::MissingMessageCount)
     );
 }
+
+#[test]
+fn streaming_steps_budget_three_series() {
+    use crate::metrics::{STATUS_CLASS_COUNT, validate_spec_json_cardinality};
+    for (fields, series) in [
+        ("json: {}", 1),
+        ("mode: unary", 1),
+        ("mode: server_streaming", 3),
+        ("mode: client_streaming, messages: [{}]", 3),
+        ("mode: bidi_streaming, messages: [{}]", 3),
+    ] {
+        let value = validate_str(&yaml(fields, "")).unwrap().value;
+        assert_eq!(
+            validate_spec_json_cardinality(&value, false, usize::MAX),
+            Ok(series * STATUS_CLASS_COUNT),
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn stream_feeder_columns_are_only_usable_in_their_step_json() {
+    let stream =
+        "mode: bidi_streaming, stream_feeder: rows, json: { a: \"{{ rows.a }}\" }, max_messages: 2";
+    assert!(check(stream, "").is_ok());
+    let in_metadata = format!("{stream}, metadata: {{ t: \"{{{{rows.tenant}}}}\" }}");
+    match check(&in_metadata, "") {
+        Err(ConfigError::SemanticValidation {
+            instance_path,
+            message,
+        }) => {
+            assert_eq!(instance_path, "/scenarios/0/steps/0");
+            assert!(message.contains("stream_feeder"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Another feeder, or a name that merely shares the prefix, is fine.
+    let other = format!("{stream}, metadata: {{ t: \"{{{{rowset.x}}}}\" }}");
+    assert!(check(&other, "").is_ok());
+}

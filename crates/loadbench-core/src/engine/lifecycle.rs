@@ -16,9 +16,12 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::config::checks::{CheckFailure, CompiledJsonPathCheck, compile_jsonpath};
+use crate::config::checks::{
+    CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_message_bounds,
+};
 use crate::config::{
-    AuthConfig, CheckConfig, ConfigError, ExtractSource, SpecKind, StepConfig, parse_duration,
+    AuthConfig, CheckConfig, ConfigError, ExtractSource, GrpcMode, SpecKind, StepConfig,
+    parse_duration,
 };
 use crate::feeders::template::{CompiledTemplate, TemplateContext, TemplateError};
 use crate::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
@@ -99,6 +102,8 @@ pub struct CompiledCheck {
     pub grpc_status: Option<u16>,
     pub min_events: Option<usize>,
     pub max_events: Option<usize>,
+    pub min_messages: Option<usize>,
+    pub max_messages: Option<usize>,
     pub jsonpath: Option<CompiledJsonPathCheck>,
 }
 
@@ -128,6 +133,15 @@ pub enum CompiledStepKind {
         payload_template: Option<CompiledTemplate>,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         calls_per_connection: Option<usize>,
+        mode: GrpcMode,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        message_templates: Vec<CompiledTemplate>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        stream_feeder: Option<String>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        send_interval: Option<Duration>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        max_messages: Option<usize>,
     },
     Ws {
         raw_path: String,
@@ -299,23 +313,34 @@ impl CompiledStep {
                     })?;
                     metadata.push((k.clone(), tmpl));
                 }
-                let payload_template = if let Some(json_val) = &grpc.json {
-                    let serialized = serde_json::to_string(json_val).map_err(|e| {
+                let compile_json = |value: &Value, field: String| {
+                    let serialized = serde_json::to_string(value).map_err(|e| {
                         ConfigError::SemanticValidation {
-                            instance_path: format!("{instance_path}/grpc/json"),
+                            instance_path: field.clone(),
                             message: format!("failed to serialize grpc json payload: {e}"),
                         }
                     })?;
-                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
-                        LifecycleError::Template {
-                            field: format!("{instance_path}/grpc/json"),
-                            source,
-                        }
-                    })?;
-                    Some(tmpl)
-                } else {
-                    None
+                    CompiledTemplate::compile(&serialized)
+                        .map_err(|source| LifecycleError::Template { field, source })
                 };
+                let payload_template = grpc
+                    .json
+                    .as_ref()
+                    .map(|value| compile_json(value, format!("{instance_path}/grpc/json")))
+                    .transpose()?;
+                let message_templates = grpc
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        compile_json(value, format!("{instance_path}/grpc/messages/{i}"))
+                    })
+                    .collect::<Result<Vec<_>, LifecycleError>>()?;
+                let send_interval = grpc
+                    .send_interval
+                    .as_deref()
+                    .map(|raw| parse_duration(raw, &format!("{instance_path}/grpc/send_interval")))
+                    .transpose()?;
                 (
                     label,
                     CompiledStepKind::Grpc {
@@ -323,6 +348,11 @@ impl CompiledStep {
                         metadata,
                         payload_template,
                         calls_per_connection: grpc.calls_per_connection,
+                        mode: grpc.mode,
+                        message_templates,
+                        stream_feeder: grpc.stream_feeder.clone(),
+                        send_interval,
+                        max_messages: grpc.max_messages,
                     },
                 )
             }
@@ -623,14 +653,21 @@ impl CompiledStep {
     }
 
     /// Render a gRPC step's metadata headers and JSON request payload using `ctx`.
+    ///
+    /// Client/bidi streaming steps render a JSON array with one element per outbound message;
+    /// `rows` supplies the `stream_feeder` rows.
     #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
     pub fn render_grpc_request(
         &self,
         ctx: &TemplateContext,
+        rows: &[BTreeMap<String, String>],
     ) -> Result<(HeaderMap, Value), LifecycleError> {
         let CompiledStepKind::Grpc {
             metadata,
             payload_template,
+            mode,
+            message_templates,
+            stream_feeder,
             ..
         } = &self.kind
         else {
@@ -641,17 +678,36 @@ impl CompiledStep {
         };
 
         let hdrs = render_header_map(&self.label, metadata, ctx)?;
-        let payload = if let Some(tmpl) = payload_template {
+        let render = |tmpl: &CompiledTemplate, ctx: &TemplateContext, field: &str| {
+            let field = format!("{}/grpc/{field}", self.label);
             let rendered =
                 tmpl.render(|k| ctx.get(k))
                     .map_err(|source| LifecycleError::Template {
-                        field: format!("{}/grpc/json", self.label),
+                        field: field.clone(),
                         source,
                     })?;
-            serde_json::from_str(&rendered).map_err(|e| LifecycleError::InvalidJsonPayload {
-                field: format!("{}/grpc/json", self.label),
-                detail: e.to_string(),
-            })?
+            serde_json::from_str::<Value>(&rendered).map_err(|e| {
+                LifecycleError::InvalidJsonPayload {
+                    field,
+                    detail: e.to_string(),
+                }
+            })
+        };
+        let payload = if mode.streams_requests() {
+            let mut messages = Vec::with_capacity(message_templates.len() + rows.len());
+            for tmpl in message_templates {
+                messages.push(render(tmpl, ctx, "messages")?);
+            }
+            if let (Some(feeder), Some(tmpl)) = (stream_feeder, payload_template) {
+                let mut row_ctx = ctx.clone();
+                for row in rows {
+                    row_ctx.insert_feeder_row(feeder, row);
+                    messages.push(render(tmpl, &row_ctx, "json")?);
+                }
+            }
+            Value::Array(messages)
+        } else if let Some(tmpl) = payload_template {
+            render(tmpl, ctx, "json")?
         } else {
             serde_json::json!({})
         };
@@ -819,6 +875,8 @@ fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledChe
         grpc_status: check.grpc_status,
         min_events: check.min_events,
         max_events: check.max_events,
+        min_messages: check.min_messages,
+        max_messages: check.max_messages,
         jsonpath,
     })
 }
@@ -860,6 +918,19 @@ pub fn evaluate_compiled_grpc_checks(
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
     evaluate_compiled_checks_with_protocol(checks, None, Some(grpc_status), json_body)
+}
+
+/// Evaluate pre-compiled checks against a streaming gRPC outcome.
+pub fn evaluate_compiled_grpc_stream_checks(
+    checks: &[CompiledCheck],
+    grpc_status: i32,
+    messages_total: usize,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    for chk in checks {
+        evaluate_message_bounds(chk.min_messages, chk.max_messages, Some(messages_total))?;
+    }
+    evaluate_compiled_grpc_checks(checks, grpc_status, json_body)
 }
 
 /// Evaluate pre-compiled checks against an SSE HTTP status code, event count, and optional parsed JSON body.

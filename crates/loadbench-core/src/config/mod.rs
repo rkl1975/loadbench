@@ -1146,6 +1146,60 @@ fn validate_spec_semantics_inner(
         }
     }
 
+    validate_stream_feeder_references(spec)?;
+    Ok(())
+}
+
+/// A feeder named as a `stream_feeder` is drawn per message by that step, so its columns exist
+/// only inside that step's `grpc.json` template.
+fn validate_stream_feeder_references(spec: &Spec) -> Result<(), ConfigError> {
+    let stream_feeders: Vec<&str> = scenario_steps(spec)
+        .filter_map(|(_, st)| st.grpc.as_ref()?.stream_feeder.as_deref())
+        .collect();
+    if stream_feeders.is_empty() {
+        return Ok(());
+    }
+    let lifecycle = spec
+        .setup
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("/setup/{i}"), s))
+        .chain(
+            spec.teardown
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("/teardown/{i}"), s)),
+        )
+        .chain(
+            spec.auth
+                .iter()
+                .map(|a| ("/auth/step".to_string(), &a.step)),
+        );
+    for (path, step) in scenario_steps(spec).chain(lifecycle) {
+        let mut visible = step.clone();
+        if let Some(grpc) = visible.grpc.as_mut()
+            && grpc.stream_feeder.is_some()
+        {
+            grpc.json = None;
+        }
+        let text = serde_json::to_string(&visible).unwrap_or_default();
+        for feeder in &stream_feeders {
+            let used = text.match_indices("{{").any(|(at, _)| {
+                text[at + 2..]
+                    .trim_start()
+                    .strip_prefix(feeder)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            });
+            if used {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: path,
+                    message: format!(
+                        "feeder '{feeder}' is a grpc.stream_feeder; its columns are only available in that step's grpc.json"
+                    ),
+                });
+            }
+        }
+    }
     Ok(())
 }
 

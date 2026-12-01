@@ -233,11 +233,17 @@ pub struct SseConfig {
     pub body: Option<Bytes>,
     pub max_events: Option<usize>,
     pub collect_events: bool,
+    /// GraphQL-over-SSE: an `event: complete` ends the stream and is not counted as an event.
+    pub graphql: bool,
     pub scenario: String,
     pub step: String,
 }
 
 impl SseConfig {
+    fn is_graphql_complete(&self, event: &SseEvent) -> bool {
+        self.graphql && event.event.as_deref() == Some(b"complete".as_slice())
+    }
+
     /// Create a default `GET` SSE stream config targeting `uri`.
     #[must_use]
     pub fn new(uri: Uri) -> Self {
@@ -248,6 +254,7 @@ impl SseConfig {
             body: None,
             max_events: None,
             collect_events: true,
+            graphql: false,
             scenario: "sse".to_owned(),
             step: "sse".to_owned(),
         }
@@ -424,6 +431,9 @@ pub async fn run_sse_stream(
                         }
                         let parsed = framer.push_chunk(data, arrival);
                         for ev in parsed {
+                            if config.is_graphql_complete(&ev) {
+                                return Ok(());
+                            }
                             record_sse_event(
                                 &ev,
                                 request_start,
@@ -452,7 +462,10 @@ pub async fn run_sse_stream(
                     return Err(ProtocolError::Http(e.to_string()));
                 }
                 None => {
-                    if let Some(ev) = framer.finish(arrival) {
+                    if let Some(ev) = framer
+                        .finish(arrival)
+                        .filter(|ev| !config.is_graphql_complete(ev))
+                    {
                         record_sse_event(
                             &ev,
                             request_start,

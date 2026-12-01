@@ -282,3 +282,41 @@ fn cardinality_sums_per_step_multipliers() {
         crate::metrics::validate_spec_json_cardinality(&doc.value, false, expected - 1).is_err()
     );
 }
+
+#[test]
+fn review_edge_cases() {
+    // Upper-case schemes still map to WebSocket schemes for inheriting ws steps.
+    let upper = mixed_yaml(false, "      - ws: {}\n").replace("https://api", "HTTPS://api");
+    validate_spec_semantics(&parse(&upper)).unwrap();
+    assert_eq!(
+        scenario_targets(&parse(&upper))[0].1,
+        "wss://api.example.com"
+    );
+
+    // `graphql_no_errors: false` means "off" everywhere, including gRPC steps.
+    let off = mixed_yaml(
+        true,
+        "      - grpc: { method: a.B/C }\n        checks: [{ grpc_status: 0, graphql_no_errors: false }]\n",
+    );
+    validate_spec_semantics(&parse(&off)).unwrap();
+
+    // Unresolved header names are checked once resolved, not before.
+    let pending = mixed_yaml(
+        false,
+        "      - get: /\n        extract: { s: { header: \"${HDR}\" } }\n",
+    );
+    let unresolved = EnvOptions {
+        allow_unresolved_env: true,
+    };
+    assert!(validate_str_with_env(&pending, &HashMap::<String, String>::new(), unresolved).is_ok());
+
+    // graphql-sse with collect_events off could never pass its checks.
+    let uncollected = mixed_yaml(
+        false,
+        "      - sse: { path: /, preset: graphql-sse, collect_events: false, graphql: { query: a } }\n",
+    );
+    assert_eq!(
+        semantic_error(&uncollected).0,
+        "/scenarios/0/steps/0/sse/collect_events"
+    );
+}

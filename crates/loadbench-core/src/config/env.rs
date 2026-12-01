@@ -363,7 +363,7 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
             }
             ["checks", _, "graphql_no_errors"] => return ScalarCoercionKind::Boolean,
             ["grpc", "send_interval"] => return ScalarCoercionKind::Duration,
-            ["ws", "frames"] => return ScalarCoercionKind::Integer,
+            ["ws", "frames" | "max_events"] => return ScalarCoercionKind::Integer,
             ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,
             ["sse", "max_events"] => return ScalarCoercionKind::Integer,
             ["sse", "collect_events"] => return ScalarCoercionKind::Boolean,

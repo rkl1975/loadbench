@@ -189,6 +189,14 @@ pub fn step_json_series_multiplier(kind: crate::config::SpecKind, step: &Value) 
     if step_kind == SpecKind::Grpc && grpc_mode.is_some_and(|mode| mode != "unary") {
         return 3;
     }
+    // Framed subscriptions record `<step>`, `<step>:ttfe`, and `<step>:inter_event`.
+    let has_subprotocol = step
+        .get("ws")
+        .and_then(|w| w.get("subprotocol"))
+        .is_some_and(|v| !v.is_null());
+    if step_kind == SpecKind::Ws && has_subprotocol {
+        return 3;
+    }
     protocol_series_multiplier(step_kind)
 }
 

@@ -21,8 +21,8 @@ use crate::config::checks::{
     evaluate_message_bounds,
 };
 use crate::config::{
-    AuthConfig, CheckConfig, ConfigError, ExtractSource, GrpcMode, SpecKind, StepConfig,
-    parse_duration,
+    AuthConfig, CheckConfig, ConfigError, ExtractSource, GraphQlRequestConfig, GrpcMode, SpecKind,
+    SsePreset, StepConfig, WsSubprotocol, parse_duration,
 };
 use crate::feeders::template::{CompiledTemplate, TemplateContext, TemplateError};
 use crate::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
@@ -110,10 +110,28 @@ pub struct CompiledCheck {
 }
 
 /// Rendered frame payload for a WebSocket step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WsFramePayload {
     Text(String),
     Binary(Bytes),
+    /// One `graphql-transport-ws` subscription.
+    GraphQl(Box<GraphQlSubscription>),
+}
+
+/// Rendered `graphql-transport-ws` subscription.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphQlSubscription {
+    pub init: Option<Value>,
+    pub subscribe: Value,
+    pub max_events: Option<usize>,
+}
+
+/// Pre-compiled `graphql-transport-ws` subscription.
+#[derive(Debug, Clone)]
+pub struct CompiledGraphQlWs {
+    init: Option<CompiledTemplate>,
+    subscribe: CompiledTemplate,
+    max_events: Option<usize>,
 }
 
 /// Protocol-specific compiled step payload ready for hot-path rendering and dispatch.
@@ -163,6 +181,8 @@ pub enum CompiledStepKind {
         ping_interval: Option<Duration>,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         send_interval: Option<Duration>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        graphql: Option<Box<CompiledGraphQlWs>>,
     },
     Sse {
         method: Method,
@@ -179,6 +199,8 @@ pub enum CompiledStepKind {
         max_events: Option<usize>,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         collect_events: bool,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        graphql: bool,
     },
 }
 
@@ -315,27 +337,17 @@ impl CompiledStep {
                     })?;
                     metadata.push((k.clone(), tmpl));
                 }
-                let compile_json = |value: &Value, field: String| {
-                    let serialized = serde_json::to_string(value).map_err(|e| {
-                        ConfigError::SemanticValidation {
-                            instance_path: field.clone(),
-                            message: format!("failed to serialize grpc json payload: {e}"),
-                        }
-                    })?;
-                    CompiledTemplate::compile(&serialized)
-                        .map_err(|source| LifecycleError::Template { field, source })
-                };
                 let payload_template = grpc
                     .json
                     .as_ref()
-                    .map(|value| compile_json(value, format!("{instance_path}/grpc/json")))
+                    .map(|value| compile_json_template(value, format!("{instance_path}/grpc/json")))
                     .transpose()?;
                 let message_templates = grpc
                     .messages
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        compile_json(value, format!("{instance_path}/grpc/messages/{i}"))
+                        compile_json_template(value, format!("{instance_path}/grpc/messages/{i}"))
                     })
                     .collect::<Result<Vec<_>, LifecycleError>>()?;
                 let send_interval = grpc
@@ -430,6 +442,28 @@ impl CompiledStep {
                     .as_deref()
                     .map(|raw| parse_duration(raw, &format!("{instance_path}/ws/send_interval")))
                     .transpose()?;
+                let graphql = match (ws.subprotocol, &ws.graphql) {
+                    (Some(WsSubprotocol::GraphQlTransportWs), Some(request)) => {
+                        Some(Box::new(CompiledGraphQlWs {
+                            init: ws
+                                .connection_init
+                                .as_ref()
+                                .map(|v| {
+                                    compile_json_template(
+                                        v,
+                                        format!("{instance_path}/ws/connection_init"),
+                                    )
+                                })
+                                .transpose()?,
+                            subscribe: compile_json_template(
+                                &graphql_body(request),
+                                format!("{instance_path}/ws/graphql"),
+                            )?,
+                            max_events: ws.max_events,
+                        }))
+                    }
+                    _ => None,
+                };
                 (
                     label,
                     CompiledStepKind::Ws {
@@ -442,6 +476,7 @@ impl CompiledStep {
                         frames: ws.frames.unwrap_or(1),
                         ping_interval,
                         send_interval,
+                        graphql,
                     },
                 )
             }
@@ -453,7 +488,16 @@ impl CompiledStep {
                     }
                     .into());
                 };
-                let method_str = sse.method.as_deref().unwrap_or("GET");
+                let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
+                let method_str =
+                    sse.method
+                        .as_deref()
+                        .unwrap_or(if is_graphql { "POST" } else { "GET" });
+                let graphql_json = sse
+                    .graphql
+                    .as_ref()
+                    .filter(|_| is_graphql)
+                    .map(graphql_body);
                 let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
                     LifecycleError::InvalidMethod {
                         method: method_str.to_string(),
@@ -482,31 +526,32 @@ impl CompiledStep {
                     })?;
                     headers.push((k.clone(), tmpl));
                 }
-                let (body_template, is_json_body) = if let Some(json_val) = &sse.json {
-                    let serialized = serde_json::to_string(json_val).map_err(|e| {
-                        ConfigError::SemanticValidation {
-                            instance_path: format!("{instance_path}/sse/json"),
-                            message: format!("failed to serialize sse json body: {e}"),
-                        }
-                    })?;
-                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
-                        LifecycleError::Template {
-                            field: format!("{instance_path}/sse/json"),
-                            source,
-                        }
-                    })?;
-                    (Some(tmpl), true)
-                } else if let Some(raw_body) = &sse.body {
-                    let tmpl = CompiledTemplate::compile(raw_body).map_err(|source| {
-                        LifecycleError::Template {
-                            field: format!("{instance_path}/sse/body"),
-                            source,
-                        }
-                    })?;
-                    (Some(tmpl), false)
-                } else {
-                    (None, false)
-                };
+                let (body_template, is_json_body) =
+                    if let Some(json_val) = sse.json.as_ref().or(graphql_json.as_ref()) {
+                        let serialized = serde_json::to_string(json_val).map_err(|e| {
+                            ConfigError::SemanticValidation {
+                                instance_path: format!("{instance_path}/sse/json"),
+                                message: format!("failed to serialize sse json body: {e}"),
+                            }
+                        })?;
+                        let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
+                            LifecycleError::Template {
+                                field: format!("{instance_path}/sse/json"),
+                                source,
+                            }
+                        })?;
+                        (Some(tmpl), true)
+                    } else if let Some(raw_body) = &sse.body {
+                        let tmpl = CompiledTemplate::compile(raw_body).map_err(|source| {
+                            LifecycleError::Template {
+                                field: format!("{instance_path}/sse/body"),
+                                source,
+                            }
+                        })?;
+                        (Some(tmpl), false)
+                    } else {
+                        (None, false)
+                    };
                 (
                     label,
                     CompiledStepKind::Sse {
@@ -518,6 +563,7 @@ impl CompiledStep {
                         is_json_body,
                         max_events: sse.max_events,
                         collect_events: sse.collect_events,
+                        graphql: is_graphql,
                     },
                 )
             }
@@ -681,19 +727,7 @@ impl CompiledStep {
 
         let hdrs = render_header_map(&self.label, metadata, ctx)?;
         let render = |tmpl: &CompiledTemplate, ctx: &TemplateContext, field: &str| {
-            let field = format!("{}/grpc/{field}", self.label);
-            let rendered =
-                tmpl.render(|k| ctx.get(k))
-                    .map_err(|source| LifecycleError::Template {
-                        field: field.clone(),
-                        source,
-                    })?;
-            serde_json::from_str::<Value>(&rendered).map_err(|e| {
-                LifecycleError::InvalidJsonPayload {
-                    field,
-                    detail: e.to_string(),
-                }
-            })
+            render_json_template(tmpl, ctx, format!("{}/grpc/{field}", self.label))
         };
         let payload = if mode.streams_requests() {
             let mut messages = Vec::with_capacity(message_templates.len() + rows.len());
@@ -729,6 +763,7 @@ impl CompiledStep {
             send_text,
             send_binary_template,
             send_binary,
+            graphql,
             ..
         } = &self.kind
         else {
@@ -752,6 +787,31 @@ impl CompiledStep {
         })?;
 
         let headers = render_header_map(&self.label, compiled_headers, ctx)?;
+
+        if let Some(graphql) = graphql {
+            let mut headers = headers;
+            headers.insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("graphql-transport-ws"),
+            );
+            let subscription = GraphQlSubscription {
+                init: graphql
+                    .init
+                    .as_ref()
+                    .map(|t| {
+                        render_json_template(t, ctx, format!("{}/ws/connection_init", self.label))
+                    })
+                    .transpose()?,
+                subscribe: render_json_template(
+                    &graphql.subscribe,
+                    ctx,
+                    format!("{}/ws/graphql", self.label),
+                )?,
+                max_events: graphql.max_events,
+            };
+            let payload = WsFramePayload::GraphQl(Box::new(subscription));
+            return Ok((uri, headers, payload, full_url));
+        }
 
         let payload = if let Some(tmpl) = send_text {
             let text = tmpl
@@ -842,6 +902,45 @@ impl CompiledStep {
     }
 }
 
+fn compile_json_template(value: &Value, field: String) -> Result<CompiledTemplate, LifecycleError> {
+    let serialized = serde_json::to_string(value).map_err(|e| ConfigError::SemanticValidation {
+        instance_path: field.clone(),
+        message: format!("failed to serialize json payload: {e}"),
+    })?;
+    CompiledTemplate::compile(&serialized)
+        .map_err(|source| LifecycleError::Template { field, source })
+}
+
+fn render_json_template(
+    tmpl: &CompiledTemplate,
+    ctx: &TemplateContext,
+    field: String,
+) -> Result<Value, LifecycleError> {
+    let rendered = tmpl
+        .render(|k| ctx.get(k))
+        .map_err(|source| LifecycleError::Template {
+            field: field.clone(),
+            source,
+        })?;
+    serde_json::from_str(&rendered).map_err(|e| LifecycleError::InvalidJsonPayload {
+        field,
+        detail: e.to_string(),
+    })
+}
+
+/// Standard GraphQL request body.
+fn graphql_body(request: &GraphQlRequestConfig) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("query".to_string(), Value::String(request.query.clone()));
+    if let Some(variables) = &request.variables {
+        body.insert("variables".to_string(), variables.clone());
+    }
+    if let Some(name) = &request.operation_name {
+        body.insert("operationName".to_string(), Value::String(name.clone()));
+    }
+    Value::Object(body)
+}
+
 fn render_header_map(
     step_label: &str,
     compiled_headers: &[(String, CompiledTemplate)],
@@ -921,6 +1020,15 @@ pub fn evaluate_compiled_grpc_checks(
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
     evaluate_compiled_checks_with_protocol(checks, None, Some(grpc_status), json_body)
+}
+
+/// Evaluate pre-compiled checks against a WebSocket step; `events_total` is set for subscriptions.
+pub fn evaluate_compiled_ws_checks(
+    checks: &[CompiledCheck],
+    events_total: Option<usize>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    evaluate_compiled_checks_full(checks, None, None, events_total, json_body)
 }
 
 /// Evaluate pre-compiled checks against a streaming gRPC outcome.

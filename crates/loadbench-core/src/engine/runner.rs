@@ -38,8 +38,8 @@ use crate::engine::lifecycle::{
 };
 #[cfg(feature = "protocols")]
 use crate::engine::lifecycle::{
-    WsFramePayload, evaluate_compiled_checks_with_protocol, evaluate_compiled_grpc_checks,
-    evaluate_compiled_grpc_stream_checks, evaluate_compiled_sse_checks,
+    WsFramePayload, evaluate_compiled_grpc_checks, evaluate_compiled_grpc_stream_checks,
+    evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
 use crate::engine::retry::{
@@ -53,9 +53,10 @@ use crate::metrics::histogram::{
 use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 #[cfg(feature = "protocols")]
 use crate::protocols::{
-    DynamicGrpcClient, GrpcJsonCallOutcome, GrpcStreamOptions, GrpcStreamOutcome, SseConfig,
-    SseStreamSummary, WsConnection, grpc_code_to_status_class, load_descriptor_pool_from_bytes,
-    load_descriptor_pool_from_proto_files, resolve_method_in_pool, run_sse_stream,
+    DynamicGrpcClient, GraphQlWsOutcome, GraphQlWsRequest, GrpcJsonCallOutcome, GrpcStreamOptions,
+    GrpcStreamOutcome, SseConfig, SseStreamSummary, WsConnection, grpc_code_to_status_class,
+    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files, resolve_method_in_pool,
+    run_graphql_subscription, run_sse_stream,
 };
 #[cfg(feature = "http3")]
 use crate::protocols::{H3Client, H3Config};
@@ -2775,12 +2776,7 @@ impl ScenarioRunner {
                             let orig_path = uri
                                 .path_and_query()
                                 .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
-                            let orig_body = match &payload {
-                                WsFramePayload::Text(t) => t.clone(),
-                                WsFramePayload::Binary(b) => {
-                                    String::from_utf8_lossy(b).into_owned()
-                                }
-                            };
+                            let orig_body = ws_payload_text(&payload);
                             let hook_req = HookRequest {
                                 method: "WS".to_string(),
                                 path: orig_path.clone(),
@@ -2813,16 +2809,7 @@ impl ScenarioRunner {
                                         }
                                         req_headers = btree_to_header_map(&mutated.headers)?;
                                         if mutated.body != orig_body {
-                                            payload = match payload {
-                                                WsFramePayload::Text(_) => {
-                                                    WsFramePayload::Text(mutated.body)
-                                                }
-                                                WsFramePayload::Binary(_) => {
-                                                    WsFramePayload::Binary(Bytes::from(
-                                                        mutated.body,
-                                                    ))
-                                                }
-                                            };
+                                            payload = replace_ws_payload(&payload, mutated.body)?;
                                         }
                                         Ok(())
                                     })(
@@ -2891,6 +2878,11 @@ impl ScenarioRunner {
 
                         let sig_rx = self.runtime.shutdown_signal.subscribe();
 
+                        if let WsFramePayload::GraphQl(sub) = &payload
+                            && let Some(init) = &sub.init
+                        {
+                            taint_guard.taint_and_scrub_auth_json(init);
+                        }
                         match execute_ws_step(
                             self.runtime.connector_for(&st.compiled),
                             None,
@@ -3034,15 +3026,17 @@ impl ScenarioRunner {
                                         json_body.as_ref(),
                                         &resp_hdrs,
                                     );
-                                    if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
+                                    if let Err(chk_err) = evaluate_compiled_ws_checks(
                                         &st.compiled.checks,
-                                        None,
-                                        None,
+                                        ws_out.graphql.as_ref().map(|g| g.events_total),
                                         json_body.as_ref(),
                                     ) {
                                         all_ok = false;
                                         step_err =
                                             Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                    } else if let Some(msg) = subscription_error(&ws_out) {
+                                        all_ok = false;
+                                        step_err = Some(taint_guard.scrub_str(&msg));
                                     }
                                     if let Some(ext_err) = extract_err {
                                         all_ok = false;
@@ -3120,6 +3114,7 @@ impl ScenarioRunner {
                     CompiledStepKind::Sse {
                         max_events,
                         collect_events,
+                        graphql,
                         ..
                     } => {
                         #[allow(unused_mut)]
@@ -3277,6 +3272,7 @@ impl ScenarioRunner {
                             body: req_body,
                             max_events: *max_events,
                             collect_events: *collect_events,
+                            graphql: *graphql,
                             scenario: sc.name.clone(),
                             step: st.compiled.label.clone(),
                         };
@@ -5424,10 +5420,7 @@ async fn execute_iteration(
                     let orig_path = uri
                         .path_and_query()
                         .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
-                    let orig_body = match &payload {
-                        WsFramePayload::Text(t) => t.clone(),
-                        WsFramePayload::Binary(b) => String::from_utf8_lossy(b).into_owned(),
-                    };
+                    let orig_body = ws_payload_text(&payload);
                     let hook_req = HookRequest {
                         method: "WS".to_string(),
                         path: orig_path.clone(),
@@ -5460,14 +5453,7 @@ async fn execute_iteration(
                                 }
                                 req_headers = btree_to_header_map(&mutated.headers)?;
                                 if mutated.body != orig_body {
-                                    payload = match payload {
-                                        WsFramePayload::Text(_) => {
-                                            WsFramePayload::Text(mutated.body)
-                                        }
-                                        WsFramePayload::Binary(_) => {
-                                            WsFramePayload::Binary(Bytes::from(mutated.body))
-                                        }
-                                    };
+                                    payload = replace_ws_payload(&payload, mutated.body)?;
                                 }
                                 Ok(())
                             })(
@@ -5533,9 +5519,19 @@ async fn execute_iteration(
                     }
                 }
 
+                if let WsFramePayload::GraphQl(sub) = &payload
+                    && let Some(init) = &sub.init
+                {
+                    taint_guard.taint_and_scrub_auth_json(init);
+                }
+                let graphql_body = match &payload {
+                    WsFramePayload::GraphQl(_) => Some(ws_payload_text(&payload)),
+                    _ => None,
+                };
                 let req_body_bytes = match &payload {
                     WsFramePayload::Text(t) => Some(t.as_bytes()),
                     WsFramePayload::Binary(b) => Some(b.as_ref()),
+                    WsFramePayload::GraphQl(_) => graphql_body.as_deref().map(str::as_bytes),
                 };
 
                 let attempt_start = Instant::now();
@@ -5629,6 +5625,15 @@ async fn execute_iteration(
                                     phase_id: None,
                                 },
                                 sample.service_latency,
+                            );
+                        }
+                        if let Some(graphql) = &ws_out.graphql {
+                            record_subscription_series(
+                                &rt,
+                                stamp,
+                                &scenario.name,
+                                &step.compiled.label,
+                                graphql,
                             );
                         }
                         for ping_rtt in &ws_out.ping_rtts {
@@ -5806,10 +5811,9 @@ async fn execute_iteration(
                             &resp_hdrs,
                         );
 
-                        if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
+                        if let Err(chk_err) = evaluate_compiled_ws_checks(
                             &step.compiled.checks,
-                            None,
-                            None,
+                            ws_out.graphql.as_ref().map(|g| g.events_total),
                             json_body.as_ref(),
                         ) {
                             step_failed = true;
@@ -5824,6 +5828,23 @@ async fn execute_iteration(
                                 &url,
                                 Some(101),
                                 &chk_err.to_string(),
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                resp_body_bytes,
+                            );
+                        } else if let Some(msg) = subscription_error(&ws_out) {
+                            step_failed = true;
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "WS",
+                                &url,
+                                Some(101),
+                                &msg,
                                 &req_hdrs,
                                 req_body_bytes,
                                 &resp_hdrs,
@@ -5963,6 +5984,7 @@ async fn execute_iteration(
             CompiledStepKind::Sse {
                 max_events,
                 collect_events,
+                graphql,
                 ..
             } => {
                 #[allow(unused_mut)]
@@ -6135,6 +6157,7 @@ async fn execute_iteration(
                         body: req_body.clone(),
                         max_events: *max_events,
                         collect_events: *collect_events,
+                graphql: *graphql,
                         scenario: scenario.name.clone(),
                         step: step.compiled.label.clone(),
                     };
@@ -6620,7 +6643,51 @@ struct WsStepOutcome {
     pongs_received: u64,
     last_frame_payload: Option<Bytes>,
     last_frame_text: Option<String>,
+    graphql: Option<GraphQlWsOutcome>,
     total_duration: Duration,
+}
+
+/// Failure message for a subscription the server ended with an `error` message.
+#[cfg(feature = "protocols")]
+fn subscription_error(ws_out: &WsStepOutcome) -> Option<String> {
+    let graphql = ws_out.graphql.as_ref().filter(|g| g.errored)?;
+    let detail = graphql
+        .events
+        .last()
+        .map(|msg| msg["payload"].to_string())
+        .unwrap_or_default();
+    Some(format!("GraphQL subscription error: {detail}"))
+}
+
+/// Text form of a WebSocket payload for hooks and error records. `connection_init` is omitted.
+#[cfg(feature = "protocols")]
+fn ws_payload_text(payload: &WsFramePayload) -> String {
+    match payload {
+        WsFramePayload::Text(t) => t.clone(),
+        WsFramePayload::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+        WsFramePayload::GraphQl(sub) => sub.subscribe.to_string(),
+    }
+}
+
+/// Apply a hook-mutated body to a WebSocket payload.
+#[cfg(all(feature = "protocols", feature = "scripting"))]
+fn replace_ws_payload(
+    payload: &WsFramePayload,
+    body: String,
+) -> Result<WsFramePayload, LifecycleError> {
+    Ok(match payload {
+        WsFramePayload::Text(_) => WsFramePayload::Text(body),
+        WsFramePayload::Binary(_) => WsFramePayload::Binary(Bytes::from(body)),
+        WsFramePayload::GraphQl(sub) => {
+            let mut sub = sub.clone();
+            sub.subscribe =
+                serde_json::from_str(&body).map_err(|e| LifecycleError::InvalidJsonPayload {
+                    field: "ws/graphql".to_string(),
+                    detail: e.to_string(),
+                })?;
+            WsFramePayload::GraphQl(sub)
+        }
+    })
 }
 
 #[cfg(feature = "protocols")]
@@ -6704,6 +6771,11 @@ async fn execute_ws_frames(
                 conn.send_binary(b.clone())
                     .await
                     .map_err(WsAttemptError::Protocol)?;
+            }
+            WsFramePayload::GraphQl(_) => {
+                return Err(WsAttemptError::Protocol(ProtocolError::WebSocket(
+                    "subscriptions are not sent as raw frames".to_string(),
+                )));
             }
         }
 
@@ -6797,8 +6869,13 @@ async fn execute_ws_step(
         None
     };
 
+    let subscription = match payload {
+        WsFramePayload::GraphQl(sub) => Some(sub),
+        _ => None,
+    };
     let mut conn = if let Some(cached) = slot_guard.as_mut().and_then(|g| g.take()) {
-        if cached.uri == *uri && cached.headers == *headers {
+        // `connection_init` is allowed once per socket, so subscriptions never reuse one.
+        if subscription.is_none() && cached.uri == *uri && cached.headers == *headers {
             cached.conn
         } else {
             let mut old_conn = cached.conn;
@@ -6829,6 +6906,36 @@ async fn execute_ws_step(
     let start_pongs_received = conn.pongs_received();
 
     let request_timeout = connector.timeouts().request;
+    if let Some(sub) = subscription {
+        let request = GraphQlWsRequest {
+            init: sub.init.clone(),
+            subscribe: sub.subscribe.clone(),
+            max_events: sub.max_events,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut sig_rx) => Err(WsAttemptError::Interrupted),
+            res = run_graphql_subscription(&mut conn, &request, request_timeout) => {
+                res.map_err(WsAttemptError::Protocol)
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(200), conn.close()).await;
+        let mut outcome = result?;
+        let events = Value::Array(std::mem::take(&mut outcome.events)).to_string();
+        return Ok(WsStepOutcome {
+            upgrade_headers,
+            frame_rtts: vec![outcome.duration],
+            ping_rtts: Vec::new(),
+            frames_sent: conn.frames_sent(),
+            frames_received: conn.frames_received(),
+            pings_sent: 0,
+            pongs_received: 0,
+            last_frame_payload: Some(Bytes::from(events.clone())),
+            last_frame_text: Some(events),
+            graphql: Some(outcome),
+            total_duration: step_start.elapsed(),
+        });
+    }
     let (frame_rtts, last_frame_payload, last_frame_text) = match execute_ws_frames(
         &mut conn,
         payload,
@@ -6895,6 +7002,7 @@ async fn execute_ws_step(
         pongs_received,
         last_frame_payload,
         last_frame_text,
+        graphql: None,
         total_duration: step_start.elapsed(),
     })
 }
@@ -7155,6 +7263,32 @@ fn record_grpc_stream_series(
     );
 }
 
+/// Record `<step>:ttfe` and `<step>:inter_event` for one GraphQL subscription.
+#[cfg(feature = "protocols")]
+fn record_subscription_series(
+    rt: &RunnerRuntime,
+    stamp: PhaseStamp,
+    scenario: &str,
+    label: &str,
+    outcome: &GraphQlWsOutcome,
+) {
+    let key = |suffix: &str| MetricKey {
+        scenario: scenario.to_string(),
+        step: format!("{label}:{suffix}"),
+        status_class: StatusClass::Success2xx,
+        phase_id: None,
+    };
+    if let Some(ttfe) = outcome.ttfe {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key("ttfe"), ttfe);
+    }
+    record_agg_samples(
+        &rt.histogram_aggregator,
+        stamp,
+        &key("inter_event"),
+        &outcome.inter_event,
+    );
+}
+
 /// Rows drawn from a step's `stream_feeder`.
 #[cfg(feature = "protocols")]
 enum StreamRows {
@@ -7321,6 +7455,11 @@ fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &
         }
     }
     if let Some(ws) = &step.ws {
+        if let Some(init) = &ws.connection_init
+            && !init.to_string().contains("{{")
+        {
+            redactor.taint_and_scrub_auth_json(init);
+        }
         for (k, v) in &ws.headers {
             if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
                 redactor.add_header_secret(v);

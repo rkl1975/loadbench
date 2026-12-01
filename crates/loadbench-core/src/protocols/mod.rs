@@ -55,7 +55,10 @@ pub use h3::{
 #[cfg(feature = "protocols")]
 pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
 #[cfg(feature = "protocols")]
-pub use ws::{WsConfig, WsConnection, WsRunSummary, run_ws_scenario};
+pub use ws::{
+    GRAPHQL_TRANSPORT_WS, GraphQlWsOutcome, GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_EVENTS,
+    WsConfig, WsConnection, WsRunSummary, run_graphql_subscription, run_ws_scenario,
+};
 
 /// Errors produced by `protocols` WebSocket and SSE clients.
 #[derive(Debug, Error)]

@@ -553,8 +553,32 @@ pub struct GrpcStepConfig {
     pub max_messages: Option<usize>,
 }
 
+/// GraphQL operation executed by a subscription preset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphQlRequestConfig {
+    pub query: String,
+    #[serde(default)]
+    pub variables: Option<Value>,
+    #[serde(default)]
+    pub operation_name: Option<String>,
+}
+
+/// WebSocket subprotocols with built-in framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WsSubprotocol {
+    #[serde(rename = "graphql-transport-ws")]
+    GraphQlTransportWs,
+}
+
+/// SSE request presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SsePreset {
+    #[serde(rename = "graphql-sse")]
+    GraphQlSse,
+}
+
 /// Per-step WebSocket frame/keepalive workload.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WsStepConfig {
     /// Upgrade path appended to `target` (defaults to `"/"`).
     #[serde(default)]
@@ -572,6 +596,17 @@ pub struct WsStepConfig {
     pub ping_interval: Option<String>,
     #[serde(default)]
     pub send_interval: Option<String>,
+    /// Run the step as a framed subscription instead of raw frames.
+    #[serde(default)]
+    pub subprotocol: Option<WsSubprotocol>,
+    /// `connection_init` payload (string values under sensitive keys are redacted).
+    #[serde(default)]
+    pub connection_init: Option<Value>,
+    #[serde(default)]
+    pub graphql: Option<GraphQlRequestConfig>,
+    /// Complete the subscription after this many `next` messages.
+    #[serde(default)]
+    pub max_events: Option<usize>,
 }
 
 /// Per-step General SSE stream workload.
@@ -591,6 +626,11 @@ pub struct SseStepConfig {
     pub max_events: Option<usize>,
     #[serde(default = "default_true")]
     pub collect_events: bool,
+    #[serde(default)]
+    pub preset: Option<SsePreset>,
+    /// GraphQL operation sent by `preset: graphql-sse`.
+    #[serde(default)]
+    pub graphql: Option<GraphQlRequestConfig>,
 }
 
 impl Default for SseStepConfig {
@@ -603,6 +643,8 @@ impl Default for SseStepConfig {
             body: None,
             max_events: None,
             collect_events: default_true(),
+            preset: None,
+            graphql: None,
         }
     }
 }

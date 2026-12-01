@@ -23,10 +23,11 @@ pub use lifecycle::{
 };
 pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
-    ExtractSource, FeederConfig, FeederMode, GrpcMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig,
-    MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
-    RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SseStepConfig,
-    StepConfig, StepProtocol, TelemetryConfig, Timeouts, WsStepConfig, parse_duration,
+    ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
+    GrpcStepConfig, HooksConfig, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
+    RemoteWriteSpecConfig, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
+    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
+    WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -833,7 +834,7 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
         return match step_rest {
             ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
             ["grpc", "calls_per_connection" | "max_messages"] => Some(Value::Number(1u64.into())),
-            ["ws", "frames"] => Some(Value::Number(1u64.into())),
+            ["ws", "frames" | "max_events"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),

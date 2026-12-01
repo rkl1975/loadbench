@@ -318,7 +318,21 @@
         "send_binary_base64": { "$ref": "#/$defs/stringOrEnv" },
         "frames": { "$ref": "#/$defs/intOrEnv" },
         "ping_interval": { "$ref": "#/$defs/durationOrEnv" },
-        "send_interval": { "$ref": "#/$defs/durationOrEnv" }
+        "send_interval": { "$ref": "#/$defs/durationOrEnv" },
+        "subprotocol": { "type": "string", "enum": ["graphql-transport-ws"] },
+        "connection_init": { "type": "object" },
+        "graphql": { "$ref": "#/$defs/graphqlRequest" },
+        "max_events": { "$ref": "#/$defs/intOrEnv" }
+      }
+    },
+    "graphqlRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["query"],
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "variables": { "type": "object" },
+        "operation_name": { "type": "string", "minLength": 1 }
       }
     },
     "sseStep": {
@@ -338,7 +352,9 @@
         "json": {},
         "body": { "type": "string" },
         "max_events": { "$ref": "#/$defs/intOrEnv" },
-        "collect_events": { "$ref": "#/$defs/boolOrEnv" }
+        "collect_events": { "$ref": "#/$defs/boolOrEnv" },
+        "preset": { "type": "string", "enum": ["graphql-sse"] },
+        "graphql": { "$ref": "#/$defs/graphqlRequest" }
       }
     },
     "step": {

@@ -63,7 +63,7 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
-    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, or GraphQL
+    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, GraphQL, or .proto
     Init {
         /// Generate starter config from a cURL command
         #[arg(long, group = "init_source")]
@@ -80,6 +80,12 @@ enum Commands {
         /// Generate starter config from a GraphQL SDL file, introspection JSON, or endpoint URL
         #[arg(long, value_name = "PATH_OR_URL", group = "init_source")]
         from_graphql: Option<String>,
+        /// Generate starter config from a .proto file or a directory of .proto files
+        #[arg(long, value_name = "PATH", group = "init_source")]
+        from_proto: Option<PathBuf>,
+        /// Extra import root for --from-proto (repeatable), e.g. a buf module root
+        #[arg(long = "proto-include", value_name = "DIR", requires = "from_proto")]
+        proto_include: Vec<PathBuf>,
         #[command(flatten)]
         network: Box<InitNetworkArgs>,
         /// Output file path (prints to stdout when omitted)
@@ -198,6 +204,8 @@ fn main() -> ExitCode {
             from_openapi,
             from_postman,
             from_graphql,
+            from_proto,
+            proto_include,
             network,
             output,
         } => match (from_har, from_openapi, from_postman) {
@@ -206,8 +214,18 @@ fn main() -> ExitCode {
                 &network,
                 output.as_deref(),
             ),
+            _ if from_proto.is_some() && !network.has_policy_flags() => {
+                commands::init_proto::run_init_from_proto(
+                    &from_proto.unwrap_or_default(),
+                    &proto_include,
+                    &network,
+                    output.as_deref(),
+                )
+            }
             _ if network.is_set() => {
-                eprintln!("error: network flags are only valid with --from-graphql");
+                eprintln!(
+                    "error: network flags are only valid with --from-graphql (--header also with --from-proto)"
+                );
                 ExitCode::from(3)
             }
             (Some(har_path), _, _) => {

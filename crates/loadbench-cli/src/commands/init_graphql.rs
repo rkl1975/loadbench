@@ -35,15 +35,21 @@ impl InitNetworkArgs {
     /// Returns `true` if any flag was given.
     #[must_use]
     pub fn is_set(&self) -> bool {
+        self.has_policy_flags() || !self.headers.is_empty()
+    }
+
+    /// Returns `true` if any flag that only affects network access was given.
+    #[must_use]
+    pub fn has_policy_flags(&self) -> bool {
         self.allow_loopback
             || self.allow_private_cidrs
             || self.allow_hosts.is_some()
             || self.tls_ca.is_some()
-            || !self.headers.is_empty()
             || self.policy.is_some()
     }
 
-    fn parsed_headers(&self) -> Result<Vec<(String, String)>, String> {
+    /// Parse `--header` values into `(name, value)` pairs.
+    pub fn parsed_headers(&self) -> Result<Vec<(String, String)>, String> {
         self.headers
             .iter()
             .map(|raw| {
@@ -73,6 +79,11 @@ pub fn run_init_from_graphql(
     let lower = source.trim().to_ascii_lowercase();
     let result = if lower.starts_with("http://") || lower.starts_with("https://") {
         introspect(source.trim(), network, &headers)
+    } else if network.has_policy_flags() {
+        Err((
+            "network flags only apply to a GraphQL endpoint URL, not a schema file".to_string(),
+            3,
+        ))
     } else {
         graphql::import_graphql_file(Path::new(source), &headers).map_err(|e| (e.to_string(), 3))
     };
@@ -180,11 +191,20 @@ mod tests {
         std::fs::write(&src, "not sdl").unwrap();
         let code = run_init_from_graphql(src.to_str().unwrap(), &args, Some(&out));
         assert_eq!(code, ExitCode::from(3));
-        let bad_header = InitNetworkArgs {
-            headers: vec!["nocolon".to_string()],
+        for header in ["nocolon", ": empty-name"] {
+            let bad_header = InitNetworkArgs {
+                headers: vec![header.to_string()],
+                ..Default::default()
+            };
+            let code = run_init_from_graphql(src.to_str().unwrap(), &bad_header, None);
+            assert_eq!(code, ExitCode::from(3), "{header}");
+        }
+        std::fs::write(&src, "type Query { ping: String }").unwrap();
+        let file_with_net_flags = InitNetworkArgs {
+            allow_loopback: true,
             ..Default::default()
         };
-        let code = run_init_from_graphql(src.to_str().unwrap(), &bad_header, None);
+        let code = run_init_from_graphql(src.to_str().unwrap(), &file_with_net_flags, None);
         assert_eq!(code, ExitCode::from(3));
         for p in [src, out] {
             let _ = std::fs::remove_file(p);

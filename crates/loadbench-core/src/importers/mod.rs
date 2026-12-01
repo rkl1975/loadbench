@@ -7,3 +7,5 @@ pub mod graphql_schema;
 pub mod har;
 pub mod openapi;
 pub mod postman;
+#[cfg(feature = "protocols")]
+pub mod proto;

@@ -1708,6 +1708,38 @@ scenarios:
 "#
         );
 
+        // A spec imported from a .proto outside the workspace cannot be validated or run.
+        let imported =
+            loadbench_core::importers::proto::import_proto_path(&outside.join("evil.proto"), &[]);
+        // evil.proto imports common.proto, which only exists inside the workspace.
+        assert!(imported.is_err());
+        std::fs::write(outside.join("common.proto"), COMMON_PROTO).unwrap();
+        for (path, valid) in [
+            (outside.join("evil.proto"), false),
+            (workspace.join("protos/orders.proto"), true),
+        ] {
+            let yaml = loadbench_core::importers::proto::import_proto_path(&path, &[])
+                .unwrap()
+                .yaml
+                .replace("${GRPC_TARGET}", &format!("http://{addr}"))
+                .replace(&format!("{}/", workspace.display()), "");
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({ "spec_yaml": yaml })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], valid, "{res}");
+            if !valid {
+                let error = res["error"].as_str().unwrap();
+                assert!(error.contains("sandbox path violation"), "{error}");
+            }
+        }
+
         // The same descriptors stay jailed when the gRPC step lives in a mixed journey.
         let mixed_yaml = grpc_proto_yaml
             .replace("kind: \"grpc\"", "kind: \"mixed\"")

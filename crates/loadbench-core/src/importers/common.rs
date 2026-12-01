@@ -129,7 +129,7 @@ pub(crate) fn collect_env_vars(text: &str, env_vars: &mut BTreeSet<String>) {
 }
 
 /// Replace string values under sensitive keys of a JSON body with `${ENV_VAR}` placeholders.
-#[allow(dead_code)] // used by the collection importers (#174)
+#[cfg_attr(not(feature = "protocols"), allow(dead_code))]
 pub(crate) fn rewrite_secret_json(value: &mut Value, env_vars: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {

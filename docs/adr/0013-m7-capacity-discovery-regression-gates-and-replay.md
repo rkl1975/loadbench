@@ -5,7 +5,7 @@
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0002`, `ADR-0003`, `ADR-0004` (`OperatorPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`Coordinator`), `ADR-0008`, `ADR-0009` (`RunHistoryStore`)
 - **Related Issues / PRs:** Milestone `#7` (M7 / `v0.7.0`), Epics `#122`, `#126`, `#130`
-- **Affected Subsystems:** `loadbench-core` (`config/{env,types}.rs`, `engine/{pacer,runner}.rs`, `metrics/mod.rs`, `safety/policy.rs`), `loadbench-report` (`diff.rs`, `json.rs`, `store.rs`, `stats.rs`), `loadbench-cli` (`commands/{mod,run,mcp,cluster,find_limit,compare,replay}.rs`), `loadbench-mcp` (`sandbox.rs`, `tools.rs`), `schemas/loadbench-spec.v1.json`
+- **Affected Subsystems:** `loadbench-core` (`config/{env,types,lifecycle}.rs`, `engine/{mod,pacer,lifecycle,runner}.rs`, `metrics/mod.rs`, `safety/policy.rs`), `loadbench-report` (`diff.rs`, `json.rs`, `store.rs`, `stats.rs`), `loadbench-cli` (`commands/{mod,run,mcp,cluster,find_limit,compare,replay}.rs`), `loadbench-mcp` (`sandbox.rs`, `tools.rs`), `schemas/loadbench-spec.v1.json`
 
 ---
 
@@ -26,7 +26,7 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 
 ## 3. Considered Options
 
-1. **Option 1 (Chosen):** Add `loadbench find-limit` (AIMD + binary-search outer controller scoped to local `ScenarioRunner` in M7—deferring cluster `find-limit` post-M8—respecting `thresholds` and `GeneratorHealth`), extend `loadbench-report` (`diff.rs`/`store.rs`/`stats.rs`) with `loadbench run --repeat N` and `loadbench compare` (MAD + Welch's t-test + Mann-Whitney U + Holm-Bonferroni), and add `loadbench replay` (local-only in M7, streaming HAR/NDJSON/OTLP JSON with `--target <BASE_URL>` rebasing, `--speed`, `--allow-mutations`, default stripping of all `is_sensitive_header_name` + `x-amz-*`/`x-ms-*` headers and `is_sensitive_query_param` params unless `--preserve-auth`, and MCP `replay` tool rejecting `preserve_auth: true` & `replay_recorded_hosts: true` in `tools.rs`/`sandbox.rs`).
+1. **Option 1 (Chosen):** Add `loadbench find-limit` (AIMD + binary-search outer controller in `engine/mod.rs` + `engine/find_limit.rs` scoped to local `ScenarioRunner` in M7—deferring cluster `find-limit` post-M8—respecting `thresholds` and `GeneratorHealth`), extend `loadbench-report` (`diff.rs`/`store.rs`/`stats.rs`) with `loadbench run --repeat N` and `loadbench compare` (MAD + Welch's t-test + Mann-Whitney U + Holm-Bonferroni), and add `loadbench replay` (local-only in M7, `engine/mod.rs` + `config/lifecycle.rs` + `engine/lifecycle.rs` `SpecKind::Replay` arms, streaming HAR/NDJSON/OTLP JSON with `--target <BASE_URL>` rebasing, `--speed`, `--allow-mutations`, default stripping of all `is_sensitive_header_name` + `x-amz-*`/`x-ms-*` headers and `is_sensitive_query_param` params unless `--preserve-auth`, and MCP `replay` tool rejecting `preserve_auth: true` & `replay_recorded_hosts: true` in `tools.rs`/`sandbox.rs`).
 2. **Option 2:** Build a separate `loadbench-compare` binary and use `libpcap` (`pcap` crate) for raw packet capture replay.
 3. **Option 3:** Keep only single-pair `loadbench diff` and require users to script `find-limit` loops externally.
 

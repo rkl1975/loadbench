@@ -12,7 +12,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["http", "grpc", "ws", "sse", "http3"]
+      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed"]
     },
     "target": {
       "$ref": "#/$defs/stringOrEnv"
@@ -338,6 +338,8 @@
       "additionalProperties": false,
       "properties": {
         "name": { "type": "string", "minLength": 1 },
+        "target": { "$ref": "#/$defs/stringOrEnv" },
+        "protocol": { "type": "string", "enum": ["http", "http3"] },
         "get": { "type": "string", "minLength": 1 },
         "post": { "type": "string", "minLength": 1 },
         "put": { "type": "string", "minLength": 1 },
@@ -366,6 +368,24 @@
                 "required": ["path"],
                 "properties": {
                   "path": { "type": "string", "minLength": 1 },
+                  "secret": { "type": "boolean" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["header"],
+                "properties": {
+                  "header": { "type": "string", "minLength": 1 },
+                  "secret": { "type": "boolean" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["grpc_metadata"],
+                "properties": {
+                  "grpc_metadata": { "type": "string", "minLength": 1 },
                   "secret": { "type": "boolean" }
                 }
               }

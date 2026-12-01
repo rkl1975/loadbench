@@ -81,10 +81,7 @@ fn make_step(name: &str, path: &str, extract_var: &str) -> StepConfig {
     let mut extract = BTreeMap::new();
     extract.insert(
         extract_var.to_string(),
-        ExtractConfig {
-            path: format!("$.{extract_var}"),
-            secret: true,
-        },
+        ExtractConfig::json_path(format!("$.{extract_var}"), true),
     );
     StepConfig {
         name: Some(name.to_string()),

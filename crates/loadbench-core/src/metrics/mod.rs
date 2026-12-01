@@ -155,13 +155,33 @@ pub struct CardinalityError {
 /// - `Ws`: `2` (`<step>` + `<step>:ping`)
 /// - `Sse`: `3` (`<step>` + `<step>:ttfe` + `<step>:inter_event`)
 /// - `Http3`: `2` (`<step>` + `<step>:quic_handshake`)
+/// - `Mixed`: `3`, the upper bound of any single step; use [`step_json_series_multiplier`] for the
+///   exact per-step value.
 #[must_use]
 pub const fn protocol_series_multiplier(kind: crate::config::SpecKind) -> usize {
     match kind {
         crate::config::SpecKind::Http | crate::config::SpecKind::Grpc => 1,
         crate::config::SpecKind::Ws | crate::config::SpecKind::Http3 => 2,
-        crate::config::SpecKind::Sse => 3,
+        crate::config::SpecKind::Sse | crate::config::SpecKind::Mixed => 3,
     }
+}
+
+/// Return the exact histogram series multiplier of one raw JSON scenario step.
+#[must_use]
+pub fn step_json_series_multiplier(kind: crate::config::SpecKind, step: &Value) -> usize {
+    use crate::config::SpecKind;
+    let has = |key: &str| step.get(key).is_some_and(|v| !v.is_null());
+    let step_kind = match kind {
+        SpecKind::Mixed if has("grpc") => SpecKind::Grpc,
+        SpecKind::Mixed if has("ws") => SpecKind::Ws,
+        SpecKind::Mixed if has("sse") => SpecKind::Sse,
+        SpecKind::Mixed if step.get("protocol").and_then(Value::as_str) == Some("http3") => {
+            SpecKind::Http3
+        }
+        SpecKind::Mixed => SpecKind::Http,
+        single => single,
+    };
+    protocol_series_multiplier(step_kind)
 }
 
 /// Estimate total metric label series (`sum(steps_per_scenario) × status_class [× phases]`).
@@ -251,15 +271,24 @@ pub fn validate_spec_json_cardinality(
         Some(s) if s.eq_ignore_ascii_case("ws") => crate::config::SpecKind::Ws,
         Some(s) if s.eq_ignore_ascii_case("sse") => crate::config::SpecKind::Sse,
         Some(s) if s.eq_ignore_ascii_case("http3") => crate::config::SpecKind::Http3,
+        Some(s) if s.eq_ignore_ascii_case("mixed") => crate::config::SpecKind::Mixed,
         _ => crate::config::SpecKind::Http,
     };
-    let steps_per_scenario: Vec<usize> = spec
+    // Each step is weighted by its own series multiplier, so the estimate below uses a base of 1.
+    let series_per_scenario: Vec<usize> = spec
         .get("scenarios")
         .and_then(Value::as_array)
         .map(|scenarios| {
             scenarios
                 .iter()
-                .map(|s| s.get("steps").and_then(Value::as_array).map_or(0, Vec::len))
+                .map(|s| {
+                    s.get("steps")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|step| step_json_series_multiplier(kind, step))
+                        .fold(0usize, usize::saturating_add)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -268,9 +297,8 @@ pub fn validate_spec_json_cardinality(
         .and_then(Value::as_array)
         .map_or(1, Vec::len);
 
-    validate_label_cardinality_for_kind(
-        kind,
-        &steps_per_scenario,
+    validate_label_cardinality(
+        &series_per_scenario,
         phase_count,
         include_phase_timings,
         max_cardinality,

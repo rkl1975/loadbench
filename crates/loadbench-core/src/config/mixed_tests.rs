@@ -1,0 +1,284 @@
+//! `kind: mixed` schema, semantics, feature-gate, and extraction tests (M5-F1).
+
+use std::collections::HashMap;
+
+use serde_json::json;
+
+use super::*;
+use crate::safety::SsrfPolicy;
+
+const ALL_STEPS: &str = r#"      - post: "/login"
+        extract:
+          token: { path: "$.token", secret: true }
+          session: { header: "x-session-id" }
+      - get: "/h3"
+        protocol: "http3"
+        target: "https://h3.example.com"
+      - grpc: { method: "pkg.Svc/Call", metadata: { authorization: "Bearer {{token}}" } }
+        target: "grpcs://grpc.example.com:443"
+        extract:
+          trace: { grpc_metadata: "x-trace-id" }
+      - ws: { path: "/live" }
+      - sse: { path: "/events" }
+"#;
+
+fn mixed_yaml(grpc: bool, steps: &str) -> String {
+    let grpc_block = if grpc {
+        "grpc:\n  reflection: true\n"
+    } else {
+        ""
+    };
+    format!(
+        "version: \"1\"\nkind: \"mixed\"\ntarget: \"https://api.example.com\"\n{grpc_block}phases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"journey\"\n    steps:\n{steps}"
+    )
+}
+
+fn parse(yaml: &str) -> Spec {
+    let doc = validate_str(yaml).expect("schema-valid");
+    serde_json::from_value(doc.value).expect("deserializes")
+}
+
+fn semantic_error(yaml: &str) -> (String, String) {
+    match validate_spec_semantics(&parse(yaml)) {
+        Err(ConfigError::SemanticValidation {
+            instance_path,
+            message,
+        }) => (instance_path, message),
+        other => panic!("expected semantic error, got {other:?}"),
+    }
+}
+
+#[test]
+fn all_protocols_validate_and_resolve() {
+    let spec = parse(&mixed_yaml(true, ALL_STEPS));
+    validate_spec_semantics(&spec).expect("mixed spec is semantically valid");
+    let kinds: Vec<SpecKind> = spec.scenarios[0]
+        .steps
+        .iter()
+        .map(|s| s.resolve_kind(spec.kind, "/x").unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            SpecKind::Http,
+            SpecKind::Http3,
+            SpecKind::Grpc,
+            SpecKind::Ws,
+            SpecKind::Sse
+        ]
+    );
+    assert!(spec_requires_grpc(&spec) && spec_requires_ws(&spec));
+    let targets: Vec<String> = scenario_targets(&spec).into_iter().map(|t| t.1).collect();
+    assert_eq!(
+        targets,
+        [
+            "https://api.example.com",
+            "https://h3.example.com",
+            "grpcs://grpc.example.com:443",
+            "wss://api.example.com"
+        ]
+    );
+
+    let features: Vec<&str> = required_spec_features(&spec).iter().map(|f| f.0).collect();
+    assert_eq!(features, ["protocols", "http3"]);
+
+    // Specs survive the JSON round trip used to ship them to cluster workers.
+    let shipped = serde_json::to_string(&spec).unwrap();
+    assert_eq!(serde_json::from_str::<Spec>(&shipped).unwrap(), spec);
+}
+
+#[test]
+fn missing_features_are_rejected_for_typed_and_raw_documents() {
+    for (feature, enabled, steps, grpc, path) in [
+        (
+            "http3",
+            cfg!(feature = "http3"),
+            "      - get: \"/\"\n        protocol: \"http3\"\n",
+            false,
+            "/scenarios/0/steps/0/protocol",
+        ),
+        (
+            "protocols",
+            cfg!(feature = "protocols"),
+            "      - get: \"/\"\n      - ws: {}\n",
+            false,
+            "/scenarios/0/steps/1/ws",
+        ),
+    ] {
+        let yaml = mixed_yaml(grpc, steps);
+        let doc = validate_str(&yaml).unwrap();
+        for result in [
+            check_spec_features(&parse(&yaml)),
+            check_value_features(&doc.value),
+        ] {
+            match result {
+                Ok(()) => assert!(enabled, "{feature} must be rejected when disabled"),
+                Err(ConfigError::UnsupportedFeature {
+                    feature: f,
+                    path: p,
+                    ..
+                }) => {
+                    assert!(!enabled);
+                    assert_eq!((f, p.as_str()), (feature, path));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn ambiguous_or_misplaced_step_fields_are_rejected() {
+    for (steps, path) in [
+        ("      - name: \"empty\"\n", "/scenarios/0/steps/0"),
+        (
+            "      - get: \"/\"\n        ws: {}\n",
+            "/scenarios/0/steps/0",
+        ),
+        (
+            "      - ws: {}\n        protocol: \"http\"\n",
+            "/scenarios/0/steps/0/protocol",
+        ),
+        (
+            "      - ws: {}\n        target: \"https://x.example.com\"\n",
+            "/scenarios/0/steps/0/target",
+        ),
+        (
+            "      - get: \"/\"\n        protocol: \"http3\"\n        target: \"http://x.example.com\"\n",
+            "/scenarios/0/steps/0/target",
+        ),
+        (
+            "      - get: \"/\"\n        extract: { a: { grpc_metadata: \"x\" } }\n",
+            "/scenarios/0/steps/0/extract/a/grpc_metadata",
+        ),
+        (
+            "      - get: \"/\"\n        checks: [{ grpc_status: 0 }]\n",
+            "/scenarios/0/steps/0/checks/0/grpc_status",
+        ),
+    ] {
+        assert_eq!(semantic_error(&mixed_yaml(false, steps)).0, path, "{steps}");
+    }
+
+    let no_descriptors = mixed_yaml(false, "      - grpc: { method: \"a.B/C\" }\n");
+    assert_eq!(semantic_error(&no_descriptors).0, "/grpc");
+    let unused_descriptors = mixed_yaml(true, "      - get: \"/\"\n");
+    assert_eq!(semantic_error(&unused_descriptors).0, "/grpc");
+}
+
+#[test]
+fn target_and_protocol_stay_invalid_outside_mixed_scenarios() {
+    for field in ["target: \"https://x.example.com\"", "protocol: \"http3\""] {
+        let single = mixed_yaml(false, &format!("      - get: \"/\"\n        {field}\n"))
+            .replace("\"mixed\"", "\"http\"");
+        assert!(semantic_error(&single).1.contains("kind is 'mixed'"));
+
+        let setup = format!(
+            "{}setup:\n  - get: \"/\"\n    {field}\n",
+            mixed_yaml(false, "      - get: \"/\"\n")
+        );
+        assert!(semantic_error(&setup).0.starts_with("/setup/0/"));
+    }
+}
+
+#[test]
+fn step_targets_obey_allow_hosts_and_ssrf_policy() {
+    let steps = "      - get: \"/\"\n        target: \"https://evil.example.net\"\n";
+    let yaml = mixed_yaml(false, steps) + "safety:\n  allow_hosts: [\"api.example.com\"]\n";
+    let (path, message) = semantic_error(&yaml);
+    assert_eq!(path, "/scenarios/0/steps/0/target");
+    assert!(message.contains("allow_hosts"));
+
+    let metadata = parse(&mixed_yaml(
+        false,
+        "      - get: \"/\"\n        target: \"http://169.254.169.254\"\n",
+    ));
+    assert!(validate_step_targets(&metadata, &SsrfPolicy::default()).is_err());
+    let allowed = SsrfPolicy {
+        allow_metadata: true,
+        ..Default::default()
+    };
+    assert!(validate_step_targets(&metadata, &allowed).is_ok());
+}
+
+#[test]
+fn step_target_resolves_env_placeholders() {
+    let yaml = mixed_yaml(
+        false,
+        "      - get: \"/\"\n        target: \"${STEP_TARGET}\"\n",
+    );
+    let env = HashMap::from([(
+        "STEP_TARGET".to_string(),
+        "https://b.example.com".to_string(),
+    )]);
+    let spec = validate_str_with_env(&yaml, &env, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    assert_eq!(
+        spec.scenarios[0].steps[0].target.as_deref(),
+        Some("https://b.example.com")
+    );
+    let unresolved = EnvOptions {
+        allow_unresolved_env: true,
+    };
+    assert!(validate_str_with_env(&yaml, &HashMap::<String, String>::new(), unresolved).is_ok());
+}
+
+#[test]
+fn extract_schema_is_one_of_without_regex() {
+    let step = |extract: &str| {
+        validate_str(&mixed_yaml(
+            false,
+            &format!("      - get: \"/\"\n        extract: {{ v: {extract} }}\n"),
+        ))
+    };
+    for ok in [
+        "\"$.a\"",
+        "{ path: \"$.a\" }",
+        "{ header: \"x-a\", secret: true }",
+        "{ grpc_metadata: \"x-a\" }",
+    ] {
+        assert!(step(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "{ regex: \"a\" }",
+        "{ secret: true }",
+        "{ path: \"$.a\", header: \"x\" }",
+        "{ header: \"x\", grpc_metadata: \"x\" }",
+        "{ header: \"x\", bogus: 1 }",
+    ] {
+        assert!(step(bad).is_err(), "{bad}");
+        let value: Value = match bad {
+            "{ regex: \"a\" }" => json!({ "regex": "a" }),
+            _ => continue,
+        };
+        assert!(serde_json::from_value::<ExtractConfig>(value).is_err());
+    }
+}
+
+#[test]
+fn sensitive_sources_and_names_are_secret() {
+    let cfg = |source, secret| ExtractConfig { source, secret };
+    let header = |h: &str| ExtractSource::Header(h.to_string());
+    let meta = |h: &str| ExtractSource::GrpcMetadata(h.to_string());
+    assert!(cfg(header("Authorization"), false).is_secret("v"));
+    assert!(cfg(meta("x-auth-token"), false).is_secret("v"));
+    assert!(cfg(meta("session-jwt"), false).is_secret("v"));
+    assert!(cfg(header("x-id"), true).is_secret("v"));
+    assert!(cfg(header("x-id"), false).is_secret("api_key"));
+    assert!(!cfg(header("x-id"), false).is_secret("order_id"));
+}
+
+#[test]
+fn cardinality_sums_per_step_multipliers() {
+    let doc = validate_str(&mixed_yaml(true, ALL_STEPS)).unwrap();
+    // http 1 + http3 2 + grpc 1 + ws 2 + sse 3 = 9 series steps.
+    let expected = 9 * crate::metrics::STATUS_CLASS_COUNT;
+    assert_eq!(
+        crate::metrics::validate_spec_json_cardinality(&doc.value, false, expected),
+        Ok(expected)
+    );
+    assert!(
+        crate::metrics::validate_spec_json_cardinality(&doc.value, false, expected - 1).is_err()
+    );
+}

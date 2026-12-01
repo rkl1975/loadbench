@@ -530,7 +530,7 @@ impl CoordinatorLifecycleOrchestrator {
         let mut keys = self.secret_keys.lock().await;
         for step in steps {
             for (var_name, extract) in &step.extract {
-                if extract.secret || is_sensitive_field_name(var_name) {
+                if extract.is_secret(var_name) {
                     keys.insert(var_name.clone());
                 }
             }

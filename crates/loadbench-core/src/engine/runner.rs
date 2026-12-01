@@ -33,8 +33,8 @@ use crate::config::{
 use crate::engine::lifecycle::{
     AuthRefresher, CompiledExtractor, CompiledStep, CompiledStepKind, LifecycleError, SharedVars,
     ShutdownSignal, TeardownReport, evaluate_compiled_checks, execute_compiled_step,
-    extract_from_json_partial, join_target_and_path, new_shared_vars, run_setup, run_teardown,
-    start_auth_refresh,
+    extract_from_response_partial, header_map_to_pairs, join_target_and_path, new_shared_vars,
+    run_setup, run_teardown, start_auth_refresh,
 };
 #[cfg(feature = "protocols")]
 use crate::engine::lifecycle::{
@@ -990,6 +990,12 @@ impl ScenarioRunner {
             crate::config::validate_hooks(hooks, "/hooks")?;
         }
 
+        // Fail before dialing anything when a per-step target is outside policy; every dial is still
+        // re-checked after DNS by the transport pool and `ProtocolConnector`.
+        if let Some(policy) = &ssrf_policy {
+            crate::config::validate_step_targets(&spec, policy)?;
+        }
+
         register_spec_sensitive_headers(&spec, &redactor);
 
         #[cfg(feature = "scripting")]
@@ -1015,7 +1021,11 @@ impl ScenarioRunner {
                 if let Some(hooks) = &st.hooks {
                     crate::config::validate_hooks(hooks, &format!("{path}/hooks"))?;
                 }
-                let compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
+                let mut compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
+                if spec.kind == crate::config::SpecKind::Mixed {
+                    compiled.target =
+                        Some(st.effective_target(spec.kind, compiled.protocol, &spec.target));
+                }
                 let think_time = st
                     .think_time
                     .as_deref()
@@ -1548,42 +1558,55 @@ impl ScenarioRunner {
             for st in &sc.steps {
                 match &st.compiled.kind {
                     CompiledStepKind::Http { raw_path, .. } => {
-                        if let Ok((_, url)) =
-                            st.compiled.render_request(&self.runtime.target_base, &ctx)
-                        {
+                        if let Ok((_, url)) = st.compiled.render_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
                             rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
                             rendered_preview_urls.push(taint_guard.scrub_url(
-                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                                &join_target_and_path(
+                                    st.compiled.target_base(&self.runtime.target_base),
+                                    raw_path,
+                                ),
                             ));
                         }
                     }
                     CompiledStepKind::Grpc { method, .. } => {
                         let _ = st.compiled.render_grpc_request(&ctx);
-                        let preview = join_target_and_path(&self.runtime.target_base, method);
+                        let preview = join_target_and_path(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            method,
+                        );
                         rendered_preview_urls.push(taint_guard.scrub_url(&preview));
                     }
                     CompiledStepKind::Ws { raw_path, .. } => {
-                        if let Ok((_, _, _, url)) = st
-                            .compiled
-                            .render_ws_request(&self.runtime.target_base, &ctx)
-                        {
+                        if let Ok((_, _, _, url)) = st.compiled.render_ws_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
                             rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
                             rendered_preview_urls.push(taint_guard.scrub_url(
-                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                                &join_target_and_path(
+                                    st.compiled.target_base(&self.runtime.target_base),
+                                    raw_path,
+                                ),
                             ));
                         }
                     }
                     CompiledStepKind::Sse { raw_path, .. } => {
-                        if let Ok((_, _, _, _, url)) = st
-                            .compiled
-                            .render_sse_request(&self.runtime.target_base, &ctx)
-                        {
+                        if let Ok((_, _, _, _, url)) = st.compiled.render_sse_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
                             rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
                             rendered_preview_urls.push(taint_guard.scrub_url(
-                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                                &join_target_and_path(
+                                    st.compiled.target_base(&self.runtime.target_base),
+                                    raw_path,
+                                ),
                             ));
                         }
                     }
@@ -1666,26 +1689,30 @@ impl ScenarioRunner {
                 match &st.compiled.kind {
                     CompiledStepKind::Http { .. } => {
                         #[allow(unused_mut)]
-                        let (mut req, mut url) =
-                            match st.compiled.render_request(&self.runtime.target_base, &ctx) {
-                                Ok(r) => r,
-                                Err(err) => {
-                                    all_ok = false;
-                                    trace_steps.push(SmokeStepTrace {
-                                        scenario: sc.name.clone(),
-                                        step: taint_guard.scrub_url(&st.compiled.label),
-                                        method: st.compiled.method_str().to_string(),
-                                        url: taint_guard.scrub_url(&self.runtime.target_base),
-                                        status: None,
-                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                        request_headers: Vec::new(),
-                                        response_headers: Vec::new(),
-                                        response_body_snippet: None,
-                                        error: Some(taint_guard.scrub_str(&err.to_string())),
-                                    });
-                                    break;
-                                }
-                            };
+                        let (mut req, mut url) = match st.compiled.render_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(
+                                        st.compiled.target_base(&self.runtime.target_base),
+                                    ),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req.headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
@@ -1725,7 +1752,7 @@ impl ScenarioRunner {
                                             })?;
                                         if mutated.path != orig_path {
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &mutated.path,
                                             );
                                             req.uri = url.parse::<Uri>().map_err(|e| {
@@ -1841,6 +1868,15 @@ impl ScenarioRunner {
                                     let mut after_skip = false;
                                     #[cfg(feature = "scripting")]
                                     if let Some(hook) = &st.after_response {
+                                        // Hooks can abort before extraction runs; taint secret extracts first.
+                                        taint_secret_extracts(
+                                            &mut taint_guard,
+                                            &st.compiled.extracts,
+                                            &resp_hdrs,
+                                            serde_json::from_slice::<Value>(&resp.body)
+                                                .ok()
+                                                .as_ref(),
+                                        );
                                         let hook_resp = HookResponse {
                                             status,
                                             headers: pairs_to_btree(&resp_hdrs),
@@ -1923,6 +1959,7 @@ impl ScenarioRunner {
                                             &st.compiled.label,
                                             &st.compiled.extracts,
                                             json_body.as_ref(),
+                                            &resp_hdrs,
                                         );
                                         if let Err(chk_err) = evaluate_compiled_checks(
                                             &st.compiled.checks,
@@ -2033,6 +2070,13 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
+                                    );
                                     let hook_resp = HookResponse {
                                         status,
                                         headers: pairs_to_btree(&resp_hdrs),
@@ -2109,6 +2153,7 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         json_body.as_ref(),
+                                        &resp_hdrs,
                                     );
                                     if let Err(chk_err) = evaluate_compiled_checks(
                                         &st.compiled.checks,
@@ -2184,7 +2229,10 @@ impl ScenarioRunner {
                         #[allow(unused_mut)]
                         let mut rpc_method = method.clone();
                         #[allow(unused_mut)]
-                        let mut url = join_target_and_path(&self.runtime.target_base, &rpc_method);
+                        let mut url = join_target_and_path(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &rpc_method,
+                        );
                         #[allow(unused_mut)]
                         let (mut req_headers, mut req_json) =
                             match st.compiled.render_grpc_request(&ctx) {
@@ -2236,7 +2284,7 @@ impl ScenarioRunner {
                                         if mutated.path != orig_path {
                                             rpc_method = mutated.path;
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &rpc_method,
                                             );
                                         }
@@ -2376,6 +2424,13 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        outcome.response_json.as_ref(),
+                                    );
                                     let resp_body_str = outcome
                                         .response_json
                                         .as_ref()
@@ -2455,6 +2510,7 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         outcome.response_json.as_ref(),
+                                        &resp_hdrs,
                                     );
                                     if let Err(chk_err) = evaluate_compiled_grpc_checks(
                                         &st.compiled.checks,
@@ -2533,28 +2589,31 @@ impl ScenarioRunner {
                         ..
                     } => {
                         #[allow(unused_mut)]
-                        let (mut uri, mut req_headers, mut payload, mut url) = match st
-                            .compiled
-                            .render_ws_request(&self.runtime.target_base, &ctx)
-                        {
-                            Ok(r) => r,
-                            Err(err) => {
-                                all_ok = false;
-                                trace_steps.push(SmokeStepTrace {
-                                    scenario: sc.name.clone(),
-                                    step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: "WS".to_string(),
-                                    url: taint_guard.scrub_url(&self.runtime.target_base),
-                                    status: None,
-                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                    request_headers: Vec::new(),
-                                    response_headers: Vec::new(),
-                                    response_body_snippet: None,
-                                    error: Some(taint_guard.scrub_str(&err.to_string())),
-                                });
-                                break;
-                            }
-                        };
+                        let (mut uri, mut req_headers, mut payload, mut url) =
+                            match st.compiled.render_ws_request(
+                                st.compiled.target_base(&self.runtime.target_base),
+                                &ctx,
+                            ) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "WS".to_string(),
+                                        url: taint_guard.scrub_url(
+                                            st.compiled.target_base(&self.runtime.target_base),
+                                        ),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: Vec::new(),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err.to_string())),
+                                    });
+                                    break;
+                                }
+                            };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
@@ -2590,7 +2649,7 @@ impl ScenarioRunner {
                                     let apply_res: Result<(), LifecycleError> = (|| {
                                         if mutated.path != orig_path {
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &mutated.path,
                                             );
                                             uri = url.parse::<Uri>().map_err(|e| {
@@ -2719,6 +2778,17 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        ws_out
+                                            .last_frame_text
+                                            .as_deref()
+                                            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                                            .as_ref(),
+                                    );
                                     let resp_body = ws_out
                                         .last_frame_text
                                         .clone()
@@ -2809,6 +2879,7 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         json_body.as_ref(),
+                                        &resp_hdrs,
                                     );
                                     if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
                                         &st.compiled.checks,
@@ -2899,28 +2970,31 @@ impl ScenarioRunner {
                         ..
                     } => {
                         #[allow(unused_mut)]
-                        let (mut method, mut uri, mut req_headers, mut req_body, mut url) = match st
-                            .compiled
-                            .render_sse_request(&self.runtime.target_base, &ctx)
-                        {
-                            Ok(r) => r,
-                            Err(err) => {
-                                all_ok = false;
-                                trace_steps.push(SmokeStepTrace {
-                                    scenario: sc.name.clone(),
-                                    step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: st.compiled.method_str().to_string(),
-                                    url: taint_guard.scrub_url(&self.runtime.target_base),
-                                    status: None,
-                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                    request_headers: Vec::new(),
-                                    response_headers: Vec::new(),
-                                    response_body_snippet: None,
-                                    error: Some(taint_guard.scrub_str(&err.to_string())),
-                                });
-                                break;
-                            }
-                        };
+                        let (mut method, mut uri, mut req_headers, mut req_body, mut url) =
+                            match st.compiled.render_sse_request(
+                                st.compiled.target_base(&self.runtime.target_base),
+                                &ctx,
+                            ) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: st.compiled.method_str().to_string(),
+                                        url: taint_guard.scrub_url(
+                                            st.compiled.target_base(&self.runtime.target_base),
+                                        ),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: Vec::new(),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err.to_string())),
+                                    });
+                                    break;
+                                }
+                            };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
@@ -2959,7 +3033,7 @@ impl ScenarioRunner {
                                             })?;
                                         if mutated.path != orig_path {
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &mutated.path,
                                             );
                                             uri = url.parse::<Uri>().map_err(|e| {
@@ -3101,6 +3175,13 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        json_body.as_ref(),
+                                    );
                                     let resp_body_str = json_body
                                         .as_ref()
                                         .and_then(|v| serde_json::to_string(v).ok())
@@ -3187,6 +3268,7 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         json_body.as_ref(),
+                                        &resp_hdrs,
                                     );
                                     if let Err(chk_err) = evaluate_compiled_sse_checks(
                                         &st.compiled.checks,
@@ -3260,7 +3342,7 @@ impl ScenarioRunner {
                             step: taint_guard.scrub_url(&st.compiled.label),
                             method: st.compiled.method_str().to_string(),
                             url: taint_guard.scrub_url(&join_target_and_path(
-                                &self.runtime.target_base,
+                                st.compiled.target_base(&self.runtime.target_base),
                                 st.compiled.raw_target_path(),
                             )),
                             status: None,
@@ -3613,7 +3695,10 @@ async fn execute_iteration(
         match &step.compiled.kind {
             CompiledStepKind::Http { .. } => {
                 #[allow(unused_mut)]
-                let (mut req, mut url) = match step.compiled.render_request(&rt.target_base, &ctx) {
+                let (mut req, mut url) = match step
+                    .compiled
+                    .render_request(step.compiled.target_base(&rt.target_base), &ctx)
+                {
                     Ok(r) => r,
                     Err(err) => {
                         rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
@@ -3626,7 +3711,7 @@ async fn execute_iteration(
                             &scenario.name,
                             &step.compiled.label,
                             step.compiled.method_str(),
-                            &rt.target_base,
+                            step.compiled.target_base(&rt.target_base),
                             None,
                             &err.to_string(),
                             &[],
@@ -3685,7 +3770,10 @@ async fn execute_iteration(
                                         detail: e.to_string(),
                                     })?;
                                 if mutated.path != orig_path {
-                                    url = join_target_and_path(&rt.target_base, &mutated.path);
+                                    url = join_target_and_path(
+                                        step.compiled.target_base(&rt.target_base),
+                                        &mutated.path,
+                                    );
                                     req.uri = url.parse::<Uri>().map_err(|e| {
                                         LifecycleError::InvalidUri {
                                             uri: url.clone(),
@@ -3873,6 +3961,13 @@ async fn execute_iteration(
 
                             #[cfg(feature = "scripting")]
                             if let Some(hook) = &step.after_response {
+                                // Hooks can abort before extraction runs; taint secret extracts first.
+                                taint_secret_extracts(
+                                    &mut taint_guard,
+                                    &step.compiled.extracts,
+                                    &resp_hdrs,
+                                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
+                                );
                                 let hook_resp = HookResponse {
                                     status,
                                     headers: pairs_to_btree(&resp_hdrs),
@@ -4007,6 +4102,7 @@ async fn execute_iteration(
                                 &step.compiled.label,
                                 &step.compiled.extracts,
                                 json_body.as_ref(),
+                                &resp_hdrs,
                             );
 
                             if let Err(chk_err) = evaluate_compiled_checks(
@@ -4237,6 +4333,13 @@ async fn execute_iteration(
 
                             #[cfg(feature = "scripting")]
                             if let Some(hook) = &step.after_response {
+                                // Hooks can abort before extraction runs; taint secret extracts first.
+                                taint_secret_extracts(
+                                    &mut taint_guard,
+                                    &step.compiled.extracts,
+                                    &resp_hdrs,
+                                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
+                                );
                                 let hook_resp = HookResponse {
                                     status,
                                     headers: pairs_to_btree(&resp_hdrs),
@@ -4371,6 +4474,7 @@ async fn execute_iteration(
                                 &step.compiled.label,
                                 &step.compiled.extracts,
                                 json_body.as_ref(),
+                                &resp_hdrs,
                             );
 
                             if let Err(chk_err) = evaluate_compiled_checks(
@@ -4507,7 +4611,8 @@ async fn execute_iteration(
                 #[allow(unused_mut)]
                 let mut rpc_method = method.clone();
                 #[allow(unused_mut)]
-                let mut url = join_target_and_path(&rt.target_base, &rpc_method);
+                let mut url =
+                    join_target_and_path(step.compiled.target_base(&rt.target_base), &rpc_method);
                 #[allow(unused_mut)]
                 let (mut req_headers, mut req_json) = match step.compiled.render_grpc_request(&ctx)
                 {
@@ -4576,7 +4681,10 @@ async fn execute_iteration(
                             let apply_res: Result<(), LifecycleError> = (|| {
                                 if mutated.path != orig_path {
                                     rpc_method = mutated.path;
-                                    url = join_target_and_path(&rt.target_base, &rpc_method);
+                                    url = join_target_and_path(
+                                        step.compiled.target_base(&rt.target_base),
+                                        &rpc_method,
+                                    );
                                 }
                                 req_headers = btree_to_header_map(&mutated.headers)?;
                                 if mutated.body != orig_body {
@@ -4918,6 +5026,7 @@ async fn execute_iteration(
                             &step.compiled.label,
                             &step.compiled.extracts,
                             call.response_json.as_ref(),
+                            &resp_hdrs,
                         );
 
                         if let Err(chk_err) = evaluate_compiled_grpc_checks(
@@ -5055,40 +5164,42 @@ async fn execute_iteration(
                 ..
             } => {
                 #[allow(unused_mut)]
-                let (mut uri, mut req_headers, mut payload, mut url) =
-                    match step.compiled.render_ws_request(&rt.target_base, &ctx) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "WS",
-                                &rt.target_base,
-                                None,
-                                &err.to_string(),
-                                &[],
-                                None,
-                                &[],
-                                None,
-                            );
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: 1,
-                                    http_req_failed: 1,
-                                    ..Default::default()
-                                },
-                            );
-                            break;
-                        }
-                    };
+                let (mut uri, mut req_headers, mut payload, mut url) = match step
+                    .compiled
+                    .render_ws_request(step.compiled.target_base(&rt.target_base), &ctx)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            "WS",
+                            step.compiled.target_base(&rt.target_base),
+                            None,
+                            &err.to_string(),
+                            &[],
+                            None,
+                            &[],
+                            None,
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: 1,
+                                http_req_failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                        break;
+                    }
+                };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
@@ -5121,7 +5232,10 @@ async fn execute_iteration(
                         Ok((mutated, HookStepControl::Proceed)) => {
                             let apply_res: Result<(), LifecycleError> = (|| {
                                 if mutated.path != orig_path {
-                                    url = join_target_and_path(&rt.target_base, &mutated.path);
+                                    url = join_target_and_path(
+                                        step.compiled.target_base(&rt.target_base),
+                                        &mutated.path,
+                                    );
                                     uri = url.parse::<Uri>().map_err(|e| {
                                         LifecycleError::InvalidUri {
                                             uri: url.clone(),
@@ -5321,6 +5435,17 @@ async fn execute_iteration(
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &step.after_response {
+                            // Hooks can abort before extraction runs; taint secret extracts first.
+                            taint_secret_extracts(
+                                &mut taint_guard,
+                                &step.compiled.extracts,
+                                &resp_hdrs,
+                                ws_out
+                                    .last_frame_text
+                                    .as_deref()
+                                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                                    .as_ref(),
+                            );
                             let resp_body_str = ws_out
                                 .last_frame_text
                                 .clone()
@@ -5462,6 +5587,7 @@ async fn execute_iteration(
                             &step.compiled.label,
                             &step.compiled.extracts,
                             json_body.as_ref(),
+                            &resp_hdrs,
                         );
 
                         if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
@@ -5624,40 +5750,42 @@ async fn execute_iteration(
                 ..
             } => {
                 #[allow(unused_mut)]
-                let (mut method, mut uri, mut req_headers, mut req_body, mut url) =
-                    match step.compiled.render_sse_request(&rt.target_base, &ctx) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                step.compiled.method_str(),
-                                &rt.target_base,
-                                None,
-                                &err.to_string(),
-                                &[],
-                                None,
-                                &[],
-                                None,
-                            );
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: 1,
-                                    http_req_failed: 1,
-                                    ..Default::default()
-                                },
-                            );
-                            break;
-                        }
-                    };
+                let (mut method, mut uri, mut req_headers, mut req_body, mut url) = match step
+                    .compiled
+                    .render_sse_request(step.compiled.target_base(&rt.target_base), &ctx)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            step.compiled.method_str(),
+                            step.compiled.target_base(&rt.target_base),
+                            None,
+                            &err.to_string(),
+                            &[],
+                            None,
+                            &[],
+                            None,
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: 1,
+                                http_req_failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                        break;
+                    }
+                };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
@@ -5696,7 +5824,10 @@ async fn execute_iteration(
                                             detail: e.to_string(),
                                         })?;
                                     if mutated.path != orig_path {
-                                        url = join_target_and_path(&rt.target_base, &mutated.path);
+                                        url = join_target_and_path(
+                                            step.compiled.target_base(&rt.target_base),
+                                            &mutated.path,
+                                        );
                                         uri = url.parse::<Uri>().map_err(|e| {
                                             LifecycleError::InvalidUri {
                                                 uri: url.clone(),
@@ -5907,6 +6038,13 @@ async fn execute_iteration(
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &step.after_response {
+                            // Hooks can abort before extraction runs; taint secret extracts first.
+                            taint_secret_extracts(
+                                &mut taint_guard,
+                                &step.compiled.extracts,
+                                &resp_hdrs,
+                                json_body.as_ref(),
+                            );
                             let hook_resp = HookResponse {
                                 status,
                                 headers: pairs_to_btree(&resp_hdrs),
@@ -6041,6 +6179,7 @@ async fn execute_iteration(
                             &step.compiled.label,
                             &step.compiled.extracts,
                             json_body.as_ref(),
+                            &resp_hdrs,
                         );
 
                         if let Err(chk_err) = evaluate_compiled_sse_checks(
@@ -6791,8 +6930,10 @@ fn taint_and_apply_extracts(
     step_label: &str,
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
+    headers: &[(String, String)],
 ) -> Option<LifecycleError> {
-    let (extracted, extract_err) = extract_from_json_partial(step_label, extracts, json_body);
+    let (extracted, extract_err) =
+        extract_from_response_partial(step_label, extracts, json_body, headers);
     for (name, val, is_secret) in &extracted {
         taint_guard.taint_extract(name, val, *is_secret);
         if *is_secret || is_sensitive_field_name(name) {
@@ -6805,6 +6946,26 @@ fn taint_and_apply_extracts(
         }
     }
     extract_err
+}
+
+/// Taint secret extract values without binding them, for paths that may record an error before
+/// extraction runs.
+#[cfg(feature = "scripting")]
+fn taint_secret_extracts(
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    extracts: &[CompiledExtractor],
+    headers: &[(String, String)],
+    json_body: Option<&Value>,
+) {
+    if !extracts.iter().any(|e| e.secret) {
+        return;
+    }
+    let (extracted, _) = extract_from_response_partial("", extracts, json_body, headers);
+    for (_, value, is_secret) in &extracted {
+        if *is_secret {
+            taint_guard.taint_header_secret("authorization", value);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7353,13 +7514,6 @@ fn record_latency(hist: &Mutex<Histogram<u64>>, d: Duration) {
     let us = (d.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
     let mut guard = hist.lock().unwrap_or_else(|p| p.into_inner());
     let _ = guard.record(us);
-}
-
-fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect()
 }
 
 fn spec_has_hooks(spec: &Spec) -> bool {

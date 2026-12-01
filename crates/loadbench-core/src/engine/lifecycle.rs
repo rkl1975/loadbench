@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::checks::{CheckFailure, CompiledJsonPathCheck, compile_jsonpath};
 use crate::config::{
-    AuthConfig, CheckConfig, ConfigError, ExtractConfig, SpecKind, StepConfig, parse_duration,
+    AuthConfig, CheckConfig, ConfigError, ExtractSource, SpecKind, StepConfig, parse_duration,
 };
 use crate::feeders::template::{CompiledTemplate, TemplateContext, TemplateError};
 use crate::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
@@ -77,9 +77,19 @@ pub enum LifecycleError {
 #[derive(Debug, Clone)]
 pub struct CompiledExtractor {
     pub name: String,
-    pub expr: String,
-    pub path: JsonPath,
+    pub source: CompiledExtractSource,
     pub secret: bool,
+}
+
+/// Pre-compiled source of an extracted variable.
+#[derive(Debug, Clone)]
+pub enum CompiledExtractSource {
+    JsonPath {
+        expr: String,
+        path: JsonPath,
+    },
+    /// Lower-cased HTTP response header or gRPC metadata key.
+    Header(String),
 }
 
 /// Pre-compiled check for a scenario/lifecycle step.
@@ -161,6 +171,10 @@ pub enum CompiledStepKind {
 pub struct CompiledStep {
     pub label: String,
     pub kind: CompiledStepKind,
+    /// Resolved concrete protocol (never [`SpecKind::Mixed`]).
+    pub protocol: SpecKind,
+    /// Base URL override; `None` means the spec-level target.
+    pub target: Option<String>,
     pub extracts: Vec<CompiledExtractor>,
     pub checks: Vec<CompiledCheck>,
 }
@@ -182,7 +196,15 @@ impl CompiledStep {
         step_idx: usize,
         instance_path: &str,
     ) -> Result<Self, LifecycleError> {
-        let (label, kind) = match spec_kind {
+        let protocol = step.resolve_kind(spec_kind, instance_path)?;
+        let (label, kind) = match protocol {
+            SpecKind::Mixed => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: instance_path.to_string(),
+                    message: "mixed step protocol was not resolved".to_string(),
+                }
+                .into());
+            }
             SpecKind::Http | SpecKind::Http3 => {
                 let (method_str, raw_path) = step.http_method_and_path(instance_path)?;
                 let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
@@ -470,13 +492,20 @@ impl CompiledStep {
         };
 
         let mut extracts = Vec::with_capacity(step.extract.len());
-        for (var_name, ExtractConfig { path, secret }) in &step.extract {
-            let compiled = compile_jsonpath(path, &format!("{instance_path}/extract/{var_name}"))?;
+        for (var_name, extract) in &step.extract {
+            let source = match &extract.source {
+                ExtractSource::JsonPath(path) => CompiledExtractSource::JsonPath {
+                    expr: path.clone(),
+                    path: compile_jsonpath(path, &format!("{instance_path}/extract/{var_name}"))?,
+                },
+                ExtractSource::Header(name) | ExtractSource::GrpcMetadata(name) => {
+                    CompiledExtractSource::Header(name.to_ascii_lowercase())
+                }
+            };
             extracts.push(CompiledExtractor {
                 name: var_name.clone(),
-                expr: path.clone(),
-                path: compiled,
-                secret: *secret,
+                source,
+                secret: extract.is_secret(var_name),
             });
         }
 
@@ -491,9 +520,17 @@ impl CompiledStep {
         Ok(Self {
             label,
             kind,
+            protocol,
+            target: step.target.clone(),
             extracts,
             checks,
         })
+    }
+
+    /// Base URL this step dials, given the spec-level target.
+    #[must_use]
+    pub fn target_base<'a>(&'a self, default_target: &'a str) -> &'a str {
+        self.target.as_deref().unwrap_or(default_target)
     }
 
     /// Canonical method tag for traces and error records (`"GET"`, `"GRPC"`, `"WS"`, etc.).
@@ -897,76 +934,81 @@ fn evaluate_compiled_checks_full(
     Ok(())
 }
 
-/// Extract JSONPath variables from `json_body`, returning `(name, value, is_secret)` pairs.
-pub fn extract_from_json(
+/// Extract variables from a response, returning `(name, value, is_secret)` triples.
+pub fn extract_from_response(
     step_label: &str,
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
+    headers: &[(String, String)],
 ) -> Result<Vec<(String, String, bool)>, LifecycleError> {
-    let (out, first_err) = extract_from_json_partial(step_label, extracts, json_body);
+    let (out, first_err) = extract_from_response_partial(step_label, extracts, json_body, headers);
     match first_err {
         Some(err) => Err(err),
         None => Ok(out),
     }
 }
 
-/// Extract JSONPath variables from `json_body`, collecting all matched `(name, value, is_secret)`
-/// entries along with the first [`LifecycleError`] if any extractor failed.
+/// Extract variables from a JSON body and response headers/metadata, collecting all matched
+/// `(name, value, is_secret)` entries along with the first [`LifecycleError`] if any extractor
+/// failed.
 ///
 /// Collecting partial matches allows callers to taint `secret: true` variables into
 /// `EphemeralTaintGuard` even when another extractor on the same step fails.
-pub fn extract_from_json_partial(
+pub fn extract_from_response_partial(
     step_label: &str,
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
+    headers: &[(String, String)],
 ) -> (Vec<(String, String, bool)>, Option<LifecycleError>) {
-    if extracts.is_empty() {
-        return (Vec::new(), None);
-    }
-    let Some(body) = json_body else {
-        return (
-            Vec::new(),
-            Some(LifecycleError::Extract {
-                step: step_label.to_string(),
-                var: extracts[0].name.clone(),
-                reason: "response body is not valid JSON".to_string(),
-            }),
-        );
-    };
-
     let mut out = Vec::with_capacity(extracts.len());
     let mut first_err: Option<LifecycleError> = None;
     for ext in extracts {
-        let nodes = ext.path.query(body);
-        let Some(first) = nodes.first() else {
-            if first_err.is_none() {
-                first_err = Some(LifecycleError::Extract {
+        match extract_one(ext, json_body, headers) {
+            Ok(value) => out.push((ext.name.clone(), value, ext.secret)),
+            Err(reason) => {
+                first_err.get_or_insert_with(|| LifecycleError::Extract {
                     step: step_label.to_string(),
                     var: ext.name.clone(),
-                    reason: format!("jsonpath '{}' matched 0 nodes", ext.expr),
+                    reason,
                 });
             }
-            continue;
-        };
-        let value_str = match first {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => {
-                if first_err.is_none() {
-                    first_err = Some(LifecycleError::Extract {
-                        step: step_label.to_string(),
-                        var: ext.name.clone(),
-                        reason: format!("jsonpath '{}' matched null", ext.expr),
-                    });
-                }
-                continue;
-            }
-            other => serde_json::to_string(other).unwrap_or_default(),
-        };
-        out.push((ext.name.clone(), value_str, ext.secret));
+        }
     }
     (out, first_err)
+}
+
+fn extract_one(
+    ext: &CompiledExtractor,
+    json_body: Option<&Value>,
+    headers: &[(String, String)],
+) -> Result<String, String> {
+    match &ext.source {
+        CompiledExtractSource::JsonPath { expr, path } => {
+            let body = json_body.ok_or_else(|| "response body is not valid JSON".to_string())?;
+            let nodes = path.query(body);
+            match nodes.first() {
+                None => Err(format!("jsonpath '{expr}' matched 0 nodes")),
+                Some(Value::Null) => Err(format!("jsonpath '{expr}' matched null")),
+                Some(Value::String(s)) => Ok(s.clone()),
+                Some(Value::Number(n)) => Ok(n.to_string()),
+                Some(Value::Bool(b)) => Ok(b.to_string()),
+                Some(other) => Ok(serde_json::to_string(other).unwrap_or_default()),
+            }
+        }
+        CompiledExtractSource::Header(name) => headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| format!("response header/metadata '{name}' is missing")),
+    }
+}
+
+/// Convert a response [`HeaderMap`] into `(name, value)` pairs.
+pub(crate) fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect()
 }
 
 /// Execute a single compiled HTTP step on `pool` (using `execute_with_redirects` when `ssrf_policy`
@@ -1136,10 +1178,15 @@ pub async fn run_setup(
             )?;
         }
 
-        let extracted = extract_from_json(&compiled.label, &compiled.extracts, json_body.as_ref())?;
+        let extracted = extract_from_response(
+            &compiled.label,
+            &compiled.extracts,
+            json_body.as_ref(),
+            &header_map_to_pairs(&resp.headers),
+        )?;
         for (name, val, is_secret) in extracted {
             if is_secret || is_sensitive_field_name(&name) {
-                redactor.add_global_secret(&val);
+                redactor.add_header_secret(&val);
             }
             ctx.insert(name, val);
         }
@@ -1255,11 +1302,16 @@ async fn run_auth_once(
         )?;
     }
 
-    let extracted = extract_from_json(&compiled.label, &compiled.extracts, json_body.as_ref())?;
+    let extracted = extract_from_response(
+        &compiled.label,
+        &compiled.extracts,
+        json_body.as_ref(),
+        &header_map_to_pairs(&resp.headers),
+    )?;
     let mut next_ctx = (**shared_vars.load()).clone();
     for (name, val, is_secret) in extracted {
         if is_secret || is_sensitive_field_name(&name) {
-            redactor.add_global_secret(&val);
+            redactor.add_header_secret(&val);
         }
         next_ctx.insert(name, val);
     }
@@ -1381,12 +1433,15 @@ async fn execute_teardown_steps(
                         compiled.label
                     ));
                 } else {
-                    if let Ok(extracted) =
-                        extract_from_json(&compiled.label, &compiled.extracts, json_body.as_ref())
-                    {
+                    if let Ok(extracted) = extract_from_response(
+                        &compiled.label,
+                        &compiled.extracts,
+                        json_body.as_ref(),
+                        &header_map_to_pairs(&resp.headers),
+                    ) {
                         for (name, val, is_secret) in extracted {
                             if is_secret || is_sensitive_field_name(&name) {
-                                redactor.add_global_secret(&val);
+                                redactor.add_header_secret(&val);
                             }
                             ctx.insert(name, val);
                         }

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
 use super::checks::{compile_jsonpath, validate_check};
-use super::types::{HooksConfig, RhaiScriptSource, SpecKind, StepConfig, parse_duration};
+use super::types::{
+    ExtractSource, HooksConfig, RhaiScriptSource, SpecKind, StepConfig, parse_duration,
+};
 
 /// Ordered list of HTTP steps executed once before load phases begin.
 pub type Setup = Vec<StepConfig>;
@@ -140,6 +142,38 @@ pub(super) fn validate_step_for_kind_with_options(
     instance_path: &str,
     allow_unresolved_placeholders: bool,
 ) -> Result<(), ConfigError> {
+    if kind == SpecKind::Mixed {
+        let step_kind = step.resolve_kind(kind, instance_path)?;
+        return validate_resolved_step(
+            step_kind,
+            step,
+            instance_path,
+            allow_unresolved_placeholders,
+        );
+    }
+    if step.target.is_some() {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: format!("{instance_path}/target"),
+            message: "step 'target' is only valid on scenario steps when kind is 'mixed'"
+                .to_string(),
+        });
+    }
+    if step.protocol.is_some() {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: format!("{instance_path}/protocol"),
+            message: "step 'protocol' is only valid on scenario steps when kind is 'mixed'"
+                .to_string(),
+        });
+    }
+    validate_resolved_step(kind, step, instance_path, allow_unresolved_placeholders)
+}
+
+fn validate_resolved_step(
+    kind: SpecKind,
+    step: &StepConfig,
+    instance_path: &str,
+    allow_unresolved_placeholders: bool,
+) -> Result<(), ConfigError> {
     let http_count = [
         step.get.as_ref(),
         step.post.as_ref(),
@@ -153,6 +187,12 @@ pub(super) fn validate_step_for_kind_with_options(
     .count();
 
     match kind {
+        SpecKind::Mixed => {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: instance_path.to_string(),
+                message: "mixed step protocol was not resolved".to_string(),
+            });
+        }
         SpecKind::Http | SpecKind::Http3 => {
             if step.grpc.is_some() {
                 return Err(ConfigError::SemanticValidation {
@@ -449,13 +489,49 @@ pub(super) fn validate_step_for_kind_with_options(
     }
 
     for (var_name, extract) in &step.extract {
-        compile_jsonpath(
-            &extract.path,
-            &format!("{instance_path}/extract/{var_name}"),
-        )?;
+        let extract_path = format!("{instance_path}/extract/{var_name}");
+        match &extract.source {
+            ExtractSource::JsonPath(path) => {
+                compile_jsonpath(path, &extract_path)?;
+            }
+            ExtractSource::Header(name) => {
+                if kind == SpecKind::Grpc {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: format!("{extract_path}/header"),
+                        message:
+                            "'header' extraction is not valid on grpc steps; use 'grpc_metadata'"
+                                .to_string(),
+                    });
+                }
+                if !(allow_unresolved_placeholders && name.contains("${")) {
+                    validate_extract_name(name, &format!("{extract_path}/header"))?;
+                }
+            }
+            ExtractSource::GrpcMetadata(name) => {
+                if kind != SpecKind::Grpc {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: format!("{extract_path}/grpc_metadata"),
+                        message: "'grpc_metadata' extraction is only valid on grpc steps"
+                            .to_string(),
+                    });
+                }
+                if !(allow_unresolved_placeholders && name.contains("${")) {
+                    validate_extract_name(name, &format!("{extract_path}/grpc_metadata"))?;
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+fn validate_extract_name(name: &str, instance_path: &str) -> Result<(), ConfigError> {
+    http::HeaderName::from_bytes(name.as_bytes())
+        .map(|_| ())
+        .map_err(|_| ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("invalid header/metadata name '{name}'"),
+        })
 }
 
 fn reject_http_payload_fields_on_non_http(

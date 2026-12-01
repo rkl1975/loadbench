@@ -2074,3 +2074,62 @@ scenarios:
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn header_extract_secrets_are_scrubbed_when_after_response_aborts_first() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // Sensitive by name (contains "token") but not one of the fixed header names.
+                let resp = "HTTP/1.1 200 OK\r\nx-session-token: hook-leak-secret-901\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let yaml = format!(
+        r#"
+version: "1"
+kind: http
+target: "http://{addr}"
+phases:
+  - {{ name: p, executor: constant-vus, vus: 1, duration: 100ms }}
+scenarios:
+  - name: s
+    steps:
+      - get: /
+        extract: {{ session: {{ header: x-session-token }} }}
+        hooks:
+          after_response: 'resp.abort("stop")'
+"#
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let (eff, ssrf) = build_policy(&spec, None);
+    let runner = ScenarioRunner::new(
+        spec,
+        eff,
+        Some(ssrf),
+        Redactor::new(),
+        default_transport(Duration::from_secs(2)),
+        Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+        16,
+    )
+    .await
+    .unwrap();
+    let summary = runner.run(false).await.unwrap();
+    assert!(!summary.errors.is_empty());
+    let errors = serde_json::to_string(&summary.errors).unwrap();
+    assert!(errors.contains("x-session-token"), "{errors}");
+    assert!(!errors.contains("hook-leak-secret-901"), "{errors}");
+    let smoke = serde_json::to_string(&runner.run_smoke().await.unwrap()).unwrap();
+    assert!(!smoke.contains("hook-leak-secret-901"), "{smoke}");
+    server.abort();
+}

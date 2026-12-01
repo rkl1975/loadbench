@@ -9,6 +9,7 @@ SLIM_BUDGET_BYTES="${SLIM_BUDGET_BYTES:-15728640}"
 FULL_BUDGET_BYTES="${FULL_BUDGET_BYTES:-31457280}"
 RUN_STRESS="${RUN_STRESS:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+KEEP_CACHE="${KEEP_CACHE:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -18,6 +19,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --keep-cache)
+      KEEP_CACHE=1
       shift
       ;;
     *)
@@ -49,11 +54,19 @@ check_budget() {
   fi
 }
 
+if [[ "${SKIP_BUILD}" != "1" && "${KEEP_CACHE}" != "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+  tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-bench.XXXXXX")"
+  export CARGO_TARGET_DIR="${tmp_target}"
+  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+  trap 'rm -rf "${tmp_target}"' EXIT
+fi
+
 target_args=()
-target_dir="target/release"
+target_root="${CARGO_TARGET_DIR:-target}"
+target_dir="${target_root}/release"
 if [[ -n "${TARGET}" ]]; then
   target_args+=(--target "${TARGET}")
-  target_dir="target/${TARGET}/release"
+  target_dir="${target_root}/${TARGET}/release"
 fi
 
 if [[ "${SKIP_BUILD}" != "1" ]]; then

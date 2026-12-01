@@ -44,18 +44,22 @@ All builds must keep zero external C/C++ cryptographic/compression libraries so 
 ```bash
 # Always run with RUST_TEST_THREADS=1 locally to avoid timer lag flakes
 RUST_TEST_THREADS=1 just verify
+
+# Clear the workspace target/ cache manually if needed
+just clean
 ```
 
-`just verify` executes:
+`just verify` uses `CARGO_INCREMENTAL=0` and an ephemeral `CARGO_TARGET_DIR` (automatically deleted on exit via `trap`) so the 9-feature matrix leaves 0 GB behind and never bloats your dev `target/` (override with `KEEP_CACHE=1` or an explicit `CARGO_TARGET_DIR`). It executes:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings` across default, `--no-default-features`, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
-3. `cargo test --workspace` (with `RUST_TEST_THREADS=1` by default and `rm -f target/debug/loadbench` before each step) across `--no-default-features`, default, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
+3. `cargo test --workspace` (with `RUST_TEST_THREADS=1` by default and `rm -f "${CARGO_TARGET_DIR:-target}/debug/loadbench"` before each step) across `--no-default-features`, default, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
 4. `cargo deny check` (`advisories`, `bans`, `licenses`, `sources`)
 
 ### Benchmark Suite (`scripts/bench.sh`)
 
 ```bash
-./scripts/bench.sh               # Builds slim & full release binaries, checks size budgets, runs loopback smoke bench
+./scripts/bench.sh               # Builds slim & full release binaries in an ephemeral CARGO_TARGET_DIR, checks size budgets, runs loopback smoke bench
+./scripts/bench.sh --keep-cache  # Reuse/keep workspace target/ instead of ephemeral cleanup
 RUN_STRESS=1 ./scripts/bench.sh  # Includes #[ignore] high-RPS stress harness
 ```
 

@@ -3905,6 +3905,7 @@ scenarios:
                     http3: false,
                     telemetry: false,
                     scripting: false,
+                    ..Default::default()
                 }),
             })
             .await;
@@ -4266,6 +4267,7 @@ scenarios:
                 http3: false,
                 telemetry: cfg!(feature = "telemetry"),
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await

@@ -1315,6 +1315,7 @@ scenarios:
                             http3: false,
                             telemetry: false,
                             scripting: false,
+                            ..Default::default()
                         }),
                     })
                     .await

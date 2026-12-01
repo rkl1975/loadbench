@@ -70,6 +70,8 @@ Secrets resolved from `${ENV_VAR}`, extracted via `auth` / `extract` (`secret: t
 - **Normalized multi-variant matching:** Scrubs raw secrets alongside URL-encoded, JSON-escaped, and base64-encoded variants whenever lengths meet `MIN_TAINT_LEN` (`6` characters).
 - **Sensitive headers, query parameters, URL userinfo & telemetry errors:** Automatically redacts sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-Otlp-Key`), sensitive query params (`key`, `api_key`, `token`, `sig`), URL authority userinfo (`scheme://user[:pass]@host` via `scrub_url_userinfo_in_text`), and extracted variables whose names match `token|jwt|secret|password|key|cookie` to `[REDACTED]`. `TelemetryError::CollectorHttpStatus` bodies and Rhai hook diagnostics are also scrubbed via `Redactor` and bounded before logging.
 - **Universal sink coverage:** Applies before storing in `ErrorRingBuffer` (strictly capped at `64` entries), printing `--smoke` traces, rendering HTML/JSON/NDJSON/JUnit/Markdown reports, sending MCP responses (which also frame external response bodies as untrusted data), and dispatching `schedule` alerts.
+- **Auth JSON payloads:** `Redactor::taint_and_scrub_auth_json` scrubs only **string** leaves under sensitive keys of `connection_init` payloads. The global JSON scrub deliberately does not treat field names as sensitive, so numeric metrics such as `prompt_tokens` survive.
+- **Header and metadata extraction:** values extracted with `header` / `grpc_metadata` are tainted when marked `secret` or when the variable name or source key looks sensitive.
 
 ---
 

@@ -8,7 +8,7 @@
 
 ```yaml
 version: "1"                          # Required: must be "1"
-kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse" | "http3"
+kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed"
 target: "https://staging.example.com" # Required: base URL or ${ENV_VAR} (ws:// or wss:// for kind: ws; https:// for kind: http3)
 
 timeouts: ...                         # Optional connect/tls/request/graceful_stop durations
@@ -16,7 +16,7 @@ safety: ...                           # Optional SSRF, max_rps, max_in_flight, a
 auth: ...                             # Optional periodic HTTP token refresh step
 setup: ...                            # Optional sequential HTTP pre-traffic steps
 teardown: ...                         # Optional best-effort HTTP post-traffic steps
-grpc: ...                             # Required for kind: grpc (proto_files / descriptor_set / reflection)
+grpc: ...                             # Required for kind: grpc, or mixed with grpc steps (proto_files / descriptor_set / reflection)
 telemetry: ...                        # Optional prometheus_remote_write, otlp, metrics_server
 hooks: ...                            # Optional spec-wide Rhai before_request / after_response hooks
 feeders: ...                          # Optional CSV/JSONL data sources
@@ -33,13 +33,13 @@ thresholds: ...                       # Optional SLO & baseline regression expre
 
 ### `${ENV_VAR}` Resolution & Coercion
 
-- Placeholders must match `[A-Z_][A-Z0-9_]*` (`^\$\{[A-Z_][A-Z0-9_]*\}$` for schema-typed whole-scalar `${ENV}` fields such as durations, ints, numbers, and booleans—including `telemetry.*.timeout`/`interval`, `ws.ping_interval`/`send_interval`, `hooks.max_operations`, `grpc.calls_per_connection`, `ws.frames`, `sse.max_events`, `checks[].grpc_status`/`min_events`/`max_events`, `grpc.reflection`, and `sse.collect_events`—and `${VAR}` inside strings such as `target`, `feeders.*.path`, `grpc.proto_files`/`include_paths`/`descriptor_set`, `hooks.*.path`, `telemetry.*.endpoint`/`bind`/`auth_token`, step paths `get`/`post`/`put`/`patch`/`delete`/`head`/`ws.path`/`sse.path`, `headers`/`metadata`, `body`, `json`, and `thresholds`; invalid/lowercase `${var}` is left literal).
+- Placeholders must match `[A-Z_][A-Z0-9_]*` (`^\$\{[A-Z_][A-Z0-9_]*\}$` for schema-typed whole-scalar `${ENV}` fields such as durations, ints, numbers, and booleans—including `telemetry.*.timeout`/`interval`, `ws.ping_interval`/`send_interval`, `hooks.max_operations`, `grpc.calls_per_connection`/`max_messages`/`send_interval`, `ws.frames`/`max_events`, `sse.max_events`, `checks[].grpc_status`/`min_events`/`max_events`/`min_messages`/`max_messages`/`graphql_no_errors`, `grpc.reflection`, and `sse.collect_events`—and `${VAR}` inside strings such as `target`, `feeders.*.path`, `grpc.proto_files`/`include_paths`/`descriptor_set`, `hooks.*.path`, `telemetry.*.endpoint`/`bind`/`auth_token`, step paths `get`/`post`/`put`/`patch`/`delete`/`head`/`ws.path`/`sse.path`, `headers`/`metadata`, `body`, `json`, and `thresholds`; invalid/lowercase `${var}` is left literal).
 - **Pre-resolution schema check:** `"rate": "${RATE}"` passes schema validation even when `RATE` is unset if `--allow-unresolved-env` is passed to `loadbench validate` (feature-gate checks still run via `check_value_features`).
 - **Scalar type coercion:** When `rate: "${RATE}"` resolves at load time, `loadbench` parses `"50"` as integer `50` (not string `"50"`) and validates the resolved value. Error messages **never echo resolved secret values**.
 
 ### Built-In Ephemeral Generators & Feeder References
 
-Load-time environment variables use `${ENV_VAR}`, while **runtime** templates inside HTTP step paths (`get`, `post`, `put`, `patch`, `delete`, `head`), `ws.path`/`send_text`/`send_binary_base64`, `sse.path`/`body`/`json`, `grpc.metadata`/`json`, `headers`, `json`, and `body` use `{{...}}` syntax:
+Load-time environment variables use `${ENV_VAR}`, while **runtime** templates inside HTTP step paths (`get`, `post`, `put`, `patch`, `delete`, `head`), `ws.path`/`send_text`/`send_binary_base64`, `sse.path`/`body`/`json`, `grpc.metadata`/`json`/`messages`, `ws.connection_init`/`graphql`, `sse.graphql`, `headers`, `json`, and `body` use `{{...}}` syntax:
 
 | Expression | Output | Notes |
 | :--- | :--- | :--- |
@@ -107,7 +107,7 @@ teardown:
 - `setup` executes sequentially before traffic phases begin.
 - `teardown` runs best-effort bounded by `timeouts.graceful_stop` on normal completion, threshold failure, `abort_on` trip, or **first `SIGINT`**. A **second `SIGINT`** forces immediate hard-stop.
 - `setup` and `auth` extractions register secrets globally in [`Redactor`](../crates/loadbench-core/src/safety/taint.rs) (`add_global_secret`), whereas per-iteration `scenarios` step extracts and `feeders.*.sensitive_columns` register secrets via `EphemeralTaintGuard`, whenever `secret: true` or the variable name matches `token|jwt|secret|password|key|cookie` (minimum length `6` characters). Resolved `${ENV_VAR}` secrets and literal values (`>= 6` chars) in `telemetry.*.headers` (including `x-otlp-key` and `Authorization`) and `telemetry.metrics_server.auth_token` are also registered in `Redactor`.
-- `setup`, `teardown`, and `auth.step` remain standard HTTP steps even when `kind` is `grpc`, `ws`, `sse`, or `http3`.
+- `setup`, `teardown`, and `auth.step` remain standard HTTP steps even when `kind` is `grpc`, `ws`, `sse`, `http3`, or `mixed`.
 
 ---
 
@@ -191,12 +191,14 @@ scenarios:
 - **Scenario defaults:** `weight` defaults to `1` (if omitted; all-`0` weights fall back to equal selection); `on_extract_failure` defaults to `"abort_iteration"`.
 - **Step payload by `kind`:**
   - `kind: "http"` or `kind: "http3"`: Exactly one of `get`, `post`, `put`, `patch`, `delete`, `head` giving the path or URL (plus optional `headers`, `json`, `body`).
-  - `kind: "grpc"`: Requires step `grpc: { method, metadata, json, calls_per_connection }` (and top-level `grpc: { proto_files, include_paths, descriptor_set, reflection }`; see [`examples/grpc-echo.yaml`](../examples/grpc-echo.yaml)).
+  - `kind: "grpc"`: Requires step `grpc: { method, metadata, json, calls_per_connection, mode, messages, stream_feeder, send_interval, max_messages }` (and top-level `grpc: { proto_files, include_paths, descriptor_set, reflection }`; see [`examples/grpc-echo.yaml`](../examples/grpc-echo.yaml)).
   - `kind: "ws"`: Requires step `ws: { path, headers, send_text | send_binary_base64, frames, ping_interval, send_interval }` (see [`examples/ws-chat.yaml`](../examples/ws-chat.yaml)).
   - `kind: "sse"`: Requires step `sse: { method, path, headers, json | body, max_events, collect_events }` (`json`/`body` allowed with `method: "POST"` only; see [`examples/sse-events.yaml`](../examples/sse-events.yaml)).
   - Optional per-step `hooks: { before_request, after_response, max_operations }` overrides spec-wide `hooks` (see [Protocols & Scripting](./protocols-and-scripting.md)).
 - **`think_time` formats:** `"250ms"`, `"uniform(100ms, 500ms)"`, `"normal(200ms, 40ms)"`, `"exponential(300ms)"` (or alias `"exp(300ms)"`). Think time is excluded from service-time metrics (`http_req_service_duration`).
-- **Checks:** Supports `status` (`100..=599`, for `http`, `http3`, `sse`), `grpc_status` (`0..=16`, for `grpc`), `min_events` / `max_events` (`min_events <= max_events`, for `sse`), and RFC 9535 `jsonpath`, `min_len`, `max_len`, `min_matches`, `max_matches` (note `check.status` does not accept `${ENV}` in the v1 schema; `grpc_status`, `min_events`, and `max_events` do).
+- **`kind: "mixed"`:** Each step defines exactly one HTTP method, `grpc`, `ws`, or `sse` block, plus optional `target` (base URL override) and, on HTTP steps, `protocol: "http" | "http3"`. See [`examples/mixed-journey.yaml`](../examples/mixed-journey.yaml).
+- **Extract:** A JSONPath string, or exactly one of `{ path }`, `{ header }` (HTTP/WS/SSE response header), or `{ grpc_metadata }` (gRPC metadata or trailer), each with optional `secret`. Header and metadata values are tainted automatically when the variable name or the source key looks sensitive. There is no `regex` extractor.
+- **Checks:** Supports `status` (`100..=599`, for `http`, `http3`, `sse`), `grpc_status` (`0..=16`, for `grpc`), `min_events` / `max_events` (`min_events <= max_events`, for `sse` and `ws` subscriptions), `min_messages` / `max_messages` (streaming `grpc`), `graphql_no_errors: true` (fails on GraphQL `errors`; not for `grpc`), and RFC 9535 `jsonpath`, `min_len`, `max_len`, `min_matches`, `max_matches` (note `check.status` does not accept `${ENV}` in the v1 schema; `grpc_status`, `min_events`, and `max_events` do).
 - **Retries (`retry_on`):** `max_retries` defaults to `0`, `backoff` defaults to `"exponential"`. Base backoff is `100ms` and `DEFAULT_MAX_BACKOFF` is `2s`: `exponential` uses full jitter capped at `2s`, `fixed` sleeps `100ms` without jitter, and integer-second `Retry-After` headers are capped at `2s`. Only matching HTTP `statuses` are retried (transport errors are not retried). Attempts count in `http_reqs_total` & `retries_total`; `http_req_failed` and `abort_on` only evaluate the final attempt.
 
 ---

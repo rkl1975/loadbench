@@ -1135,6 +1135,7 @@ async fn worker_feature_parity_handshake_aborts_preflight_naming_worker_and_feat
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await
@@ -4060,6 +4061,7 @@ scenarios:
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await
@@ -4085,6 +4087,7 @@ scenarios:
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await
@@ -5128,4 +5131,94 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
     let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle)
         .await
         .expect("coordinator server shut down cleanly");
+}
+
+#[tokio::test]
+async fn pre_v05_workers_are_refused_for_specs_using_v05_fields() {
+    use loadbench_cluster::pb::CompiledFeatures as PbCompiledFeatures;
+    use loadbench_cluster::pb::RegisterWorkerRequest;
+    use loadbench_core::config::{Spec, validate_str};
+
+    loadbench_core::transport::install_rustls_ring_provider();
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-m5-parity",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, _server) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+    // A v0.4 worker: every Cargo feature, but no `m5_spec` (it predates the field).
+    let reg = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "worker-v04".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures {
+                protocols: true,
+                http3: true,
+                telemetry: true,
+                scripting: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+
+    let spec = |steps: &str| -> Spec {
+        let yaml = format!(
+            "version: \"1\"\nkind: http\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - {{ name: p, executor: constant-vus, vus: 1, duration: 1s }}\nscenarios:\n  - name: s\n    steps:\n{steps}"
+        );
+        serde_json::from_value(validate_str(&yaml).unwrap().value).unwrap()
+    };
+    // Plain v0.4 specs still run on the old worker.
+    coord_state
+        .check_worker_feature_parity(&spec("      - get: /\n"))
+        .await
+        .unwrap();
+    for steps in [
+        "      - get: /\n        checks: [{ graphql_no_errors: true }]\n",
+        "      - get: /\n        extract: { s: { header: x-session } }\n",
+    ] {
+        let err = coord_state
+            .check_worker_feature_parity(&spec(steps))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClusterError::FeatureParityMismatch { ref worker_id, ref feature, .. }
+                    if worker_id == "worker-v04" && feature == "m5-spec"
+            ),
+            "{steps}: {err}"
+        );
+    }
+    let mut mixed = spec("      - get: /\n");
+    mixed.kind = loadbench_core::config::SpecKind::Mixed;
+    assert!(
+        coord_state
+            .check_worker_feature_parity(&mixed)
+            .await
+            .is_err()
+    );
 }

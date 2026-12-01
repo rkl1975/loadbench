@@ -35,13 +35,19 @@ Implemented in [`crates/loadbench-core/src/protocols/h3.rs`](../crates/loadbench
 
 Implemented in [`crates/loadbench-core/src/protocols/grpc.rs`](../crates/loadbench-core/src/protocols/grpc.rs) with **zero `protoc` binary required** at build time or runtime:
 
-- **Declarative YAML (`kind: "grpc"`):** Configure top-level `grpc:` (`proto_files`, `include_paths`, `descriptor_set`, `reflection: true|false`) and per-step `grpc: { method, metadata, json, calls_per_connection }` with `checks:` supporting `grpc_status` (`0..=16`) and `jsonpath` (see [`examples/grpc-echo.yaml`](../examples/grpc-echo.yaml)). Supports `--dry-run` (compiles local `.proto`/`.binpb` and verifies methods without dialing) and `--smoke` (prints redacted gRPC JSON response).
+- **Declarative YAML (`kind: "grpc"`):** Configure top-level `grpc:` (`proto_files`, `include_paths`, `descriptor_set`, `reflection: true|false`) and per-step `grpc: { method, metadata, json, calls_per_connection, mode, messages, stream_feeder, send_interval, max_messages }` with `checks:` supporting `grpc_status` (`0..=16`), `min_messages` / `max_messages` (streaming modes), and `jsonpath` (see [`examples/grpc-echo.yaml`](../examples/grpc-echo.yaml) and [`examples/grpc-streaming.yaml`](../examples/grpc-streaming.yaml)). Supports `--dry-run` (compiles local `.proto`/`.binpb` and verifies methods without dialing) and `--smoke` (prints redacted gRPC JSON response).
 - **Schema sources:**
   1. **Local `.proto` files / source strings:** Compiled on the fly via pure-Rust `protox` into `prost-reflect::DescriptorPool` (using `cap_std`-backed `CapStdFileResolver` in MCP mode and `ProtoBundle` streaming in cluster mode).
   2. **FileDescriptorSet bytes:** Loaded directly via `load_descriptor_pool_from_bytes` or `load_descriptor_pool_from_cap_handles`.
   3. **gRPC Server Reflection (`v1` with `v1alpha` fallback):** Discovers remote services and message descriptors dynamically via `tonic-reflection`.
 - **Dynamic serialization & status mapping:** `DynamicCodec` encodes JSON payloads into `prost_reflect::DynamicMessage` protobuf frames and decodes protobuf responses back into JSON. `ScenarioRunner` calls `DynamicGrpcClient::unary_json_outcome`, preserving non-OK gRPC statuses for `grpc_status` checks and mapping them via `grpc_code_to_status_class` (`0 -> 2xx`, `3|5|6|7|9|11|16 -> 4xx`, others -> `5xx`).
-- **Call patterns:** Unary declarative steps in `ScenarioRunner`, plus unary, server-streaming, client-streaming, and bidirectional streaming in `loadbench-core` (`GrpcConfig`, `DynamicGrpcClient`, `GrpcRunSummary`).
+- **Call patterns (`mode`, default `unary`):**
+  - `server_streaming` sends `json` once; `client_streaming` and `bidi_streaming` send `messages` (or `json` rendered once per `stream_feeder` row, up to `max_messages` rows, `<= 10_000`), spaced by `send_interval`.
+  - `max_messages` stops a server/bidi stream early. `timeouts.request` bounds the **whole** call including the drain; exceeding it yields status `4` (`DeadlineExceeded`) with the messages received so far.
+  - Non-OK trailing statuses and trailers are preserved for `grpc_status` checks and `grpc_metadata` extraction. Each open stream holds its `max_in_flight` permit until drained.
+  - Checks and JSONPath see a JSON **array** of received messages (first `1_024` retained), or the single reply for `client_streaming`.
+  - A feeder named in `stream_feeder` advances per message, not per iteration, so its columns can only be used in that step's `grpc.json` (validation rejects other references).
+- **Streaming metrics:** `<step>`, `<step>:ttfm` (time to first message), and `<step>:inter_msg` (`3x` `protocol_series_multiplier`).
 - **Security:** `tonic` channels connect exclusively through `ProtocolConnector::with_ssrf_policy` / `dial_pinned` (`safety::ssrf` + `EffectivePolicy`), with `ScenarioRunner`'s `MaxRpsLimiter` as the sole RPS gate.
 
 ---
@@ -51,6 +57,7 @@ Implemented in [`crates/loadbench-core/src/protocols/grpc.rs`](../crates/loadben
 Implemented in [`crates/loadbench-core/src/protocols/ws.rs`](../crates/loadbench-core/src/protocols/ws.rs) via `tokio-tungstenite` (`rustls-tls-webpki-roots` / `ring`):
 
 - **Declarative YAML (`kind: "ws"`):** Use `ws://` or `wss://` `target` and per-step `ws: { path, headers, send_text | send_binary_base64, frames, ping_interval, send_interval }` with `jsonpath` checks against the last received JSON frame (see [`examples/ws-chat.yaml`](../examples/ws-chat.yaml)).
+- **GraphQL subscriptions (`ws.subprotocol: "graphql-transport-ws"`):** Set `graphql: { query, variables, operation_name }`, optional `connection_init`, and `max_events`. The step runs `connection_init` → `connection_ack` → `subscribe` → `next`* → `complete` on a fresh socket, records `<step>`, `<step>:ttfe`, and `<step>:inter_event` (`3x`). Without `max_events`, `timeouts.request` is the observation window: the client sends `complete` when it elapses, and the step succeeds if at least one event arrived. A GraphQL `error` message fails the step. The step exposes an array of `next` payloads to `jsonpath`, `graphql_no_errors`, and `min_events` / `max_events`. String values under sensitive keys in `connection_init` are redacted everywhere.
 - **Capabilities:** Connection scaling across VUs, configurable `ping`/`pong` keepalive intervals, text/binary frame exchange, and per-frame Round-Trip Time (RTT) recording (`--dry-run` validates templates; `--smoke` captures frame summary).
 - **Metrics:** Records WebSocket frame RTT (`<step>`) into `service_hist` / `co_hist` and Ping/Pong RTT (`<step>:ping`, `2x` `protocol_series_multiplier`) into `HistogramAggregator` (`WsRunSummary`).
 - **SSRF enforcement:** `ws://` and `wss://` dials resolve and validate target IPs through `ProtocolConnector::with_ssrf_policy` before upgrading HTTP.
@@ -62,13 +69,27 @@ Implemented in [`crates/loadbench-core/src/protocols/ws.rs`](../crates/loadbench
 Implemented in [`crates/loadbench-core/src/protocols/sse.rs`](../crates/loadbench-core/src/protocols/sse.rs) as a zero-copy SSE framer directly over `hyper`:
 
 - **Declarative YAML (`kind: "sse"`):** Configure per-step `sse: { method: "GET" | "POST", path, headers, json | body, max_events, collect_events }` and `checks:` supporting `status`, `min_events`, `max_events`, and `jsonpath` (see [`examples/sse-events.yaml`](../examples/sse-events.yaml)).
+- **GraphQL over SSE (`sse.preset: "graphql-sse"`):** POSTs the `graphql:` operation and ends at `event: complete`, which is not counted as an event (see [`examples/graphql-sse.yaml`](../examples/graphql-sse.yaml)).
 - Sends `Accept-Encoding: identity` so intermediates do not buffer or chunk-compress event streams.
 - Timestamps events **at `poll_frame()` arrival** (avoiding post-stream aggregation distortion).
 - Captures total stream duration (`<step>`), **TTFE (Time To First Event)** (`<step>:ttfe`), **inter-event latency** (`<step>:inter_event`, `3x` `protocol_series_multiplier`), **event throughput (events/sec)**, and **stream completion counts** (`SseStreamSummary`, `SseFramer`; `--smoke` prints event count + TTFE).
 
 ---
 
-## 6. Sandboxed `rhai` Scripting (`--features scripting`)
+## 6. Mixed-Protocol Journeys (`kind: "mixed"`)
+
+One scenario can chain HTTP, HTTP/3, gRPC, WebSocket, and SSE steps, passing extracted values through `{{var}}` (see [`examples/mixed-journey.yaml`](../examples/mixed-journey.yaml)):
+
+- Each step defines exactly one HTTP method, `grpc`, `ws`, or `sse` block. HTTP steps pick a transport with `protocol: http | http3`.
+- The top-level `target` must be `http(s)://`; `ws` steps inherit it as `ws(s)://`. Any step may override it with `target`, which is checked against `safety.allow_hosts` and the SSRF policy before the run and again at every dial.
+- Only the protocol runtimes the steps use are created. gRPC and WebSocket connections are pooled per `(slot, target)` and each gRPC/WS/SSE target has its own TLS session store, so nothing is shared across targets.
+- `setup`, `teardown`, and `auth.step` stay plain HTTP against the top-level `target`.
+- In cluster runs, a worker's `--connections` share is split evenly across distinct gRPC/WS targets (at least one each), and workers older than v0.5 are refused for specs that use v0.5 fields.
+- Label cardinality is budgeted per step. Cluster feature parity, `ProtoBundle` forwarding, and `--connections` sharding apply to whichever protocols are present.
+
+---
+
+## 7. Sandboxed `rhai` Scripting (`--features scripting`)
 
 Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/loadbench-core/src/scripting/rhai_hook.rs) using pure-Rust `rhai` (`sync` feature only):
 

@@ -296,6 +296,9 @@ pub struct CompiledFeatures {
     pub http3: bool,
     pub telemetry: bool,
     pub scripting: bool,
+    /// Understands v0.5 spec fields; always `true` in this build. Cluster workers older than
+    /// v0.5 report `false` and are refused for specs that need it.
+    pub m5_spec: bool,
 }
 
 impl CompiledFeatures {
@@ -307,6 +310,7 @@ impl CompiledFeatures {
             http3: cfg!(feature = "http3"),
             telemetry: cfg!(feature = "telemetry"),
             scripting: cfg!(feature = "scripting"),
+            m5_spec: true,
         }
     }
 
@@ -318,6 +322,7 @@ impl CompiledFeatures {
             "http3" => self.http3,
             "telemetry" => self.telemetry,
             "scripting" => self.scripting,
+            "m5-spec" => self.m5_spec,
             _ => false,
         }
     }
@@ -441,7 +446,82 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         required.push(("scripting", "hooks", path));
     }
 
+    // 5. v0.5 spec fields, which older cluster workers would silently ignore.
+    if let Some((capability, path)) = first_v05_field(spec) {
+        required.push(("m5-spec", capability, path));
+    }
+
     required
+}
+
+/// First v0.5-only construct in `spec`, as `(capability, json_pointer)`.
+fn first_v05_field(spec: &Spec) -> Option<(&'static str, String)> {
+    if spec.kind == SpecKind::Mixed {
+        return Some(("mixed", "/kind".to_string()));
+    }
+    let lifecycle = spec
+        .setup
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("/setup/{i}"), s))
+        .chain(
+            spec.teardown
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("/teardown/{i}"), s)),
+        )
+        .chain(
+            spec.auth
+                .iter()
+                .map(|a| ("/auth/step".to_string(), &a.step)),
+        );
+    for (path, step) in scenario_steps(spec).chain(lifecycle) {
+        if let Some(found) = step_v05_field(step) {
+            return Some((found, path));
+        }
+    }
+    None
+}
+
+fn step_v05_field(step: &StepConfig) -> Option<&'static str> {
+    if step.target.is_some() || step.protocol.is_some() {
+        return Some("step target/protocol");
+    }
+    if step
+        .extract
+        .values()
+        .any(|e| !matches!(e.source, ExtractSource::JsonPath(_)))
+    {
+        return Some("header/grpc_metadata extract");
+    }
+    if step.checks.iter().any(|c| {
+        c.min_messages.is_some() || c.max_messages.is_some() || c.graphql_no_errors.is_some()
+    }) {
+        return Some("min_messages/max_messages/graphql_no_errors check");
+    }
+    if let Some(grpc) = &step.grpc
+        && (grpc.mode != GrpcMode::Unary
+            || !grpc.messages.is_empty()
+            || grpc.stream_feeder.is_some()
+            || grpc.send_interval.is_some()
+            || grpc.max_messages.is_some())
+    {
+        return Some("grpc streaming");
+    }
+    if let Some(ws) = &step.ws
+        && (ws.subprotocol.is_some()
+            || ws.graphql.is_some()
+            || ws.connection_init.is_some()
+            || ws.max_events.is_some())
+    {
+        return Some("ws subprotocol");
+    }
+    if let Some(sse) = &step.sse
+        && (sse.preset.is_some() || sse.graphql.is_some())
+    {
+        return Some("sse preset");
+    }
+    None
 }
 
 /// Iterate over every scenario step with its JSON pointer.
@@ -568,7 +648,14 @@ fn first_step_protocol_feature(
 /// Always fails fast with [`ConfigError::UnsupportedFeature`] instead of silently ignoring
 /// disabled features (`protocols`, `http3`, `telemetry`, `scripting`).
 pub fn check_spec_features(spec: &Spec) -> Result<(), ConfigError> {
-    let compiled = CompiledFeatures::current();
+    check_spec_features_against(spec, CompiledFeatures::current())
+}
+
+/// [`check_spec_features`] against an explicit feature set (e.g. a slim build's).
+pub fn check_spec_features_against(
+    spec: &Spec,
+    compiled: CompiledFeatures,
+) -> Result<(), ConfigError> {
     for (feature, capability, path) in required_spec_features(spec) {
         if !compiled.supports(feature) {
             return Err(ConfigError::UnsupportedFeature {

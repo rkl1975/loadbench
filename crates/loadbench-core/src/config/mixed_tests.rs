@@ -80,7 +80,7 @@ fn all_protocols_validate_and_resolve() {
     );
 
     let features: Vec<&str> = required_spec_features(&spec).iter().map(|f| f.0).collect();
-    assert_eq!(features, ["protocols", "http3"]);
+    assert_eq!(features, ["protocols", "http3", "m5-spec"]);
 
     // Specs survive the JSON round trip used to ship them to cluster workers.
     let shipped = serde_json::to_string(&spec).unwrap();
@@ -125,6 +125,43 @@ fn missing_features_are_rejected_for_typed_and_raw_documents() {
             }
         }
     }
+}
+
+#[test]
+fn slim_builds_reject_mixed_steps_with_exit_3_errors() {
+    // Exercised under every feature set, unlike the cfg-dependent test above.
+    let spec = parse(&mixed_yaml(true, ALL_STEPS));
+    let slim = CompiledFeatures {
+        m5_spec: true,
+        ..CompiledFeatures::default()
+    };
+    match check_spec_features_against(&spec, slim) {
+        Err(ConfigError::UnsupportedFeature { feature, path, .. }) => {
+            assert_eq!((feature, path.as_str()), ("protocols", "/grpc"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let no_h3 = CompiledFeatures {
+        protocols: true,
+        ..slim
+    };
+    assert!(matches!(
+        check_spec_features_against(&spec, no_h3),
+        Err(ConfigError::UnsupportedFeature {
+            feature: "http3",
+            ..
+        })
+    ));
+    assert!(
+        check_spec_features_against(
+            &spec,
+            CompiledFeatures {
+                http3: true,
+                ..no_h3
+            }
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -267,6 +304,27 @@ fn sensitive_sources_and_names_are_secret() {
     assert!(cfg(header("x-id"), true).is_secret("v"));
     assert!(cfg(header("x-id"), false).is_secret("api_key"));
     assert!(!cfg(header("x-id"), false).is_secret("order_id"));
+}
+
+#[test]
+fn every_shipped_example_is_valid() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if path.extension().is_none_or(|e| e != "yaml") || !text.contains("scenarios:") {
+            continue;
+        }
+        let doc = validate_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut value = doc.value;
+        normalize_unresolved_placeholders_for_semantics(&mut value);
+        let spec: Spec = serde_json::from_value(value).unwrap();
+        validate_spec_semantics_inner(&spec, true)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        checked += 1;
+    }
+    assert!(checked >= 9, "found only {checked} example specs");
 }
 
 #[test]

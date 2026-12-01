@@ -1,0 +1,70 @@
+# ADR-0011: Support Mixed-Protocol Journeys (`kind: "mixed"`), Full gRPC Streaming, and GraphQL/Importer Expansion (`v0.5.0`)
+
+- **Status:** `Proposed`
+- **Date:** 2026-12-01
+- **Deciders:** Engineering Architecture
+- **Related Issues / PRs:** Milestone `#5` (M5 / `v0.5.0`), Epics `#99`, `#103`, `#107`
+- **Affected Subsystems:** `loadbench-core` (`config`, `engine`, `protocols`, `importers`, `metrics`, `safety`), `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`, `schemas/loadbench-spec.v1.json`
+
+---
+
+## 1. Context and Problem Statement
+
+`v0.4.0` (`ADR-0010`) wired Dynamic gRPC, WebSockets, SSE, and HTTP/3 into `loadbench.yaml` and `ScenarioRunner`, but three gaps prevent realistic end-to-end multi-protocol workloads:
+1. **`Spec.kind` is single-protocol per YAML file** (`http | grpc | ws | sse | http3`), so a user cannot chain an HTTP login (`POST /login` -> extract `token`) into a gRPC or WebSocket subscription step within one `ScenarioRunner` iteration.
+2. **`DynamicGrpcClient` already implements `server_streaming`, `client_streaming`, and `bidi_streaming`** (`crates/loadbench-core/src/protocols/grpc.rs`), but `GrpcStepConfig` and `ScenarioRunner` only dispatch `unary_json_outcome`.
+3. **`importers/graphql.rs` already exists** (`build_graphql_payload`, `import_graphql`), but `loadbench init` lacks `--from-graphql` (introspection/SDL), `--from-proto`, `--from-insomnia`, and `--from-bruno`, and WebSocket/SSE steps lack GraphQL subscription helpers (`graphql-transport-ws`, `graphql-sse`, `graphql_no_errors`).
+
+All extensions must preserve 100% backwards compatibility with existing `version: "1"` single-protocol specs, enforce `EffectivePolicy` and `MaxRpsLimiter` across mixed steps, and add zero C/C++ dependencies (`deny.toml`).
+
+## 2. Decision Drivers
+
+- **Driver 1 (Backwards Compatibility & Lazy Runtime Init):** Existing `kind: "http" | "grpc" | "ws" | "sse" | "http3"` specs must remain unchanged, and `kind: "mixed"` must lazily initialize only the protocol runtimes actually referenced by `CompiledStepKind` in the scenario.
+- **Driver 2 (Single Security & Redaction Boundary):** Per-step `target` overrides in `kind: "mixed"` and `loadbench init --from-graphql` introspection queries must route through `ProtocolConnector` + `EffectivePolicy` (`SsrfPolicy` + `safety.allow_hosts`), `Redactor` must scrub `graphql-transport-ws` `connection_init` auth payloads and gRPC `authorization` metadata, and `McpSandbox` must jail `from_proto`/`graphql_schema` paths via `cap-std`.
+- **Driver 3 (Bounded Cardinality & Zero-C-Lib Portability):** `metrics/mod.rs` must compute per-step `protocol_series_multiplier` across heterogeneous steps, streaming gRPC/WS steps must enforce `max_messages` / `timeouts.request` caps, and all new parsers/importers must be pure Rust.
+
+## 3. Considered Options
+
+1. **Option 1 (Chosen):** Add `SpecKind::Mixed` (`kind: "mixed"`) with per-step protocol dispatch (`CompiledStepKind`), lazy protocol runtime initialization, shared `IterationContext` variable propagation, and `loadbench-cluster` `CompiledFeatures` parity across all referenced protocols; wire `DynamicGrpcClient::{server,client,bidi}_streaming` with `:ttfm`/`:inter_msg` metrics and `min_messages`/`max_messages` checks; expose `--from-graphql`, `--from-proto`, `--from-insomnia`, `--from-bruno`, `graphql-transport-ws`, and `graphql_no_errors`.
+2. **Option 2:** Keep `SpecKind` strictly single-protocol and require users to compose multi-protocol journeys via external shell scripts or `RhaiHook` FFI calls.
+3. **Option 3:** Rewrite gRPC streaming on a separate client crate or adopt C-backed GraphQL/proto parsers (`libgraphqlparser`, `protobuf-c`).
+
+## 4. Decision Outcome
+
+**Chosen option:** **Option 1 — `SpecKind::Mixed` + Existing `DynamicGrpcClient` Streaming Wiring + Pure-Rust Importers**, because it reuses `DynamicGrpcClient`, `SseFramer`, `WsConnection`, `ProtocolConnector`, `IterationContext`, and `HistogramAggregator` without duplication, keeps single-protocol specs untouched, and maintains zero C-lib dependencies.
+
+### Consequences
+
+- **Positive:**
+  - Single-scenario journeys can mix HTTP, HTTP/3, gRPC, WebSocket, and SSE steps while propagating extracted tokens/IDs via `IterationContext`.
+  - Unlocks server, client, and bidirectional gRPC streaming metrics (`:ttfm`, `:inter_msg`) and message-count checks (`min_messages`, `max_messages`) using the already-tested `DynamicGrpcClient`.
+  - Expands onboarding with `--from-graphql`, `--from-proto`, `--from-insomnia`, and `--from-bruno` while reusing `curl::rewrite_sensitive_header` for `${ENV_VAR}` secret hygiene.
+- **Negative / Trade-offs:**
+  - `ScenarioCompiler` and `loadbench-cluster::prepare_worker_spec` must inspect all steps in `kind: "mixed"` to determine required `CompiledFeatures` and `ProtoBundle` forwarding.
+  - Pre-flight cardinality estimation must sum per-step `protocol_series_multiplier` instead of multiplying by a single `SpecKind` constant.
+- **Security & FinOps Impact:**
+  - **Tenant Isolation / Auth Impact:** Per-step `target` overrides in `kind: "mixed"` and `--from-graphql` introspection POSTs are validated against `EffectivePolicy` (`SsrfPolicy` + `safety.allow_hosts`). `Redactor` scrubs `connection_init` auth payloads and gRPC `authorization` metadata. `McpSandbox` jails `from_proto`, `proto_files`, and `graphql_schema` paths via `cap-std` `WorkspaceJail` and continues blocking `hooks` unless `allow_rhai: true`.
+  - **Monthly Cloud / AI Cost Impact:** `$0`; `max_messages` and `timeouts.request` caps bound memory and socket lifetimes on streaming gRPC/WS steps, while lazy runtime initialization avoids allocating unused QUIC/gRPC pools.
+
+## 5. Pros and Cons of the Options
+
+### Option 1: `SpecKind::Mixed` + `DynamicGrpcClient` Streaming Wiring + Pure-Rust Importers
+- **Good, because** it extends existing `config/types.rs`, `engine/runner.rs`, and `protocols/grpc.rs` with zero C dependencies and full `loadbench-cluster` parity.
+- **Good, because** GraphQL SDL parsing can use pure-Rust `apollo-parser` or a minimal in-crate tokenizer within the `<= 30 MiB` full-feature binary budget.
+- **Bad, because** mixed-step `ScenarioRunner` initialization and cluster feature-parity checks are slightly more complex than single-`SpecKind` dispatch.
+
+### Option 2: External Shell Composition / Single-Protocol Only
+- **Good, because** `SpecKind` stays simple.
+- **Bad, because** users cannot share `IterationContext`, `MaxRpsLimiter`, or end-to-end journey latency histograms across HTTP login + gRPC/WS streaming steps.
+
+### Option 3: C-Backed Parsers or Separate Streaming Client
+- **Good, because** off-the-shelf C parsers exist.
+- **Bad, because** C dependencies violate `deny.toml` and static `musl` portability, and rewriting `DynamicGrpcClient` duplicates working `v0.2`–`v0.4` code.
+
+## 6. Verification & Rollback Plan
+
+- **Verification:**
+  - Unit tests for `CompiledStepKind` mixed dispatch, per-step `protocol_series_multiplier`, `graphql-transport-ws` framing, `graphql_no_errors` check, and `--from-graphql` / `--from-proto` / `--from-insomnia` / `--from-bruno` importers.
+  - E2E tests against in-process `tonic` streaming servers (`server_streaming`, `client_streaming`, `bidi_streaming`) and `tokio-tungstenite` GraphQL-WS mocks, plus `cargo deny check` and `./scripts/bench.sh` binary size verification (`<= 30 MiB` full).
+- **Rollback / Migration:**
+  - `SpecKind::Mixed` and streaming `mode` fields are additive optional schema extensions (`default: unary`); existing `version: "1"` specs remain unaffected and require no migration.

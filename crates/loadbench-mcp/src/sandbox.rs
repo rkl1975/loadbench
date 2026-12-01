@@ -724,6 +724,17 @@ impl McpSandbox {
         Ok(())
     }
 
+    /// Validate that an importer input (file or directory) stays inside the workspace jail.
+    ///
+    /// No MCP tool runs importers today, so importer sources are deliberately *not* spec keys in
+    /// `JAILED_PATH_KEYS`; any future `init` tool must call this before reading a path.
+    pub fn validate_importer_path(&self, raw_path: &str) -> Result<(), SandboxError> {
+        match self.jail.open_dir(raw_path, false) {
+            Ok(_) => Ok(()),
+            Err(_) => self.jail.open_file(raw_path, false).map(|_| ()),
+        }
+    }
+
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
     pub async fn open_jailed_feeders(
         &self,

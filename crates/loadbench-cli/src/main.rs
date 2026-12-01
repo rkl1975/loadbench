@@ -63,7 +63,7 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
-    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, GraphQL, or .proto
+    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, GraphQL, .proto, Insomnia v4, or Bruno
     Init {
         /// Generate starter config from a cURL command
         #[arg(long, group = "init_source")]
@@ -86,6 +86,12 @@ enum Commands {
         /// Extra import root for --from-proto (repeatable), e.g. a buf module root
         #[arg(long = "proto-include", value_name = "DIR", requires = "from_proto")]
         proto_include: Vec<PathBuf>,
+        /// Generate starter config from an Insomnia v4 export (JSON or YAML)
+        #[arg(long, value_name = "PATH", group = "init_source")]
+        from_insomnia: Option<PathBuf>,
+        /// Generate starter config from a Bruno collection directory
+        #[arg(long, value_name = "DIR", group = "init_source")]
+        from_bruno: Option<PathBuf>,
         #[command(flatten)]
         network: Box<InitNetworkArgs>,
         /// Output file path (prints to stdout when omitted)
@@ -206,6 +212,8 @@ fn main() -> ExitCode {
             from_graphql,
             from_proto,
             proto_include,
+            from_insomnia,
+            from_bruno,
             network,
             output,
         } => match (from_har, from_openapi, from_postman) {
@@ -228,6 +236,14 @@ fn main() -> ExitCode {
                 );
                 ExitCode::from(3)
             }
+            _ if from_insomnia.is_some() => commands::init_collection::run_init_from_insomnia(
+                &from_insomnia.unwrap_or_default(),
+                output.as_deref(),
+            ),
+            _ if from_bruno.is_some() => commands::init_collection::run_init_from_bruno(
+                &from_bruno.unwrap_or_default(),
+                output.as_deref(),
+            ),
             (Some(har_path), _, _) => {
                 commands::init_har::run_init_from_har(&har_path, output.as_deref())
             }

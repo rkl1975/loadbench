@@ -62,6 +62,42 @@ fn tools_list_exposes_all_seven_mcp_tools() {
     }
 }
 
+#[test]
+fn importer_inputs_are_confined_to_the_workspace() {
+    let base = unique_temp_dir("importer_jail");
+    let workspace = base.join("workspace");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(workspace.join("bruno")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(workspace.join("export.json"), "{}").unwrap();
+    std::fs::write(outside.join("export.json"), "{}").unwrap();
+    let mut rejected = vec![
+        "../outside".to_string(),
+        "../outside/export.json".to_string(),
+        outside.join("export.json").display().to_string(),
+        "missing.json".to_string(),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("export.json"), workspace.join("link.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("linkdir")).unwrap();
+        rejected.extend(["link.json".to_string(), "linkdir".to_string()]);
+    }
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    for ok in ["export.json", "bruno", "./bruno"] {
+        sandbox.validate_importer_path(ok).expect(ok);
+    }
+    for bad in rejected {
+        assert!(sandbox.validate_importer_path(&bad).is_err(), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[tokio::test]
 async fn cap_std_rejects_path_traversal_and_symlink_escape() {
     let base = unique_temp_dir("jail");

@@ -1,10 +1,13 @@
 //! Spec importers for generating `loadbench.yaml` configurations.
 
+pub mod bruno;
+pub mod collection;
 pub(crate) mod common;
 pub mod curl;
 pub mod graphql;
 pub mod graphql_schema;
 pub mod har;
+pub mod insomnia;
 pub mod openapi;
 pub mod postman;
 #[cfg(feature = "protocols")]

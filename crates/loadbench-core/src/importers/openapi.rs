@@ -219,7 +219,7 @@ pub fn import_openapi_file(path: &Path) -> Result<OpenApiImportResult, OpenApiIm
     import_openapi_str(&contents)
 }
 
-fn parse_openapi_value(input: &str) -> Result<Value, OpenApiImportError> {
+pub(crate) fn parse_openapi_value(input: &str) -> Result<Value, OpenApiImportError> {
     let trimmed = input.trim_start();
     if trimmed.starts_with('{') {
         return Ok(serde_json::from_str(input)?);

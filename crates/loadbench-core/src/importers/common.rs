@@ -12,7 +12,6 @@ use crate::safety::{is_sensitive_field_name, is_sensitive_header_name};
 #[derive(Debug, Clone)]
 pub(crate) enum ImportedBody {
     Json(Value),
-    #[allow(dead_code)] // used by the collection importers (#174)
     Raw(String),
 }
 
@@ -129,7 +128,6 @@ pub(crate) fn collect_env_vars(text: &str, env_vars: &mut BTreeSet<String>) {
 }
 
 /// Replace string values under sensitive keys of a JSON body with `${ENV_VAR}` placeholders.
-#[cfg_attr(not(feature = "protocols"), allow(dead_code))]
 pub(crate) fn rewrite_secret_json(value: &mut Value, env_vars: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {

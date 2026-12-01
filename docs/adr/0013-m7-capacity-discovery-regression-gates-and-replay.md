@@ -1,0 +1,68 @@
+# ADR-0013: Add Automated Capacity Discovery (`find-limit`), Multi-Run Statistical Gates (`compare`), and Pure-Rust Traffic Replay (`v0.7.0`)
+
+- **Status:** `Proposed`
+- **Date:** 2026-12-01
+- **Deciders:** Engineering Architecture
+- **Related Issues / PRs:** Milestone `#7` (M7 / `v0.7.0`), Epics `#122`, `#126`, `#130`
+- **Affected Subsystems:** `loadbench-core` (`engine`, `safety`), `loadbench-report` (`diff.rs`, `store.rs`, `stats.rs`), `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`
+
+---
+
+## 1. Context and Problem Statement
+
+`v0.1`–`v0.4` already provide manual `ramping-arrival-rate` phases, single-pair `loadbench diff` (`loadbench-report/src/diff.rs` with `compute_bootstrap_ci`), `RunHistoryStore` (`store.rs`), and static HAR conversion (`importers/har.rs`). However, three high-value workflows remain manual or statistically brittle:
+1. **Capacity Discovery:** Finding a service's max sustainable RPS and knee-of-curve requires iterative manual runs and report inspection.
+2. **Noisy CI Regression Gates:** Single-pair `diff` runs are vulnerable to noisy-neighbor CI runners; multi-run baseline windowing (`--last-n`, `--baseline-tag`), outlier trimming, and hypothesis tests with multiple-comparison correction are needed.
+3. **Timestamp-Paced Traffic Replay:** `importers/har.rs` generates static scenarios rather than replaying recorded inter-arrival timings from HAR 1.2, Nginx/Envoy NDJSON, or OTLP/HTTP trace JSON.
+
+All three capabilities must extend `ScenarioRunner` and `loadbench-report` without duplicating `diff_reports` and without introducing C dependencies such as `libpcap`.
+
+## 2. Decision Drivers
+
+- **Driver 1 (FinOps / Probe Budget Safety):** `find-limit` must never exceed `EffectivePolicy.max_rps` (`OperatorPolicy.max_rps`) and must bound total probe count (`--max-probes`) and duration (`--max-total-duration`) to avoid runaway cloud autoscaling charges.
+- **Driver 2 (Security / Mutation & Auth Stripping):** `replay` must strip `Cookie`, `Authorization`, and `Set-Cookie` headers by default unless `--preserve-auth` is passed, block non-idempotent methods (`POST`/`PUT`/`PATCH`/`DELETE`) unless `--allow-mutations` is explicitly set, route all URLs through `SsrfPolicy`, and jail log paths in `McpSandbox`.
+- **Driver 3 (Statistical Rigor & Zero-C-Lib Portability):** Multi-metric gating must control false positives via MAD outlier trimming, Welch's t-test / Mann-Whitney U, and Holm-Bonferroni correction using pure-Rust math (`stats.rs` or `statrs`), and traffic replay must use streaming `serde_json`/`BufReader` (zero `libpcap`).
+
+## 3. Considered Options
+
+1. **Option 1 (Chosen):** Add `loadbench find-limit` (AIMD + binary-search outer controller over `ScenarioRunner`/`Coordinator` respecting `thresholds` and `GeneratorHealth`), extend `loadbench-report` (`diff.rs`/`store.rs`/`stats.rs`) with `loadbench run --repeat N` and `loadbench compare` (MAD + Welch's t-test + Mann-Whitney U + Holm-Bonferroni), and add `loadbench replay` (streaming HAR/NDJSON/OTLP JSON with `--speed`, `--allow-mutations`, and header stripping).
+2. **Option 2:** Build a separate `loadbench-compare` binary and use `libpcap` (`pcap` crate) for raw packet capture replay.
+3. **Option 3:** Keep only single-pair `loadbench diff` and require users to script `find-limit` loops externally.
+
+## 4. Decision Outcome
+
+**Chosen option:** **Option 1 — Integrated `find-limit`, Extended `loadbench-report` Statistical Gates, and Streaming Pure-Rust `replay`**, because it reuses `RunHistoryStore`, `diff_reports`, `ScenarioRunner`, `MaxRpsLimiter`, and `EffectivePolicy` in a single binary with zero C dependencies.
+
+### Consequences
+
+- **Positive:**
+  - `find-limit` automatically identifies **Max Sustainable RPS** and **Knee-of-Curve** (max curvature of `(rate, p99)`) and persists a `CapacityReport` in `RunHistoryStore`.
+  - `loadbench compare` eliminates flaky CI gates by returning exit `0` with an `inconclusive` warning when sample size/power is insufficient, and exit `2` only on statistically significant regressions after Holm-Bonferroni adjustment.
+  - `loadbench replay` preserves relative inter-arrival deltas (`t_i - t_0` scaled by `--speed`) safely without `libpcap` or root/raw-socket privileges.
+- **Negative / Trade-offs:**
+  - Multi-run `--repeat N` and multi-probe `find-limit` runs take longer wall-clock time than single runs (mitigated by `--cooldown`, `--max-probes`, and `--max-total-duration`).
+- **Security & FinOps Impact:**
+  - **Tenant Isolation / Auth Impact:** `find-limit` clamps all probe rates to `EffectivePolicy.max_rps`. `replay` strips `Cookie`/`Authorization`/`Set-Cookie` by default, gates mutating HTTP methods behind `--allow-mutations` (default `false`), routes every replayed URL through `SsrfPolicy` + `safety.allow_hosts`, and jails input log paths via `cap-std` in `McpSandbox`.
+  - **Monthly Cloud / AI Cost Impact:** `$0` software cost; `--max-probes`, `--max-total-duration`, and `GeneratorHealth` (`dropped_iterations > 1%` or `p99 dispatch_lag > 50 ms`) abort probes early to prevent unnecessary cloud autoscaling spend.
+
+## 5. Pros and Cons of the Options
+
+### Option 1: Integrated `find-limit`, `loadbench-report` `compare`, and Streaming `replay`
+- **Good, because** it extends `loadbench-report` (`diff.rs` + `store.rs`) directly, uses pure-Rust statistical primitives (~200 LOC or `statrs`), and enforces `OperatorPolicy` across every probe and replayed request.
+- **Bad, because** `find-limit` probe orchestration adds state-machine complexity around `ScenarioRunner` and `Coordinator`.
+
+### Option 2: Separate Binary + `libpcap` Replay
+- **Good, because** `libpcap` handles raw TCP captures.
+- **Bad, because** `libpcap` violates `deny.toml` zero-C-lib rules, breaks static `musl` builds, requires elevated privileges, and cannot easily decrypt TLS payloads.
+
+### Option 3: External Scripts + Single-Pair `diff` Only
+- **Good, because** no new CLI subcommands are added.
+- **Bad, because** external scripts cannot inspect `GeneratorHealth` dispatch lag or query `RunHistoryStore` windows with Holm-Bonferroni error control.
+
+## 6. Verification & Rollback Plan
+
+- **Verification:**
+  - Unit tests for Welch's t-test, Mann-Whitney U, MAD outlier filtering, and Holm-Bonferroni adjustment against known R/SciPy reference vectors.
+  - E2E tests: `find-limit` against a synthetic `hyper` server with a deterministic `Semaphore(N)` concurrency knee; `replay` verifying `--allow-mutations` blocking, auth header stripping, SSRF blocking, and `--speed` pacing.
+- **Rollback / Migration:**
+  - `find-limit`, `compare`, `--repeat`, and `replay` are additive CLI subcommands/flags; existing `loadbench run` and `loadbench diff` workflows remain 100% backwards-compatible.

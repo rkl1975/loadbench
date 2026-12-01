@@ -14,7 +14,8 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 - [**Security & Safety**](docs/security-and-safety.md) — Immutable `--policy`, canonical SSRF IP pinning, `Redactor` secret scrubbing, and `TIME_WAIT` pre-flight
 - [**Distributed Cluster**](docs/distributed-cluster.md) — mTLS coordinator/workers (`coordinator --spec`), `loadbench certs`, lossless `hdrhistogram` merging, `object_store` Range GETs, Kubernetes & Compose
 - [**Integrations**](docs/integrations.md) — MCP server, Embedded Web UI (`loadbench ui`), Live TUI (`--tui`), `loadbench schedule` alerts, Prometheus/OTLP/Grafana, `loadbench-action`
-- [**Architecture & Contributing**](docs/architecture-and-contributing.md) — Crate map, internals, `deny.toml` rules, ADRs (`ADR-0001`–`ADR-0010`), benchmarks, release runbook
+- [**Architecture & Contributing**](docs/architecture-and-contributing.md) — Crate map, internals, `deny.toml` rules, ADRs (`ADR-0001`–`ADR-0016`), benchmarks, release runbook
+- [**Roadmap (`v0.5.0`–`v1.0.0`)**](docs/roadmap.md) — M5–M10 milestones, dependency DAG, and Proposed ADRs (`ADR-0011`–`ADR-0016`)
 - [**Troubleshooting & FAQ**](docs/troubleshooting.md) — Exit codes, SSRF/loopback, `EADDRNOTAVAIL`, MCP jail, cluster mTLS, and Docker caching
 
 ---

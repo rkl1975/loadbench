@@ -44,4 +44,5 @@ flowchart LR
 | [**Integrations**](./integrations.md) | Sandboxed MCP server (`stdio` / HTTP), Embedded Web Dashboard (`loadbench ui`), `ratatui` TUI, `loadbench schedule` alerts, declarative Prometheus/OTLP telemetry, GitHub Action |
 | [**Architecture & Contributing**](./architecture-and-contributing.md) | Workspace crate map, monotonic pacer & histogram internals, `deny.toml` rules, ADR index, benchmarks (`scripts/bench.sh`), release runbook |
 | [**Troubleshooting & FAQ**](./troubleshooting.md) | Diagnosing exit codes `0–4`, disabled Cargo feature errors, SSRF blocks, `TIME_WAIT`/`EADDRNOTAVAIL`, MCP jail errors, cluster TLS pins, and Docker BuildKit caching |
-| [**Architecture Decision Records**](./adr/README.md) | Accepted MADR records (`ADR-0001` through `ADR-0010`) explaining core design trade-offs |
+| [**Roadmap (`v0.5.0`–`v1.0.0`)**](./roadmap.md) | Milestones M5–M10 dependency DAG, feature summaries, and links to Proposed ADRs (`ADR-0011`–`ADR-0016`) |
+| [**Architecture Decision Records**](./adr/README.md) | Accepted MADR records (`ADR-0001`–`ADR-0010`) and Proposed M5–M10 records (`ADR-0011`–`ADR-0016`) explaining core design trade-offs |

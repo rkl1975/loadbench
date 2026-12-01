@@ -301,6 +301,12 @@ fn validate_resolved_step(
                                 .to_string(),
                     });
                 }
+                if check.graphql_no_errors == Some(true) {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: format!("{chk_path}/graphql_no_errors"),
+                        message: "graphql_no_errors check is not valid on grpc steps".to_string(),
+                    });
+                }
                 if !grpc.mode.is_streaming()
                     && (check.min_messages.is_some() || check.max_messages.is_some())
                 {

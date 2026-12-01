@@ -836,6 +836,7 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
             ["ws", "frames"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
+            ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
             [
                 "checks",

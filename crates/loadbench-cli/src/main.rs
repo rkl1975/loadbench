@@ -14,6 +14,7 @@ use commands::certs::{CertsArgs, execute_certs};
 use commands::cluster::{CoordinatorArgs, WorkerArgs, execute_coordinator, execute_worker};
 #[cfg(feature = "object-store")]
 use commands::index::{IndexArgs, execute_index};
+use commands::init_graphql::InitNetworkArgs;
 use commands::run::{RunArgs, execute_run, print_config_error};
 use commands::schedule::{ScheduleArgs, execute_schedule};
 use loadbench_core::config::{self, EnvOptions, ProcessEnv};
@@ -62,20 +63,25 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
-    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, or Postman v2.1
+    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, or GraphQL
     Init {
         /// Generate starter config from a cURL command
-        #[arg(long, conflicts_with_all = ["from_har", "from_openapi", "from_postman"])]
+        #[arg(long, group = "init_source")]
         from_curl: Option<String>,
         /// Generate starter config from a HAR 1.2 archive file
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_openapi", "from_postman"])]
+        #[arg(long, value_name = "PATH", group = "init_source")]
         from_har: Option<PathBuf>,
         /// Generate starter config from an OpenAPI 3.0/3.1 YAML or JSON specification
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har", "from_postman"])]
+        #[arg(long, value_name = "PATH", group = "init_source")]
         from_openapi: Option<PathBuf>,
         /// Generate starter config from a Postman v2.1 collection JSON file
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har", "from_openapi"])]
+        #[arg(long, value_name = "PATH", group = "init_source")]
         from_postman: Option<PathBuf>,
+        /// Generate starter config from a GraphQL SDL file, introspection JSON, or endpoint URL
+        #[arg(long, value_name = "PATH_OR_URL", group = "init_source")]
+        from_graphql: Option<String>,
+        #[command(flatten)]
+        network: Box<InitNetworkArgs>,
         /// Output file path (prints to stdout when omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -191,8 +197,19 @@ fn main() -> ExitCode {
             from_har,
             from_openapi,
             from_postman,
+            from_graphql,
+            network,
             output,
         } => match (from_har, from_openapi, from_postman) {
+            _ if from_graphql.is_some() => commands::init_graphql::run_init_from_graphql(
+                from_graphql.as_deref().unwrap_or_default(),
+                &network,
+                output.as_deref(),
+            ),
+            _ if network.is_set() => {
+                eprintln!("error: network flags are only valid with --from-graphql");
+                ExitCode::from(3)
+            }
             (Some(har_path), _, _) => {
                 commands::init_har::run_init_from_har(&har_path, output.as_deref())
             }

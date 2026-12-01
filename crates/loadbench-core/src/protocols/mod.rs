@@ -300,6 +300,78 @@ impl ProtocolConnector {
         Ok((pinned_addr, stripped.to_owned(), resolved.duration, permit))
     }
 
+    /// POST a JSON body over an SSRF-pinned connection, without following redirects.
+    ///
+    /// The response body is limited to `max_bytes` and the exchange to `timeouts.request`.
+    #[cfg(feature = "protocols")]
+    pub async fn post_json(
+        &self,
+        uri: &Uri,
+        mut headers: HeaderMap,
+        body: &serde_json::Value,
+        max_bytes: usize,
+    ) -> Result<(http::StatusCode, bytes::Bytes), ProtocolError> {
+        use http::header::{ACCEPT, CONTENT_TYPE, HOST};
+        use http_body_util::{BodyExt as _, Full, Limited};
+        use hyper::client::conn::{http1, http2};
+
+        use crate::transport::pool::{TokioExecutor, TokioIo};
+
+        let http_err = |e: hyper::Error| ProtocolError::Http(e.to_string());
+        let limit = self.timeouts.request;
+        let exchange = async {
+            let dial = self.dial_pinned(uri, ("http", "https"), 0, true).await?;
+            let json = http::HeaderValue::from_static("application/json");
+            headers.insert(CONTENT_TYPE, json.clone());
+            headers.insert(ACCEPT, json);
+            let path = uri
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str);
+            // HTTP/2 carries the authority in the URI, HTTP/1.1 in `Host`.
+            let request_uri = if dial.negotiated_h2 {
+                uri.to_string()
+            } else {
+                if let Some(value) = uri
+                    .authority()
+                    .and_then(|a| http::HeaderValue::from_str(a.as_str()).ok())
+                {
+                    headers.insert(HOST, value);
+                }
+                path.to_string()
+            };
+            let mut request = http::Request::post(request_uri)
+                .body(Full::new(bytes::Bytes::from(body.to_string())))
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            *request.headers_mut() = headers;
+            let response = if dial.negotiated_h2 {
+                let (mut sender, conn) = http2::Builder::new(TokioExecutor)
+                    .handshake(TokioIo::new(dial.stream))
+                    .await
+                    .map_err(http_err)?;
+                tokio::spawn(conn);
+                sender.send_request(request).await.map_err(http_err)?
+            } else {
+                let (mut sender, conn) = http1::handshake(TokioIo::new(dial.stream))
+                    .await
+                    .map_err(http_err)?;
+                tokio::spawn(conn);
+                sender.send_request(request).await.map_err(http_err)?
+            };
+            let status = response.status();
+            let collected = Limited::new(response.into_body(), max_bytes)
+                .collect()
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            Ok((status, collected.to_bytes()))
+        };
+        tokio::time::timeout(limit, exchange)
+            .await
+            .map_err(|_| ProtocolError::Timeout {
+                phase: TimeoutPhase::Request,
+                elapsed: limit,
+            })?
+    }
+
     /// Acquire a `max_in_flight` permit if configured on the policy.
     pub fn acquire_in_flight_permit(&self) -> Result<Option<OwnedSemaphorePermit>, ProtocolError> {
         match &self.max_in_flight {

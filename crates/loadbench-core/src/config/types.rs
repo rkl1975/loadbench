@@ -846,6 +846,9 @@ pub struct CheckConfig {
     pub min_messages: Option<usize>,
     #[serde(default)]
     pub max_messages: Option<usize>,
+    /// Fail when a GraphQL response carries application errors.
+    #[serde(default)]
+    pub graphql_no_errors: Option<bool>,
     #[serde(default)]
     pub jsonpath: Option<String>,
     #[serde(default)]

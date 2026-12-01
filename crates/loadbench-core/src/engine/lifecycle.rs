@@ -17,7 +17,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::checks::{
-    CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_message_bounds,
+    CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_graphql_no_errors,
+    evaluate_message_bounds,
 };
 use crate::config::{
     AuthConfig, CheckConfig, ConfigError, ExtractSource, GrpcMode, SpecKind, StepConfig,
@@ -104,6 +105,7 @@ pub struct CompiledCheck {
     pub max_events: Option<usize>,
     pub min_messages: Option<usize>,
     pub max_messages: Option<usize>,
+    pub graphql_no_errors: bool,
     pub jsonpath: Option<CompiledJsonPathCheck>,
 }
 
@@ -877,6 +879,7 @@ fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledChe
         max_events: check.max_events,
         min_messages: check.min_messages,
         max_messages: check.max_messages,
+        graphql_no_errors: check.graphql_no_errors == Some(true),
         jsonpath,
     })
 }
@@ -994,6 +997,9 @@ fn evaluate_compiled_checks_full(
             {
                 return Err(CheckFailure::TooManyEvents { max, actual });
             }
+        }
+        if chk.graphql_no_errors {
+            evaluate_graphql_no_errors(json_body)?;
         }
         if let Some(jp) = &chk.jsonpath {
             let body = json_body.ok_or_else(|| CheckFailure::MissingJsonBody {

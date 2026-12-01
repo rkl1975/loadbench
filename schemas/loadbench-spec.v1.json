@@ -417,6 +417,7 @@
               "max_events": { "$ref": "#/$defs/intOrEnv" },
               "min_messages": { "$ref": "#/$defs/intOrEnv" },
               "max_messages": { "$ref": "#/$defs/intOrEnv" },
+              "graphql_no_errors": { "$ref": "#/$defs/boolOrEnv" },
               "jsonpath": { "type": "string", "minLength": 1 },
               "min_len": { "type": "integer", "minimum": 0 },
               "max_len": { "type": "integer", "minimum": 0 },

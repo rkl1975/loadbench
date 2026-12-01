@@ -361,6 +361,7 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
             ["grpc", "calls_per_connection" | "max_messages"] => {
                 return ScalarCoercionKind::Integer;
             }
+            ["checks", _, "graphql_no_errors"] => return ScalarCoercionKind::Boolean,
             ["grpc", "send_interval"] => return ScalarCoercionKind::Duration,
             ["ws", "frames"] => return ScalarCoercionKind::Integer,
             ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,

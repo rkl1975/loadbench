@@ -14,13 +14,13 @@ Every milestone preserves `loadbench`'s core invariants:
 
 ```mermaid
 flowchart LR
-    V04["v0.1.0–v0.4.0 Baseline\n(ADR-0001..0010)"]
-    M5["M5 (v0.5.0)\nMixed Journeys, gRPC Streaming,\nGraphQL & Importers\n(ADR-0011)"]
-    M6["M6 (v0.6.0)\nAI / LLM & Agentic\nBenchmarking\n(ADR-0012)"]
-    M7["M7 (v0.7.0)\nfind-limit, compare &\nTraffic Replay\n(ADR-0013)"]
-    M8["M8 (v0.8.0)\nLive Control Plane,\nK8s Operator & TUI\n(ADR-0014)"]
-    M9["M9 (v0.9.0)\nEnterprise Auth, Sharded\nFeeders & wasmi Hooks\n(ADR-0015)"]
-    M10["M10 (v1.0.0 GA)\nSchema Freeze, Fuzzing,\nSLSA L3 & loadbench.dev\n(ADR-0016)"]
+    V04["v0.1.0–v0.4.0 Baseline (ADR-0001..0010)"]
+    M5["M5 (v0.5.0): Mixed Journeys, gRPC Streaming, GraphQL & Importers (ADR-0011)"]
+    M6["M6 (v0.6.0): AI / LLM & Agentic Benchmarking (ADR-0012)"]
+    M7["M7 (v0.7.0): find-limit, compare & Traffic Replay (ADR-0013)"]
+    M8["M8 (v0.8.0): Live Control Plane, K8s Operator & TUI (ADR-0014)"]
+    M9["M9 (v0.9.0): Enterprise Auth, Sharded Feeders & wasmi Hooks (ADR-0015)"]
+    M10["M10 (v1.0.0 GA): Schema Freeze, Fuzzing, SLSA L3 & loadbench.dev (ADR-0016)"]
 
     V04 --> M5
     V04 --> M7
@@ -52,7 +52,7 @@ flowchart LR
 ## Milestone Summaries
 
 ### M5 (`v0.5.0`): Mixed-Protocol Journeys, Full gRPC Streaming & Importers
-- **Mixed-Protocol Journeys (`kind: "mixed"`):** Allows a single scenario to chain HTTP, HTTP/3, gRPC, WebSocket, and SSE steps while propagating extracted variables (`extract:` + `${var}`/`{{var}}`) across protocol boundaries via `IterationContext`. `ScenarioRunner` lazily initializes only the protocol runtimes referenced by `CompiledStepKind`, and `loadbench-cluster` enforces `CompiledFeatures` parity for every protocol in the spec.
+- **Mixed-Protocol Journeys (`kind: "mixed"`):** Allows a single scenario to chain HTTP, HTTP/3, gRPC, WebSocket, and SSE steps while propagating extracted variables (`extract:` + `{{var}}` via `TemplateContext`, distinct from `${ENV_VAR}` startup env substitution) across protocol boundaries via `IterationContext`. `ScenarioRunner` lazily initializes only the protocol runtimes referenced by `CompiledStepKind`, and `loadbench-cluster` enforces `CompiledFeatures` parity for every protocol in the spec.
 - **Full gRPC Streaming:** Wires `DynamicGrpcClient::server_streaming`, `client_streaming`, and `bidi_streaming` (already implemented in `crates/loadbench-core/src/protocols/grpc.rs`) into `GrpcStepConfig` and `ScenarioRunner`, adding `:ttfm` / `:inter_msg` metrics and `min_messages` / `max_messages` checks.
 - **GraphQL & Importers:** Exposes `loadbench init --from-graphql` (SSRF-pinned introspection or SDL file), `--from-proto`, `--from-insomnia`, and `--from-bruno`, plus `graphql-transport-ws` and GraphQL-over-SSE subscription helpers and `graphql_no_errors` checks.
 
@@ -68,15 +68,15 @@ flowchart LR
 
 ### M8 (`v0.8.0`): Live Control Plane, Kubernetes Operator & Interactive TUI
 - **Live Control Plane:** Adds `ObserveCluster` streaming and `Pause`/`Resume` RPCs to `ClusterService`, `loadbench coordinator --ui-bind` for embedded `axum` dashboard serving, and `loadbench ui --attach` over mandatory mTLS (`--ca-pin`).
-- **Kubernetes Operator (`loadbench-operator`):** Pure-Rust `kube-rs` (`rustls-tls`) controller reconciling `LoadTest` and `LoadTestCluster` CRDs (`loadbench.dev/v1alpha1`) with ephemeral per-run mTLS secrets, immutable `OperatorPolicy` `ConfigMap`s, `Lease` leader election, and least-privilege namespaced RBAC.
+- **Kubernetes Operator (`loadbench-operator`):** Standalone pure-Rust `kube-rs` (`rustls-tls` + `ring` + `derive`, `k8s-openapi` `v1_32` + `schemars`) controller reconciling `LoadTest` and `LoadTestCluster` CRDs (`loadbench.dev/v1alpha1`) with ephemeral per-run mTLS secrets, immutable `OperatorPolicy` `ConfigMap`s, `Lease` leader election, and least-privilege namespaced RBAC.
 - **Interactive TUI & Dashboard:** Upgrades `ratatui` TUI with `+`/`-` rate scaling (clamped to `OperatorPolicy.max_rps`), `p` pause/resume, `1`–`4`/`Tab` view switching, and `x` two-keystroke abort, alongside matching Web UI tables and controls.
 
 ### M9 (`v0.9.0`): Enterprise Auth, Distributed Feeder Sharding & Sandboxed WASM Hooks
-- **Enterprise Auth & RBAC:** Adds OAuth2 `client_credentials`, `ring`-signed JWT assertions (`RS256`/`ES256`/`EdDSA`), pure-Rust AWS SigV4, and dynamic `rustls` mTLS client cert rotation for targets, plus OIDC/JWKS (`TransportPool` + `ssrf_policy_for_telemetry`) and `viewer`/`operator`/`admin` RBAC for `ui` and `ClusterService`.
-- **Distributed `.idx` Range Sharding:** Adds SigV4/GCP/Azure signing to `HttpRangeStore` and `FeederShardPlan` / remote `LeaseRangeBatch` resolution so workers read disjoint byte/row ranges directly via HTTP `Range` GETs, eliminating the `50 MB` coordinator gRPC feeder relay bottleneck.
+- **Enterprise Auth & RBAC:** Adds OAuth2 `client_credentials`, `ring`-signed JWT assertions (`RS256`/`ES256`/`EdDSA`), pure-Rust AWS SigV4, and dynamic `rustls` mTLS client cert rotation for targets, plus OIDC/JWKS (`TransportPool` + `ssrf_policy_for_idp`) and `viewer`/`operator`/`admin` RBAC for `ui` and `ClusterService`.
+- **Distributed `.idx` Range Sharding:** Adds SigV4/GCP/Azure signing to `HttpRangeStore` and `FeederShardPlan` / remote `LeaseUniqueBatch` resolution so workers read disjoint byte/row ranges directly via HTTP `Range` GETs, eliminating the `50 MB` coordinator gRPC feeder relay bottleneck.
 - **Sandboxed WASM Hooks (`--features wasm-hooks`):** Adopts pure-Rust `wasmi` (interpreter + deterministic fuel metering, `16 MiB` linear memory cap, zero WASI FS/net/clock, zero `PROT_EXEC` JIT) instead of `wasmtime`, preserving `ADR-0008` and static `musl` compliance.
 
 ### M10 (`v1.0.0`): GA Schema Freeze, Continuous Fuzzing, SLSA L3 & `loadbench.dev`
-- **GA Contract Freeze:** Locks `schemas/loadbench-spec.v1.json`, `RunReport` `SCHEMA_VERSION`, and CLI exit codes (`0`/`1`/`2`/`3`/`130`), and adds `loadbench validate --strict`.
-- **Continuous Fuzzing & Property Testing:** Runs deterministic `proptest` invariants on every PR in `ci.yml` and nightly `cargo-fuzz` targets (`fuzz/Cargo.toml` isolated from release binaries) covering YAML/env, SSRF IP canonicalization, `.idx`/CSV, cluster protobuf/`HdrHistogram`, and `wasmi` hooks.
-- **SLSA L3, Cosign & `loadbench.dev`:** Adds Sigstore Cosign keyless OIDC signing, `actions/attest-build-provenance` SLSA L3 attestations, CycloneDX/SPDX SBOMs in `release.yml`, `install.sh` signature verification, and launches `https://loadbench.dev`.
+- **GA Contract Freeze:** Locks `schemas/loadbench-spec.v1.json`, `RunReport` `SCHEMA_VERSION`, and CLI exit codes (`0`/`1`/`2`/`3`/`4`/`130`, with `compare` regression exiting `1` matching `diff` and `SIGINT` exiting `130`), and adds `loadbench validate --strict` (exiting `3` on warnings).
+- **Continuous Fuzzing & Property Testing:** Runs deterministic `proptest` invariants on every PR in `ci.yml` and nightly `cargo-fuzz` targets (`fuzz/Cargo.toml` excluded from root workspace) covering YAML/env, SSRF IP canonicalization, `.idx`/CSV, cluster protobuf/`HdrHistogram`, `wasmi` hooks, and `McpSandbox` path canonicalization.
+- **SLSA L3, Cosign & `loadbench.dev`:** Generates build-time CycloneDX/SPDX SBOMs and `actions/attest-build-provenance` SLSA L3 attestations in `stage.yml`, promotes with Sigstore Cosign keyless OIDC signing in `release.yml`, adds `install.sh` signature verification + `SECURITY.md`, and launches `https://loadbench.dev`.

@@ -3,8 +3,9 @@
 - **Status:** `Proposed`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
+- **Extends:** `ADR-0001`, `ADR-0003` (`ProtocolConnector` / `TransportPool`), `ADR-0004` (`EffectivePolicy` / `Redactor`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`loadbench-cluster`), `ADR-0008` (`grpc` / `ws` / `sse`), `ADR-0010` (`SpecKind` / `CompiledFeatures`)
 - **Related Issues / PRs:** Milestone `#5` (M5 / `v0.5.0`), Epics `#99`, `#103`, `#107`
-- **Affected Subsystems:** `loadbench-core` (`config`, `engine`, `protocols`, `importers`, `metrics`, `safety`), `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`, `schemas/loadbench-spec.v1.json`
+- **Affected Subsystems:** `loadbench-core` (`config/{mod,env,types,lifecycle}.rs`, `engine/{runner,lifecycle}.rs`, `protocols/grpc.rs`, `importers`, `metrics/mod.rs`, `safety/taint.rs`), `loadbench-cli` (`main.rs`, `commands/cluster.rs`), `loadbench-mcp` (`sandbox.rs`), `loadbench-cluster` (`data_sync.rs`, `grpc.rs`), `schemas/loadbench-spec.v1.json`
 
 ---
 
@@ -20,12 +21,12 @@ All extensions must preserve 100% backwards compatibility with existing `version
 ## 2. Decision Drivers
 
 - **Driver 1 (Backwards Compatibility & Lazy Runtime Init):** Existing `kind: "http" | "grpc" | "ws" | "sse" | "http3"` specs must remain unchanged, and `kind: "mixed"` must lazily initialize only the protocol runtimes actually referenced by `CompiledStepKind` in the scenario.
-- **Driver 2 (Single Security & Redaction Boundary):** Per-step `target` overrides in `kind: "mixed"` and `loadbench init --from-graphql` introspection queries must route through `ProtocolConnector` + `EffectivePolicy` (`SsrfPolicy` + `safety.allow_hosts`), `Redactor` must scrub `graphql-transport-ws` `connection_init` auth payloads and gRPC `authorization` metadata, and `McpSandbox` must jail `from_proto`/`graphql_schema` paths via `cap-std`.
-- **Driver 3 (Bounded Cardinality & Zero-C-Lib Portability):** `metrics/mod.rs` must compute per-step `protocol_series_multiplier` across heterogeneous steps, streaming gRPC/WS steps must enforce `max_messages` / `timeouts.request` caps, and all new parsers/importers must be pure Rust.
+- **Driver 2 (Single Security & Redaction Boundary):** Per-step `target` overrides in `kind: "mixed"` and `loadbench init --from-graphql <PATH_OR_URL>` introspection queries (`Commands::Init` adding `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--tls-ca`, `--header`, `--policy`) must route through `ProtocolConnector` + `EffectivePolicy` (`SsrfPolicy` + `safety.allow_hosts`), `Redactor` (`safety/taint.rs`) must scrub `graphql-transport-ws` `connection_init` auth payloads (`is_sensitive_header_name(k) || is_sensitive_field_name(k)`) and gRPC `authorization` metadata, and `McpSandbox` must jail `proto_files` (already in `JAILED_PATH_KEYS`) and `SpecKind::Mixed` gRPC descriptors via `cap-std` whenever `spec.kind == SpecKind::Grpc || (spec.kind == SpecKind::Mixed && spec_has_grpc_steps(spec))`.
+- **Driver 3 (Bounded Cardinality & Zero-C-Lib Portability):** `metrics/mod.rs` must compute per-step `protocol_series_multiplier` (`3x` for streaming gRPC: `<step>`, `<step>:ttfm`, `<step>:inter_msg`) across heterogeneous steps, `DynamicGrpcStream` must retain `_in_flight_permit: Option<OwnedSemaphorePermit>` + `last_message_at` (`:inter_msg`), enforce `timeouts.request` over stream drain, and return non-OK `tonic::Status`/trailers via `*_json_outcome` helpers, and all new parsers/importers must be pure Rust.
 
 ## 3. Considered Options
 
-1. **Option 1 (Chosen):** Add `SpecKind::Mixed` (`kind: "mixed"`) with per-step protocol dispatch (`CompiledStepKind`), lazy protocol runtime initialization, shared `IterationContext` variable propagation, and `loadbench-cluster` `CompiledFeatures` parity across all referenced protocols; wire `DynamicGrpcClient::{server,client,bidi}_streaming` with `:ttfm`/`:inter_msg` metrics and `min_messages`/`max_messages` checks; expose `--from-graphql`, `--from-proto`, `--from-insomnia`, `--from-bruno`, `graphql-transport-ws`, and `graphql_no_errors`.
+1. **Option 1 (Chosen):** Add `SpecKind::Mixed` (`kind: "mixed"`) with `StepConfig::{target, protocol}` (`http | http3`), `extract:` (`jsonpath`, `header`, `grpc_metadata`), `{{var}}` `TemplateContext` propagation (`IterationContext`), `GrpcClientPool` keyed by `(slot_id, target_uri)`, lazy protocol runtime initialization, `schemas/loadbench-spec.v1.json` + `config/env.rs` wiring, and `loadbench-cluster` (`data_sync.rs`, `grpc.rs`, `commands/cluster.rs`) `CompiledFeatures` + `ProtoBundle` + `--connections` parity across all referenced protocols; wire `DynamicGrpcClient::{server,client,bidi}_streaming` with `_in_flight_permit`, `*_json_outcome`, `:ttfm`/`:inter_msg` metrics, and `min_messages`/`max_messages` checks; expose `--from-graphql <PATH_OR_URL>`, `--from-proto`, `--from-insomnia`, `--from-bruno`, `graphql-transport-ws`, and `graphql_no_errors`.
 2. **Option 2:** Keep `SpecKind` strictly single-protocol and require users to compose multi-protocol journeys via external shell scripts or `RhaiHook` FFI calls.
 3. **Option 3:** Rewrite gRPC streaming on a separate client crate or adopt C-backed GraphQL/proto parsers (`libgraphqlparser`, `protobuf-c`).
 
@@ -43,7 +44,7 @@ All extensions must preserve 100% backwards compatibility with existing `version
   - `ScenarioCompiler` and `loadbench-cluster::prepare_worker_spec` must inspect all steps in `kind: "mixed"` to determine required `CompiledFeatures` and `ProtoBundle` forwarding.
   - Pre-flight cardinality estimation must sum per-step `protocol_series_multiplier` instead of multiplying by a single `SpecKind` constant.
 - **Security & FinOps Impact:**
-  - **Tenant Isolation / Auth Impact:** Per-step `target` overrides in `kind: "mixed"` and `--from-graphql` introspection POSTs are validated against `EffectivePolicy` (`SsrfPolicy` + `safety.allow_hosts`). `Redactor` scrubs `connection_init` auth payloads and gRPC `authorization` metadata. `McpSandbox` jails `from_proto`, `proto_files`, and `graphql_schema` paths via `cap-std` `WorkspaceJail` and continues blocking `hooks` unless `allow_rhai: true`.
+  - **Tenant Isolation / Auth Impact:** Per-step `target` overrides in `kind: "mixed"` and `--from-graphql <PATH_OR_URL>` introspection POSTs are validated against `EffectivePolicy` (`SsrfPolicy` + `safety.allow_hosts`). `Redactor` scrubs `connection_init` auth payloads (`is_sensitive_header_name(k) || is_sensitive_field_name(k)`) and gRPC `authorization` metadata. `McpSandbox` jails `proto_files` and `SpecKind::Mixed` gRPC descriptors via `cap-std` `WorkspaceJail` (removing phantom `from_proto`/`graphql_schema` keys unless an MCP `init` tool is added) and continues blocking `hooks` unless `allow_rhai: true`.
   - **Monthly Cloud / AI Cost Impact:** `$0`; `max_messages` and `timeouts.request` caps bound memory and socket lifetimes on streaming gRPC/WS steps, while lazy runtime initialization avoids allocating unused QUIC/gRPC pools.
 
 ## 5. Pros and Cons of the Options

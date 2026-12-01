@@ -3,8 +3,9 @@
 - **Status:** `Proposed`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
+- **Extends:** `ADR-0002`, `ADR-0003`, `ADR-0004` (`OperatorPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`Coordinator`), `ADR-0008`, `ADR-0009` (`RunHistoryStore`)
 - **Related Issues / PRs:** Milestone `#7` (M7 / `v0.7.0`), Epics `#122`, `#126`, `#130`
-- **Affected Subsystems:** `loadbench-core` (`engine`, `safety`), `loadbench-report` (`diff.rs`, `store.rs`, `stats.rs`), `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`
+- **Affected Subsystems:** `loadbench-core` (`config/{env,types}.rs`, `engine/{pacer,runner}.rs`, `safety/policy.rs`), `loadbench-report` (`diff.rs`, `json.rs`, `store.rs`, `stats.rs`), `loadbench-cli` (`commands/{mod,run}.rs`), `loadbench-mcp` (`sandbox.rs`, `tools.rs`), `loadbench-cluster` (`proto/cluster.proto`, `grpc.rs`), `schemas/loadbench-spec.v1.json`
 
 ---
 
@@ -19,9 +20,9 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 
 ## 2. Decision Drivers
 
-- **Driver 1 (FinOps / Probe Budget Safety):** `find-limit` must never exceed `EffectivePolicy.max_rps` (`OperatorPolicy.max_rps`) and must bound total probe count (`--max-probes`) and duration (`--max-total-duration`) to avoid runaway cloud autoscaling charges.
-- **Driver 2 (Security / Mutation & Auth Stripping):** `replay` must strip `Cookie`, `Authorization`, and `Set-Cookie` headers by default unless `--preserve-auth` is passed, block non-idempotent methods (`POST`/`PUT`/`PATCH`/`DELETE`) unless `--allow-mutations` is explicitly set, route all URLs through `SsrfPolicy`, and jail log paths in `McpSandbox`.
-- **Driver 3 (Statistical Rigor & Zero-C-Lib Portability):** Multi-metric gating must control false positives via MAD outlier trimming, Welch's t-test / Mann-Whitney U, and Holm-Bonferroni correction using pure-Rust math (`stats.rs` or `statrs`), and traffic replay must use streaming `serde_json`/`BufReader` (zero `libpcap`).
+- **Driver 1 (FinOps / Probe Budget Safety):** `find-limit` must never exceed `EffectivePolicy.max_rps` (`OperatorPolicy.max_rps`) and must bound total probe count (`--max-probes`) and duration (`--max-total-duration`, enforced via `OperatorPolicy.max_duration`) to avoid runaway cloud autoscaling charges.
+- **Driver 2 (Security / Mutation & Auth Stripping):** `replay` must strip `Cookie`, `Authorization`, and `Set-Cookie` headers by default unless `--preserve-auth` is passed, block non-idempotent methods (`POST`/`PUT`/`PATCH`/`DELETE`) unless `--allow-mutations` is explicitly set, route all URLs through `SsrfPolicy`, and enforce `McpSandbox` (`WorkspaceJail` path jailing + `SpecKind::Replay` YAML and `OperatorPolicy` caps; `find_limit` / `replay` MCP tools or YAML-scoped enforcement).
+- **Driver 3 (Statistical Rigor & Zero-C-Lib Portability):** Multi-metric gating must control false positives via MAD outlier trimming, Welch's t-test / Mann-Whitney U, and Holm-Bonferroni correction using in-crate pure-Rust math (`loadbench-report/src/stats.rs`, avoiding `statrs`/`nalgebra` bloat), and traffic replay must use streaming `serde_json`/`BufReader` (zero `libpcap`).
 
 ## 3. Considered Options
 
@@ -36,9 +37,9 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 ### Consequences
 
 - **Positive:**
-  - `find-limit` automatically identifies **Max Sustainable RPS** and **Knee-of-Curve** (max curvature of `(rate, p99)`) and persists a `CapacityReport` in `RunHistoryStore`.
-  - `loadbench compare` eliminates flaky CI gates by returning exit `0` with an `inconclusive` warning when sample size/power is insufficient, and exit `2` only on statistically significant regressions after Holm-Bonferroni adjustment.
-  - `loadbench replay` preserves relative inter-arrival deltas (`t_i - t_0` scaled by `--speed`) safely without `libpcap` or root/raw-socket privileges.
+  - `find-limit` automatically identifies **Max Sustainable RPS** and **Knee-of-Curve** (max curvature of `(rate, p99)`) using `GeneratorHealth` (`dropped_iterations`, `dispatch_lag_p99_ms`) and persists `capacity: Option<CapacityReport>` embedded in `RunReport` (or under `capacity/` so `RunHistoryStore::sync_dir` remains compatible). Cluster `find-limit` either adds `MetricsDeltaMsg` health fields or scopes distributed `find-limit` after M8 `ObserveCluster`.
+  - `loadbench compare` eliminates flaky CI gates by returning exit `0` with an `inconclusive` warning when sample size/power is insufficient, and exit `1` (`ThresholdFail`, matching `loadbench diff` and avoiding collision with `AbortOn = 2`) on statistically significant regressions after Holm-Bonferroni adjustment, reading `--tag`/`--runs-dir` runs persisted by `loadbench run`.
+  - `loadbench replay` (`SpecKind::Replay` / `kind: "replay"` in `config/types.rs` and `schemas/loadbench-spec.v1.json`) preserves relative inter-arrival deltas (`t_i - t_0` scaled by `--speed`) safely without `libpcap` or root/raw-socket privileges.
 - **Negative / Trade-offs:**
   - Multi-run `--repeat N` and multi-probe `find-limit` runs take longer wall-clock time than single runs (mitigated by `--cooldown`, `--max-probes`, and `--max-total-duration`).
 - **Security & FinOps Impact:**
@@ -48,7 +49,7 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 ## 5. Pros and Cons of the Options
 
 ### Option 1: Integrated `find-limit`, `loadbench-report` `compare`, and Streaming `replay`
-- **Good, because** it extends `loadbench-report` (`diff.rs` + `store.rs`) directly, uses pure-Rust statistical primitives (~200 LOC or `statrs`), and enforces `OperatorPolicy` across every probe and replayed request.
+- **Good, because** it extends `loadbench-report` (`diff.rs` + `store.rs`) directly, uses in-crate pure-Rust statistical primitives in `loadbench-report/src/stats.rs` (~200 LOC, zero `statrs`/`nalgebra` bloat), and enforces `OperatorPolicy` across every probe and replayed request.
 - **Bad, because** `find-limit` probe orchestration adds state-machine complexity around `ScenarioRunner` and `Coordinator`.
 
 ### Option 2: Separate Binary + `libpcap` Replay

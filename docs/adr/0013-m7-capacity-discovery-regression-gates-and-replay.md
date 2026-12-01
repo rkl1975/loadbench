@@ -5,7 +5,7 @@
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0002`, `ADR-0003`, `ADR-0004` (`OperatorPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`Coordinator`), `ADR-0008`, `ADR-0009` (`RunHistoryStore`)
 - **Related Issues / PRs:** Milestone `#7` (M7 / `v0.7.0`), Epics `#122`, `#126`, `#130`
-- **Affected Subsystems:** `loadbench-core` (`config/{env,types}.rs`, `engine/{pacer,runner}.rs`, `safety/policy.rs`), `loadbench-report` (`diff.rs`, `json.rs`, `store.rs`, `stats.rs`), `loadbench-cli` (`commands/{mod,run}.rs`), `loadbench-mcp` (`sandbox.rs`, `tools.rs`), `loadbench-cluster` (`proto/cluster.proto`, `grpc.rs`), `schemas/loadbench-spec.v1.json`
+- **Affected Subsystems:** `loadbench-core` (`config/{env,types}.rs`, `engine/{pacer,runner}.rs`, `metrics/mod.rs`, `safety/policy.rs`), `loadbench-report` (`diff.rs`, `json.rs`, `store.rs`, `stats.rs`), `loadbench-cli` (`commands/{mod,run,mcp}.rs`), `loadbench-mcp` (`sandbox.rs`, `tools.rs`), `schemas/loadbench-spec.v1.json`
 
 ---
 
@@ -20,13 +20,13 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 
 ## 2. Decision Drivers
 
-- **Driver 1 (FinOps / Probe Budget Safety):** `find-limit` must never exceed `EffectivePolicy.max_rps` (`OperatorPolicy.max_rps`) and must bound total probe count (`--max-probes`) and duration (`--max-total-duration`, enforced via `OperatorPolicy.max_duration`) to avoid runaway cloud autoscaling charges.
-- **Driver 2 (Security / Mutation & Auth Stripping):** `replay` must strip `Cookie`, `Authorization`, and `Set-Cookie` headers by default unless `--preserve-auth` is passed, block non-idempotent methods (`POST`/`PUT`/`PATCH`/`DELETE`) unless `--allow-mutations` is explicitly set, route all URLs through `SsrfPolicy`, and enforce `McpSandbox` (`WorkspaceJail` path jailing + `SpecKind::Replay` YAML and `OperatorPolicy` caps; `find_limit` / `replay` MCP tools or YAML-scoped enforcement).
+- **Driver 1 (FinOps / Probe Budget Safety):** `find-limit` must never exceed `EffectivePolicy.max_rps` (`OperatorPolicy.max_rps`) and must bound total probe count (`--max-probes`) and duration (`--max-total-duration`, enforced via `OperatorPolicy.max_duration` and exposed on `McpArgs --max-duration` / `OperatorCliOverrides`) to avoid runaway cloud autoscaling charges.
+- **Driver 2 (Security / Mutation & Auth Stripping):** `replay` must strip `Cookie`, `Authorization`, and `Set-Cookie` headers by default unless `--preserve-auth` is passed, block non-idempotent methods (`POST`/`PUT`/`PATCH`/`DELETE`) unless `--allow-mutations` is explicitly set, rebase HAR/OTLP absolute URLs onto `--target <BASE_URL>` by default (opt-in `--replay-recorded-hosts` + `allow_hosts`), route all URLs through `SsrfPolicy`, reject `kind: "replay"` on `coordinator --spec` in M7 (exit `3`), and enforce `McpSandbox` (`WorkspaceJail` path jailing + `SpecKind::Replay` YAML and `OperatorPolicy` caps + explicit `find_limit` and `replay` tools in `loadbench-mcp/src/tools.rs`).
 - **Driver 3 (Statistical Rigor & Zero-C-Lib Portability):** Multi-metric gating must control false positives via MAD outlier trimming, Welch's t-test / Mann-Whitney U, and Holm-Bonferroni correction using in-crate pure-Rust math (`loadbench-report/src/stats.rs`, avoiding `statrs`/`nalgebra` bloat), and traffic replay must use streaming `serde_json`/`BufReader` (zero `libpcap`).
 
 ## 3. Considered Options
 
-1. **Option 1 (Chosen):** Add `loadbench find-limit` (AIMD + binary-search outer controller over `ScenarioRunner`/`Coordinator` respecting `thresholds` and `GeneratorHealth`), extend `loadbench-report` (`diff.rs`/`store.rs`/`stats.rs`) with `loadbench run --repeat N` and `loadbench compare` (MAD + Welch's t-test + Mann-Whitney U + Holm-Bonferroni), and add `loadbench replay` (streaming HAR/NDJSON/OTLP JSON with `--speed`, `--allow-mutations`, and header stripping).
+1. **Option 1 (Chosen):** Add `loadbench find-limit` (AIMD + binary-search outer controller scoped to local `ScenarioRunner` in M7—deferring cluster `find-limit` post-M8—respecting `thresholds` and `GeneratorHealth`), extend `loadbench-report` (`diff.rs`/`store.rs`/`stats.rs`) with `loadbench run --repeat N` and `loadbench compare` (MAD + Welch's t-test + Mann-Whitney U + Holm-Bonferroni), and add `loadbench replay` (local-only in M7, streaming HAR/NDJSON/OTLP JSON with `--target <BASE_URL>` rebasing, `--speed`, `--allow-mutations`, and header stripping).
 2. **Option 2:** Build a separate `loadbench-compare` binary and use `libpcap` (`pcap` crate) for raw packet capture replay.
 3. **Option 3:** Keep only single-pair `loadbench diff` and require users to script `find-limit` loops externally.
 
@@ -37,9 +37,9 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 ### Consequences
 
 - **Positive:**
-  - `find-limit` automatically identifies **Max Sustainable RPS** and **Knee-of-Curve** (max curvature of `(rate, p99)`) using `GeneratorHealth` (`dropped_iterations`, `dispatch_lag_p99_ms`) and persists `capacity: Option<CapacityReport>` embedded in `RunReport` (or under `capacity/` so `RunHistoryStore::sync_dir` remains compatible). Cluster `find-limit` either adds `MetricsDeltaMsg` health fields or scopes distributed `find-limit` after M8 `ObserveCluster`.
+  - `find-limit` automatically identifies **Max Sustainable RPS** and **Knee-of-Curve** (max curvature of `(rate, p99)` within a `±15%` convergence band) using `GeneratorHealth` (`dropped_iterations`, `dispatch_lag_p99_ms`, omitting unpopulated `worker_cpu_pct`) and persists `capacity: Option<CapacityReport>` embedded in `RunReport` (with distributed cluster `find-limit` deferred post-M8 `#135` + `#176`).
   - `loadbench compare` eliminates flaky CI gates by returning exit `0` with an `inconclusive` warning when sample size/power is insufficient, and exit `1` (`ThresholdFail`, matching `loadbench diff` and avoiding collision with `AbortOn = 2`) on statistically significant regressions after Holm-Bonferroni adjustment, reading `--tag`/`--runs-dir` runs persisted by `loadbench run`.
-  - `loadbench replay` (`SpecKind::Replay` / `kind: "replay"` in `config/types.rs` and `schemas/loadbench-spec.v1.json`) preserves relative inter-arrival deltas (`t_i - t_0` scaled by `--speed`) safely without `libpcap` or root/raw-socket privileges.
+  - `loadbench replay` (`SpecKind::Replay` / `kind: "replay"` in `config/types.rs`, `metrics/mod.rs`, and `schemas/loadbench-spec.v1.json`) preserves relative inter-arrival deltas (`t_i - t_0` scaled by `--speed`, e.g. `[0.4×, 0.75×]` pacing tolerance at `--speed 2.0`) safely without `libpcap` or root/raw-socket privileges, rebasing absolute URLs onto `--target <BASE_URL>` by default and rejecting `coordinator --spec` in M7 with exit `3`.
 - **Negative / Trade-offs:**
   - Multi-run `--repeat N` and multi-probe `find-limit` runs take longer wall-clock time than single runs (mitigated by `--cooldown`, `--max-probes`, and `--max-total-duration`).
 - **Security & FinOps Impact:**
@@ -50,7 +50,7 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 
 ### Option 1: Integrated `find-limit`, `loadbench-report` `compare`, and Streaming `replay`
 - **Good, because** it extends `loadbench-report` (`diff.rs` + `store.rs`) directly, uses in-crate pure-Rust statistical primitives in `loadbench-report/src/stats.rs` (~200 LOC, zero `statrs`/`nalgebra` bloat), and enforces `OperatorPolicy` across every probe and replayed request.
-- **Bad, because** `find-limit` probe orchestration adds state-machine complexity around `ScenarioRunner` and `Coordinator`.
+- **Bad, because** `find-limit` probe orchestration adds state-machine complexity around `ScenarioRunner`.
 
 ### Option 2: Separate Binary + `libpcap` Replay
 - **Good, because** `libpcap` handles raw TCP captures.
@@ -64,6 +64,6 @@ All three capabilities must extend `ScenarioRunner` and `loadbench-report` witho
 
 - **Verification:**
   - Unit tests for Welch's t-test, Mann-Whitney U, MAD outlier filtering, and Holm-Bonferroni adjustment against known R/SciPy reference vectors.
-  - E2E tests: `find-limit` against a synthetic `hyper` server with a deterministic `Semaphore(N)` concurrency knee; `replay` verifying `--allow-mutations` blocking, auth header stripping, SSRF blocking, and `--speed` pacing.
+  - E2E tests: `find-limit` against a synthetic `hyper` server with a deterministic `Semaphore(N)` concurrency knee (`±15%` band); `replay` verifying `--target` host rebasing, `coordinator --spec` exit `3` rejection, `--allow-mutations` blocking, auth header stripping, SSRF blocking, and `--speed` pacing (`[0.4×, 0.75×]` at `2.0×`); plus milestone `v0.7.0` version/ADR `Accepted`/docs hygiene in the final M7 story.
 - **Rollback / Migration:**
   - `find-limit`, `compare`, `--repeat`, and `replay` are additive CLI subcommands/flags; existing `loadbench run` and `loadbench diff` workflows remain 100% backwards-compatible.

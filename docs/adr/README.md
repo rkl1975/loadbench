@@ -21,3 +21,4 @@
 | [ADR-0008](./0008-v02-protocols-ssrf-and-rhai-sandbox.md) | Route `v0.2` Extended Protocols and Telemetry Through SSRF-Pinned Connectors and Sandbox `rhai` (`sync` Only) | Accepted |
 | [ADR-0009](./0009-v03-http3-run-history-and-schedule.md) | Adopt Pure-Rust HTTP/3 (`quinn` + `h3`), File-Backed `RunHistoryStore`, and SSRF-Pinned `loadbench schedule` in `v0.3` | Accepted |
 | [ADR-0010](./0010-v04-protocol-telemetry-and-scripting-wiring.md) | Wire Dynamic gRPC, WebSockets, SSE, HTTP/3, Telemetry Sinks, Rhai Hooks, and Cluster Support into `loadbench.yaml` and `ScenarioRunner` (`v0.4`) | Accepted |
+| [ADR-0012](./0012-m6-ai-llm-and-agentic-benchmarking.md) | Add Feature-Gated AI / LLM Streaming Telemetry, Agentic Multi-Turn Loops, and Cost Guardrails (`v0.6.0`) | Proposed |

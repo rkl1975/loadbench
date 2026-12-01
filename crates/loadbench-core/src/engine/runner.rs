@@ -681,39 +681,51 @@ struct CachedGrpcClient {
 #[cfg(feature = "protocols")]
 #[derive(Default)]
 struct GrpcClientPool {
-    clients: RwLock<HashMap<usize, Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>>>>,
+    clients: RwLock<HashMap<(usize, http::Uri), GrpcClientSlot>>,
 }
 
 #[cfg(feature = "protocols")]
+type GrpcClientSlot = Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>>;
+
+#[cfg(feature = "protocols")]
 impl GrpcClientPool {
-    fn slot(&self, vu_id: usize) -> Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>> {
+    /// Channel slot for one `(slot_id, target_uri)` pair; channels never cross targets.
+    fn slot(&self, slot_id: usize, target: &http::Uri) -> GrpcClientSlot {
+        let key = (slot_id, target.clone());
         if let Some(existing) = self
             .clients
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&vu_id)
+            .get(&key)
         {
             return Arc::clone(existing);
         }
         let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
         Arc::clone(
             guard
-                .entry(vu_id)
+                .entry(key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
     }
 
-    async fn invalidate(&self, vu_id: usize) {
-        let slot = self.slot(vu_id);
+    async fn invalidate(&self, slot_id: usize, target: &http::Uri) {
+        let slot = self.slot(slot_id, target);
         let mut guard = slot.lock().await;
         *guard = None;
     }
 }
 
+/// One gRPC base URL dialed by the scenario, with its own descriptors when reflection is used.
+#[cfg(feature = "protocols")]
+struct GrpcTarget {
+    uri: http::Uri,
+    descriptor_pool: tokio::sync::OnceCell<prost_reflect::DescriptorPool>,
+}
+
 #[cfg(feature = "protocols")]
 struct GrpcRuntimeState {
-    target_uri: http::Uri,
-    descriptor_pool: tokio::sync::OnceCell<prost_reflect::DescriptorPool>,
+    /// Keyed by the step's base URL (`CompiledStep::target_base`).
+    targets: BTreeMap<String, GrpcTarget>,
     reflection_enabled: bool,
     max_connections: Option<usize>,
     clients: GrpcClientPool,
@@ -739,24 +751,29 @@ struct CachedWsConnection {
 #[cfg(feature = "protocols")]
 #[derive(Default)]
 struct WsClientPool {
-    slots: RwLock<HashMap<usize, Arc<tokio::sync::Mutex<Option<CachedWsConnection>>>>>,
+    slots: RwLock<HashMap<(usize, String), WsClientSlot>>,
 }
 
 #[cfg(feature = "protocols")]
+type WsClientSlot = Arc<tokio::sync::Mutex<Option<CachedWsConnection>>>;
+
+#[cfg(feature = "protocols")]
 impl WsClientPool {
-    fn slot(&self, slot_id: usize) -> Arc<tokio::sync::Mutex<Option<CachedWsConnection>>> {
+    /// Connection slot for one `(slot_id, target)` pair; sockets never cross targets.
+    fn slot(&self, slot_id: usize, target: &str) -> WsClientSlot {
+        let key = (slot_id, target.to_string());
         if let Some(existing) = self
             .slots
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&slot_id)
+            .get(&key)
         {
             return Arc::clone(existing);
         }
         let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
         Arc::clone(
             guard
-                .entry(slot_id)
+                .entry(key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
     }
@@ -803,6 +820,9 @@ struct RunnerRuntime {
     teardown_pool: Arc<TransportPool>,
     #[cfg(feature = "protocols")]
     protocol_connector: Arc<ProtocolConnector>,
+    /// Dedicated connectors (and TLS session stores) for `kind: mixed` gRPC/WS/SSE base URLs.
+    #[cfg(feature = "protocols")]
+    target_connectors: HashMap<String, Arc<ProtocolConnector>>,
     #[cfg(feature = "http3")]
     h3: Option<Arc<H3Client>>,
     #[cfg(feature = "protocols")]
@@ -847,6 +867,17 @@ struct RunnerRuntime {
     has_hooks: bool,
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
+}
+
+#[cfg(feature = "protocols")]
+impl RunnerRuntime {
+    /// Connector for a step. Mixed specs use one per base URL because `rustls` caches sessions by
+    /// server name only, which would otherwise resume sessions across ports of the same host.
+    fn connector_for(&self, step: &CompiledStep) -> &Arc<ProtocolConnector> {
+        self.target_connectors
+            .get(step.target_base(&self.target_base))
+            .unwrap_or(&self.protocol_connector)
+    }
 }
 
 /// End-to-end scenario runner coordinating `setup`, `auth`, `phases`, `teardown`, and metrics.
@@ -1069,19 +1100,50 @@ impl ScenarioRunner {
         let selector = WeightedSelector::from_scenarios(&compiled_scenarios)?;
 
         #[cfg(any(feature = "protocols", feature = "http3"))]
-        let protocol_connector = {
+        let new_connector = {
             let effective_ssrf = ssrf_policy_from_effective(&effective_policy);
             let connector_ssrf = ssrf_policy.clone().unwrap_or(effective_ssrf);
-            Arc::new(ProtocolConnector::with_ssrf_policy(
-                Arc::clone(&dns),
-                connector_ssrf,
-                transport_config.timeouts,
-                &transport_config.tls,
-            )?)
+            let dns = Arc::clone(&dns);
+            let timeouts = transport_config.timeouts;
+            let tls = transport_config.tls.clone();
+            move || {
+                ProtocolConnector::with_ssrf_policy(
+                    Arc::clone(&dns),
+                    connector_ssrf.clone(),
+                    timeouts,
+                    &tls,
+                )
+                .map(Arc::new)
+            }
+        };
+        #[cfg(any(feature = "protocols", feature = "http3"))]
+        let protocol_connector = new_connector()?;
+        #[cfg(feature = "protocols")]
+        let target_connectors = {
+            let mut connectors = HashMap::new();
+            if spec.kind == SpecKind::Mixed {
+                for step in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                    let compiled = &step.compiled;
+                    if matches!(
+                        compiled.protocol,
+                        SpecKind::Grpc | SpecKind::Ws | SpecKind::Sse
+                    ) {
+                        let key = compiled.target_base(&spec.target);
+                        if !connectors.contains_key(key) {
+                            connectors.insert(key.to_string(), new_connector()?);
+                        }
+                    }
+                }
+            }
+            connectors
         };
 
         #[cfg(feature = "http3")]
-        let h3 = if spec.kind == SpecKind::Http3 {
+        let h3 = if compiled_scenarios
+            .iter()
+            .flat_map(|sc| &sc.steps)
+            .any(|st| st.compiled.protocol == SpecKind::Http3)
+        {
             Some(Arc::new(H3Client::new(Arc::clone(&protocol_connector))?))
         } else {
             None
@@ -1090,23 +1152,13 @@ impl ScenarioRunner {
         let _ = &protocol_connector;
 
         #[cfg(feature = "protocols")]
-        let grpc = if spec.kind == SpecKind::Grpc {
+        let grpc = if crate::config::spec_requires_grpc(&spec) {
             let Some(grpc_cfg) = &spec.grpc else {
                 return Err(RunnerError::Config(ConfigError::SemanticValidation {
                     instance_path: "/grpc".to_string(),
-                    message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
+                    message: "gRPC steps require top-level 'grpc' configuration".to_string(),
                 }));
             };
-            let target_uri: http::Uri = spec.target.parse().map_err(|e| {
-                RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: "/target".to_string(),
-                    message: format!(
-                        "invalid gRPC target URI '{}': {e}",
-                        redactor.scrub_url(&spec.target)
-                    ),
-                })
-            })?;
-
             let local_pool = if let Some(preloaded) = options.grpc_descriptor_pool.take() {
                 Some(preloaded)
             } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
@@ -1126,28 +1178,51 @@ impl ScenarioRunner {
                 None
             };
 
-            let descriptor_pool = if let Some(pool) = local_pool {
-                for sc in &compiled_scenarios {
-                    for st in &sc.steps {
-                        if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
-                            resolve_method_in_pool(&pool, method)?;
-                        }
+            if let Some(pool) = &local_pool {
+                for st in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                    if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
+                        resolve_method_in_pool(pool, method)?;
                     }
                 }
-                tokio::sync::OnceCell::new_with(Some(pool))
-            } else {
-                if !grpc_cfg.reflection {
-                    return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                        instance_path: "/grpc".to_string(),
-                        message: "grpc configuration must specify 'proto_files', 'descriptor_set', or 'reflection: true'".to_string(),
-                    }));
+            } else if !grpc_cfg.reflection {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: "/grpc".to_string(),
+                    message: "grpc configuration must specify 'proto_files', 'descriptor_set', or 'reflection: true'".to_string(),
+                }));
+            }
+
+            let mut targets = BTreeMap::new();
+            for st in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                if st.compiled.protocol != SpecKind::Grpc {
+                    continue;
                 }
-                tokio::sync::OnceCell::new()
-            };
+                let base = st.compiled.target_base(&spec.target);
+                if targets.contains_key(base) {
+                    continue;
+                }
+                let uri: http::Uri = base.parse().map_err(|e| {
+                    RunnerError::Config(ConfigError::SemanticValidation {
+                        instance_path: "/target".to_string(),
+                        message: format!(
+                            "invalid gRPC target URI '{}': {e}",
+                            redactor.scrub_url(base)
+                        ),
+                    })
+                })?;
+                targets.insert(
+                    base.to_string(),
+                    GrpcTarget {
+                        uri,
+                        descriptor_pool: match &local_pool {
+                            Some(pool) => tokio::sync::OnceCell::new_with(Some(pool.clone())),
+                            None => tokio::sync::OnceCell::new(),
+                        },
+                    },
+                );
+            }
 
             Some(GrpcRuntimeState {
-                target_uri,
-                descriptor_pool,
+                targets,
                 reflection_enabled: grpc_cfg.reflection,
                 max_connections: options.max_grpc_connections,
                 clients: GrpcClientPool::default(),
@@ -1157,7 +1232,7 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "protocols")]
-        let ws = if spec.kind == SpecKind::Ws && options.max_ws_connections.is_some() {
+        let ws = if crate::config::spec_requires_ws(&spec) && options.max_ws_connections.is_some() {
             Some(WsRuntimeState {
                 max_connections: options.max_ws_connections,
                 clients: WsClientPool::default(),
@@ -1231,6 +1306,8 @@ impl ScenarioRunner {
             teardown_pool: Arc::new(teardown_pool),
             #[cfg(feature = "protocols")]
             protocol_connector,
+            #[cfg(feature = "protocols")]
+            target_connectors,
             #[cfg(feature = "http3")]
             h3,
             #[cfg(feature = "protocols")]
@@ -1655,7 +1732,7 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "protocols")]
-        if self.spec.kind == SpecKind::Grpc
+        if crate::config::spec_requires_grpc(&self.spec)
             && self.runtime.max_grpc_connections != Some(0)
             && let Err(err) = ensure_grpc_pool(&self.runtime).await
         {
@@ -1836,7 +1913,12 @@ impl ScenarioRunner {
                         }
 
                         #[cfg(feature = "http3")]
-                        if let Some(h3_client) = &self.runtime.h3 {
+                        if let Some(h3_client) = self
+                            .runtime
+                            .h3
+                            .as_ref()
+                            .filter(|_| st.compiled.protocol == SpecKind::Http3)
+                        {
                             let h3_cfg = H3Config {
                                 uri: req.uri,
                                 method: req.method,
@@ -2371,6 +2453,7 @@ impl ScenarioRunner {
 
                         let client = match get_or_connect_grpc_client(
                             &self.runtime,
+                            &st.compiled,
                             0,
                             *calls_per_connection,
                         )
@@ -2561,9 +2644,7 @@ impl ScenarioRunner {
                                 }
                             }
                             Err(err) => {
-                                if let Some(grpc_state) = self.runtime.grpc.as_ref() {
-                                    grpc_state.clients.invalidate(0).await;
-                                }
+                                invalidate_grpc_client(&self.runtime, &st.compiled, 0).await;
                                 all_ok = false;
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
@@ -2740,8 +2821,9 @@ impl ScenarioRunner {
                         let sig_rx = self.runtime.shutdown_signal.subscribe();
 
                         match execute_ws_step(
-                            &self.runtime.protocol_connector,
+                            self.runtime.connector_for(&st.compiled),
                             None,
+                            st.compiled.target_base(&self.runtime.target_base),
                             &uri,
                             &req_headers,
                             &payload,
@@ -3131,7 +3213,7 @@ impl ScenarioRunner {
                         let sse_res = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(&self.runtime.protocol_connector, &sse_cfg, 0) => {
+                            res = run_sse_stream(self.runtime.connector_for(&st.compiled), &sse_cfg, 0) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -3421,7 +3503,7 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "protocols")]
-        if self.spec.kind == SpecKind::Grpc
+        if crate::config::spec_requires_grpc(&self.spec)
             && self.runtime.max_grpc_connections != Some(0)
             && let Err(err) = ensure_grpc_pool(&self.runtime).await
         {
@@ -3485,9 +3567,9 @@ impl ScenarioRunner {
             if phase_has_zero_workload(phase)
                 || phase.max_in_flight == Some(0)
                 || self.effective_policy.max_in_flight == Some(0)
-                || (self.spec.kind == crate::config::SpecKind::Grpc
+                || (crate::config::spec_requires_grpc(&self.spec)
                     && self.runtime.max_grpc_connections == Some(0))
-                || (self.spec.kind == crate::config::SpecKind::Ws
+                || (crate::config::spec_requires_ws(&self.spec)
                     && self.runtime.max_ws_connections == Some(0))
             {
                 continue;
@@ -3854,7 +3936,11 @@ async fn execute_iteration(
                 }
 
                 #[cfg(feature = "http3")]
-                let req_opt = if let Some(h3_client) = &rt.h3 {
+                let req_opt = if let Some(h3_client) = rt
+                    .h3
+                    .as_ref()
+                    .filter(|_| step.compiled.protocol == SpecKind::Http3)
+                {
                     let req_body_owned = match &req.body {
                         crate::transport::RequestBody::Bytes(b) => Some(b.clone()),
                         _ => None,
@@ -4776,21 +4862,20 @@ async fn execute_iteration(
                         let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let mut sig_rx = rt.shutdown_signal.subscribe();
                         let call_fut = async {
-                            let client =
-                                get_or_connect_grpc_client(&rt, vu_id, calls_per_connection)
-                                    .await?;
+                            let client = get_or_connect_grpc_client(
+                                &rt,
+                                &step.compiled,
+                                vu_id,
+                                calls_per_connection,
+                            )
+                            .await?;
                             match client
                                 .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
                                 .await
                             {
                                 Ok(outcome) => Ok(outcome),
                                 Err(err) => {
-                                    if let Some(grpc_state) = rt.grpc.as_ref() {
-                                        grpc_state
-                                            .clients
-                                            .invalidate(grpc_state.slot_id(vu_id))
-                                            .await;
-                                    }
+                                    invalidate_grpc_client(&rt, &step.compiled, vu_id).await;
                                     Err(err)
                                 }
                             }
@@ -5336,8 +5421,9 @@ async fn execute_iteration(
                         let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let sig_rx = rt.shutdown_signal.subscribe();
                         let r = execute_ws_step(
-                            &rt.protocol_connector,
+                            rt.connector_for(&step.compiled),
                             rt.ws.as_ref(),
+                            step.compiled.target_base(&rt.target_base),
                             &uri,
                             &req_headers,
                             &payload,
@@ -5928,7 +6014,7 @@ async fn execute_iteration(
                         let r = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(&rt.protocol_connector, &sse_cfg, vu_id as u64) => {
+                            res = run_sse_stream(rt.connector_for(&step.compiled), &sse_cfg, vu_id as u64) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -6544,6 +6630,7 @@ async fn execute_ws_frames(
 async fn execute_ws_step(
     connector: &ProtocolConnector,
     ws_pool: Option<&WsRuntimeState>,
+    target: &str,
     uri: &http::Uri,
     headers: &HeaderMap,
     payload: &WsFramePayload,
@@ -6564,7 +6651,9 @@ async fn execute_ws_step(
                 ProtocolError::MaxInFlightExceeded { max: 0 },
             ));
         }
-        let slot = ws_state.clients.slot(ws_state.slot_id(vu_id as usize));
+        let slot = ws_state
+            .clients
+            .slot(ws_state.slot_id(vu_id as usize), target);
         let guard = tokio::select! {
             biased;
             _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
@@ -6733,81 +6822,111 @@ async fn ensure_grpc_pool(rt: &RunnerRuntime) -> Result<(), RunnerError> {
     let Some(grpc_state) = rt.grpc.as_ref() else {
         return Ok(());
     };
-    if grpc_state.descriptor_pool.get().is_some() {
-        return Ok(());
-    }
-    if !grpc_state.reflection_enabled {
-        return Err(RunnerError::Protocol(ProtocolError::Proto(
-            "gRPC descriptors unavailable and reflection is disabled".to_string(),
-        )));
-    }
-    let scenarios = &rt.scenarios;
-    let first_calls_per_conn =
-        scenarios
+    for (base, target) in &grpc_state.targets {
+        if target.descriptor_pool.get().is_some() {
+            continue;
+        }
+        if !grpc_state.reflection_enabled {
+            return Err(RunnerError::Protocol(ProtocolError::Proto(
+                "gRPC descriptors unavailable and reflection is disabled".to_string(),
+            )));
+        }
+        let steps: Vec<&CompiledStep> = rt
+            .scenarios
             .iter()
-            .flat_map(|s| s.steps.iter())
-            .find_map(|st| match &st.compiled.kind {
-                CompiledStepKind::Grpc {
-                    calls_per_connection,
-                    ..
-                } => *calls_per_connection,
-                _ => None,
-            });
-    let pool = grpc_state
-        .descriptor_pool
-        .get_or_try_init(|| async {
-            let client = DynamicGrpcClient::connect_with_reflection(
-                Arc::clone(&rt.protocol_connector),
-                &grpc_state.target_uri,
-                &[],
-                0,
-            )
-            .await?;
-            let pool = client.descriptor_pool().clone();
-            for sc in scenarios {
-                for st in &sc.steps {
-                    if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
+            .flat_map(|sc| &sc.steps)
+            .map(|st| &st.compiled)
+            .filter(|st| {
+                st.protocol == SpecKind::Grpc && st.target_base(&rt.target_base) == base.as_str()
+            })
+            .collect();
+        let connector = rt
+            .target_connectors
+            .get(base)
+            .unwrap_or(&rt.protocol_connector);
+        target
+            .descriptor_pool
+            .get_or_try_init(|| async {
+                let client = DynamicGrpcClient::connect_with_reflection(
+                    Arc::clone(connector),
+                    &target.uri,
+                    &[],
+                    0,
+                )
+                .await?;
+                let pool = client.descriptor_pool().clone();
+                let mut first_calls_per_conn = None;
+                for step in &steps {
+                    if let CompiledStepKind::Grpc {
+                        method,
+                        calls_per_connection,
+                        ..
+                    } = &step.kind
+                    {
                         resolve_method_in_pool(&pool, method)?;
+                        first_calls_per_conn = first_calls_per_conn.or(*calls_per_connection);
                     }
                 }
-            }
-            if first_calls_per_conn != Some(1) {
-                let slot = grpc_state.clients.slot(0);
-                let mut guard = slot.lock().await;
-                if guard.is_none() {
-                    *guard = Some(CachedGrpcClient {
-                        client,
-                        calls_used: 0,
-                    });
+                if first_calls_per_conn != Some(1) {
+                    let slot = grpc_state.clients.slot(0, &target.uri);
+                    let mut guard = slot.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(CachedGrpcClient {
+                            client,
+                            calls_used: 0,
+                        });
+                    }
                 }
-            }
-            Ok::<prost_reflect::DescriptorPool, ProtocolError>(pool)
-        })
-        .await?;
-    let _ = pool;
+                Ok::<prost_reflect::DescriptorPool, ProtocolError>(pool)
+            })
+            .await?;
+    }
     Ok(())
+}
+
+#[cfg(feature = "protocols")]
+fn grpc_target_for<'a>(
+    rt: &'a RunnerRuntime,
+    step: &CompiledStep,
+) -> Result<(&'a GrpcRuntimeState, &'a GrpcTarget), ProtocolError> {
+    rt.grpc
+        .as_ref()
+        .and_then(|state| {
+            let target = state.targets.get(step.target_base(&rt.target_base))?;
+            Some((state, target))
+        })
+        .ok_or_else(|| ProtocolError::Grpc("gRPC runtime state is not initialized".to_string()))
+}
+
+/// Drop the cached channel so the next call on this slot and target reconnects.
+#[cfg(feature = "protocols")]
+async fn invalidate_grpc_client(rt: &RunnerRuntime, step: &CompiledStep, vu_id: usize) {
+    if let Ok((state, target)) = grpc_target_for(rt, step) {
+        state
+            .clients
+            .invalidate(state.slot_id(vu_id), &target.uri)
+            .await;
+    }
 }
 
 #[cfg(feature = "protocols")]
 async fn get_or_connect_grpc_client(
     rt: &RunnerRuntime,
+    step: &CompiledStep,
     vu_id: usize,
     calls_per_connection: Option<usize>,
 ) -> Result<DynamicGrpcClient, ProtocolError> {
-    let Some(grpc_state) = rt.grpc.as_ref() else {
-        return Err(ProtocolError::Grpc(
-            "gRPC runtime state is not initialized".to_string(),
-        ));
-    };
+    let (grpc_state, target) = grpc_target_for(rt, step)?;
     if grpc_state.max_connections == Some(0) {
         return Err(ProtocolError::MaxInFlightExceeded { max: 0 });
     }
-    let pool = grpc_state.descriptor_pool.get().cloned().ok_or_else(|| {
+    let pool = target.descriptor_pool.get().cloned().ok_or_else(|| {
         ProtocolError::Proto("gRPC DescriptorPool is not initialized".to_string())
     })?;
 
-    let slot_id = grpc_state.slot_id(vu_id);
-    let slot = grpc_state.clients.slot(slot_id);
+    let slot = grpc_state
+        .clients
+        .slot(grpc_state.slot_id(vu_id), &target.uri);
     let mut guard = slot.lock().await;
 
     if let Some(entry) = guard.as_mut() {
@@ -6820,8 +6939,8 @@ async fn get_or_connect_grpc_client(
     }
 
     let client = DynamicGrpcClient::connect(
-        Arc::clone(&rt.protocol_connector),
-        &grpc_state.target_uri,
+        Arc::clone(rt.connector_for(step)),
+        &target.uri,
         pool,
         vu_id as u64,
     )
@@ -8702,6 +8821,70 @@ mod tests {
                     ..Default::default()
                 }],
             }],
+        }
+    }
+
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn mixed_runner_initializes_only_referenced_protocol_runtimes() {
+        use crate::config::{GrpcSpecConfig, GrpcStepConfig, SpecKind, StepConfig, WsStepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        const PROTO: &str = "syntax = \"proto3\"; package a; message M {} \
+                             service S { rpc Call (M) returns (M); }";
+        let http = StepConfig {
+            get: Some("/".to_string()),
+            ..Default::default()
+        };
+        let grpc = StepConfig {
+            grpc: Some(GrpcStepConfig {
+                method: "a.S/Call".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ws = StepConfig {
+            ws: Some(WsStepConfig::default()),
+            ..Default::default()
+        };
+        for (steps, want_grpc, want_ws) in [
+            (vec![http.clone(), grpc.clone()], true, false),
+            (vec![http.clone(), ws], false, true),
+            (vec![http], false, false),
+        ] {
+            let mut spec = base_runner_spec();
+            spec.kind = SpecKind::Mixed;
+            spec.scenarios[0].steps = steps;
+            spec.grpc = want_grpc.then(|| GrpcSpecConfig {
+                reflection: true,
+                ..Default::default()
+            });
+            let mut options = RunnerOptions::default().with_max_ws_connections(4);
+            options.grpc_descriptor_pool = Some(
+                crate::protocols::load_descriptor_pool_from_proto_source("a.proto", PROTO).unwrap(),
+            );
+            let runner = ScenarioRunner::new_with_options(
+                spec,
+                OperatorPolicy::default().intersect(&Default::default()),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+                4,
+                options,
+            )
+            .await
+            .unwrap();
+            let rt = &runner.runtime;
+            assert_eq!(rt.grpc.is_some(), want_grpc);
+            assert_eq!(rt.ws.is_some(), want_ws);
+            assert_eq!(
+                rt.target_connectors.len(),
+                usize::from(want_grpc) + usize::from(want_ws)
+            );
+            #[cfg(feature = "http3")]
+            assert!(rt.h3.is_none());
         }
     }
 

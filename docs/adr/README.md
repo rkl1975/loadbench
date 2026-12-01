@@ -21,4 +21,8 @@
 | [ADR-0008](./0008-v02-protocols-ssrf-and-rhai-sandbox.md) | Route `v0.2` Extended Protocols and Telemetry Through SSRF-Pinned Connectors and Sandbox `rhai` (`sync` Only) | Accepted |
 | [ADR-0009](./0009-v03-http3-run-history-and-schedule.md) | Adopt Pure-Rust HTTP/3 (`quinn` + `h3`), File-Backed `RunHistoryStore`, and SSRF-Pinned `loadbench schedule` in `v0.3` | Accepted |
 | [ADR-0010](./0010-v04-protocol-telemetry-and-scripting-wiring.md) | Wire Dynamic gRPC, WebSockets, SSE, HTTP/3, Telemetry Sinks, Rhai Hooks, and Cluster Support into `loadbench.yaml` and `ScenarioRunner` (`v0.4`) | Accepted |
+| [ADR-0012](./0012-m6-ai-llm-and-agentic-benchmarking.md) | Add Feature-Gated AI / LLM Streaming Telemetry, Agentic Multi-Turn Loops, and Cost Guardrails (`v0.6.0`) | Proposed |
+| [ADR-0013](./0013-m7-capacity-discovery-regression-gates-and-replay.md) | Add Automated Capacity Discovery (`find-limit`), Multi-Run Statistical Gates (`compare`), and Pure-Rust Traffic Replay (`v0.7.0`) | Proposed |
+| [ADR-0014](./0014-m8-live-control-plane-k8s-operator-and-tui.md) | Unify Live Cluster Control Plane, Pure-Rust Kubernetes Operator (`kube-rs`), and Interactive TUI/Dashboard (`v0.8.0`) | Proposed |
+| [ADR-0015](./0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md) | Adopt Enterprise Auth, Distributed `.idx` Range Sharding, and Fuel-Metered `wasmi` Hooks (`v0.9.0`) | Proposed |
 | [ADR-0016](./0016-m10-v1-ga-fuzzing-slsa-and-ecosystem.md) | Freeze `v1.0.0` Public Contracts, Add Continuous Fuzzing (`cargo-fuzz`/`proptest`), SLSA Level 3 Attestation, and Launch `loadbench.dev` (`v1.0.0`) | Proposed |

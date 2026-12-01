@@ -24,6 +24,12 @@ pub enum CheckFailure {
     TooManyEvents { max: usize, actual: usize },
     #[error("event count check failed: SSE event count unavailable")]
     MissingEventCount,
+    #[error("gRPC message count {actual} is less than min_messages {min}")]
+    TooFewMessages { min: usize, actual: usize },
+    #[error("gRPC message count {actual} exceeds max_messages {max}")]
+    TooManyMessages { max: usize, actual: usize },
+    #[error("message count check failed: gRPC message count unavailable")]
+    MissingMessageCount,
     #[error("jsonpath check '{expr}' failed: response body is not valid JSON")]
     MissingJsonBody { expr: String },
     #[error("invalid jsonpath '{expr}': {reason}")]
@@ -175,6 +181,29 @@ impl CompiledJsonPathCheck {
     }
 }
 
+/// Evaluate `min_messages`/`max_messages` bounds against a received gRPC message count.
+pub fn evaluate_message_bounds(
+    min: Option<usize>,
+    max: Option<usize>,
+    messages_total: Option<usize>,
+) -> Result<(), CheckFailure> {
+    if min.is_none() && max.is_none() {
+        return Ok(());
+    }
+    let actual = messages_total.ok_or(CheckFailure::MissingMessageCount)?;
+    if let Some(min) = min
+        && actual < min
+    {
+        return Err(CheckFailure::TooFewMessages { min, actual });
+    }
+    if let Some(max) = max
+        && actual > max
+    {
+        return Err(CheckFailure::TooManyMessages { max, actual });
+    }
+    Ok(())
+}
+
 /// Compile an RFC 9535 JSONPath expression, mapping syntax errors to [`ConfigError`].
 pub fn compile_jsonpath(expr: &str, instance_path: &str) -> Result<JsonPath, ConfigError> {
     JsonPath::parse(expr).map_err(|err| ConfigError::SemanticValidation {
@@ -192,11 +221,13 @@ pub fn validate_check(check: &CheckConfig, instance_path: &str) -> Result<(), Co
     if check.status.is_none()
         && check.grpc_status.is_none()
         && !has_event_bounds
+        && check.min_messages.is_none()
+        && check.max_messages.is_none()
         && check.jsonpath.is_none()
     {
         return Err(ConfigError::SemanticValidation {
             instance_path: instance_path.to_string(),
-            message: "check must specify 'status', 'grpc_status', 'min_events'/'max_events', and/or 'jsonpath'"
+            message: "check must specify 'status', 'grpc_status', 'min_events'/'max_events', 'min_messages'/'max_messages', and/or 'jsonpath'"
                 .to_string(),
         });
     }
@@ -216,6 +247,15 @@ pub fn validate_check(check: &CheckConfig, instance_path: &str) -> Result<(), Co
         return Err(ConfigError::SemanticValidation {
             instance_path: instance_path.to_string(),
             message: format!("min_events ({min}) cannot exceed max_events ({max})"),
+        });
+    }
+
+    if let (Some(min), Some(max)) = (check.min_messages, check.max_messages)
+        && min > max
+    {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: format!("min_messages ({min}) cannot exceed max_messages ({max})"),
         });
     }
 
@@ -312,6 +352,9 @@ fn evaluate_check_full(
             None => return Err(CheckFailure::MissingGrpcStatus),
         }
     }
+
+    // `min_messages`/`max_messages` need the received count, which only streaming gRPC
+    // callers have; they use `evaluate_message_bounds` directly.
 
     if check.min_events.is_some() || check.max_events.is_some() {
         let actual = events_total.ok_or(CheckFailure::MissingEventCount)?;

@@ -23,7 +23,7 @@ pub use lifecycle::{
 };
 pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
-    ExtractSource, FeederConfig, FeederMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig,
+    ExtractSource, FeederConfig, FeederMode, GrpcMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig,
     MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
     RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SseStepConfig,
     StepConfig, StepProtocol, TelemetryConfig, Timeouts, WsStepConfig, parse_duration,
@@ -832,17 +832,21 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
     if let Some(step_rest) = step_subpath(segs.as_slice()) {
         return match step_rest {
             ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
-            ["grpc", "calls_per_connection"] => Some(Value::Number(1u64.into())),
+            ["grpc", "calls_per_connection" | "max_messages"] => Some(Value::Number(1u64.into())),
             ["ws", "frames"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
-            ["checks", _, "min_events" | "min_len" | "min_matches"] => {
-                Some(Value::Number(0u64.into()))
-            }
-            ["checks", _, "max_events" | "max_len" | "max_matches"] => {
-                Some(Value::Number(usize::MAX.into()))
-            }
+            [
+                "checks",
+                _,
+                "min_events" | "min_messages" | "min_len" | "min_matches",
+            ] => Some(Value::Number(0u64.into())),
+            [
+                "checks",
+                _,
+                "max_events" | "max_messages" | "max_len" | "max_matches",
+            ] => Some(Value::Number(usize::MAX.into())),
             _ => None,
         };
     }
@@ -1127,6 +1131,15 @@ fn validate_spec_semantics_inner(
                 &path,
                 allow_unresolved_placeholders,
             )?;
+            if let Some(feeder) = step.grpc.as_ref().and_then(|g| g.stream_feeder.as_ref())
+                && !spec.feeders.contains_key(feeder)
+                && !(allow_unresolved_placeholders && feeder.contains("${"))
+            {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/grpc/stream_feeder"),
+                    message: format!("stream_feeder '{feeder}' is not declared in 'feeders'"),
+                });
+            }
             if spec.kind == SpecKind::Mixed {
                 validate_mixed_step_target(spec, step, &path, allow_unresolved_placeholders)?;
             }
@@ -1353,6 +1366,8 @@ fn marked_to_json(
     }
 }
 
+#[cfg(test)]
+mod grpc_streaming_tests;
 #[cfg(test)]
 mod mixed_tests;
 #[cfg(test)]

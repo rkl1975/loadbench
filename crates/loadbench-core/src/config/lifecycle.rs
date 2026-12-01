@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::ConfigError;
 use super::checks::{compile_jsonpath, validate_check};
 use super::types::{
-    ExtractSource, HooksConfig, RhaiScriptSource, SpecKind, StepConfig, parse_duration,
+    ExtractSource, GrpcMode, GrpcStepConfig, HooksConfig, MAX_STREAM_FEEDER_MESSAGES,
+    RhaiScriptSource, SpecKind, StepConfig, parse_duration,
 };
 
 /// Ordered list of HTTP steps executed once before load phases begin.
@@ -283,6 +284,11 @@ fn validate_resolved_step(
                     message: "grpc.calls_per_connection must be greater than 0".to_string(),
                 });
             }
+            validate_grpc_streaming(
+                grpc,
+                &format!("{instance_path}/grpc"),
+                allow_unresolved_placeholders,
+            )?;
 
             for (idx, check) in step.checks.iter().enumerate() {
                 let chk_path = format!("{instance_path}/checks/{idx}");
@@ -293,6 +299,15 @@ fn validate_resolved_step(
                         message:
                             "HTTP 'status' check is not valid when kind is 'grpc'; use 'grpc_status'"
                                 .to_string(),
+                    });
+                }
+                if !grpc.mode.is_streaming()
+                    && (check.min_messages.is_some() || check.max_messages.is_some())
+                {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: chk_path,
+                        message: "min_messages/max_messages checks require a streaming grpc mode"
+                            .to_string(),
                     });
                 }
                 if check.min_events.is_some() || check.max_events.is_some() {
@@ -484,6 +499,18 @@ fn validate_resolved_step(
         }
     }
 
+    if kind != SpecKind::Grpc {
+        for (idx, check) in step.checks.iter().enumerate() {
+            if check.min_messages.is_some() || check.max_messages.is_some() {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("{instance_path}/checks/{idx}"),
+                    message: "min_messages/max_messages checks are only valid on grpc steps"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
     if let Some(hooks) = &step.hooks {
         validate_hooks(hooks, &format!("{instance_path}/hooks"))?;
     }
@@ -522,6 +549,102 @@ fn validate_resolved_step(
         }
     }
 
+    Ok(())
+}
+
+fn validate_grpc_streaming(
+    grpc: &GrpcStepConfig,
+    path: &str,
+    allow_unresolved_placeholders: bool,
+) -> Result<(), ConfigError> {
+    let fail = |field: &str, message: &str| {
+        Err(ConfigError::SemanticValidation {
+            instance_path: format!("{path}/{field}"),
+            message: message.to_string(),
+        })
+    };
+    if grpc.max_messages == Some(0) {
+        return fail("max_messages", "grpc.max_messages must be greater than 0");
+    }
+    if grpc.mode == GrpcMode::Unary && grpc.max_messages.is_some() {
+        return fail(
+            "max_messages",
+            "grpc.max_messages requires a streaming mode",
+        );
+    }
+    if !grpc.mode.streams_requests() {
+        for (field, present) in [
+            ("messages", !grpc.messages.is_empty()),
+            ("stream_feeder", grpc.stream_feeder.is_some()),
+            ("send_interval", grpc.send_interval.is_some()),
+        ] {
+            if present {
+                return fail(
+                    field,
+                    "only valid when grpc.mode is 'client_streaming' or 'bidi_streaming'",
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    match (&grpc.stream_feeder, grpc.messages.is_empty()) {
+        (Some(_), false) => {
+            return fail(
+                "messages",
+                "grpc step cannot specify both 'messages' and 'stream_feeder'",
+            );
+        }
+        (Some(_), true) => {
+            if grpc.json.is_none() {
+                return fail(
+                    "json",
+                    "grpc.stream_feeder requires a 'json' message template",
+                );
+            }
+            match grpc.max_messages {
+                None => {
+                    return fail("max_messages", "grpc.stream_feeder requires 'max_messages'");
+                }
+                Some(n) if n > MAX_STREAM_FEEDER_MESSAGES => {
+                    return fail(
+                        "max_messages",
+                        &format!(
+                            "grpc.max_messages must not exceed {MAX_STREAM_FEEDER_MESSAGES} with 'stream_feeder'"
+                        ),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        (None, true) => {
+            return fail(
+                "messages",
+                "client/bidi streaming requires non-empty 'messages' or 'stream_feeder'",
+            );
+        }
+        (None, false) => {
+            if grpc.json.is_some() {
+                return fail(
+                    "json",
+                    "client/bidi streaming uses 'messages'; 'json' is only a 'stream_feeder' template",
+                );
+            }
+            if grpc.mode == GrpcMode::ClientStreaming && grpc.max_messages.is_some() {
+                return fail(
+                    "max_messages",
+                    "client streaming returns one message; 'max_messages' only applies with 'stream_feeder'",
+                );
+            }
+        }
+    }
+
+    if let Some(interval) = &grpc.send_interval
+        && !(allow_unresolved_placeholders && interval.contains("${"))
+        && parse_duration(interval, &format!("{path}/send_interval"))?.is_zero()
+    {
+        return fail("send_interval", "grpc.send_interval must be greater than 0");
+    }
     Ok(())
 }
 

@@ -294,7 +294,15 @@
           "additionalProperties": { "type": "string" }
         },
         "json": {},
-        "calls_per_connection": { "$ref": "#/$defs/intOrEnv" }
+        "calls_per_connection": { "$ref": "#/$defs/intOrEnv" },
+        "mode": {
+          "type": "string",
+          "enum": ["unary", "server_streaming", "client_streaming", "bidi_streaming"]
+        },
+        "messages": { "type": "array" },
+        "stream_feeder": { "$ref": "#/$defs/stringOrEnv" },
+        "send_interval": { "$ref": "#/$defs/durationOrEnv" },
+        "max_messages": { "$ref": "#/$defs/intOrEnv" }
       }
     },
     "wsStep": {
@@ -407,6 +415,8 @@
               },
               "min_events": { "$ref": "#/$defs/intOrEnv" },
               "max_events": { "$ref": "#/$defs/intOrEnv" },
+              "min_messages": { "$ref": "#/$defs/intOrEnv" },
+              "max_messages": { "$ref": "#/$defs/intOrEnv" },
               "jsonpath": { "type": "string", "minLength": 1 },
               "min_len": { "type": "integer", "minimum": 0 },
               "max_len": { "type": "integer", "minimum": 0 },

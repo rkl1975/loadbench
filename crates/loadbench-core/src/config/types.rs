@@ -492,7 +492,41 @@ pub struct StepConfig {
     pub checks: Vec<CheckConfig>,
 }
 
-/// Per-step dynamic gRPC unary invocation.
+/// gRPC call shape of a step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrpcMode {
+    #[default]
+    Unary,
+    ServerStreaming,
+    ClientStreaming,
+    BidiStreaming,
+}
+
+impl GrpcMode {
+    /// Returns `true` for every mode except unary.
+    #[must_use]
+    pub const fn is_streaming(self) -> bool {
+        !matches!(self, Self::Unary)
+    }
+
+    /// Returns `true` when the client sends a stream of messages.
+    #[must_use]
+    pub const fn streams_requests(self) -> bool {
+        matches!(self, Self::ClientStreaming | Self::BidiStreaming)
+    }
+
+    /// Returns `true` when the server sends a stream of messages.
+    #[must_use]
+    pub const fn streams_responses(self) -> bool {
+        matches!(self, Self::ServerStreaming | Self::BidiStreaming)
+    }
+}
+
+/// Upper bound on `max_messages` when rows are drawn from a `stream_feeder`.
+pub const MAX_STREAM_FEEDER_MESSAGES: usize = 10_000;
+
+/// Per-step dynamic gRPC invocation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GrpcStepConfig {
     /// Full gRPC method name (`"package.Service/Method"` or `"/package.Service/Method"`).
@@ -503,6 +537,20 @@ pub struct GrpcStepConfig {
     pub json: Option<Value>,
     #[serde(default)]
     pub calls_per_connection: Option<usize>,
+    #[serde(default)]
+    pub mode: GrpcMode,
+    /// Outbound messages for client/bidi streaming.
+    #[serde(default)]
+    pub messages: Vec<Value>,
+    /// Feeder whose rows each render `json` into one outbound client/bidi message.
+    #[serde(default)]
+    pub stream_feeder: Option<String>,
+    /// Delay between consecutive outbound messages.
+    #[serde(default)]
+    pub send_interval: Option<String>,
+    /// Cap on received (server/bidi) messages, and on rows drawn from `stream_feeder`.
+    #[serde(default)]
+    pub max_messages: Option<usize>,
 }
 
 /// Per-step WebSocket frame/keepalive workload.
@@ -794,6 +842,10 @@ pub struct CheckConfig {
     pub min_events: Option<usize>,
     #[serde(default)]
     pub max_events: Option<usize>,
+    #[serde(default)]
+    pub min_messages: Option<usize>,
+    #[serde(default)]
+    pub max_messages: Option<usize>,
     #[serde(default)]
     pub jsonpath: Option<String>,
     #[serde(default)]

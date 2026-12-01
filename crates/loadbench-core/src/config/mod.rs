@@ -479,6 +479,19 @@ pub fn spec_requires_ws(spec: &Spec) -> bool {
     spec.kind == SpecKind::Ws || (spec.kind == SpecKind::Mixed && spec_has_ws_steps(spec))
 }
 
+/// Distinct base URLs dialed by gRPC steps, in first-use order.
+#[must_use]
+pub fn grpc_step_targets(spec: &Spec) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, step) in scenario_steps(spec).filter(|(_, step)| step.grpc.is_some()) {
+        let target = step.effective_target(spec.kind, SpecKind::Grpc, &spec.target);
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
 /// Distinct base URLs dialed by scenario steps, in first-use order.
 #[must_use]
 pub fn scenario_targets(spec: &Spec) -> Vec<(String, String)> {

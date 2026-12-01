@@ -26,7 +26,8 @@ use loadbench_cluster::{
     validate_endpoint_security,
 };
 use loadbench_core::config::{
-    self, ConfigError, EnvOptions, ExecutorKind, ProcessEnv, Spec, SpecKind, parse_duration,
+    self, ConfigError, EnvOptions, ExecutorKind, ProcessEnv, Spec, parse_duration,
+    spec_requires_grpc, spec_requires_ws,
 };
 use loadbench_core::engine::lifecycle::ShutdownSignal;
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
@@ -259,7 +260,7 @@ fn derive_cluster_workload(
         peak_in_flight = peak_in_flight.min(cap);
     }
     let max_rps = effective.max_rps.unwrap_or(0);
-    let connections = if matches!(spec.kind, SpecKind::Grpc | SpecKind::Ws) {
+    let connections = if spec_requires_grpc(spec) || spec_requires_ws(spec) {
         Some(connections_override.unwrap_or_else(|| peak_vus.max(peak_in_flight)))
     } else {
         None
@@ -1113,6 +1114,26 @@ mod tests {
             connections: None,
             tls_ca: None,
         }
+    }
+
+    #[test]
+    fn mixed_specs_shard_connections_only_for_grpc_or_ws_steps() {
+        let workload = |steps: &str, connections| {
+            let yaml = format!(
+                "version: \"1\"\nkind: mixed\ntarget: \"https://api.example.com\"\nphases:\n  - {{ name: p, executor: constant-vus, vus: 6, duration: 1s }}\nscenarios:\n  - name: s\n    steps:\n{steps}"
+            );
+            let doc = config::validate_str(&yaml).unwrap();
+            let spec: Spec = serde_json::from_value(doc.value).unwrap();
+            derive_cluster_workload(
+                &spec,
+                &OperatorPolicy::default().intersect(&spec.safety),
+                connections,
+            )
+            .4
+        };
+        assert_eq!(workload("      - get: \"/\"\n", Some(2)), None);
+        assert_eq!(workload("      - ws: {}\n", Some(2)), Some(2));
+        assert_eq!(workload("      - grpc: { method: a.B/C }\n", None), Some(6));
     }
 
     #[test]

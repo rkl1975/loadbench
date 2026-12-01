@@ -389,6 +389,36 @@ pub fn encode_descriptor_pool(pool: &DescriptorPool) -> Vec<u8> {
     pool.encode_to_vec()
 }
 
+/// Merge several serialized `FileDescriptorSet`s (e.g. reflected from different targets) into one.
+///
+/// Identical files are deduplicated; the same file name with different contents is an error.
+pub fn merge_descriptor_sets<B: AsRef<[u8]>>(sets: &[B]) -> Result<Vec<u8>, ProtocolError> {
+    // `DescriptorPool` silently keeps the first file of a given name, so compare explicitly.
+    let mut by_name: HashMap<String, FileDescriptorProto> = HashMap::new();
+    for set in sets {
+        let decoded = FileDescriptorSet::decode(set.as_ref())
+            .map_err(|e| ProtocolError::Proto(format!("invalid FileDescriptorSet: {e}")))?;
+        for file in decoded.file {
+            let name = file.name().to_string();
+            match by_name.get(&name) {
+                Some(existing) if *existing != file => {
+                    return Err(ProtocolError::Proto(format!(
+                        "conflicting gRPC descriptors across targets: '{name}' differs"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    by_name.insert(name, file);
+                }
+            }
+        }
+    }
+    let file = topo_sort_descriptors(by_name.into_values().collect());
+    let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file })
+        .map_err(|e| ProtocolError::Proto(format!("invalid merged descriptor set: {e}")))?;
+    Ok(encode_descriptor_pool(&pool))
+}
+
 /// Resolve a `Spec`'s [`GrpcSpecConfig`](crate::config::GrpcSpecConfig) once into serialized
 /// `FileDescriptorSet` bytes (supporting `descriptor_set`, `proto_files`+`include_paths`,
 /// and `reflection: true`).
@@ -1476,6 +1506,33 @@ pub async fn run_grpc_scenario(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merged_descriptor_sets_reject_same_name_with_different_contents() {
+        let set = |src: &str| {
+            encode_descriptor_pool(
+                &load_descriptor_pool_from_proto_source("api.proto", src).unwrap(),
+            )
+        };
+        let a = set("syntax = \"proto3\"; package a; message M {}");
+        let b = set("syntax = \"proto3\"; package b; message M {}");
+        let err = merge_descriptor_sets(&[a.clone(), b]).unwrap_err();
+        assert!(err.to_string().contains("'api.proto' differs"), "{err}");
+
+        let merged = merge_descriptor_sets(&[a.clone(), a.clone()]).unwrap();
+        assert!(load_descriptor_pool_from_bytes(&merged).is_ok());
+        let other = encode_descriptor_pool(
+            &load_descriptor_pool_from_proto_source(
+                "other.proto",
+                "syntax = \"proto3\"; package o; message N {}",
+            )
+            .unwrap(),
+        );
+        let union =
+            load_descriptor_pool_from_bytes(&merge_descriptor_sets(&[a, other]).unwrap()).unwrap();
+        assert!(union.get_message_by_name("a.M").is_some());
+        assert!(union.get_message_by_name("o.N").is_some());
+    }
+
     use super::*;
 
     #[test]

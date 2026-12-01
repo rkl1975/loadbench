@@ -1151,6 +1151,22 @@ impl ScenarioRunner {
         #[cfg(all(feature = "http3", not(feature = "protocols")))]
         let _ = &protocol_connector;
 
+        // `--connections` is a per-worker total: pools are keyed by target, so split it evenly
+        // across the distinct gRPC/WS targets (at least one connection each).
+        #[cfg(feature = "protocols")]
+        let per_target_cap = {
+            let mut pooled_targets: Vec<&str> = compiled_scenarios
+                .iter()
+                .flat_map(|sc| &sc.steps)
+                .filter(|st| matches!(st.compiled.protocol, SpecKind::Grpc | SpecKind::Ws))
+                .map(|st| st.compiled.target_base(&spec.target))
+                .collect();
+            pooled_targets.sort_unstable();
+            pooled_targets.dedup();
+            let targets = pooled_targets.len().max(1);
+            move |cap: usize| if cap == 0 { 0 } else { (cap / targets).max(1) }
+        };
+
         #[cfg(feature = "protocols")]
         let grpc = if crate::config::spec_requires_grpc(&spec) {
             let Some(grpc_cfg) = &spec.grpc else {
@@ -1224,7 +1240,7 @@ impl ScenarioRunner {
             Some(GrpcRuntimeState {
                 targets,
                 reflection_enabled: grpc_cfg.reflection,
-                max_connections: options.max_grpc_connections,
+                max_connections: options.max_grpc_connections.map(per_target_cap),
                 clients: GrpcClientPool::default(),
             })
         } else {
@@ -1234,7 +1250,7 @@ impl ScenarioRunner {
         #[cfg(feature = "protocols")]
         let ws = if crate::config::spec_requires_ws(&spec) && options.max_ws_connections.is_some() {
             Some(WsRuntimeState {
-                max_connections: options.max_ws_connections,
+                max_connections: options.max_ws_connections.map(per_target_cap),
                 clients: WsClientPool::default(),
             })
         } else {
@@ -8886,6 +8902,74 @@ mod tests {
             #[cfg(feature = "http3")]
             assert!(rt.h3.is_none());
         }
+    }
+
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn mixed_targets_get_isolated_tls_and_share_the_connection_budget() {
+        use crate::config::{GrpcSpecConfig, GrpcStepConfig, SpecKind, StepConfig, WsStepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        const PROTO: &str = "syntax = \"proto3\"; package a; message M {} \
+                             service S { rpc Call (M) returns (M); }";
+        let grpc = |target: &str| StepConfig {
+            target: Some(target.to_string()),
+            grpc: Some(GrpcStepConfig {
+                method: "a.S/Call".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut spec = base_runner_spec();
+        spec.kind = SpecKind::Mixed;
+        // Same host, different ports: rustls would otherwise share sessions by server name.
+        spec.scenarios[0].steps = vec![
+            grpc("https://svc.example.com:8443"),
+            grpc("https://svc.example.com:9443"),
+            StepConfig {
+                ws: Some(WsStepConfig::default()),
+                ..Default::default()
+            },
+        ];
+        spec.grpc = Some(GrpcSpecConfig {
+            reflection: true,
+            ..Default::default()
+        });
+        let mut options = RunnerOptions::default()
+            .with_max_grpc_connections(7)
+            .with_max_ws_connections(7);
+        options.grpc_descriptor_pool = Some(
+            crate::protocols::load_descriptor_pool_from_proto_source("a.proto", PROTO).unwrap(),
+        );
+        let runner = ScenarioRunner::new_with_options(
+            spec,
+            OperatorPolicy::default().intersect(&Default::default()),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            options,
+        )
+        .await
+        .unwrap();
+        let rt = &runner.runtime;
+        let connectors: Vec<&Arc<ProtocolConnector>> = rt.target_connectors.values().collect();
+        assert_eq!(connectors.len(), 3);
+        for (i, a) in connectors.iter().enumerate() {
+            assert!(!Arc::ptr_eq(
+                a.tls_config(),
+                rt.protocol_connector.tls_config()
+            ));
+            for b in &connectors[i + 1..] {
+                assert!(!Arc::ptr_eq(a.tls_config(), b.tls_config()));
+            }
+        }
+        // 7 connections over 3 pooled targets: 2 slots each.
+        assert_eq!(rt.grpc.as_ref().unwrap().max_connections, Some(2));
+        assert_eq!(rt.ws.as_ref().unwrap().max_connections, Some(2));
+        assert_eq!(rt.grpc.as_ref().unwrap().slot_id(5), 1);
     }
 
     #[tokio::test]

@@ -44,7 +44,7 @@ pub use grpc::{
     grpc_code_to_status_class, json_to_dynamic_message, load_descriptor_pool_from_bytes,
     load_descriptor_pool_from_cap_handles, load_descriptor_pool_from_proto_files,
     load_descriptor_pool_from_proto_source, load_descriptor_pool_with_resolver,
-    resolve_grpc_descriptor_bytes, resolve_method_in_pool,
+    merge_descriptor_sets, resolve_grpc_descriptor_bytes, resolve_method_in_pool,
 };
 #[cfg(feature = "http3")]
 pub use h3::{

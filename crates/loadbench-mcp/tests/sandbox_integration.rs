@@ -1708,7 +1708,55 @@ scenarios:
 "#
         );
 
-        for yaml in [grpc_proto_yaml, grpc_binpb_yaml] {
+        // The same descriptors stay jailed when the gRPC step lives in a mixed journey.
+        let mixed_yaml = grpc_proto_yaml
+            .replace("kind: \"grpc\"", "kind: \"mixed\"")
+            .replace(
+                "- grpc:",
+                &format!("- target: \"http://{addr}\"\n        grpc:"),
+            );
+        assert!(mixed_yaml.contains("kind: \"mixed\""));
+        let escaped = mixed_yaml.replace("${GOOD_PROTO}", "../outside/evil.proto");
+        let rejected = parse_tool_json(
+            dispatch_tool(
+                "validate_spec",
+                to_obj(serde_json::json!({ "spec_yaml": escaped })),
+                &sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rejected["valid"], false);
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("sandbox path violation")
+        );
+
+        // Hooks in a mixed spec are rejected before execution unless `allow_rhai` is set.
+        let hooked = mixed_yaml.replace(
+            "        grpc:",
+            "        hooks: { before_request: \"fn before_request(r) { r }\" }\n        grpc:",
+        );
+        let hook_res = dispatch_tool(
+            "run_test",
+            to_obj(serde_json::json!({ "spec_yaml": hooked })),
+            &sandbox,
+            &registry,
+        )
+        .await;
+        let hook_err = hook_res.expect_err("hooked mixed spec must be rejected");
+        assert!(
+            hook_err
+                .message
+                .contains("rhai scripting hooks are rejected"),
+            "expected RhaiDisabled, got {}",
+            hook_err.message
+        );
+
+        for yaml in [grpc_proto_yaml, grpc_binpb_yaml, mixed_yaml] {
             let start = parse_tool_json(
                 dispatch_tool(
                     "run_test",

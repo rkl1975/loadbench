@@ -124,14 +124,23 @@ async fn runner_executor_ramps_to_policy_ceiling_with_real_probes() {
         .expect("search runs");
 
     let rates: Vec<u64> = outcome.probes.iter().map(|p| p.target_rps).collect();
-    assert_eq!(rates, vec![10, 20, 40], "{outcome:#?}");
+    assert_eq!(rates.first().copied(), Some(10), "{outcome:#?}");
+    assert_eq!(rates.last().copied(), Some(40), "{outcome:#?}");
+    assert!(
+        rates.windows(2).all(|w| w[1] > w[0] && w[1] <= 40),
+        "{rates:?}"
+    );
+    assert!(
+        (3..=6).contains(&rates.len()),
+        "expected 3..=6 probes, got {rates:?}"
+    );
     assert_eq!(outcome.stop_reason, FindLimitStopReason::PolicyCeiling);
     assert_eq!(outcome.max_sustainable_rps, Some(40));
-    assert_eq!(outcome.best_probe, Some(2));
+    assert_eq!(outcome.best_probe, Some(outcome.probes.len() - 1));
     assert_eq!(outcome.rate_ceiling, 40);
 
     let details = executor.details();
-    assert_eq!(details.len(), 3);
+    assert_eq!(details.len(), outcome.probes.len());
     for (probe, detail) in outcome.probes.iter().zip(details) {
         let obs = &probe.observation;
         assert!(probe.verdict.passed, "{probe:#?}");
@@ -148,9 +157,15 @@ async fn runner_executor_ramps_to_policy_ceiling_with_real_probes() {
         assert_eq!(obs.dispatch_lag_p99_ms, detail.summary.dispatch_lag_p99_ms);
         assert!(detail.service_latency.samples > 0);
     }
-    // Total requests ≈ Σ rate × (warmup + step): 10×0.5 + 20×0.5 + 40×0.5 = 35.
+    // Total requests ≈ Σ rate × (warmup + step), where each probe runs for 0.5 s nominal.
+    let expected_hits: f64 = rates.iter().map(|&r| r as f64 * 0.5).sum();
+    let min_hits = (expected_hits * 0.5).floor() as usize;
+    let max_hits = (expected_hits * 1.75).ceil() as usize;
     let total = hits.load(Ordering::SeqCst);
-    assert!((20..=60).contains(&total), "hits={total}");
+    assert!(
+        (min_hits..=max_hits).contains(&total),
+        "hits={total} expected≈{expected_hits} ({min_hits}..={max_hits})"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

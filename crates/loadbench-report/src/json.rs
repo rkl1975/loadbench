@@ -131,6 +131,13 @@ impl RunReport {
                 .as_deref()
                 .map(|s| redactor.scrub_str(s));
         }
+        if let Some(capacity) = &mut self.capacity {
+            for probe in &mut capacity.probes {
+                for reason in &mut probe.failure_reasons {
+                    *reason = redactor.scrub_str(reason);
+                }
+            }
+        }
     }
 
     /// Scrub through `redactor` and serialize as pretty-printed JSON.
@@ -568,6 +575,43 @@ mod tests {
         let bad_version = json.replace("\"1.0\"", "\"2.0\"");
         let err = RunReport::from_json_str(&bad_version).unwrap_err();
         assert!(matches!(err, ReportError::UnsupportedSchemaVersion(v) if v == "2.0"));
+    }
+
+    #[test]
+    fn json_roundtrip_scrubs_capacity_probe_failure_reasons() {
+        let redactor = Redactor::new();
+        redactor.add_global_secret("super_secret_cap_token");
+
+        let mut report = sample_report();
+        report.capacity = Some(CapacityReport {
+            max_sustainable_rps: 100.0,
+            knee_rps: Some(90.0),
+            knee_p99_ms: Some(40.0),
+            stop_reason: CapacityStopReason::Converged,
+            bottleneck: CapacityBottleneck::TargetSlo,
+            policy_max_rps: None,
+            probes: vec![CapacityProbe {
+                index: 0,
+                target_rps: 120.0,
+                achieved_rps: 115.0,
+                p99_ms: 250.0,
+                error_rate: 0.1,
+                dropped_iterations: 0,
+                dispatch_lag_p99_ms: 1.0,
+                duration_secs: 5.0,
+                passed: false,
+                failure_reasons: vec![
+                    "probe failed against https://api.example.com?token=cap_query_secret"
+                        .to_string(),
+                    "Bearer super_secret_cap_token rejected".to_string(),
+                ],
+            }],
+        });
+
+        let json = report.to_json_string(&redactor).unwrap();
+        assert!(!json.contains("cap_query_secret"), "{json}");
+        assert!(!json.contains("super_secret_cap_token"), "{json}");
+        assert!(json.contains("[REDACTED]"), "{json}");
     }
 
     #[test]

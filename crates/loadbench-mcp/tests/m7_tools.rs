@@ -443,7 +443,7 @@ async fn find_limit_clamps_probes_to_operator_max_rps_and_stops_on_max_probes() 
     .unwrap();
 
     let probes = out["capacity"]["probes"].as_array().unwrap();
-    assert!(!probes.is_empty() && probes.len() <= 2, "{out}");
+    assert_eq!(probes.len(), 2, "{out}");
     for p in probes {
         assert!(
             p["target_rps"].as_f64().unwrap() <= 20.0,
@@ -453,10 +453,7 @@ async fn find_limit_clamps_probes_to_operator_max_rps_and_stops_on_max_probes() 
     assert_eq!(out["capacity"]["policy_max_rps"], 20, "{out}");
     assert_eq!(out["applied_limits"]["rate_ceiling"], 20, "{out}");
     let stop = out["stop_reason"].as_str().unwrap();
-    assert!(
-        matches!(stop, "max_probes" | "failed_at_start"),
-        "unexpected stop reason {stop}: {out}"
-    );
+    assert_eq!(stop, "max_probes", "{out}");
 }
 
 #[tokio::test]
@@ -473,7 +470,7 @@ async fn find_limit_stops_on_operator_max_duration() {
             "spec_yaml": http_spec(addr),
             "start_rate": 5,
             "max_rate": 20,
-            "step_duration": "1s",
+            "step_duration": "500ms",
             "warmup": "0s",
             "cooldown": "0s",
             "max_probes": 50,
@@ -485,14 +482,9 @@ async fn find_limit_stops_on_operator_max_duration() {
 
     assert_eq!(out["applied_limits"]["time_budget_secs"], 2.0, "{out}");
     let stop = out["stop_reason"].as_str().unwrap();
-    assert!(
-        matches!(
-            stop,
-            "max_duration" | "failed_at_start" | "converged" | "policy_ceiling"
-        ),
-        "unexpected stop reason {stop}: {out}"
-    );
-    assert!(out["capacity"]["probes"].as_array().unwrap().len() < 50);
+    assert_eq!(stop, "max_duration", "{out}");
+    let probes = out["capacity"]["probes"].as_array().unwrap();
+    assert!(!probes.is_empty() && probes.len() < 50, "{out}");
     // The 10 minute caller budget must never be honoured over the 2s operator cap.
     assert!(started.elapsed() < std::time::Duration::from_secs(60));
 }
@@ -507,7 +499,6 @@ kind: "http"
 target: "http://127.0.0.1:9"
 feeders:
   users:
-    type: csv
     path: "../secrets.csv"
 phases:
   - name: "p"
@@ -522,5 +513,81 @@ scenarios:
     let err = call(&sb, "find_limit", json!({"spec_yaml": spec}))
         .await
         .unwrap_err();
-    assert!(err.contains("spec rejected by MCP sandbox"), "{err}");
+    assert!(
+        err.contains("spec rejected by MCP sandbox") && err.contains("sandbox path violation"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn replay_tool_schema_and_handler_enforce_speed_bounds() {
+    let tool = get_tool_by_name("replay").expect("replay tool registered");
+    let schema = serde_json::to_value(&tool.input_schema).unwrap();
+    let speed = &schema["properties"]["speed"];
+    assert_eq!(speed["minimum"], json!(0.001), "{speed}");
+    assert_eq!(speed["maximum"], json!(1000), "{speed}");
+
+    let ws = TempDir::new("replay_speed");
+    std::fs::write(ws.join("trace.ndjson"), NDJSON_TRACE).unwrap();
+    let sb = sandbox(&ws, OperatorPolicy::default());
+    for bad_speed in [0.0005, 1001.0] {
+        let err = call(
+            &sb,
+            "replay",
+            json!({
+                "log_path": "trace.ndjson",
+                "target": "http://127.0.0.1:9",
+                "speed": bad_speed
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("speed must be between"),
+            "speed={bad_speed}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replay_scrubs_secrets_in_error_counts() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let ws = TempDir::new("replay_scrub");
+    std::fs::write(ws.join("trace.ndjson"), NDJSON_TRACE).unwrap();
+
+    // Bind and drop an ephemeral port so connect errors include `127.0.0.1:<port>`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let cfg = McpSandboxConfig {
+        workspace_root: ws.to_path_buf(),
+        operator_policy: loopback_policy(addr, Some(10), None),
+        ..Default::default()
+    };
+    let env = loadbench_mcp::SandboxEnv::from_map(
+        BTreeSet::new(),
+        BTreeMap::from([("SECRET_TARGET_ADDR".to_string(), addr.to_string())]),
+    );
+    let sb = McpSandbox::with_env(cfg, env).unwrap();
+
+    let out = call(
+        &sb,
+        "replay",
+        json!({
+            "log_path": "trace.ndjson",
+            "target": format!("http://{addr}"),
+            "speed": 100.0
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out["failed"], 1, "{out}");
+    let errors = out["error_counts"].as_object().unwrap();
+    assert_eq!(errors.len(), 1, "{out}");
+    let key = errors.keys().next().unwrap();
+    assert!(!key.contains(&addr.to_string()), "secret leaked in {key}");
+    assert!(key.contains("[REDACTED]"), "expected redaction in {key}");
 }

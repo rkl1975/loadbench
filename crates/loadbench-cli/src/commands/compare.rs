@@ -44,7 +44,7 @@ pub struct CompareArgs {
     /// Metric to compare (repeatable): http_req_duration, error_rate, or a named custom metric
     #[arg(long = "metric", value_name = "NAME")]
     pub metrics: Vec<String>,
-    /// Quantile to compare (repeatable): min, mean, p50, p90, p95, p99, max
+    /// Quantile to compare (repeatable): min, mean, p50, p90, p95, p99, max (or value for error_rate)
     #[arg(long = "quantile", value_name = "Q")]
     pub quantiles: Vec<String>,
     /// Hypothesis test: welch or mann-whitney
@@ -125,10 +125,14 @@ fn validate(args: &CompareArgs) -> Result<(CompareOptions, Format), String> {
     } else {
         args.quantiles.clone()
     };
+    let error_rate_only = metrics.iter().all(|m| m == "error_rate");
     for q in &quantiles {
-        if LatencyStats::default().quantile(q).is_none() {
+        let is_value = q.trim().eq_ignore_ascii_case("value");
+        if (is_value && !error_rate_only)
+            || (!is_value && LatencyStats::default().quantile(q).is_none())
+        {
             return Err(format!(
-                "unsupported --quantile '{q}' (expected min, mean, p50, p90, p95, p99, or max)"
+                "unsupported --quantile '{q}' (expected min, mean, p50, p90, p95, p99, max, or value for error_rate)"
             ));
         }
     }
@@ -310,6 +314,26 @@ mod tests {
 
         let mut a = base_args();
         a.quantiles = vec!["p42".into()];
+        assert!(validate(&a).unwrap_err().contains("--quantile"));
+
+        let mut a = base_args();
+        a.metrics = vec!["error_rate".into()];
+        a.quantiles = vec!["value".into()];
+        assert!(validate(&a).is_ok());
+
+        let mut a = base_args();
+        a.metrics = vec!["error_rate".into()];
+        a.quantiles = vec!["VALUE".into()];
+        assert!(validate(&a).is_ok());
+
+        let mut a = base_args();
+        a.metrics = vec!["http_req_duration".into()];
+        a.quantiles = vec!["value".into()];
+        assert!(validate(&a).unwrap_err().contains("--quantile"));
+
+        let mut a = base_args();
+        a.metrics = vec!["error_rate".into(), "http_req_duration".into()];
+        a.quantiles = vec!["value".into()];
         assert!(validate(&a).unwrap_err().contains("--quantile"));
 
         let mut a = base_args();

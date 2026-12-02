@@ -369,7 +369,7 @@ pub fn compare_runs(
     for ((idx, _), adj) in testable.iter().zip(adjusted) {
         let r = &mut results[*idx];
         r.adjusted_p = Some(adj.adjusted_p);
-        let significant = adj.adjusted_p < options.alpha;
+        let significant = adj.reject;
         let (Some(b), Some(c)) = (r.baseline_median, r.current_median) else {
             continue;
         };
@@ -673,5 +673,22 @@ mod tests {
             CompareTest::MannWhitney
         );
         assert!(CompareTest::parse("x").is_err());
+    }
+
+    #[test]
+    fn adjusted_p_equal_to_alpha_rejects_consistently_with_holm_bonferroni() {
+        // 3 vs 4 separated samples produce exact two-sided Mann-Whitney p = 2 / C(7, 3) = 2 / 35.
+        let alpha = 2.0 / 35.0;
+        let base = vec![report("b", &[10.0, 11.0, 12.0])];
+        let cur = vec![report("c", &[100.0, 101.0, 102.0, 103.0])];
+        let opts = CompareOptions {
+            alpha,
+            min_samples: 3,
+            ..Default::default()
+        };
+        let r = compare_runs(&base, &cur, &opts);
+        assert_eq!(r.results[0].adjusted_p, Some(alpha));
+        assert_eq!(r.results[0].status, HypothesisStatus::Regression);
+        assert_eq!(r.verdict, CompareVerdict::Regression);
     }
 }

@@ -358,7 +358,13 @@ pub fn all_tools() -> Vec<Tool> {
                         "default": "auto",
                         "description": "Trace format."
                     },
-                    "speed": { "type": "number", "default": 1.0, "description": "Time-scale factor for recorded gaps (> 0)." },
+                    "speed": {
+                        "type": "number",
+                        "minimum": 0.001,
+                        "maximum": 1000,
+                        "default": 1.0,
+                        "description": "Time-scale factor for recorded gaps in [0.001, 1000]."
+                    },
                     "allow_mutations": { "type": "boolean", "default": false, "description": "Also send POST/PUT/PATCH/DELETE entries." },
                     "max_rps": { "type": "integer", "minimum": 1, "description": "Requested rate ceiling; clamped to the operator max_rps." },
                     "preserve_auth": { "type": "boolean", "default": false, "description": "Always rejected in MCP mode (credentials are always stripped)." },
@@ -1211,7 +1217,7 @@ async fn handle_replay(
         "latency_p50_ms": replay_percentile(&summary.latencies_ms, 50.0),
         "latency_p99_ms": replay_percentile(&summary.latencies_ms, 99.0),
         "status_counts": summary.status_counts,
-        "error_counts": summary.error_counts,
+        "error_counts": scrub_error_counts(&summary.error_counts, &redactor),
         "dispatch_lag_p99_ms": summary.dispatch_lag_p99_ms,
         "dispatch_lag_max_ms": summary.dispatch_lag_max_ms,
         "records_read": summary.reader.records_read,
@@ -1226,6 +1232,17 @@ async fn handle_replay(
             "preserve_auth": false,
         }
     })))
+}
+
+fn scrub_error_counts(
+    counts: &BTreeMap<String, u64>,
+    redactor: &Redactor,
+) -> BTreeMap<String, u64> {
+    let mut scrubbed = BTreeMap::new();
+    for (msg, &count) in counts {
+        *scrubbed.entry(redactor.scrub_str(msg)).or_default() += count;
+    }
+    scrubbed
 }
 
 fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunReport {
@@ -1536,5 +1553,29 @@ mod tests {
         assert!(!err.message.contains("has not completed yet"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_error_counts_redacts_keys_and_sums_collisions() {
+        let redactor = Redactor::new();
+        redactor.add_global_secret("secret_alpha_111");
+        redactor.add_global_secret("secret_bravo_222");
+
+        let counts = BTreeMap::from([
+            ("TCP connect error with secret_alpha_111".to_string(), 2),
+            ("TCP connect error with secret_bravo_222".to_string(), 3),
+            (
+                "HTTP error on https://api.example.com?token=tok_xyz".to_string(),
+                1,
+            ),
+        ]);
+
+        let scrubbed = scrub_error_counts(&counts, &redactor);
+        assert_eq!(scrubbed.get("TCP connect error with [REDACTED]"), Some(&5));
+        assert_eq!(
+            scrubbed.get("HTTP error on https://api.example.com?token=[REDACTED]"),
+            Some(&1)
+        );
+        assert_eq!(scrubbed.len(), 2);
     }
 }

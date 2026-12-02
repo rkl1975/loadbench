@@ -20,8 +20,9 @@ grpc: ...                             # Required for kind: grpc, or mixed with g
 telemetry: ...                        # Optional prometheus_remote_write, otlp, metrics_server
 hooks: ...                            # Optional spec-wide Rhai before_request / after_response hooks
 feeders: ...                          # Optional CSV/JSONL data sources
-phases: ...                           # Required (minItems: 1): load schedule phases
-scenarios: ...                        # Required (minItems: 1): weighted VU scenarios
+phases: ...                           # Required (minItems: 1) for all kinds except kind: "replay" (forbidden on replay)
+scenarios: ...                        # Required (minItems: 1) for all kinds except kind: "replay" (forbidden on replay)
+replay: ...                           # Required for kind: "replay" (forbidden on all other kinds; see §6b)
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 

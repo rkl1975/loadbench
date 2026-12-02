@@ -52,7 +52,7 @@ cargo build --release -p loadbench-cli --all-features
 
 | Feature Flag | Capabilities Enabled | CLI Commands Added |
 | :--- | :--- | :--- |
-| *(default slim)* | HTTP/1.1 & HTTP/2, YAML v1, feeders, importers, HTML/JSON/NDJSON/JUnit reports, diff, cron scheduler | `run`, `schedule`, `validate`, `diff`, `init`, `report` |
+| *(default slim)* | HTTP/1.1 & HTTP/2, YAML v1, feeders, importers, HTML/JSON/NDJSON/JUnit reports, diff, statistical comparison, capacity discovery, traffic replay, cron scheduler | `run`, `schedule`, `validate`, `diff`, `compare`, `find-limit`, `replay`, `init`, `report` |
 | `mcp` | Sandboxed Model Context Protocol server (`rmcp` + `axum` + `cap-std`) | `mcp` |
 | `cluster` | Distributed coordinator/worker (`tonic` mTLS, lossless `hdrhistogram` merging) | `certs`, `coordinator`, `worker` |
 | `object-store` | SSRF-pinned HTTP Range GET feeders & `.idx` hot-row cache | `index` |

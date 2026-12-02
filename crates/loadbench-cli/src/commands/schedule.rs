@@ -111,6 +111,13 @@ pub fn execute_schedule(args: &ScheduleArgs) -> ExitCode {
         eprintln!("error: failed to materialize typed spec");
         return ExitCode::from(3);
     };
+    if spec.kind == config::SpecKind::Replay {
+        eprintln!(
+            "error: kind 'replay' is local-only in this release; use `loadbench replay --spec {}` instead",
+            args.spec.display()
+        );
+        return ExitCode::from(3);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

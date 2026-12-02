@@ -10,7 +10,7 @@ use loadbench_core::engine::find_limit::{
     FindLimitConfig, FindLimitError, RunnerFuture, RunnerProbeExecutor, run_find_limit,
 };
 use loadbench_core::engine::replay::{
-    DEFAULT_MAX_IN_FLIGHT, ReplayOptions, percentile as replay_percentile, run_replay,
+    DEFAULT_MAX_IN_FLIGHT, ReplayOptions, percentile as replay_percentile, run_replay_file,
 };
 use loadbench_core::engine::{
     DetailedRunSummary, LiveMetricsSnapshot, RunnerOptions, ScenarioRunner,
@@ -1177,8 +1177,8 @@ async fn handle_replay(
             shutdown.trigger_shutdown();
         })
     });
-    let result = run_replay(
-        &source,
+    let result = run_replay_file(
+        source,
         params.format,
         &options,
         pool,

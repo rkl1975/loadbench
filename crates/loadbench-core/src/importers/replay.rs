@@ -191,6 +191,20 @@ pub fn read_events_from_path(
     sink: &mut dyn FnMut(ReplayEvent) -> ControlFlow<()>,
 ) -> Result<ReaderStats, ReplayReadError> {
     let file = std::fs::File::open(path)?;
+    read_events_from_file(file, format, limits, sink)
+}
+
+/// Stream every [`ReplayEvent`] from an already-open `file` into `sink`.
+///
+/// Sandboxed callers (the MCP `replay` tool) open the trace through a `cap-std` workspace
+/// jail and pass the handle here, so the jailed file is never re-opened by path (no
+/// check-then-open race on symlink swaps).
+pub fn read_events_from_file(
+    file: std::fs::File,
+    format: ReplayFormat,
+    limits: &ReplayLimits,
+    sink: &mut dyn FnMut(ReplayEvent) -> ControlFlow<()>,
+) -> Result<ReaderStats, ReplayReadError> {
     if let Ok(meta) = file.metadata()
         && meta.len() > limits.max_input_bytes
     {

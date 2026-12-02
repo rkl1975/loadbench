@@ -746,11 +746,13 @@ impl McpSandbox {
     /// Jail a replay log path: it must be a workspace-relative regular file (no absolute paths,
     /// `..` escapes, remote URIs or symlink escapes) no larger than the replay reader's input
     /// cap. Returns the path under the workspace root to hand to the replay engine.
-    pub fn jail_replay_source(&self, raw_path: &str) -> Result<PathBuf, SandboxError> {
+    pub fn jail_replay_source(&self, raw_path: &str) -> Result<std::fs::File, SandboxError> {
         let max = usize::try_from(loadbench_core::importers::replay::DEFAULT_MAX_INPUT_BYTES)
             .unwrap_or(usize::MAX);
         self.jail.validate_readable_capped(raw_path, false, max)?;
-        Ok(self.jail.root().join(raw_path.trim()))
+        // Hand the engine the cap-std handle itself: the trace is never re-opened by path,
+        // so a symlink swapped in after validation cannot redirect the read outside the jail.
+        Ok(self.jail.open_file(raw_path, false)?.into_std())
     }
 
     /// Reject the replay switches MCP never allows (`preserve_auth`, `replay_recorded_hosts`).

@@ -42,7 +42,8 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::importers::replay::{
-    ReaderStats, ReplayEvent, ReplayFormat, ReplayLimits, ReplayReadError, read_events_from_path,
+    ReaderStats, ReplayEvent, ReplayFormat, ReplayLimits, ReplayReadError, read_events_from_file,
+    read_events_from_path,
 };
 use crate::safety::{
     MaxRpsLimiter, SsrfPolicy, is_sensitive_header_name, is_sensitive_query_param,
@@ -412,21 +413,68 @@ pub async fn run_replay(
     ssrf: &SsrfPolicy,
     limiter: &MaxRpsLimiter,
 ) -> Result<ReplaySummary, ReplayError> {
+    run_replay_input(
+        ReplayInput::Path(source.to_path_buf()),
+        format,
+        options,
+        pool,
+        ssrf,
+        limiter,
+    )
+    .await
+}
+
+/// Like [`run_replay`], but reads from an already-open `file` (for example one opened
+/// through a `cap-std` workspace jail), so the trace is never re-opened by path.
+pub async fn run_replay_file(
+    file: std::fs::File,
+    format: ReplayFormat,
+    options: &ReplayOptions,
+    pool: Arc<TransportPool>,
+    ssrf: &SsrfPolicy,
+    limiter: &MaxRpsLimiter,
+) -> Result<ReplaySummary, ReplayError> {
+    run_replay_input(
+        ReplayInput::File(file),
+        format,
+        options,
+        pool,
+        ssrf,
+        limiter,
+    )
+    .await
+}
+
+enum ReplayInput {
+    Path(std::path::PathBuf),
+    File(std::fs::File),
+}
+
+async fn run_replay_input(
+    input: ReplayInput,
+    format: ReplayFormat,
+    options: &ReplayOptions,
+    pool: Arc<TransportPool>,
+    ssrf: &SsrfPolicy,
+    limiter: &MaxRpsLimiter,
+) -> Result<ReplaySummary, ReplayError> {
     options.validate()?;
 
     let (tx, mut rx) = mpsc::channel::<ReplayEvent>(1024);
     let limits = options.limits;
-    let path = source.to_path_buf();
+    let source_label = match &input {
+        ReplayInput::Path(path) => path.clone(),
+        ReplayInput::File(_) => std::path::PathBuf::from("<jailed trace file>"),
+    };
     let reader = tokio::task::spawn_blocking(move || {
-        read_events_from_path(
-            &path,
-            format,
-            &limits,
-            &mut |event| match tx.blocking_send(event) {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(_) => ControlFlow::Break(()),
-            },
-        )
+        let mut sink = |event| match tx.blocking_send(event) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
+        };
+        match input {
+            ReplayInput::Path(path) => read_events_from_path(&path, format, &limits, &mut sink),
+            ReplayInput::File(file) => read_events_from_file(file, format, &limits, &mut sink),
+        }
     });
 
     let slot_count = options.max_in_flight;
@@ -566,7 +614,7 @@ pub async fn run_replay(
         Ok(Err(err)) => {
             if summary.events_read == 0 && summary.reader.records_read == 0 {
                 return Err(ReplayError::Source {
-                    path: source.to_path_buf(),
+                    path: source_label,
                     source: err,
                 });
             }

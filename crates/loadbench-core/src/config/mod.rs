@@ -25,9 +25,9 @@ pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
     ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
     GrpcStepConfig, HooksConfig, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
-    RemoteWriteSpecConfig, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
-    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
-    WsStepConfig, WsSubprotocol, parse_duration,
+    RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
+    ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
+    TelemetryConfig, Timeouts, WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -339,7 +339,7 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         SpecKind::Grpc => Some(("grpc", "/kind".to_string())),
         SpecKind::Ws => Some(("ws", "/kind".to_string())),
         SpecKind::Sse => Some(("sse", "/kind".to_string())),
-        SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed => None,
+        SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed | SpecKind::Replay => None,
     };
     if proto_req.is_none() && spec.grpc.is_some() {
         proto_req = Some(("grpc", "/grpc".to_string()));
@@ -1084,6 +1084,32 @@ fn validate_spec_semantics_inner(
         validate_target_url(spec.kind, &spec.target, "/target")?;
     }
 
+    if spec.kind == SpecKind::Replay {
+        if !spec.scenarios.is_empty() || !spec.phases.is_empty() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: if spec.scenarios.is_empty() {
+                    "/phases".to_string()
+                } else {
+                    "/scenarios".to_string()
+                },
+                message: "kind 'replay' takes a 'replay' block, not 'phases' or 'scenarios'"
+                    .to_string(),
+            });
+        }
+    } else if spec.phases.is_empty() || spec.scenarios.is_empty() {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: if spec.phases.is_empty() {
+                "/phases".to_string()
+            } else {
+                "/scenarios".to_string()
+            },
+            message: format!(
+                "kind '{}' requires at least one entry in 'phases' and 'scenarios'",
+                spec_kind_name(spec.kind)
+            ),
+        });
+    }
+
     if !(allow_unresolved_placeholders && spec.timeouts.connect.contains("${")) {
         spec.timeouts.connect_duration()?;
     }
@@ -1451,6 +1477,21 @@ fn validate_mixed_step_target(
     Ok(())
 }
 
+/// Extract and validate the top-level `replay:` block of a validated spec document.
+///
+/// `Spec` deliberately carries no `replay` field (the block is read from the validated JSON
+/// document, `ValidatedSpec::document.value`, which already has `${ENV_VAR}` placeholders
+/// resolved). Returns `Ok(None)` when the block is absent.
+pub fn replay_config_from_value(document: &Value) -> Result<Option<ReplayConfig>, ConfigError> {
+    let Some(raw) = document.get("replay") else {
+        return Ok(None);
+    };
+    let cfg: ReplayConfig = serde_json::from_value(raw.clone())
+        .map_err(|e| ConfigError::Deserialization(format!("replay block: {e}")))?;
+    cfg.validate()?;
+    Ok(Some(cfg))
+}
+
 fn spec_kind_name(kind: SpecKind) -> &'static str {
     match kind {
         SpecKind::Http => "http",
@@ -1459,6 +1500,7 @@ fn spec_kind_name(kind: SpecKind) -> &'static str {
         SpecKind::Sse => "sse",
         SpecKind::Http3 => "http3",
         SpecKind::Mixed => "mixed",
+        SpecKind::Replay => "replay",
     }
 }
 
@@ -1479,14 +1521,18 @@ fn validate_target_url(
     }
     let scheme = parsed.scheme();
     let allowed = match kind {
-        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed => matches!(scheme, "http" | "https"),
+        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+            matches!(scheme, "http" | "https")
+        }
         SpecKind::Http3 => scheme == "https",
         SpecKind::Ws => matches!(scheme, "ws" | "wss"),
         SpecKind::Grpc => matches!(scheme, "http" | "https" | "grpc" | "grpcs"),
     };
     if !allowed {
         let expected = match kind {
-            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed => "'http' or 'https'",
+            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+                "'http' or 'https'"
+            }
             SpecKind::Http3 => "'https'",
             SpecKind::Ws => "'ws' or 'wss'",
             SpecKind::Grpc => "'http', 'https', 'grpc', or 'grpcs'",

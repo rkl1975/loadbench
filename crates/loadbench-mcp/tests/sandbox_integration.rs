@@ -74,8 +74,9 @@ fn parse_tool_json(res: rmcp::model::CallToolResult) -> Value {
 }
 
 #[test]
-fn tools_list_exposes_all_seven_mcp_tools() {
+fn tools_list_exposes_all_nine_mcp_tools() {
     let tools = all_tools();
+    assert_eq!(tools.len(), 9, "expected exactly 9 MCP tools");
     let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     for expected in [
         "validate_spec",
@@ -85,6 +86,8 @@ fn tools_list_exposes_all_seven_mcp_tools() {
         "scale_load",
         "stop_test",
         "diff_baseline",
+        "find_limit",
+        "replay",
     ] {
         assert!(names.contains(expected), "missing tool: {expected}");
     }

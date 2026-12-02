@@ -72,6 +72,14 @@ pub enum SandboxError {
     SetupTeardownDisabled,
     #[error("telemetry.metrics_server is disabled in MCP mode unless explicitly allowlisted")]
     MetricsServerDisabled,
+    #[error(
+        "replay preserve_auth: true is rejected in MCP mode: recorded credentials are always stripped"
+    )]
+    ReplayPreserveAuthRejected,
+    #[error(
+        "replay replay_recorded_hosts: true is rejected in MCP mode: recorded URLs are always rebased onto the target"
+    )]
+    ReplayRecordedHostsRejected,
     #[error("telemetry collector URL rejected by MCP SSRF policy: {0}")]
     TelemetrySsrf(String),
     #[error(transparent)]
@@ -735,6 +743,38 @@ impl McpSandbox {
         }
     }
 
+    /// Jail a replay log path: it must be a workspace-relative regular file (no absolute paths,
+    /// `..` escapes, remote URIs or symlink escapes) no larger than the replay reader's input
+    /// cap. Returns the path under the workspace root to hand to the replay engine.
+    pub fn jail_replay_source(&self, raw_path: &str) -> Result<PathBuf, SandboxError> {
+        let max = usize::try_from(loadbench_core::importers::replay::DEFAULT_MAX_INPUT_BYTES)
+            .unwrap_or(usize::MAX);
+        self.jail.validate_readable_capped(raw_path, false, max)?;
+        Ok(self.jail.root().join(raw_path.trim()))
+    }
+
+    /// Reject the replay switches MCP never allows (`preserve_auth`, `replay_recorded_hosts`).
+    pub fn reject_replay_unsafe_switches(
+        preserve_auth: bool,
+        replay_recorded_hosts: bool,
+    ) -> Result<(), SandboxError> {
+        if preserve_auth {
+            return Err(SandboxError::ReplayPreserveAuthRejected);
+        }
+        if replay_recorded_hosts {
+            return Err(SandboxError::ReplayRecordedHostsRejected);
+        }
+        Ok(())
+    }
+
+    /// Effective operator policy for tools that carry no spec `safety` block (`replay`).
+    #[must_use]
+    pub fn operator_effective_policy(&self) -> EffectivePolicy {
+        self.config
+            .operator_policy
+            .intersect(&config::SafetyConfig::default())
+    }
+
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
     pub async fn open_jailed_feeders(
         &self,
@@ -913,6 +953,22 @@ impl McpSandbox {
                 .is_some_and(|arr| !arr.is_empty());
             if has_setup || has_teardown {
                 return Err(SandboxError::SetupTeardownDisabled);
+            }
+        }
+
+        if let Some(replay) = doc.get("replay").and_then(serde_json::Value::as_object) {
+            let flag = |key: &str| {
+                replay
+                    .get(key)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
+            Self::reject_replay_unsafe_switches(
+                flag("preserve_auth"),
+                flag("replay_recorded_hosts"),
+            )?;
+            if let Some(source) = replay.get("source").and_then(serde_json::Value::as_str) {
+                self.jail_replay_source(source)?;
             }
         }
 

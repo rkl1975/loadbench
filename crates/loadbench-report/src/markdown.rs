@@ -215,6 +215,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         };
 
         let baseline = make("base", 100.0, 40.0);

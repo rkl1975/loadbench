@@ -568,6 +568,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         }
     }
 

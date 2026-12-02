@@ -195,6 +195,7 @@ async fn schedule_async(
         },
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -1126,6 +1127,7 @@ mod tests {
                 feeder_exhausted_error: false,
                 teardown: Default::default(),
                 errors: Vec::new(),
+                dispatch_lag_p99_ms: 0.0,
             },
             service_latency: loadbench_core::engine::LatencyStatsMs {
                 samples: 200,

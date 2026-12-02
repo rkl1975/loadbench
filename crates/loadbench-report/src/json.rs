@@ -94,6 +94,10 @@ pub struct RunReport {
     pub series: Vec<TimeSeriesBucket>,
     #[serde(default)]
     pub repeat_runs: Vec<RepeatRunSample>,
+    /// Capacity-discovery result embedded by `loadbench find-limit` (ADR-0013). Omitted from
+    /// JSON when absent so v1.0 reports round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityReport>,
 }
 
 impl RunReport {
@@ -240,16 +244,25 @@ pub struct GeneratorHealth {
     /// Number of latency samples clamped at the histogram ceiling.
     #[serde(default)]
     pub histogram_overflow_count: u64,
+    /// p99 open-loop dispatch lag in milliseconds (scheduled vs actual iteration start).
+    /// Defaults to `0.0` for reports written before v0.7.0.
+    #[serde(default)]
+    pub dispatch_lag_p99_ms: f64,
 }
 
 impl GeneratorHealth {
     /// CPU utilization threshold above which generator-health warnings are emitted.
     pub const CPU_WARN_THRESHOLD_PCT: f64 = 85.0;
 
+    /// p99 dispatch-lag threshold (ms) above which the generator is considered saturated.
+    pub const DISPATCH_LAG_WARN_P99_MS: f64 = 50.0;
+
     /// Returns `true` if `worker_cpu_pct > 85.0` or `dropped_iterations > 0`.
     #[must_use]
     pub fn has_warnings(&self) -> bool {
-        self.worker_cpu_pct > Self::CPU_WARN_THRESHOLD_PCT || self.dropped_iterations > 0
+        self.worker_cpu_pct > Self::CPU_WARN_THRESHOLD_PCT
+            || self.dropped_iterations > 0
+            || self.dispatch_lag_p99_ms > Self::DISPATCH_LAG_WARN_P99_MS
     }
 
     /// Return explicit human-readable generator-health warnings.
@@ -267,6 +280,13 @@ impl GeneratorHealth {
             out.push(format!(
                 "Generator health warning ({label}): dropped_iterations={} (> 0); open-loop pacing could not sustain target arrival rate",
                 self.dropped_iterations
+            ));
+        }
+        if self.dispatch_lag_p99_ms > Self::DISPATCH_LAG_WARN_P99_MS {
+            out.push(format!(
+                "Generator health warning ({label}): dispatch_lag_p99_ms={:.1} exceeds {:.1} ms; the generator fell behind its arrival schedule",
+                self.dispatch_lag_p99_ms,
+                Self::DISPATCH_LAG_WARN_P99_MS
             ));
         }
         out
@@ -374,6 +394,78 @@ pub struct TimeSeriesBucket {
     pub error_snippet: Option<String>,
 }
 
+/// Why a `find-limit` capacity search stopped. Serialized as `snake_case` strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityStopReason {
+    /// Upper and lower bounds converged within the configured tolerance.
+    Converged,
+    /// `--max-probes` budget exhausted.
+    MaxProbes,
+    /// `--max-total-duration` / `OperatorPolicy.max_duration` budget exhausted.
+    MaxDuration,
+    /// Search reached the operator `max_rps` ceiling without failing.
+    PolicyCeiling,
+    /// Search reached `--max-rps` without failing.
+    SearchCeiling,
+    /// Even the starting rate failed thresholds or generator health.
+    FailedAtStart,
+    /// Interrupted by SIGINT or an abort condition.
+    Aborted,
+}
+
+/// What limited throughput at the discovered capacity (ADR-0013 bottleneck classification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityBottleneck {
+    /// The target breached an SLO threshold (latency / error rate): a genuine service limit.
+    TargetSlo,
+    /// The load generator saturated (`dropped_iterations` or `dispatch_lag_p99_ms`), so the
+    /// measured limit is a lower bound on the target's real capacity.
+    GeneratorSaturation,
+    /// No failing probe was observed (search stopped on a budget or ceiling).
+    Unknown,
+}
+
+/// One fixed-rate probe executed by `loadbench find-limit`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CapacityProbe {
+    pub index: usize,
+    /// Requested arrival rate (already clamped to the operator `max_rps`).
+    pub target_rps: f64,
+    pub achieved_rps: f64,
+    pub p99_ms: f64,
+    pub error_rate: f64,
+    #[serde(default)]
+    pub dropped_iterations: u64,
+    #[serde(default)]
+    pub dispatch_lag_p99_ms: f64,
+    pub duration_secs: f64,
+    /// `true` when thresholds and generator health all passed at this rate.
+    pub passed: bool,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+}
+
+/// Capacity-discovery result (`RunReport.capacity`) produced by `loadbench find-limit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapacityReport {
+    /// Highest probed rate that passed every threshold and generator-health check.
+    pub max_sustainable_rps: f64,
+    /// Rate at the knee (maximum curvature) of the `(rate, p99)` curve, when determinable.
+    #[serde(default)]
+    pub knee_rps: Option<f64>,
+    /// p99 latency (ms) observed at `knee_rps`.
+    #[serde(default)]
+    pub knee_p99_ms: Option<f64>,
+    pub stop_reason: CapacityStopReason,
+    pub bottleneck: CapacityBottleneck,
+    /// Operator `max_rps` ceiling applied to every probe, if any.
+    #[serde(default)]
+    pub policy_max_rps: Option<u64>,
+    pub probes: Vec<CapacityProbe>,
+}
+
 /// Individual repeat-run sample used to compute bootstrap confidence intervals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepeatRunSample {
@@ -414,6 +506,7 @@ mod tests {
                 dropped_iterations: 0,
                 policy_throttled_total: 0,
                 histogram_overflow_count: 0,
+                dispatch_lag_p99_ms: 0.0,
             },
             summary: RunSummary {
                 http_reqs_total: 1000,
@@ -449,6 +542,7 @@ mod tests {
             }],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         }
     }
 

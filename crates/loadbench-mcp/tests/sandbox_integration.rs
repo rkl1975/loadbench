@@ -500,6 +500,7 @@ fn write_baseline_report(path: &Path) {
         errors: vec![],
         series: vec![],
         repeat_runs: vec![],
+        capacity: None,
     };
     let json = serde_json::to_string_pretty(&report).unwrap();
     std::fs::write(path, json).unwrap();
@@ -521,6 +522,7 @@ async fn async_run_lifecycle_scale_load_clamping_stop_results_and_diff() {
             allow_loopback_ports: vec![addr.port()],
             ..Default::default()
         },
+        max_duration: None,
     };
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
@@ -1385,6 +1387,7 @@ service OrderService {
                 allow_loopback_ports: vec![addr.port()],
                 ..Default::default()
             },
+            max_duration: None,
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
@@ -2030,6 +2033,7 @@ mod scripting_sandbox_tests {
                 allow_loopback_ports: vec![addr.port()],
                 ..Default::default()
             },
+            max_duration: None,
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
@@ -2572,6 +2576,7 @@ scenarios:
                 allow_loopback_ports: vec![target_addr.port(), collector_addr.port()],
                 ..Default::default()
             },
+            max_duration: None,
         };
         let collector_sandbox = McpSandbox::new(McpSandboxConfig {
             workspace_root: workspace.to_path_buf(),

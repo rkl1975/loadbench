@@ -151,6 +151,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         };
         let mut f = std::fs::File::create(path).unwrap();
         report.write_json(&mut f, &Redactor::new()).unwrap();

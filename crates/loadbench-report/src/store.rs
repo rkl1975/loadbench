@@ -544,6 +544,7 @@ mod tests {
             errors: Vec::new(),
             series: Vec::new(),
             repeat_runs: Vec::new(),
+            capacity: None,
         }
     }
 

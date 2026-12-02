@@ -710,6 +710,7 @@ mod tests {
                 dropped_iterations: 3,
                 policy_throttled_total: 1,
                 histogram_overflow_count: 0,
+                dispatch_lag_p99_ms: 0.0,
             },
             summary: RunSummary {
                 http_reqs_total: 500,
@@ -791,6 +792,7 @@ mod tests {
                 },
             ],
             repeat_runs: vec![],
+            capacity: None,
         }
     }
 

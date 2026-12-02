@@ -525,6 +525,7 @@ pub(crate) fn parse_url(raw: &str) -> Result<ParsedUrl, CurlImportError> {
         ));
     }
 
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     let host = extract_host(authority);
     if host.is_empty() {
         return Err(CurlImportError::InvalidUrl(
@@ -539,7 +540,7 @@ pub(crate) fn parse_url(raw: &str) -> Result<ParsedUrl, CurlImportError> {
     };
 
     Ok(ParsedUrl {
-        target: format!("{scheme}://{authority}"),
+        target: format!("{scheme}://{host_port}"),
         host: host.to_string(),
         path: path.to_string(),
         query,
@@ -869,5 +870,42 @@ mod tests {
             import_curl("curl -X OPTIONS https://example.com"),
             Err(CurlImportError::UnsupportedMethod("OPTIONS".to_string()))
         );
+    }
+
+    #[test]
+    fn import_curl_strips_userinfo_from_target_and_preserves_at_in_path_and_query() {
+        let cmd =
+            "curl 'https://user:s3cr3t@api.example.com:8443/users/@alice?contact=bob@example.com'";
+        let res = import_curl(cmd).expect("import should succeed");
+        assert!(
+            res.yaml
+                .contains("target: \"https://api.example.com:8443\"")
+        );
+        assert!(res.yaml.contains("allow_hosts: [\"api.example.com\"]"));
+        assert!(
+            res.yaml
+                .contains("get: \"/users/@alice?contact=bob@example.com\"")
+        );
+        assert!(!res.yaml.contains("user:s3cr3t"));
+        assert!(!res.yaml.contains("s3cr3t"));
+        config::validate_str(&res.yaml).expect("generated YAML must pass schema validation");
+
+        let cmd_no_port = "curl 'https://user:s3cr3t@api.example.com/v1'";
+        let res_no_port = import_curl(cmd_no_port).expect("import without port should succeed");
+        assert!(
+            res_no_port
+                .yaml
+                .contains("target: \"https://api.example.com\"")
+        );
+        assert!(!res_no_port.yaml.contains("s3cr3t"));
+        config::validate_str(&res_no_port.yaml).expect("no-port YAML must pass validation");
+
+        let cmd_ipv6 = "curl 'http://user:s3cr3t@[::1]:8080/v1/@me?at=x@y'";
+        let res_ipv6 = import_curl(cmd_ipv6).expect("import IPv6 should succeed");
+        assert!(res_ipv6.yaml.contains("target: \"http://[::1]:8080\""));
+        assert!(res_ipv6.yaml.contains("allow_hosts: [\"::1\"]"));
+        assert!(res_ipv6.yaml.contains("get: \"/v1/@me?at=x@y\""));
+        assert!(!res_ipv6.yaml.contains("s3cr3t"));
+        config::validate_str(&res_ipv6.yaml).expect("IPv6 YAML must pass validation");
     }
 }

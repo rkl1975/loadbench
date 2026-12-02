@@ -35,3 +35,7 @@ uuid.workspace = true
 [build-dependencies]
 protox = "0.8"
 tonic-build = "0.13"
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

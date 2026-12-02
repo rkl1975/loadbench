@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
-use loadbench_core::config::{CompiledFeatures, Spec, SpecKind};
+use loadbench_core::config::{
+    CompiledFeatures, Spec, scenario_targets, spec_requires_grpc, spec_requires_ws,
+};
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{EffectivePolicy, SsrfPolicy};
@@ -896,6 +898,7 @@ impl ClusterService for CoordinatorService {
                 http3: f.http3,
                 telemetry: f.telemetry,
                 scripting: f.scripting,
+                m5_spec: f.m5_spec,
             })
             .unwrap_or_default();
 
@@ -1722,6 +1725,7 @@ pub async fn run_worker_session_with_options(
             http3: compiled.http3,
             telemetry: compiled.telemetry,
             scripting: compiled.scripting,
+            m5_spec: compiled.m5_spec,
         }),
     });
     if !token.is_empty()
@@ -2112,6 +2116,9 @@ async fn execute_worker_spec_run(
         )))
     })?;
     policy_ceiling.check_target_url(&worker_spec.target)?;
+    for (_, target) in scenario_targets(&worker_spec) {
+        policy_ceiling.check_target_url(&target)?;
+    }
     // Defense in depth: workers never run lifecycle steps or export telemetry directly.
     worker_spec.setup.clear();
     worker_spec.teardown.clear();
@@ -2187,14 +2194,11 @@ async fn execute_worker_spec_run(
     }
     if let Some(conn_cap) = clamped_connections {
         let cap = usize::try_from(conn_cap).unwrap_or(usize::MAX);
-        match worker_spec.kind {
-            SpecKind::Grpc => {
-                runner_options = runner_options.with_max_grpc_connections(cap);
-            }
-            SpecKind::Ws => {
-                runner_options = runner_options.with_max_ws_connections(cap);
-            }
-            _ => {}
+        if spec_requires_grpc(&worker_spec) {
+            runner_options = runner_options.with_max_grpc_connections(cap);
+        }
+        if spec_requires_ws(&worker_spec) {
+            runner_options = runner_options.with_max_ws_connections(cap);
         }
     }
     #[cfg(feature = "protocols")]
@@ -2335,23 +2339,17 @@ pub async fn resolve_spec_proto_bundle(
     tls: &loadbench_core::transport::TlsOptions,
     max_bundle_bytes: u64,
 ) -> Result<Option<ProtoBundleData>, ClusterError> {
-    if spec.kind != SpecKind::Grpc {
+    if !spec_requires_grpc(spec) {
         return Ok(None);
     }
     let Some(grpc_cfg) = &spec.grpc else {
         return Err(ClusterError::Config(
             loadbench_core::config::ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
-                message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
+                message: "gRPC steps require top-level 'grpc' configuration".to_string(),
             },
         ));
     };
-    let target_uri: tonic::transport::Uri = spec.target.parse().map_err(|e| {
-        ClusterError::Config(loadbench_core::config::ConfigError::SemanticValidation {
-            instance_path: "/target".to_string(),
-            message: format!("invalid gRPC target URI '{}': {e}", spec.target),
-        })
-    })?;
     let connector = Arc::new(
         loadbench_core::protocols::ProtocolConnector::with_ssrf_policy(
             dns,
@@ -2361,10 +2359,38 @@ pub async fn resolve_spec_proto_bundle(
         )
         .map_err(|e| ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(e)))?,
     );
-    let bytes =
-        loadbench_core::protocols::resolve_grpc_descriptor_bytes(grpc_cfg, connector, &target_uri)
+    let protocol_err = |e| ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(e));
+    // Local descriptors cover every target; only reflection has to ask each one.
+    let uses_reflection = grpc_cfg.descriptor_set.is_none() && grpc_cfg.proto_files.is_empty();
+    let mut targets = loadbench_core::config::grpc_step_targets(spec);
+    if targets.is_empty() {
+        targets.push(spec.target.clone());
+    }
+    if !uses_reflection {
+        targets.truncate(1);
+    }
+    let mut sets = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let target_uri: tonic::transport::Uri = target.parse().map_err(|e| {
+            ClusterError::Config(loadbench_core::config::ConfigError::SemanticValidation {
+                instance_path: "/target".to_string(),
+                message: format!("invalid gRPC target URI '{target}': {e}"),
+            })
+        })?;
+        sets.push(
+            loadbench_core::protocols::resolve_grpc_descriptor_bytes(
+                grpc_cfg,
+                Arc::clone(&connector),
+                &target_uri,
+            )
             .await
-            .map_err(|e| ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(e)))?;
+            .map_err(protocol_err)?,
+        );
+    }
+    let bytes = match sets.as_slice() {
+        [single] => single.clone(),
+        many => loadbench_core::protocols::merge_descriptor_sets(many).map_err(protocol_err)?,
+    };
     let bundle = ProtoBundleData::from_bytes("grpc-descriptors", &bytes, max_bundle_bytes)?;
     Ok(Some(bundle))
 }

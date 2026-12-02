@@ -69,7 +69,7 @@ cargo build --release -p loadbench-cli --all-features
 
 ### Step 1: Scaffold a Scenario (`loadbench init`)
 
-Generate a schema-valid `loadbench.yaml` from a cURL command, HAR capture, OpenAPI 3.x spec, or Postman collection. Sensitive tokens/headers (`Authorization`, `Cookie`, API keys) are automatically replaced with `${ENV_VAR}` placeholders:
+Generate a schema-valid `loadbench.yaml` from a cURL command, HAR capture, OpenAPI 3.x spec, GraphQL schema, `.proto` file, or Postman, Insomnia, or Bruno collection. Sensitive tokens/headers (`Authorization`, `Cookie`, API keys) are automatically replaced with `${ENV_VAR}` placeholders:
 
 ```bash
 # From cURL
@@ -81,6 +81,10 @@ loadbench init --from-curl \
 loadbench init --from-openapi openapi.yaml -o loadbench.yaml
 loadbench init --from-postman collection.json -o loadbench.yaml
 loadbench init --from-har session.har -o loadbench.yaml
+loadbench init --from-graphql schema.graphql -o loadbench.yaml
+loadbench init --from-proto service.proto -o loadbench.yaml
+loadbench init --from-insomnia insomnia.json -o loadbench.yaml
+loadbench init --from-bruno ./bruno-collection -o loadbench.yaml
 ```
 
 ### Step 2: Validate Against the Embedded JSON Schema

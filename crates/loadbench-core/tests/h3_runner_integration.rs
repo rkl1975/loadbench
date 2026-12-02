@@ -768,3 +768,52 @@ scenarios:
 
     server.abort();
 }
+
+#[tokio::test]
+async fn mixed_journey_runs_http1_and_http3_steps_over_their_own_transports() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (h3_addr, cert_pem, h3_stats, h3_handle) = spawn_h3_app_server(false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = Arc::clone(&http_hits);
+    let http_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+    let yaml = format!(
+        "version: \"1\"\nkind: mixed\ntarget: \"http://{http_addr}\"\nphases:\n  - {{ name: p, executor: constant-vus, vus: 1, duration: 200ms }}\nscenarios:\n  - name: s\n    steps:\n      - name: plain\n        get: /plain\n        checks: [{{ status: 200 }}]\n      - name: quic\n        protocol: http3\n        target: \"https://127.0.0.1:{}\"\n        get: /quic\n",
+        h3_addr.port()
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .expect("valid mixed spec")
+        .spec
+        .unwrap();
+    let (effective, ssrf) = build_policy(true, None);
+    let runner = ScenarioRunner::new(
+        spec,
+        effective,
+        Some(ssrf),
+        Redactor::new(),
+        default_transport(Duration::from_secs(2), Some(cert_pem)),
+        Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+        16,
+    )
+    .await
+    .expect("build mixed runner");
+    let summary = runner.run(false).await.expect("run");
+    assert!(summary.completed_iterations >= 1);
+    let quic = h3_stats.requests.load(Ordering::SeqCst);
+    let plain = http_hits.load(Ordering::SeqCst);
+    assert!(plain >= 1 && quic >= 1, "plain={plain} quic={quic}");
+    assert!(plain.abs_diff(quic) <= 1, "plain={plain} quic={quic}");
+    http_handle.abort();
+    h3_handle.abort();
+}

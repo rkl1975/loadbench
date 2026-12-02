@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package events.v1;
+
+message Subscribe {
+  string topic = 1;
+}
+
+message Event {
+  string id = 1;
+  string body = 2;
+}
+
+message Ack {
+  int32 received = 1;
+}
+
+service EventService {
+  rpc Watch(Subscribe) returns (stream Event);
+  rpc Publish(stream Event) returns (Ack);
+  rpc Chat(stream Event) returns (stream Event);
+}

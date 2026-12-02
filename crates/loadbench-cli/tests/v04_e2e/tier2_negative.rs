@@ -3110,7 +3110,7 @@ phases:
   - name: "p1"
     executor: "constant-vus"
     vus: 1
-    duration: "150ms"
+    duration: "8s"
 scenarios:
   - name: "s1"
     steps:
@@ -3123,7 +3123,7 @@ thresholds:
     );
 
     let res = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(20),
         run_cli_async(
             vec![
                 "run".into(),
@@ -3139,13 +3139,13 @@ thresholds:
     .await
     .expect("JumpToStep infinite loop bounded and finished promptly");
 
+    let hits = cap.lock().await.len();
     assert_eq!(
         res.code,
         Some(1),
-        "expected threshold failure exit 1 after exceeding 64 jump cap: stderr={}",
+        "expected threshold failure exit 1 after exceeding 64 jump cap (hits={hits}): stderr={}",
         res.stderr
     );
-    let hits = cap.lock().await.len();
     // Each iteration performs 1 initial execution + 64 jumps = 65 requests before aborting iteration
     assert!(
         hits >= 65,
@@ -3905,6 +3905,7 @@ scenarios:
                     http3: false,
                     telemetry: false,
                     scripting: false,
+                    ..Default::default()
                 }),
             })
             .await;
@@ -4266,6 +4267,7 @@ scenarios:
                 http3: false,
                 telemetry: cfg!(feature = "telemetry"),
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await

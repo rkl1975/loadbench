@@ -4,7 +4,7 @@
 Usage: loadbench <COMMAND>
 ```
 
-Every subcommand below is verified against `loadbench --help` (`v0.4.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
+Every subcommand below is verified against `loadbench --help` (`v0.5.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
 
 ---
 
@@ -16,7 +16,7 @@ Every subcommand below is verified against `loadbench --help` (`v0.4.0`, built w
 | `schedule` | *(core)* | Run a scenario on a 5-field UTC cron schedule with SSRF-pinned webhook alerts |
 | `validate` | *(core)* | Validate YAML 1.2 + embedded v1 JSON Schema and `${ENV}` resolution |
 | `diff` | *(core)* | Compare a saved `RunReport` JSON against a baseline (`markdown`, `json`, `junit`) |
-| `init` | *(core)* | Scaffold `loadbench.yaml` from cURL, HAR 1.2, OpenAPI 3.x, or Postman v2.1 |
+| `init` | *(core)* | Scaffold `loadbench.yaml` from cURL, HAR 1.2, OpenAPI 3.x, Postman v2.1, GraphQL, `.proto`, Insomnia v4, or Bruno |
 | `report` | *(core)* | Render a zero-CDN offline single-file HTML report |
 | `index` | `object-store` | Generate a `.idx` byte-offset sidecar for local or remote datasets |
 | `mcp` | `mcp` | Run the sandboxed Model Context Protocol server (`stdio` or Streamable HTTP) |
@@ -127,6 +127,12 @@ Usage: loadbench init [OPTIONS]
 - `--from-har <PATH>` — Import a HAR 1.2 capture JSON.
 - `--from-openapi <PATH>` — Import an OpenAPI 3.0/3.1 YAML or JSON specification.
 - `--from-postman <PATH>` — Import a Postman v2.1 collection JSON (including nested folders and GraphQL request bodies).
+- `--from-graphql <PATH_OR_URL>` — Scaffold one step per root field from a `.graphql`/`.sdl` file, a saved introspection `.json`, or a live endpoint (`--features protocols`). Schemas must define at least one query field (mutation-only schemas are rejected); mutations are written in a second scenario with `weight: 0` so they never run alongside queries until you raise its weight; subscriptions are noted, not imported.
+  - Endpoint flags: `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts <H,...>`, `--tls-ca <PATH>`, `--header "Name: value"` (repeatable), `--policy <PATH>`. Introspection uses the SSRF-pinned connector and does not follow redirects.
+- `--from-proto <PATH>` — Scaffold one step per RPC from a `.proto` file or a directory tree (the directory is the import root, as in a buf module), with payloads synthesized from message descriptors (`--features protocols`; accepts `--header` as metadata).
+  - `--proto-include <DIR>` (repeatable) adds import roots, e.g. a module root or a vendored `googleapis` checkout for `google/api/*` imports.
+- `--from-insomnia <PATH>` — Import an Insomnia v4 export (JSON or YAML).
+- `--from-bruno <DIR>` — Import a Bruno collection directory (symbolic links and `environments/` are ignored).
 - `-o, --output <PATH>` — Write generated YAML to file (prints to `stdout` if omitted).
 
 ---
@@ -218,7 +224,7 @@ Usage: loadbench coordinator [OPTIONS]
 - `--allow-private-cidrs` — Allow private RFC1918 / ULA / CGNAT CIDRs
 - `--allow-non-loopback-metrics` — Allow `telemetry.metrics_server.bind` on non-loopback addresses
 - `--min-workers <N>` (default `1`) — Minimum number of workers required before starting `--spec` pre-flight and dispatch
-- `--connections <N>` — Total gRPC/WS connections to shard across workers
+- `--connections <N>` — Total gRPC/WS connections to shard across workers. Within a worker, a mixed spec splits its share evenly across distinct gRPC/WS targets (at least one connection per target).
 - `--tls-ca <PATH>` — Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
 
 ### `loadbench worker`

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File as CapFile};
 #[cfg(feature = "protocols")]
-use loadbench_core::config::SpecKind;
+use loadbench_core::config::spec_requires_grpc;
 use loadbench_core::config::{
     self, ConfigError, EnvLookup, EnvOptions, HooksConfig, MAX_YAML_BYTES, RhaiScriptSource, Spec,
     ValidatedSpec,
@@ -658,7 +658,7 @@ impl McpSandbox {
         Ok(())
     }
 
-    /// Load a `kind: grpc` spec's `.binpb` `descriptor_set` or `.proto` `proto_files` +
+    /// Load a `kind: grpc` (or `kind: mixed` with gRPC steps) spec's `.binpb` `descriptor_set` or `.proto` `proto_files` +
     /// `include_paths` strictly via `WorkspaceJail` (`cap-std`) handles and attach the resulting
     /// `DescriptorPool` to `options.grpc_descriptor_pool` so `ScenarioRunner` never touches `std::fs`.
     #[cfg(feature = "protocols")]
@@ -667,7 +667,7 @@ impl McpSandbox {
         spec: &Spec,
         options: &mut loadbench_core::engine::RunnerOptions,
     ) -> Result<(), SandboxError> {
-        if spec.kind != SpecKind::Grpc {
+        if !spec_requires_grpc(spec) {
             return Ok(());
         }
         let Some(grpc_cfg) = &spec.grpc else {
@@ -722,6 +722,17 @@ impl McpSandbox {
         }
 
         Ok(())
+    }
+
+    /// Validate that an importer input (file or directory) stays inside the workspace jail.
+    ///
+    /// No MCP tool runs importers today, so importer sources are deliberately *not* spec keys in
+    /// `JAILED_PATH_KEYS`; any future `init` tool must call this before reading a path.
+    pub fn validate_importer_path(&self, raw_path: &str) -> Result<(), SandboxError> {
+        match self.jail.open_dir(raw_path, false) {
+            Ok(_) => Ok(()),
+            Err(_) => self.jail.open_file(raw_path, false).map(|_| ()),
+        }
     }
 
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.

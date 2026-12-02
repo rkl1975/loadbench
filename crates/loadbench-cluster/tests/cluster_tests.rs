@@ -1135,6 +1135,7 @@ async fn worker_feature_parity_handshake_aborts_preflight_naming_worker_and_feat
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await
@@ -2427,6 +2428,339 @@ scenarios:
         let _ = coord_tx.send(true);
         let _ = coord_handle.await;
         let _ = grpc_stop.send(true);
+    }
+
+    #[tokio::test]
+    async fn mixed_spec_forwards_proto_bundle_and_shards_grpc_connections() {
+        let (grpc_addr, calls, tcp_conns, grpc_stop) = spawn_echo_grpc_server().await;
+        let proto_dir = temp_certs_dir("mixed_conn");
+        let proto_path = write_echo_proto(&proto_dir);
+
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "mixed"
+target: "http://127.0.0.1:1"
+grpc:
+  proto_files:
+    - "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 4
+    duration: "300ms"
+scenarios:
+  - name: "grpc_flow"
+    steps:
+      - name: "echo"
+        target: "http://{grpc_addr}"
+        grpc:
+          method: "test.echo.v1.EchoService/Echo"
+          json:
+            message: "vus4-conn1"
+        checks:
+          - grpc_status: 0
+"#,
+            proto_path.display()
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(Vec::new()),
+            ..Default::default()
+        };
+        let bundle = resolve_spec_proto_bundle(
+            &spec,
+            ssrf,
+            TransportTimeouts::default(),
+            dns,
+            &TlsOptions::default(),
+            50 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::remove_dir_all(&proto_dir).unwrap();
+
+        let worker_spec = prepare_worker_spec(&spec).unwrap();
+        assert_eq!(worker_spec.scenarios, spec.scenarios);
+        let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-mixed-conn1-w2",
+            Duration::from_millis(100),
+            None,
+        ));
+        coord_state.register_proto_bundle(bundle.clone()).await;
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut handles = Vec::new();
+        let mut states = Vec::new();
+        for id in ["w1", "w2"] {
+            let s = sec.clone();
+            let c = ceiling.clone();
+            let st = Arc::new(WorkerRuntimeState::new(id));
+            states.push(Arc::clone(&st));
+            let (_tx, rx) = watch::channel(false);
+            handles.push(tokio::spawn(async move {
+                run_worker_session(&s, id.to_string(), c, st, rx).await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord_state.connected_control_count().await < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        coord_state
+            .check_and_bind_feature_parity(&spec)
+            .await
+            .unwrap();
+
+        // vus: 4, connections: Some(1) across W = 2 => w1 gets (vus=4, conns=1), w2 gets (vus=0, conns=0).
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-mixed-conn1-w2".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus: 4,
+                max_in_flight: 4,
+                max_rps: 0,
+                duration_ms: 300,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: Some(bundle.to_proto_bundle()),
+                connections: Some(1),
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(states[0].effective_vus.load(Ordering::SeqCst), 4);
+        assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_vus.load(Ordering::SeqCst), 0);
+        assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 0);
+        assert_eq!(tcp_conns.load(Ordering::SeqCst), 1);
+        assert!(calls.load(Ordering::SeqCst) >= 4);
+
+        let _ = coord_state
+            .broadcast_stop("run-mixed-conn1-w2", "done")
+            .await;
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+        let _ = grpc_stop.send(true);
+    }
+
+    /// Start a coordinator and `workers`, bind `spec`, dispatch one run, and wait for the worker
+    /// sessions to end.
+    async fn run_mixed_cluster(
+        spec: &loadbench_core::config::Spec,
+        ceiling: WorkerPolicyCeiling,
+        workers: &[&str],
+        vus: u64,
+        connections: Option<u64>,
+    ) -> (Vec<Result<(), ClusterError>>, Vec<Arc<WorkerRuntimeState>>) {
+        let spec_yaml = serde_json::to_string(&prepare_worker_spec(spec).unwrap()).unwrap();
+        let coord_state = Arc::new(CoordinatorState::new(
+            "run-mixed-cluster",
+            Duration::from_millis(100),
+            None,
+        ));
+        let (coord_tx, coord_rx) = watch::channel(false);
+        let (coord_addr, coord_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&coord_state),
+            None,
+            coord_rx,
+        )
+        .await
+        .unwrap();
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{coord_addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let mut handles = Vec::new();
+        let mut states = Vec::new();
+        for id in workers {
+            let (s, c) = (sec.clone(), ceiling.clone());
+            let st = Arc::new(WorkerRuntimeState::new(*id));
+            states.push(Arc::clone(&st));
+            let (_tx, rx) = watch::channel(false);
+            let id = (*id).to_string();
+            handles.push(tokio::spawn(async move {
+                let _keep_open = _tx;
+                run_worker_session(&s, id, c, st, rx).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coord_state.connected_control_count().await < workers.len() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        coord_state
+            .check_and_bind_feature_parity(spec)
+            .await
+            .unwrap();
+        coord_state
+            .broadcast_start_run_scheduled(StartRunCommand {
+                run_id: "run-mixed-cluster".to_string(),
+                target_url: spec.target.clone(),
+                rate_per_sec: 0,
+                vus,
+                max_in_flight: vus,
+                max_rps: 0,
+                duration_ms: 300,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml,
+                proto_bundle: None,
+                connections,
+            })
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while !coord_state.all_workers_finished().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let _ = coord_state
+            .broadcast_stop("run-mixed-cluster", "done")
+            .await;
+        let mut results = Vec::new();
+        for h in handles {
+            let joined = tokio::time::timeout(Duration::from_secs(5), h).await;
+            results.push(joined.expect("worker session ends").expect("no panic"));
+        }
+        let _ = coord_tx.send(true);
+        let _ = coord_handle.await;
+        (results, states)
+    }
+
+    fn mixed_spec(steps: &str) -> loadbench_core::config::Spec {
+        let yaml = format!(
+            "version: \"1\"\nkind: mixed\ntarget: \"http://127.0.0.1:1\"\nphases:\n  - {{ name: p, executor: constant-vus, vus: 4, duration: 300ms }}\nscenarios:\n  - name: s\n    steps:\n{steps}"
+        );
+        validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_mixed_step_target_outside_its_allow_hosts() {
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_hosts: Some(vec!["127.0.0.1".to_string()]),
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // The spec-level target is allowed; only the per-step target is not.
+        let spec = mixed_spec("      - get: /\n        target: \"http://evil.example.net\"\n");
+        let (results, _) = run_mixed_cluster(&spec, ceiling, &["w1"], 1, None).await;
+        match &results[0] {
+            Err(ClusterError::PolicyViolation(url)) => assert!(url.contains("evil.example.net")),
+            other => panic!("expected PolicyViolation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_ws_steps_shard_connections_through_workers() {
+        use futures_util::{SinkExt, StreamExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let (c, f) = (Arc::clone(&conns), Arc::clone(&frames));
+        let server = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                c.fetch_add(1, Ordering::SeqCst);
+                let f = Arc::clone(&f);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if msg.is_text() {
+                            f.fetch_add(1, Ordering::SeqCst);
+                            if ws.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+            None,
+            &OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let spec = mixed_spec(&format!(
+            "      - target: \"ws://{ws_addr}\"\n        ws: {{ send_text: hi }}\n"
+        ));
+        // vus 4 and one connection across two workers: w1 gets the connection, w2 idles.
+        let (results, states) = run_mixed_cluster(&spec, ceiling, &["w1", "w2"], 4, Some(1)).await;
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 0);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        assert!(frames.load(Ordering::SeqCst) >= 4);
+        server.abort();
     }
 
     #[tokio::test]
@@ -3727,6 +4061,7 @@ scenarios:
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await
@@ -3752,6 +4087,7 @@ scenarios:
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                ..Default::default()
             }),
         })
         .await
@@ -4795,4 +5131,94 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
     let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle)
         .await
         .expect("coordinator server shut down cleanly");
+}
+
+#[tokio::test]
+async fn pre_v05_workers_are_refused_for_specs_using_v05_fields() {
+    use loadbench_cluster::pb::CompiledFeatures as PbCompiledFeatures;
+    use loadbench_cluster::pb::RegisterWorkerRequest;
+    use loadbench_core::config::{Spec, validate_str};
+
+    loadbench_core::transport::install_rustls_ring_provider();
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-m5-parity",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, _server) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+    // A v0.4 worker: every Cargo feature, but no `m5_spec` (it predates the field).
+    let reg = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "worker-v04".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures {
+                protocols: true,
+                http3: true,
+                telemetry: true,
+                scripting: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+
+    let spec = |steps: &str| -> Spec {
+        let yaml = format!(
+            "version: \"1\"\nkind: http\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - {{ name: p, executor: constant-vus, vus: 1, duration: 1s }}\nscenarios:\n  - name: s\n    steps:\n{steps}"
+        );
+        serde_json::from_value(validate_str(&yaml).unwrap().value).unwrap()
+    };
+    // Plain v0.4 specs still run on the old worker.
+    coord_state
+        .check_worker_feature_parity(&spec("      - get: /\n"))
+        .await
+        .unwrap();
+    for steps in [
+        "      - get: /\n        checks: [{ graphql_no_errors: true }]\n",
+        "      - get: /\n        extract: { s: { header: x-session } }\n",
+    ] {
+        let err = coord_state
+            .check_worker_feature_parity(&spec(steps))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClusterError::FeatureParityMismatch { ref worker_id, ref feature, .. }
+                    if worker_id == "worker-v04" && feature == "m5-spec"
+            ),
+            "{steps}: {err}"
+        );
+    }
+    let mut mixed = spec("      - get: /\n");
+    mixed.kind = loadbench_core::config::SpecKind::Mixed;
+    assert!(
+        coord_state
+            .check_worker_feature_parity(&mixed)
+            .await
+            .is_err()
+    );
 }

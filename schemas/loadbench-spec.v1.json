@@ -12,7 +12,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["http", "grpc", "ws", "sse", "http3"]
+      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed"]
     },
     "target": {
       "$ref": "#/$defs/stringOrEnv"
@@ -294,7 +294,15 @@
           "additionalProperties": { "type": "string" }
         },
         "json": {},
-        "calls_per_connection": { "$ref": "#/$defs/intOrEnv" }
+        "calls_per_connection": { "$ref": "#/$defs/intOrEnv" },
+        "mode": {
+          "type": "string",
+          "enum": ["unary", "server_streaming", "client_streaming", "bidi_streaming"]
+        },
+        "messages": { "type": "array", "items": { "type": "object" } },
+        "stream_feeder": { "$ref": "#/$defs/stringOrEnv" },
+        "send_interval": { "$ref": "#/$defs/durationOrEnv" },
+        "max_messages": { "$ref": "#/$defs/intOrEnv" }
       }
     },
     "wsStep": {
@@ -310,7 +318,21 @@
         "send_binary_base64": { "$ref": "#/$defs/stringOrEnv" },
         "frames": { "$ref": "#/$defs/intOrEnv" },
         "ping_interval": { "$ref": "#/$defs/durationOrEnv" },
-        "send_interval": { "$ref": "#/$defs/durationOrEnv" }
+        "send_interval": { "$ref": "#/$defs/durationOrEnv" },
+        "subprotocol": { "type": "string", "enum": ["graphql-transport-ws"] },
+        "connection_init": { "type": "object" },
+        "graphql": { "$ref": "#/$defs/graphqlRequest" },
+        "max_events": { "$ref": "#/$defs/intOrEnv" }
+      }
+    },
+    "graphqlRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["query"],
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "variables": { "type": "object" },
+        "operation_name": { "type": "string", "minLength": 1 }
       }
     },
     "sseStep": {
@@ -330,7 +352,9 @@
         "json": {},
         "body": { "type": "string" },
         "max_events": { "$ref": "#/$defs/intOrEnv" },
-        "collect_events": { "$ref": "#/$defs/boolOrEnv" }
+        "collect_events": { "$ref": "#/$defs/boolOrEnv" },
+        "preset": { "type": "string", "enum": ["graphql-sse"] },
+        "graphql": { "$ref": "#/$defs/graphqlRequest" }
       }
     },
     "step": {
@@ -338,6 +362,8 @@
       "additionalProperties": false,
       "properties": {
         "name": { "type": "string", "minLength": 1 },
+        "target": { "$ref": "#/$defs/stringOrEnv" },
+        "protocol": { "type": "string", "enum": ["http", "http3"] },
         "get": { "type": "string", "minLength": 1 },
         "post": { "type": "string", "minLength": 1 },
         "put": { "type": "string", "minLength": 1 },
@@ -368,6 +394,24 @@
                   "path": { "type": "string", "minLength": 1 },
                   "secret": { "type": "boolean" }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["header"],
+                "properties": {
+                  "header": { "type": "string", "minLength": 1 },
+                  "secret": { "type": "boolean" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["grpc_metadata"],
+                "properties": {
+                  "grpc_metadata": { "type": "string", "minLength": 1 },
+                  "secret": { "type": "boolean" }
+                }
               }
             ]
           }
@@ -387,6 +431,9 @@
               },
               "min_events": { "$ref": "#/$defs/intOrEnv" },
               "max_events": { "$ref": "#/$defs/intOrEnv" },
+              "min_messages": { "$ref": "#/$defs/intOrEnv" },
+              "max_messages": { "$ref": "#/$defs/intOrEnv" },
+              "graphql_no_errors": { "$ref": "#/$defs/boolOrEnv" },
               "jsonpath": { "type": "string", "minLength": 1 },
               "min_len": { "type": "integer", "minimum": 0 },
               "max_len": { "type": "integer", "minimum": 0 },

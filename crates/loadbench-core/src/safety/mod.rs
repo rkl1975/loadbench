@@ -8,7 +8,7 @@ pub mod taint;
 pub use policy::{
     CidrPermissions, EffectivePolicy, MaxRpsLimiter, OperatorCliOverrides, OperatorPolicy,
     PolicyThrottled, SafetyPolicyError, evaluate_policy_throttled_threshold,
-    ssrf_policy_for_telemetry,
+    ssrf_policy_for_telemetry, ssrf_policy_from_effective,
 };
 pub use preflight::{
     DEFAULT_EPHEMERAL_PORT_SPAN, NOFILE_HEADROOM, PreflightConfig, PreflightError, PreflightReport,

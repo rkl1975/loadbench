@@ -1,0 +1,67 @@
+version: "1"
+kind: "mixed"
+# Default base URL: HTTP and SSE steps use it directly, ws steps use the matching wss:// URL.
+target: "https://api.staging.example.com"
+
+safety:
+  allow_hosts:
+    - "api.staging.example.com"
+    - "grpc.staging.example.com"
+  max_rps: 100
+  max_in_flight: 32
+
+grpc:
+  proto_files: ["./examples/proto/events.proto"]
+  include_paths: ["./examples/proto"]
+
+phases:
+  - name: "steady_journey"
+    executor: "constant-arrival-rate"
+    rate: 5
+    duration: "30s"
+    max_in_flight: 32
+
+scenarios:
+  - name: "login_then_stream"
+    steps:
+      - name: "login"
+        post: "/v1/login"
+        json: { user: "demo", password: "${DEMO_PASSWORD}" }
+        extract:
+          token: { path: "$.token", secret: true }
+          session: { header: "x-session-id" }
+        checks:
+          - status: 200
+      - name: "watch"
+        target: "grpcs://grpc.staging.example.com:443"
+        grpc:
+          method: "events.v1.EventService/Watch"
+          mode: server_streaming
+          metadata: { authorization: "Bearer {{token}}" }
+          json: { topic: "{{session}}" }
+          max_messages: 5
+        extract:
+          trace: { grpc_metadata: "x-trace-id" }
+        checks:
+          - grpc_status: 0
+            min_messages: 1
+      - name: "subscribe"
+        ws:
+          path: "/graphql"
+          subprotocol: "graphql-transport-ws"
+          connection_init: { authorization: "Bearer {{token}}" }
+          graphql:
+            query: "subscription Orders { orders { id status } }"
+          max_events: 3
+        checks:
+          - min_events: 1
+            graphql_no_errors: true
+      - name: "asset"
+        protocol: "http3"
+        get: "/v1/asset"
+        headers: { x-trace-id: "{{trace}}" }
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_failed < 0.01"

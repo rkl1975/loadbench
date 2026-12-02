@@ -358,12 +358,20 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
     if let Some(step_rest) = step_subpath(segs.as_slice()) {
         match step_rest {
             ["hooks", "max_operations"] => return ScalarCoercionKind::Integer,
-            ["grpc", "calls_per_connection"] => return ScalarCoercionKind::Integer,
-            ["ws", "frames"] => return ScalarCoercionKind::Integer,
+            ["grpc", "calls_per_connection" | "max_messages"] => {
+                return ScalarCoercionKind::Integer;
+            }
+            ["checks", _, "graphql_no_errors"] => return ScalarCoercionKind::Boolean,
+            ["grpc", "send_interval"] => return ScalarCoercionKind::Duration,
+            ["ws", "frames" | "max_events"] => return ScalarCoercionKind::Integer,
             ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,
             ["sse", "max_events"] => return ScalarCoercionKind::Integer,
             ["sse", "collect_events"] => return ScalarCoercionKind::Boolean,
-            ["checks", _, "grpc_status" | "min_events" | "max_events"] => {
+            [
+                "checks",
+                _,
+                "grpc_status" | "min_events" | "max_events" | "min_messages" | "max_messages",
+            ] => {
                 return ScalarCoercionKind::Integer;
             }
             _ => {}

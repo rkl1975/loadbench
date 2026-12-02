@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::body::Incoming;
@@ -18,18 +20,44 @@ use loadbench_report::{
 use serde_json::{Map, Value};
 use tokio::net::TcpListener;
 
-fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "loadbench_mcp_{label}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loadbench_mcp_{label}_{}_{}_{id}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { path: dir }
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn unique_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 fn to_obj(val: Value) -> Option<Map<String, Value>> {
@@ -62,6 +90,41 @@ fn tools_list_exposes_all_seven_mcp_tools() {
     }
 }
 
+#[test]
+fn importer_inputs_are_confined_to_the_workspace() {
+    let base = unique_temp_dir("importer_jail");
+    let workspace = base.join("workspace");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(workspace.join("bruno")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(workspace.join("export.json"), "{}").unwrap();
+    std::fs::write(outside.join("export.json"), "{}").unwrap();
+    let mut rejected = vec![
+        "../outside".to_string(),
+        "../outside/export.json".to_string(),
+        outside.join("export.json").display().to_string(),
+        "missing.json".to_string(),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("export.json"), workspace.join("link.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("linkdir")).unwrap();
+        rejected.extend(["link.json".to_string(), "linkdir".to_string()]);
+    }
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace.to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+    for ok in ["export.json", "bruno", "./bruno"] {
+        sandbox.validate_importer_path(ok).expect(ok);
+    }
+    for bad in rejected {
+        assert!(sandbox.validate_importer_path(&bad).is_err(), "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn cap_std_rejects_path_traversal_and_symlink_escape() {
     let base = unique_temp_dir("jail");
@@ -78,7 +141,7 @@ async fn cap_std_rejects_path_traversal_and_symlink_escape() {
     std::os::unix::fs::symlink(&outside_file, workspace.join("escape_link.csv")).unwrap();
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         ..Default::default()
     })
     .unwrap();
@@ -169,8 +232,6 @@ scenarios:
     .await
     .unwrap_err();
     assert!(err.message.contains("baseline_path rejected"));
-
-    let _ = std::fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -189,7 +250,7 @@ async fn ambient_aws_credentials_are_isolated_unless_env_allowlisted() {
     let env = SandboxEnv::from_map(allow.clone(), ambient);
     let sandbox = McpSandbox::with_env(
         McpSandboxConfig {
-            workspace_root: workspace.clone(),
+            workspace_root: workspace.to_path_buf(),
             env_allow: allow,
             ..Default::default()
         },
@@ -249,15 +310,13 @@ scenarios:
     .unwrap();
     let parsed = parse_tool_json(res);
     assert_eq!(parsed["valid"], true, "expected valid spec, got {parsed}");
-
-    let _ = std::fs::remove_dir_all(workspace);
 }
 
 #[tokio::test]
 async fn rhai_setup_teardown_and_object_store_are_disabled_by_default() {
     let workspace = unique_temp_dir("caps");
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         ..Default::default()
     })
     .unwrap();
@@ -367,8 +426,6 @@ scenarios:
             .contains("object_store"),
         "expected object_store rejection, got {parsed}"
     );
-
-    let _ = std::fs::remove_dir_all(workspace);
 }
 
 #[test]
@@ -467,7 +524,7 @@ async fn async_run_lifecycle_scale_load_clamping_stop_results_and_diff() {
     };
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         operator_policy: policy,
         ..Default::default()
     })
@@ -628,8 +685,6 @@ scenarios:
             .is_some_and(|m| !m.is_empty()),
         "expected latency comparisons in diff JSON: {diff_json}"
     );
-
-    let _ = std::fs::remove_dir_all(workspace);
 }
 
 #[tokio::test]
@@ -640,7 +695,7 @@ async fn read_to_string_capped_and_diff_baseline_reject_oversized_files_and_dire
     std::fs::write(workspace.join("medium.txt"), "a".repeat(128)).unwrap();
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         ..Default::default()
     })
     .unwrap();
@@ -685,8 +740,6 @@ async fn read_to_string_capped_and_diff_baseline_reject_oversized_files_and_dire
         "expected size rejection, got: {}",
         err.message
     );
-
-    let _ = std::fs::remove_dir_all(workspace);
 }
 
 #[tokio::test]
@@ -701,7 +754,7 @@ async fn allow_unresolved_env_enforces_setup_teardown_feeders_post_env_paths_and
 
     let sandbox = McpSandbox::with_env(
         McpSandboxConfig {
-            workspace_root: workspace.clone(),
+            workspace_root: workspace.to_path_buf(),
             env_allow: env_allow.clone(),
             ..Default::default()
         },
@@ -893,8 +946,6 @@ scenarios:
     );
     assert_eq!(res["effective_policy"]["max_rps"], 42);
     assert_eq!(res["effective_policy"]["max_in_flight"], 7);
-
-    let _ = std::fs::remove_dir_all(workspace);
 }
 
 #[tokio::test]
@@ -904,7 +955,7 @@ async fn rhai_disabled_rejects_top_and_step_hooks_pre_and_post_env_and_runner_wi
     std::fs::write(workspace.join("hook.rhai"), "fn run() {}").unwrap();
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         ..Default::default()
     })
     .unwrap();
@@ -1116,8 +1167,6 @@ scenarios:
         .with_allow_scripting(false);
         assert!(runner.dry_run().await.is_ok());
     }
-
-    let _ = std::fs::remove_dir_all(workspace);
 }
 
 #[test]
@@ -1138,7 +1187,7 @@ fn workspace_jail_enforces_regular_file_dir_and_bytes_capped_boundaries() {
     }
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         ..Default::default()
     })
     .unwrap();
@@ -1191,8 +1240,6 @@ fn workspace_jail_enforces_regular_file_dir_and_bytes_capped_boundaries() {
         jail.read_bytes_capped("sub/hello.bin", false, 4),
         Err(SandboxError::FileTooLarge { max_bytes: 4, .. })
     ));
-
-    let _ = std::fs::remove_dir_all(base);
 }
 
 #[cfg(feature = "protocols")]
@@ -1341,7 +1388,7 @@ service OrderService {
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 operator_policy: policy,
                 env_allow: env_allow.clone(),
                 ..Default::default()
@@ -1708,7 +1755,87 @@ scenarios:
 "#
         );
 
-        for yaml in [grpc_proto_yaml, grpc_binpb_yaml] {
+        // A spec imported from a .proto outside the workspace cannot be validated or run.
+        let imported =
+            loadbench_core::importers::proto::import_proto_path(&outside.join("evil.proto"), &[]);
+        // evil.proto imports common.proto, which only exists inside the workspace.
+        assert!(imported.is_err());
+        std::fs::write(outside.join("common.proto"), COMMON_PROTO).unwrap();
+        for (path, valid) in [
+            (outside.join("evil.proto"), false),
+            (workspace.join("protos/orders.proto"), true),
+        ] {
+            let yaml = loadbench_core::importers::proto::import_proto_path(&path, &[])
+                .unwrap()
+                .yaml
+                .replace("${GRPC_TARGET}", &format!("http://{addr}"))
+                .replace(&format!("{}/", workspace.display()), "");
+            let res = parse_tool_json(
+                dispatch_tool(
+                    "validate_spec",
+                    to_obj(serde_json::json!({ "spec_yaml": yaml })),
+                    &sandbox,
+                    &registry,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(res["valid"], valid, "{res}");
+            if !valid {
+                let error = res["error"].as_str().unwrap();
+                assert!(error.contains("sandbox path violation"), "{error}");
+            }
+        }
+
+        // The same descriptors stay jailed when the gRPC step lives in a mixed journey.
+        let mixed_yaml = grpc_proto_yaml
+            .replace("kind: \"grpc\"", "kind: \"mixed\"")
+            .replace(
+                "- grpc:",
+                &format!("- target: \"http://{addr}\"\n        grpc:"),
+            );
+        assert!(mixed_yaml.contains("kind: \"mixed\""));
+        let escaped = mixed_yaml.replace("${GOOD_PROTO}", "../outside/evil.proto");
+        let rejected = parse_tool_json(
+            dispatch_tool(
+                "validate_spec",
+                to_obj(serde_json::json!({ "spec_yaml": escaped })),
+                &sandbox,
+                &registry,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rejected["valid"], false);
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("sandbox path violation")
+        );
+
+        // Hooks in a mixed spec are rejected before execution unless `allow_rhai` is set.
+        let hooked = mixed_yaml.replace(
+            "        grpc:",
+            "        hooks: { before_request: \"fn before_request(r) { r }\" }\n        grpc:",
+        );
+        let hook_res = dispatch_tool(
+            "run_test",
+            to_obj(serde_json::json!({ "spec_yaml": hooked })),
+            &sandbox,
+            &registry,
+        )
+        .await;
+        let hook_err = hook_res.expect_err("hooked mixed spec must be rejected");
+        assert!(
+            hook_err
+                .message
+                .contains("rhai scripting hooks are rejected"),
+            "expected RhaiDisabled, got {}",
+            hook_err.message
+        );
+
+        for yaml in [grpc_proto_yaml, grpc_binpb_yaml, mixed_yaml] {
             let start = parse_tool_json(
                 dispatch_tool(
                     "run_test",
@@ -1758,7 +1885,7 @@ scenarios:
         // 4. Swarm Note N2 non-regression: ws.path and sse.path are NOT rejected by JAILED_PATH_KEYS
         for allow_rhai in [false, true] {
             let n2_sandbox = McpSandbox::new(McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 allow_rhai,
                 ..Default::default()
             })
@@ -1808,8 +1935,6 @@ scenarios:
                 assert_eq!(res["valid"], true, "ws/sse path must not be jailed: {res}");
             }
         }
-
-        let _ = std::fs::remove_dir_all(base);
     }
 }
 
@@ -1908,7 +2033,7 @@ mod scripting_sandbox_tests {
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 operator_policy: policy,
                 env_allow: env_allow.clone(),
                 allow_rhai: true,
@@ -2066,8 +2191,6 @@ scenarios:
                 .any(|v| v == "from-cap-std"),
             "expected X-Jailed-Hook header from jailed .rhai script"
         );
-
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
@@ -2199,7 +2322,7 @@ mod telemetry_sandbox_tests {
 
         let default_sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 env_allow: env_allow.clone(),
                 ..Default::default()
             },
@@ -2259,7 +2382,7 @@ scenarios:
 
         // 2. allow_metrics_server: true permits metrics_server
         let ms_allowed_sandbox = McpSandbox::new(McpSandboxConfig {
-            workspace_root: workspace.clone(),
+            workspace_root: workspace.to_path_buf(),
             allow_metrics_server: true,
             ..Default::default()
         })
@@ -2285,7 +2408,7 @@ scenarios:
         //    - Redacts ${SECRET_TOKEN} from rejected collector URL errors
         let restricted_host_sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 operator_policy: OperatorPolicy {
                     allow_hosts: Some(vec!["trusted-collector.example.com".to_string()]),
                     ..Default::default()
@@ -2386,7 +2509,7 @@ scenarios:
         //    spec.safety.allow_hosts (which only lists "staging.example.com"), and does NOT widen
         //    effective_policy.allow_hosts.
         let split_host_sandbox = McpSandbox::new(McpSandboxConfig {
-            workspace_root: workspace.clone(),
+            workspace_root: workspace.to_path_buf(),
             operator_policy: OperatorPolicy {
                 allow_hosts: Some(vec![
                     "staging.example.com".to_string(),
@@ -2451,7 +2574,7 @@ scenarios:
             },
         };
         let collector_sandbox = McpSandbox::new(McpSandboxConfig {
-            workspace_root: workspace.clone(),
+            workspace_root: workspace.to_path_buf(),
             operator_policy: tel_policy,
             ..Default::default()
         })
@@ -2535,8 +2658,6 @@ scenarios:
             collector_hits.load(Ordering::Relaxed) >= 2,
             "expected remote_write + otlp exports to reach mock collector"
         );
-
-        let _ = std::fs::remove_dir_all(workspace);
     }
 
     #[tokio::test]
@@ -2551,7 +2672,7 @@ scenarios:
 
         let default_sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 env_allow: env_allow.clone(),
                 ..Default::default()
             },
@@ -2560,7 +2681,7 @@ scenarios:
         .unwrap();
         let allow_host_sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 operator_policy: OperatorPolicy {
                     allow_hosts: Some(vec!["trusted-collector.example.com".to_string()]),
                     ..Default::default()
@@ -2788,8 +2909,6 @@ scenarios:
                 "expected trusted host with unresolved port to pass (vus={vus_expr}): {res}"
             );
         }
-
-        let _ = std::fs::remove_dir_all(workspace);
     }
 
     #[tokio::test]
@@ -2804,7 +2923,7 @@ scenarios:
 
         let default_sandbox = McpSandbox::with_env(
             McpSandboxConfig {
-                workspace_root: workspace.clone(),
+                workspace_root: workspace.to_path_buf(),
                 env_allow: env_allow.clone(),
                 ..Default::default()
             },
@@ -2941,8 +3060,6 @@ scenarios:
                 );
             }
         }
-
-        let _ = std::fs::remove_dir_all(workspace);
     }
 }
 
@@ -2961,7 +3078,7 @@ async fn validate_spec_enforces_size_caps_matching_run_test() {
     std::fs::write(hooks_dir.join("big.rhai"), &over_1mib).unwrap();
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
-        workspace_root: workspace.clone(),
+        workspace_root: workspace.to_path_buf(),
         allow_rhai: true,
         ..Default::default()
     })
@@ -3086,6 +3203,4 @@ scenarios:
             "unexpected run_test error for big.rhai: {err:?}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(workspace);
 }

@@ -1,0 +1,34 @@
+version: "1"
+kind: "sse"
+target: "https://api.staging.example.com"
+
+safety:
+  allow_hosts: ["api.staging.example.com"]
+  max_rps: 50
+  max_in_flight: 16
+
+phases:
+  - name: "steady_subscriptions"
+    executor: "constant-vus"
+    vus: 5
+    duration: "30s"
+
+scenarios:
+  - name: "graphql_over_sse"
+    steps:
+      - name: "ticks"
+        sse:
+          path: "/graphql/stream"
+          preset: "graphql-sse"
+          headers: { authorization: "Bearer ${AUTH_TOKEN}" }
+          graphql:
+            query: "subscription Ticks($topic: String!) { ticks(topic: $topic) { at } }"
+            variables: { topic: "orders" }
+          max_events: 10
+        checks:
+          - status: 200
+            min_events: 1
+            graphql_no_errors: true
+
+thresholds:
+  - "http_req_failed < 0.01"

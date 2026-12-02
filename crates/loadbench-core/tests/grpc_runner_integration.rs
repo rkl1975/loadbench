@@ -1,5 +1,7 @@
 #![cfg(feature = "protocols")]
 
+mod support;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -1243,4 +1245,235 @@ scenarios:
     assert!(stats.hits.load(Ordering::SeqCst) > 0);
 
     server.abort();
+}
+
+/// Run `steps` against the in-process streaming server, returning the runner and its summary.
+async fn run_streaming(
+    tag: &str,
+    steps: &str,
+) -> (
+    ScenarioRunner,
+    loadbench_core::engine::RunSummary,
+    support::StreamServer,
+) {
+    let proto = support::StreamProto::new(tag);
+    let server = support::spawn_stream_server(proto.pool.clone()).await;
+    let yaml = format!(
+        "version: \"1\"\nkind: grpc\ntarget: \"http://{}\"\ngrpc: {{ proto_files: [\"{}\"] }}\nphases:\n  - {{ name: p, executor: constant-vus, vus: 2, duration: 250ms }}\nscenarios:\n  - name: streams\n    steps:\n{steps}",
+        server.addr,
+        proto.file.display()
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .expect("valid streaming spec")
+        .spec
+        .expect("materialized");
+    let (effective, ssrf) = build_policy(true, None);
+    let runner = ScenarioRunner::new(
+        spec,
+        effective,
+        Some(ssrf),
+        Redactor::new(),
+        default_transport(Duration::from_secs(1)),
+        Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+        16,
+    )
+    .await
+    .expect("build streaming runner");
+    let summary = runner.run(false).await.expect("run");
+    (runner, summary, server)
+}
+
+#[tokio::test]
+async fn grpc_streaming_modes_record_ttfm_and_inter_msg_and_pass_checks() {
+    let (runner, summary, server) = run_streaming(
+        "e2e_ok",
+        r#"      - name: server
+        grpc: { method: "stream.v1.StreamService/Server", mode: server_streaming, json: { text: s, count: 4, delay_ms: 5 } }
+        checks: [{ grpc_status: 0, min_messages: 4, max_messages: 4 }, { jsonpath: "$[3].index" }]
+      - name: client
+        grpc: { method: "stream.v1.StreamService/Client", mode: client_streaming, messages: [{ text: a }, { text: b }], send_interval: 5ms }
+        extract: { joined: "$.text" }
+        checks: [{ grpc_status: 0, min_messages: 1, max_messages: 1 }]
+      - name: bidi
+        grpc: { method: "stream.v1.StreamService/Bidi", mode: bidi_streaming, messages: [{ text: "{{joined}}" }, { text: y }], send_interval: 5ms }
+        checks: [{ grpc_status: 0, min_messages: 2, max_messages: 2 }]
+"#,
+    )
+    .await;
+    assert!(summary.completed_iterations >= 2);
+    assert_eq!(summary.http_req_failed, 0, "{:?}", summary.errors);
+    let received = server.stats.received.lock().unwrap();
+    assert!(
+        received.iter().any(|t| t == "a,b"),
+        "extract chains into a stream"
+    );
+
+    let agg = runner.histogram_aggregator().lock().unwrap();
+    let samples = |step: &str| {
+        agg.by_key(&MetricKey {
+            scenario: "streams".to_string(),
+            step: step.to_string(),
+            status_class: StatusClass::Success2xx,
+            phase_id: None,
+        })
+        .map_or(0, |h| h.len())
+    };
+    for mode in ["server", "client", "bidi"] {
+        let calls = samples(mode);
+        assert!(calls >= 2, "{mode}");
+        assert_eq!(samples(&format!("{mode}:ttfm")), calls, "{mode}");
+        let gaps = match mode {
+            "server" => 3 * calls,
+            "bidi" => calls,
+            _ => 0,
+        };
+        assert_eq!(samples(&format!("{mode}:inter_msg")), gaps, "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn grpc_streaming_message_bounds_and_status_fail_deterministically() {
+    for (check, expected) in [
+        ("{ min_messages: 4 }", "less than min_messages 4"),
+        ("{ max_messages: 2 }", "exceeds max_messages 2"),
+    ] {
+        let step = format!(
+            "      - name: s\n        grpc: {{ method: \"stream.v1.StreamService/Server\", mode: server_streaming, json: {{ count: 3 }} }}\n        checks: [{check}]\n"
+        );
+        let (_, summary, _server) = run_streaming("e2e_bounds", &step).await;
+        assert!(summary.completed_iterations >= 1);
+        assert_eq!(summary.check_failures_total, summary.http_reqs_total);
+        assert!(summary.errors.iter().all(|e| e.error.contains(expected)));
+    }
+
+    // A trailing non-OK status fails by default and satisfies an explicit grpc_status check.
+    for (checks, fails) in [
+        ("[]", true),
+        ("[{ grpc_status: 9, min_messages: 2 }]", false),
+    ] {
+        let step = format!(
+            "      - name: s\n        grpc: {{ method: \"stream.v1.StreamService/Server\", mode: server_streaming, json: {{ count: 2, fail_code: 9 }} }}\n        checks: {checks}\n"
+        );
+        let (_, summary, _server) = run_streaming("e2e_status", &step).await;
+        assert!(summary.http_reqs_total >= 1);
+        assert_eq!(summary.http_req_failed > 0, fails, "{:?}", summary.errors);
+    }
+}
+
+#[tokio::test]
+async fn grpc_streaming_authorization_metadata_is_redacted() {
+    for (mode, method, payload) in [
+        (
+            "server_streaming",
+            "Server",
+            "json: { count: 1, fail_code: 16, text: stream-secret-4411 }",
+        ),
+        (
+            "client_streaming",
+            "Client",
+            "messages: [{ fail_code: 16, text: stream-secret-4411 }]",
+        ),
+        (
+            "bidi_streaming",
+            "Bidi",
+            "messages: [{ fail_code: 16, text: stream-secret-4411 }]",
+        ),
+    ] {
+        let step = format!(
+            "      - name: s\n        grpc:\n          method: \"stream.v1.StreamService/{method}\"\n          mode: {mode}\n          metadata: {{ authorization: \"Bearer stream-secret-4411\" }}\n          {payload}\n"
+        );
+        let (_, summary, server) = run_streaming("e2e_redact", &step).await;
+        let seen = server.stats.auth.lock().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|a| a == "Bearer stream-secret-4411"));
+        assert!(!summary.errors.is_empty(), "{mode}");
+        let errors = serde_json::to_string(&summary.errors).unwrap();
+        assert!(!errors.contains("stream-secret-4411"), "{mode}: {errors}");
+        assert!(errors.contains(REDACTED));
+    }
+}
+
+#[tokio::test]
+async fn grpc_runner_rejects_oversized_descriptor_set_with_semantic_validation() {
+    use loadbench_core::config::ConfigError;
+    use loadbench_core::engine::RunnerError;
+    use loadbench_core::protocols::MAX_DESCRIPTOR_BYTES;
+
+    struct GuardDir(std::path::PathBuf);
+    impl Drop for GuardDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = GuardDir(std::env::temp_dir().join(format!(
+        "loadbench_grpc_oversize_{}_{nanos}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let huge_path = dir.0.join("huge.binpb");
+    let huge_file = std::fs::File::create(&huge_path).unwrap();
+    huge_file
+        .set_len((MAX_DESCRIPTOR_BYTES as u64) + 1)
+        .unwrap();
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "grpc"
+target: "http://127.0.0.1:50051"
+grpc:
+  descriptor_set: "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+          json: {{}}
+"#,
+        huge_path.display()
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let (eff, ssrf) = build_policy(true, None);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let err = match ScenarioRunner::new(
+        spec,
+        eff,
+        Some(ssrf),
+        Redactor::new(),
+        default_transport(Duration::from_millis(50)),
+        dns,
+        8,
+    )
+    .await
+    {
+        Ok(_) => panic!("oversized descriptor_set must fail ScenarioRunner::new"),
+        Err(e) => e,
+    };
+
+    match err {
+        RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path,
+            message,
+        }) => {
+            assert_eq!(instance_path, "/grpc/descriptor_set");
+            assert!(
+                message.contains("16777216") && message.contains("exceeds maximum allowed size"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected SemanticValidation error, got {other:?}"),
+    }
 }

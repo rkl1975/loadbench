@@ -387,6 +387,13 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             eprintln!("error: failed to materialize typed spec");
             return ExitCode::from(3);
         };
+        if spec.kind == config::SpecKind::Replay {
+            eprintln!(
+                "error: kind 'replay' is local-only in this release and cannot run on a coordinator; use `loadbench replay --spec {}` instead",
+                spec_path.display()
+            );
+            return ExitCode::from(3);
+        }
         if let Err(ConfigError::UnsupportedFeature {
             feature,
             capability,

@@ -986,14 +986,16 @@ fn otlp_span_to_raw(span: OtlpSpan) -> SpanOutcome {
 // ---------------------------------------------------------------------------------------------
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let mp = i64::from((m + 9) % 12);
     let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn civil_to_nanos(
@@ -1008,7 +1010,7 @@ fn civil_to_nanos(
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
         return None;
     }
-    let days = i128::from(days_from_civil(y, mo, d));
+    let days = i128::from(days_from_civil(y, mo, d)?);
     let secs = days * 86_400 + i128::from(h) * 3600 + i128::from(mi) * 60 + i128::from(s);
     Some(secs * 1_000_000_000 + i128::from(frac_nanos))
 }
@@ -1096,6 +1098,9 @@ fn parse_nginx_local_nanos(s: &str) -> Option<i128> {
         _ => return None,
     };
     let year: i64 = parts.next()?.parse().ok()?;
+    if !(1900..=9999).contains(&year) {
+        return None;
+    }
     let mut clock = parts.next()?.split(':');
     let h: u32 = clock.next()?.parse().ok()?;
     let mi: u32 = clock.next()?.parse().ok()?;
@@ -1438,5 +1443,19 @@ mod tests {
         )
         .expect_err("truncated document");
         assert!(matches!(err, ReplayReadError::Parse { .. }), "{err}");
+    }
+
+    #[test]
+    fn nginx_year_bounds_and_days_from_civil_guard_overflow() {
+        assert_eq!(
+            parse_nginx_local_nanos("10/Oct/99999999999999999:13:55:36 +0000"),
+            None
+        );
+        assert_eq!(parse_nginx_local_nanos("10/Oct/1899:13:55:36 +0000"), None);
+        assert_eq!(parse_nginx_local_nanos("10/Oct/10000:13:55:36 +0000"), None);
+        assert!(parse_nginx_local_nanos("10/Oct/1900:13:55:36 +0000").is_some());
+        assert!(parse_nginx_local_nanos("10/Oct/9999:13:55:36 +0000").is_some());
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
     }
 }

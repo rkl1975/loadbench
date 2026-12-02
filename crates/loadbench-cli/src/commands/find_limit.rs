@@ -98,7 +98,7 @@ pub struct FindLimitArgs {
     #[arg(long)]
     pub allow_non_loopback_metrics: bool,
     /// Write the JSON RunReport (with `capacity`) to this path
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, visible_alias = "output-json", value_name = "PATH")]
     pub output: Option<PathBuf>,
     /// Persist the report into this run-history directory
     #[arg(long, value_name = "DIR")]
@@ -135,6 +135,13 @@ pub fn execute_find_limit(args: &FindLimitArgs) -> ExitCode {
         eprintln!("error: failed to materialize typed spec");
         return ExitCode::from(3);
     };
+    if spec.kind == config::SpecKind::Replay {
+        eprintln!(
+            "error: kind 'replay' is local-only in this release; use `loadbench replay --spec {}` instead",
+            args.spec.display()
+        );
+        return ExitCode::from(3);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -552,6 +559,9 @@ mod tests {
         assert_eq!(cfg.health.max_dispatch_lag_p99_ms, 250.0);
         assert_eq!(cfg.health.max_dropped_ratio, 0.05);
         assert_eq!(args.tag, vec!["a", "b"]);
+
+        let alias_args = parse(&["--output-json", "cap.json"]);
+        assert_eq!(alias_args.output, Some(PathBuf::from("cap.json")));
     }
 
     #[test]

@@ -76,6 +76,11 @@ pub enum ReplayFormat {
     Otlp,
 }
 
+/// Slowest allowed replay speed (1000x slower than recorded).
+pub const MIN_REPLAY_SPEED: f64 = 0.001;
+/// Fastest allowed replay speed (1000x faster than recorded).
+pub const MAX_REPLAY_SPEED: f64 = 1000.0;
+
 /// Top-level `replay:` block, required when `kind: replay` and rejected for every other kind.
 ///
 /// The target host comes from the spec's `target`; rate and in-flight clamps from `safety`.
@@ -87,7 +92,7 @@ pub struct ReplayConfig {
     /// Trace format; `auto` (default) detects it from the content.
     #[serde(default)]
     pub format: ReplayFormat,
-    /// Time-scale factor applied to recorded inter-arrival offsets (`> 0`, default `1.0`).
+    /// Time-scale factor applied to recorded inter-arrival offsets (`0.001..=1000.0`, default `1.0`).
     #[serde(default = "default_replay_speed")]
     pub speed: f64,
     /// Send `POST`/`PUT`/`PATCH`/`DELETE` entries (default `false`: they are skipped and counted).
@@ -103,7 +108,8 @@ pub struct ReplayConfig {
 }
 
 impl ReplayConfig {
-    /// Validate field ranges (`source` non-empty, `speed` finite and `> 0`).
+    /// Validate field ranges (`source` non-empty, `speed` finite and within
+    /// `MIN_REPLAY_SPEED..=MAX_REPLAY_SPEED`).
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.source.trim().is_empty() {
             return Err(ConfigError::SemanticValidation {
@@ -111,10 +117,12 @@ impl ReplayConfig {
                 message: "replay.source must not be empty".to_string(),
             });
         }
-        if !self.speed.is_finite() || self.speed <= 0.0 {
+        if !self.speed.is_finite() || !(MIN_REPLAY_SPEED..=MAX_REPLAY_SPEED).contains(&self.speed) {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/replay/speed".to_string(),
-                message: "replay.speed must be a finite number greater than 0".to_string(),
+                message: format!(
+                    "replay.speed must be a finite number between {MIN_REPLAY_SPEED} and {MAX_REPLAY_SPEED}"
+                ),
             });
         }
         Ok(())
@@ -1015,4 +1023,56 @@ pub fn parse_duration(raw: &str, instance_path: &str) -> Result<Duration, Config
             })?;
 
     Ok(Duration::from_millis(total_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay_cfg(source: &str, speed: f64) -> ReplayConfig {
+        ReplayConfig {
+            source: source.to_string(),
+            format: ReplayFormat::Auto,
+            speed,
+            allow_mutations: false,
+            preserve_auth: false,
+            replay_recorded_hosts: false,
+        }
+    }
+
+    #[test]
+    fn replay_config_validate_enforces_speed_bounds_and_non_empty_source() {
+        assert!(
+            replay_cfg("./trace.har", MIN_REPLAY_SPEED)
+                .validate()
+                .is_ok()
+        );
+        assert!(replay_cfg("./trace.har", 1.0).validate().is_ok());
+        assert!(
+            replay_cfg("./trace.har", MAX_REPLAY_SPEED)
+                .validate()
+                .is_ok()
+        );
+
+        for bad_speed in [0.0005, 1000.1, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = replay_cfg("./trace.har", bad_speed)
+                .validate()
+                .expect_err("out-of-range or non-finite replay.speed must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/speed"
+                ),
+                "unexpected error for {bad_speed}: {err:?}"
+            );
+        }
+
+        let err = replay_cfg("   ", 1.0)
+            .validate()
+            .expect_err("whitespace-only replay.source must fail");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
+        ));
+    }
 }

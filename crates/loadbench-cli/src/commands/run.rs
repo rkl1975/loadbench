@@ -46,7 +46,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_in_flight: Option<u64>,
     /// Optional path to write the JSON run summary
-    #[arg(long)]
+    #[arg(long, visible_alias = "output")]
     pub output_json: Option<PathBuf>,
     /// Optional baseline run JSON path for inline regression diffing
     #[arg(long, value_name = "PATH")]
@@ -78,8 +78,13 @@ pub struct RunArgs {
     /// Persist the run report into this run-history directory
     #[arg(long, value_name = "DIR")]
     pub runs_dir: Option<PathBuf>,
-    /// Tag the persisted run (repeatable; requires --runs-dir)
-    #[arg(long = "tag", value_name = "TAG", requires = "runs_dir")]
+    /// Tag the persisted run (repeatable or comma-separated; requires --runs-dir)
+    #[arg(
+        long = "tag",
+        value_delimiter = ',',
+        value_name = "TAG",
+        requires = "runs_dir"
+    )]
     pub tags: Vec<String>,
 }
 
@@ -223,6 +228,13 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
         eprintln!("error: failed to materialize typed spec");
         return ExitCode::from(3);
     };
+    if spec.kind == config::SpecKind::Replay {
+        eprintln!(
+            "error: kind 'replay' is local-only in this release; use `loadbench replay --spec {}` instead",
+            args.spec.display()
+        );
+        return ExitCode::from(3);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -432,15 +444,22 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let mut first_runner = Some(runner);
     let mut runs: Vec<(DetailedRunSummary, f64)> = Vec::new();
     let mut run_error: Option<RunOutcomeError> = None;
+    let mut stopped_by_max_duration = false;
 
     for index in 0..repeat {
         if index > 0 {
             if repeat_ceiling_reached(loop_started, max_duration_secs) {
+                stopped_by_max_duration = true;
                 break;
             }
             if !cooldown.is_zero() {
+                if cooldown_exceeds_repeat_ceiling(loop_started, cooldown, max_duration_secs) {
+                    stopped_by_max_duration = true;
+                    break;
+                }
                 tokio::time::sleep(cooldown).await;
                 if repeat_ceiling_reached(loop_started, max_duration_secs) {
+                    stopped_by_max_duration = true;
                     break;
                 }
             }
@@ -480,8 +499,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             runs.len(),
             repeat,
             match max_duration_secs {
-                Some(secs) if repeat_ceiling_reached(loop_started, max_duration_secs) =>
-                    format!(" (operator max_duration of {secs}s reached)"),
+                Some(secs)
+                    if stopped_by_max_duration
+                        || repeat_ceiling_reached(loop_started, max_duration_secs) =>
+                {
+                    format!(" (operator max_duration of {secs}s reached)")
+                }
                 _ => String::new(),
             }
         );
@@ -523,19 +546,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             let summary = &detailed.summary;
             let mut report = build_run_report_with_details(&spec, &detailed, elapsed_secs);
             if repeat > 1 {
-                report.repeat_runs = runs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (d, _))| {
-                        let run_summary = build_run_report_with_details(&spec, d, 0.001).summary;
-                        loadbench_report::RepeatRunSample {
-                            run_index: i,
-                            http_req_duration_ms: run_summary.http_req_duration_ms,
-                            metrics: std::collections::BTreeMap::new(),
-                            error_rate: Some(run_summary.error_rate),
-                        }
-                    })
-                    .collect();
+                report.repeat_runs = build_repeat_run_samples(&spec, &runs);
             }
             let any_aborted = runs
                 .iter()
@@ -633,7 +644,36 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
 
 /// `true` once the elapsed repeat-loop time has reached the operator wall-clock ceiling.
 fn repeat_ceiling_reached(started: std::time::Instant, max_duration_secs: Option<u64>) -> bool {
-    max_duration_secs.is_some_and(|secs| started.elapsed().as_secs() >= secs)
+    max_duration_secs.is_some_and(|secs| started.elapsed() >= std::time::Duration::from_secs(secs))
+}
+
+/// `true` if sleeping `cooldown` would reach or exceed the operator wall-clock ceiling.
+fn cooldown_exceeds_repeat_ceiling(
+    started: std::time::Instant,
+    cooldown: std::time::Duration,
+    max_duration_secs: Option<u64>,
+) -> bool {
+    max_duration_secs.is_some_and(|secs| {
+        started.elapsed().saturating_add(cooldown) >= std::time::Duration::from_secs(secs)
+    })
+}
+
+fn build_repeat_run_samples(
+    spec: &Spec,
+    runs: &[(DetailedRunSummary, f64)],
+) -> Vec<loadbench_report::RepeatRunSample> {
+    runs.iter()
+        .enumerate()
+        .map(|(i, (d, _))| {
+            let run_summary = build_run_report_with_details(spec, d, 0.001).summary;
+            loadbench_report::RepeatRunSample {
+                run_index: i,
+                http_req_duration_ms: run_summary.http_req_duration_ms,
+                metrics: run_summary.metrics,
+                error_rate: Some(run_summary.error_rate),
+            }
+        })
+        .collect()
 }
 
 /// Index of the run with the median p95 (lower median for even counts), ties by position.
@@ -764,13 +804,32 @@ pub(crate) fn build_run_report_with_details(
         p99: detailed.service_latency.p99_ms,
         max: detailed.service_latency.max_ms,
     };
-    assemble_run_report(
+    let mut report = assemble_run_report(
         spec,
         &detailed.summary,
         stats,
         &detailed.threshold_outcomes,
         elapsed_secs,
-    )
+    );
+    if detailed.co_latency.samples > 0 {
+        report.summary.metrics.insert(
+            "iteration_co_duration".to_string(),
+            loadbench_report::MetricSummary {
+                unit: "ms".to_string(),
+                stats: loadbench_report::LatencyStats {
+                    samples: detailed.co_latency.samples,
+                    min: detailed.co_latency.min_ms,
+                    mean: detailed.co_latency.mean_ms,
+                    p50: detailed.co_latency.p50_ms,
+                    p90: detailed.co_latency.p90_ms,
+                    p95: detailed.co_latency.p95_ms,
+                    p99: detailed.co_latency.p99_ms,
+                    max: detailed.co_latency.max_ms,
+                },
+            },
+        );
+    }
+    report
 }
 
 fn assemble_run_report(
@@ -2195,5 +2254,88 @@ pub(crate) mod tests {
         assert!(!repeat_ceiling_reached(now, None));
         assert!(!repeat_ceiling_reached(now, Some(3600)));
         assert!(repeat_ceiling_reached(now, Some(0)));
+        assert!(!cooldown_exceeds_repeat_ceiling(
+            now,
+            std::time::Duration::from_secs(10),
+            None
+        ));
+        assert!(cooldown_exceeds_repeat_ceiling(
+            now,
+            std::time::Duration::from_secs(10),
+            Some(1)
+        ));
+        assert!(!cooldown_exceeds_repeat_ceiling(
+            now,
+            std::time::Duration::from_millis(100),
+            Some(3600)
+        ));
+    }
+
+    #[test]
+    fn build_repeat_run_samples_preserves_run_summary_metrics_and_co_latency() {
+        let spec = minimal_spec(Vec::new());
+        let detailed = DetailedRunSummary {
+            summary: make_summary(10.0, 20.0, 30.0),
+            service_latency: loadbench_core::engine::LatencyStatsMs {
+                samples: 200,
+                min_ms: 1.0,
+                mean_ms: 10.0,
+                p50_ms: 10.0,
+                p90_ms: 18.0,
+                p95_ms: 20.0,
+                p99_ms: 30.0,
+                p999_ms: 35.0,
+                max_ms: 40.0,
+            },
+            co_latency: loadbench_core::engine::LatencyStatsMs {
+                samples: 200,
+                min_ms: 1.5,
+                mean_ms: 12.0,
+                p50_ms: 11.0,
+                p90_ms: 22.0,
+                p95_ms: 25.0,
+                p99_ms: 35.0,
+                p999_ms: 40.0,
+                max_ms: 45.0,
+            },
+            scenario_stats: std::collections::BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: Vec::new(),
+        };
+
+        let samples = build_repeat_run_samples(&spec, &[(detailed, 1.0)]);
+        assert_eq!(samples.len(), 1);
+        let co = samples[0]
+            .metrics
+            .get("iteration_co_duration")
+            .expect("iteration_co_duration preserved in RepeatRunSample.metrics");
+        assert_eq!(co.unit, "ms");
+        assert_eq!(co.stats.samples, 200);
+        assert!((co.stats.p95 - 25.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn run_args_accepts_output_alias_and_comma_delimited_tags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+
+        let cli = Cli::try_parse_from([
+            "run",
+            "spec.yaml",
+            "--output",
+            "out.json",
+            "--runs-dir",
+            "runs",
+            "--tag",
+            "a,b",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.output_json, Some(PathBuf::from("out.json")));
+        assert_eq!(cli.args.tags, vec!["a", "b"]);
     }
 }

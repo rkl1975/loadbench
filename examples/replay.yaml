@@ -15,7 +15,8 @@ safety:
   max_in_flight: 50
 
 replay:
-  source: "./traces/sample.har"
+  # Trace paths resolve relative to the current working directory (run from repo root).
+  source: "./examples/traces/sample.har"
   format: "auto"
   speed: 2.0
   allow_mutations: false

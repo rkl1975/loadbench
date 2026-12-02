@@ -11,9 +11,9 @@
 //!   `x-goog-api-key`, `private-token`, `x-csrf-token`, `x-xsrf-token`, and every `x-amz-*` /
 //!   `x-ms-*` header) and every query parameter for which [`is_sensitive_query_param`] is true
 //!   (`key`, `api_key`, `token`, `access_token`, `sig`, the SigV4 `X-Amz-*` presign parameters, …)
-//!   is removed, as is any `user:password@` URL userinfo and the `_method` override parameter.
-//!   [`ReplayOptions::preserve_auth`] disables this. Method-override headers
-//!   (`x-http-method-override`, `x-http-method`, `x-method-override`) are always dropped.
+//!   is removed, as is any `user:password@` URL userinfo. [`ReplayOptions::preserve_auth`]
+//!   disables credential stripping. Method-override headers (`x-http-method-override`,
+//!   `x-http-method`, `x-method-override`) and the `_method` query parameter are always dropped.
 //! * **Mutation gate** (default): every method other than `GET`, `HEAD`, and `OPTIONS` (so
 //!   `POST`/`PUT`/`PATCH`/`DELETE` and any custom verb) is skipped and counted unless
 //!   [`ReplayOptions::allow_mutations`] is set.
@@ -56,10 +56,7 @@ use crate::transport::{RequestBody, TransportError, TransportPool, TransportRequ
 /// Default concurrent in-flight request ceiling when none is configured.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 256;
 
-/// Slowest allowed replay speed (1000x slower than recorded).
-pub const MIN_REPLAY_SPEED: f64 = 0.001;
-/// Fastest allowed replay speed (1000x faster than recorded).
-pub const MAX_REPLAY_SPEED: f64 = 1000.0;
+pub use crate::config::types::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED};
 
 /// Headers that describe the original connection or framing and are never replayed.
 const DROPPED_HEADERS: &[&str] = &[
@@ -234,6 +231,10 @@ pub fn rebase_url(recorded: &str, target: &Url) -> Result<Url, String> {
 /// Remove sensitive query parameters from `url` (original encoding of the rest is preserved).
 /// Returns the number removed.
 pub fn strip_sensitive_query(url: &mut Url) -> usize {
+    strip_query_params(url, true, true)
+}
+
+fn strip_query_params(url: &mut Url, strip_auth: bool, strip_method_override: bool) -> usize {
     let Some(query) = url.query().map(str::to_string) else {
         return 0;
     };
@@ -249,8 +250,10 @@ pub fn strip_sensitive_query(url: &mut Url) -> usize {
                 .decode_utf8_lossy()
                 .into_owned();
             // `_method` is a method-override convention (Rails, Laravel): never replay it.
-            if is_sensitive_query_param(&decoded) || decoded.trim().eq_ignore_ascii_case("_method")
-            {
+            let drop_auth = strip_auth && is_sensitive_query_param(&decoded);
+            let drop_method =
+                strip_method_override && decoded.trim().eq_ignore_ascii_case("_method");
+            if drop_auth || drop_method {
                 removed += 1;
                 false
             } else {
@@ -307,6 +310,8 @@ pub fn prepare_request(
         counters.stripped_query_params += strip_sensitive_query(&mut url) as u64;
         let _ = url.set_username("");
         let _ = url.set_password(None);
+    } else {
+        let _ = strip_query_params(&mut url, false, true);
     }
 
     let mut headers = HeaderMap::new();
@@ -556,7 +561,6 @@ async fn run_replay_input(
             }
             tokio::time::sleep((due - now).min(Duration::from_millis(50))).await;
         }
-        lags_ms.push(Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0);
 
         if limiter.check().is_err() {
             summary.policy_throttled += 1;
@@ -566,6 +570,7 @@ async fn run_replay_input(
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
             break;
         };
+        lags_ms.push(Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0);
         let slot = free_slots
             .lock()
             .ok()
@@ -590,6 +595,14 @@ async fn run_replay_input(
                 .execute(slot as u64, slot, transport_request, None)
                 .await;
             let latency_ms = began.elapsed().as_secs_f64() * 1000.0;
+            let err_msg = match &result {
+                Err(err)
+                    if !matches!(err, TransportError::Ssrf(_) | TransportError::Interrupted) =>
+                {
+                    Some(truncate_utf8(&err.to_string(), 200).to_string())
+                }
+                _ => None,
+            };
             if let Ok(mut a) = accum.lock() {
                 match result {
                     Ok(resp) => {
@@ -609,13 +622,13 @@ async fn run_replay_input(
                         }
                     }
                     Err(TransportError::Interrupted) => a.interrupted += 1,
-                    Err(err) => {
+                    Err(_) => {
                         a.sent += 1;
                         a.failed += 1;
                         a.latencies_ms.push(latency_ms);
-                        let mut msg = err.to_string();
-                        msg.truncate(200);
-                        *a.error_counts.entry(msg).or_default() += 1;
+                        if let Some(msg) = err_msg {
+                            *a.error_counts.entry(msg).or_default() += 1;
+                        }
                     }
                 }
             }
@@ -664,6 +677,17 @@ async fn run_replay_input(
     summary.dispatch_lag_p99_ms = percentile(&lags_ms, 99.0);
     summary.dispatch_lag_max_ms = lags_ms.iter().copied().fold(0.0, f64::max);
     Ok(summary)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[cfg(test)]
@@ -820,6 +844,31 @@ mod tests {
     }
 
     #[test]
+    fn preserve_auth_still_drops_method_override_headers_and_query_param() {
+        let mut o = opts("http://127.0.0.1:9000");
+        o.preserve_auth = true;
+        let ev = event(
+            "GET",
+            "https://prod.example.com/items?page=1&token=keep&_method=DELETE&%5Fmethod=PATCH",
+            &[
+                ("Authorization", "Bearer keep"),
+                ("X-HTTP-Method-Override", "DELETE"),
+                ("X-HTTP-Method", "PUT"),
+                ("X-Method-Override", "PATCH"),
+            ],
+        );
+        let mut c = PrepareCounters::default();
+        let req = prepare_request(&ev, &o, &mut c).unwrap();
+        assert_eq!(req.url.query(), Some("page=1&token=keep"));
+        assert_eq!(c.stripped_query_params, 0);
+        assert_eq!(c.stripped_headers, 0);
+        assert_eq!(req.headers.get("authorization").unwrap(), "Bearer keep");
+        assert!(req.headers.get("x-http-method-override").is_none());
+        assert!(req.headers.get("x-http-method").is_none());
+        assert!(req.headers.get("x-method-override").is_none());
+    }
+
+    #[test]
     fn mutation_gate_blocks_everything_but_get_head_options() {
         let mut o = opts("http://127.0.0.1:9000");
         let mut c = PrepareCounters::default();
@@ -890,5 +939,140 @@ mod tests {
         assert_eq!(percentile(&v, 99.0), 99.0);
         assert_eq!(percentile(&v, 50.0), 50.0);
         assert_eq!(percentile(&[], 99.0), 0.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_lag_includes_max_in_flight_queue_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::transport::{
+            DnsMode, DnsResolver, ShutdownController, TransportConfig, TransportPool,
+        };
+
+        struct TempTrace(PathBuf);
+        impl Drop for TempTrace {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let trace_path = std::env::temp_dir().join(format!(
+            "loadbench-replay-m2-{}-{}.ndjson",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(
+            &trace_path,
+            "{\"time_iso8601\":\"2024-03-01T12:00:00+00:00\",\"request\":\"GET /one HTTP/1.1\"}\n\
+             {\"time_iso8601\":\"2024-03-01T12:00:00+00:00\",\"request\":\"GET /two HTTP/1.1\"}\n",
+        )
+        .unwrap();
+        let trace = TempTrace(trace_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let server_reqs = Arc::clone(&req_count);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let server_reqs = Arc::clone(&server_reqs);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut pending = Vec::new();
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        pending.extend_from_slice(&buf[..n]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            if server_reqs.fetch_add(1, Ordering::SeqCst) == 0 {
+                                tokio::time::sleep(Duration::from_millis(70)).await;
+                            }
+                            if sock
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut options = ReplayOptions::new(Some(&format!("http://{addr}"))).unwrap();
+        options.max_in_flight = 1;
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(vec![]),
+            ..SsrfPolicy::default()
+        };
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let shutdown = ShutdownController::new();
+        let pool = Arc::new(
+            TransportPool::new(TransportConfig::default(), dns, shutdown)
+                .unwrap()
+                .with_ssrf_policy(ssrf.clone()),
+        );
+        let limiter = MaxRpsLimiter::new(None);
+
+        let summary = run_replay(
+            &trace.0,
+            ReplayFormat::Ndjson,
+            &options,
+            pool,
+            &ssrf,
+            &limiter,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(summary.requests_sent, 2);
+        assert_eq!(summary.succeeded, 2);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.policy_throttled, 0);
+        assert!(
+            summary.dispatch_lag_max_ms >= 40.0,
+            "expected max dispatch lag >= 40ms, got {}",
+            summary.dispatch_lag_max_ms
+        );
+        assert!(
+            summary.dispatch_lag_p99_ms >= 40.0,
+            "expected p99 dispatch lag >= 40ms, got {}",
+            summary.dispatch_lag_p99_ms
+        );
+    }
+
+    #[test]
+    fn truncate_utf8_respects_multibyte_char_boundaries_at_200_bytes() {
+        // 2-byte UTF-8 character ("é") spanning bytes 199..201.
+        let mut s_two = "a".repeat(199);
+        s_two.push('é');
+        s_two.push_str("tail");
+        let t_two = truncate_utf8(&s_two, 200);
+        assert!(t_two.len() <= 200);
+        assert_eq!(t_two.len(), 199);
+        assert_eq!(t_two, &"a".repeat(199));
+
+        // 4-byte UTF-8 character ("🦀") spanning bytes 198..202.
+        let mut s_four = "b".repeat(198);
+        s_four.push('🦀');
+        s_four.push_str("tail");
+        let t_four = truncate_utf8(&s_four, 200);
+        assert!(t_four.len() <= 200);
+        assert_eq!(t_four.len(), 198);
+        assert_eq!(t_four, &"b".repeat(198));
+
+        // Multi-byte TransportError formatted string truncates cleanly without panic.
+        let err = TransportError::Http(s_four);
+        let formatted = err.to_string();
+        let truncated = truncate_utf8(&formatted, 200);
+        assert!(truncated.len() <= 200);
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 }

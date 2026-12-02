@@ -49,7 +49,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--allow-hosts <HOSTS>` | none | Comma-separated host allowlist ceiling |
 | `--max-rps <N>` | none | Operator RPS ceiling override |
 | `--max-in-flight <N>` | none | Operator concurrency ceiling override |
-| `--output-json <PATH>` | none | Write redacted versioned `RunReport` JSON (`schema_version: "1.0"`) |
+| `--output-json <PATH>` (alias `--output`) | none | Write redacted versioned `RunReport` JSON (`schema_version: "1.0"`) |
 | `--baseline <PATH>` | none | Baseline `RunReport` JSON for inline regression gating |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
 | `--diff-format <FMT>` | `markdown` | Baseline diff output format (`markdown`, `json`, `junit`) |
@@ -60,7 +60,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--repeat <N>` | `1` | Run the scenario `N` times back to back; every run is recorded in `RunReport.repeat_runs` (input for `loadbench compare`). The report summary is taken from the median-p95 run; exit is `2` if any run aborted, else `1` if any run failed thresholds. Stops early (with a warning) once the operator `max_duration` is reached |
 | `--cooldown <DURATION>` | `0s` | Pause between repeats (e.g. `5s`, `500ms`) |
 | `--runs-dir <DIR>` | none | Persist the run report into a `RunHistoryStore` directory |
-| `--tag <TAG>` | none | Tag the persisted run (repeatable; requires `--runs-dir`) |
+| `--tag <TAG>` | none | Tag the persisted run (repeatable or comma-separated; requires `--runs-dir`) |
 
 ---
 
@@ -139,8 +139,8 @@ Usage: loadbench compare [OPTIONS]
 | `--current <PATH>` | none | Current `RunReport` JSON (repeatable) |
 | `--current-tag <TAG>` | none | Take the current sample from the most recent runs with this tag (requires `--runs-dir`; never overlaps the baseline window) |
 | `--current-last-n <N>` | `1` | Number of most recent `--current-tag` runs |
-| `--metric <NAME>` | `http_req_duration` | Metric to compare (repeatable): `http_req_duration`, `error_rate`, or a named latency metric |
-| `--quantile <Q>` | `p95` | Quantile to compare (repeatable): `min`, `mean`, `p50`, `p90`, `p95`, `p99`, `max` |
+| `--metric <NAME>` | `http_req_duration` | Metric to compare (repeatable): `http_req_duration`, `error_rate`, `iteration_co_duration` (populated on open-loop `run --repeat` runs), or any named latency metric present in `repeat_runs[].metrics` / `summary.metrics` |
+| `--quantile <Q>` | `p95` | Quantile to compare (repeatable): `min`, `mean`, `p50`, `p90`, `p95`, `p99`, `max` (or `value` when every `--metric` is `error_rate`) |
 | `--test <TEST>` | `mann-whitney` | `mann-whitney` (rank-based, robust to skew) or `welch` (unequal-variance t-test) |
 | `--alpha <ALPHA>` | `0.05` | Family-wise significance level, Holm-Bonferroni adjusted across every metric × quantile |
 | `--min-effect <PERCENT>` | `5` | Minimum relative change of the medians before a significant difference counts as a regression |
@@ -160,7 +160,7 @@ loadbench compare --runs-dir .loadbench/runs --baseline-tag main --last-n 10 --c
 
 ## `loadbench find-limit`
 
-Find the **max sustainable RPS** and the **knee of the latency curve** automatically, using local `ScenarioRunner` probes (cluster `find-limit` is deferred past M8). Each probe runs the spec's first scenario as a constant-arrival-rate step after an unmeasured warmup.
+Find the **max sustainable RPS** and the **knee of the latency curve** automatically, using local `ScenarioRunner` probes (cluster `find-limit` is deferred past M8). Each probe runs the spec's scenarios as a constant-arrival-rate step after an unmeasured warmup.
 
 ```text
 Usage: loadbench find-limit [OPTIONS] [SPEC]
@@ -180,8 +180,8 @@ Usage: loadbench find-limit [OPTIONS] [SPEC]
 | `--max-dropped-pct <PCT>` | `1` | Generator-health gate: a probe fails if more than this % of scheduled iterations were dropped |
 | `--max-dispatch-lag-ms <MS>` | `50` | Generator-health gate: a probe fails if p99 dispatch lag exceeds this |
 | `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--tls-ca`, `--allow-non-loopback-metrics` | as `run` | Safety policy (`operator_policy ∩ spec`) |
-| `--output <PATH>` | none | Write the `RunReport` JSON with embedded `capacity` |
-| `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` (`--tag` requires `--runs-dir`) |
+| `--output <PATH>` (alias `--output-json`) | none | Write the `RunReport` JSON with embedded `capacity` |
+| `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` (`--tag` is repeatable or comma-separated; requires `--runs-dir`) |
 
 **Algorithm:** the ramp doubles the rate while p99 stays within 1.5× of the first passing probe's p99, then switches to additive 25% steps. After the first failing probe it bisects `[last_passing, first_failing]` with cooldown pauses. A probe **fails** if any spec threshold fails, or `dropped_iterations` exceeds `--max-dropped-pct`, or `dispatch_lag_p99_ms` exceeds `--max-dispatch-lag-ms`.
 
@@ -213,11 +213,11 @@ Usage: loadbench replay [OPTIONS] [LOG]
 | `--replay-recorded-hosts` | `false` | Send to the recorded hosts instead of `--target` (requires an allow-hosts list; exits `3` without one) |
 | `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--tls-ca` | as `run` | Safety policy; every final URL is checked by `SsrfPolicy`, and requests over the `max_rps` ceiling are shed and counted |
 | `--output <PATH>` (alias `--output-json`) | none | Write the `RunReport` JSON |
-| `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` |
+| `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` (`--tag` is repeatable or comma-separated; requires `--runs-dir`) |
 
 Replay counters are reported as `summary.metrics` entries with `unit: "count"`, for example `replay_events_read`, `replay_skipped_mutations`, `replay_stripped_headers`, `replay_stripped_query_params`, and `replay_ssrf_blocked`, plus a one-line stderr summary.
 
-**Exit codes:** `0` OK, `2` interrupted, `3` usage/config (including `kind: replay` passed to `loadbench run` or `coordinator --spec`), `4` runtime / unreadable log.
+**Exit codes:** `0` OK, `2` interrupted, `3` usage/config (including `kind: replay` passed to `loadbench run`, `find-limit`, `schedule`, or `coordinator --spec`), `4` runtime / unreadable log.
 
 ```bash
 loadbench replay ./prod-sample.har --target https://staging.example.com --speed 2.0 --allow-hosts staging.example.com

@@ -677,9 +677,20 @@ fn spec_file_mode_and_run_history_persistence() {
         "{index}"
     );
 
-    // The same spec is rejected by `run` (exit 3), never mis-run.
-    let cli = run_cli(&["run", spec.to_str().unwrap()]);
-    assert_eq!(cli.code, Some(3), "stderr={}", cli.stderr);
+    // The same spec is rejected by `run`, `find-limit`, and `schedule` (exit 3) as local-only.
+    for subcmd in [
+        vec!["run", spec.to_str().unwrap()],
+        vec!["find-limit", spec.to_str().unwrap()],
+        vec!["schedule", "--once", spec.to_str().unwrap()],
+    ] {
+        let cli = run_cli(&subcmd);
+        assert_eq!(cli.code, Some(3), "subcmd={subcmd:?} stderr={}", cli.stderr);
+        assert!(
+            cli.stderr.contains("local-only"),
+            "expected 'local-only' in stderr for {subcmd:?}, got: {}",
+            cli.stderr
+        );
+    }
 
     // `validate` accepts a well-formed replay spec and rejects a malformed one.
     let cli = run_cli(&["validate", spec.to_str().unwrap()]);
@@ -789,4 +800,79 @@ fn operator_max_duration_stops_a_long_replay() {
     let seen = mock.requests();
     assert_eq!(seen.len(), 1, "only the first event is due before the cap");
     assert_eq!(seen[0].target, "/first");
+}
+
+#[test]
+fn example_replay_yaml_resolves_from_repo_root() {
+    use std::ops::ControlFlow;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let spec_path = repo_root.join("examples/replay.yaml");
+    let validated = loadbench_core::config::validate_file_with_env(
+        &spec_path,
+        &loadbench_core::config::ProcessEnv,
+        loadbench_core::config::EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .expect("examples/replay.yaml should validate");
+    let cfg = loadbench_core::config::replay_config_from_value(&validated.document.value)
+        .expect("replay config parses")
+        .expect("replay config present");
+    assert_eq!(cfg.source, "./examples/traces/sample.har");
+
+    let resolved_source = repo_root.join(&cfg.source);
+    assert!(
+        resolved_source.is_file(),
+        "expected {} to exist",
+        resolved_source.display()
+    );
+    let file = std::fs::File::open(&resolved_source).expect("open sample.har");
+    let mut event_count = 0usize;
+    let stats = loadbench_core::importers::replay::read_events_from_file(
+        file,
+        cfg.format,
+        &loadbench_core::importers::replay::ReplayLimits::default(),
+        &mut |_| {
+            event_count += 1;
+            ControlFlow::Continue(())
+        },
+    )
+    .expect("sample.har must parse cleanly");
+    assert!(event_count > 0, "expected HAR events in sample.har");
+    assert_eq!(stats.skipped_invalid, 0);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+        .current_dir(repo_root)
+        .args(["validate", "examples/replay.yaml"])
+        .output()
+        .expect("spawn loadbench validate");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn replay_max_in_flight_zero_exits_3_e2e() {
+    let trace = fixture("trace.har");
+    let cli = run_cli(&[
+        "replay",
+        trace.to_str().unwrap(),
+        "--target",
+        "http://127.0.0.1:1",
+        "--max-in-flight",
+        "0",
+    ]);
+    assert_eq!(cli.code, Some(3), "stderr={}", cli.stderr);
+    assert!(
+        cli.stderr.contains("max_in_flight"),
+        "expected max_in_flight error, got: {}",
+        cli.stderr
+    );
 }

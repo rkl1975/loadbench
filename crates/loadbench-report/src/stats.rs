@@ -134,6 +134,9 @@ pub fn welch_t_test(a: &[f64], b: &[f64]) -> Option<TTestResult> {
     }
     let statistic = (mean(a)? - mean(b)?) / se2.sqrt();
     let df = se2 * se2 / (sa * sa / (na - 1.0) + sb * sb / (nb - 1.0));
+    if !df.is_finite() || df <= 0.0 {
+        return None;
+    }
     let p_value = student_t_two_sided_p(statistic, df);
     Some(TTestResult {
         statistic,
@@ -160,8 +163,8 @@ pub struct MannWhitneyResult {
 
 /// Two-sided Mann-Whitney U test of `a` vs `b`, matching SciPy `mannwhitneyu(a, b,
 /// alternative='two-sided')` with its default `method='auto'`: the exact distribution when
-/// either sample has at most [`MANN_WHITNEY_EXACT_MAX`] values and there are no ties,
-/// otherwise the tie-corrected normal approximation with continuity correction.
+/// either sample has at most [`MANN_WHITNEY_EXACT_MAX`] values, `n1 * n2 <= 4096`, and there
+/// are no ties, otherwise the tie-corrected normal approximation with continuity correction.
 #[must_use]
 pub fn mann_whitney_u(a: &[f64], b: &[f64]) -> Option<MannWhitneyResult> {
     let (n1, n2) = (a.len(), b.len());
@@ -176,7 +179,7 @@ pub fn mann_whitney_u(a: &[f64], b: &[f64]) -> Option<MannWhitneyResult> {
     let u_max = u1.max(u2);
     let has_ties = tie_sizes.iter().any(|&t| t > 1);
 
-    if n1.min(n2) <= MANN_WHITNEY_EXACT_MAX && !has_ties {
+    if n1.min(n2) <= MANN_WHITNEY_EXACT_MAX && n1.saturating_mul(n2) <= 4096 && !has_ties {
         let p = mann_whitney_exact_sf(n1, n2, u_max.round() as usize);
         return Some(MannWhitneyResult {
             statistic: u1,
@@ -232,38 +235,49 @@ fn rank_with_ties(values: impl Iterator<Item = f64>) -> (Vec<f64>, Vec<usize>) {
 
 /// `P(U ≥ u)` under the exact Mann-Whitney null distribution for sample sizes `n1`, `n2`.
 fn mann_whitney_exact_sf(n1: usize, n2: usize, u: usize) -> f64 {
-    let max_u = n1 * n2;
+    let (small, large) = if n1 <= n2 { (n1, n2) } else { (n2, n1) };
+    let max_u = small * large;
     if u == 0 {
         return 1.0;
     }
     if u > max_u {
         return 0.0;
     }
-    // counts[j][k] = number of arrangements of (i, j) with U = k, rolled over i.
+    let complement = u <= max_u / 2;
+    let cap = if complement { u - 1 } else { max_u - u };
+    // counts[i][k] = number of arrangements of (i, j) with U = k, rolled over j in 1..=large
+    // and capped at k <= cap (<= u.min(small * large)).
     // Recurrence: f(i, j, k) = f(i-1, j, k-j) + f(i, j-1, k).
-    let mut prev: Vec<Vec<f64>> = (0..=n2).map(|_| vec![1.0]).collect(); // i = 0
-    for i in 1..=n1 {
-        let mut cur: Vec<Vec<f64>> = Vec::with_capacity(n2 + 1);
-        cur.push(vec![1.0]); // j = 0
-        for j in 1..=n2 {
-            let mut row = vec![0.0; i * j + 1];
+    let mut prev: Vec<Vec<f64>> = (0..=small).map(|_| vec![1.0]).collect(); // j = 0
+    for j in 1..=large {
+        let mut cur: Vec<Vec<f64>> = Vec::with_capacity(small + 1);
+        cur.push(vec![1.0]); // i = 0
+        for i in 1..=small {
+            let len = (i * j + 1).min(cap + 1);
+            let mut row = vec![0.0; len];
             for (k, slot) in row.iter_mut().enumerate() {
                 let from_prev_i = if k >= j {
-                    prev[j].get(k - j).copied().unwrap_or(0.0)
+                    cur[i - 1].get(k - j).copied().unwrap_or(0.0)
                 } else {
                     0.0
                 };
-                let from_prev_j = cur[j - 1].get(k).copied().unwrap_or(0.0);
+                let from_prev_j = prev[i].get(k).copied().unwrap_or(0.0);
                 *slot = from_prev_i + from_prev_j;
             }
             cur.push(row);
         }
         prev = cur;
     }
-    let dist = &prev[n2];
-    let total: f64 = dist.iter().sum();
-    let tail: f64 = dist[u..].iter().sum();
-    tail / total
+    let mut total = 1.0_f64;
+    for t in 1..=small {
+        total = total * (large + t) as f64 / t as f64;
+    }
+    let sum: f64 = prev[small].iter().sum();
+    if complement {
+        (1.0 - sum / total).clamp(0.0, 1.0)
+    } else {
+        (sum / total).clamp(0.0, 1.0)
+    }
 }
 
 /// Holm-Bonferroni adjustment of a single hypothesis.
@@ -283,7 +297,14 @@ pub struct HolmAdjusted {
 pub fn holm_bonferroni(p_values: &[f64], alpha: f64) -> Vec<HolmAdjusted> {
     let m = p_values.len();
     let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&x, &y| p_values[x].total_cmp(&p_values[y]));
+    order.sort_by(
+        |&x, &y| match (p_values[x].is_nan(), p_values[y].is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => p_values[x].total_cmp(&p_values[y]),
+        },
+    );
     let mut out = vec![
         HolmAdjusted {
             raw_p: f64::NAN,
@@ -544,6 +565,12 @@ mod tests {
     fn welch_rejects_degenerate_inputs() {
         assert!(welch_t_test(&[1.0], &B).is_none());
         assert!(welch_t_test(&[2.0, 2.0, 2.0], &[2.0, 2.0]).is_none());
+        assert!(welch_t_test(&[1.0, 1.0 + 1e-160], &[2.0, 2.0 + 1e-160]).is_none());
+        // Subnormal variances where se2^2 underflows or sa^2/df underflows to +Inf/NaN must return None.
+        assert!(welch_t_test(&[0.0, 1e-160], &[1.0, 1.0]).is_none());
+        let mut tiny_a = [0.0; 10];
+        tiny_a[9] = 1e-160;
+        assert!(welch_t_test(&tiny_a, &[1.0, 1.0]).is_none());
     }
 
     #[test]
@@ -557,6 +584,27 @@ mod tests {
         assert_eq!(r.method, MannWhitneyMethod::Exact);
         close(r.statistic, 5.0);
         close(r.p_value, 0.082_251_082_251_082_26);
+    }
+
+    #[test]
+    fn mann_whitney_asymmetric_uses_asymptotic_without_oom() {
+        let small: Vec<f64> = (0..5).map(f64::from).collect();
+        let large: Vec<f64> = (10..10_010).map(f64::from).collect();
+        let r = mann_whitney_u(&small, &large).unwrap();
+        assert_eq!(r.method, MannWhitneyMethod::Asymptotic);
+        close(r.statistic, 0.0);
+        assert!(r.p_value.is_finite() && (0.0..=1.0).contains(&r.p_value));
+    }
+
+    #[test]
+    fn mann_whitney_exact_sf_is_symmetric_across_sample_order() {
+        for u in 0..=41 {
+            assert_eq!(
+                mann_whitney_exact_sf(5, 8, u),
+                mann_whitney_exact_sf(8, 5, u),
+                "asymmetric exact sf mismatch at u={u}"
+            );
+        }
     }
 
     #[test]
@@ -611,6 +659,22 @@ mod tests {
         let rejects: Vec<bool> = adj.iter().map(|a| a.reject).collect();
         assert_eq!(rejects, vec![true, false, false, true, false]);
         assert!(holm_bonferroni(&[], 0.05).is_empty());
+    }
+
+    #[test]
+    fn holm_bonferroni_partitions_negative_nan_after_valid_p_values() {
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+        let adj = holm_bonferroni(&[neg_nan, 0.001, 0.2], 0.05);
+        assert!(adj[0].raw_p.is_nan());
+        close(adj[0].adjusted_p, 1.0);
+        assert!(!adj[0].reject);
+
+        close(adj[1].adjusted_p, 0.003);
+        assert!(adj[1].reject);
+
+        close(adj[2].adjusted_p, 0.4);
+        assert!(!adj[2].reject);
     }
 
     #[test]

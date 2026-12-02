@@ -83,8 +83,8 @@ pub struct ReplayArgs {
     /// Persist the run report into this run-history directory
     #[arg(long, value_name = "DIR")]
     pub runs_dir: Option<PathBuf>,
-    /// Tag for the persisted run (repeatable; requires --runs-dir)
-    #[arg(long, value_name = "TAG", requires = "runs_dir")]
+    /// Tag for the persisted run (repeatable or comma-separated; requires --runs-dir)
+    #[arg(long, value_delimiter = ',', value_name = "TAG", requires = "runs_dir")]
     pub tag: Vec<String>,
 }
 
@@ -282,7 +282,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
     options.preserve_auth = resolved.preserve_auth;
     options.replay_recorded_hosts = resolved.replay_recorded_hosts;
     options.max_in_flight = effective.max_in_flight.map_or(DEFAULT_MAX_IN_FLIGHT, |n| {
-        usize::try_from(n).unwrap_or(usize::MAX).clamp(1, 4096)
+        usize::try_from(n).unwrap_or(usize::MAX).min(4096)
     });
     if let Err(err) = options.validate() {
         eprintln!("error: {err}");
@@ -377,7 +377,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
     };
 
     let report = build_replay_report(&resolved, &options, &summary);
-    print_summaries(&resolved, &summary);
+    print_summaries(&resolved, &summary, &redactor);
 
     if let Some(out_path) = &args.output {
         let json = match report.to_json_string(&redactor) {
@@ -609,7 +609,14 @@ fn build_replay_report(
     }
 }
 
-fn print_summaries(resolved: &Resolved, summary: &ReplaySummary) {
+fn format_read_error(err: &str, redactor: &Redactor) -> String {
+    format!(
+        "error: replay input failed mid-stream: {}",
+        redactor.scrub_str(err)
+    )
+}
+
+fn print_summaries(resolved: &Resolved, summary: &ReplaySummary, redactor: &Redactor) {
     let lat = &summary.latencies_ms;
     let total = summary.requests_sent;
     println!(
@@ -656,6 +663,89 @@ fn print_summaries(resolved: &Resolved, summary: &ReplaySummary) {
         );
     }
     if let Some(err) = &summary.read_error {
-        eprintln!("error: replay input failed mid-stream: {err}");
+        eprintln!("{}", format_read_error(err, redactor));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ReplayArgs,
+    }
+
+    #[test]
+    fn read_error_stderr_and_report_scrub_registered_secrets() {
+        let secret = "super-secret-replay-token-9988";
+        let redactor = Redactor::new();
+        redactor.add_global_secret(secret);
+
+        let raw_err = format!("failed reading trace near Authorization: Bearer {secret}");
+        let formatted = format_read_error(&raw_err, &redactor);
+        assert!(
+            !formatted.contains(secret),
+            "secret leaked in formatted read_error: {formatted}"
+        );
+        assert!(
+            formatted.contains("[REDACTED]"),
+            "expected [REDACTED] in: {formatted}"
+        );
+
+        let resolved = Resolved {
+            source: PathBuf::from("trace.har"),
+            format: ReplayFormat::Har,
+            target: Some("https://staging.example.com".to_string()),
+            speed: 1.0,
+            allow_mutations: false,
+            preserve_auth: false,
+            replay_recorded_hosts: false,
+            safety: SafetyConfig::default(),
+            timeouts: Timeouts::default(),
+        };
+        let options = ReplayOptions::new(resolved.target.as_deref()).unwrap();
+        let summary = ReplaySummary {
+            events_read: 1,
+            elapsed: std::time::Duration::from_millis(10),
+            read_error: Some(raw_err),
+            ..ReplaySummary::default()
+        };
+        let report = build_replay_report(&resolved, &options, &summary);
+        let json = report.to_json_string(&redactor).unwrap();
+        assert!(!json.contains(secret), "secret leaked in report JSON");
+        assert!(json.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn replay_tag_parses_comma_delimited_values() {
+        let cli = Cli::try_parse_from([
+            "replay",
+            "trace.har",
+            "--target",
+            "https://staging.example.com",
+            "--runs-dir",
+            "runs",
+            "--tag",
+            "a,b",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.tag, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn replay_max_in_flight_zero_exits_3() {
+        let cli = Cli::try_parse_from([
+            "replay",
+            "trace.har",
+            "--target",
+            "https://staging.example.com",
+            "--max-in-flight",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(execute_replay(&cli.args), ExitCode::from(3));
     }
 }

@@ -408,3 +408,149 @@ fn compare_usage_and_io_errors_use_exit_codes_3_and_4() {
     ]);
     assert_eq!(code, Some(4), "stderr={stderr}");
 }
+
+#[test]
+fn run_repeat_skips_cooldown_when_exceeding_max_duration() {
+    let addr = spawn_mock_server();
+    let dir = TempDir::new("cooldown_cap");
+    let spec = write_spec(dir.path(), addr);
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, "max_duration: 1\ncidrs:\n  allow_loopback: true\n").unwrap();
+    let out_json = dir.path().join("out.json");
+
+    let started = Instant::now();
+    let (code, stdout, stderr) = run_cli(&[
+        "run",
+        spec.to_str().unwrap(),
+        "--policy",
+        policy.to_str().unwrap(),
+        "--no-tui",
+        "--repeat",
+        "5",
+        "--cooldown",
+        "10s",
+        "--output",
+        out_json.to_str().unwrap(),
+    ]);
+    let elapsed = started.elapsed();
+    assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        elapsed.as_secs_f64() < 3.0,
+        "expected prompt exit without sleeping 10s cooldown, took {elapsed:?}"
+    );
+    assert!(
+        stderr.contains("(operator max_duration of 1s reached)"),
+        "expected max_duration warning suffix in stderr: {stderr}"
+    );
+    let report = RunReport::from_json_file(&out_json).unwrap();
+    assert_eq!(report.repeat_runs.len(), 1);
+}
+
+#[test]
+fn open_loop_run_repeat_preserves_co_duration_and_compare_accepts_it() {
+    let addr = spawn_mock_server();
+    let dir = TempDir::new("open_loop_co");
+    let spec = dir.path().join("open_loop.yaml");
+    std::fs::write(
+        &spec,
+        format!(
+            r#"version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "200ms"
+scenarios:
+  - name: "s"
+    steps:
+      - name: "root"
+        get: "/"
+        checks:
+          - status: 200
+"#
+        ),
+    )
+    .unwrap();
+    let base_json = dir.path().join("base.json");
+    let cur_json = dir.path().join("cur.json");
+    for out in [&base_json, &cur_json] {
+        let (code, stdout, stderr) = run_cli(&[
+            "run",
+            spec.to_str().unwrap(),
+            "--allow-loopback",
+            "--no-tui",
+            "--repeat",
+            "3",
+            "--output-json",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");
+        let report = RunReport::from_json_file(out).unwrap();
+        assert_eq!(report.repeat_runs.len(), 3);
+        for sample in &report.repeat_runs {
+            let co = sample
+                .metrics
+                .get("iteration_co_duration")
+                .expect("iteration_co_duration in repeat_runs[].metrics");
+            assert_eq!(co.unit, "ms");
+            assert!(co.stats.samples > 0);
+        }
+    }
+
+    let (code, stdout, stderr) = run_cli(&[
+        "compare",
+        "--baseline",
+        base_json.to_str().unwrap(),
+        "--current",
+        cur_json.to_str().unwrap(),
+        "--metric",
+        "iteration_co_duration",
+        "--quantile",
+        "p95",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        code == Some(0) || code == Some(1),
+        "code={code:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["results"][0]["metric"], "iteration_co_duration", "{v}");
+    assert_eq!(
+        v["results"][0]["baseline_samples"].as_u64().unwrap()
+            + v["results"][0]["baseline_outliers_removed"]
+                .as_u64()
+                .unwrap(),
+        3,
+        "{v}"
+    );
+    assert_eq!(
+        v["results"][0]["current_samples"].as_u64().unwrap()
+            + v["results"][0]["current_outliers_removed"]
+                .as_u64()
+                .unwrap(),
+        3,
+        "{v}"
+    );
+
+    // Verify `--metric error_rate --quantile value` is accepted by compare CLI validation.
+    let (code, stdout, stderr) = run_cli(&[
+        "compare",
+        "--baseline",
+        base_json.to_str().unwrap(),
+        "--current",
+        cur_json.to_str().unwrap(),
+        "--metric",
+        "error_rate",
+        "--quantile",
+        "value",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["results"][0]["metric"], "error_rate", "{v}");
+    assert_eq!(v["results"][0]["quantile"], "value", "{v}");
+}

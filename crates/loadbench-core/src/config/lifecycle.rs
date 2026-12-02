@@ -195,6 +195,12 @@ fn validate_resolved_step(
                 message: "mixed step protocol was not resolved".to_string(),
             });
         }
+        SpecKind::Replay => {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: instance_path.to_string(),
+                message: "kind 'replay' does not take scenario steps; use the 'replay' block with `loadbench replay`".to_string(),
+            });
+        }
         SpecKind::Http | SpecKind::Http3 => {
             if step.grpc.is_some() {
                 return Err(ConfigError::SemanticValidation {

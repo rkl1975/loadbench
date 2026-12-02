@@ -1005,7 +1005,7 @@ scenarios:
     assert!(err_msg.contains("allow_hosts"), "{err_msg}");
     assert_eq!(state.total_hits.load(Ordering::SeqCst), 0);
 
-    // Control: matching allow_hosts on loopback with ssrf_policy: None still works (no CIDR breakage).
+    // Control: matching allow_hosts on loopback with ssrf_policy: None works when operator allows loopback.
     let spec_ok = validate_str_with_env(
         &format!(
             r#"
@@ -1031,7 +1031,11 @@ scenarios:
     .unwrap()
     .spec
     .unwrap();
-    let eff_ok = OperatorPolicy::default().intersect(&spec_ok.safety);
+    let op_ok = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    });
+    let eff_ok = op_ok.intersect(&spec_ok.safety);
     let runner_ok = ScenarioRunner::new(
         spec_ok,
         eff_ok,
@@ -1042,8 +1046,179 @@ scenarios:
         8,
     )
     .await
-    .expect("matching allow_hosts on loopback with ssrf_policy: None should succeed");
+    .expect("matching allow_hosts on loopback with ssrf_policy: None and allow_loopback: true should succeed");
     let smoke_ok = runner_ok.run_smoke().await.expect("smoke ok");
     assert!(smoke_ok.passed);
     assert_eq!(state.scenario_a_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ssrf_none_with_allow_hosts_still_blocks_loopback_private_and_metadata_cidrs() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use loadbench_core::engine::RunnerError;
+
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+    let port = addr.port();
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::from([
+            (
+                "rebind-loopback.test".to_string(),
+                vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            ),
+            (
+                "rebind-private.test".to_string(),
+                vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+            ),
+            (
+                "rebind-meta.test".to_string(),
+                vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+            ),
+        ]),
+    ));
+
+    // Dial-time CIDR enforcement on TransportPool when ssrf_policy is None, OperatorPolicy is
+    // default (all CIDRs denied), and allow_hosts explicitly permits the target host/IP.
+    let cases = [
+        (format!("http://{addr}"), "127.0.0.1", "loopback"),
+        ("http://10.0.0.1".to_string(), "10.0.0.1", "private"),
+        ("http://192.168.1.1".to_string(), "192.168.1.1", "private"),
+        (
+            "http://169.254.169.254".to_string(),
+            "169.254.169.254",
+            "metadata",
+        ),
+        (
+            format!("http://rebind-loopback.test:{port}"),
+            "rebind-loopback.test",
+            "loopback",
+        ),
+        (
+            "http://rebind-private.test".to_string(),
+            "rebind-private.test",
+            "private",
+        ),
+        (
+            "http://rebind-meta.test".to_string(),
+            "rebind-meta.test",
+            "metadata",
+        ),
+    ];
+
+    for (target_url, allow_host, expected_reason) in cases {
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "http"
+target: "{target_url}"
+safety:
+  allow_hosts: ["{allow_host}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/a"
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let eff = OperatorPolicy::default().intersect(&spec.safety);
+        let runner = ScenarioRunner::new(
+            spec,
+            eff,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::clone(&dns),
+            8,
+        )
+        .await
+        .expect("spec.target passes pre-DNS allow_hosts; CIDR check runs at dial");
+
+        let smoke = runner.run_smoke().await.expect("smoke runs");
+        assert!(
+            !smoke.passed,
+            "target {target_url} must be blocked when OperatorPolicy denies {expected_reason}"
+        );
+        let err_msg = smoke.steps[0].error.as_deref().unwrap_or("");
+        assert!(
+            err_msg.contains("SSRF policy blocked"),
+            "expected SSRF block for {target_url}, got: {err_msg}"
+        );
+        assert!(
+            err_msg.to_ascii_lowercase().contains(expected_reason),
+            "expected reason '{expected_reason}' for {target_url}, got: {err_msg}"
+        );
+    }
+
+    assert_eq!(
+        state.total_hits.load(Ordering::SeqCst),
+        0,
+        "mock server must receive zero TCP hits when loopback/private/metadata CIDRs are denied"
+    );
+
+    // Startup CIDR enforcement on mixed step.target via validate_step_targets when ssrf_policy is None.
+    for (step_target, allow_host) in [
+        (format!("http://{addr}"), "127.0.0.1"),
+        ("http://10.0.0.1".to_string(), "10.0.0.1"),
+        ("http://169.254.169.254".to_string(), "169.254.169.254"),
+    ] {
+        let mixed_yaml = format!(
+            r#"
+version: "1"
+kind: "mixed"
+target: "https://allowed.example.com"
+safety:
+  allow_hosts: ["allowed.example.com", "{allow_host}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - target: "{step_target}"
+        get: "/a"
+"#
+        );
+        let spec = validate_str_with_env(&mixed_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let eff = OperatorPolicy::default().intersect(&spec.safety);
+        let err = match ScenarioRunner::new(
+            spec,
+            eff,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::clone(&dns),
+            8,
+        )
+        .await
+        {
+            Ok(_) => panic!("mixed step.target {step_target} must fail at startup"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                RunnerError::Config(loadbench_core::config::ConfigError::SemanticValidation {
+                    ref instance_path,
+                    ..
+                }) if instance_path == "/scenarios/0/steps/0/target"
+            ),
+            "unexpected error for {step_target}: {err:?}"
+        );
+    }
+    assert_eq!(state.total_hits.load(Ordering::SeqCst), 0);
 }

@@ -1391,3 +1391,89 @@ async fn grpc_streaming_authorization_metadata_is_redacted() {
         assert!(errors.contains(REDACTED));
     }
 }
+
+#[tokio::test]
+async fn grpc_runner_rejects_oversized_descriptor_set_with_semantic_validation() {
+    use loadbench_core::config::ConfigError;
+    use loadbench_core::engine::RunnerError;
+    use loadbench_core::protocols::MAX_DESCRIPTOR_BYTES;
+
+    struct GuardDir(std::path::PathBuf);
+    impl Drop for GuardDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = GuardDir(std::env::temp_dir().join(format!(
+        "loadbench_grpc_oversize_{}_{nanos}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let huge_path = dir.0.join("huge.binpb");
+    let huge_file = std::fs::File::create(&huge_path).unwrap();
+    huge_file
+        .set_len((MAX_DESCRIPTOR_BYTES as u64) + 1)
+        .unwrap();
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "grpc"
+target: "http://127.0.0.1:50051"
+grpc:
+  descriptor_set: "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+          json: {{}}
+"#,
+        huge_path.display()
+    );
+    let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let (eff, ssrf) = build_policy(true, None);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let err = match ScenarioRunner::new(
+        spec,
+        eff,
+        Some(ssrf),
+        Redactor::new(),
+        default_transport(Duration::from_millis(50)),
+        dns,
+        8,
+    )
+    .await
+    {
+        Ok(_) => panic!("oversized descriptor_set must fail ScenarioRunner::new"),
+        Err(e) => e,
+    };
+
+    match err {
+        RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path,
+            message,
+        }) => {
+            assert_eq!(instance_path, "/grpc/descriptor_set");
+            assert!(
+                message.contains("16777216") && message.contains("exceeds maximum allowed size"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected SemanticValidation error, got {other:?}"),
+    }
+}

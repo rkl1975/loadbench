@@ -299,7 +299,7 @@
           "type": "string",
           "enum": ["unary", "server_streaming", "client_streaming", "bidi_streaming"]
         },
-        "messages": { "type": "array" },
+        "messages": { "type": "array", "items": { "type": "object" } },
         "stream_feeder": { "$ref": "#/$defs/stringOrEnv" },
         "send_interval": { "$ref": "#/$defs/durationOrEnv" },
         "max_messages": { "$ref": "#/$defs/intOrEnv" }

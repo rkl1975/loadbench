@@ -2,19 +2,61 @@
 #![cfg(feature = "protocols")]
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use loadbench_core::config::{ConfigError, EnvOptions, ProcessEnv, validate_str_with_env};
 use loadbench_core::engine::{RunSummary, ScenarioRunner};
 use loadbench_core::metrics::{MetricKey, StatusClass, validate_spec_json_cardinality};
+use loadbench_core::protocols::{
+    GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_EVENTS, ProtocolConnector, ProtocolError,
+    WsConnection, run_graphql_subscription,
+};
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
-use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig, TransportTimeouts};
+use loadbench_core::transport::{
+    DnsMode, DnsResolver, TlsOptions, TransportConfig, TransportTimeouts,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loadbench_gql_{label}_{}_{}_{id}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create TempDir");
+        Self { path: dir }
+    }
+
+    fn write_file(&self, rel: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.path.join(rel);
+        std::fs::write(&p, contents).expect("write test file");
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 const SECRET: &str = "init-secret-5577";
 
@@ -247,17 +289,18 @@ async fn ws_errors_fail_the_check_and_connection_init_secrets_are_scrubbed() {
             &step,
             "{ graphql_no_errors: true }",
         );
-        let csv =
-            std::env::temp_dir().join(format!("loadbench_gql_rows_{}.csv", std::process::id()));
-        if templated {
-            std::fs::write(&csv, format!("k\n{SECRET}\n")).unwrap();
+        let _dir = if templated {
+            let dir = TempDir::new("rows");
+            let csv = dir.write_file("rows.csv", format!("k\n{SECRET}\n"));
             text += &format!(
                 "feeders:\n  rows: {{ path: \"{}\", on_exhausted: wrap }}\n",
                 csv.display()
             );
-        }
+            Some(dir)
+        } else {
+            None
+        };
         let (summary, _) = run(&text).await;
-        let _ = std::fs::remove_file(csv);
         assert!(summary.check_failures_total >= 1);
         let errors = serde_json::to_string(&summary.errors).unwrap();
         assert!(errors.contains("GraphQL error"), "{errors}");
@@ -318,15 +361,7 @@ async fn subscription_errors_fail_the_step_without_any_checks() {
     assert!(errors.contains("GraphQL subscription error"), "{errors}");
 }
 
-#[tokio::test]
-async fn ws_subscription_error_frame_respects_event_caps_and_keeps_events_uniform() {
-    use loadbench_core::protocols::{
-        GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_EVENTS, ProtocolConnector, WsConnection,
-        run_graphql_subscription,
-    };
-    use loadbench_core::transport::TlsOptions;
-
-    let (addr, _) = spawn_ws().await;
+async fn connect_graphql_ws(addr: SocketAddr) -> WsConnection {
     let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
     let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
         allow_loopback: Some(true),
@@ -346,9 +381,102 @@ async fn ws_subscription_error_frame_respects_event_caps_and_keeps_events_unifor
         "sec-websocket-protocol",
         http::HeaderValue::from_static("graphql-transport-ws"),
     );
-    let (mut conn, _) = WsConnection::connect(&connector, &uri, &headers, 0)
+    let (conn, _) = WsConnection::connect(&connector, &uri, &headers, 0)
         .await
         .unwrap();
+    conn
+}
+
+#[derive(Clone, Copy)]
+enum NegativeWsMode {
+    AbruptClose,
+    AbruptDrop,
+    BinaryFrame,
+    InvalidJson,
+    NextBeforeAck,
+    UnknownType,
+}
+
+async fn spawn_ws_negative(mode: NegativeWsMode) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                #[allow(clippy::result_large_err)]
+                let negotiate = |req: &http::Request<()>, mut resp: http::Response<()>| {
+                    if let Some(proto) = req.headers().get("sec-websocket-protocol").cloned() {
+                        resp.headers_mut().insert("sec-websocket-protocol", proto);
+                    }
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(sock, negotiate).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let msg: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    match msg["type"].as_str() {
+                        Some("connection_init") => {
+                            if matches!(mode, NegativeWsMode::NextBeforeAck) {
+                                let _ = ws
+                                    .send(Message::Text(
+                                        json!({ "id": "1", "type": "next", "payload": {} })
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                return;
+                            }
+                            if ws
+                                .send(Message::Text(
+                                    json!({ "type": "connection_ack" }).to_string().into(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Some("subscribe") => {
+                            match mode {
+                                NegativeWsMode::AbruptClose => {
+                                    let _ = ws.send(Message::Close(None)).await;
+                                }
+                                NegativeWsMode::AbruptDrop => return,
+                                NegativeWsMode::BinaryFrame => {
+                                    let _ = ws
+                                        .send(Message::Binary(bytes::Bytes::from_static(
+                                            b"\x01\x02",
+                                        )))
+                                        .await;
+                                }
+                                NegativeWsMode::InvalidJson => {
+                                    let _ = ws.send(Message::Text("{not-json".into())).await;
+                                }
+                                NegativeWsMode::UnknownType => {
+                                    let _ = ws
+                                        .send(Message::Text(
+                                            json!({ "type": "bogus" }).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                                NegativeWsMode::NextBeforeAck => {}
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn ws_subscription_error_frame_respects_event_caps_and_keeps_events_uniform() {
+    let (addr, _) = spawn_ws().await;
+    let mut conn = connect_graphql_ws(addr).await;
     let req = GraphQlWsRequest {
         init: None,
         subscribe: json!({ "query": "subscription { flood_then_fail }" }),
@@ -368,6 +496,99 @@ async fn ws_subscription_error_frame_respects_event_caps_and_keeps_events_unifor
         "outcome.events must contain only unwrapped next payloads"
     );
     assert!(outcome.error_payload.is_some());
+}
+
+#[tokio::test]
+async fn ws_subscription_rejects_malformed_and_abrupt_frames() {
+    for mode in [
+        NegativeWsMode::AbruptClose,
+        NegativeWsMode::AbruptDrop,
+        NegativeWsMode::BinaryFrame,
+        NegativeWsMode::InvalidJson,
+        NegativeWsMode::NextBeforeAck,
+        NegativeWsMode::UnknownType,
+    ] {
+        let addr = spawn_ws_negative(mode).await;
+        let mut conn = connect_graphql_ws(addr).await;
+        let req = GraphQlWsRequest {
+            init: None,
+            subscribe: json!({ "query": "subscription { ticks }" }),
+            max_events: None,
+        };
+        let err = run_graphql_subscription(&mut conn, &req, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        let ProtocolError::WebSocket(msg) = err else {
+            panic!("expected ProtocolError::WebSocket, got {err:?}");
+        };
+        match mode {
+            NegativeWsMode::AbruptClose => {
+                assert!(
+                    msg.contains("server closed the graphql-transport-ws connection"),
+                    "{msg}"
+                );
+            }
+            NegativeWsMode::AbruptDrop => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("reset")
+                        || msg.contains("closing handshake")
+                        || msg.contains("connection ended"),
+                    "{msg}"
+                );
+            }
+            NegativeWsMode::BinaryFrame => {
+                assert!(
+                    msg.contains("unexpected binary frame in graphql-transport-ws"),
+                    "{msg}"
+                );
+            }
+            NegativeWsMode::InvalidJson => {
+                assert!(
+                    msg.contains("graphql-transport-ws message is not JSON"),
+                    "{msg}"
+                );
+            }
+            NegativeWsMode::NextBeforeAck => {
+                assert!(
+                    msg.contains("'next' received before 'connection_ack'"),
+                    "{msg}"
+                );
+            }
+            NegativeWsMode::UnknownType => {
+                assert!(
+                    msg.contains("unexpected graphql-transport-ws message type")
+                        && msg.contains("bogus"),
+                    "{msg}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_subscription_runner_counts_abrupt_close_and_invalid_json_as_transport_failures() {
+    let step =
+        "ws: { subprotocol: graphql-transport-ws, graphql: { query: \"subscription { ticks }\" } }";
+    for (mode, expected) in [
+        (
+            NegativeWsMode::AbruptClose,
+            "server closed the graphql-transport-ws connection",
+        ),
+        (
+            NegativeWsMode::InvalidJson,
+            "graphql-transport-ws message is not JSON",
+        ),
+    ] {
+        let addr = spawn_ws_negative(mode).await;
+        let (summary, runner) = run(&yaml("ws", &format!("ws://{addr}"), step, "")).await;
+        assert!(summary.http_reqs_total >= 1);
+        assert_eq!(summary.http_req_failed, summary.http_reqs_total);
+        let live = runner.live_metrics();
+        assert_eq!(live.status_2xx, 0);
+        assert!(live.status_transport_error >= 1);
+        let errors = serde_json::to_string(&summary.errors).unwrap();
+        assert!(errors.contains(expected), "{errors}");
+    }
 }
 
 #[tokio::test]

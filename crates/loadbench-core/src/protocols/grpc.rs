@@ -145,6 +145,18 @@ impl Codec for DynamicCodec {
 /// Maximum bytes read per `.proto` file when compiling from `cap_std` handles (16 MiB).
 const MAX_CAP_PROTO_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum serialized `FileDescriptorSet` file size read from disk (16 MiB).
+pub const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum reflection request/response rounds when resolving transitive dependencies.
+pub const MAX_REFLECTION_ROUNDS: usize = 64;
+
+/// Maximum distinct descriptor files collected during gRPC server reflection.
+pub const MAX_REFLECTION_FILES: usize = 256;
+
+/// Maximum cumulative raw `FileDescriptorProto` bytes buffered during gRPC server reflection (16 MiB).
+pub const MAX_REFLECTION_BYTES: usize = 16 * 1024 * 1024;
+
 /// Compile `.proto` files on disk into a [`DescriptorPool`] using `protox` (zero `protoc` binary).
 pub fn load_descriptor_pool_from_proto_files<P1: AsRef<Path>, P2: AsRef<Path>>(
     files: &[P1],
@@ -377,6 +389,35 @@ pub fn load_descriptor_pool_from_proto_source(
         .map_err(|e| ProtocolError::Proto(format!("invalid descriptor set: {e}")))
 }
 
+/// Read a serialized `FileDescriptorSet` file from disk, enforcing [`MAX_DESCRIPTOR_BYTES`].
+pub fn read_descriptor_set_file(path: impl AsRef<Path>) -> Result<Vec<u8>, ProtocolError> {
+    let path = path.as_ref();
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ProtocolError::Proto(format!(
+            "descriptor_set '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_DESCRIPTOR_BYTES as u64 {
+        return Err(ProtocolError::Proto(format!(
+            "descriptor_set '{}' exceeds maximum allowed size ({MAX_DESCRIPTOR_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_DESCRIPTOR_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(ProtocolError::Proto(format!(
+            "descriptor_set '{}' exceeds maximum allowed size ({MAX_DESCRIPTOR_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 /// Decode a serialized `FileDescriptorSet` protobuf payload into a [`DescriptorPool`].
 pub fn load_descriptor_pool_from_bytes(bytes: &[u8]) -> Result<DescriptorPool, ProtocolError> {
     DescriptorPool::decode(bytes)
@@ -428,7 +469,7 @@ pub async fn resolve_grpc_descriptor_bytes(
     target_uri: &Uri,
 ) -> Result<Vec<u8>, ProtocolError> {
     let pool = if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
-        let bytes = std::fs::read(desc_path)?;
+        let bytes = read_descriptor_set_file(desc_path)?;
         load_descriptor_pool_from_bytes(&bytes)?
     } else if !grpc_cfg.proto_files.is_empty() {
         load_descriptor_pool_from_proto_files(&grpc_cfg.proto_files, &grpc_cfg.include_paths)?
@@ -1408,6 +1449,92 @@ async fn fetch_descriptor_pool_via_reflection(
     }
 }
 
+struct ReflectionCollector {
+    rounds: usize,
+    total_bytes: usize,
+    seen_names: HashSet<String>,
+    requested_files: HashSet<String>,
+    files: Vec<FileDescriptorProto>,
+}
+
+impl ReflectionCollector {
+    fn new() -> Self {
+        Self {
+            rounds: 0,
+            total_bytes: 0,
+            seen_names: HashSet::new(),
+            requested_files: HashSet::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn begin_round(&mut self) -> Result<(), ProtocolError> {
+        self.rounds += 1;
+        if self.rounds > MAX_REFLECTION_ROUNDS {
+            return Err(ProtocolError::Proto(format!(
+                "gRPC reflection exceeded maximum of {MAX_REFLECTION_ROUNDS} dependency rounds"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ingest_descriptor_bytes(&mut self, raw: &[u8]) -> Result<Vec<String>, ProtocolError> {
+        // Count cumulative raw descriptor bytes BEFORE decoding and regardless of duplicate names
+        // so a reflection server cannot bypass the cap via duplicate-name replay or decode CPU bombs.
+        self.total_bytes = self.total_bytes.checked_add(raw.len()).ok_or_else(|| {
+            ProtocolError::Proto(format!(
+                "gRPC reflection descriptor payload exceeds maximum of {MAX_REFLECTION_BYTES} bytes"
+            ))
+        })?;
+        if self.total_bytes > MAX_REFLECTION_BYTES {
+            return Err(ProtocolError::Proto(format!(
+                "gRPC reflection descriptor payload exceeds maximum of {MAX_REFLECTION_BYTES} bytes"
+            )));
+        }
+
+        let fdp = FileDescriptorProto::decode(raw).map_err(|e| {
+            ProtocolError::Proto(format!("invalid reflection FileDescriptorProto: {e}"))
+        })?;
+        let name = fdp.name.clone().unwrap_or_default();
+        if self.seen_names.insert(name) {
+            if self.files.len() >= MAX_REFLECTION_FILES {
+                return Err(ProtocolError::Proto(format!(
+                    "gRPC reflection exceeded maximum of {MAX_REFLECTION_FILES} descriptor files"
+                )));
+            }
+            let mut new_deps = Vec::new();
+            for dep in &fdp.dependency {
+                if !self.seen_names.contains(dep) && self.requested_files.insert(dep.clone()) {
+                    if self.requested_files.len() > MAX_REFLECTION_FILES {
+                        return Err(ProtocolError::Proto(format!(
+                            "gRPC reflection exceeded maximum of {MAX_REFLECTION_FILES} descriptor files"
+                        )));
+                    }
+                    new_deps.push(dep.clone());
+                }
+            }
+            self.files.push(fdp);
+            return Ok(new_deps);
+        }
+        Ok(Vec::new())
+    }
+
+    fn finish(self) -> Result<DescriptorPool, ProtocolError> {
+        let sorted = topo_sort_descriptors(self.files);
+        DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
+            .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+    }
+}
+
+fn validate_reflection_service_list(services: &[&str]) -> Result<Vec<String>, ProtocolError> {
+    if services.len() > MAX_REFLECTION_FILES {
+        return Err(ProtocolError::Proto(format!(
+            "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+        )));
+    }
+    Ok(services.iter().map(|s| (*s).to_owned()).collect())
+}
+
 async fn fetch_reflection_v1(
     channel: Channel,
     services: &[&str],
@@ -1424,14 +1551,29 @@ async fn fetch_reflection_v1(
             .await
             .map_err(status_to_protocol_error)?
             .into_inner();
+        let mut seen_services = HashSet::new();
         let mut names = Vec::new();
+        let mut total_listed = 0usize;
         while let Some(msg) = resp.next().await {
             let msg = msg.map_err(status_to_protocol_error)?;
             match msg.message_response {
                 Some(V1MessageResponse::ListServicesResponse(list)) => {
                     for svc in list.service {
                         if !svc.name.starts_with("grpc.reflection.") {
-                            names.push(svc.name);
+                            total_listed += 1;
+                            if total_listed > MAX_REFLECTION_FILES * 4 {
+                                return Err(ProtocolError::Proto(format!(
+                                    "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                )));
+                            }
+                            if seen_services.insert(svc.name.clone()) {
+                                if names.len() >= MAX_REFLECTION_FILES {
+                                    return Err(ProtocolError::Proto(format!(
+                                        "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                    )));
+                                }
+                                names.push(svc.name);
+                            }
                         }
                     }
                 }
@@ -1446,11 +1588,10 @@ async fn fetch_reflection_v1(
         }
         names
     } else {
-        services.iter().map(|s| (*s).to_owned()).collect()
+        validate_reflection_service_list(services)?
     };
 
-    let mut seen_names = HashSet::new();
-    let mut files = Vec::new();
+    let mut collector = ReflectionCollector::new();
     let mut pending_reqs: Vec<V1ReflectionRequest> = target_services
         .into_iter()
         .map(|sym| V1ReflectionRequest {
@@ -1458,9 +1599,9 @@ async fn fetch_reflection_v1(
             message_request: Some(V1MessageRequest::FileContainingSymbol(sym)),
         })
         .collect();
-    let mut requested_files = HashSet::new();
 
     while !pending_reqs.is_empty() {
+        collector.begin_round()?;
         let mut resp = client
             .server_reflection_info(futures_util::stream::iter(std::mem::take(
                 &mut pending_reqs,
@@ -1474,25 +1615,11 @@ async fn fetch_reflection_v1(
             match msg.message_response {
                 Some(V1MessageResponse::FileDescriptorResponse(fd_resp)) => {
                     for raw in fd_resp.file_descriptor_proto {
-                        let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
-                            ProtocolError::Proto(format!(
-                                "invalid reflection FileDescriptorProto: {e}"
-                            ))
-                        })?;
-                        let name = fdp.name.clone().unwrap_or_default();
-                        if seen_names.insert(name) {
-                            for dep in &fdp.dependency {
-                                if !seen_names.contains(dep) && requested_files.insert(dep.clone())
-                                {
-                                    pending_reqs.push(V1ReflectionRequest {
-                                        host: String::new(),
-                                        message_request: Some(V1MessageRequest::FileByFilename(
-                                            dep.clone(),
-                                        )),
-                                    });
-                                }
-                            }
-                            files.push(fdp);
+                        for dep in collector.ingest_descriptor_bytes(raw.as_slice())? {
+                            pending_reqs.push(V1ReflectionRequest {
+                                host: String::new(),
+                                message_request: Some(V1MessageRequest::FileByFilename(dep)),
+                            });
                         }
                     }
                 }
@@ -1507,9 +1634,7 @@ async fn fetch_reflection_v1(
         }
     }
 
-    let sorted = topo_sort_descriptors(files);
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
-        .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+    collector.finish()
 }
 
 async fn fetch_reflection_v1alpha(
@@ -1528,14 +1653,29 @@ async fn fetch_reflection_v1alpha(
             .await
             .map_err(status_to_protocol_error)?
             .into_inner();
+        let mut seen_services = HashSet::new();
         let mut names = Vec::new();
+        let mut total_listed = 0usize;
         while let Some(msg) = resp.next().await {
             let msg = msg.map_err(status_to_protocol_error)?;
             match msg.message_response {
                 Some(V1AlphaMessageResponse::ListServicesResponse(list)) => {
                     for svc in list.service {
                         if !svc.name.starts_with("grpc.reflection.") {
-                            names.push(svc.name);
+                            total_listed += 1;
+                            if total_listed > MAX_REFLECTION_FILES * 4 {
+                                return Err(ProtocolError::Proto(format!(
+                                    "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                )));
+                            }
+                            if seen_services.insert(svc.name.clone()) {
+                                if names.len() >= MAX_REFLECTION_FILES {
+                                    return Err(ProtocolError::Proto(format!(
+                                        "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                    )));
+                                }
+                                names.push(svc.name);
+                            }
                         }
                     }
                 }
@@ -1550,11 +1690,10 @@ async fn fetch_reflection_v1alpha(
         }
         names
     } else {
-        services.iter().map(|s| (*s).to_owned()).collect()
+        validate_reflection_service_list(services)?
     };
 
-    let mut seen_names = HashSet::new();
-    let mut files = Vec::new();
+    let mut collector = ReflectionCollector::new();
     let mut pending_reqs: Vec<V1AlphaReflectionRequest> = target_services
         .into_iter()
         .map(|sym| V1AlphaReflectionRequest {
@@ -1562,9 +1701,9 @@ async fn fetch_reflection_v1alpha(
             message_request: Some(V1AlphaMessageRequest::FileContainingSymbol(sym)),
         })
         .collect();
-    let mut requested_files = HashSet::new();
 
     while !pending_reqs.is_empty() {
+        collector.begin_round()?;
         let mut resp = client
             .server_reflection_info(futures_util::stream::iter(std::mem::take(
                 &mut pending_reqs,
@@ -1578,25 +1717,11 @@ async fn fetch_reflection_v1alpha(
             match msg.message_response {
                 Some(V1AlphaMessageResponse::FileDescriptorResponse(fd_resp)) => {
                     for raw in fd_resp.file_descriptor_proto {
-                        let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
-                            ProtocolError::Proto(format!(
-                                "invalid reflection FileDescriptorProto: {e}"
-                            ))
-                        })?;
-                        let name = fdp.name.clone().unwrap_or_default();
-                        if seen_names.insert(name) {
-                            for dep in &fdp.dependency {
-                                if !seen_names.contains(dep) && requested_files.insert(dep.clone())
-                                {
-                                    pending_reqs.push(V1AlphaReflectionRequest {
-                                        host: String::new(),
-                                        message_request: Some(
-                                            V1AlphaMessageRequest::FileByFilename(dep.clone()),
-                                        ),
-                                    });
-                                }
-                            }
-                            files.push(fdp);
+                        for dep in collector.ingest_descriptor_bytes(raw.as_slice())? {
+                            pending_reqs.push(V1AlphaReflectionRequest {
+                                host: String::new(),
+                                message_request: Some(V1AlphaMessageRequest::FileByFilename(dep)),
+                            });
                         }
                     }
                 }
@@ -1611,9 +1736,7 @@ async fn fetch_reflection_v1alpha(
         }
     }
 
-    let sorted = topo_sort_descriptors(files);
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
-        .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+    collector.finish()
 }
 
 fn topo_sort_descriptors(files: Vec<FileDescriptorProto>) -> Vec<FileDescriptorProto> {
@@ -1913,5 +2036,66 @@ service OrderService {
             .expect("resolve method from cap_std pool");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "loadbench_grpc_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_descriptor_set_file_rejects_oversized_and_non_regular_files() {
+        assert_eq!(MAX_DESCRIPTOR_BYTES, 16 * 1024 * 1024);
+        let guard = TempDirGuard::new("desc_cap");
+
+        // 1. Valid regular file succeeds.
+        let valid_bytes = encode_descriptor_pool(
+            &load_descriptor_pool_from_proto_source(
+                "valid.proto",
+                "syntax = \"proto3\"; package valid; message M {}",
+            )
+            .unwrap(),
+        );
+        let valid_path = guard.0.join("valid.binpb");
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+        let read_back = read_descriptor_set_file(&valid_path).expect("valid descriptor_set ok");
+        assert_eq!(read_back, valid_bytes);
+
+        // 2. Sparse oversized file (> MAX_DESCRIPTOR_BYTES) is rejected without reading into OOM.
+        let huge_path = guard.0.join("huge.binpb");
+        let huge_file = std::fs::File::create(&huge_path).unwrap();
+        huge_file
+            .set_len((MAX_DESCRIPTOR_BYTES as u64) + 1)
+            .unwrap();
+        let err = read_descriptor_set_file(&huge_path).expect_err("oversized descriptor_set fails");
+        assert!(
+            matches!(&err, ProtocolError::Proto(msg) if msg.contains("16777216") && msg.contains("exceeds maximum allowed size")),
+            "unexpected oversized error: {err:?}"
+        );
+
+        // 3. Directory path is rejected as non-regular file.
+        let dir_err = read_descriptor_set_file(&guard.0).expect_err("directory must fail");
+        assert!(
+            matches!(&dir_err, ProtocolError::Proto(msg) if msg.contains("not a regular file")),
+            "unexpected directory error: {dir_err:?}"
+        );
     }
 }

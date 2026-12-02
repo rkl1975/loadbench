@@ -37,15 +37,12 @@ mod tests {
 
     #[test]
     fn collections_write_valid_specs_or_exit_3() {
-        let root = std::env::temp_dir().join(format!("loadbench_cli_coll_{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::TestTempDir::new("init_collection");
         let out = root.join("out.yaml");
-        let export = root.join("export.json");
-        std::fs::write(
-            &export,
+        let export = root.write_file(
+            "export.json",
             r#"{"__export_format":4,"resources":[{"_id":"r","_type":"request","name":"A","method":"GET","url":"https://a.example.com/x"}]}"#,
-        )
-        .unwrap();
+        );
         assert_eq!(
             run_init_from_insomnia(&export, Some(&out)),
             ExitCode::SUCCESS
@@ -56,12 +53,11 @@ mod tests {
                 .contains("get: \"/x\"")
         );
 
-        std::fs::write(
-            root.join("a.bru"),
-            "get {\n  url: https://b.example.com/y\n}\n",
-        )
-        .unwrap();
-        assert_eq!(run_init_from_bruno(&root, Some(&out)), ExitCode::SUCCESS);
+        root.write_file("a.bru", "get {\n  url: https://b.example.com/y\n}\n");
+        assert_eq!(
+            run_init_from_bruno(root.path(), Some(&out)),
+            ExitCode::SUCCESS
+        );
         assert!(
             std::fs::read_to_string(&out)
                 .unwrap()
@@ -71,6 +67,5 @@ mod tests {
         let missing = root.join("missing");
         assert_eq!(run_init_from_insomnia(&missing, None), ExitCode::from(3));
         assert_eq!(run_init_from_bruno(&missing, None), ExitCode::from(3));
-        let _ = std::fs::remove_dir_all(root);
     }
 }

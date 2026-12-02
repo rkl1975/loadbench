@@ -3,18 +3,29 @@
 
 mod support;
 
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::StreamExt;
+use http::{Request as HttpRequest, Response as HttpResponse, StatusCode};
+use http_body_util::Full;
 use loadbench_core::protocols::{
     DynamicGrpcClient, GrpcStreamOptions, MAX_RETAINED_STREAM_MESSAGES, ProtocolConnector,
     ProtocolError, json_to_dynamic_message,
 };
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};
 use loadbench_core::transport::{DnsMode, DnsResolver, TlsOptions, TransportTimeouts};
+use prost::Message as _;
+use prost_reflect::{DescriptorPool, DynamicMessage, Value as ProstValue};
 use serde_json::{Value, json};
 use support::{StreamProto, StreamServer, spawn_stream_server};
+use tokio::net::TcpListener;
+use tonic::{body::Body, server::NamedService, transport::Server};
+use tower_service::Service;
 
 const SERVER: &str = "stream.v1.StreamService/Server";
 const CLIENT: &str = "stream.v1.StreamService/Client";
@@ -354,4 +365,201 @@ async fn smoke_fails_when_the_stream_feeder_is_already_exhausted() {
             .contains("exhausted")
     );
     assert!(server.stats.received.lock().unwrap().is_empty());
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Clone)]
+struct RawFrameService {
+    payload: Bytes,
+}
+
+impl NamedService for RawFrameService {
+    const NAME: &'static str = "stream.v1.StreamService";
+}
+
+impl Service<HttpRequest<Body>> for RawFrameService {
+    type Response = HttpResponse<Body>;
+    type Error = std::convert::Infallible;
+    type Future =
+        Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: HttpRequest<Body>) -> Self::Future {
+        let payload = self.payload.clone();
+        Box::pin(async move {
+            Ok(HttpResponse::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .body(Body::new(Full::new(payload)))
+                .unwrap())
+        })
+    }
+}
+
+async fn spawn_raw_grpc_server(payload: Bytes) -> (SocketAddr, AbortOnDrop) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures_util::stream::unfold(listener, move |listener| async move {
+        let (stream, _) = listener.accept().await.ok()?;
+        Some((Ok::<_, std::io::Error>(stream), listener))
+    });
+    let service = RawFrameService { payload };
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    (addr, AbortOnDrop(handle))
+}
+
+async fn connect_addr(addr: SocketAddr, pool: DescriptorPool) -> DynamicGrpcClient {
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    })
+    .intersect(&Default::default());
+    let connector = ProtocolConnector::new(
+        Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+        &policy,
+        TransportTimeouts {
+            request: Duration::from_secs(5),
+            ..Default::default()
+        },
+        &TlsOptions::default(),
+    )
+    .unwrap();
+    let uri = format!("http://{addr}").parse().unwrap();
+    DynamicGrpcClient::connect(Arc::new(connector), &uri, pool, 0)
+        .await
+        .unwrap()
+}
+
+fn encode_grpc_frame(msg: &DynamicMessage) -> Vec<u8> {
+    let encoded = msg.encode_to_vec();
+    let mut frame = Vec::with_capacity(5 + encoded.len());
+    frame.push(0u8);
+    frame.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&encoded);
+    frame
+}
+
+#[tokio::test]
+async fn corrupt_protobuf_payload_returns_internal_and_preserves_prior_messages() {
+    let proto = StreamProto::new("corrupt_pb");
+
+    // Case A: corrupt protobuf frame alone.
+    let corrupt_frame = Bytes::from_static(&[0, 0, 0, 0, 4, 0xff, 0xff, 0xff, 0xff]);
+    let (addr, _srv) = spawn_raw_grpc_server(corrupt_frame.clone()).await;
+    let client = connect_addr(addr, proto.pool.clone()).await;
+    let out = client
+        .server_streaming_json_outcome(SERVER, &json!({ "text": "a" }), None, collect())
+        .await
+        .unwrap();
+    assert_eq!(out.status_code, 13, "expected INTERNAL (13): {out:?}");
+    assert_eq!(out.message_count, 0);
+    assert!(
+        out.status_message
+            .contains("failed to decode protobuf message"),
+        "{}",
+        out.status_message
+    );
+
+    let req_msg = json_to_dynamic_message(
+        &client.resolve_method(SERVER).unwrap().input(),
+        &json!({ "text": "a" }),
+    )
+    .unwrap();
+    let mut stream = client
+        .server_streaming(SERVER, req_msg, None)
+        .await
+        .unwrap();
+    let err = stream.next_message().await.unwrap_err();
+    assert!(
+        matches!(err, ProtocolError::GrpcStatus { code: 13, ref message } if message.contains("failed to decode protobuf message")),
+        "unexpected error: {err:?}"
+    );
+
+    // Case B: 1 valid stream.v1.Reply frame followed by a corrupt frame preserves partial message.
+    let mut reply = DynamicMessage::new(proto.pool.get_message_by_name("stream.v1.Reply").unwrap());
+    reply.set_field_by_name("text", ProstValue::String("ok".to_string()));
+    reply.set_field_by_name("index", ProstValue::I32(1));
+    let mut mixed = encode_grpc_frame(&reply);
+    mixed.extend_from_slice(&corrupt_frame);
+
+    let (addr2, _srv2) = spawn_raw_grpc_server(Bytes::from(mixed)).await;
+    let client2 = connect_addr(addr2, proto.pool.clone()).await;
+    let out2 = client2
+        .server_streaming_json_outcome(SERVER, &json!({ "text": "a" }), None, collect())
+        .await
+        .unwrap();
+    assert_eq!(out2.status_code, 13, "expected INTERNAL (13): {out2:?}");
+    assert_eq!(out2.message_count, 1);
+    assert_eq!(texts(&out2.messages), ["ok"]);
+    assert!(
+        out2.status_message
+            .contains("failed to decode protobuf message"),
+        "{}",
+        out2.status_message
+    );
+}
+
+#[tokio::test]
+async fn truncated_grpc_frame_returns_internal_unexpected_eof() {
+    let proto = StreamProto::new("trunc_grpc");
+
+    // Case A: 5-byte length header claims 100 bytes, only 4 payload bytes arrive.
+    let truncated_payload = Bytes::from_static(&[0, 0, 0, 0, 100, 1, 2, 3, 4]);
+    let (addr, _srv) = spawn_raw_grpc_server(truncated_payload).await;
+    let client = connect_addr(addr, proto.pool.clone()).await;
+    let out = client
+        .server_streaming_json_outcome(SERVER, &json!({ "text": "a" }), None, collect())
+        .await
+        .unwrap();
+    assert_eq!(out.status_code, 13, "expected INTERNAL (13): {out:?}");
+    assert!(
+        out.status_message.contains("Unexpected EOF"),
+        "{}",
+        out.status_message
+    );
+
+    let req_msg = json_to_dynamic_message(
+        &client.resolve_method(SERVER).unwrap().input(),
+        &json!({ "text": "a" }),
+    )
+    .unwrap();
+    let mut stream = client
+        .server_streaming(SERVER, req_msg, None)
+        .await
+        .unwrap();
+    let err = stream.next_message().await.unwrap_err();
+    assert!(
+        matches!(err, ProtocolError::GrpcStatus { code: 13, ref message } if message.contains("Unexpected EOF")),
+        "unexpected error: {err:?}"
+    );
+
+    // Case B: truncated 5-byte gRPC frame header (only 3 bytes).
+    let truncated_header = Bytes::from_static(&[0, 0, 0]);
+    let (addr2, _srv2) = spawn_raw_grpc_server(truncated_header).await;
+    let client2 = connect_addr(addr2, proto.pool.clone()).await;
+    let out2 = client2
+        .server_streaming_json_outcome(SERVER, &json!({ "text": "a" }), None, collect())
+        .await
+        .unwrap();
+    assert_eq!(out2.status_code, 13, "expected INTERNAL (13): {out2:?}");
+    assert!(
+        out2.status_message.contains("Unexpected EOF"),
+        "{}",
+        out2.status_message
+    );
 }

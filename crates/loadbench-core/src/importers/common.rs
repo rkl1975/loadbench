@@ -57,12 +57,17 @@ pub(crate) fn rewrite_secret_header(
     }
 }
 
-/// Drop `user:password@` from a `scheme://authority` target so it is never written to disk.
+/// Drop `user:password@` from a `scheme://authority[/path?query#frag]` URL/target
+/// so credentials are never written to disk or echoed in errors, while preserving `@` in path/query.
 pub(crate) fn strip_userinfo(target: &str) -> String {
     match target.split_once("://") {
-        Some((scheme, authority)) => {
+        Some((scheme, rest)) => {
+            let (authority, suffix) = match rest.find(['/', '?', '#']) {
+                Some(pos) => (&rest[..pos], &rest[pos..]),
+                None => (rest, ""),
+            };
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            format!("{scheme}://{host}")
+            format!("{scheme}://{host}{suffix}")
         }
         None => target.to_string(),
     }

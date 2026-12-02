@@ -341,7 +341,11 @@ pub fn import_graphql(
     let mut out = String::new();
     let _ = writeln!(out, "version: \"1\"");
     let _ = writeln!(out, "kind: \"http\"");
-    let _ = writeln!(out, "target: {}", yaml_quote(&parsed.target));
+    let _ = writeln!(
+        out,
+        "target: {}",
+        yaml_quote(&strip_userinfo(&parsed.target))
+    );
     let _ = writeln!(out);
     let _ = writeln!(out, "safety:");
     let _ = writeln!(out, "  allow_hosts: [{}]", yaml_quote(&parsed.host));
@@ -546,5 +550,50 @@ mod tests {
             },
         )
         .expect("generated GraphQL YAML must pass validation");
+    }
+
+    #[test]
+    fn import_graphql_strips_userinfo_from_target_and_preserves_at_in_path_query() {
+        let res = import_graphql(
+            "https://gqluser:gql_pw@api.example.com:8443/users/@me?email=a@b.com",
+            "query Ping { ping }",
+            None,
+            None,
+            &[],
+        )
+        .expect("import_graphql with userinfo should succeed");
+        assert!(
+            res.yaml
+                .contains("target: \"https://api.example.com:8443\"")
+        );
+        assert!(res.yaml.contains("allow_hosts: [\"api.example.com\"]"));
+        assert!(res.yaml.contains("post: \"/users/@me?email=a@b.com\""));
+        assert!(!res.yaml.contains("gqluser"));
+        assert!(!res.yaml.contains("gql_pw"));
+        config::validate_str(&res.yaml).expect("generated GraphQL YAML must pass validation");
+
+        let res_no_port = import_graphql(
+            "https://gqluser:gql_pw@api.example.com/graphql",
+            "query Ping { ping }",
+            None,
+            None,
+            &[],
+        )
+        .expect("import_graphql without port should succeed");
+        assert!(
+            res_no_port
+                .yaml
+                .contains("target: \"https://api.example.com\"")
+        );
+        assert!(!res_no_port.yaml.contains("gql_pw"));
+
+        assert_eq!(
+            strip_userinfo("https://api.example.com/users/@me?email=a@b.com#frag"),
+            "https://api.example.com/users/@me?email=a@b.com#frag"
+        );
+        assert_eq!(
+            strip_userinfo("https://u:p@api.example.com/users/@me?email=a@b.com"),
+            "https://api.example.com/users/@me?email=a@b.com"
+        );
     }
 }

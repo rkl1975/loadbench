@@ -25,6 +25,9 @@ use crate::transport::{
     HandshakeTimings, TimeoutPhase, TransportError, install_rustls_ring_provider,
 };
 
+/// Maximum buffered HTTP/3 response body size (16 MiB).
+pub const MAX_H3_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Configuration for executing an HTTP/3 request over QUIC.
 #[derive(Debug, Clone)]
 pub struct H3Config {
@@ -396,6 +399,7 @@ pub struct H3Client {
     origin_quic_configs: RwLock<HashMap<(String, u16), quinn::ClientConfig>>,
     v4_endpoint: tokio::sync::OnceCell<quinn::Endpoint>,
     v6_endpoint: tokio::sync::OnceCell<quinn::Endpoint>,
+    max_response_bytes: usize,
 }
 
 impl Drop for H3Client {
@@ -421,7 +425,15 @@ impl H3Client {
             origin_quic_configs: RwLock::new(HashMap::new()),
             v4_endpoint: tokio::sync::OnceCell::new(),
             v6_endpoint: tokio::sync::OnceCell::new(),
+            max_response_bytes: MAX_H3_RESPONSE_BODY_BYTES,
         })
+    }
+
+    /// Override the maximum buffered HTTP/3 response body size (default: [`MAX_H3_RESPONSE_BODY_BYTES`]).
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
     }
 
     fn build_quic_config(
@@ -602,6 +614,7 @@ impl H3Client {
                 .map_err(|e| ProtocolError::Http3(format!("recv_response failed: {e}")))?;
             let (parts, ()) = resp.into_parts();
 
+            let max_bytes = self.max_response_bytes;
             let mut body_buf = BytesMut::new();
             while let Some(mut chunk) = stream
                 .recv_data()
@@ -610,6 +623,16 @@ impl H3Client {
             {
                 while chunk.has_remaining() {
                     let s = chunk.chunk();
+                    let new_len = body_buf.len().checked_add(s.len()).ok_or_else(|| {
+                        ProtocolError::Http3(format!(
+                            "HTTP/3 response body exceeds maximum allowed size ({max_bytes} bytes)"
+                        ))
+                    })?;
+                    if new_len > max_bytes {
+                        return Err(ProtocolError::Http3(format!(
+                            "HTTP/3 response body exceeds maximum allowed size ({max_bytes} bytes)"
+                        )));
+                    }
                     body_buf.extend_from_slice(s);
                     let len = s.len();
                     chunk.advance(len);
@@ -708,7 +731,7 @@ mod tests {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    use super::{H3Client, H3Config, run_h3_request};
+    use super::{H3Client, H3Config, MAX_H3_RESPONSE_BODY_BYTES, run_h3_request};
     use crate::protocols::{ProtocolConnector, ProtocolError};
     use crate::safety::{CidrPermissions, EffectivePolicy, SsrfBlockReason, SsrfError};
     use crate::transport::{DnsMode, DnsResolver, TlsOptions, TransportTimeouts};
@@ -1164,5 +1187,130 @@ mod tests {
 
         task1.abort();
         task2.abort();
+    }
+
+    #[tokio::test]
+    async fn h3_response_body_cap_allows_exact_limit_and_rejects_oversized() {
+        crate::transport::install_rustls_ring_provider();
+
+        assert_eq!(MAX_H3_RESPONSE_BODY_BYTES, 16 * 1024 * 1024);
+
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+        ])
+        .expect("generate self-signed cert");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse cert pem");
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
+
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server tls config");
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server_endpoint =
+            quinn::Endpoint::server(server_cfg, bind_addr).expect("bind h3 server");
+        let server_addr = server_endpoint.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            while let Some(incoming) = server_endpoint.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                            break;
+                        };
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .body(())
+                            .expect("response");
+                        if stream.send_response(resp).await.is_err() {
+                            break;
+                        }
+                        let chunk1 = Bytes::from(vec![b'a'; 2048]);
+                        let chunk2 = if req.uri().path() == "/exact" {
+                            Bytes::from(vec![b'b'; 2048])
+                        } else {
+                            Bytes::from(vec![b'b'; 2049])
+                        };
+                        let _ = stream.send_data(chunk1).await;
+                        let _ = stream.send_data(chunk2).await;
+                        let _ = stream.finish().await;
+                    }
+                });
+            }
+        });
+
+        let policy = EffectivePolicy {
+            allow_hosts: vec!["127.0.0.1".to_owned()],
+            max_rps: None,
+            max_in_flight: None,
+            max_hook_operations: None,
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![server_addr.port()],
+                ..Default::default()
+            },
+            abort_on: None,
+        };
+        let tls_opts = TlsOptions {
+            custom_ca_pem: Some(cert_pem.into_bytes()),
+            ..Default::default()
+        };
+        let connector = Arc::new(
+            ProtocolConnector::new(test_dns(), &policy, default_timeouts(), &tls_opts)
+                .expect("connector"),
+        );
+
+        let default_client = H3Client::new(Arc::clone(&connector)).expect("default h3 client");
+        assert_eq!(
+            default_client.max_response_bytes,
+            MAX_H3_RESPONSE_BODY_BYTES
+        );
+
+        let client = H3Client::new(connector)
+            .expect("h3 client")
+            .with_max_response_bytes(4096);
+
+        let ok_cfg = H3Config::new(
+            format!("https://127.0.0.1:{}/exact", server_addr.port())
+                .parse()
+                .unwrap(),
+        );
+        let ok_resp = client.send_request(&ok_cfg, 0).await.expect("4096B ok");
+        assert_eq!(ok_resp.body.len(), 4096);
+
+        let over_cfg = H3Config::new(
+            format!("https://127.0.0.1:{}/over", server_addr.port())
+                .parse()
+                .unwrap(),
+        );
+        let err = client
+            .send_request(&over_cfg, 0)
+            .await
+            .expect_err("4097B must be rejected");
+        assert!(
+            matches!(&err, ProtocolError::Http3(msg) if msg.contains("exceeds maximum allowed size") && msg.contains("4096")),
+            "unexpected H3 cap error: {err:?}"
+        );
+
+        server_task.abort();
     }
 }

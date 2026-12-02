@@ -84,6 +84,7 @@ loadbench worker \
 - **RTT-Compensated Synchronized Start:** Before traffic begins, the coordinator runs 3 RTT probes per worker and sets $T_{\text{lead}} = \max(500\text{ ms}, \text{max\_rtt}/2 + 100\text{ ms})$ using saturating subtraction so all workers fire at the same wall-clock boundary.
 - **Work & Connection Sharding & Rebalancing (`--on-worker-drop`, `--connections`):**
   - Splits `rate`, `vus`, `max_in_flight`, `safety.max_rps`, and `--connections` (`ClusterWorkload.connections` for gRPC/WS pools) evenly across $W$ active workers ($N/W$ with remainder distributed across the lowest indices).
+  - When `--connections < W` leaves a surplus worker with `0` gRPC or WebSocket connections (`max_grpc_connections == Some(0)` or `max_ws_connections == Some(0)`), that worker skips phases for any spec requiring `grpc` or `ws` (including `kind: "mixed"`) rather than running partial journeys that would distort metrics.
   - Supports `--on-worker-drop` policies: `abort` (default), `continue`, or `rebalance` (dynamically resharding across surviving workers and pushing updated `ScaleRate` control RPCs).
 - **Lossless `hdrhistogram` & Series Delta Merging ([`merge.rs`](../crates/loadbench-cluster/src/merge.rs)):**
   - Workers serialize per-interval `Histogram<u32>` shards and protocol sub-series (`SeriesMetricsDelta` in `MetricsDeltaMsg.series_deltas`) using `V2DeflateSerializer` tagged with `(worker_id, bucket_seq)`.

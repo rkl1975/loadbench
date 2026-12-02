@@ -30,6 +30,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::metrics::histogram::HistogramError;
+pub use crate::safety::ssrf_policy_from_effective;
 use crate::safety::{EffectivePolicy, MaxRpsLimiter, PolicyThrottled, SsrfError, SsrfPolicy};
 use crate::transport::pool::build_client_config;
 use crate::transport::{
@@ -41,17 +42,20 @@ use crate::transport::{
 pub use grpc::{
     CapStdFileResolver, ChainFileResolver, DynamicCodec, DynamicGrpcClient, DynamicGrpcStream,
     GoogleFileResolver, GrpcConfig, GrpcJsonCallOutcome, GrpcRunSummary, GrpcStreamOptions,
-    GrpcStreamOutcome, GrpcUnaryResponse, MAX_RETAINED_STREAM_MESSAGES, ProtoxFile,
+    GrpcStreamOutcome, GrpcUnaryResponse, MAX_DESCRIPTOR_BYTES, MAX_REFLECTION_BYTES,
+    MAX_REFLECTION_FILES, MAX_REFLECTION_ROUNDS, MAX_RETAINED_STREAM_MESSAGES, ProtoxFile,
     ProtoxFileResolver, dynamic_message_to_json, encode_descriptor_pool, grpc_code_to_status_class,
     json_to_dynamic_message, load_descriptor_pool_from_bytes,
     load_descriptor_pool_from_cap_handles, load_descriptor_pool_from_proto_files,
     load_descriptor_pool_from_proto_source, load_descriptor_pool_with_resolver,
-    merge_descriptor_sets, resolve_grpc_descriptor_bytes, resolve_method_in_pool,
+    merge_descriptor_sets, read_descriptor_set_file, resolve_grpc_descriptor_bytes,
+    resolve_method_in_pool,
 };
 #[cfg(feature = "http3")]
 pub use h3::{
-    AltSvcEntry, H3Client, H3Config, H3Response, H3RunSummary, H3TimingRecorder, parse_alt_svc,
-    parse_alt_svc_headers, run_h3_request, run_h3_requests, supports_h3_alt_svc,
+    AltSvcEntry, H3Client, H3Config, H3Response, H3RunSummary, H3TimingRecorder,
+    MAX_H3_RESPONSE_BODY_BYTES, parse_alt_svc, parse_alt_svc_headers, run_h3_request,
+    run_h3_requests, supports_h3_alt_svc,
 };
 #[cfg(feature = "protocols")]
 pub use sse::{
@@ -112,23 +116,6 @@ pub enum ProtocolError {
     Histogram(#[from] HistogramError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-}
-
-/// Convert an [`EffectivePolicy`] (`operator_policy ∩ spec`) into an [`SsrfPolicy`].
-#[must_use]
-pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: policy.allow_hosts.clone(),
-        allow_loopback: if policy.cidrs.allow_loopback {
-            Some(policy.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: policy.cidrs.allow_private_cidrs,
-        allow_metadata: policy.cidrs.allow_metadata,
-        respect_proxy_env: policy.cidrs.allow_proxy_env,
-        max_redirects: 10,
-    }
 }
 
 /// Either a plain TCP stream or a `tokio-rustls` TLS stream over a pinned IP.
@@ -370,13 +357,20 @@ impl ProtocolConnector {
             let path = uri
                 .path_and_query()
                 .map_or("/", http::uri::PathAndQuery::as_str);
+            let host_header = uri.host().map(|h| match uri.port_u16() {
+                Some(port) => format!("{h}:{port}"),
+                None => h.to_owned(),
+            });
             // HTTP/2 carries the authority in the URI, HTTP/1.1 in `Host`.
             let request_uri = if dial.negotiated_h2 {
-                uri.to_string()
+                match (uri.scheme_str(), host_header.as_deref()) {
+                    (Some(scheme), Some(authority)) => format!("{scheme}://{authority}{path}"),
+                    _ => uri.to_string(),
+                }
             } else {
-                if let Some(value) = uri
-                    .authority()
-                    .and_then(|a| http::HeaderValue::from_str(a.as_str()).ok())
+                if let Some(value) = host_header
+                    .as_deref()
+                    .and_then(|h| http::HeaderValue::from_str(h).ok())
                 {
                     headers.insert(HOST, value);
                 }

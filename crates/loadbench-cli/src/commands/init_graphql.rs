@@ -170,14 +170,11 @@ fn introspect(
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("loadbench_gql_{}_{name}", std::process::id()))
-    }
-
     #[test]
     fn sdl_file_round_trips_through_schema_validation() {
-        let (src, out) = (temp("schema.graphql"), temp("out.yaml"));
-        std::fs::write(&src, "type Query { ping: String }").unwrap();
+        let dir = crate::TestTempDir::new("init_graphql");
+        let src = dir.write_file("schema.graphql", "type Query { ping: String }");
+        let out = dir.join("out.yaml");
         let args = InitNetworkArgs {
             headers: vec!["X-Api-Key: abc123secret".to_string()],
             ..Default::default()
@@ -206,9 +203,6 @@ mod tests {
         };
         let code = run_init_from_graphql(src.to_str().unwrap(), &file_with_net_flags, None);
         assert_eq!(code, ExitCode::from(3));
-        for p in [src, out] {
-            let _ = std::fs::remove_file(p);
-        }
     }
 
     #[cfg(not(feature = "protocols"))]

@@ -126,7 +126,13 @@ fn invalid_streaming_combinations_are_rejected() {
             other => panic!("{fields}: {other:?}"),
         }
     }
-    for schema_invalid in ["mode: both", "bogus: 1", "max_messages: -1"] {
+    for schema_invalid in [
+        "mode: both",
+        "bogus: 1",
+        "max_messages: -1",
+        "messages: [123]",
+        "messages: [\"bad\"]",
+    ] {
         assert!(matches!(
             check(schema_invalid, ""),
             Err(ConfigError::SchemaValidation(_))

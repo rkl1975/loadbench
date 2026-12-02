@@ -14,7 +14,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cookie_store::CookieStore;
 use http::header::{CONTENT_TYPE, COOKIE, HOST, SET_COOKIE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::{http1, http2};
 use hyper::rt::{Executor, Read, ReadBufCursor, Write};
 use rustls::pki_types::pem::PemObject;
@@ -29,6 +29,9 @@ use url::Url;
 
 use super::dns::{DnsError, SharedDnsResolver};
 use crate::safety::{SsrfError, SsrfPolicy};
+
+/// Maximum buffered HTTP response body size (16 MiB).
+pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Install the `rustls` `ring` crypto provider as process default (idempotent).
 pub fn install_rustls_ring_provider() {
@@ -451,6 +454,7 @@ pub struct TransportPool {
     local_ip_rr: AtomicUsize,
     shutdown: Arc<ShutdownController>,
     ssrf_policy: Option<SsrfPolicy>,
+    max_response_bytes: usize,
 }
 
 impl TransportPool {
@@ -472,12 +476,20 @@ impl TransportPool {
             local_ip_rr: AtomicUsize::new(0),
             shutdown,
             ssrf_policy: None,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
         })
     }
 
     /// Attach an [`SsrfPolicy`] to enforce pre-connect canonical CIDR filtering and IP pinning.
     pub fn with_ssrf_policy(mut self, policy: SsrfPolicy) -> Self {
         self.ssrf_policy = Some(policy);
+        self
+    }
+
+    /// Override the maximum buffered response body size (default: [`MAX_RESPONSE_BODY_BYTES`]).
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
         self
     }
 
@@ -781,10 +793,16 @@ impl TransportPool {
         if let (Some(jar), Some(u)) = (cookies, url) {
             jar.store_response_cookies(u, &parts.headers);
         }
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
+        let max_bytes = self.max_response_bytes;
+        let collected = Limited::new(body, max_bytes).collect().await.map_err(|e| {
+            if e.is::<http_body_util::LengthLimitError>() {
+                TransportError::Http(format!(
+                    "response body exceeds maximum allowed size ({max_bytes} bytes): {e}"
+                ))
+            } else {
+                TransportError::Http(e.to_string())
+            }
+        })?;
 
         Ok(TransportResponse {
             status: parts.status,

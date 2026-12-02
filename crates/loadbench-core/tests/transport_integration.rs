@@ -675,3 +675,212 @@ fn transport_pool_isolates_tls_config_per_origin_port() {
         "distinct ports on same host must not share rustls ClientConfig session store"
     );
 }
+
+#[tokio::test]
+async fn response_body_cap_allows_exact_limit_and_rejects_oversized_http1_and_h2() {
+    use loadbench_core::transport::MAX_RESPONSE_BODY_BYTES;
+
+    // 1. Custom limit (1024 bytes): HTTP/1.1 exact succeeds, +1 fails.
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let srv1 = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener1.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = tcp.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let len = if req_str.contains("/exact") {
+                    1024
+                } else {
+                    1025
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                if tcp.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let body = vec![b'a'; len];
+                let _ = tcp.write_all(&body).await;
+            });
+        }
+    });
+
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::from([(
+            "cap-h2.loadbench.test".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )]),
+    ));
+    let pool1 = TransportPool::new(
+        TransportConfig::default(),
+        Arc::clone(&dns),
+        ShutdownController::new(),
+    )
+    .unwrap()
+    .with_max_response_bytes(1024);
+
+    let ok_req1 = TransportRequest {
+        method: Method::GET,
+        uri: format!("http://127.0.0.1:{}/exact", addr1.port())
+            .parse()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let ok_resp1 = pool1
+        .execute(0, 0, ok_req1, None)
+        .await
+        .expect("1024B HTTP/1.1 ok");
+    assert_eq!(ok_resp1.body.len(), 1024);
+
+    let err_req1 = TransportRequest {
+        method: Method::GET,
+        uri: format!("http://127.0.0.1:{}/over", addr1.port())
+            .parse()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let err1 = pool1
+        .execute(1, 0, err_req1, None)
+        .await
+        .expect_err("1025B HTTP/1.1 must be rejected");
+    assert!(
+        matches!(&err1, TransportError::Http(msg) if msg.contains("exceeds maximum allowed size") && msg.contains("1024")),
+        "unexpected HTTP/1.1 error: {err1:?}"
+    );
+    srv1.abort();
+
+    // 2. Custom limit (1024 bytes): HTTP/2 exact succeeds, +1 fails.
+    let pki = generate_test_pki("cap-h2.loadbench.test");
+    let server_cfg = build_mtls_server_config(&pki, vec![b"h2".to_vec()]);
+    let acceptor = TlsAcceptor::from(server_cfg);
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener2.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let len = if req.uri().path() == "/exact" {
+                            1024
+                        } else {
+                            1025
+                        };
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(Bytes::from(vec![b'b'; len])),
+                        ))
+                    },
+                );
+                let _ = hyper::server::conn::http2::Builder::new(TestTokioExecutor)
+                    .serve_connection(TestTokioIo(tls), svc)
+                    .await;
+            });
+        }
+    });
+
+    let cfg2 = TransportConfig {
+        pool_mode: PoolMode::PerVu,
+        timeouts: TransportTimeouts::default(),
+        local_ips: Vec::new(),
+        tls: TlsOptions {
+            custom_ca_pem: Some(pki.ca_pem),
+            client_cert_pem: Some(pki.client_cert_pem),
+            client_key_pem: Some(pki.client_key_pem),
+            alpn_protocols: None,
+        },
+    };
+    let pool2 = TransportPool::new(cfg2, Arc::clone(&dns), ShutdownController::new())
+        .unwrap()
+        .with_max_response_bytes(1024);
+
+    let ok_req2 = TransportRequest {
+        method: Method::GET,
+        uri: format!("https://cap-h2.loadbench.test:{}/exact", addr2.port())
+            .parse()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let ok_resp2 = pool2
+        .execute(0, 0, ok_req2, None)
+        .await
+        .expect("1024B H2 ok");
+    assert_eq!(ok_resp2.protocol, HttpProtocol::Http2);
+    assert_eq!(ok_resp2.body.len(), 1024);
+
+    let err_req2 = TransportRequest {
+        method: Method::GET,
+        uri: format!("https://cap-h2.loadbench.test:{}/over", addr2.port())
+            .parse()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let err2 = pool2
+        .execute(0, 0, err_req2, None)
+        .await
+        .expect_err("1025B H2 must be rejected");
+    assert!(
+        matches!(&err2, TransportError::Http(msg) if msg.contains("exceeds maximum allowed size") && msg.contains("1024")),
+        "unexpected H2 error: {err2:?}"
+    );
+    srv2.abort();
+
+    // 3. Default limit (MAX_RESPONSE_BODY_BYTES = 16 MiB): streaming 16 MiB + 1 fails.
+    assert_eq!(MAX_RESPONSE_BODY_BYTES, 16 * 1024 * 1024);
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let srv3 = tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = listener3.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let total_len = MAX_RESPONSE_BODY_BYTES + 1;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            );
+            if tcp.write_all(header.as_bytes()).await.is_ok() {
+                let chunk = vec![b'z'; 64 * 1024];
+                let mut remaining = total_len;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if tcp.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            }
+        }
+    });
+
+    let default_pool =
+        TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+    let req3 = TransportRequest {
+        method: Method::GET,
+        uri: format!("http://127.0.0.1:{}/huge", addr3.port())
+            .parse()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let err3 = default_pool
+        .execute(0, 0, req3, None)
+        .await
+        .expect_err("16 MiB + 1 must be rejected by default TransportPool cap");
+    assert!(
+        matches!(&err3, TransportError::Http(msg) if msg.contains("16777216") && msg.contains("exceeds maximum allowed size")),
+        "unexpected default-cap error: {err3:?}"
+    );
+    srv3.abort();
+}

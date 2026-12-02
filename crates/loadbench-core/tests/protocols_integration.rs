@@ -733,3 +733,315 @@ async fn protocol_connector_isolates_tls_sessions_across_ports() {
     h1.abort();
     h2.abort();
 }
+
+#[tokio::test]
+async fn ssrf_none_with_allow_hosts_blocks_loopback_private_and_metadata_on_protocol_connector() {
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+    use loadbench_core::engine::ScenarioRunner;
+    use loadbench_core::safety::Redactor;
+    use loadbench_core::transport::TransportConfig;
+
+    let (ws_addr, conn_count, ws_srv) = spawn_ws_echo_server().await;
+    let port = ws_addr.port();
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::from([
+            (
+                "ws-loopback.test".to_string(),
+                vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            ),
+            (
+                "ws-private.test".to_string(),
+                vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))],
+            ),
+            (
+                "ws-meta.test".to_string(),
+                vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+            ),
+        ]),
+    ));
+
+    // Part A: ScenarioRunner with ssrf_policy: None, OperatorPolicy::default(), and explicit allow_hosts.
+    let runner_cases = [
+        ("ws", format!("ws://{ws_addr}"), "127.0.0.1", "loopback"),
+        (
+            "ws",
+            format!("ws://ws-loopback.test:{port}"),
+            "ws-loopback.test",
+            "loopback",
+        ),
+        ("ws", "ws://10.0.0.1".to_string(), "10.0.0.1", "private"),
+        (
+            "ws",
+            "ws://ws-private.test".to_string(),
+            "ws-private.test",
+            "private",
+        ),
+        (
+            "ws",
+            "ws://169.254.169.254".to_string(),
+            "169.254.169.254",
+            "metadata",
+        ),
+        (
+            "ws",
+            "ws://ws-meta.test".to_string(),
+            "ws-meta.test",
+            "metadata",
+        ),
+        ("sse", format!("http://{ws_addr}"), "127.0.0.1", "loopback"),
+        ("sse", "http://10.0.0.1".to_string(), "10.0.0.1", "private"),
+        (
+            "sse",
+            "http://169.254.169.254".to_string(),
+            "169.254.169.254",
+            "metadata",
+        ),
+    ];
+
+    for (kind, target_url, allow_host, expected_reason) in runner_cases {
+        let step_yaml = if kind == "ws" {
+            "ws:\n          path: \"/chat\""
+        } else {
+            "sse:\n          path: \"/events\""
+        };
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "{kind}"
+target: "{target_url}"
+safety:
+  allow_hosts: ["{allow_host}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - {step_yaml}
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let eff = OperatorPolicy::default().intersect(&spec.safety);
+        let runner = ScenarioRunner::new(
+            spec,
+            eff,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::clone(&dns),
+            8,
+        )
+        .await
+        .expect("runner constructs; CIDR check fires at protocol dial");
+
+        let smoke = runner.run_smoke().await.expect("smoke runs");
+        assert!(
+            !smoke.passed,
+            "{kind} target {target_url} must be blocked when OperatorPolicy denies {expected_reason}"
+        );
+        let err_msg = smoke.steps[0].error.as_deref().unwrap_or("");
+        assert!(
+            err_msg.contains("SSRF policy blocked"),
+            "expected SSRF block for {kind} {target_url}, got: {err_msg}"
+        );
+        assert!(
+            err_msg.to_ascii_lowercase().contains(expected_reason),
+            "expected reason '{expected_reason}' for {kind} {target_url}, got: {err_msg}"
+        );
+    }
+
+    // Part B: Direct ProtocolConnector::new with OperatorPolicy::default() + allow_hosts.
+    let direct_policy = OperatorPolicy::default().intersect(&SafetyConfig {
+        allow_hosts: vec![
+            "127.0.0.1".to_string(),
+            "10.0.0.1".to_string(),
+            "169.254.169.254".to_string(),
+        ],
+        ..SafetyConfig::default()
+    });
+    let connector = Arc::new(
+        ProtocolConnector::new(
+            Arc::clone(&dns),
+            &direct_policy,
+            TransportTimeouts::default(),
+            &TlsOptions::default(),
+        )
+        .unwrap(),
+    );
+
+    for (ws_url, expected_reason) in [
+        (format!("ws://{ws_addr}/chat"), SsrfBlockReason::Loopback),
+        (
+            "ws://10.0.0.1/chat".to_string(),
+            SsrfBlockReason::PrivateCidr,
+        ),
+        (
+            "ws://169.254.169.254/chat".to_string(),
+            SsrfBlockReason::MetadataLinkLocal,
+        ),
+    ] {
+        let ws_uri: Uri = ws_url.parse().unwrap();
+        let headers = http::HeaderMap::new();
+        let err = match WsConnection::connect(&connector, &ws_uri, &headers, 0).await {
+            Ok(_) => panic!("expected SSRF block for {ws_url}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, ProtocolError::Ssrf(SsrfError::BlockedIp { reason, .. }) if reason == expected_reason),
+            "unexpected WS error for {ws_url}: {err:?}"
+        );
+    }
+
+    for (sse_url, expected_reason) in [
+        (
+            format!("http://{ws_addr}/events"),
+            SsrfBlockReason::Loopback,
+        ),
+        (
+            "http://10.0.0.1/events".to_string(),
+            SsrfBlockReason::PrivateCidr,
+        ),
+        (
+            "http://169.254.169.254/events".to_string(),
+            SsrfBlockReason::MetadataLinkLocal,
+        ),
+    ] {
+        let cfg = SseConfig::new(sse_url.parse().unwrap());
+        let err = run_sse_stream(&connector, &cfg, 0).await.unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::Ssrf(SsrfError::BlockedIp { reason, .. }) if reason == expected_reason),
+            "unexpected SSE error for {sse_url}: {err:?}"
+        );
+    }
+
+    assert_eq!(conn_count.load(Ordering::SeqCst), 0);
+    ws_srv.abort();
+}
+
+#[tokio::test]
+async fn post_json_strips_userinfo_from_host_header_on_ipv4_and_ipv6() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_capture_server(
+        bind_addr: &str,
+    ) -> (
+        SocketAddr,
+        Arc<tokio::sync::Mutex<Option<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(bind_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let mut total = 0usize;
+                loop {
+                    let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf[..total]).to_string();
+                *cap_clone.lock().await = Some(raw);
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (addr, captured, handle)
+    }
+
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    })
+    .intersect(&SafetyConfig::default());
+    let connector = ProtocolConnector::new(
+        dns,
+        &policy,
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+
+    // 1. IPv4 with userinfo@ and @ in query
+    let (v4_addr, v4_captured, v4_srv) = spawn_capture_server("127.0.0.1:0").await;
+    let v4_uri: Uri = format!(
+        "http://user:secret_pw@127.0.0.1:{}/graphql?email=a@b.com",
+        v4_addr.port()
+    )
+    .parse()
+    .unwrap();
+    let (status, _) = connector
+        .post_json(
+            &v4_uri,
+            http::HeaderMap::new(),
+            &serde_json::json!({"q": 1}),
+            4096,
+        )
+        .await
+        .expect("v4 post_json");
+    assert_eq!(status, StatusCode::OK);
+    let raw_v4 = v4_captured.lock().await.clone().expect("v4 captured req");
+    let raw_v4_lower = raw_v4.to_ascii_lowercase();
+    assert!(
+        raw_v4.starts_with("POST /graphql?email=a@b.com HTTP/1.1\r\n"),
+        "unexpected request line: {raw_v4}"
+    );
+    assert!(
+        raw_v4_lower.contains(&format!("host: 127.0.0.1:{}\r\n", v4_addr.port())),
+        "expected clean Host header without userinfo, got: {raw_v4}"
+    );
+    assert!(
+        !raw_v4.contains("user") && !raw_v4.contains("secret_pw"),
+        "{raw_v4}"
+    );
+    v4_srv.abort();
+
+    // 2. IPv6 [::1] with userinfo@ (if IPv6 loopback is available)
+    if let Ok(listener) = TcpListener::bind("[::1]:0").await {
+        drop(listener);
+        let (v6_addr, v6_captured, v6_srv) = spawn_capture_server("[::1]:0").await;
+        let v6_uri: Uri = format!("http://user:secret_pw@[::1]:{}/graphql", v6_addr.port())
+            .parse()
+            .unwrap();
+        let (status, _) = connector
+            .post_json(
+                &v6_uri,
+                http::HeaderMap::new(),
+                &serde_json::json!({"q": 2}),
+                4096,
+            )
+            .await
+            .expect("v6 post_json");
+        assert_eq!(status, StatusCode::OK);
+        let raw_v6 = v6_captured.lock().await.clone().expect("v6 captured req");
+        let raw_v6_lower = raw_v6.to_ascii_lowercase();
+        assert!(
+            raw_v6_lower.contains(&format!("host: [::1]:{}\r\n", v6_addr.port())),
+            "expected IPv6 Host header with brackets and no userinfo, got: {raw_v6}"
+        );
+        assert!(
+            !raw_v6.contains("user") && !raw_v6.contains("secret_pw"),
+            "{raw_v6}"
+        );
+        v6_srv.abort();
+    }
+}

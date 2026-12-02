@@ -56,16 +56,16 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use crate::protocols::{
     DynamicGrpcClient, GraphQlWsOutcome, GraphQlWsRequest, GrpcJsonCallOutcome, GrpcStreamOptions,
     GrpcStreamOutcome, SseConfig, SseStreamSummary, WsConnection, grpc_code_to_status_class,
-    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files, resolve_method_in_pool,
-    run_graphql_subscription, run_sse_stream,
+    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files,
+    read_descriptor_set_file, resolve_method_in_pool, run_graphql_subscription, run_sse_stream,
 };
 #[cfg(feature = "http3")]
 use crate::protocols::{H3Client, H3Config};
 #[cfg(any(feature = "protocols", feature = "http3"))]
-use crate::protocols::{ProtocolConnector, ProtocolError, ssrf_policy_from_effective};
+use crate::protocols::{ProtocolConnector, ProtocolError};
 use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
-    is_sensitive_field_name, is_sensitive_header_name,
+    is_sensitive_field_name, is_sensitive_header_name, ssrf_policy_from_effective,
 };
 #[cfg(feature = "scripting")]
 use crate::scripting::{
@@ -949,10 +949,13 @@ impl ScenarioRunner {
             return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
         }
 
+        let feeder_ssrf = ssrf_policy
+            .clone()
+            .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy));
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
             let opts = crate::feeders::FeederOptions {
-                ssrf_policy: ssrf_policy.clone(),
+                ssrf_policy: Some(feeder_ssrf.clone()),
                 ..crate::feeders::FeederOptions::default()
             };
             let feeder = Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?;
@@ -1040,18 +1043,11 @@ impl ScenarioRunner {
             crate::config::validate_hooks(hooks, "/hooks")?;
         }
 
-        let runtime_ssrf_policy = match ssrf_policy.clone() {
-            Some(policy) => Some(policy),
-            None if !effective_policy.allow_hosts.is_empty() => Some(SsrfPolicy {
-                allow_hosts: effective_policy.allow_hosts.clone(),
-                allow_loopback: Some(Vec::new()),
-                allow_private_cidrs: true,
-                allow_metadata: true,
-                respect_proxy_env: effective_policy.cidrs.allow_proxy_env,
-                ..SsrfPolicy::default()
-            }),
-            None => None,
-        };
+        let runtime_ssrf_policy = Some(
+            ssrf_policy
+                .clone()
+                .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy)),
+        );
 
         // Fail before dialing anything when a target or full-URL step path is outside policy;
         // every dial is still re-checked after DNS by the transport pool and `ProtocolConnector`.
@@ -1133,8 +1129,9 @@ impl ScenarioRunner {
 
         #[cfg(any(feature = "protocols", feature = "http3"))]
         let new_connector = {
-            let effective_ssrf = ssrf_policy_from_effective(&effective_policy);
-            let connector_ssrf = runtime_ssrf_policy.clone().unwrap_or(effective_ssrf);
+            let connector_ssrf = runtime_ssrf_policy
+                .clone()
+                .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy));
             let dns = Arc::clone(&dns);
             let timeouts = transport_config.timeouts;
             let tls = transport_config.tls.clone();
@@ -1227,7 +1224,7 @@ impl ScenarioRunner {
             let local_pool = if let Some(preloaded) = options.grpc_descriptor_pool.take() {
                 Some(preloaded)
             } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
-                let bytes = std::fs::read(desc_path).map_err(|e| {
+                let bytes = read_descriptor_set_file(desc_path).map_err(|e| {
                     RunnerError::Config(ConfigError::SemanticValidation {
                         instance_path: "/grpc/descriptor_set".to_string(),
                         message: format!("failed to read descriptor_set '{desc_path}': {e}"),

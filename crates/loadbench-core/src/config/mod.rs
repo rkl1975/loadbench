@@ -1068,7 +1068,7 @@ fn validate_spec_semantics_inner(
         (_, Some(_)) => {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
-                message: "'grpc' block is only valid when kind is 'grpc'".to_string(),
+                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed'".to_string(),
             });
         }
         (_, None) => {}

@@ -15,11 +15,11 @@ use http_body_util::StreamBody;
 use hyper::body::Frame;
 use loadbench_core::config::SafetyConfig;
 use loadbench_core::protocols::{
-    ProtocolConnector, ProtocolError, SseConfig, SseFramer, WsConfig, WsConnection, run_sse_stream,
-    run_ws_scenario,
+    MAX_RETAINED_SSE_BYTES, MAX_RETAINED_SSE_EVENTS, ProtocolConnector, ProtocolError, SseConfig,
+    SseFramer, WsConfig, WsConnection, run_sse_stream, run_ws_scenario,
 };
 use loadbench_core::safety::{
-    CidrPermissions, OperatorPolicy, SsrfBlockReason, SsrfError, SsrfPolicy,
+    CidrPermissions, OperatorCliOverrides, OperatorPolicy, SsrfBlockReason, SsrfError, SsrfPolicy,
 };
 use loadbench_core::transport::{
     DnsMode, DnsResolver, TlsOptions, TransportTimeouts, install_rustls_ring_provider,
@@ -554,4 +554,81 @@ where
         }
     }
     PollStream(f)
+}
+
+#[tokio::test]
+async fn sse_stream_caps_retained_events_and_bytes_while_counting_totals() {
+    // 1. Event count cap (> MAX_RETAINED_SSE_EVENTS)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let total_events = MAX_RETAINED_SSE_EVENTS + 150;
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut req_buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let mut payload = String::new();
+                for i in 0..total_events {
+                    use std::fmt::Write;
+                    let _ = write!(payload, "data: {{\"n\":{i}}}\n\n");
+                }
+                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    })
+    .intersect(&Default::default());
+    let connector = ProtocolConnector::new(
+        dns,
+        &policy,
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+    let mut cfg = SseConfig::new(format!("http://{addr}/stream").parse().unwrap());
+    cfg.collect_events = true;
+    let summary = run_sse_stream(&connector, &cfg, 0).await.unwrap();
+    assert_eq!(summary.events_total, total_events as u64);
+    assert_eq!(summary.events.len(), MAX_RETAINED_SSE_EVENTS);
+    assert!(summary.ttfe.is_some());
+    assert_eq!(summary.inter_event_u64.len(), (total_events - 1) as u64);
+    srv.abort();
+
+    // 2. Byte cap (> MAX_RETAINED_SSE_BYTES)
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener2.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut req_buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let big_chunk = "x".repeat(1024 * 1024);
+                for _ in 0..18 {
+                    let frame = format!("data: {big_chunk}\n\n");
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let mut cfg2 = SseConfig::new(format!("http://{addr2}/big").parse().unwrap());
+    cfg2.collect_events = true;
+    let summary2 = run_sse_stream(&connector, &cfg2, 0).await.unwrap();
+    assert_eq!(summary2.events_total, 18);
+    let retained_bytes: usize = summary2.events.iter().map(|e| e.data.len()).sum();
+    assert!(retained_bytes <= MAX_RETAINED_SSE_BYTES);
+    assert_eq!(summary2.events.len(), 16);
+    srv2.abort();
 }

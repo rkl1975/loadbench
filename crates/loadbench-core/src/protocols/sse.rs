@@ -23,6 +23,11 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use crate::transport::pool::{TokioExecutor, TokioIo};
 use crate::transport::{HandshakeTimings, TimeoutPhase};
 
+/// Maximum retained SSE events per [`SseStreamSummary`] when `collect_events` is enabled.
+pub const MAX_RETAINED_SSE_EVENTS: usize = 1_024;
+/// Maximum retained SSE payload bytes per [`SseStreamSummary`] when `collect_events` is enabled.
+pub const MAX_RETAINED_SSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// A single parsed Server-Sent Event with its exact `poll_frame()` arrival timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
@@ -412,8 +417,22 @@ pub async fn run_sse_stream(
     let mut ttfe: Option<Duration> = None;
     let mut prev_event_arrival: Option<Instant> = None;
     let mut collected_events = Vec::new();
+    let mut retained_bytes = 0usize;
     let mut error_body_buf = BytesMut::new();
     const MAX_SSE_ERROR_BODY_BYTES: usize = 4096;
+
+    let retain_event = |ev: SseEvent, collected: &mut Vec<SseEvent>, retained: &mut usize| {
+        if !config.collect_events || collected.len() >= MAX_RETAINED_SSE_EVENTS {
+            return;
+        }
+        let ev_bytes = ev.data.len()
+            + ev.event.as_ref().map_or(0, Bytes::len)
+            + ev.id.as_ref().map_or(0, Bytes::len);
+        if retained.saturating_add(ev_bytes) <= MAX_RETAINED_SSE_BYTES {
+            *retained += ev_bytes;
+            collected.push(ev);
+        }
+    };
 
     let read_fut = async {
         loop {
@@ -447,9 +466,7 @@ pub async fn run_sse_stream(
                                 &inter_key,
                             )?;
                             events_total = events_total.saturating_add(1);
-                            if config.collect_events {
-                                collected_events.push(ev);
-                            }
+                            retain_event(ev, &mut collected_events, &mut retained_bytes);
                             if let Some(max) = config.max_events
                                 && events_total >= max as u64
                             {
@@ -479,9 +496,7 @@ pub async fn run_sse_stream(
                             &inter_key,
                         )?;
                         events_total = events_total.saturating_add(1);
-                        if config.collect_events {
-                            collected_events.push(ev);
-                        }
+                        retain_event(ev, &mut collected_events, &mut retained_bytes);
                     }
                     return Ok(());
                 }

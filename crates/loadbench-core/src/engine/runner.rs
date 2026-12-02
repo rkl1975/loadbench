@@ -40,6 +40,7 @@ use crate::engine::lifecycle::{
 use crate::engine::lifecycle::{
     WsFramePayload, evaluate_compiled_grpc_checks, evaluate_compiled_grpc_stream_checks,
     evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
+    evaluate_compiled_ws_subscription_checks,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
 use crate::engine::retry::{
@@ -821,11 +822,14 @@ struct RunnerRuntime {
     teardown_pool: Arc<TransportPool>,
     #[cfg(feature = "protocols")]
     protocol_connector: Arc<ProtocolConnector>,
-    /// Dedicated connectors (and TLS session stores) for `kind: mixed` gRPC/WS/SSE base URLs.
-    #[cfg(feature = "protocols")]
+    /// Dedicated connectors (and TLS session stores) for `kind: mixed` gRPC/WS/SSE/HTTP3 base URLs.
+    #[cfg(any(feature = "protocols", feature = "http3"))]
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
     target_connectors: HashMap<String, Arc<ProtocolConnector>>,
     #[cfg(feature = "http3")]
     h3: Option<Arc<H3Client>>,
+    #[cfg(feature = "http3")]
+    h3_targets: HashMap<String, Arc<H3Client>>,
     #[cfg(feature = "protocols")]
     grpc: Option<GrpcRuntimeState>,
     #[cfg(feature = "protocols")]
@@ -882,6 +886,16 @@ impl RunnerRuntime {
         self.target_connectors
             .get(step.target_base(&self.target_base))
             .unwrap_or(&self.protocol_connector)
+    }
+}
+
+#[cfg(feature = "http3")]
+impl RunnerRuntime {
+    /// HTTP/3 client for a step. Mixed specs use one per base URL to isolate `rustls` session caches.
+    fn h3_client_for(&self, step: &CompiledStep) -> Option<&Arc<H3Client>> {
+        self.h3_targets
+            .get(step.target_base(&self.target_base))
+            .or(self.h3.as_ref())
     }
 }
 
@@ -1030,6 +1044,16 @@ impl ScenarioRunner {
         // re-checked after DNS by the transport pool and `ProtocolConnector`.
         if let Some(policy) = &ssrf_policy {
             crate::config::validate_step_targets(&spec, policy)?;
+        } else if !effective_policy.allow_hosts.is_empty() {
+            // Honor `allow_hosts` pre-flight even when a library caller passes `ssrf_policy: None`.
+            let host_only_policy = SsrfPolicy {
+                allow_hosts: effective_policy.allow_hosts.clone(),
+                allow_loopback: Some(Vec::new()),
+                allow_private_cidrs: true,
+                allow_metadata: true,
+                ..SsrfPolicy::default()
+            };
+            crate::config::validate_step_targets(&spec, &host_only_policy)?;
         }
 
         register_spec_sensitive_headers(&spec, &redactor);
@@ -1123,7 +1147,7 @@ impl ScenarioRunner {
         };
         #[cfg(any(feature = "protocols", feature = "http3"))]
         let protocol_connector = new_connector()?;
-        #[cfg(feature = "protocols")]
+        #[cfg(any(feature = "protocols", feature = "http3"))]
         let target_connectors = {
             let mut connectors = HashMap::new();
             if spec.kind == SpecKind::Mixed {
@@ -1131,7 +1155,7 @@ impl ScenarioRunner {
                     let compiled = &step.compiled;
                     if matches!(
                         compiled.protocol,
-                        SpecKind::Grpc | SpecKind::Ws | SpecKind::Sse
+                        SpecKind::Grpc | SpecKind::Ws | SpecKind::Sse | SpecKind::Http3
                     ) {
                         let key = compiled.target_base(&spec.target);
                         if !connectors.contains_key(key) {
@@ -1144,14 +1168,31 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "http3")]
-        let h3 = if compiled_scenarios
-            .iter()
-            .flat_map(|sc| &sc.steps)
-            .any(|st| st.compiled.protocol == SpecKind::Http3)
-        {
-            Some(Arc::new(H3Client::new(Arc::clone(&protocol_connector))?))
-        } else {
-            None
+        let (h3, h3_targets) = {
+            let has_h3 = compiled_scenarios
+                .iter()
+                .flat_map(|sc| &sc.steps)
+                .any(|st| st.compiled.protocol == SpecKind::Http3);
+            if !has_h3 {
+                (None, HashMap::new())
+            } else if spec.kind == SpecKind::Mixed {
+                let mut map = HashMap::new();
+                for step in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                    if step.compiled.protocol == SpecKind::Http3 {
+                        let key = step.compiled.target_base(&spec.target);
+                        if !map.contains_key(key) {
+                            let conn = target_connectors.get(key).unwrap_or(&protocol_connector);
+                            map.insert(key.to_string(), Arc::new(H3Client::new(Arc::clone(conn))?));
+                        }
+                    }
+                }
+                (None, map)
+            } else {
+                (
+                    Some(Arc::new(H3Client::new(Arc::clone(&protocol_connector))?)),
+                    HashMap::new(),
+                )
+            }
         };
         #[cfg(all(feature = "http3", not(feature = "protocols")))]
         let _ = &protocol_connector;
@@ -1336,10 +1377,12 @@ impl ScenarioRunner {
             teardown_pool: Arc::new(teardown_pool),
             #[cfg(feature = "protocols")]
             protocol_connector,
-            #[cfg(feature = "protocols")]
+            #[cfg(any(feature = "protocols", feature = "http3"))]
             target_connectors,
             #[cfg(feature = "http3")]
             h3,
+            #[cfg(feature = "http3")]
+            h3_targets,
             #[cfg(feature = "protocols")]
             grpc,
             #[cfg(feature = "protocols")]
@@ -1775,7 +1818,14 @@ impl ScenarioRunner {
 
         let mut trace_steps = Vec::new();
         let mut all_ok = true;
-        if let Some(sc) = self.runtime.scenarios.first() {
+        // Prefer the first active (weight > 0) scenario so `weight: 0` mutation scenarios are skipped.
+        if let Some(sc) = self
+            .runtime
+            .scenarios
+            .iter()
+            .find(|sc| sc.weight > 0)
+            .or_else(|| self.runtime.scenarios.first())
+        {
             let mut taint_guard = self.runtime.redactor.ephemeral_guard();
             let mut ctx = (**self.runtime.shared_vars.load()).clone();
             for (name, feeder) in &self.runtime.feeders {
@@ -1944,11 +1994,8 @@ impl ScenarioRunner {
                         }
 
                         #[cfg(feature = "http3")]
-                        if let Some(h3_client) = self
-                            .runtime
-                            .h3
-                            .as_ref()
-                            .filter(|_| st.compiled.protocol == SpecKind::Http3)
+                        if st.compiled.protocol == SpecKind::Http3
+                            && let Some(h3_client) = self.runtime.h3_client_for(&st.compiled)
                         {
                             let h3_cfg = H3Config {
                                 uri: req.uri,
@@ -3026,11 +3073,22 @@ impl ScenarioRunner {
                                         json_body.as_ref(),
                                         &resp_hdrs,
                                     );
-                                    if let Err(chk_err) = evaluate_compiled_ws_checks(
-                                        &st.compiled.checks,
-                                        ws_out.graphql.as_ref().map(|g| g.events_total),
-                                        json_body.as_ref(),
-                                    ) {
+                                    let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
+                                        evaluate_compiled_ws_subscription_checks(
+                                            &st.compiled.checks,
+                                            gql.events_total,
+                                            gql.errored,
+                                            gql.error_payload.as_ref(),
+                                            json_body.as_ref(),
+                                        )
+                                    } else {
+                                        evaluate_compiled_ws_checks(
+                                            &st.compiled.checks,
+                                            None,
+                                            json_body.as_ref(),
+                                        )
+                                    };
+                                    if let Err(chk_err) = gql_check_res {
                                         all_ok = false;
                                         step_err =
                                             Some(taint_guard.scrub_str(&chk_err.to_string()));
@@ -4003,10 +4061,8 @@ async fn execute_iteration(
                 }
 
                 #[cfg(feature = "http3")]
-                let req_opt = if let Some(h3_client) = rt
-                    .h3
-                    .as_ref()
-                    .filter(|_| step.compiled.protocol == SpecKind::Http3)
+                let req_opt = if step.compiled.protocol == SpecKind::Http3
+                    && let Some(h3_client) = rt.h3_client_for(&step.compiled)
                 {
                     let req_body_owned = match &req.body {
                         crate::transport::RequestBody::Bytes(b) => Some(b.clone()),
@@ -5607,6 +5663,11 @@ async fn execute_iteration(
 
                 match retry_res.final_output {
                     Ok(ws_out) => {
+                        let status_class = if ws_out.graphql.as_ref().is_some_and(|g| g.errored) {
+                            StatusClass::ServerError5xx
+                        } else {
+                            StatusClass::Success2xx
+                        };
                         for frame_rtt in &ws_out.frame_rtts {
                             let sample = iter_ctx.clock.record_step(step_idx, *frame_rtt);
                             if record_metrics {
@@ -5621,7 +5682,7 @@ async fn execute_iteration(
                                 MetricKey {
                                     scenario: scenario.name.clone(),
                                     step: step.compiled.label.clone(),
-                                    status_class: StatusClass::Success2xx,
+                                    status_class,
                                     phase_id: None,
                                 },
                                 sample.service_latency,
@@ -5633,6 +5694,7 @@ async fn execute_iteration(
                                 stamp,
                                 &scenario.name,
                                 &step.compiled.label,
+                                status_class,
                                 graphql,
                             );
                         }
@@ -5643,13 +5705,13 @@ async fn execute_iteration(
                                 MetricKey {
                                     scenario: scenario.name.clone(),
                                     step: format!("{}:ping", step.compiled.label),
-                                    status_class: StatusClass::Success2xx,
+                                    status_class,
                                     phase_id: None,
                                 },
                                 *ping_rtt,
                             );
                         }
-                        rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+                        increment_status_class_counter(&rt, status_class);
 
                         let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
                         let resp_body_bytes = ws_out.last_frame_payload.as_deref();
@@ -5811,11 +5873,32 @@ async fn execute_iteration(
                             &resp_hdrs,
                         );
 
-                        if let Err(chk_err) = evaluate_compiled_ws_checks(
-                            &step.compiled.checks,
-                            ws_out.graphql.as_ref().map(|g| g.events_total),
-                            json_body.as_ref(),
-                        ) {
+                        let gql_err_body: Option<String> = ws_out
+                            .graphql
+                            .as_ref()
+                            .filter(|g| g.errored)
+                            .and_then(|g| g.error_payload.as_ref())
+                            .map(ToString::to_string);
+                        let err_resp_body = gql_err_body
+                            .as_deref()
+                            .map(str::as_bytes)
+                            .or(resp_body_bytes);
+                        let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
+                            evaluate_compiled_ws_subscription_checks(
+                                &step.compiled.checks,
+                                gql.events_total,
+                                gql.errored,
+                                gql.error_payload.as_ref(),
+                                json_body.as_ref(),
+                            )
+                        } else {
+                            evaluate_compiled_ws_checks(
+                                &step.compiled.checks,
+                                None,
+                                json_body.as_ref(),
+                            )
+                        };
+                        if let Err(chk_err) = gql_check_res {
                             step_failed = true;
                             rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
                             record_step_error(
@@ -5831,7 +5914,7 @@ async fn execute_iteration(
                                 &req_hdrs,
                                 req_body_bytes,
                                 &resp_hdrs,
-                                resp_body_bytes,
+                                err_resp_body,
                             );
                         } else if let Some(msg) = subscription_error(&ws_out) {
                             step_failed = true;
@@ -5848,7 +5931,7 @@ async fn execute_iteration(
                                 &req_hdrs,
                                 req_body_bytes,
                                 &resp_hdrs,
-                                resp_body_bytes,
+                                err_resp_body,
                             );
                         }
 
@@ -6652,9 +6735,9 @@ struct WsStepOutcome {
 fn subscription_error(ws_out: &WsStepOutcome) -> Option<String> {
     let graphql = ws_out.graphql.as_ref().filter(|g| g.errored)?;
     let detail = graphql
-        .events
-        .last()
-        .map(|msg| msg["payload"].to_string())
+        .error_payload
+        .as_ref()
+        .map(ToString::to_string)
         .unwrap_or_default();
     Some(format!("GraphQL subscription error: {detail}"))
 }
@@ -7270,12 +7353,13 @@ fn record_subscription_series(
     stamp: PhaseStamp,
     scenario: &str,
     label: &str,
+    status_class: StatusClass,
     outcome: &GraphQlWsOutcome,
 ) {
     let key = |suffix: &str| MetricKey {
         scenario: scenario.to_string(),
         step: format!("{label}:{suffix}"),
-        status_class: StatusClass::Success2xx,
+        status_class,
         phase_id: None,
     };
     if let Some(ttfe) = outcome.ttfe {
@@ -7441,6 +7525,21 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Replace string leaves containing `{{` with `Null` so static pre-run `redactor` tainting
+/// skips runtime template placeholders while still registering literal sibling secrets.
+fn strip_template_leaves(value: &Value) -> Value {
+    match value {
+        Value::String(s) if s.contains("{{") => Value::Null,
+        Value::Array(items) => Value::Array(items.iter().map(strip_template_leaves).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), strip_template_leaves(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &Redactor) {
     for (k, v) in &step.headers {
         if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
@@ -7455,10 +7554,9 @@ fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &
         }
     }
     if let Some(ws) = &step.ws {
-        if let Some(init) = &ws.connection_init
-            && !init.to_string().contains("{{")
-        {
-            redactor.taint_and_scrub_auth_json(init);
+        if let Some(init) = &ws.connection_init {
+            let static_only = strip_template_leaves(init);
+            redactor.taint_and_scrub_auth_json(&static_only);
         }
         for (k, v) in &ws.headers {
             if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
@@ -7519,7 +7617,7 @@ fn taint_and_apply_extracts(
     for (name, val, is_secret) in &extracted {
         taint_guard.taint_extract(name, val, *is_secret);
         if *is_secret || is_sensitive_field_name(name) {
-            taint_guard.add_ephemeral_secret(val);
+            taint_guard.add_ephemeral_header_secret(val);
         }
     }
     if extract_err.is_none() {
@@ -7545,7 +7643,7 @@ fn taint_secret_extracts(
     let (extracted, _) = extract_from_response_partial("", extracts, json_body, headers);
     for (_, value, is_secret) in &extracted {
         if *is_secret {
-            taint_guard.taint_header_secret("authorization", value);
+            taint_guard.add_ephemeral_header_secret(value);
         }
     }
 }
@@ -9711,5 +9809,140 @@ mod tests {
             smoke.steps[0].url,
             "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&ok=1"
         );
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    async fn mixed_http3_targets_get_isolated_h3_clients_and_tls_configs() {
+        use crate::config::{SpecKind, StepConfig, StepProtocol};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.kind = SpecKind::Mixed;
+        spec.scenarios[0].steps = vec![
+            StepConfig {
+                target: Some("https://h3.example.com:443".to_string()),
+                protocol: Some(StepProtocol::Http3),
+                get: Some("/a".to_string()),
+                ..Default::default()
+            },
+            StepConfig {
+                target: Some("https://h3.example.com:8443".to_string()),
+                protocol: Some(StepProtocol::Http3),
+                get: Some("/b".to_string()),
+                ..Default::default()
+            },
+        ];
+        let runner = ScenarioRunner::new_with_options(
+            spec,
+            OperatorPolicy::default().intersect(&Default::default()),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let rt = &runner.runtime;
+        assert!(rt.h3.is_none());
+        assert_eq!(rt.h3_targets.len(), 2);
+        let c1 = rt.h3_targets.get("https://h3.example.com:443").unwrap();
+        let c2 = rt.h3_targets.get("https://h3.example.com:8443").unwrap();
+        assert!(!Arc::ptr_eq(c1, c2));
+        assert!(!Arc::ptr_eq(
+            c1.connector().tls_config(),
+            c2.connector().tls_config()
+        ));
+    }
+
+    #[test]
+    fn register_step_sensitive_headers_taints_literal_siblings_when_connection_init_has_templates()
+    {
+        use crate::config::{StepConfig, WsStepConfig};
+        use serde_json::json;
+
+        let step = StepConfig {
+            ws: Some(WsStepConfig {
+                connection_init: Some(json!({
+                    "authorization": "Bearer literal-init-secret-999",
+                    "nested": { "api_key": "{{rows.dynamic_key}}" },
+                    "prompt_tokens": 1200
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let redactor = Redactor::new();
+        register_step_sensitive_headers(&step, &redactor);
+        assert_eq!(redactor.scrub_str("literal-init-secret-999"), "[REDACTED]");
+        assert_eq!(
+            redactor.scrub_str("{{rows.dynamic_key}}"),
+            "{{rows.dynamic_key}}"
+        );
+        assert_eq!(redactor.scrub_str("1200"), "1200");
+    }
+
+    #[tokio::test]
+    async fn scenario_runner_enforces_effective_allow_hosts_even_when_ssrf_policy_is_none() {
+        use crate::config::{SpecKind, StepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.kind = SpecKind::Mixed;
+        spec.safety.allow_hosts = vec!["allowed.example.com".to_string()];
+        spec.scenarios[0].steps = vec![StepConfig {
+            target: Some("https://evil.example.com".to_string()),
+            get: Some("/".to_string()),
+            ..Default::default()
+        }];
+        let policy = OperatorPolicy::default().intersect(&spec.safety);
+        let err = match ScenarioRunner::new(
+            spec,
+            policy,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+        )
+        .await
+        {
+            Ok(_) => panic!("disallowed step target must be rejected even with ssrf_policy: None"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            RunnerError::Config(ConfigError::SemanticValidation { .. })
+        ));
+    }
+
+    #[cfg(feature = "protocols")]
+    #[test]
+    fn top_level_grpc_error_mentions_mixed() {
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://example.com"
+grpc:
+  reflection: true
+phases:
+  - { name: p, executor: constant-vus, vus: 1, duration: 1s }
+scenarios:
+  - name: s
+    steps:
+      - { get: / }
+"#;
+        let err = crate::config::validate_str_with_env(
+            yaml,
+            &crate::config::ProcessEnv,
+            crate::config::EnvOptions::default(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("mixed"), "{msg}");
     }
 }

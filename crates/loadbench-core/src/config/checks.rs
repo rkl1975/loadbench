@@ -260,12 +260,12 @@ pub fn validate_check(check: &CheckConfig, instance_path: &str) -> Result<(), Co
         && !has_event_bounds
         && check.min_messages.is_none()
         && check.max_messages.is_none()
-        && check.graphql_no_errors != Some(true)
+        && check.graphql_no_errors.is_none()
         && check.jsonpath.is_none()
     {
         return Err(ConfigError::SemanticValidation {
             instance_path: instance_path.to_string(),
-            message: "check must specify 'status', 'grpc_status', 'min_events'/'max_events', 'min_messages'/'max_messages', 'graphql_no_errors: true', and/or 'jsonpath'"
+            message: "check must specify 'status', 'grpc_status', 'min_events'/'max_events', 'min_messages'/'max_messages', 'graphql_no_errors', and/or 'jsonpath'"
                 .to_string(),
         });
     }
@@ -623,7 +623,11 @@ mod tests {
             graphql_no_errors: Some(false),
             ..Default::default()
         };
-        assert!(validate_check(&disabled, "/c").is_err());
+        assert!(validate_check(&disabled, "/c").is_ok());
+        assert_eq!(
+            evaluate_check(&disabled, Some(200), Some(&json!({ "errors": [{}] }))),
+            Ok(())
+        );
         let enabled = CheckConfig {
             graphql_no_errors: Some(true),
             ..Default::default()

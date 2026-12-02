@@ -185,9 +185,14 @@ pub fn step_json_series_multiplier(kind: crate::config::SpecKind, step: &Value) 
         .get("grpc")
         .and_then(|g| g.get("mode"))
         .and_then(Value::as_str);
-    // Streaming gRPC records `<step>`, `<step>:ttfm`, and `<step>:inter_msg`.
+    // Server and bidirectional streaming gRPC record `<step>`, `<step>:ttfm`, and
+    // `<step>:inter_msg`; client streaming only receives one reply (`<step>` and `<step>:ttfm`).
     if step_kind == SpecKind::Grpc && grpc_mode.is_some_and(|mode| mode != "unary") {
-        return 3;
+        return if grpc_mode == Some("client_streaming") {
+            2
+        } else {
+            3
+        };
     }
     // Framed subscriptions record `<step>`, `<step>:ttfe`, and `<step>:inter_event`.
     let has_subprotocol = step

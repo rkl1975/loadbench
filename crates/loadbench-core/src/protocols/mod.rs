@@ -53,11 +53,15 @@ pub use h3::{
     parse_alt_svc_headers, run_h3_request, run_h3_requests, supports_h3_alt_svc,
 };
 #[cfg(feature = "protocols")]
-pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
+pub use sse::{
+    MAX_RETAINED_SSE_BYTES, MAX_RETAINED_SSE_EVENTS, SseConfig, SseEvent, SseFramer,
+    SseStreamSummary, run_sse_stream,
+};
 #[cfg(feature = "protocols")]
 pub use ws::{
-    GRAPHQL_TRANSPORT_WS, GraphQlWsOutcome, GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_EVENTS,
-    WsConfig, WsConnection, WsRunSummary, run_graphql_subscription, run_ws_scenario,
+    GRAPHQL_TRANSPORT_WS, GraphQlWsOutcome, GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_BYTES,
+    MAX_RETAINED_SUBSCRIPTION_EVENTS, WsConfig, WsConnection, WsRunSummary,
+    run_graphql_subscription, run_ws_scenario,
 };
 
 /// Errors produced by `protocols` WebSocket and SSE clients.

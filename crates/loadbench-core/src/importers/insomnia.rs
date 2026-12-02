@@ -131,9 +131,10 @@ fn insomnia_auth(auth: Option<&Value>, name: &str, notes: &mut Vec<String>) -> O
 
 fn insomnia_body(body: Option<&Value>, name: &str, notes: &mut Vec<String>) -> Body {
     let Some(body) = body else { return Body::None };
-    let mime = body.get("mimeType").and_then(Value::as_str);
+    let mime_raw = body.get("mimeType").and_then(Value::as_str);
+    let mime_base = mime_raw.map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase());
     let text = body.get("text").and_then(Value::as_str).unwrap_or_default();
-    match mime {
+    match mime_base.as_deref() {
         Some("application/json") => Body::Json(text.to_string()),
         Some("application/x-www-form-urlencoded") => Body::Form(pairs(body.get("params"))),
         Some("application/graphql") => {
@@ -159,8 +160,8 @@ fn insomnia_body(body: Option<&Value>, name: &str, notes: &mut Vec<String>) -> B
             Body::None
         }
         _ if text.is_empty() => Body::None,
-        other => Body::Text {
-            content_type: other.map(ToOwned::to_owned),
+        _ => Body::Text {
+            content_type: mime_raw.map(ToOwned::to_owned),
             text: text.to_string(),
         },
     }
@@ -310,5 +311,24 @@ mod tests {
         ]});
         let res = import_insomnia_str(&huge.to_string()).unwrap();
         assert!(res.yaml.len() < 10_000);
+    }
+
+    #[test]
+    fn mime_parameters_are_stripped_before_json_and_graphql_matching() {
+        let doc = json!({ "__export_format": 4, "resources": [
+            { "_id": "r1", "_type": "request", "name": "JsonWithCharset", "method": "POST",
+              "url": "https://api.example.com/login",
+              "body": { "mimeType": "application/json; charset=utf-8",
+                        "text": "{\"user\":\"alice\",\"password\":\"raw-secret-1\"}" } },
+            { "_id": "r2", "_type": "request", "name": "GqlWithCharset", "method": "POST",
+              "url": "https://api.example.com/graphql",
+              "body": { "mimeType": "application/graphql; charset=UTF-8",
+                        "text": "{\"query\":\"query Q { ok }\",\"operationName\":\"{{op_name}}\",\"variables\":\"{\\\"id\\\": {{uid}}}\"}" } }
+        ]});
+        let res = import_insomnia_str(&doc.to_string()).unwrap();
+        assert!(!res.yaml.contains("raw-secret-1"), "{}", res.yaml);
+        assert!(res.yaml.contains("${PASSWORD}"), "{}", res.yaml);
+        assert!(res.yaml.contains("${OP_NAME}"), "{}", res.yaml);
+        assert!(res.yaml.contains("${UID}"), "{}", res.yaml);
     }
 }

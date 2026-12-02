@@ -301,7 +301,7 @@ pub struct GraphQlWsRequest {
 /// Result of one GraphQL subscription.
 #[derive(Debug, Clone)]
 pub struct GraphQlWsOutcome {
-    /// Retained `next` payloads, plus the full `error` message if the operation failed.
+    /// Retained `next` payloads (uniformly unwrapped, bounded by `MAX_RETAINED_SUBSCRIPTION_*`).
     pub events: Vec<serde_json::Value>,
     /// Total `next` messages received.
     pub events_total: usize,
@@ -312,6 +312,8 @@ pub struct GraphQlWsOutcome {
     pub duration: Duration,
     /// The server ended the operation with an `error` message.
     pub errored: bool,
+    /// Payload of the terminal `error` message, when present and within retention bounds.
+    pub error_payload: Option<serde_json::Value>,
 }
 
 /// Drive `connection_init` -> `connection_ack` -> `subscribe` -> `next`* -> `complete` on a fresh
@@ -332,6 +334,7 @@ pub async fn run_graphql_subscription(
         inter_event: Vec::new(),
         duration: Duration::ZERO,
         errored: false,
+        error_payload: None,
     };
     let driven =
         tokio::time::timeout(timeout, drive_subscription(conn, request, &mut outcome)).await;
@@ -451,7 +454,10 @@ async fn drive_subscription(
             }
             Some("error") if is_ours => {
                 outcome.errored = true;
-                outcome.events.push(msg);
+                if text.len() <= MAX_RETAINED_SUBSCRIPTION_BYTES {
+                    outcome.error_payload =
+                        Some(msg.get("payload").cloned().unwrap_or(Value::Null));
+                }
                 break;
             }
             Some("complete") if is_ours => break,

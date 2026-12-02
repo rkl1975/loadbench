@@ -288,10 +288,11 @@ pub struct EphemeralTaintGuard<'a> {
 
 impl<'a> EphemeralTaintGuard<'a> {
     /// Taint an extracted variable if `is_secret` is `true` or `name` matches
-    /// `token|jwt|secret|password|key|cookie` (case-insensitive).
+    /// `token|jwt|secret|password|key|cookie` (case-insensitive), also registering any
+    /// stripped `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
     pub fn taint_extract(&mut self, name: &str, value: &str, is_secret: bool) -> bool {
         if is_secret || is_sensitive_field_name(name) {
-            self.ephemeral.insert(value)
+            self.add_ephemeral_header_secret(value)
         } else {
             false
         }
@@ -316,13 +317,9 @@ impl<'a> EphemeralTaintGuard<'a> {
         self.ephemeral.insert(value)
     }
 
-    /// Taint a header secret value (`>= 6` chars) in this iteration's ephemeral guard if
-    /// `name` is a sensitive header or sensitive field name, also registering any stripped
-    /// `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
-    pub fn taint_header_secret(&mut self, name: &str, value: &str) -> bool {
-        if !is_sensitive_header_name(name) && !is_sensitive_field_name(name) {
-            return false;
-        }
+    /// Unconditionally add a header/auth secret value (`>= 6` chars) to this iteration's
+    /// ephemeral guard, also registering any stripped `Bearer <token>` or `Basic <token>` suffix.
+    pub fn add_ephemeral_header_secret(&mut self, value: &str) -> bool {
         let trimmed = value.trim();
         let mut added = self.ephemeral.insert(trimmed);
         if trimmed != value {
@@ -342,6 +339,16 @@ impl<'a> EphemeralTaintGuard<'a> {
             }
         }
         added
+    }
+
+    /// Taint a header secret value (`>= 6` chars) in this iteration's ephemeral guard if
+    /// `name` is a sensitive header or sensitive field name, also registering any stripped
+    /// `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
+    pub fn taint_header_secret(&mut self, name: &str, value: &str) -> bool {
+        if !is_sensitive_header_name(name) && !is_sensitive_field_name(name) {
+            return false;
+        }
+        self.add_ephemeral_header_secret(value)
     }
 
     /// Iteration-scoped [`Redactor::taint_and_scrub_auth_json`], for rendered payloads.
@@ -1075,5 +1082,17 @@ mod tests {
         });
         assert_eq!(redactor.scrub_json(&usage), usage);
         assert_eq!(redactor.ephemeral_guard().scrub_json(&usage), usage);
+    }
+
+    #[test]
+    fn taint_extract_strips_bearer_and_basic_prefixes() {
+        let redactor = Redactor::new();
+        let mut guard = redactor.ephemeral_guard();
+        assert!(guard.taint_extract("opaque_hdr", "Bearer bare_bearer_secret_99", true));
+        assert!(guard.taint_extract("auth_token", "Basic bare_basic_secret_88", false));
+        assert_eq!(
+            guard.scrub_str("tok=bare_bearer_secret_99 basic=bare_basic_secret_88"),
+            "tok=[REDACTED] basic=[REDACTED]"
+        );
     }
 }

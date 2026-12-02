@@ -125,14 +125,21 @@ pub const INTROSPECTION_QUERY: &str = "query IntrospectionQuery { __schema { que
 
 /// Scaffold a multi-operation `loadbench.yaml` from a schema.
 ///
-/// Queries form the default scenario. Mutations are emitted with `weight: 0` so an imported spec
-/// never changes server state until the user opts in. Without `endpoint`, the target is
-/// `${GRAPHQL_TARGET}` and operations post to `/graphql`.
+/// Schemas must define at least one `Query` field. Queries form the default scenario (`weight: 1`
+/// by default), while mutations are emitted in a separate scenario with `weight: 0` so an imported
+/// spec never changes server state until the user raises its weight. Without `endpoint`, the target
+/// is `${GRAPHQL_TARGET}` and operations post to `/graphql`.
 pub fn import_graphql_schema(
     schema: &GraphQlSchema,
     endpoint: Option<&str>,
     extra_headers: &[(String, String)],
 ) -> Result<GraphQlImportResult, GraphQlImportError> {
+    if schema.operations(RootOperation::Query).is_empty() {
+        return Err(GraphQlImportError::InvalidSchema(
+            "schema defines no query fields; mutation-only schemas are not scaffolded into weight: 0-only specs"
+                .to_string(),
+        ));
+    }
     let mut env_vars = BTreeSet::new();
     let mut hosts = BTreeSet::new();
     let (target, path) = match endpoint {
@@ -435,6 +442,33 @@ mod tests {
             "1"
         );
         assert!(res.yaml.contains("1 subscription(s) not imported"));
+    }
+
+    #[test]
+    fn mutation_only_schema_is_rejected_by_import_graphql_schema() {
+        use super::super::graphql_schema::{Field, TypeDef, TypeRef};
+
+        let mut types = std::collections::BTreeMap::new();
+        types.insert(
+            "Mutation".to_string(),
+            TypeDef::Fields(vec![Field {
+                name: "wipe".to_string(),
+                args: Vec::new(),
+                ty: TypeRef::Named("Boolean".to_string()),
+            }]),
+        );
+        let schema = GraphQlSchema {
+            query_type: None,
+            mutation_type: Some("Mutation".to_string()),
+            subscription_type: None,
+            types,
+        };
+        let err = import_graphql_schema(&schema, None, &[]).unwrap_err();
+        assert!(
+            matches!(err, GraphQlImportError::InvalidSchema(_)),
+            "{err:?}"
+        );
+        assert!(GraphQlSchema::from_sdl("type Mutation { wipe: Boolean }").is_err());
     }
 
     #[test]

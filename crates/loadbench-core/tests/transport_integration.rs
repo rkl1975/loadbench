@@ -649,3 +649,29 @@ async fn ipv6_loopback_http_and_tls_preserve_bracketed_host_header_and_dial_succ
     assert_eq!(tls_resp.body, Bytes::from_static(b"ipv6-tls-ok"));
     tls_srv.abort();
 }
+
+#[test]
+fn transport_pool_isolates_tls_config_per_origin_port() {
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).expect("dns"));
+    let shutdown = ShutdownController::new();
+    let pool = TransportPool::new(TransportConfig::default(), dns, shutdown).expect("pool");
+
+    let cfg_8443_a = pool
+        .tls_config_for_origin("svc.example.com", 8443)
+        .expect("8443a");
+    let cfg_8443_b = pool
+        .tls_config_for_origin("SVC.EXAMPLE.COM", 8443)
+        .expect("8443b");
+    let cfg_9443 = pool
+        .tls_config_for_origin("svc.example.com", 9443)
+        .expect("9443");
+
+    assert!(
+        Arc::ptr_eq(&cfg_8443_a, &cfg_8443_b),
+        "same origin/port should share TLS session store"
+    );
+    assert!(
+        !Arc::ptr_eq(&cfg_8443_a, &cfg_9443),
+        "distinct ports on same host must not share rustls ClientConfig session store"
+    );
+}

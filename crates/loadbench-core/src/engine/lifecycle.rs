@@ -1028,7 +1028,27 @@ pub fn evaluate_compiled_ws_checks(
     events_total: Option<usize>,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
-    evaluate_compiled_checks_full(checks, None, None, events_total, json_body)
+    evaluate_compiled_checks_inner(checks, None, None, events_total, json_body, None)
+}
+
+/// Evaluate pre-compiled checks against a `graphql-transport-ws` subscription outcome.
+///
+/// Fails `graphql_no_errors: true` whenever `errored` is true even if `json_body` (`events`)
+/// contains only `next` payloads or hit its retention cap.
+pub fn evaluate_compiled_ws_subscription_checks(
+    checks: &[CompiledCheck],
+    events_total: usize,
+    errored: bool,
+    error_payload: Option<&Value>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    let err_count = errored.then(|| {
+        error_payload
+            .and_then(|p| p.as_array().map(Vec::len))
+            .unwrap_or(1)
+            .max(1)
+    });
+    evaluate_compiled_checks_inner(checks, None, None, Some(events_total), json_body, err_count)
 }
 
 /// Evaluate pre-compiled checks against a streaming gRPC outcome.
@@ -1051,7 +1071,14 @@ pub fn evaluate_compiled_sse_checks(
     events_total: usize,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
-    evaluate_compiled_checks_full(checks, Some(status), None, Some(events_total), json_body)
+    evaluate_compiled_checks_inner(
+        checks,
+        Some(status),
+        None,
+        Some(events_total),
+        json_body,
+        None,
+    )
 }
 
 /// Evaluate pre-compiled checks against HTTP/gRPC status codes and an optional parsed JSON body.
@@ -1061,15 +1088,16 @@ pub fn evaluate_compiled_checks_with_protocol(
     grpc_status: Option<i32>,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
-    evaluate_compiled_checks_full(checks, http_status, grpc_status, None, json_body)
+    evaluate_compiled_checks_inner(checks, http_status, grpc_status, None, json_body, None)
 }
 
-fn evaluate_compiled_checks_full(
+fn evaluate_compiled_checks_inner(
     checks: &[CompiledCheck],
     http_status: Option<u16>,
     grpc_status: Option<i32>,
     events_total: Option<usize>,
     json_body: Option<&Value>,
+    graphql_err_count: Option<usize>,
 ) -> Result<(), CheckFailure> {
     for chk in checks {
         if let Some(expected) = chk.status {
@@ -1107,6 +1135,9 @@ fn evaluate_compiled_checks_full(
             }
         }
         if chk.graphql_no_errors {
+            if let Some(count) = graphql_err_count {
+                return Err(CheckFailure::GraphQlErrors { count });
+            }
             evaluate_graphql_no_errors(json_body)?;
         }
         if let Some(jp) = &chk.jsonpath {

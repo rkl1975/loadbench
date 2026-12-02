@@ -305,7 +305,7 @@ fn validate_resolved_step(
                 if check.graphql_no_errors == Some(true) {
                     return Err(ConfigError::SemanticValidation {
                         instance_path: format!("{chk_path}/graphql_no_errors"),
-                        message: "graphql_no_errors check is not valid on grpc steps".to_string(),
+                        message: "graphql_no_errors: true is not valid on grpc steps".to_string(),
                     });
                 }
                 if !grpc.mode.is_streaming()

@@ -161,6 +161,46 @@ fn split_url(
     Ok((target, host, parsed.path, parsed.query))
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && bytes.get(i + 1) == Some(&b'{')
+            && let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == b'}')
+        {
+            let end = i + 2 + rel_end;
+            out.extend_from_slice(&bytes[i..=end]);
+            i = end + 1;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn encode(raw: &str) -> String {
     // Keep `${VAR}` placeholders intact; encode everything around them.
     let mut out = String::new();
@@ -240,10 +280,14 @@ pub(crate) fn build_spec(
         for pair in url_query.as_deref().unwrap_or("").split('&') {
             match pair.split_once('=') {
                 Some((k, v)) => {
-                    let v = rewrite_named(k, v.to_string(), &mut env_vars);
-                    query_parts.push(format!("{k}={v}"));
+                    let k = decode_query_component(k);
+                    let v = decode_query_component(v);
+                    let v = rewrite_named(&k, v, &mut env_vars);
+                    query_parts.push(format!("{}={}", encode(&k), encode(&v)));
                 }
-                None if !pair.is_empty() => query_parts.push(pair.to_string()),
+                None if !pair.is_empty() => {
+                    query_parts.push(encode(&decode_query_component(pair)));
+                }
                 None => {}
             }
         }
@@ -462,13 +506,37 @@ fn build_body(
             let query = convert_templates(&query, env_vars);
             payload.insert("query".to_string(), Value::String(query));
             if let Some(name) = operation_name.filter(|n| !n.trim().is_empty()) {
+                let name = convert_templates(&name, env_vars);
                 payload.insert("operationName".to_string(), Value::String(name));
             }
             if let Some(raw) = variables.filter(|v| !v.trim().is_empty()) {
                 let text = convert_templates(&raw, env_vars);
-                if let Ok(mut vars @ Value::Object(_)) = serde_json::from_str::<Value>(&text) {
-                    rewrite_secret_json(&mut vars, env_vars);
-                    payload.insert("variables".to_string(), vars);
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(mut vars @ Value::Object(_)) => {
+                        rewrite_secret_json(&mut vars, env_vars);
+                        payload.insert("variables".to_string(), vars);
+                    }
+                    Ok(_) => {}
+                    Err(_) => match parse_with_placeholders(&text) {
+                        Some(mut vars @ Value::Object(_)) => {
+                            rewrite_secret_json(&mut vars, env_vars);
+                            payload.insert("variables".to_string(), vars);
+                            let raw_body =
+                                unquote_placeholders(&Value::Object(payload).to_string());
+                            return (Some(ImportedBody::Raw(raw_body)), json_type);
+                        }
+                        Some(_) => {}
+                        None => {
+                            let redacted = redact_raw_secrets(&text, env_vars);
+                            let mut base = Value::Object(payload).to_string();
+                            if redacted.trim_start().starts_with('{') && base.ends_with('}') {
+                                base.pop();
+                                let raw_body = format!("{base},\"variables\":{redacted}}}");
+                                return (Some(ImportedBody::Raw(raw_body)), json_type);
+                            }
+                            return (Some(ImportedBody::Raw(base)), json_type);
+                        }
+                    },
                 }
             }
             (Some(ImportedBody::Json(Value::Object(payload))), json_type)
@@ -533,5 +601,48 @@ mod tests {
         assert!(split_url("ftp://a.example.com").is_err());
         assert_eq!(encode("a b ${X}&"), "a+b+${X}%26");
         assert_eq!(encode("a${b"), "a%24%7Bb");
+    }
+
+    #[test]
+    fn graphql_templates_and_url_query_encoding_are_consistent() {
+        let mut env = BTreeSet::new();
+        let (body, ct) = build_body(
+            Body::GraphQl {
+                query: "query {{op_name}}($id: ID!) { user(id: $id) { id } }".to_string(),
+                operation_name: Some("{{op_name}}".to_string()),
+                variables: Some(r#"{"id": {{user_id}}, "password": "secret-pw"}"#.to_string()),
+            },
+            &mut env,
+        );
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        let Some(ImportedBody::Raw(text)) = body else {
+            panic!("expected raw body for unquoted placeholder variables");
+        };
+        assert!(!text.contains("secret-pw"), "{text}");
+        assert!(text.contains(r#""operationName":"${OP_NAME}""#), "{text}");
+        assert!(text.contains(r#""id":${USER_ID}"#), "{text}");
+        assert!(text.contains(r#""password":"${PASSWORD}""#), "{text}");
+        assert!(env.contains("OP_NAME") && env.contains("USER_ID") && env.contains("PASSWORD"));
+
+        let res = build_spec(
+            "s",
+            vec![Request {
+                name: "search".to_string(),
+                method: "GET".to_string(),
+                url: "https://api.example.com/search?q=hello world&enc=a%20b&var={{tok}}&flag"
+                    .to_string(),
+                query: vec![("q".to_string(), "hello world".to_string())],
+                ..Default::default()
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            res.yaml
+                .contains("get: \"/search?q=hello+world&enc=a+b&var=${TOK}&flag\""),
+            "{}",
+            res.yaml
+        );
+        assert_eq!(res.yaml.matches("q=hello+world").count(), 1, "{}", res.yaml);
     }
 }

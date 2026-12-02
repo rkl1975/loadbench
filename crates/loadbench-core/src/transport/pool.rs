@@ -445,6 +445,7 @@ impl ConnSender {
 pub struct TransportPool {
     config: TransportConfig,
     tls_config: Arc<ClientConfig>,
+    origin_tls_configs: std::sync::RwLock<HashMap<(String, u16), Arc<ClientConfig>>>,
     dns: SharedDnsResolver,
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Option<ConnSender>>>>>,
     local_ip_rr: AtomicUsize,
@@ -453,7 +454,8 @@ pub struct TransportPool {
 }
 
 impl TransportPool {
-    /// Build a new [`TransportPool`] with a single shared `Arc<rustls::ClientConfig>`.
+    /// Build a new [`TransportPool`] with a base `Arc<rustls::ClientConfig>` and per-origin
+    /// TLS session stores.
     pub fn new(
         config: TransportConfig,
         dns: SharedDnsResolver,
@@ -464,6 +466,7 @@ impl TransportPool {
         Ok(Self {
             config,
             tls_config,
+            origin_tls_configs: std::sync::RwLock::new(HashMap::new()),
             dns,
             pool: Mutex::new(HashMap::new()),
             local_ip_rr: AtomicUsize::new(0),
@@ -483,9 +486,33 @@ impl TransportPool {
         self.ssrf_policy.as_ref()
     }
 
-    /// Return a reference to the shared `Arc<rustls::ClientConfig>`.
+    /// Return a reference to the base `Arc<rustls::ClientConfig>`.
     pub fn tls_config(&self) -> &Arc<ClientConfig> {
         &self.tls_config
+    }
+
+    /// Return the dedicated `Arc<rustls::ClientConfig>` for `(host, port)`, isolating TLS
+    /// session resumption stores across distinct ports/origins.
+    pub fn tls_config_for_origin(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Arc<ClientConfig>, TransportError> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(existing) = self
+            .origin_tls_configs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_client_config(&self.config.tls)?);
+        let mut guard = self
+            .origin_tls_configs
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(Arc::clone(guard.entry(key).or_insert(built)))
     }
 
     /// Return the [`ShutdownController`] attached to this pool.
@@ -813,7 +840,7 @@ impl TransportPool {
                 reason: e.to_string(),
             }
         })?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let connector = TlsConnector::from(self.tls_config_for_origin(dial_host, port)?);
         let tls_timeout = self.config.timeouts.tls;
         let tls_stream =
             tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp_stream))

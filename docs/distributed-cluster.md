@@ -79,7 +79,7 @@ loadbench worker \
 
 ## 3. Protocol, Feature-Parity & Pacing Guarantees
 
-- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol or scripting capability fail fast (exit `3`) rather than mis-executing work.
+- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`, `m5_spec`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol, scripting, or v0.5 (`m5_spec`) capability fail fast (exit `3`) rather than mis-executing work.
 - **3x Heartbeat Dead-Man Lease:** Default `--heartbeat-interval` is `5s` (`15s` lease). Workers automatically abort and clean up if coordinator heartbeats expire, preventing orphaned traffic floods during network splits.
 - **RTT-Compensated Synchronized Start:** Before traffic begins, the coordinator runs 3 RTT probes per worker and sets $T_{\text{lead}} = \max(500\text{ ms}, \text{max\_rtt}/2 + 100\text{ ms})$ using saturating subtraction so all workers fire at the same wall-clock boundary.
 - **Work & Connection Sharding & Rebalancing (`--on-worker-drop`, `--connections`):**

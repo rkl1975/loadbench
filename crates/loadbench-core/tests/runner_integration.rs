@@ -235,6 +235,15 @@ async fn handle_request(
             .unwrap());
     }
 
+    if path == "/bearer-extract" {
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Authorization", "Bearer bare_tok_from_hdr_9876")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap());
+    }
+
     if path == "/fail" {
         return Ok(Response::builder()
             .status(StatusCode::UNAUTHORIZED)
@@ -749,4 +758,81 @@ scenarios:
         assert!(!snip.contains("http_opaque_secret_112233"));
         assert!(snip.contains(REDACTED));
     }
+}
+
+#[tokio::test]
+async fn extracted_bearer_header_taints_bare_credential_in_error_ring() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "80ms"
+scenarios:
+  - name: "s_bearer"
+    steps:
+      - name: "get_hdr"
+        get: "/bearer-extract"
+        extract:
+          opaque_hdr:
+            header: "authorization"
+            secret: true
+      - name: "fail_with_raw"
+        get: "/fail?leak={{{{opaque_hdr}}}}"
+        checks:
+          - status: 200
+"#
+    );
+
+    let runner = build_runner(&yaml, 16).await;
+    let summary = runner.run(false).await.expect("run");
+    assert!(!summary.errors.is_empty());
+    let serialized = serde_json::to_string(&summary.errors).unwrap();
+    assert!(
+        !serialized.contains("bare_tok_from_hdr_9876"),
+        "bare credential leaked in error ring: {serialized}"
+    );
+    assert!(serialized.contains(REDACTED), "{serialized}");
+}
+
+#[tokio::test]
+async fn run_smoke_skips_weight_zero_scenario_when_positive_weight_exists() {
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "100ms"
+scenarios:
+  - name: "disabled_first"
+    weight: 0
+    steps:
+      - get: "/a"
+  - name: "active_second"
+    weight: 1
+    steps:
+      - get: "/b"
+"#
+    );
+
+    let runner = build_runner(&yaml, 8).await;
+    let smoke = runner.run_smoke().await.expect("run_smoke");
+    assert!(smoke.passed);
+    assert_eq!(state.scenario_a_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(state.scenario_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(smoke.steps[0].scenario, "active_second");
 }

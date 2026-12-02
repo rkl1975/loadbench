@@ -425,6 +425,12 @@ impl H3Client {
         })
     }
 
+    /// Return the underlying [`ProtocolConnector`].
+    #[must_use]
+    pub const fn connector(&self) -> &Arc<ProtocolConnector> {
+        &self.connector
+    }
+
     /// Return the local socket addresses of lazily initialized IPv4 and IPv6 endpoints, if any.
     #[must_use]
     pub fn endpoint_local_addrs(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {

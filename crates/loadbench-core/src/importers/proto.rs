@@ -222,9 +222,9 @@ fn write_rpc(
     } else {
         let _ = writeln!(out, "          json:");
         write_yaml_value(out, &sample, 12);
-        if method.is_server_streaming() {
-            let _ = writeln!(out, "          max_messages: {DEFAULT_MAX_MESSAGES}");
-        }
+    }
+    if method.is_server_streaming() {
+        let _ = writeln!(out, "          max_messages: {DEFAULT_MAX_MESSAGES}");
     }
     let _ = writeln!(out, "        checks:");
     let _ = writeln!(out, "          - grpc_status: 0");
@@ -415,6 +415,30 @@ service Shop {
                 GrpcMode::BidiStreaming,
                 GrpcMode::Unary
             ]
+        );
+        assert_eq!(
+            spec.scenarios[0].steps[1]
+                .grpc
+                .as_ref()
+                .unwrap()
+                .max_messages,
+            Some(DEFAULT_MAX_MESSAGES)
+        );
+        assert_eq!(
+            spec.scenarios[0].steps[2]
+                .grpc
+                .as_ref()
+                .unwrap()
+                .max_messages,
+            None
+        );
+        assert_eq!(
+            spec.scenarios[0].steps[3]
+                .grpc
+                .as_ref()
+                .unwrap()
+                .max_messages,
+            Some(DEFAULT_MAX_MESSAGES)
         );
         let json = spec.scenarios[0].steps[0]
             .grpc

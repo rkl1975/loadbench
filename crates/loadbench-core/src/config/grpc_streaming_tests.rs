@@ -195,13 +195,13 @@ fn message_bounds_evaluate_deterministically() {
 }
 
 #[test]
-fn streaming_steps_budget_three_series() {
+fn streaming_steps_budget_exact_series() {
     use crate::metrics::{STATUS_CLASS_COUNT, validate_spec_json_cardinality};
     for (fields, series) in [
         ("json: {}", 1),
         ("mode: unary", 1),
         ("mode: server_streaming", 3),
-        ("mode: client_streaming, messages: [{}]", 3),
+        ("mode: client_streaming, messages: [{}]", 2),
         ("mode: bidi_streaming, messages: [{}]", 3),
     ] {
         let value = validate_str(&yaml(fields, "")).unwrap().value;

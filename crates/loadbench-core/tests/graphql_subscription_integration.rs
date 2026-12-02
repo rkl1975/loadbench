@@ -59,6 +59,13 @@ async fn spawn_ws() -> (SocketAddr, Log) {
                                 json!({ "type": "connection_ack" }),
                             ]
                         }
+                        "subscribe" if query.contains("flood_then_fail") => {
+                            let mut out: Vec<Value> = (0..1_030)
+                                .map(|n| json!({ "id": "1", "type": "next", "payload": { "data": { "tick": n } } }))
+                                .collect();
+                            out.push(json!({ "id": "1", "type": "error", "payload": [{ "message": format!("denied {SECRET}") }] }));
+                            out
+                        }
                         "subscribe" if query.contains("fail") => vec![
                             json!({ "id": "1", "type": "error", "payload": [{ "message": format!("denied {SECRET}") }] }),
                         ],
@@ -75,8 +82,11 @@ async fn spawn_ws() -> (SocketAddr, Log) {
                         }
                         _ => Vec::new(),
                     };
+                    let delay = replies.len() <= 16;
                     for reply in replies {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        if delay {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
                         if ws
                             .send(Message::Text(reply.to_string().into()))
                             .await
@@ -275,11 +285,89 @@ async fn subscription_errors_fail_the_step_without_any_checks() {
     let (addr, _) = spawn_ws().await;
     let step =
         "ws: { subprotocol: graphql-transport-ws, graphql: { query: \"subscription { fail }\" } }";
-    let (summary, _) = run(&yaml("ws", &format!("ws://{addr}"), step, "")).await;
+    let (summary, runner) = run(&yaml("ws", &format!("ws://{addr}"), step, "")).await;
     assert!(summary.http_reqs_total >= 1);
     assert_eq!(summary.http_req_failed, summary.http_reqs_total);
+    let live = runner.live_metrics();
+    assert_eq!(
+        live.status_2xx, 0,
+        "errored subscription must not increment status_2xx"
+    );
+    assert!(live.status_5xx >= 1);
+    {
+        let agg = runner.histogram_aggregator().lock().unwrap();
+        let key_2xx = MetricKey {
+            scenario: "s".to_string(),
+            step: "sub".to_string(),
+            status_class: StatusClass::Success2xx,
+            phase_id: None,
+        };
+        assert!(
+            agg.by_key(&key_2xx).is_none(),
+            "errored sub must not be Success2xx"
+        );
+        let key_5xx = MetricKey {
+            scenario: "s".to_string(),
+            step: "sub".to_string(),
+            status_class: StatusClass::ServerError5xx,
+            phase_id: None,
+        };
+        assert!(agg.by_key(&key_5xx).is_some_and(|h| !h.is_empty()));
+    }
     let errors = serde_json::to_string(&summary.errors).unwrap();
     assert!(errors.contains("GraphQL subscription error"), "{errors}");
+}
+
+#[tokio::test]
+async fn ws_subscription_error_frame_respects_event_caps_and_keeps_events_uniform() {
+    use loadbench_core::protocols::{
+        GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_EVENTS, ProtocolConnector, WsConnection,
+        run_graphql_subscription,
+    };
+    use loadbench_core::transport::TlsOptions;
+
+    let (addr, _) = spawn_ws().await;
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    })
+    .intersect(&Default::default());
+    let connector = ProtocolConnector::new(
+        dns,
+        &policy,
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+    let uri: http::Uri = format!("ws://{addr}/graphql").parse().unwrap();
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "sec-websocket-protocol",
+        http::HeaderValue::from_static("graphql-transport-ws"),
+    );
+    let (mut conn, _) = WsConnection::connect(&connector, &uri, &headers, 0)
+        .await
+        .unwrap();
+    let req = GraphQlWsRequest {
+        init: None,
+        subscribe: json!({ "query": "subscription { flood_then_fail }" }),
+        max_events: None,
+    };
+    let outcome = run_graphql_subscription(&mut conn, &req, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(outcome.errored);
+    assert_eq!(outcome.events_total, 1_030);
+    assert_eq!(outcome.events.len(), MAX_RETAINED_SUBSCRIPTION_EVENTS);
+    assert!(
+        outcome
+            .events
+            .iter()
+            .all(|ev| ev.get("data").is_some() && ev.get("type").is_none()),
+        "outcome.events must contain only unwrapped next payloads"
+    );
+    assert!(outcome.error_payload.is_some());
 }
 
 #[tokio::test]

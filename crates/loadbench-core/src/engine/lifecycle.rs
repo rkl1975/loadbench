@@ -243,6 +243,15 @@ impl CompiledStep {
                 }
                 .into());
             }
+            SpecKind::Replay => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: instance_path.to_string(),
+                    message:
+                        "kind 'replay' does not compile scenario steps; use `loadbench replay`"
+                            .to_string(),
+                }
+                .into());
+            }
             SpecKind::Http | SpecKind::Http3 => {
                 let (method_str, raw_path) = step.http_method_and_path(instance_path)?;
                 let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {

@@ -33,9 +33,14 @@ pub struct Spec {
     pub hooks: Option<HooksConfig>,
     #[serde(default)]
     pub feeders: BTreeMap<String, FeederConfig>,
+    /// Load phases; required (non-empty) for every kind except `replay`, where pacing is taken
+    /// from the recorded trace.
+    #[serde(default)]
     pub phases: Vec<PhaseConfig>,
     #[serde(default)]
     pub thresholds: Vec<String>,
+    /// Scenarios; required (non-empty) for every kind except `replay`.
+    #[serde(default)]
     pub scenarios: Vec<ScenarioConfig>,
 }
 
@@ -50,6 +55,74 @@ pub enum SpecKind {
     Http3,
     /// Heterogeneous journey whose steps each select their own protocol.
     Mixed,
+    /// Timestamp-paced replay of a recorded HAR / NDJSON / OTLP trace (`loadbench replay`).
+    ///
+    /// Local-only in M7: `loadbench run` and `loadbench coordinator` reject it.
+    Replay,
+}
+
+/// Recorded-trace source format for `kind: replay`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayFormat {
+    /// Detect from the first non-whitespace bytes and the file extension.
+    #[default]
+    Auto,
+    /// HAR 1.2 (`log.entries[]`).
+    Har,
+    /// Newline-delimited JSON access log (Nginx / Envoy JSON field names).
+    Ndjson,
+    /// OTLP/HTTP trace JSON (`resourceSpans`).
+    Otlp,
+}
+
+/// Top-level `replay:` block, required when `kind: replay` and rejected for every other kind.
+///
+/// The target host comes from the spec's `target`; rate and in-flight clamps from `safety`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayConfig {
+    /// Path to the recorded trace file.
+    pub source: String,
+    /// Trace format; `auto` (default) detects it from the content.
+    #[serde(default)]
+    pub format: ReplayFormat,
+    /// Time-scale factor applied to recorded inter-arrival offsets (`> 0`, default `1.0`).
+    #[serde(default = "default_replay_speed")]
+    pub speed: f64,
+    /// Send `POST`/`PUT`/`PATCH`/`DELETE` entries (default `false`: they are skipped and counted).
+    #[serde(default)]
+    pub allow_mutations: bool,
+    /// Keep recorded credentials (sensitive headers and query params). Default `false` strips them.
+    #[serde(default)]
+    pub preserve_auth: bool,
+    /// Replay against recorded hosts instead of rebasing onto `target`; hosts must pass
+    /// `safety.allow_hosts` and the SSRF policy.
+    #[serde(default)]
+    pub replay_recorded_hosts: bool,
+}
+
+impl ReplayConfig {
+    /// Validate field ranges (`source` non-empty, `speed` finite and `> 0`).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.source.trim().is_empty() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/replay/source".to_string(),
+                message: "replay.source must not be empty".to_string(),
+            });
+        }
+        if !self.speed.is_finite() || self.speed <= 0.0 {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/replay/speed".to_string(),
+                message: "replay.speed must be a finite number greater than 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn default_replay_speed() -> f64 {
+    1.0
 }
 
 /// HTTP transport selected by a step in a `kind: mixed` spec.

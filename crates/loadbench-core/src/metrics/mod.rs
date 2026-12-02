@@ -155,12 +155,15 @@ pub struct CardinalityError {
 /// - `Ws`: `2` (`<step>` + `<step>:ping`)
 /// - `Sse`: `3` (`<step>` + `<step>:ttfe` + `<step>:inter_event`)
 /// - `Http3`: `2` (`<step>` + `<step>:quic_handshake`)
+/// - `Replay`: `1`; replay emits one aggregate series (it has no scenario steps).
 /// - `Mixed`: `3`, the upper bound of any single step; use [`step_json_series_multiplier`] for the
 ///   exact per-step value.
 #[must_use]
 pub const fn protocol_series_multiplier(kind: crate::config::SpecKind) -> usize {
     match kind {
-        crate::config::SpecKind::Http | crate::config::SpecKind::Grpc => 1,
+        crate::config::SpecKind::Http
+        | crate::config::SpecKind::Grpc
+        | crate::config::SpecKind::Replay => 1,
         crate::config::SpecKind::Ws | crate::config::SpecKind::Http3 => 2,
         crate::config::SpecKind::Sse | crate::config::SpecKind::Mixed => 3,
     }
@@ -293,6 +296,7 @@ pub fn validate_spec_json_cardinality(
         Some(s) if s.eq_ignore_ascii_case("sse") => crate::config::SpecKind::Sse,
         Some(s) if s.eq_ignore_ascii_case("http3") => crate::config::SpecKind::Http3,
         Some(s) if s.eq_ignore_ascii_case("mixed") => crate::config::SpecKind::Mixed,
+        Some(s) if s.eq_ignore_ascii_case("replay") => crate::config::SpecKind::Replay,
         _ => crate::config::SpecKind::Http,
     };
     // Each step is weighted by its own series multiplier, so the estimate below uses a base of 1.

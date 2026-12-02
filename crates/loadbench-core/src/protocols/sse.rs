@@ -46,6 +46,8 @@ pub struct SseEvent {
 #[derive(Debug, Default)]
 pub struct SseFramer {
     buf: BytesMut,
+    /// Number of leading bytes in `buf` already scanned for line terminators.
+    scan_offset: usize,
     current_event: Option<Bytes>,
     current_data_parts: Vec<Bytes>,
     current_id: Option<Bytes>,
@@ -78,26 +80,41 @@ impl SseFramer {
         // Fast zero-copy path when no partial line is buffered: slice directly from `chunk`.
         if self.buf.is_empty() {
             let mut pos = 0usize;
-            while let Some((line_end, next_pos)) = find_line_end(&chunk[pos..]) {
-                let line = chunk.slice(pos..pos + line_end);
+            while let Ok((line_end, next_pos)) = find_line_end_from(&chunk, pos) {
+                let line = chunk.slice(pos..line_end);
                 if let Some(ev) = self.process_line(line, arrival) {
                     events.push(ev);
                 }
-                pos += next_pos;
+                pos = next_pos;
             }
             if pos < chunk.len() {
                 self.buf.extend_from_slice(&chunk[pos..]);
+                self.scan_offset = if chunk.last() == Some(&b'\r') {
+                    self.buf.len() - 1
+                } else {
+                    self.buf.len()
+                };
             }
             return events;
         }
 
-        // Boundary path: append to `buf` and freeze complete lines as zero-copy `Bytes` slices.
+        // Boundary path: append to `buf`, scan only the unscanned suffix from `scan_offset`,
+        // and freeze complete lines as zero-copy `Bytes` slices.
         self.buf.extend_from_slice(&chunk);
-        while let Some((line_end, next_pos)) = find_line_end(&self.buf) {
-            let line_buf = self.buf.split_to(next_pos);
-            let line = line_buf.freeze().slice(..line_end);
-            if let Some(ev) = self.process_line(line, arrival) {
-                events.push(ev);
+        loop {
+            match find_line_end_from(&self.buf, self.scan_offset) {
+                Ok((line_end, next_pos)) => {
+                    let line_buf = self.buf.split_to(next_pos);
+                    self.scan_offset = 0;
+                    let line = line_buf.freeze().slice(..line_end);
+                    if let Some(ev) = self.process_line(line, arrival) {
+                        events.push(ev);
+                    }
+                }
+                Err(next_scan) => {
+                    self.scan_offset = next_scan;
+                    break;
+                }
             }
         }
 
@@ -107,6 +124,7 @@ impl SseFramer {
     /// Flush any trailing buffered line at EOF and dispatch a pending event if present.
     pub fn finish(&mut self, arrival: Instant) -> Option<SseEvent> {
         if !self.buf.is_empty() {
+            self.scan_offset = 0;
             let rem = self.buf.split().freeze();
             if let Some(ev) = self.process_line(rem, arrival) {
                 return Some(ev);
@@ -208,25 +226,31 @@ impl SseFramer {
     }
 }
 
-/// Find the end of the next line (`\r\n`, `\n`, or `\r`).
-/// Returns `(line_len_without_eol, next_pos_after_eol)`.
-fn find_line_end(bytes: &[u8]) -> Option<(usize, usize)> {
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            return Some((i, i + 1));
-        }
-        if b == b'\r' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                return Some((i, i + 2));
-            }
-            // Wait for potential `\n` if `\r` is the very last byte in the buffer
-            if i + 1 < bytes.len() {
-                return Some((i, i + 1));
-            }
-            return None;
-        }
+/// Find the end of the next line (`\r\n`, `\n`, or `\r`) starting at `start`.
+/// Returns `Ok((line_len_without_eol, next_pos_after_eol))`, or `Err(next_scan_offset)`
+/// when no complete terminator is available yet.
+fn find_line_end_from(bytes: &[u8], start: usize) -> Result<(usize, usize), usize> {
+    if start >= bytes.len() {
+        return Err(bytes.len());
     }
-    None
+    if let Some(rel) = bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+    {
+        let i = start + rel;
+        if bytes[i] == b'\n' {
+            return Ok((i, i + 1));
+        }
+        if i + 1 < bytes.len() {
+            if bytes[i + 1] == b'\n' {
+                return Ok((i, i + 2));
+            }
+            return Ok((i, i + 1));
+        }
+        // Wait for potential `\n` if `\r` is the very last byte in the buffer.
+        return Err(i);
+    }
+    Err(bytes.len())
 }
 
 /// Configuration for executing an SSE stream over `hyper`.
@@ -594,4 +618,64 @@ fn record_sse_event(
     }
     *prev_event_arrival = Some(ev.arrival);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framer_handles_split_crlf_and_cr_boundaries_across_chunks() {
+        let mut framer = SseFramer::new();
+        let t0 = Instant::now();
+
+        // Split `\r\n` across chunks on both data line and blank dispatch line.
+        assert!(
+            framer
+                .push_chunk(Bytes::from_static(b"data: first\r"), t0)
+                .is_empty()
+        );
+        assert!(
+            framer
+                .push_chunk(Bytes::from_static(b"\n\r"), t0)
+                .is_empty()
+        );
+        let evs = framer.push_chunk(Bytes::from_static(b"\ndata: second\r"), t0);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, Bytes::from_static(b"first"));
+
+        // Next chunk starts with `\r` (not `\n`), proving the previous `\r` was a standalone CR.
+        let evs2 = framer.push_chunk(Bytes::from_static(b"\rdata: third\n\n"), t0);
+        assert_eq!(evs2.len(), 2);
+        assert_eq!(evs2[0].data, Bytes::from_static(b"second"));
+        assert_eq!(evs2[1].data, Bytes::from_static(b"third"));
+        assert!(framer.finish(t0).is_none());
+    }
+
+    #[test]
+    fn framer_parses_18x1mib_frames_in_8kib_chunks_linearly() {
+        let mut framer = SseFramer::new();
+        let t0 = Instant::now();
+        let payload = vec![b'x'; 1024 * 1024];
+        let mut frame = Vec::with_capacity(payload.len() + 8);
+        frame.extend_from_slice(b"data: ");
+        frame.extend_from_slice(&payload);
+        frame.extend_from_slice(b"\n\n");
+
+        let start = Instant::now();
+        let mut events = Vec::new();
+        for _ in 0..18 {
+            for chunk in frame.chunks(8192) {
+                events.extend(framer.push_chunk(Bytes::copy_from_slice(chunk), t0));
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(events.len(), 18);
+        assert!(events.iter().all(|e| e.data.len() == 1024 * 1024));
+        // Previously ~10-17s in debug mode due to O(N^2/chunk) rescanning; linear scan takes < 1s.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "18x1MiB framing took too long: {elapsed:?}"
+        );
+    }
 }

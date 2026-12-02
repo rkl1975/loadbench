@@ -1040,20 +1040,23 @@ impl ScenarioRunner {
             crate::config::validate_hooks(hooks, "/hooks")?;
         }
 
-        // Fail before dialing anything when a per-step target is outside policy; every dial is still
-        // re-checked after DNS by the transport pool and `ProtocolConnector`.
-        if let Some(policy) = &ssrf_policy {
-            crate::config::validate_step_targets(&spec, policy)?;
-        } else if !effective_policy.allow_hosts.is_empty() {
-            // Honor `allow_hosts` pre-flight even when a library caller passes `ssrf_policy: None`.
-            let host_only_policy = SsrfPolicy {
+        let runtime_ssrf_policy = match ssrf_policy.clone() {
+            Some(policy) => Some(policy),
+            None if !effective_policy.allow_hosts.is_empty() => Some(SsrfPolicy {
                 allow_hosts: effective_policy.allow_hosts.clone(),
                 allow_loopback: Some(Vec::new()),
                 allow_private_cidrs: true,
                 allow_metadata: true,
+                respect_proxy_env: effective_policy.cidrs.allow_proxy_env,
                 ..SsrfPolicy::default()
-            };
-            crate::config::validate_step_targets(&spec, &host_only_policy)?;
+            }),
+            None => None,
+        };
+
+        // Fail before dialing anything when a target or full-URL step path is outside policy;
+        // every dial is still re-checked after DNS by the transport pool and `ProtocolConnector`.
+        if let Some(policy) = &runtime_ssrf_policy {
+            crate::config::validate_step_targets(&spec, policy)?;
         }
 
         register_spec_sensitive_headers(&spec, &redactor);
@@ -1131,7 +1134,7 @@ impl ScenarioRunner {
         #[cfg(any(feature = "protocols", feature = "http3"))]
         let new_connector = {
             let effective_ssrf = ssrf_policy_from_effective(&effective_policy);
-            let connector_ssrf = ssrf_policy.clone().unwrap_or(effective_ssrf);
+            let connector_ssrf = runtime_ssrf_policy.clone().unwrap_or(effective_ssrf);
             let dns = Arc::clone(&dns);
             let timeouts = transport_config.timeouts;
             let tls = transport_config.tls.clone();
@@ -1323,7 +1326,7 @@ impl ScenarioRunner {
         let mut pool =
             TransportPool::new(transport_config.clone(), dns.clone(), workload_shutdown)?;
         let mut teardown_pool = TransportPool::new(transport_config, dns, teardown_shutdown)?;
-        if let Some(policy) = ssrf_policy.clone() {
+        if let Some(policy) = runtime_ssrf_policy.clone() {
             pool = pool.with_ssrf_policy(policy.clone());
             teardown_pool = teardown_pool.with_ssrf_policy(policy);
         }
@@ -1387,7 +1390,7 @@ impl ScenarioRunner {
             grpc,
             #[cfg(feature = "protocols")]
             ws,
-            ssrf_policy,
+            ssrf_policy: runtime_ssrf_policy,
             redactor,
             shared_vars,
             cookies: CookieJarPool::default(),

@@ -2,9 +2,10 @@
 //! using `rustls` `ring` ONLY), routing all UDP/QUIC dials through `safety::ssrf`
 //! canonical IP validation and `EffectivePolicy` enforcement.
 
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -392,6 +393,7 @@ impl Drop for H3ConnectionGuard {
 pub struct H3Client {
     connector: Arc<ProtocolConnector>,
     quic_config: quinn::ClientConfig,
+    origin_quic_configs: RwLock<HashMap<(String, u16), quinn::ClientConfig>>,
     v4_endpoint: tokio::sync::OnceCell<quinn::Endpoint>,
     v6_endpoint: tokio::sync::OnceCell<quinn::Endpoint>,
 }
@@ -412,17 +414,48 @@ impl H3Client {
     /// with ALPN `["h3"]`.
     pub fn new(connector: Arc<ProtocolConnector>) -> Result<Self, ProtocolError> {
         install_rustls_ring_provider();
-        let mut tls_cfg: ClientConfig = (*connector.tls_config()).as_ref().clone();
-        tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_tls = QuicClientConfig::try_from(tls_cfg)
-            .map_err(|e| ProtocolError::Http3(format!("invalid QUIC TLS config: {e}")))?;
-        let quic_config = quinn::ClientConfig::new(Arc::new(quic_tls));
+        let quic_config = Self::build_quic_config(&connector)?;
         Ok(Self {
             connector,
             quic_config,
+            origin_quic_configs: RwLock::new(HashMap::new()),
             v4_endpoint: tokio::sync::OnceCell::new(),
             v6_endpoint: tokio::sync::OnceCell::new(),
         })
+    }
+
+    fn build_quic_config(
+        connector: &ProtocolConnector,
+    ) -> Result<quinn::ClientConfig, ProtocolError> {
+        let mut tls_cfg: ClientConfig = connector.build_fresh_tls_config()?;
+        tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_tls = QuicClientConfig::try_from(tls_cfg)
+            .map_err(|e| ProtocolError::Http3(format!("invalid QUIC TLS config: {e}")))?;
+        Ok(quinn::ClientConfig::new(Arc::new(quic_tls)))
+    }
+
+    /// Return a dedicated [`quinn::ClientConfig`] for `(host, port)`, isolating TLS session
+    /// resumption stores across distinct ports and origins even on a shared [`H3Client`].
+    pub fn quic_config_for_origin(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<quinn::ClientConfig, ProtocolError> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(existing) = self
+            .origin_quic_configs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(existing.clone());
+        }
+        let built = Self::build_quic_config(&self.connector)?;
+        let mut guard = self
+            .origin_quic_configs
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(guard.entry(key).or_insert(built).clone())
     }
 
     /// Return the underlying [`ProtocolConnector`].
@@ -490,6 +523,7 @@ impl H3Client {
             .map_err(|e| ProtocolError::Http(e.to_string()))?;
 
         let endpoint = self.endpoint_for_addr(pinned_addr).await?;
+        let quic_cfg = self.quic_config_for_origin(&server_name, pinned_addr.port())?;
 
         let connect_timeout = self
             .connector
@@ -498,7 +532,7 @@ impl H3Client {
             .saturating_add(self.connector.timeouts().tls);
         let handshake_start = Instant::now();
         let connecting = endpoint
-            .connect(pinned_addr, &server_name)
+            .connect_with(quic_cfg, pinned_addr, &server_name)
             .map_err(|e| ProtocolError::Http3(format!("QUIC connect error: {e}")))?;
         let quic_conn = match tokio::time::timeout(connect_timeout, connecting).await {
             Ok(Ok(conn)) => conn,
@@ -986,5 +1020,149 @@ mod tests {
         assert!(summary.stream_u64.is_empty());
         assert_eq!(summary.aggregator.recorded_counters().http_reqs_total, 2);
         assert_eq!(summary.aggregator.recorded_counters().http_req_failed, 2);
+    }
+
+    #[tokio::test]
+    async fn h3_client_isolates_quic_tls_sessions_across_ports() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rustls::server::{ServerSessionMemoryCache, StoresServerSessions};
+
+        #[derive(Debug)]
+        struct SessionTakeSpy {
+            inner: Arc<dyn StoresServerSessions>,
+            takes: AtomicUsize,
+        }
+
+        impl StoresServerSessions for SessionTakeSpy {
+            fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+                self.inner.put(key, value)
+            }
+            fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+                self.takes.fetch_add(1, Ordering::SeqCst);
+                self.inner.take(key)
+            }
+            fn can_cache(&self) -> bool {
+                self.inner.can_cache()
+            }
+        }
+
+        crate::transport::install_rustls_ring_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
+            .expect("generate self-signed cert");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse cert pem");
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
+
+        let shared_cache: Arc<dyn StoresServerSessions> = ServerSessionMemoryCache::new(32);
+
+        let spawn_h3_srv = || {
+            let spy = Arc::new(SessionTakeSpy {
+                inner: Arc::clone(&shared_cache),
+                takes: AtomicUsize::new(0),
+            });
+            let mut server_tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs.clone(), key.clone_key())
+                .expect("server tls config");
+            server_tls.alpn_protocols = vec![b"h3".to_vec()];
+            server_tls.session_storage = Arc::clone(&spy) as Arc<dyn StoresServerSessions>;
+            let quic_server_cfg =
+                QuicServerConfig::try_from(server_tls).expect("quic server config");
+            let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            let endpoint = quinn::Endpoint::server(server_cfg, bind_addr).expect("bind h3 server");
+            let addr = endpoint.local_addr().expect("local addr");
+            let task = tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.await else { return };
+                        let Ok(mut h3_conn) = h3::server::Connection::<_, Bytes>::new(
+                            h3_quinn::Connection::new(conn),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if let Ok(Some(resolver)) = h3_conn.accept().await {
+                            let Ok((_req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .body(())
+                                .expect("response");
+                            let _ = stream.send_response(resp).await;
+                            let _ = stream.finish().await;
+                            let _ = h3_conn.accept().await;
+                        }
+                    });
+                }
+            });
+            (addr, spy, task)
+        };
+
+        let (addr1, spy1, task1) = spawn_h3_srv();
+        let (addr2, spy2, task2) = spawn_h3_srv();
+
+        let policy = EffectivePolicy {
+            allow_hosts: vec!["127.0.0.1".to_owned()],
+            max_rps: None,
+            max_in_flight: None,
+            max_hook_operations: None,
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![addr1.port(), addr2.port()],
+                ..Default::default()
+            },
+            abort_on: None,
+        };
+        let tls_opts = TlsOptions {
+            custom_ca_pem: Some(cert_pem.into_bytes()),
+            ..Default::default()
+        };
+        let connector = Arc::new(
+            ProtocolConnector::new(test_dns(), &policy, default_timeouts(), &tls_opts)
+                .expect("connector"),
+        );
+        let client = H3Client::new(connector).expect("h3 client");
+
+        let cfg1 = H3Config::new(
+            format!("https://127.0.0.1:{}/one", addr1.port())
+                .parse()
+                .unwrap(),
+        );
+        let cfg2 = H3Config::new(
+            format!("https://127.0.0.1:{}/two", addr2.port())
+                .parse()
+                .unwrap(),
+        );
+
+        assert_eq!(
+            client.send_request(&cfg1, 0).await.unwrap().status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.send_request(&cfg2, 0).await.unwrap().status,
+            StatusCode::OK
+        );
+        assert_eq!(spy2.takes.load(Ordering::SeqCst), 0);
+
+        // Same port/origin resumes cleanly.
+        assert_eq!(
+            client.send_request(&cfg1, 0).await.unwrap().status,
+            StatusCode::OK
+        );
+        assert_eq!(spy1.takes.load(Ordering::SeqCst), 1);
+
+        task1.abort();
+        task2.abort();
     }
 }

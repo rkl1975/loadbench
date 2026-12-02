@@ -632,3 +632,104 @@ async fn sse_stream_caps_retained_events_and_bytes_while_counting_totals() {
     assert_eq!(summary2.events.len(), 16);
     srv2.abort();
 }
+
+#[tokio::test]
+async fn protocol_connector_isolates_tls_sessions_across_ports() {
+    use rustls::HandshakeKind;
+    use rustls::server::ServerSessionMemoryCache;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    install_rustls_ring_provider();
+    let key = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let cert_pem = cert.pem().into_bytes();
+    let key_pem = key.serialize_pem().into_bytes();
+
+    let server_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .map(|c| c.unwrap())
+        .collect();
+    let server_key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+
+    // Shared ticket/session cache across P1 and P2 so any cross-port ticket sent by the client
+    // would be accepted and observed as `HandshakeKind::Resumed` on P2.
+    let shared_sessions = ServerSessionMemoryCache::new(32);
+
+    let spawn_tls_sse = |label: &'static str| {
+        let certs = server_certs.clone();
+        let key = server_key.clone_key();
+        let cache = Arc::clone(&shared_sessions);
+        async move {
+            let mut srv_cfg = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+            srv_cfg.session_storage = cache;
+            srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handshakes: Arc<std::sync::Mutex<Vec<Option<HandshakeKind>>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = Arc::clone(&handshakes);
+            let handle = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let log = Arc::clone(&log);
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        log.lock().unwrap().push(tls.get_ref().1.handshake_kind());
+                        let mut buf = [0u8; 2048];
+                        let _ = tls.read(&mut buf).await;
+                        let body = format!("data: {{\"srv\":\"{label}\"}}\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            });
+            (addr, handshakes, handle)
+        }
+    };
+
+    let (p1, hs1, h1) = spawn_tls_sse("p1").await;
+    let (p2, hs2, h2) = spawn_tls_sse("p2").await;
+
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    })
+    .intersect(&SafetyConfig::default());
+    let tls_opts = TlsOptions {
+        custom_ca_pem: Some(cert_pem),
+        ..Default::default()
+    };
+    let connector =
+        ProtocolConnector::new(dns, &policy, TransportTimeouts::default(), &tls_opts).unwrap();
+
+    // 1. First dial to P1 -> Full
+    let cfg1 = SseConfig::new(format!("https://{p1}/s1").parse().unwrap());
+    run_sse_stream(&connector, &cfg1, 0).await.unwrap();
+
+    // 2. Dial to P2 on same host (127.0.0.1) via the SAME ProtocolConnector -> MUST be Full, NOT Resumed
+    let cfg2 = SseConfig::new(format!("https://{p2}/s2").parse().unwrap());
+    run_sse_stream(&connector, &cfg2, 0).await.unwrap();
+
+    // 3. Second dial to P1 -> same origin/port resumes cleanly
+    run_sse_stream(&connector, &cfg1, 0).await.unwrap();
+
+    assert_eq!(
+        *hs1.lock().unwrap(),
+        vec![Some(HandshakeKind::Full), Some(HandshakeKind::Resumed)]
+    );
+    assert_eq!(*hs2.lock().unwrap(), vec![Some(HandshakeKind::Full)]);
+
+    h1.abort();
+    h2.abort();
+}

@@ -365,3 +365,139 @@ async fn step_target_outside_policy_fails_before_dialing() {
     assert!(matches!(err, Some(RunnerError::Config(_))), "{err:?}");
     assert!(log.lock().unwrap().is_empty() && other_log.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn mixed_full_url_sse_steps_isolate_tls_sessions_across_ports() {
+    use loadbench_core::transport::{TlsOptions, install_rustls_ring_provider};
+    use rcgen::{CertificateParams, KeyPair};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::server::ServerSessionMemoryCache;
+    use rustls::{HandshakeKind, ServerConfig};
+    use tokio_rustls::TlsAcceptor;
+
+    install_rustls_ring_provider();
+    let key = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let cert_pem = cert.pem().into_bytes();
+    let key_pem = key.serialize_pem().into_bytes();
+    let server_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .map(|c| c.unwrap())
+        .collect();
+    let server_key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+    let shared_sessions = ServerSessionMemoryCache::new(32);
+
+    let spawn_tls_sse = |label: &'static str| {
+        let certs = server_certs.clone();
+        let key = server_key.clone_key();
+        let cache = Arc::clone(&shared_sessions);
+        async move {
+            let mut srv_cfg = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+            srv_cfg.session_storage = cache;
+            srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handshakes: Arc<Mutex<Vec<Option<HandshakeKind>>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&handshakes);
+            let handle = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let log = Arc::clone(&log);
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        log.lock().unwrap().push(tls.get_ref().1.handshake_kind());
+                        let mut buf = [0u8; 2048];
+                        let _ = tls.read(&mut buf).await;
+                        let body = format!("data: {{\"srv\":\"{label}\"}}\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            });
+            (addr, handshakes, handle)
+        }
+    };
+
+    let (p1, hs1, h1) = spawn_tls_sse("p1").await;
+    let (p2, hs2, h2) = spawn_tls_sse("p2").await;
+
+    // Neither step sets `step.target`; both use full URLs in `sse.path`.
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "mixed"
+target: "https://{p1}"
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: 1
+    duration: "100ms"
+scenarios:
+  - name: "s"
+    steps:
+      - name: "s1"
+        sse:
+          path: "https://{p1}/s1"
+        checks:
+          - status: 200
+          - min_events: 1
+      - name: "s2"
+        sse:
+          path: "https://{p2}/s2"
+        checks:
+          - status: 200
+          - min_events: 1
+"#
+    );
+
+    let spec = spec_from(&yaml);
+    let op = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        ..Default::default()
+    });
+    let effective = op.intersect(&spec.safety);
+    let ssrf = SsrfPolicy {
+        allow_hosts: effective.allow_hosts.clone(),
+        allow_loopback: Some(Vec::new()),
+        ..Default::default()
+    };
+    let tcfg = TransportConfig {
+        tls: TlsOptions {
+            custom_ca_pem: Some(cert_pem),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let runner = ScenarioRunner::new_with_options(
+        spec,
+        effective,
+        Some(ssrf),
+        Redactor::new(),
+        tcfg,
+        Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+        8,
+        RunnerOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let smoke = runner.run_smoke().await.unwrap();
+    assert!(smoke.passed, "{:?}", smoke.steps);
+    assert_eq!(*hs1.lock().unwrap(), vec![Some(HandshakeKind::Full)]);
+    assert_eq!(*hs2.lock().unwrap(), vec![Some(HandshakeKind::Full)]);
+
+    h1.abort();
+    h2.abort();
+}

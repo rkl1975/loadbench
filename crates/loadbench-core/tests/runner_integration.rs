@@ -836,3 +836,214 @@ scenarios:
     assert_eq!(state.scenario_b_hits.load(Ordering::SeqCst), 1);
     assert_eq!(smoke.steps[0].scenario, "active_second");
 }
+
+#[tokio::test]
+async fn allow_hosts_is_enforced_for_spec_target_and_full_url_steps_when_ssrf_policy_is_none() {
+    use loadbench_core::config::ConfigError;
+    use loadbench_core::engine::RunnerError;
+
+    let state = Arc::new(MockState::default());
+    let addr = start_mock_server(Arc::clone(&state)).await;
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+
+    // Probe 2A: disallowed spec.target rejected by validate_str_with_env AND by ScenarioRunner::new(..., ssrf_policy: None).
+    let yaml_a = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/a"
+"#
+    );
+    let yaml_a_with_allow = yaml_a.replace(
+        "phases:",
+        "safety:\n  allow_hosts: [\"allowed.example.com\"]\nphases:",
+    );
+    assert!(matches!(
+        validate_str_with_env(&yaml_a_with_allow, &ProcessEnv, EnvOptions::default()),
+        Err(ConfigError::SemanticValidation { ref instance_path, .. }) if instance_path == "/target"
+    ));
+
+    let spec_a = validate_str_with_env(&yaml_a, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let op_allowed = OperatorPolicy {
+        allow_hosts: Some(vec!["allowed.example.com".to_string()]),
+        ..Default::default()
+    };
+    let eff_a = op_allowed.intersect(&spec_a.safety);
+    let err_a = match ScenarioRunner::new(
+        spec_a,
+        eff_a,
+        None,
+        Redactor::new(),
+        TransportConfig::default(),
+        Arc::clone(&dns),
+        8,
+    )
+    .await
+    {
+        Ok(_) => panic!("disallowed spec.target must fail with ssrf_policy: None"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(
+            err_a,
+            RunnerError::Config(ConfigError::SemanticValidation { ref instance_path, .. })
+                if instance_path == "/target"
+        ),
+        "{err_a:?}"
+    );
+
+    // Probe 2B: disallowed full-URL step path in mixed spec rejected by validate_str_with_env AND ScenarioRunner::new(..., ssrf_policy: None).
+    let yaml_b = format!(
+        r#"
+version: "1"
+kind: "mixed"
+target: "https://allowed.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "http://{addr}/a"
+"#
+    );
+    let yaml_b_with_allow = yaml_b.replace(
+        "phases:",
+        "safety:\n  allow_hosts: [\"allowed.example.com\"]\nphases:",
+    );
+    assert!(matches!(
+        validate_str_with_env(&yaml_b_with_allow, &ProcessEnv, EnvOptions::default()),
+        Err(ConfigError::SemanticValidation { ref instance_path, .. }) if instance_path == "/scenarios/0/steps/0/get"
+    ));
+
+    let spec_b = validate_str_with_env(&yaml_b, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let eff_b = op_allowed.intersect(&spec_b.safety);
+    let err_b = match ScenarioRunner::new(
+        spec_b,
+        eff_b,
+        None,
+        Redactor::new(),
+        TransportConfig::default(),
+        Arc::clone(&dns),
+        8,
+    )
+    .await
+    {
+        Ok(_) => panic!("disallowed full-URL get: must fail with ssrf_policy: None"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(
+            err_b,
+            RunnerError::Config(ConfigError::SemanticValidation { ref instance_path, .. })
+                if instance_path == "/scenarios/0/steps/0/get"
+        ),
+        "{err_b:?}"
+    );
+
+    // Dynamic template full-URL resolved at runtime is still blocked by TransportPool when ssrf_policy: None.
+    let spec_dyn = validate_str_with_env(
+        r#"
+version: "1"
+kind: "http"
+target: "https://allowed.example.com"
+safety:
+  allow_hosts: ["allowed.example.com"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "http://{{dyn_host}}/a"
+"#,
+        &ProcessEnv,
+        EnvOptions::default(),
+    )
+    .unwrap()
+    .spec
+    .unwrap();
+    let eff_dyn = OperatorPolicy::default().intersect(&spec_dyn.safety);
+    let shared = loadbench_core::engine::new_shared_vars(std::collections::BTreeMap::from([(
+        "dyn_host".to_string(),
+        addr.to_string(),
+    )]));
+    let runner_dyn = ScenarioRunner::new_with_options(
+        spec_dyn,
+        eff_dyn,
+        None,
+        Redactor::new(),
+        TransportConfig::default(),
+        Arc::clone(&dns),
+        8,
+        loadbench_core::engine::RunnerOptions::default().with_shared_vars(shared),
+    )
+    .await
+    .expect("templated host defers to dial-time check");
+    let smoke_dyn = runner_dyn.run_smoke().await.expect("smoke");
+    assert!(!smoke_dyn.passed);
+    let err_msg = smoke_dyn.steps[0].error.as_deref().unwrap_or("");
+    assert!(err_msg.contains("allow_hosts"), "{err_msg}");
+    assert_eq!(state.total_hits.load(Ordering::SeqCst), 0);
+
+    // Control: matching allow_hosts on loopback with ssrf_policy: None still works (no CIDR breakage).
+    let spec_ok = validate_str_with_env(
+        &format!(
+            r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+safety:
+  allow_hosts: ["127.0.0.1"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/a"
+"#
+        ),
+        &ProcessEnv,
+        EnvOptions::default(),
+    )
+    .unwrap()
+    .spec
+    .unwrap();
+    let eff_ok = OperatorPolicy::default().intersect(&spec_ok.safety);
+    let runner_ok = ScenarioRunner::new(
+        spec_ok,
+        eff_ok,
+        None,
+        Redactor::new(),
+        TransportConfig::default(),
+        dns,
+        8,
+    )
+    .await
+    .expect("matching allow_hosts on loopback with ssrf_policy: None should succeed");
+    let smoke_ok = runner_ok.run_smoke().await.expect("smoke ok");
+    assert!(smoke_ok.passed);
+    assert_eq!(state.scenario_a_hits.load(Ordering::SeqCst), 1);
+}

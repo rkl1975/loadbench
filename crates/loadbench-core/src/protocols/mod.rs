@@ -11,10 +11,11 @@ pub mod sse;
 #[cfg(feature = "protocols")]
 pub mod ws;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -193,7 +194,9 @@ pub struct ProtocolConnector {
     limiter: MaxRpsLimiter,
     max_in_flight: Option<(u64, Arc<Semaphore>)>,
     timeouts: TransportTimeouts,
+    tls: TlsOptions,
     tls_config: Arc<ClientConfig>,
+    origin_tls_configs: RwLock<HashMap<(String, u16), Arc<ClientConfig>>>,
 }
 
 impl ProtocolConnector {
@@ -217,7 +220,9 @@ impl ProtocolConnector {
             limiter: policy.limiter(),
             max_in_flight,
             timeouts,
+            tls: tls.clone(),
             tls_config,
+            origin_tls_configs: RwLock::new(HashMap::new()),
         })
     }
 
@@ -236,7 +241,9 @@ impl ProtocolConnector {
             limiter: MaxRpsLimiter::new(None),
             max_in_flight: None,
             timeouts,
+            tls: tls.clone(),
             tls_config,
+            origin_tls_configs: RwLock::new(HashMap::new()),
         })
     }
 
@@ -262,6 +269,35 @@ impl ProtocolConnector {
     #[must_use]
     pub const fn tls_config(&self) -> &Arc<ClientConfig> {
         &self.tls_config
+    }
+
+    /// Return the dedicated `Arc<rustls::ClientConfig>` for `(host, port)`, isolating TLS
+    /// session resumption stores across distinct ports/origins.
+    pub fn tls_config_for_origin(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Arc<ClientConfig>, ProtocolError> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(existing) = self
+            .origin_tls_configs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_client_config(&self.tls)?);
+        let mut guard = self
+            .origin_tls_configs
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(Arc::clone(guard.entry(key).or_insert(built)))
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn build_fresh_tls_config(&self) -> Result<ClientConfig, ProtocolError> {
+        Ok(build_client_config(&self.tls)?)
     }
 
     /// Validate policy ceilings (`max_rps`, `max_in_flight`), URI scheme, host allowlist,
@@ -482,7 +518,8 @@ impl ProtocolConnector {
                 reason: e.to_string(),
             }
         })?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let tls_config = self.tls_config_for_origin(stripped, port)?;
+        let connector = TlsConnector::from(tls_config);
         let tls_stream = tokio::time::timeout(
             self.timeouts.tls,
             connector.connect(server_name, tcp_stream),

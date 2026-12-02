@@ -470,6 +470,66 @@ scenarios:
     ws_srv.abort();
 }
 
+#[test]
+fn validate_rejects_full_url_step_paths_violating_allow_hosts() {
+    let dir = TempDir::new("allow_hosts_full_url");
+
+    // Works across all feature builds (including slim --no-default-features).
+    let http_path = dir.write_file(
+        "http_fullurl_allowhosts.yaml",
+        r#"
+version: "1"
+kind: "mixed"
+target: "https://allowed.example.com"
+safety:
+  allow_hosts: ["allowed.example.com"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "http://evil.example.com:8080/secret"
+"#,
+    );
+    let (code, stdout, stderr) = run_cli(&["validate", http_path.to_str().unwrap()], None);
+    assert_eq!(code, Some(3), "stdout={stdout}\nstderr={stderr}");
+    assert!(stderr.contains("allow_hosts"), "stderr={stderr}");
+
+    // Probe D2: ws.path / sse.path / http3 get: full-URL allow_hosts check when features enabled.
+    if cfg!(all(feature = "protocols", feature = "http3")) {
+        let spec_path = dir.write_file(
+            "fullurl_allowhosts.yaml",
+            r#"
+version: "1"
+kind: "mixed"
+target: "https://allowed.example.com"
+safety:
+  allow_hosts: ["allowed.example.com"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "5s"
+scenarios:
+  - name: "s"
+    steps:
+      - ws:
+          path: "wss://evil.example.com:8443/ws"
+      - sse:
+          path: "https://evil2.example.com:9443/sse"
+      - protocol: "http3"
+        get: "https://evil3.example.com:7443/h3"
+"#,
+        );
+        let (code, stdout, stderr) = run_cli(&["validate", spec_path.to_str().unwrap()], None);
+        assert_eq!(code, Some(3), "stdout={stdout}\nstderr={stderr}");
+        assert!(stderr.contains("allow_hosts"), "stderr={stderr}");
+    }
+}
+
 #[cfg(feature = "protocols")]
 struct TokioIo<T>(T);
 

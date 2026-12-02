@@ -378,3 +378,137 @@ fn review_edge_cases() {
         "/scenarios/0/steps/0/sse/collect_events"
     );
 }
+
+#[test]
+fn allow_hosts_rejects_disallowed_spec_target_lifecycle_and_full_url_step_paths() {
+    // 1. Disallowed top-level spec.target on kind: http
+    let bad_spec_target = r#"
+version: "1"
+kind: "http"
+target: "https://evil.example.com"
+safety:
+  allow_hosts: ["allowed.example.com"]
+phases:
+  - { name: p, executor: constant-vus, vus: 1, duration: 1s }
+scenarios:
+  - name: s
+    steps:
+      - { get: "/ok" }
+"#;
+    let err = validate_str_with_env(
+        bad_spec_target,
+        &HashMap::<String, String>::new(),
+        EnvOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, ref message }
+                if instance_path == "/target" && message.contains("allow_hosts")
+        ),
+        "{err:?}"
+    );
+
+    // 2. Disallowed full URLs in mixed ws.path, sse.path, http3 get:, and http get:
+    for (step_yaml, expected_path) in [
+        (
+            "      - get: \"http://evil.example.com:8080/secret\"\n",
+            "/scenarios/0/steps/0/get",
+        ),
+        (
+            "      - ws: { path: \"wss://evil.example.com:8443/ws\" }\n",
+            "/scenarios/0/steps/0/ws/path",
+        ),
+        (
+            "      - sse: { path: \"https://evil2.example.com:9443/sse\" }\n",
+            "/scenarios/0/steps/0/sse/path",
+        ),
+        (
+            "      - protocol: \"http3\"\n        get: \"https://evil3.example.com:7443/h3\"\n",
+            "/scenarios/0/steps/0/get",
+        ),
+    ] {
+        let yaml = mixed_yaml(false, step_yaml)
+            .replace("https://api.example.com", "https://allowed.example.com")
+            + "safety:\n  allow_hosts: [\"allowed.example.com\"]\n";
+        let (path, msg) = semantic_error(&yaml);
+        assert_eq!(path, expected_path, "{yaml}");
+        assert!(msg.contains("allow_hosts"), "{msg}");
+    }
+
+    // 3. Disallowed full URLs in setup, teardown, and auth.step
+    for (block, expected_path) in [
+        (
+            "setup:\n  - post: \"https://evil.example.com/seed\"\n",
+            "/setup/0/post",
+        ),
+        (
+            "teardown:\n  - delete: \"https://evil.example.com/cleanup\"\n",
+            "/teardown/0/delete",
+        ),
+        (
+            "auth:\n  refresh_interval: \"5m\"\n  step:\n    post: \"https://evil.example.com/login\"\n",
+            "/auth/step/post",
+        ),
+    ] {
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://allowed.example.com\"\nsafety:\n  allow_hosts: [\"allowed.example.com\"]\n{block}phases:\n  - {{ name: p, executor: constant-vus, vus: 1, duration: 1s }}\nscenarios:\n  - name: s\n    steps:\n      - {{ get: \"/ok\" }}\n"
+        );
+        let (path, msg) = semantic_error(&yaml);
+        assert_eq!(path, expected_path);
+        assert!(msg.contains("allow_hosts"), "{msg}");
+    }
+
+    // 4. Unresolved ${ENV} host placeholders pass with allow_unresolved_env=true,
+    // while literal disallowed hosts with ${PATH} still fail.
+    let unresolved = EnvOptions {
+        allow_unresolved_env: true,
+    };
+    let env_host_yaml = r#"
+version: "1"
+kind: "mixed"
+target: "https://${ALLOWED_HOST}"
+safety:
+  allow_hosts: ["allowed.example.com"]
+phases:
+  - { name: p, executor: constant-vus, vus: 1, duration: 1s }
+scenarios:
+  - name: s
+    steps:
+      - get: "https://${STEP_HOST}/items"
+      - get: "https://allowed.example.com/{{item_id}}"
+      - get: "https://{{dynamic_host}}/items"
+"#;
+    assert!(
+        validate_str_with_env(env_host_yaml, &HashMap::<String, String>::new(), unresolved).is_ok()
+    );
+
+    let literal_evil_env_path = r#"
+version: "1"
+kind: "http"
+target: "https://allowed.example.com"
+safety:
+  allow_hosts: ["allowed.example.com"]
+phases:
+  - { name: p, executor: constant-vus, vus: 1, duration: 1s }
+scenarios:
+  - name: s
+    steps:
+      - get: "https://evil.example.com/${SECRET_PATH}"
+"#;
+    let err = validate_str_with_env(
+        literal_evil_env_path,
+        &HashMap::<String, String>::new(),
+        unresolved,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. }
+                if instance_path == "/scenarios/0/steps/0/get"
+        ),
+        "{err:?}"
+    );
+}

@@ -983,14 +983,22 @@ fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledChe
     })
 }
 
+/// Returns `true` if `path_or_url` begins with an absolute HTTP(S) or WebSocket scheme.
+#[must_use]
+pub(crate) fn is_full_url(path_or_url: &str) -> bool {
+    ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|prefix| {
+            path_or_url
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+}
+
 /// Join `target_base` (e.g. `http://127.0.0.1:8080`) with a rendered `path_or_url`.
 #[must_use]
 pub fn join_target_and_path(target_base: &str, path_or_url: &str) -> String {
-    if path_or_url.starts_with("http://")
-        || path_or_url.starts_with("https://")
-        || path_or_url.starts_with("ws://")
-        || path_or_url.starts_with("wss://")
-    {
+    if is_full_url(path_or_url) {
         return path_or_url.to_string();
     }
     let base = target_base.trim_end_matches('/');

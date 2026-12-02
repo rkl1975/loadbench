@@ -361,7 +361,18 @@ fn every_probe_is_clamped_to_operator_max_rps() {
     assert_eq!(cap.policy_max_rps, Some(60), "{ctx}");
     assert!(cap.probes.iter().all(|p| p.target_rps <= 60.0), "{ctx}");
     let rates: Vec<f64> = cap.probes.iter().map(|p| p.target_rps).collect();
-    assert_eq!(rates, vec![20.0, 40.0, 60.0], "{ctx}");
+    // Loopback OS scheduling jitter can push probe 1 (40 rps) >5 ms above probe 0's sub-ms
+    // baseline p99 and switch AIMD to additive (+25% = +10 rps); both trajectories are valid.
+    assert_eq!(rates.first().copied(), Some(20.0), "{ctx}");
+    assert_eq!(rates.last().copied(), Some(60.0), "{ctx}");
+    assert!(
+        rates.windows(2).all(|w| w[1] > w[0] && w[1] <= 60.0),
+        "expected strictly increasing clamped ramp: {rates:?}\n{ctx}"
+    );
+    assert!(
+        rates == vec![20.0, 40.0, 60.0] || rates == vec![20.0, 40.0, 50.0, 60.0],
+        "unexpected AIMD trajectory to policy_max_rps=60: {rates:?}\n{ctx}"
+    );
     assert_eq!(cap.stop_reason, CapacityStopReason::PolicyCeiling, "{ctx}");
     assert_eq!(cap.max_sustainable_rps, 60.0, "{ctx}");
     assert_eq!(cap.bottleneck, CapacityBottleneck::Unknown, "{ctx}");

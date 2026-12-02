@@ -11,10 +11,11 @@ pub mod sse;
 #[cfg(feature = "protocols")]
 pub mod ws;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::metrics::histogram::HistogramError;
+pub use crate::safety::ssrf_policy_from_effective;
 use crate::safety::{EffectivePolicy, MaxRpsLimiter, PolicyThrottled, SsrfError, SsrfPolicy};
 use crate::transport::pool::build_client_config;
 use crate::transport::{
@@ -39,22 +41,33 @@ use crate::transport::{
 #[cfg(feature = "protocols")]
 pub use grpc::{
     CapStdFileResolver, ChainFileResolver, DynamicCodec, DynamicGrpcClient, DynamicGrpcStream,
-    GoogleFileResolver, GrpcConfig, GrpcJsonCallOutcome, GrpcRunSummary, GrpcUnaryResponse,
-    ProtoxFile, ProtoxFileResolver, dynamic_message_to_json, encode_descriptor_pool,
-    grpc_code_to_status_class, json_to_dynamic_message, load_descriptor_pool_from_bytes,
+    GoogleFileResolver, GrpcConfig, GrpcJsonCallOutcome, GrpcRunSummary, GrpcStreamOptions,
+    GrpcStreamOutcome, GrpcUnaryResponse, MAX_DESCRIPTOR_BYTES, MAX_REFLECTION_BYTES,
+    MAX_REFLECTION_FILES, MAX_REFLECTION_ROUNDS, MAX_RETAINED_STREAM_MESSAGES, ProtoxFile,
+    ProtoxFileResolver, dynamic_message_to_json, encode_descriptor_pool, grpc_code_to_status_class,
+    json_to_dynamic_message, load_descriptor_pool_from_bytes,
     load_descriptor_pool_from_cap_handles, load_descriptor_pool_from_proto_files,
     load_descriptor_pool_from_proto_source, load_descriptor_pool_with_resolver,
-    resolve_grpc_descriptor_bytes, resolve_method_in_pool,
+    merge_descriptor_sets, read_descriptor_set_file, resolve_grpc_descriptor_bytes,
+    resolve_method_in_pool,
 };
 #[cfg(feature = "http3")]
 pub use h3::{
-    AltSvcEntry, H3Client, H3Config, H3Response, H3RunSummary, H3TimingRecorder, parse_alt_svc,
-    parse_alt_svc_headers, run_h3_request, run_h3_requests, supports_h3_alt_svc,
+    AltSvcEntry, H3Client, H3Config, H3Response, H3RunSummary, H3TimingRecorder,
+    MAX_H3_RESPONSE_BODY_BYTES, parse_alt_svc, parse_alt_svc_headers, run_h3_request,
+    run_h3_requests, supports_h3_alt_svc,
 };
 #[cfg(feature = "protocols")]
-pub use sse::{SseConfig, SseEvent, SseFramer, SseStreamSummary, run_sse_stream};
+pub use sse::{
+    MAX_RETAINED_SSE_BYTES, MAX_RETAINED_SSE_EVENTS, SseConfig, SseEvent, SseFramer,
+    SseStreamSummary, run_sse_stream,
+};
 #[cfg(feature = "protocols")]
-pub use ws::{WsConfig, WsConnection, WsRunSummary, run_ws_scenario};
+pub use ws::{
+    GRAPHQL_TRANSPORT_WS, GraphQlWsOutcome, GraphQlWsRequest, MAX_RETAINED_SUBSCRIPTION_BYTES,
+    MAX_RETAINED_SUBSCRIPTION_EVENTS, WsConfig, WsConnection, WsRunSummary,
+    run_graphql_subscription, run_ws_scenario,
+};
 
 /// Errors produced by `protocols` WebSocket and SSE clients.
 #[derive(Debug, Error)]
@@ -103,23 +116,6 @@ pub enum ProtocolError {
     Histogram(#[from] HistogramError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-}
-
-/// Convert an [`EffectivePolicy`] (`operator_policy ∩ spec`) into an [`SsrfPolicy`].
-#[must_use]
-pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: policy.allow_hosts.clone(),
-        allow_loopback: if policy.cidrs.allow_loopback {
-            Some(policy.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: policy.cidrs.allow_private_cidrs,
-        allow_metadata: policy.cidrs.allow_metadata,
-        respect_proxy_env: policy.cidrs.allow_proxy_env,
-        max_redirects: 10,
-    }
 }
 
 /// Either a plain TCP stream or a `tokio-rustls` TLS stream over a pinned IP.
@@ -185,7 +181,9 @@ pub struct ProtocolConnector {
     limiter: MaxRpsLimiter,
     max_in_flight: Option<(u64, Arc<Semaphore>)>,
     timeouts: TransportTimeouts,
+    tls: TlsOptions,
     tls_config: Arc<ClientConfig>,
+    origin_tls_configs: RwLock<HashMap<(String, u16), Arc<ClientConfig>>>,
 }
 
 impl ProtocolConnector {
@@ -209,7 +207,9 @@ impl ProtocolConnector {
             limiter: policy.limiter(),
             max_in_flight,
             timeouts,
+            tls: tls.clone(),
             tls_config,
+            origin_tls_configs: RwLock::new(HashMap::new()),
         })
     }
 
@@ -228,7 +228,9 @@ impl ProtocolConnector {
             limiter: MaxRpsLimiter::new(None),
             max_in_flight: None,
             timeouts,
+            tls: tls.clone(),
             tls_config,
+            origin_tls_configs: RwLock::new(HashMap::new()),
         })
     }
 
@@ -254,6 +256,35 @@ impl ProtocolConnector {
     #[must_use]
     pub const fn tls_config(&self) -> &Arc<ClientConfig> {
         &self.tls_config
+    }
+
+    /// Return the dedicated `Arc<rustls::ClientConfig>` for `(host, port)`, isolating TLS
+    /// session resumption stores across distinct ports/origins.
+    pub fn tls_config_for_origin(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Arc<ClientConfig>, ProtocolError> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(existing) = self
+            .origin_tls_configs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_client_config(&self.tls)?);
+        let mut guard = self
+            .origin_tls_configs
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(Arc::clone(guard.entry(key).or_insert(built)))
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn build_fresh_tls_config(&self) -> Result<ClientConfig, ProtocolError> {
+        Ok(build_client_config(&self.tls)?)
     }
 
     /// Validate policy ceilings (`max_rps`, `max_in_flight`), URI scheme, host allowlist,
@@ -297,6 +328,85 @@ impl ProtocolConnector {
         let resolved = self.dns.resolve(stripped, vu_id).await?;
         let pinned_addr = self.ssrf.validate_target(host, port, resolved.ip)?;
         Ok((pinned_addr, stripped.to_owned(), resolved.duration, permit))
+    }
+
+    /// POST a JSON body over an SSRF-pinned connection, without following redirects.
+    ///
+    /// The response body is limited to `max_bytes` and the exchange to `timeouts.request`.
+    #[cfg(feature = "protocols")]
+    pub async fn post_json(
+        &self,
+        uri: &Uri,
+        mut headers: HeaderMap,
+        body: &serde_json::Value,
+        max_bytes: usize,
+    ) -> Result<(http::StatusCode, bytes::Bytes), ProtocolError> {
+        use http::header::{ACCEPT, CONTENT_TYPE, HOST};
+        use http_body_util::{BodyExt as _, Full, Limited};
+        use hyper::client::conn::{http1, http2};
+
+        use crate::transport::pool::{TokioExecutor, TokioIo};
+
+        let http_err = |e: hyper::Error| ProtocolError::Http(e.to_string());
+        let limit = self.timeouts.request;
+        let exchange = async {
+            let dial = self.dial_pinned(uri, ("http", "https"), 0, true).await?;
+            let json = http::HeaderValue::from_static("application/json");
+            headers.insert(CONTENT_TYPE, json.clone());
+            headers.insert(ACCEPT, json);
+            let path = uri
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str);
+            let host_header = uri.host().map(|h| match uri.port_u16() {
+                Some(port) => format!("{h}:{port}"),
+                None => h.to_owned(),
+            });
+            // HTTP/2 carries the authority in the URI, HTTP/1.1 in `Host`.
+            let request_uri = if dial.negotiated_h2 {
+                match (uri.scheme_str(), host_header.as_deref()) {
+                    (Some(scheme), Some(authority)) => format!("{scheme}://{authority}{path}"),
+                    _ => uri.to_string(),
+                }
+            } else {
+                if let Some(value) = host_header
+                    .as_deref()
+                    .and_then(|h| http::HeaderValue::from_str(h).ok())
+                {
+                    headers.insert(HOST, value);
+                }
+                path.to_string()
+            };
+            let mut request = http::Request::post(request_uri)
+                .body(Full::new(bytes::Bytes::from(body.to_string())))
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            *request.headers_mut() = headers;
+            let response = if dial.negotiated_h2 {
+                let (mut sender, conn) = http2::Builder::new(TokioExecutor)
+                    .handshake(TokioIo::new(dial.stream))
+                    .await
+                    .map_err(http_err)?;
+                tokio::spawn(conn);
+                sender.send_request(request).await.map_err(http_err)?
+            } else {
+                let (mut sender, conn) = http1::handshake(TokioIo::new(dial.stream))
+                    .await
+                    .map_err(http_err)?;
+                tokio::spawn(conn);
+                sender.send_request(request).await.map_err(http_err)?
+            };
+            let status = response.status();
+            let collected = Limited::new(response.into_body(), max_bytes)
+                .collect()
+                .await
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            Ok((status, collected.to_bytes()))
+        };
+        tokio::time::timeout(limit, exchange)
+            .await
+            .map_err(|_| ProtocolError::Timeout {
+                phase: TimeoutPhase::Request,
+                elapsed: limit,
+            })?
     }
 
     /// Acquire a `max_in_flight` permit if configured on the policy.
@@ -402,7 +512,8 @@ impl ProtocolConnector {
                 reason: e.to_string(),
             }
         })?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let tls_config = self.tls_config_for_origin(stripped, port)?;
+        let connector = TlsConnector::from(tls_config);
         let tls_stream = tokio::time::timeout(
             self.timeouts.tls,
             connector.connect(server_name, tcp_stream),

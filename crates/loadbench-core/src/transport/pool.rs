@@ -14,7 +14,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cookie_store::CookieStore;
 use http::header::{CONTENT_TYPE, COOKIE, HOST, SET_COOKIE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::{http1, http2};
 use hyper::rt::{Executor, Read, ReadBufCursor, Write};
 use rustls::pki_types::pem::PemObject;
@@ -29,6 +29,9 @@ use url::Url;
 
 use super::dns::{DnsError, SharedDnsResolver};
 use crate::safety::{SsrfError, SsrfPolicy};
+
+/// Maximum buffered HTTP response body size (16 MiB).
+pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Install the `rustls` `ring` crypto provider as process default (idempotent).
 pub fn install_rustls_ring_provider() {
@@ -445,15 +448,18 @@ impl ConnSender {
 pub struct TransportPool {
     config: TransportConfig,
     tls_config: Arc<ClientConfig>,
+    origin_tls_configs: std::sync::RwLock<HashMap<(String, u16), Arc<ClientConfig>>>,
     dns: SharedDnsResolver,
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Option<ConnSender>>>>>,
     local_ip_rr: AtomicUsize,
     shutdown: Arc<ShutdownController>,
     ssrf_policy: Option<SsrfPolicy>,
+    max_response_bytes: usize,
 }
 
 impl TransportPool {
-    /// Build a new [`TransportPool`] with a single shared `Arc<rustls::ClientConfig>`.
+    /// Build a new [`TransportPool`] with a base `Arc<rustls::ClientConfig>` and per-origin
+    /// TLS session stores.
     pub fn new(
         config: TransportConfig,
         dns: SharedDnsResolver,
@@ -464,11 +470,13 @@ impl TransportPool {
         Ok(Self {
             config,
             tls_config,
+            origin_tls_configs: std::sync::RwLock::new(HashMap::new()),
             dns,
             pool: Mutex::new(HashMap::new()),
             local_ip_rr: AtomicUsize::new(0),
             shutdown,
             ssrf_policy: None,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
         })
     }
 
@@ -478,14 +486,45 @@ impl TransportPool {
         self
     }
 
+    /// Override the maximum buffered response body size (default: [`MAX_RESPONSE_BODY_BYTES`]).
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
     /// Return the configured [`SsrfPolicy`], if any.
     pub fn ssrf_policy(&self) -> Option<&SsrfPolicy> {
         self.ssrf_policy.as_ref()
     }
 
-    /// Return a reference to the shared `Arc<rustls::ClientConfig>`.
+    /// Return a reference to the base `Arc<rustls::ClientConfig>`.
     pub fn tls_config(&self) -> &Arc<ClientConfig> {
         &self.tls_config
+    }
+
+    /// Return the dedicated `Arc<rustls::ClientConfig>` for `(host, port)`, isolating TLS
+    /// session resumption stores across distinct ports/origins.
+    pub fn tls_config_for_origin(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Arc<ClientConfig>, TransportError> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(existing) = self
+            .origin_tls_configs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_client_config(&self.config.tls)?);
+        let mut guard = self
+            .origin_tls_configs
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(Arc::clone(guard.entry(key).or_insert(built)))
     }
 
     /// Return the [`ShutdownController`] attached to this pool.
@@ -754,10 +793,16 @@ impl TransportPool {
         if let (Some(jar), Some(u)) = (cookies, url) {
             jar.store_response_cookies(u, &parts.headers);
         }
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
+        let max_bytes = self.max_response_bytes;
+        let collected = Limited::new(body, max_bytes).collect().await.map_err(|e| {
+            if e.is::<http_body_util::LengthLimitError>() {
+                TransportError::Http(format!(
+                    "response body exceeds maximum allowed size ({max_bytes} bytes): {e}"
+                ))
+            } else {
+                TransportError::Http(e.to_string())
+            }
+        })?;
 
         Ok(TransportResponse {
             status: parts.status,
@@ -813,7 +858,7 @@ impl TransportPool {
                 reason: e.to_string(),
             }
         })?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let connector = TlsConnector::from(self.tls_config_for_origin(dial_host, port)?);
         let tls_timeout = self.config.timeouts.tls;
         let tls_stream =
             tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp_stream))

@@ -584,3 +584,457 @@ async fn grpc_ssrf_cidr_denial_and_policy_enforcement() {
     assert!(saw_throttled, "expected max_rps=1 to throttle burst RPCs");
     server.abort();
 }
+
+mod reflection_bounds_tests {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use futures_util::{Stream, StreamExt};
+    use http::Uri;
+    use loadbench_core::config::SafetyConfig;
+    use loadbench_core::protocols::{
+        DynamicGrpcClient, MAX_REFLECTION_BYTES, MAX_REFLECTION_FILES, MAX_REFLECTION_ROUNDS,
+        ProtocolConnector, ProtocolError,
+    };
+    use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};
+    use loadbench_core::transport::{DnsMode, DnsResolver, TlsOptions, TransportTimeouts};
+    use prost::Message as _;
+    use prost_reflect::prost_types::{
+        DescriptorProto, FileDescriptorProto, MethodDescriptorProto, ServiceDescriptorProto,
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+    use tonic::{Request, Response, Status, Streaming};
+
+    #[derive(Clone)]
+    struct MockReflectionData {
+        services: Vec<String>,
+        by_symbol: HashMap<String, Vec<Vec<u8>>>,
+        by_filename: HashMap<String, Vec<Vec<u8>>>,
+    }
+
+    fn make_proto_bytes(
+        name: &str,
+        deps: &[&str],
+        service_name: Option<&str>,
+        padding_len: usize,
+    ) -> Vec<u8> {
+        let mut msg = DescriptorProto {
+            name: Some("Msg".to_string()),
+            ..Default::default()
+        };
+        if padding_len > 0 {
+            // Embed large comment/string via unknown or option? FileDescriptorProto.source_code_info
+            // or a long package/message name or many fields? Message name / field names are valid strings
+            // in prost-reflect and count toward raw serialized FileDescriptorProto bytes!
+            msg.name = Some("M".repeat(padding_len));
+        }
+        let services = service_name
+            .map(|svc| {
+                vec![ServiceDescriptorProto {
+                    name: Some(svc.to_string()),
+                    method: vec![MethodDescriptorProto {
+                        name: Some("Ping".to_string()),
+                        input_type: Some(".test.Msg".to_string()),
+                        output_type: Some(".test.Msg".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }]
+            })
+            .unwrap_or_default();
+
+        let fdp = FileDescriptorProto {
+            name: Some(name.to_string()),
+            package: Some("test".to_string()),
+            syntax: Some("proto3".to_string()),
+            dependency: deps.iter().map(|d| (*d).to_string()).collect(),
+            message_type: vec![msg],
+            service: services,
+            ..Default::default()
+        };
+        fdp.encode_to_vec()
+    }
+
+    #[derive(Clone)]
+    struct MockV1Reflection(Arc<MockReflectionData>);
+
+    #[tonic::async_trait]
+    impl tonic_reflection::pb::v1::server_reflection_server::ServerReflection for MockV1Reflection {
+        type ServerReflectionInfoStream = Pin<
+            Box<
+                dyn Stream<
+                        Item = Result<tonic_reflection::pb::v1::ServerReflectionResponse, Status>,
+                    > + Send
+                    + 'static,
+            >,
+        >;
+
+        async fn server_reflection_info(
+            &self,
+            request: Request<Streaming<tonic_reflection::pb::v1::ServerReflectionRequest>>,
+        ) -> Result<Response<Self::ServerReflectionInfoStream>, Status> {
+            let data = Arc::clone(&self.0);
+            let mut in_stream = request.into_inner();
+            let out_stream = async_stream_responses_v1(data, &mut in_stream).await;
+            Ok(Response::new(Box::pin(futures_util::stream::iter(
+                out_stream,
+            ))))
+        }
+    }
+
+    async fn async_stream_responses_v1(
+        data: Arc<MockReflectionData>,
+        in_stream: &mut Streaming<tonic_reflection::pb::v1::ServerReflectionRequest>,
+    ) -> Vec<Result<tonic_reflection::pb::v1::ServerReflectionResponse, Status>> {
+        use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
+        use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
+        use tonic_reflection::pb::v1::{
+            FileDescriptorResponse, ListServiceResponse, ServerReflectionResponse, ServiceResponse,
+        };
+
+        let mut out = Vec::new();
+        while let Some(Ok(req)) = in_stream.next().await {
+            match req.message_request.clone() {
+                Some(MessageRequest::ListServices(_)) => {
+                    let services = data
+                        .services
+                        .iter()
+                        .map(|name| ServiceResponse { name: name.clone() })
+                        .collect();
+                    out.push(Ok(ServerReflectionResponse {
+                        valid_host: String::new(),
+                        original_request: Some(req),
+                        message_response: Some(MessageResponse::ListServicesResponse(
+                            ListServiceResponse { service: services },
+                        )),
+                    }));
+                }
+                Some(MessageRequest::FileContainingSymbol(sym)) => {
+                    let protos = data.by_symbol.get(&sym).cloned().unwrap_or_default();
+                    for raw in protos {
+                        out.push(Ok(ServerReflectionResponse {
+                            valid_host: String::new(),
+                            original_request: Some(req.clone()),
+                            message_response: Some(MessageResponse::FileDescriptorResponse(
+                                FileDescriptorResponse {
+                                    file_descriptor_proto: vec![raw],
+                                },
+                            )),
+                        }));
+                    }
+                }
+                Some(MessageRequest::FileByFilename(fname)) => {
+                    let protos = data.by_filename.get(&fname).cloned().unwrap_or_default();
+                    for raw in protos {
+                        out.push(Ok(ServerReflectionResponse {
+                            valid_host: String::new(),
+                            original_request: Some(req.clone()),
+                            message_response: Some(MessageResponse::FileDescriptorResponse(
+                                FileDescriptorResponse {
+                                    file_descriptor_proto: vec![raw],
+                                },
+                            )),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[derive(Clone)]
+    struct MockV1AlphaReflection(Arc<MockReflectionData>);
+
+    #[tonic::async_trait]
+    impl tonic_reflection::pb::v1alpha::server_reflection_server::ServerReflection
+        for MockV1AlphaReflection
+    {
+        type ServerReflectionInfoStream = Pin<
+            Box<
+                dyn Stream<
+                        Item = Result<
+                            tonic_reflection::pb::v1alpha::ServerReflectionResponse,
+                            Status,
+                        >,
+                    > + Send
+                    + 'static,
+            >,
+        >;
+
+        async fn server_reflection_info(
+            &self,
+            request: Request<Streaming<tonic_reflection::pb::v1alpha::ServerReflectionRequest>>,
+        ) -> Result<Response<Self::ServerReflectionInfoStream>, Status> {
+            let data = Arc::clone(&self.0);
+            let mut in_stream = request.into_inner();
+            let out_stream = async_stream_responses_v1alpha(data, &mut in_stream).await;
+            Ok(Response::new(Box::pin(futures_util::stream::iter(
+                out_stream,
+            ))))
+        }
+    }
+
+    async fn async_stream_responses_v1alpha(
+        data: Arc<MockReflectionData>,
+        in_stream: &mut Streaming<tonic_reflection::pb::v1alpha::ServerReflectionRequest>,
+    ) -> Vec<Result<tonic_reflection::pb::v1alpha::ServerReflectionResponse, Status>> {
+        use tonic_reflection::pb::v1alpha::server_reflection_request::MessageRequest;
+        use tonic_reflection::pb::v1alpha::server_reflection_response::MessageResponse;
+        use tonic_reflection::pb::v1alpha::{
+            FileDescriptorResponse, ListServiceResponse, ServerReflectionResponse, ServiceResponse,
+        };
+
+        let mut out = Vec::new();
+        while let Some(Ok(req)) = in_stream.next().await {
+            match req.message_request.clone() {
+                Some(MessageRequest::ListServices(_)) => {
+                    let services = data
+                        .services
+                        .iter()
+                        .map(|name| ServiceResponse { name: name.clone() })
+                        .collect();
+                    out.push(Ok(ServerReflectionResponse {
+                        valid_host: String::new(),
+                        original_request: Some(req),
+                        message_response: Some(MessageResponse::ListServicesResponse(
+                            ListServiceResponse { service: services },
+                        )),
+                    }));
+                }
+                Some(MessageRequest::FileContainingSymbol(sym)) => {
+                    let protos = data.by_symbol.get(&sym).cloned().unwrap_or_default();
+                    for raw in protos {
+                        out.push(Ok(ServerReflectionResponse {
+                            valid_host: String::new(),
+                            original_request: Some(req.clone()),
+                            message_response: Some(MessageResponse::FileDescriptorResponse(
+                                FileDescriptorResponse {
+                                    file_descriptor_proto: vec![raw],
+                                },
+                            )),
+                        }));
+                    }
+                }
+                Some(MessageRequest::FileByFilename(fname)) => {
+                    let protos = data.by_filename.get(&fname).cloned().unwrap_or_default();
+                    for raw in protos {
+                        out.push(Ok(ServerReflectionResponse {
+                            valid_host: String::new(),
+                            original_request: Some(req.clone()),
+                            message_response: Some(MessageResponse::FileDescriptorResponse(
+                                FileDescriptorResponse {
+                                    file_descriptor_proto: vec![raw],
+                                },
+                            )),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    async fn spawn_v1_reflection(
+        data: MockReflectionData,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpListenerStream::new(listener);
+        let svc = tonic_reflection::pb::v1::server_reflection_server::ServerReflectionServer::new(
+            MockV1Reflection(Arc::new(data)),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, handle)
+    }
+
+    async fn spawn_v1alpha_reflection(
+        data: MockReflectionData,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpListenerStream::new(listener);
+        let svc =
+            tonic_reflection::pb::v1alpha::server_reflection_server::ServerReflectionServer::new(
+                MockV1AlphaReflection(Arc::new(data)),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, handle)
+    }
+
+    fn loopback_connector() -> Arc<ProtocolConnector> {
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        })
+        .intersect(&SafetyConfig::default());
+        Arc::new(
+            ProtocolConnector::new(
+                dns,
+                &policy,
+                TransportTimeouts::default(),
+                &TlsOptions::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn grpc_reflection_rejects_excessive_dependency_rounds() {
+        assert_eq!(MAX_REFLECTION_ROUNDS, 64);
+
+        // 65-file linear import chain (f0 -> f1 -> ... -> f64) requires 65 reflection rounds.
+        let mut by_filename = HashMap::new();
+        for i in 0..=MAX_REFLECTION_ROUNDS {
+            let fname = format!("f{i}.proto");
+            let dep_name = format!("f{}.proto", i + 1);
+            let deps: Vec<&str> = if i < MAX_REFLECTION_ROUNDS {
+                vec![dep_name.as_str()]
+            } else {
+                vec![]
+            };
+            let svc = if i == 0 { Some("ChainSvc") } else { None };
+            let raw = make_proto_bytes(&fname, &deps, svc, 0);
+            by_filename.insert(fname, vec![raw]);
+        }
+        let root_raw = by_filename.get("f0.proto").unwrap().clone();
+        let data = MockReflectionData {
+            services: vec!["test.ChainSvc".to_string()],
+            by_symbol: HashMap::from([("test.ChainSvc".to_string(), root_raw)]),
+            by_filename,
+        };
+
+        let connector = loopback_connector();
+
+        let (v1_addr, v1_srv) = spawn_v1_reflection(data.clone()).await;
+        let v1_uri: Uri = format!("http://{v1_addr}").parse().unwrap();
+        let err_v1 =
+            DynamicGrpcClient::connect_with_reflection(Arc::clone(&connector), &v1_uri, &[], 0)
+                .await
+                .err()
+                .expect("v1 65-round chain must fail");
+        assert!(
+            matches!(&err_v1, ProtocolError::Proto(msg) if msg.contains("64") && msg.contains("round")),
+            "unexpected v1 rounds error: {err_v1:?}"
+        );
+        v1_srv.abort();
+
+        let (v1a_addr, v1a_srv) = spawn_v1alpha_reflection(data).await;
+        let v1a_uri: Uri = format!("http://{v1a_addr}").parse().unwrap();
+        let err_v1a = DynamicGrpcClient::connect_with_reflection(connector, &v1a_uri, &[], 0)
+            .await
+            .err()
+            .expect("v1alpha 65-round chain must fail");
+        assert!(
+            matches!(&err_v1a, ProtocolError::Proto(msg) if msg.contains("64") && msg.contains("round")),
+            "unexpected v1alpha rounds error: {err_v1a:?}"
+        );
+        v1a_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_reflection_rejects_excessive_file_count() {
+        assert_eq!(MAX_REFLECTION_FILES, 256);
+
+        // Root service file + 256 dependencies = 257 distinct files (> MAX_REFLECTION_FILES).
+        let dep_names: Vec<String> = (0..MAX_REFLECTION_FILES)
+            .map(|i| format!("dep_{i}.proto"))
+            .collect();
+        let dep_refs: Vec<&str> = dep_names.iter().map(String::as_str).collect();
+        let root_raw = make_proto_bytes("root.proto", &dep_refs, Some("WideSvc"), 0);
+        let mut by_filename = HashMap::new();
+        for name in &dep_names {
+            by_filename.insert(name.clone(), vec![make_proto_bytes(name, &[], None, 0)]);
+        }
+        let data = MockReflectionData {
+            services: vec!["test.WideSvc".to_string()],
+            by_symbol: HashMap::from([("test.WideSvc".to_string(), vec![root_raw])]),
+            by_filename,
+        };
+
+        let (addr, srv) = spawn_v1_reflection(data).await;
+        let uri: Uri = format!("http://{addr}").parse().unwrap();
+        let err = DynamicGrpcClient::connect_with_reflection(loopback_connector(), &uri, &[], 0)
+            .await
+            .err()
+            .expect("257 files must be rejected");
+        assert!(
+            matches!(&err, ProtocolError::Proto(msg) if msg.contains("256") && msg.contains("descriptor files")),
+            "unexpected file-count error: {err:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_reflection_rejects_oversized_cumulative_descriptor_bytes() {
+        assert_eq!(MAX_REFLECTION_BYTES, 16 * 1024 * 1024);
+
+        // 17 separate ~1 MiB FileDescriptorProto frames (< tonic's 4 MiB per-message cap) with the
+        // SAME descriptor name to prove duplicate-name replay cannot bypass the 16 MiB byte cap.
+        let one_mib_proto = make_proto_bytes("dup.proto", &[], Some("BigSvc"), 1024 * 1024);
+        assert!(one_mib_proto.len() > 1024 * 1024);
+        assert!(one_mib_proto.len() < 4 * 1024 * 1024);
+
+        let frames = vec![one_mib_proto; 17];
+        let data = MockReflectionData {
+            services: vec!["test.BigSvc".to_string()],
+            by_symbol: HashMap::from([("test.BigSvc".to_string(), frames)]),
+            by_filename: HashMap::new(),
+        };
+
+        let (addr, srv) = spawn_v1_reflection(data).await;
+        let uri: Uri = format!("http://{addr}").parse().unwrap();
+        let err = DynamicGrpcClient::connect_with_reflection(loopback_connector(), &uri, &[], 0)
+            .await
+            .err()
+            .expect("17 MiB cumulative reflection descriptors must be rejected");
+        assert!(
+            matches!(&err, ProtocolError::Proto(msg) if msg.contains("16777216") && msg.contains("exceeds maximum")),
+            "unexpected byte-cap error: {err:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_reflection_terminates_on_cyclic_dependencies() {
+        let a_raw = make_proto_bytes("a.proto", &["b.proto"], Some("CycleSvc"), 0);
+        let b_raw = make_proto_bytes("b.proto", &["a.proto"], None, 0);
+        let data = MockReflectionData {
+            services: vec!["test.CycleSvc".to_string()],
+            by_symbol: HashMap::from([("test.CycleSvc".to_string(), vec![a_raw])]),
+            by_filename: HashMap::from([("b.proto".to_string(), vec![b_raw])]),
+        };
+
+        let (addr, srv) = spawn_v1_reflection(data).await;
+        let uri: Uri = format!("http://{addr}").parse().unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            DynamicGrpcClient::connect_with_reflection(loopback_connector(), &uri, &[], 0),
+        )
+        .await
+        .expect("cyclic reflection must terminate promptly without hanging")
+        .err()
+        .expect("cyclic descriptor set must return Proto error");
+        assert!(
+            matches!(&err, ProtocolError::Proto(_)),
+            "expected Proto error for cyclic dependency, got: {err:?}"
+        );
+        srv.abort();
+    }
+}

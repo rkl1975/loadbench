@@ -74,18 +74,7 @@ pub enum TelemetryError {
 #[deprecated(note = "use ssrf_policy_for_telemetry(&OperatorPolicy) instead (Swarm Note N1)")]
 #[must_use]
 pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: policy.allow_hosts.clone(),
-        allow_loopback: if policy.cidrs.allow_loopback {
-            Some(policy.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: policy.cidrs.allow_private_cidrs,
-        allow_metadata: policy.cidrs.allow_metadata,
-        respect_proxy_env: policy.cidrs.allow_proxy_env,
-        max_redirects: 10,
-    }
+    crate::safety::ssrf_policy_from_effective(policy)
 }
 
 /// Validate a telemetry collector URL against an [`SsrfPolicy`] before DNS/connect.

@@ -1,0 +1,55 @@
+version: "1"
+kind: "grpc"
+target: "https://grpc.staging.example.com:443"
+
+safety:
+  allow_hosts: ["grpc.staging.example.com"]
+  max_rps: 100
+  max_in_flight: 32
+
+grpc:
+  proto_files: ["./examples/proto/events.proto"]
+  include_paths: ["./examples/proto"]
+
+phases:
+  - name: "steady_streams"
+    executor: "constant-vus"
+    vus: 10
+    duration: "30s"
+
+scenarios:
+  - name: "event_streams"
+    steps:
+      # Records `watch`, `watch:ttfm`, and `watch:inter_msg`.
+      - name: "watch"
+        grpc:
+          method: "events.v1.EventService/Watch"
+          mode: server_streaming
+          json: { topic: "orders" }
+          max_messages: 20
+        checks:
+          - grpc_status: 0
+            min_messages: 1
+      - name: "publish"
+        grpc:
+          method: "events.v1.EventService/Publish"
+          mode: client_streaming
+          messages:
+            - { id: "{{uuid()}}", body: "first" }
+            - { id: "{{uuid()}}", body: "second" }
+          send_interval: "50ms"
+        checks:
+          - grpc_status: 0
+      - name: "chat"
+        grpc:
+          method: "events.v1.EventService/Chat"
+          mode: bidi_streaming
+          messages:
+            - { id: "{{uuid()}}", body: "hello" }
+          max_messages: 1
+        checks:
+          - grpc_status: 0
+            min_messages: 1
+
+thresholds:
+  - "http_req_failed < 0.01"

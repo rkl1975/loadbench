@@ -14,6 +14,7 @@ use commands::certs::{CertsArgs, execute_certs};
 use commands::cluster::{CoordinatorArgs, WorkerArgs, execute_coordinator, execute_worker};
 #[cfg(feature = "object-store")]
 use commands::index::{IndexArgs, execute_index};
+use commands::init_graphql::InitNetworkArgs;
 use commands::run::{RunArgs, execute_run, print_config_error};
 use commands::schedule::{ScheduleArgs, execute_schedule};
 use loadbench_core::config::{self, EnvOptions, ProcessEnv};
@@ -62,20 +63,37 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
-    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, or Postman v2.1
+    /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, GraphQL, .proto, Insomnia v4, or Bruno
     Init {
         /// Generate starter config from a cURL command
-        #[arg(long, conflicts_with_all = ["from_har", "from_openapi", "from_postman"])]
+        #[arg(long, group = "init_source")]
         from_curl: Option<String>,
         /// Generate starter config from a HAR 1.2 archive file
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_openapi", "from_postman"])]
+        #[arg(long, value_name = "PATH", group = "init_source")]
         from_har: Option<PathBuf>,
         /// Generate starter config from an OpenAPI 3.0/3.1 YAML or JSON specification
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har", "from_postman"])]
+        #[arg(long, value_name = "PATH", group = "init_source")]
         from_openapi: Option<PathBuf>,
         /// Generate starter config from a Postman v2.1 collection JSON file
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["from_curl", "from_har", "from_openapi"])]
+        #[arg(long, value_name = "PATH", group = "init_source")]
         from_postman: Option<PathBuf>,
+        /// Generate starter config from a GraphQL SDL file, introspection JSON, or endpoint URL
+        #[arg(long, value_name = "PATH_OR_URL", group = "init_source")]
+        from_graphql: Option<String>,
+        /// Generate starter config from a .proto file or a directory of .proto files
+        #[arg(long, value_name = "PATH", group = "init_source")]
+        from_proto: Option<PathBuf>,
+        /// Extra import root for --from-proto (repeatable), e.g. a buf module root
+        #[arg(long = "proto-include", value_name = "DIR", requires = "from_proto")]
+        proto_include: Vec<PathBuf>,
+        /// Generate starter config from an Insomnia v4 export (JSON or YAML)
+        #[arg(long, value_name = "PATH", group = "init_source")]
+        from_insomnia: Option<PathBuf>,
+        /// Generate starter config from a Bruno collection directory
+        #[arg(long, value_name = "DIR", group = "init_source")]
+        from_bruno: Option<PathBuf>,
+        #[command(flatten)]
+        network: Box<InitNetworkArgs>,
         /// Output file path (prints to stdout when omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -149,11 +167,11 @@ fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode 
     }
 }
 
+const INIT_MISSING_SOURCE_ERROR: &str = "error: specify one of --from-curl, --from-har, --from-openapi, --from-postman, --from-graphql, --from-proto, --from-insomnia, or --from-bruno (e.g. loadbench init --from-curl 'curl https://example.com')";
+
 fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>) -> ExitCode {
     let Some(cmd) = from_curl else {
-        eprintln!(
-            "error: specify --from-curl <COMMAND> or --from-har <PATH> (e.g. loadbench init --from-curl 'curl https://example.com')"
-        );
+        eprintln!("{INIT_MISSING_SOURCE_ERROR}");
         return ExitCode::from(3);
     };
 
@@ -191,8 +209,41 @@ fn main() -> ExitCode {
             from_har,
             from_openapi,
             from_postman,
+            from_graphql,
+            from_proto,
+            proto_include,
+            from_insomnia,
+            from_bruno,
+            network,
             output,
         } => match (from_har, from_openapi, from_postman) {
+            _ if from_graphql.is_some() => commands::init_graphql::run_init_from_graphql(
+                from_graphql.as_deref().unwrap_or_default(),
+                &network,
+                output.as_deref(),
+            ),
+            _ if from_proto.is_some() && !network.has_policy_flags() => {
+                commands::init_proto::run_init_from_proto(
+                    &from_proto.unwrap_or_default(),
+                    &proto_include,
+                    &network,
+                    output.as_deref(),
+                )
+            }
+            _ if network.is_set() => {
+                eprintln!(
+                    "error: network flags are only valid with --from-graphql (--header also with --from-proto)"
+                );
+                ExitCode::from(3)
+            }
+            _ if from_insomnia.is_some() => commands::init_collection::run_init_from_insomnia(
+                &from_insomnia.unwrap_or_default(),
+                output.as_deref(),
+            ),
+            _ if from_bruno.is_some() => commands::init_collection::run_init_from_bruno(
+                &from_bruno.unwrap_or_default(),
+                output.as_deref(),
+            ),
             (Some(har_path), _, _) => {
                 commands::init_har::run_init_from_har(&har_path, output.as_deref())
             }
@@ -225,49 +276,79 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+pub(crate) struct TestTempDir {
+    path: PathBuf,
+}
+
+#[cfg(test)]
+impl TestTempDir {
+    pub(crate) fn new(label: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loadbench_cli_{label}_{}_{}_{id}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create TestTempDir");
+        Self { path: dir }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn join(&self, rel: impl AsRef<std::path::Path>) -> PathBuf {
+        self.path.join(rel)
+    }
+
+    pub(crate) fn write_file(&self, rel: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.path.join(rel);
+        std::fs::write(&p, contents).expect("write test file");
+        p
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn cli_validate_returns_0_for_valid_and_3_for_invalid() {
-        let dir = std::env::temp_dir();
-        let valid_path = dir.join("loadbench_test_valid.yaml");
-        let invalid_path = dir.join("loadbench_test_invalid.yaml");
-
-        let mut f1 = std::fs::File::create(&valid_path).unwrap();
-        writeln!(
-            f1,
-            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\""
-        )
-        .unwrap();
-
-        let mut f2 = std::fs::File::create(&invalid_path).unwrap();
-        writeln!(f2, "version: \"1\"\nkind: \"http\"").unwrap();
+        let dir = TestTempDir::new("validate");
+        let valid_path = dir.write_file(
+            "valid.yaml",
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 10\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n",
+        );
+        let invalid_path = dir.write_file("invalid.yaml", "version: \"1\"\nkind: \"http\"\n");
 
         assert_eq!(run_validate(&valid_path, false), ExitCode::SUCCESS);
         assert_eq!(run_validate(&invalid_path, false), ExitCode::from(3));
 
-        let env_path = dir.join("loadbench_test_env.yaml");
-        let mut f3 = std::fs::File::create(&env_path).unwrap();
-        writeln!(
-            f3,
-            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${{UNSET_TEST_RPS_9999}}\"\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\""
-        )
-        .unwrap();
+        let env_path = dir.write_file(
+            "env.yaml",
+            "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_TEST_RPS_9999}\"\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n",
+        );
 
         assert_eq!(run_validate(&env_path, false), ExitCode::from(3));
         assert_eq!(run_validate(&env_path, true), ExitCode::SUCCESS);
-
-        let _ = std::fs::remove_file(valid_path);
-        let _ = std::fs::remove_file(invalid_path);
-        let _ = std::fs::remove_file(env_path);
     }
 
     #[test]
     fn cli_init_from_curl_writes_valid_schema_file() {
-        let dir = std::env::temp_dir();
-        let out_path = dir.join("loadbench_test_from_curl.yaml");
+        let dir = TestTempDir::new("init_curl");
+        let out_path = dir.join("from_curl.yaml");
         let cmd = r#"curl -H "Authorization: Bearer tok_123" -H "Cookie: sid=abc" "https://api.example.com/v1/items?api_key=xyz""#;
 
         assert_eq!(
@@ -284,9 +365,22 @@ mod tests {
         assert_eq!(run_validate(&out_path, true), ExitCode::SUCCESS);
 
         assert_eq!(run_init_from_curl(None, None), ExitCode::from(3));
+        for flag in [
+            "--from-curl",
+            "--from-har",
+            "--from-openapi",
+            "--from-postman",
+            "--from-graphql",
+            "--from-proto",
+            "--from-insomnia",
+            "--from-bruno",
+        ] {
+            assert!(
+                INIT_MISSING_SOURCE_ERROR.contains(flag),
+                "missing flag {flag} in INIT_MISSING_SOURCE_ERROR"
+            );
+        }
         assert_eq!(run_init_from_curl(Some("curl"), None), ExitCode::from(3));
-
-        let _ = std::fs::remove_file(out_path);
     }
 
     #[cfg(feature = "cluster")]
@@ -314,50 +408,37 @@ mod tests {
 
     #[test]
     fn cli_validate_gates_optional_features_and_validates_semantics() {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
+        let dir = TestTempDir::new("val_gates");
 
-        let grpc_path = dir.join(format!("loadbench_val_grpc_{pid}.yaml"));
-        std::fs::write(
-            &grpc_path,
+        let grpc_path = dir.write_file(
+            "grpc.yaml",
             "version: \"1\"\nkind: \"grpc\"\ntarget: \"https://grpc.example.com:443\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - grpc:\n          method: \"orders.v1.OrderService/Create\"\n        checks:\n          - grpc_status: 0\n",
-        )
-        .unwrap();
+        );
 
-        let ws_path = dir.join(format!("loadbench_val_ws_{pid}.yaml"));
-        std::fs::write(
-            &ws_path,
+        let ws_path = dir.write_file(
+            "ws.yaml",
             "version: \"1\"\nkind: \"ws\"\ntarget: \"wss://ws.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - ws:\n          send_text: \"hello\"\n          ping_interval: \"10s\"\n",
-        )
-        .unwrap();
+        );
 
-        let sse_path = dir.join(format!("loadbench_val_sse_{pid}.yaml"));
-        std::fs::write(
-            &sse_path,
+        let sse_path = dir.write_file(
+            "sse.yaml",
             "version: \"1\"\nkind: \"sse\"\ntarget: \"https://sse.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/events\"\n        checks:\n          - status: 200\n          - min_events: 1\n",
-        )
-        .unwrap();
+        );
 
-        let h3_path = dir.join(format!("loadbench_val_h3_{pid}.yaml"));
-        std::fs::write(
-            &h3_path,
+        let h3_path = dir.write_file(
+            "h3.yaml",
             "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
-        let tel_path = dir.join(format!("loadbench_val_tel_{pid}.yaml"));
-        std::fs::write(
-            &tel_path,
+        let tel_path = dir.write_file(
+            "tel.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  metrics_server:\n    bind: \"127.0.0.1:9090\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
-        let hooks_path = dir.join(format!("loadbench_val_hooks_{pid}.yaml"));
-        std::fs::write(
-            &hooks_path,
+        let hooks_path = dir.write_file(
+            "hooks.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nhooks:\n  before_request: \"fn before_request(req) {}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
         let expected_protocols = if cfg!(feature = "protocols") {
             ExitCode::SUCCESS
@@ -390,73 +471,46 @@ mod tests {
         assert_eq!(run_validate(&hooks_path, false), expected_hooks);
 
         // Semantically invalid ws spec (wrong target scheme) always exits 3 regardless of feature flags.
-        let bad_ws_path = dir.join(format!("loadbench_val_bad_ws_{pid}.yaml"));
-        std::fs::write(
-            &bad_ws_path,
+        let bad_ws_path = dir.write_file(
+            "bad_ws.yaml",
             "version: \"1\"\nkind: \"ws\"\ntarget: \"https://not-ws.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - ws:\n          send_text: \"hello\"\n",
-        )
-        .unwrap();
+        );
         assert_eq!(run_validate(&bad_ws_path, false), ExitCode::from(3));
-
-        for p in [
-            grpc_path,
-            ws_path,
-            sse_path,
-            h3_path,
-            tel_path,
-            hooks_path,
-            bad_ws_path,
-        ] {
-            let _ = std::fs::remove_file(p);
-        }
     }
 
     #[test]
     fn cli_validate_allow_unresolved_env_enforces_feature_gates_and_duration_placeholders() {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
+        let dir = TestTempDir::new("val_env");
 
-        let grpc_env_path = dir.join(format!("loadbench_val_env_grpc_{pid}.yaml"));
-        std::fs::write(
-            &grpc_env_path,
+        let grpc_env_path = dir.write_file(
+            "env_grpc.yaml",
             "version: \"1\"\nkind: \"grpc\"\ntarget: \"https://grpc.example.com:443\"\ngrpc:\n  reflection: true\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - grpc:\n          method: \"orders.v1.OrderService/Create\"\n",
-        )
-        .unwrap();
+        );
 
-        let h3_env_path = dir.join(format!("loadbench_val_env_h3_{pid}.yaml"));
-        std::fs::write(
-            &h3_env_path,
+        let h3_env_path = dir.write_file(
+            "env_h3.yaml",
             "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: \"${UNSET_VUS}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
-        let tel_env_path = dir.join(format!("loadbench_val_env_tel_{pid}.yaml"));
-        std::fs::write(
-            &tel_env_path,
+        let tel_env_path = dir.write_file(
+            "env_tel.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntelemetry:\n  otlp:\n    endpoint: \"https://otel.example.com/v1/metrics\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
-        let hooks_env_path = dir.join(format!("loadbench_val_env_hooks_{pid}.yaml"));
-        std::fs::write(
-            &hooks_env_path,
+        let hooks_env_path = dir.write_file(
+            "env_hooks.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nhooks:\n  max_operations: \"${UNSET_MAX_OPS}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
-        let duration_env_path = dir.join(format!("loadbench_val_env_dur_{pid}.yaml"));
-        std::fs::write(
-            &duration_env_path,
+        let duration_env_path = dir.write_file(
+            "env_dur.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\ntimeouts:\n  connect: \"${CONNECT_TIMEOUT}\"\nsafety:\n  abort_on:\n    error_rate: 0.1\n    window: \"${ABORT_WIN}\"\nauth:\n  refresh_interval: \"${REFRESH}\"\n  step:\n    post: \"/auth\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"${PHASE_DUR}\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
-        let bad_sem_env_path = dir.join(format!("loadbench_val_env_bad_sem_{pid}.yaml"));
-        std::fs::write(
-            &bad_sem_env_path,
+        let bad_sem_env_path = dir.write_file(
+            "env_bad_sem.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://api.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_RATE}\"\n    duration: \"0s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
-        )
-        .unwrap();
+        );
 
         let expected_protocols = if cfg!(feature = "protocols") {
             ExitCode::SUCCESS
@@ -488,16 +542,5 @@ mod tests {
 
         assert_eq!(run_validate(&duration_env_path, true), ExitCode::SUCCESS);
         assert_eq!(run_validate(&bad_sem_env_path, true), ExitCode::from(3));
-
-        for p in [
-            grpc_env_path,
-            h3_env_path,
-            tel_env_path,
-            hooks_env_path,
-            duration_env_path,
-            bad_sem_env_path,
-        ] {
-            let _ = std::fs::remove_file(p);
-        }
     }
 }

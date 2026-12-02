@@ -7,9 +7,12 @@ pub mod cluster;
 pub mod diff;
 #[cfg(feature = "object-store")]
 pub mod index;
+pub mod init_collection;
+pub mod init_graphql;
 pub mod init_har;
 pub mod init_openapi;
 pub mod init_postman;
+pub mod init_proto;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod report;

@@ -23,10 +23,11 @@ pub use lifecycle::{
 };
 pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
-    FeederConfig, FeederMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig, MetricsServerSpecConfig,
-    OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, RetryConfig, RhaiScriptSource,
-    SafetyConfig, ScenarioConfig, Spec, SpecKind, SseStepConfig, StepConfig, TelemetryConfig,
-    Timeouts, WsStepConfig, parse_duration,
+    ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
+    GrpcStepConfig, HooksConfig, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
+    RemoteWriteSpecConfig, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
+    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
+    WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -295,6 +296,9 @@ pub struct CompiledFeatures {
     pub http3: bool,
     pub telemetry: bool,
     pub scripting: bool,
+    /// Understands v0.5 spec fields; always `true` in this build. Cluster workers older than
+    /// v0.5 report `false` and are refused for specs that need it.
+    pub m5_spec: bool,
 }
 
 impl CompiledFeatures {
@@ -306,6 +310,7 @@ impl CompiledFeatures {
             http3: cfg!(feature = "http3"),
             telemetry: cfg!(feature = "telemetry"),
             scripting: cfg!(feature = "scripting"),
+            m5_spec: true,
         }
     }
 
@@ -317,6 +322,7 @@ impl CompiledFeatures {
             "http3" => self.http3,
             "telemetry" => self.telemetry,
             "scripting" => self.scripting,
+            "m5-spec" => self.m5_spec,
             _ => false,
         }
     }
@@ -333,7 +339,7 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         SpecKind::Grpc => Some(("grpc", "/kind".to_string())),
         SpecKind::Ws => Some(("ws", "/kind".to_string())),
         SpecKind::Sse => Some(("sse", "/kind".to_string())),
-        SpecKind::Http | SpecKind::Http3 => None,
+        SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed => None,
     };
     if proto_req.is_none() && spec.grpc.is_some() {
         proto_req = Some(("grpc", "/grpc".to_string()));
@@ -378,6 +384,10 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     // 2. http3
     if spec.kind == SpecKind::Http3 {
         required.push(("http3", "http3", "/kind".to_string()));
+    } else if let Some((path, _)) =
+        scenario_steps(spec).find(|(_, step)| step.protocol == Some(StepProtocol::Http3))
+    {
+        required.push(("http3", "http3", format!("{path}/protocol")));
     }
 
     // 3. telemetry
@@ -436,7 +446,293 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         required.push(("scripting", "hooks", path));
     }
 
+    // 5. v0.5 spec fields, which older cluster workers would silently ignore.
+    if let Some((capability, path)) = first_v05_field(spec) {
+        required.push(("m5-spec", capability, path));
+    }
+
     required
+}
+
+/// First v0.5-only construct in `spec`, as `(capability, json_pointer)`.
+fn first_v05_field(spec: &Spec) -> Option<(&'static str, String)> {
+    if spec.kind == SpecKind::Mixed {
+        return Some(("mixed", "/kind".to_string()));
+    }
+    let lifecycle = spec
+        .setup
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("/setup/{i}"), s))
+        .chain(
+            spec.teardown
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("/teardown/{i}"), s)),
+        )
+        .chain(
+            spec.auth
+                .iter()
+                .map(|a| ("/auth/step".to_string(), &a.step)),
+        );
+    for (path, step) in scenario_steps(spec).chain(lifecycle) {
+        if let Some(found) = step_v05_field(step) {
+            return Some((found, path));
+        }
+    }
+    None
+}
+
+fn step_v05_field(step: &StepConfig) -> Option<&'static str> {
+    if step.target.is_some() || step.protocol.is_some() {
+        return Some("step target/protocol");
+    }
+    if step
+        .extract
+        .values()
+        .any(|e| !matches!(e.source, ExtractSource::JsonPath(_)))
+    {
+        return Some("header/grpc_metadata extract");
+    }
+    if step.checks.iter().any(|c| {
+        c.min_messages.is_some() || c.max_messages.is_some() || c.graphql_no_errors.is_some()
+    }) {
+        return Some("min_messages/max_messages/graphql_no_errors check");
+    }
+    if let Some(grpc) = &step.grpc
+        && (grpc.mode != GrpcMode::Unary
+            || !grpc.messages.is_empty()
+            || grpc.stream_feeder.is_some()
+            || grpc.send_interval.is_some()
+            || grpc.max_messages.is_some())
+    {
+        return Some("grpc streaming");
+    }
+    if let Some(ws) = &step.ws
+        && (ws.subprotocol.is_some()
+            || ws.graphql.is_some()
+            || ws.connection_init.is_some()
+            || ws.max_events.is_some())
+    {
+        return Some("ws subprotocol");
+    }
+    if let Some(sse) = &step.sse
+        && (sse.preset.is_some() || sse.graphql.is_some())
+    {
+        return Some("sse preset");
+    }
+    None
+}
+
+/// Iterate over every scenario step with its JSON pointer.
+fn scenario_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
+    spec.scenarios.iter().enumerate().flat_map(|(s_idx, sc)| {
+        sc.steps
+            .iter()
+            .enumerate()
+            .map(move |(st_idx, step)| (format!("/scenarios/{s_idx}/steps/{st_idx}"), step))
+    })
+}
+
+/// Returns `true` if any scenario step defines a `grpc` block.
+#[must_use]
+pub fn spec_has_grpc_steps(spec: &Spec) -> bool {
+    scenario_steps(spec).any(|(_, step)| step.grpc.is_some())
+}
+
+/// Returns `true` if any scenario step defines a `ws` block.
+#[must_use]
+pub fn spec_has_ws_steps(spec: &Spec) -> bool {
+    scenario_steps(spec).any(|(_, step)| step.ws.is_some())
+}
+
+/// Returns `true` when executing `spec` requires gRPC descriptors (`kind: grpc`, or `kind: mixed`
+/// with at least one `grpc` step).
+#[must_use]
+pub fn spec_requires_grpc(spec: &Spec) -> bool {
+    spec.kind == SpecKind::Grpc || (spec.kind == SpecKind::Mixed && spec_has_grpc_steps(spec))
+}
+
+/// Returns `true` when executing `spec` opens WebSockets (`kind: ws`, or `kind: mixed` with at
+/// least one `ws` step).
+#[must_use]
+pub fn spec_requires_ws(spec: &Spec) -> bool {
+    spec.kind == SpecKind::Ws || (spec.kind == SpecKind::Mixed && spec_has_ws_steps(spec))
+}
+
+/// Distinct base URLs dialed by gRPC steps, in first-use order.
+#[must_use]
+pub fn grpc_step_targets(spec: &Spec) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, step) in scenario_steps(spec).filter(|(_, step)| step.grpc.is_some()) {
+        let target = step.effective_target(spec.kind, SpecKind::Grpc, &spec.target);
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
+/// Distinct base URLs dialed by scenario steps, in first-use order.
+#[must_use]
+pub fn scenario_targets(spec: &Spec) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (path, step) in scenario_steps(spec) {
+        let Ok(kind) = step.resolve_kind(spec.kind, &path) else {
+            continue;
+        };
+        let target = step.effective_target(spec.kind, kind, &spec.target);
+        if !out.iter().any(|(_, t)| *t == target) {
+            let pointer = if step.target.is_some() {
+                format!("{path}/target")
+            } else {
+                "/target".to_string()
+            };
+            out.push((pointer, target));
+        }
+    }
+    out
+}
+
+/// Iterate over `setup`, `teardown`, `auth`, and scenario steps with their JSON pointers.
+fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
+    spec.setup
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("/setup/{i}"), s))
+        .chain(
+            spec.teardown
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("/teardown/{i}"), s)),
+        )
+        .chain(
+            spec.auth
+                .iter()
+                .map(|a| ("/auth/step".to_string(), &a.step)),
+        )
+        .chain(scenario_steps(spec))
+}
+
+fn step_full_url_fields<'a>(pointer: &str, step: &'a StepConfig) -> Vec<(String, &'a str)> {
+    let mut urls = Vec::new();
+    for (field, val) in [
+        ("get", step.get.as_deref()),
+        ("post", step.post.as_deref()),
+        ("put", step.put.as_deref()),
+        ("patch", step.patch.as_deref()),
+        ("delete", step.delete.as_deref()),
+        ("head", step.head.as_deref()),
+        ("ws/path", step.ws.as_ref().and_then(|w| w.path.as_deref())),
+        ("sse/path", step.sse.as_ref().map(|s| s.path.as_str())),
+    ] {
+        if let Some(raw) = val
+            && crate::engine::lifecycle::is_full_url(raw)
+        {
+            urls.push((format!("{pointer}/{field}"), raw));
+        }
+    }
+    urls
+}
+
+fn should_skip_templated_url(raw: &str, allow_unresolved_placeholders: bool) -> bool {
+    let has_env = allow_unresolved_placeholders && raw.contains("${");
+    let has_tmpl = raw.contains("{{");
+    if !has_env && !has_tmpl {
+        return false;
+    }
+    match url::Url::parse(raw) {
+        Ok(parsed) => parsed
+            .host_str()
+            .is_none_or(|h| (has_env && h.contains("${")) || (has_tmpl && h.contains("{{"))),
+        Err(_) => true,
+    }
+}
+
+fn validate_url_against_policy(
+    raw: &str,
+    instance_path: &str,
+    policy: &crate::safety::SsrfPolicy,
+    allow_unresolved_placeholders: bool,
+    check_ip_cidr: bool,
+) -> Result<(), ConfigError> {
+    if should_skip_templated_url(raw, allow_unresolved_placeholders) {
+        return Ok(());
+    }
+    let invalid = |message: String| ConfigError::SemanticValidation {
+        instance_path: instance_path.to_string(),
+        message,
+    };
+    let url = url::Url::parse(raw).map_err(|e| invalid(format!("invalid URL '{raw}': {e}")))?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| invalid(format!("URL '{raw}' must include a host")))?;
+    policy
+        .validate_host(host)
+        .map_err(|e| invalid(e.to_string()))?;
+    if check_ip_cidr {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            let default_port = match url.scheme() {
+                "https" | "wss" | "grpcs" => 443,
+                _ => 80,
+            };
+            policy
+                .validate_ip(ip, url.port().unwrap_or(default_port))
+                .map_err(|e| invalid(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate `spec.target`, every step's `target` override, and any full-URL step path
+/// (`get`/`post`/`put`/`patch`/`delete`/`head`/`ws.path`/`sse.path`) across `setup`, `teardown`,
+/// `auth`, and `scenarios` against `policy` before DNS.
+pub fn validate_step_targets(
+    spec: &Spec,
+    policy: &crate::safety::SsrfPolicy,
+) -> Result<(), ConfigError> {
+    validate_step_targets_with_options(spec, policy, false)
+}
+
+fn validate_step_targets_with_options(
+    spec: &Spec,
+    policy: &crate::safety::SsrfPolicy,
+    allow_unresolved_placeholders: bool,
+) -> Result<(), ConfigError> {
+    if !policy.allow_hosts.is_empty() {
+        validate_url_against_policy(
+            &spec.target,
+            "/target",
+            policy,
+            allow_unresolved_placeholders,
+            false,
+        )?;
+    }
+    for (pointer, step) in all_spec_steps(spec) {
+        if let Some(target) = &step.target {
+            validate_url_against_policy(
+                target,
+                &format!("{pointer}/target"),
+                policy,
+                allow_unresolved_placeholders,
+                true,
+            )?;
+        }
+        if !policy.allow_hosts.is_empty() {
+            for (field_path, raw_url) in step_full_url_fields(&pointer, step) {
+                validate_url_against_policy(
+                    raw_url,
+                    &field_path,
+                    policy,
+                    allow_unresolved_placeholders,
+                    false,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn first_step_protocol_feature(
@@ -459,7 +755,14 @@ fn first_step_protocol_feature(
 /// Always fails fast with [`ConfigError::UnsupportedFeature`] instead of silently ignoring
 /// disabled features (`protocols`, `http3`, `telemetry`, `scripting`).
 pub fn check_spec_features(spec: &Spec) -> Result<(), ConfigError> {
-    let compiled = CompiledFeatures::current();
+    check_spec_features_against(spec, CompiledFeatures::current())
+}
+
+/// [`check_spec_features`] against an explicit feature set (e.g. a slim build's).
+pub fn check_spec_features_against(
+    spec: &Spec,
+    compiled: CompiledFeatures,
+) -> Result<(), ConfigError> {
     for (feature, capability, path) in required_spec_features(spec) {
         if !compiled.supports(feature) {
             return Err(ConfigError::UnsupportedFeature {
@@ -551,6 +854,22 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
             capability: "http3",
             path: "/kind".to_string(),
         });
+    }
+    if !cfg!(feature = "http3")
+        && let Some(scenarios) = value.get("scenarios").and_then(Value::as_array)
+    {
+        for (s_idx, scenario) in scenarios.iter().enumerate() {
+            let steps = scenario.get("steps").and_then(Value::as_array);
+            for (st_idx, step) in steps.into_iter().flatten().enumerate() {
+                if step.get("protocol").and_then(Value::as_str) == Some("http3") {
+                    return Err(ConfigError::UnsupportedFeature {
+                        feature: "http3",
+                        capability: "http3",
+                        path: format!("/scenarios/{s_idx}/steps/{st_idx}/protocol"),
+                    });
+                }
+            }
+        }
     }
 
     if !cfg!(feature = "telemetry")
@@ -708,17 +1027,22 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
     if let Some(step_rest) = step_subpath(segs.as_slice()) {
         return match step_rest {
             ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
-            ["grpc", "calls_per_connection"] => Some(Value::Number(1u64.into())),
-            ["ws", "frames"] => Some(Value::Number(1u64.into())),
+            ["grpc", "calls_per_connection" | "max_messages"] => Some(Value::Number(1u64.into())),
+            ["ws", "frames" | "max_events"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
+            ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
-            ["checks", _, "min_events" | "min_len" | "min_matches"] => {
-                Some(Value::Number(0u64.into()))
-            }
-            ["checks", _, "max_events" | "max_len" | "max_matches"] => {
-                Some(Value::Number(usize::MAX.into()))
-            }
+            [
+                "checks",
+                _,
+                "min_events" | "min_messages" | "min_len" | "min_matches",
+            ] => Some(Value::Number(0u64.into())),
+            [
+                "checks",
+                _,
+                "max_events" | "max_messages" | "max_len" | "max_matches",
+            ] => Some(Value::Number(usize::MAX.into())),
             _ => None,
         };
     }
@@ -757,7 +1081,7 @@ fn validate_spec_semantics_inner(
     allow_unresolved_placeholders: bool,
 ) -> Result<(), ConfigError> {
     if !(allow_unresolved_placeholders && spec.target.contains("${")) {
-        validate_target_url(spec.kind, &spec.target)?;
+        validate_target_url(spec.kind, &spec.target, "/target")?;
     }
 
     if !(allow_unresolved_placeholders && spec.timeouts.connect.contains("${")) {
@@ -798,7 +1122,21 @@ fn validate_spec_semantics_inner(
                 message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
             });
         }
-        (SpecKind::Grpc, Some(grpc_cfg)) => {
+        (SpecKind::Mixed, None) if spec_has_grpc_steps(spec) => {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/grpc".to_string(),
+                message: "kind 'mixed' with grpc steps requires top-level 'grpc' configuration"
+                    .to_string(),
+            });
+        }
+        (SpecKind::Mixed, Some(_)) if !spec_has_grpc_steps(spec) => {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/grpc".to_string(),
+                message: "'grpc' block requires at least one grpc step when kind is 'mixed'"
+                    .to_string(),
+            });
+        }
+        (SpecKind::Grpc | SpecKind::Mixed, Some(grpc_cfg)) => {
             for (idx, p) in grpc_cfg.proto_files.iter().enumerate() {
                 if p.trim().is_empty() {
                     return Err(ConfigError::SemanticValidation {
@@ -837,7 +1175,7 @@ fn validate_spec_semantics_inner(
         (_, Some(_)) => {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
-                message: "'grpc' block is only valid when kind is 'grpc'".to_string(),
+                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed'".to_string(),
             });
         }
         (_, None) => {}
@@ -982,15 +1320,134 @@ fn validate_spec_semantics_inner(
 
     for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
         for (st_idx, step) in scenario.steps.iter().enumerate() {
+            let path = format!("/scenarios/{s_idx}/steps/{st_idx}");
             lifecycle::validate_step_for_kind_with_options(
                 spec.kind,
                 step,
-                &format!("/scenarios/{s_idx}/steps/{st_idx}"),
+                &path,
                 allow_unresolved_placeholders,
             )?;
+            if let Some(feeder) = step.grpc.as_ref().and_then(|g| g.stream_feeder.as_ref())
+                && !spec.feeders.contains_key(feeder)
+                && !(allow_unresolved_placeholders && feeder.contains("${"))
+            {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/grpc/stream_feeder"),
+                    message: format!("stream_feeder '{feeder}' is not declared in 'feeders'"),
+                });
+            }
+            if spec.kind == SpecKind::Mixed {
+                validate_mixed_step_target(spec, step, &path, allow_unresolved_placeholders)?;
+            }
         }
     }
 
+    if !spec.safety.allow_hosts.is_empty() {
+        let allow_hosts_policy = crate::safety::SsrfPolicy {
+            allow_hosts: spec.safety.allow_hosts.clone(),
+            allow_loopback: Some(Vec::new()),
+            allow_private_cidrs: true,
+            allow_metadata: true,
+            ..Default::default()
+        };
+        validate_step_targets_with_options(
+            spec,
+            &allow_hosts_policy,
+            allow_unresolved_placeholders,
+        )?;
+    }
+
+    validate_stream_feeder_references(spec)?;
+    Ok(())
+}
+
+/// A feeder named as a `stream_feeder` is drawn per message by that step, so its columns exist
+/// only inside that step's `grpc.json` template.
+fn validate_stream_feeder_references(spec: &Spec) -> Result<(), ConfigError> {
+    let stream_feeders: Vec<&str> = scenario_steps(spec)
+        .filter_map(|(_, st)| st.grpc.as_ref()?.stream_feeder.as_deref())
+        .collect();
+    if stream_feeders.is_empty() {
+        return Ok(());
+    }
+    let lifecycle = spec
+        .setup
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("/setup/{i}"), s))
+        .chain(
+            spec.teardown
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("/teardown/{i}"), s)),
+        )
+        .chain(
+            spec.auth
+                .iter()
+                .map(|a| ("/auth/step".to_string(), &a.step)),
+        );
+    for (path, step) in scenario_steps(spec).chain(lifecycle) {
+        let mut visible = step.clone();
+        if let Some(grpc) = visible.grpc.as_mut()
+            && grpc.stream_feeder.is_some()
+        {
+            grpc.json = None;
+        }
+        let text = serde_json::to_string(&visible).unwrap_or_default();
+        for feeder in &stream_feeders {
+            let used = text.match_indices("{{").any(|(at, _)| {
+                text[at + 2..]
+                    .trim_start()
+                    .strip_prefix(feeder)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            });
+            if used {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: path,
+                    message: format!(
+                        "feeder '{feeder}' is a grpc.stream_feeder; its columns are only available in that step's grpc.json"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_mixed_step_target(
+    spec: &Spec,
+    step: &StepConfig,
+    path: &str,
+    allow_unresolved_placeholders: bool,
+) -> Result<(), ConfigError> {
+    let step_kind = step.resolve_kind(spec.kind, path)?;
+    let target = step.effective_target(spec.kind, step_kind, &spec.target);
+    if allow_unresolved_placeholders && target.contains("${") {
+        return Ok(());
+    }
+    let instance_path = if step.target.is_some() {
+        format!("{path}/target")
+    } else {
+        "/target".to_string()
+    };
+    validate_target_url(step_kind, &target, &instance_path)?;
+    if step.target.is_some() && !spec.safety.allow_hosts.is_empty() {
+        let policy = crate::safety::SsrfPolicy {
+            allow_hosts: spec.safety.allow_hosts.clone(),
+            ..Default::default()
+        };
+        if let Some(host) = url::Url::parse(&target)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            policy
+                .validate_host(&host)
+                .map_err(|e| ConfigError::SemanticValidation {
+                    instance_path,
+                    message: e.to_string(),
+                })?;
+        }
+    }
     Ok(())
 }
 
@@ -1001,36 +1458,41 @@ fn spec_kind_name(kind: SpecKind) -> &'static str {
         SpecKind::Ws => "ws",
         SpecKind::Sse => "sse",
         SpecKind::Http3 => "http3",
+        SpecKind::Mixed => "mixed",
     }
 }
 
-fn validate_target_url(kind: SpecKind, target: &str) -> Result<(), ConfigError> {
+fn validate_target_url(
+    kind: SpecKind,
+    target: &str,
+    instance_path: &str,
+) -> Result<(), ConfigError> {
     let parsed = url::Url::parse(target).map_err(|err| ConfigError::SemanticValidation {
-        instance_path: "/target".to_string(),
+        instance_path: instance_path.to_string(),
         message: format!("invalid target URL '{target}': {err}"),
     })?;
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(ConfigError::SemanticValidation {
-            instance_path: "/target".to_string(),
+            instance_path: instance_path.to_string(),
             message: format!("target URL '{target}' must include a host"),
         });
     }
     let scheme = parsed.scheme();
     let allowed = match kind {
-        SpecKind::Http | SpecKind::Sse => matches!(scheme, "http" | "https"),
+        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed => matches!(scheme, "http" | "https"),
         SpecKind::Http3 => scheme == "https",
         SpecKind::Ws => matches!(scheme, "ws" | "wss"),
         SpecKind::Grpc => matches!(scheme, "http" | "https" | "grpc" | "grpcs"),
     };
     if !allowed {
         let expected = match kind {
-            SpecKind::Http | SpecKind::Sse => "'http' or 'https'",
+            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed => "'http' or 'https'",
             SpecKind::Http3 => "'https'",
             SpecKind::Ws => "'ws' or 'wss'",
             SpecKind::Grpc => "'http', 'https', 'grpc', or 'grpcs'",
         };
         return Err(ConfigError::SemanticValidation {
-            instance_path: "/target".to_string(),
+            instance_path: instance_path.to_string(),
             message: format!(
                 "unsupported target URL scheme '{scheme}' for kind '{}'; expected {expected}",
                 spec_kind_name(kind)
@@ -1169,6 +1631,10 @@ fn marked_to_json(
     }
 }
 
+#[cfg(test)]
+mod grpc_streaming_tests;
+#[cfg(test)]
+mod mixed_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,8 +2041,8 @@ scenarios:
         assert!(auth.step.extract["service_jwt"].secret);
         assert!(!spec.scenarios[0].steps[0].extract["cart_id"].secret);
         assert_eq!(
-            spec.scenarios[0].steps[0].extract["cart_id"].path,
-            "$.cart.id"
+            spec.scenarios[0].steps[0].extract["cart_id"].source,
+            ExtractSource::JsonPath("$.cart.id".to_string())
         );
     }
 

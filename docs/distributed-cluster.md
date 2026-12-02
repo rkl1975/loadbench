@@ -73,17 +73,18 @@ loadbench worker \
   --worker-id worker-1
 ```
 
-> **Declarative `--spec` Orchestration (`v0.4.0`):** Passing `--spec <PATH>` (alongside `--policy`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-non-loopback-metrics`, `--min-workers`, `--connections`, and `--tls-ca` on coordinator/workers) drives `CoordinatorLifecycleOrchestrator` directly from the CLI across all `SpecKind`s (`http`, `grpc`, `ws`, `sse`, `http3`), `hooks`, and `telemetry`.
+> **Declarative `--spec` Orchestration (`v0.4.0`):** Passing `--spec <PATH>` (alongside `--policy`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-non-loopback-metrics`, `--min-workers`, `--connections`, and `--tls-ca` on coordinator/workers) drives `CoordinatorLifecycleOrchestrator` directly from the CLI across all `SpecKind`s (`http`, `grpc`, `ws`, `sse`, `http3`, and from `v0.5.0` `mixed`), `hooks`, and `telemetry`.
 
 ---
 
 ## 3. Protocol, Feature-Parity & Pacing Guarantees
 
-- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol or scripting capability fail fast (exit `3`) rather than mis-executing work.
+- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`, `m5_spec`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol, scripting, or v0.5 (`m5_spec`) capability fail fast (exit `3`) rather than mis-executing work.
 - **3x Heartbeat Dead-Man Lease:** Default `--heartbeat-interval` is `5s` (`15s` lease). Workers automatically abort and clean up if coordinator heartbeats expire, preventing orphaned traffic floods during network splits.
 - **RTT-Compensated Synchronized Start:** Before traffic begins, the coordinator runs 3 RTT probes per worker and sets $T_{\text{lead}} = \max(500\text{ ms}, \text{max\_rtt}/2 + 100\text{ ms})$ using saturating subtraction so all workers fire at the same wall-clock boundary.
 - **Work & Connection Sharding & Rebalancing (`--on-worker-drop`, `--connections`):**
   - Splits `rate`, `vus`, `max_in_flight`, `safety.max_rps`, and `--connections` (`ClusterWorkload.connections` for gRPC/WS pools) evenly across $W$ active workers ($N/W$ with remainder distributed across the lowest indices).
+  - When `--connections < W` leaves a surplus worker with `0` gRPC or WebSocket connections (`max_grpc_connections == Some(0)` or `max_ws_connections == Some(0)`), that worker skips phases for any spec requiring `grpc` or `ws` (including `kind: "mixed"`) rather than running partial journeys that would distort metrics.
   - Supports `--on-worker-drop` policies: `abort` (default), `continue`, or `rebalance` (dynamically resharding across surviving workers and pushing updated `ScaleRate` control RPCs).
 - **Lossless `hdrhistogram` & Series Delta Merging ([`merge.rs`](../crates/loadbench-cluster/src/merge.rs)):**
   - Workers serialize per-interval `Histogram<u32>` shards and protocol sub-series (`SeriesMetricsDelta` in `MetricsDeltaMsg.series_deltas`) using `V2DeflateSerializer` tagged with `(worker_id, bucket_seq)`.

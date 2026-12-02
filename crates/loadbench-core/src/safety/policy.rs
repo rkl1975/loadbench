@@ -236,6 +236,23 @@ impl OperatorPolicy {
     }
 }
 
+/// Build an [`SsrfPolicy`] from an [`EffectivePolicy`] (`operator_policy ∩ spec`).
+#[must_use]
+pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_hosts: policy.allow_hosts.clone(),
+        allow_loopback: if policy.cidrs.allow_loopback {
+            Some(policy.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: policy.cidrs.allow_private_cidrs,
+        allow_metadata: policy.cidrs.allow_metadata,
+        respect_proxy_env: policy.cidrs.allow_proxy_env,
+        max_redirects: 10,
+    }
+}
+
 /// Build an [`SsrfPolicy`] for telemetry collector sinks and alert webhooks strictly from
 /// [`OperatorPolicy`] (`allow_hosts` + `cidrs`), never from `spec.safety.allow_hosts` (Swarm Note N1).
 #[must_use]
@@ -789,5 +806,46 @@ cidrs:
         let cli = OperatorCliOverrides::default();
         let intersected_cli = op.intersect_cli(&cli);
         assert_eq!(intersected_cli.max_hook_operations, Some(2000));
+    }
+
+    #[test]
+    fn ssrf_policy_from_effective_maps_allow_hosts_and_cidrs_strictly() {
+        let default_eff = OperatorPolicy::default().intersect(&SafetyConfig {
+            allow_hosts: vec!["127.0.0.1".to_string(), "169.254.169.254".to_string()],
+            ..SafetyConfig::default()
+        });
+        let default_ssrf = ssrf_policy_from_effective(&default_eff);
+        assert_eq!(
+            default_ssrf.allow_hosts,
+            vec!["127.0.0.1".to_string(), "169.254.169.254".to_string()]
+        );
+        assert_eq!(default_ssrf.allow_loopback, None);
+        assert!(!default_ssrf.allow_private_cidrs);
+        assert!(!default_ssrf.allow_metadata);
+        assert!(!default_ssrf.respect_proxy_env);
+        assert_eq!(default_ssrf.max_redirects, 10);
+
+        let permissive_op = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            allow_loopback_ports: Some(vec![8080, 8443]),
+            allow_private_cidrs: Some(true),
+            allow_metadata: Some(true),
+            allow_proxy_env: Some(true),
+            ..Default::default()
+        });
+        let permissive_eff = permissive_op.intersect(&SafetyConfig {
+            allow_hosts: vec!["api.internal.example".to_string()],
+            ..SafetyConfig::default()
+        });
+        let permissive_ssrf = ssrf_policy_from_effective(&permissive_eff);
+        assert_eq!(
+            permissive_ssrf.allow_hosts,
+            vec!["api.internal.example".to_string()]
+        );
+        assert_eq!(permissive_ssrf.allow_loopback, Some(vec![8080, 8443]));
+        assert!(permissive_ssrf.allow_private_cidrs);
+        assert!(permissive_ssrf.allow_metadata);
+        assert!(permissive_ssrf.respect_proxy_env);
+        assert_eq!(permissive_ssrf.max_redirects, 10);
     }
 }

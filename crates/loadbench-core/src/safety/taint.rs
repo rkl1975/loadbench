@@ -256,6 +256,18 @@ impl Redactor {
         scrub_http_headers_with_variants(headers, guard.variants(), &[]);
     }
 
+    /// Taint and scrub an auth JSON payload (`connection_init`, gRPC/WS credentials).
+    ///
+    /// Only **string** leaves under sensitive keys are tainted and replaced, so numeric metrics
+    /// such as `prompt_tokens` survive. Deliberately separate from [`Redactor::scrub_json`], which
+    /// must not treat field names as sensitive.
+    pub fn taint_and_scrub_auth_json(&self, value: &Value) -> Value {
+        let scrubbed = scrub_auth_json(value, false, &mut |secret| {
+            self.add_header_secret(secret);
+        });
+        self.scrub_json(&scrubbed)
+    }
+
     /// Recursively scrub a [`serde_json::Value`] in-place or cloned, redacting sensitive header
     /// object keys and scrubbing all string values.
     pub fn scrub_json(&self, value: &Value) -> Value {
@@ -276,10 +288,11 @@ pub struct EphemeralTaintGuard<'a> {
 
 impl<'a> EphemeralTaintGuard<'a> {
     /// Taint an extracted variable if `is_secret` is `true` or `name` matches
-    /// `token|jwt|secret|password|key|cookie` (case-insensitive).
+    /// `token|jwt|secret|password|key|cookie` (case-insensitive), also registering any
+    /// stripped `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
     pub fn taint_extract(&mut self, name: &str, value: &str, is_secret: bool) -> bool {
         if is_secret || is_sensitive_field_name(name) {
-            self.ephemeral.insert(value)
+            self.add_ephemeral_header_secret(value)
         } else {
             false
         }
@@ -304,13 +317,9 @@ impl<'a> EphemeralTaintGuard<'a> {
         self.ephemeral.insert(value)
     }
 
-    /// Taint a header secret value (`>= 6` chars) in this iteration's ephemeral guard if
-    /// `name` is a sensitive header or sensitive field name, also registering any stripped
-    /// `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
-    pub fn taint_header_secret(&mut self, name: &str, value: &str) -> bool {
-        if !is_sensitive_header_name(name) && !is_sensitive_field_name(name) {
-            return false;
-        }
+    /// Unconditionally add a header/auth secret value (`>= 6` chars) to this iteration's
+    /// ephemeral guard, also registering any stripped `Bearer <token>` or `Basic <token>` suffix.
+    pub fn add_ephemeral_header_secret(&mut self, value: &str) -> bool {
         let trimmed = value.trim();
         let mut added = self.ephemeral.insert(trimmed);
         if trimmed != value {
@@ -330,6 +339,28 @@ impl<'a> EphemeralTaintGuard<'a> {
             }
         }
         added
+    }
+
+    /// Taint a header secret value (`>= 6` chars) in this iteration's ephemeral guard if
+    /// `name` is a sensitive header or sensitive field name, also registering any stripped
+    /// `Bearer <token>` or `Basic <token>` suffix (`>= 6` chars).
+    pub fn taint_header_secret(&mut self, name: &str, value: &str) -> bool {
+        if !is_sensitive_header_name(name) && !is_sensitive_field_name(name) {
+            return false;
+        }
+        self.add_ephemeral_header_secret(value)
+    }
+
+    /// Iteration-scoped [`Redactor::taint_and_scrub_auth_json`], for rendered payloads.
+    pub fn taint_and_scrub_auth_json(&mut self, value: &Value) -> Value {
+        let mut secrets = Vec::new();
+        let scrubbed = scrub_auth_json(value, false, &mut |secret| {
+            secrets.push(secret.to_string());
+        });
+        for secret in &secrets {
+            self.taint_header_secret("authorization", secret);
+        }
+        self.scrub_json(&scrubbed)
     }
 
     /// Scrub arbitrary text using both global and ephemeral taints, sensitive inline headers,
@@ -597,6 +628,37 @@ fn scrub_http_headers_with_variants(
                 headers.append(key.clone(), val);
             }
         }
+    }
+}
+
+/// Replace string leaves under sensitive keys, reporting each replaced value to `on_secret`.
+fn scrub_auth_json(
+    value: &Value,
+    under_sensitive_key: bool,
+    on_secret: &mut dyn FnMut(&str),
+) -> Value {
+    match value {
+        Value::String(s) if under_sensitive_key => {
+            on_secret(s);
+            Value::String(REDACTED.to_string())
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_auth_json(item, under_sensitive_key, on_secret))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, child)| {
+                    let sensitive = under_sensitive_key
+                        || is_sensitive_header_name(key)
+                        || is_sensitive_field_name(key);
+                    (key.clone(), scrub_auth_json(child, sensitive, on_secret))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -969,6 +1031,68 @@ mod tests {
         assert_eq!(
             redactor.scrub_str("contact alice@example.com for access"),
             "contact alice@example.com for access"
+        );
+    }
+
+    #[test]
+    fn auth_json_scrubs_only_string_leaves_under_sensitive_keys() {
+        use serde_json::json;
+        let payload = json!({
+            "authorization": "Bearer init-secret-123",
+            "nested": { "api_key": ["list-secret-456", 7], "region": "us" },
+            "token": { "value": "deep-secret-789", "ttl": 30, "ok": true },
+            "prompt_tokens": 1200,
+            "pin_token": "abc"
+        });
+        let redactor = Redactor::new();
+        assert_eq!(
+            redactor.taint_and_scrub_auth_json(&payload),
+            json!({
+                "authorization": REDACTED,
+                "nested": { "api_key": [REDACTED, 7], "region": "us" },
+                "token": { "value": REDACTED, "ttl": 30, "ok": true },
+                "prompt_tokens": 1200,
+                "pin_token": REDACTED
+            })
+        );
+        // Values stay tainted everywhere, including without their auth scheme.
+        for secret in ["init-secret-123", "list-secret-456", "deep-secret-789"] {
+            assert_eq!(redactor.scrub_str(secret), REDACTED);
+        }
+
+        let scoped = Redactor::new();
+        {
+            let mut guard = scoped.ephemeral_guard();
+            guard.taint_and_scrub_auth_json(&payload);
+            assert_eq!(guard.scrub_str("init-secret-123"), REDACTED);
+        }
+        assert_eq!(scoped.scrub_str("init-secret-123"), "init-secret-123");
+    }
+
+    #[test]
+    fn global_json_scrub_keeps_numeric_token_metrics() {
+        use serde_json::json;
+        let redactor = Redactor::new();
+        redactor.taint_and_scrub_auth_json(&json!({ "token": "some-secret-value" }));
+        let usage = json!({
+            "prompt_tokens": 1200,
+            "completion_tokens": 34,
+            "reasoning_tokens": 5,
+            "note_token": "not a tainted value"
+        });
+        assert_eq!(redactor.scrub_json(&usage), usage);
+        assert_eq!(redactor.ephemeral_guard().scrub_json(&usage), usage);
+    }
+
+    #[test]
+    fn taint_extract_strips_bearer_and_basic_prefixes() {
+        let redactor = Redactor::new();
+        let mut guard = redactor.ephemeral_guard();
+        assert!(guard.taint_extract("opaque_hdr", "Bearer bare_bearer_secret_99", true));
+        assert!(guard.taint_extract("auth_token", "Basic bare_basic_secret_88", false));
+        assert_eq!(
+            guard.scrub_str("tok=bare_bearer_secret_99 basic=bare_basic_secret_88"),
+            "tok=[REDACTED] basic=[REDACTED]"
         );
     }
 }

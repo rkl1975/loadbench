@@ -33,13 +33,14 @@ use crate::config::{
 use crate::engine::lifecycle::{
     AuthRefresher, CompiledExtractor, CompiledStep, CompiledStepKind, LifecycleError, SharedVars,
     ShutdownSignal, TeardownReport, evaluate_compiled_checks, execute_compiled_step,
-    extract_from_json_partial, join_target_and_path, new_shared_vars, run_setup, run_teardown,
-    start_auth_refresh,
+    extract_from_response_partial, header_map_to_pairs, join_target_and_path, new_shared_vars,
+    run_setup, run_teardown, start_auth_refresh,
 };
 #[cfg(feature = "protocols")]
 use crate::engine::lifecycle::{
-    WsFramePayload, evaluate_compiled_checks_with_protocol, evaluate_compiled_grpc_checks,
-    evaluate_compiled_sse_checks,
+    WsFramePayload, evaluate_compiled_grpc_checks, evaluate_compiled_grpc_stream_checks,
+    evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
+    evaluate_compiled_ws_subscription_checks,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
 use crate::engine::retry::{
@@ -53,17 +54,18 @@ use crate::metrics::histogram::{
 use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 #[cfg(feature = "protocols")]
 use crate::protocols::{
-    DynamicGrpcClient, SseConfig, SseStreamSummary, WsConnection, grpc_code_to_status_class,
-    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files, resolve_method_in_pool,
-    run_sse_stream,
+    DynamicGrpcClient, GraphQlWsOutcome, GraphQlWsRequest, GrpcJsonCallOutcome, GrpcStreamOptions,
+    GrpcStreamOutcome, SseConfig, SseStreamSummary, WsConnection, grpc_code_to_status_class,
+    load_descriptor_pool_from_bytes, load_descriptor_pool_from_proto_files,
+    read_descriptor_set_file, resolve_method_in_pool, run_graphql_subscription, run_sse_stream,
 };
 #[cfg(feature = "http3")]
 use crate::protocols::{H3Client, H3Config};
 #[cfg(any(feature = "protocols", feature = "http3"))]
-use crate::protocols::{ProtocolConnector, ProtocolError, ssrf_policy_from_effective};
+use crate::protocols::{ProtocolConnector, ProtocolError};
 use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
-    is_sensitive_field_name, is_sensitive_header_name,
+    is_sensitive_field_name, is_sensitive_header_name, ssrf_policy_from_effective,
 };
 #[cfg(feature = "scripting")]
 use crate::scripting::{
@@ -681,39 +683,51 @@ struct CachedGrpcClient {
 #[cfg(feature = "protocols")]
 #[derive(Default)]
 struct GrpcClientPool {
-    clients: RwLock<HashMap<usize, Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>>>>,
+    clients: RwLock<HashMap<(usize, http::Uri), GrpcClientSlot>>,
 }
 
 #[cfg(feature = "protocols")]
+type GrpcClientSlot = Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>>;
+
+#[cfg(feature = "protocols")]
 impl GrpcClientPool {
-    fn slot(&self, vu_id: usize) -> Arc<tokio::sync::Mutex<Option<CachedGrpcClient>>> {
+    /// Channel slot for one `(slot_id, target_uri)` pair; channels never cross targets.
+    fn slot(&self, slot_id: usize, target: &http::Uri) -> GrpcClientSlot {
+        let key = (slot_id, target.clone());
         if let Some(existing) = self
             .clients
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&vu_id)
+            .get(&key)
         {
             return Arc::clone(existing);
         }
         let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
         Arc::clone(
             guard
-                .entry(vu_id)
+                .entry(key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
     }
 
-    async fn invalidate(&self, vu_id: usize) {
-        let slot = self.slot(vu_id);
+    async fn invalidate(&self, slot_id: usize, target: &http::Uri) {
+        let slot = self.slot(slot_id, target);
         let mut guard = slot.lock().await;
         *guard = None;
     }
 }
 
+/// One gRPC base URL dialed by the scenario, with its own descriptors when reflection is used.
+#[cfg(feature = "protocols")]
+struct GrpcTarget {
+    uri: http::Uri,
+    descriptor_pool: tokio::sync::OnceCell<prost_reflect::DescriptorPool>,
+}
+
 #[cfg(feature = "protocols")]
 struct GrpcRuntimeState {
-    target_uri: http::Uri,
-    descriptor_pool: tokio::sync::OnceCell<prost_reflect::DescriptorPool>,
+    /// Keyed by the step's base URL (`CompiledStep::target_base`).
+    targets: BTreeMap<String, GrpcTarget>,
     reflection_enabled: bool,
     max_connections: Option<usize>,
     clients: GrpcClientPool,
@@ -739,24 +753,29 @@ struct CachedWsConnection {
 #[cfg(feature = "protocols")]
 #[derive(Default)]
 struct WsClientPool {
-    slots: RwLock<HashMap<usize, Arc<tokio::sync::Mutex<Option<CachedWsConnection>>>>>,
+    slots: RwLock<HashMap<(usize, String), WsClientSlot>>,
 }
 
 #[cfg(feature = "protocols")]
+type WsClientSlot = Arc<tokio::sync::Mutex<Option<CachedWsConnection>>>;
+
+#[cfg(feature = "protocols")]
 impl WsClientPool {
-    fn slot(&self, slot_id: usize) -> Arc<tokio::sync::Mutex<Option<CachedWsConnection>>> {
+    /// Connection slot for one `(slot_id, target)` pair; sockets never cross targets.
+    fn slot(&self, slot_id: usize, target: &str) -> WsClientSlot {
+        let key = (slot_id, target.to_string());
         if let Some(existing) = self
             .slots
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&slot_id)
+            .get(&key)
         {
             return Arc::clone(existing);
         }
         let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
         Arc::clone(
             guard
-                .entry(slot_id)
+                .entry(key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
     }
@@ -803,8 +822,14 @@ struct RunnerRuntime {
     teardown_pool: Arc<TransportPool>,
     #[cfg(feature = "protocols")]
     protocol_connector: Arc<ProtocolConnector>,
+    /// Dedicated connectors (and TLS session stores) for `kind: mixed` gRPC/WS/SSE/HTTP3 base URLs.
+    #[cfg(any(feature = "protocols", feature = "http3"))]
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+    target_connectors: HashMap<String, Arc<ProtocolConnector>>,
     #[cfg(feature = "http3")]
     h3: Option<Arc<H3Client>>,
+    #[cfg(feature = "http3")]
+    h3_targets: HashMap<String, Arc<H3Client>>,
     #[cfg(feature = "protocols")]
     grpc: Option<GrpcRuntimeState>,
     #[cfg(feature = "protocols")]
@@ -813,7 +838,11 @@ struct RunnerRuntime {
     redactor: Redactor,
     shared_vars: SharedVars,
     cookies: CookieJarPool,
+    /// Feeders advanced once per iteration.
     feeders: Vec<(String, Arc<Feeder>)>,
+    /// Feeders drawn message-by-message by streaming gRPC steps.
+    #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+    stream_feeders: HashMap<String, Arc<Feeder>>,
     limiter: ArcSwap<MaxRpsLimiter>,
     policy_throttled_total: AtomicU64,
     abort_on: Option<AbortOnTracker>,
@@ -847,6 +876,27 @@ struct RunnerRuntime {
     has_hooks: bool,
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
+}
+
+#[cfg(feature = "protocols")]
+impl RunnerRuntime {
+    /// Connector for a step. Mixed specs use one per base URL because `rustls` caches sessions by
+    /// server name only, which would otherwise resume sessions across ports of the same host.
+    fn connector_for(&self, step: &CompiledStep) -> &Arc<ProtocolConnector> {
+        self.target_connectors
+            .get(step.target_base(&self.target_base))
+            .unwrap_or(&self.protocol_connector)
+    }
+}
+
+#[cfg(feature = "http3")]
+impl RunnerRuntime {
+    /// HTTP/3 client for a step. Mixed specs use one per base URL to isolate `rustls` session caches.
+    fn h3_client_for(&self, step: &CompiledStep) -> Option<&Arc<H3Client>> {
+        self.h3_targets
+            .get(step.target_base(&self.target_base))
+            .or(self.h3.as_ref())
+    }
 }
 
 /// End-to-end scenario runner coordinating `setup`, `auth`, `phases`, `teardown`, and metrics.
@@ -899,10 +949,13 @@ impl ScenarioRunner {
             return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
         }
 
+        let feeder_ssrf = ssrf_policy
+            .clone()
+            .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy));
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
             let opts = crate::feeders::FeederOptions {
-                ssrf_policy: ssrf_policy.clone(),
+                ssrf_policy: Some(feeder_ssrf.clone()),
                 ..crate::feeders::FeederOptions::default()
             };
             let feeder = Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?;
@@ -990,6 +1043,18 @@ impl ScenarioRunner {
             crate::config::validate_hooks(hooks, "/hooks")?;
         }
 
+        let runtime_ssrf_policy = Some(
+            ssrf_policy
+                .clone()
+                .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy)),
+        );
+
+        // Fail before dialing anything when a target or full-URL step path is outside policy;
+        // every dial is still re-checked after DNS by the transport pool and `ProtocolConnector`.
+        if let Some(policy) = &runtime_ssrf_policy {
+            crate::config::validate_step_targets(&spec, policy)?;
+        }
+
         register_spec_sensitive_headers(&spec, &redactor);
 
         #[cfg(feature = "scripting")]
@@ -1015,7 +1080,11 @@ impl ScenarioRunner {
                 if let Some(hooks) = &st.hooks {
                     crate::config::validate_hooks(hooks, &format!("{path}/hooks"))?;
                 }
-                let compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
+                let mut compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
+                if spec.kind == crate::config::SpecKind::Mixed {
+                    compiled.target =
+                        Some(st.effective_target(spec.kind, compiled.protocol, &spec.target));
+                }
                 let think_time = st
                     .think_time
                     .as_deref()
@@ -1059,48 +1128,103 @@ impl ScenarioRunner {
         let selector = WeightedSelector::from_scenarios(&compiled_scenarios)?;
 
         #[cfg(any(feature = "protocols", feature = "http3"))]
-        let protocol_connector = {
-            let effective_ssrf = ssrf_policy_from_effective(&effective_policy);
-            let connector_ssrf = ssrf_policy.clone().unwrap_or(effective_ssrf);
-            Arc::new(ProtocolConnector::with_ssrf_policy(
-                Arc::clone(&dns),
-                connector_ssrf,
-                transport_config.timeouts,
-                &transport_config.tls,
-            )?)
+        let new_connector = {
+            let connector_ssrf = runtime_ssrf_policy
+                .clone()
+                .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy));
+            let dns = Arc::clone(&dns);
+            let timeouts = transport_config.timeouts;
+            let tls = transport_config.tls.clone();
+            move || {
+                ProtocolConnector::with_ssrf_policy(
+                    Arc::clone(&dns),
+                    connector_ssrf.clone(),
+                    timeouts,
+                    &tls,
+                )
+                .map(Arc::new)
+            }
+        };
+        #[cfg(any(feature = "protocols", feature = "http3"))]
+        let protocol_connector = new_connector()?;
+        #[cfg(any(feature = "protocols", feature = "http3"))]
+        let target_connectors = {
+            let mut connectors = HashMap::new();
+            if spec.kind == SpecKind::Mixed {
+                for step in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                    let compiled = &step.compiled;
+                    if matches!(
+                        compiled.protocol,
+                        SpecKind::Grpc | SpecKind::Ws | SpecKind::Sse | SpecKind::Http3
+                    ) {
+                        let key = compiled.target_base(&spec.target);
+                        if !connectors.contains_key(key) {
+                            connectors.insert(key.to_string(), new_connector()?);
+                        }
+                    }
+                }
+            }
+            connectors
         };
 
         #[cfg(feature = "http3")]
-        let h3 = if spec.kind == SpecKind::Http3 {
-            Some(Arc::new(H3Client::new(Arc::clone(&protocol_connector))?))
-        } else {
-            None
+        let (h3, h3_targets) = {
+            let has_h3 = compiled_scenarios
+                .iter()
+                .flat_map(|sc| &sc.steps)
+                .any(|st| st.compiled.protocol == SpecKind::Http3);
+            if !has_h3 {
+                (None, HashMap::new())
+            } else if spec.kind == SpecKind::Mixed {
+                let mut map = HashMap::new();
+                for step in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                    if step.compiled.protocol == SpecKind::Http3 {
+                        let key = step.compiled.target_base(&spec.target);
+                        if !map.contains_key(key) {
+                            let conn = target_connectors.get(key).unwrap_or(&protocol_connector);
+                            map.insert(key.to_string(), Arc::new(H3Client::new(Arc::clone(conn))?));
+                        }
+                    }
+                }
+                (None, map)
+            } else {
+                (
+                    Some(Arc::new(H3Client::new(Arc::clone(&protocol_connector))?)),
+                    HashMap::new(),
+                )
+            }
         };
         #[cfg(all(feature = "http3", not(feature = "protocols")))]
         let _ = &protocol_connector;
 
+        // `--connections` is a per-worker total: pools are keyed by target, so split it evenly
+        // across the distinct gRPC/WS targets (at least one connection each).
         #[cfg(feature = "protocols")]
-        let grpc = if spec.kind == SpecKind::Grpc {
+        let per_target_cap = {
+            let mut pooled_targets: Vec<&str> = compiled_scenarios
+                .iter()
+                .flat_map(|sc| &sc.steps)
+                .filter(|st| matches!(st.compiled.protocol, SpecKind::Grpc | SpecKind::Ws))
+                .map(|st| st.compiled.target_base(&spec.target))
+                .collect();
+            pooled_targets.sort_unstable();
+            pooled_targets.dedup();
+            let targets = pooled_targets.len().max(1);
+            move |cap: usize| if cap == 0 { 0 } else { (cap / targets).max(1) }
+        };
+
+        #[cfg(feature = "protocols")]
+        let grpc = if crate::config::spec_requires_grpc(&spec) {
             let Some(grpc_cfg) = &spec.grpc else {
                 return Err(RunnerError::Config(ConfigError::SemanticValidation {
                     instance_path: "/grpc".to_string(),
-                    message: "kind 'grpc' requires top-level 'grpc' configuration".to_string(),
+                    message: "gRPC steps require top-level 'grpc' configuration".to_string(),
                 }));
             };
-            let target_uri: http::Uri = spec.target.parse().map_err(|e| {
-                RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: "/target".to_string(),
-                    message: format!(
-                        "invalid gRPC target URI '{}': {e}",
-                        redactor.scrub_url(&spec.target)
-                    ),
-                })
-            })?;
-
             let local_pool = if let Some(preloaded) = options.grpc_descriptor_pool.take() {
                 Some(preloaded)
             } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
-                let bytes = std::fs::read(desc_path).map_err(|e| {
+                let bytes = read_descriptor_set_file(desc_path).map_err(|e| {
                     RunnerError::Config(ConfigError::SemanticValidation {
                         instance_path: "/grpc/descriptor_set".to_string(),
                         message: format!("failed to read descriptor_set '{desc_path}': {e}"),
@@ -1116,30 +1240,53 @@ impl ScenarioRunner {
                 None
             };
 
-            let descriptor_pool = if let Some(pool) = local_pool {
-                for sc in &compiled_scenarios {
-                    for st in &sc.steps {
-                        if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
-                            resolve_method_in_pool(&pool, method)?;
-                        }
+            if let Some(pool) = &local_pool {
+                for st in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                    if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
+                        resolve_method_in_pool(pool, method)?;
                     }
                 }
-                tokio::sync::OnceCell::new_with(Some(pool))
-            } else {
-                if !grpc_cfg.reflection {
-                    return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                        instance_path: "/grpc".to_string(),
-                        message: "grpc configuration must specify 'proto_files', 'descriptor_set', or 'reflection: true'".to_string(),
-                    }));
+            } else if !grpc_cfg.reflection {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: "/grpc".to_string(),
+                    message: "grpc configuration must specify 'proto_files', 'descriptor_set', or 'reflection: true'".to_string(),
+                }));
+            }
+
+            let mut targets = BTreeMap::new();
+            for st in compiled_scenarios.iter().flat_map(|sc| &sc.steps) {
+                if st.compiled.protocol != SpecKind::Grpc {
+                    continue;
                 }
-                tokio::sync::OnceCell::new()
-            };
+                let base = st.compiled.target_base(&spec.target);
+                if targets.contains_key(base) {
+                    continue;
+                }
+                let uri: http::Uri = base.parse().map_err(|e| {
+                    RunnerError::Config(ConfigError::SemanticValidation {
+                        instance_path: "/target".to_string(),
+                        message: format!(
+                            "invalid gRPC target URI '{}': {e}",
+                            redactor.scrub_url(base)
+                        ),
+                    })
+                })?;
+                targets.insert(
+                    base.to_string(),
+                    GrpcTarget {
+                        uri,
+                        descriptor_pool: match &local_pool {
+                            Some(pool) => tokio::sync::OnceCell::new_with(Some(pool.clone())),
+                            None => tokio::sync::OnceCell::new(),
+                        },
+                    },
+                );
+            }
 
             Some(GrpcRuntimeState {
-                target_uri,
-                descriptor_pool,
+                targets,
                 reflection_enabled: grpc_cfg.reflection,
-                max_connections: options.max_grpc_connections,
+                max_connections: options.max_grpc_connections.map(per_target_cap),
                 clients: GrpcClientPool::default(),
             })
         } else {
@@ -1147,9 +1294,9 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "protocols")]
-        let ws = if spec.kind == SpecKind::Ws && options.max_ws_connections.is_some() {
+        let ws = if crate::config::spec_requires_ws(&spec) && options.max_ws_connections.is_some() {
             Some(WsRuntimeState {
-                max_connections: options.max_ws_connections,
+                max_connections: options.max_ws_connections.map(per_target_cap),
                 clients: WsClientPool::default(),
             })
         } else {
@@ -1176,7 +1323,7 @@ impl ScenarioRunner {
         let mut pool =
             TransportPool::new(transport_config.clone(), dns.clone(), workload_shutdown)?;
         let mut teardown_pool = TransportPool::new(transport_config, dns, teardown_shutdown)?;
-        if let Some(policy) = ssrf_policy.clone() {
+        if let Some(policy) = runtime_ssrf_policy.clone() {
             pool = pool.with_ssrf_policy(policy.clone());
             teardown_pool = teardown_pool.with_ssrf_policy(policy);
         }
@@ -1212,6 +1359,15 @@ impl ScenarioRunner {
             .shared_vars
             .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
 
+        let (stream_feeders, feeders): (Vec<_>, Vec<_>) =
+            feeders.into_iter().partition(|(name, _)| {
+                spec.scenarios
+                    .iter()
+                    .flat_map(|sc| &sc.steps)
+                    .any(|st| st.grpc.as_ref().and_then(|g| g.stream_feeder.as_ref()) == Some(name))
+            });
+        let stream_feeders: HashMap<String, Arc<Feeder>> = stream_feeders.into_iter().collect();
+
         let runtime = Arc::new(RunnerRuntime {
             target_base: spec.target.clone(),
             scenarios: compiled_scenarios,
@@ -1221,17 +1377,22 @@ impl ScenarioRunner {
             teardown_pool: Arc::new(teardown_pool),
             #[cfg(feature = "protocols")]
             protocol_connector,
+            #[cfg(any(feature = "protocols", feature = "http3"))]
+            target_connectors,
             #[cfg(feature = "http3")]
             h3,
+            #[cfg(feature = "http3")]
+            h3_targets,
             #[cfg(feature = "protocols")]
             grpc,
             #[cfg(feature = "protocols")]
             ws,
-            ssrf_policy,
+            ssrf_policy: runtime_ssrf_policy,
             redactor,
             shared_vars,
             cookies: CookieJarPool::default(),
             feeders,
+            stream_feeders,
             limiter: ArcSwap::from_pointee(effective_policy.limiter()),
             policy_throttled_total: AtomicU64::new(0),
             abort_on,
@@ -1548,42 +1709,55 @@ impl ScenarioRunner {
             for st in &sc.steps {
                 match &st.compiled.kind {
                     CompiledStepKind::Http { raw_path, .. } => {
-                        if let Ok((_, url)) =
-                            st.compiled.render_request(&self.runtime.target_base, &ctx)
-                        {
+                        if let Ok((_, url)) = st.compiled.render_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
                             rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
                             rendered_preview_urls.push(taint_guard.scrub_url(
-                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                                &join_target_and_path(
+                                    st.compiled.target_base(&self.runtime.target_base),
+                                    raw_path,
+                                ),
                             ));
                         }
                     }
                     CompiledStepKind::Grpc { method, .. } => {
-                        let _ = st.compiled.render_grpc_request(&ctx);
-                        let preview = join_target_and_path(&self.runtime.target_base, method);
+                        let _ = st.compiled.render_grpc_request(&ctx, &[]);
+                        let preview = join_target_and_path(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            method,
+                        );
                         rendered_preview_urls.push(taint_guard.scrub_url(&preview));
                     }
                     CompiledStepKind::Ws { raw_path, .. } => {
-                        if let Ok((_, _, _, url)) = st
-                            .compiled
-                            .render_ws_request(&self.runtime.target_base, &ctx)
-                        {
+                        if let Ok((_, _, _, url)) = st.compiled.render_ws_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
                             rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
                             rendered_preview_urls.push(taint_guard.scrub_url(
-                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                                &join_target_and_path(
+                                    st.compiled.target_base(&self.runtime.target_base),
+                                    raw_path,
+                                ),
                             ));
                         }
                     }
                     CompiledStepKind::Sse { raw_path, .. } => {
-                        if let Ok((_, _, _, _, url)) = st
-                            .compiled
-                            .render_sse_request(&self.runtime.target_base, &ctx)
-                        {
+                        if let Ok((_, _, _, _, url)) = st.compiled.render_sse_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
                             rendered_preview_urls.push(taint_guard.scrub_url(&url));
                         } else {
                             rendered_preview_urls.push(taint_guard.scrub_url(
-                                &join_target_and_path(&self.runtime.target_base, raw_path),
+                                &join_target_and_path(
+                                    st.compiled.target_base(&self.runtime.target_base),
+                                    raw_path,
+                                ),
                             ));
                         }
                     }
@@ -1632,7 +1806,7 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "protocols")]
-        if self.spec.kind == SpecKind::Grpc
+        if crate::config::spec_requires_grpc(&self.spec)
             && self.runtime.max_grpc_connections != Some(0)
             && let Err(err) = ensure_grpc_pool(&self.runtime).await
         {
@@ -1644,7 +1818,14 @@ impl ScenarioRunner {
 
         let mut trace_steps = Vec::new();
         let mut all_ok = true;
-        if let Some(sc) = self.runtime.scenarios.first() {
+        // Prefer the first active (weight > 0) scenario so `weight: 0` mutation scenarios are skipped.
+        if let Some(sc) = self
+            .runtime
+            .scenarios
+            .iter()
+            .find(|sc| sc.weight > 0)
+            .or_else(|| self.runtime.scenarios.first())
+        {
             let mut taint_guard = self.runtime.redactor.ephemeral_guard();
             let mut ctx = (**self.runtime.shared_vars.load()).clone();
             for (name, feeder) in &self.runtime.feeders {
@@ -1666,26 +1847,30 @@ impl ScenarioRunner {
                 match &st.compiled.kind {
                     CompiledStepKind::Http { .. } => {
                         #[allow(unused_mut)]
-                        let (mut req, mut url) =
-                            match st.compiled.render_request(&self.runtime.target_base, &ctx) {
-                                Ok(r) => r,
-                                Err(err) => {
-                                    all_ok = false;
-                                    trace_steps.push(SmokeStepTrace {
-                                        scenario: sc.name.clone(),
-                                        step: taint_guard.scrub_url(&st.compiled.label),
-                                        method: st.compiled.method_str().to_string(),
-                                        url: taint_guard.scrub_url(&self.runtime.target_base),
-                                        status: None,
-                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                        request_headers: Vec::new(),
-                                        response_headers: Vec::new(),
-                                        response_body_snippet: None,
-                                        error: Some(taint_guard.scrub_str(&err.to_string())),
-                                    });
-                                    break;
-                                }
-                            };
+                        let (mut req, mut url) = match st.compiled.render_request(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &ctx,
+                        ) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: st.compiled.method_str().to_string(),
+                                    url: taint_guard.scrub_url(
+                                        st.compiled.target_base(&self.runtime.target_base),
+                                    ),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&err.to_string())),
+                                });
+                                break;
+                            }
+                        };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req.headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
@@ -1725,7 +1910,7 @@ impl ScenarioRunner {
                                             })?;
                                         if mutated.path != orig_path {
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &mutated.path,
                                             );
                                             req.uri = url.parse::<Uri>().map_err(|e| {
@@ -1809,7 +1994,9 @@ impl ScenarioRunner {
                         }
 
                         #[cfg(feature = "http3")]
-                        if let Some(h3_client) = &self.runtime.h3 {
+                        if st.compiled.protocol == SpecKind::Http3
+                            && let Some(h3_client) = self.runtime.h3_client_for(&st.compiled)
+                        {
                             let h3_cfg = H3Config {
                                 uri: req.uri,
                                 method: req.method,
@@ -1841,6 +2028,15 @@ impl ScenarioRunner {
                                     let mut after_skip = false;
                                     #[cfg(feature = "scripting")]
                                     if let Some(hook) = &st.after_response {
+                                        // Hooks can abort before extraction runs; taint secret extracts first.
+                                        taint_secret_extracts(
+                                            &mut taint_guard,
+                                            &st.compiled.extracts,
+                                            &resp_hdrs,
+                                            serde_json::from_slice::<Value>(&resp.body)
+                                                .ok()
+                                                .as_ref(),
+                                        );
                                         let hook_resp = HookResponse {
                                             status,
                                             headers: pairs_to_btree(&resp_hdrs),
@@ -1923,6 +2119,7 @@ impl ScenarioRunner {
                                             &st.compiled.label,
                                             &st.compiled.extracts,
                                             json_body.as_ref(),
+                                            &resp_hdrs,
                                         );
                                         if let Err(chk_err) = evaluate_compiled_checks(
                                             &st.compiled.checks,
@@ -2033,6 +2230,13 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
+                                    );
                                     let hook_resp = HookResponse {
                                         status,
                                         headers: pairs_to_btree(&resp_hdrs),
@@ -2109,6 +2313,7 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         json_body.as_ref(),
+                                        &resp_hdrs,
                                     );
                                     if let Err(chk_err) = evaluate_compiled_checks(
                                         &st.compiled.checks,
@@ -2184,10 +2389,45 @@ impl ScenarioRunner {
                         #[allow(unused_mut)]
                         let mut rpc_method = method.clone();
                         #[allow(unused_mut)]
-                        let mut url = join_target_and_path(&self.runtime.target_base, &rpc_method);
+                        let mut url = join_target_and_path(
+                            st.compiled.target_base(&self.runtime.target_base),
+                            &rpc_method,
+                        );
+                        let rows = match next_stream_rows(
+                            &self.runtime,
+                            &st.compiled,
+                            0,
+                            &mut taint_guard,
+                        )
+                        .await
+                        {
+                            StreamRows::Rows(rows) => rows,
+                            stop_or_error => {
+                                // Smoke must not report success for a step it never ran.
+                                let message = match stop_or_error {
+                                    StreamRows::Error(message) => message,
+                                    _ => "stream_feeder is exhausted (on_exhausted: stop)"
+                                        .to_string(),
+                                };
+                                all_ok = false;
+                                trace_steps.push(SmokeStepTrace {
+                                    scenario: sc.name.clone(),
+                                    step: taint_guard.scrub_url(&st.compiled.label),
+                                    method: "GRPC".to_string(),
+                                    url: taint_guard.scrub_url(&url),
+                                    status: None,
+                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    response_body_snippet: None,
+                                    error: Some(taint_guard.scrub_str(&message)),
+                                });
+                                break;
+                            }
+                        };
                         #[allow(unused_mut)]
                         let (mut req_headers, mut req_json) =
-                            match st.compiled.render_grpc_request(&ctx) {
+                            match st.compiled.render_grpc_request(&ctx, &rows) {
                                 Ok(r) => r,
                                 Err(err) => {
                                     all_ok = false;
@@ -2236,7 +2476,7 @@ impl ScenarioRunner {
                                         if mutated.path != orig_path {
                                             rpc_method = mutated.path;
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &rpc_method,
                                             );
                                         }
@@ -2323,6 +2563,7 @@ impl ScenarioRunner {
 
                         let client = match get_or_connect_grpc_client(
                             &self.runtime,
+                            &st.compiled,
                             0,
                             *calls_per_connection,
                         )
@@ -2347,11 +2588,20 @@ impl ScenarioRunner {
                             }
                         };
 
-                        match client
-                            .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
-                            .await
+                        match execute_grpc_call(
+                            &client,
+                            &st.compiled,
+                            &rpc_method,
+                            &req_json,
+                            &req_headers,
+                            true,
+                        )
+                        .await
                         {
-                            Ok(outcome) => {
+                            Ok(GrpcCallResult {
+                                call: outcome,
+                                stream,
+                            }) => {
                                 let status_u16 = u16::try_from(outcome.status_code).ok();
                                 let resp_hdrs = header_map_to_pairs(&outcome.metadata);
                                 let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
@@ -2376,6 +2626,13 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        outcome.response_json.as_ref(),
+                                    );
                                     let resp_body_str = outcome
                                         .response_json
                                         .as_ref()
@@ -2455,11 +2712,12 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         outcome.response_json.as_ref(),
+                                        &resp_hdrs,
                                     );
-                                    if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                                    if let Err(chk_err) = evaluate_grpc_result_checks(
                                         &st.compiled.checks,
-                                        outcome.status_code,
-                                        outcome.response_json.as_ref(),
+                                        &outcome,
+                                        stream.as_ref(),
                                     ) {
                                         all_ok = false;
                                         step_err =
@@ -2505,9 +2763,7 @@ impl ScenarioRunner {
                                 }
                             }
                             Err(err) => {
-                                if let Some(grpc_state) = self.runtime.grpc.as_ref() {
-                                    grpc_state.clients.invalidate(0).await;
-                                }
+                                invalidate_grpc_client(&self.runtime, &st.compiled, 0).await;
                                 all_ok = false;
                                 trace_steps.push(SmokeStepTrace {
                                     scenario: sc.name.clone(),
@@ -2533,28 +2789,31 @@ impl ScenarioRunner {
                         ..
                     } => {
                         #[allow(unused_mut)]
-                        let (mut uri, mut req_headers, mut payload, mut url) = match st
-                            .compiled
-                            .render_ws_request(&self.runtime.target_base, &ctx)
-                        {
-                            Ok(r) => r,
-                            Err(err) => {
-                                all_ok = false;
-                                trace_steps.push(SmokeStepTrace {
-                                    scenario: sc.name.clone(),
-                                    step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: "WS".to_string(),
-                                    url: taint_guard.scrub_url(&self.runtime.target_base),
-                                    status: None,
-                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                    request_headers: Vec::new(),
-                                    response_headers: Vec::new(),
-                                    response_body_snippet: None,
-                                    error: Some(taint_guard.scrub_str(&err.to_string())),
-                                });
-                                break;
-                            }
-                        };
+                        let (mut uri, mut req_headers, mut payload, mut url) =
+                            match st.compiled.render_ws_request(
+                                st.compiled.target_base(&self.runtime.target_base),
+                                &ctx,
+                            ) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: "WS".to_string(),
+                                        url: taint_guard.scrub_url(
+                                            st.compiled.target_base(&self.runtime.target_base),
+                                        ),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: Vec::new(),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err.to_string())),
+                                    });
+                                    break;
+                                }
+                            };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
@@ -2564,12 +2823,7 @@ impl ScenarioRunner {
                             let orig_path = uri
                                 .path_and_query()
                                 .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
-                            let orig_body = match &payload {
-                                WsFramePayload::Text(t) => t.clone(),
-                                WsFramePayload::Binary(b) => {
-                                    String::from_utf8_lossy(b).into_owned()
-                                }
-                            };
+                            let orig_body = ws_payload_text(&payload);
                             let hook_req = HookRequest {
                                 method: "WS".to_string(),
                                 path: orig_path.clone(),
@@ -2590,7 +2844,7 @@ impl ScenarioRunner {
                                     let apply_res: Result<(), LifecycleError> = (|| {
                                         if mutated.path != orig_path {
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &mutated.path,
                                             );
                                             uri = url.parse::<Uri>().map_err(|e| {
@@ -2602,16 +2856,7 @@ impl ScenarioRunner {
                                         }
                                         req_headers = btree_to_header_map(&mutated.headers)?;
                                         if mutated.body != orig_body {
-                                            payload = match payload {
-                                                WsFramePayload::Text(_) => {
-                                                    WsFramePayload::Text(mutated.body)
-                                                }
-                                                WsFramePayload::Binary(_) => {
-                                                    WsFramePayload::Binary(Bytes::from(
-                                                        mutated.body,
-                                                    ))
-                                                }
-                                            };
+                                            payload = replace_ws_payload(&payload, mutated.body)?;
                                         }
                                         Ok(())
                                     })(
@@ -2680,9 +2925,15 @@ impl ScenarioRunner {
 
                         let sig_rx = self.runtime.shutdown_signal.subscribe();
 
+                        if let WsFramePayload::GraphQl(sub) = &payload
+                            && let Some(init) = &sub.init
+                        {
+                            taint_guard.taint_and_scrub_auth_json(init);
+                        }
                         match execute_ws_step(
-                            &self.runtime.protocol_connector,
+                            self.runtime.connector_for(&st.compiled),
                             None,
+                            st.compiled.target_base(&self.runtime.target_base),
                             &uri,
                             &req_headers,
                             &payload,
@@ -2719,6 +2970,17 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        ws_out
+                                            .last_frame_text
+                                            .as_deref()
+                                            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                                            .as_ref(),
+                                    );
                                     let resp_body = ws_out
                                         .last_frame_text
                                         .clone()
@@ -2809,16 +3071,30 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         json_body.as_ref(),
+                                        &resp_hdrs,
                                     );
-                                    if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
-                                        &st.compiled.checks,
-                                        None,
-                                        None,
-                                        json_body.as_ref(),
-                                    ) {
+                                    let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
+                                        evaluate_compiled_ws_subscription_checks(
+                                            &st.compiled.checks,
+                                            gql.events_total,
+                                            gql.errored,
+                                            gql.error_payload.as_ref(),
+                                            json_body.as_ref(),
+                                        )
+                                    } else {
+                                        evaluate_compiled_ws_checks(
+                                            &st.compiled.checks,
+                                            None,
+                                            json_body.as_ref(),
+                                        )
+                                    };
+                                    if let Err(chk_err) = gql_check_res {
                                         all_ok = false;
                                         step_err =
                                             Some(taint_guard.scrub_str(&chk_err.to_string()));
+                                    } else if let Some(msg) = subscription_error(&ws_out) {
+                                        all_ok = false;
+                                        step_err = Some(taint_guard.scrub_str(&msg));
                                     }
                                     if let Some(ext_err) = extract_err {
                                         all_ok = false;
@@ -2896,31 +3172,35 @@ impl ScenarioRunner {
                     CompiledStepKind::Sse {
                         max_events,
                         collect_events,
+                        graphql,
                         ..
                     } => {
                         #[allow(unused_mut)]
-                        let (mut method, mut uri, mut req_headers, mut req_body, mut url) = match st
-                            .compiled
-                            .render_sse_request(&self.runtime.target_base, &ctx)
-                        {
-                            Ok(r) => r,
-                            Err(err) => {
-                                all_ok = false;
-                                trace_steps.push(SmokeStepTrace {
-                                    scenario: sc.name.clone(),
-                                    step: taint_guard.scrub_url(&st.compiled.label),
-                                    method: st.compiled.method_str().to_string(),
-                                    url: taint_guard.scrub_url(&self.runtime.target_base),
-                                    status: None,
-                                    duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                                    request_headers: Vec::new(),
-                                    response_headers: Vec::new(),
-                                    response_body_snippet: None,
-                                    error: Some(taint_guard.scrub_str(&err.to_string())),
-                                });
-                                break;
-                            }
-                        };
+                        let (mut method, mut uri, mut req_headers, mut req_body, mut url) =
+                            match st.compiled.render_sse_request(
+                                st.compiled.target_base(&self.runtime.target_base),
+                                &ctx,
+                            ) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    all_ok = false;
+                                    trace_steps.push(SmokeStepTrace {
+                                        scenario: sc.name.clone(),
+                                        step: taint_guard.scrub_url(&st.compiled.label),
+                                        method: st.compiled.method_str().to_string(),
+                                        url: taint_guard.scrub_url(
+                                            st.compiled.target_base(&self.runtime.target_base),
+                                        ),
+                                        status: None,
+                                        duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                                        request_headers: Vec::new(),
+                                        response_headers: Vec::new(),
+                                        response_body_snippet: None,
+                                        error: Some(taint_guard.scrub_str(&err.to_string())),
+                                    });
+                                    break;
+                                }
+                            };
                         #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
@@ -2959,7 +3239,7 @@ impl ScenarioRunner {
                                             })?;
                                         if mutated.path != orig_path {
                                             url = join_target_and_path(
-                                                &self.runtime.target_base,
+                                                st.compiled.target_base(&self.runtime.target_base),
                                                 &mutated.path,
                                             );
                                             uri = url.parse::<Uri>().map_err(|e| {
@@ -3050,6 +3330,7 @@ impl ScenarioRunner {
                             body: req_body,
                             max_events: *max_events,
                             collect_events: *collect_events,
+                            graphql: *graphql,
                             scenario: sc.name.clone(),
                             step: st.compiled.label.clone(),
                         };
@@ -3057,7 +3338,7 @@ impl ScenarioRunner {
                         let sse_res = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(&self.runtime.protocol_connector, &sse_cfg, 0) => {
+                            res = run_sse_stream(self.runtime.connector_for(&st.compiled), &sse_cfg, 0) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -3101,6 +3382,13 @@ impl ScenarioRunner {
                                 let mut after_skip = false;
                                 #[cfg(feature = "scripting")]
                                 if let Some(hook) = &st.after_response {
+                                    // Hooks can abort before extraction runs; taint secret extracts first.
+                                    taint_secret_extracts(
+                                        &mut taint_guard,
+                                        &st.compiled.extracts,
+                                        &resp_hdrs,
+                                        json_body.as_ref(),
+                                    );
                                     let resp_body_str = json_body
                                         .as_ref()
                                         .and_then(|v| serde_json::to_string(v).ok())
@@ -3187,6 +3475,7 @@ impl ScenarioRunner {
                                         &st.compiled.label,
                                         &st.compiled.extracts,
                                         json_body.as_ref(),
+                                        &resp_hdrs,
                                     );
                                     if let Err(chk_err) = evaluate_compiled_sse_checks(
                                         &st.compiled.checks,
@@ -3260,7 +3549,7 @@ impl ScenarioRunner {
                             step: taint_guard.scrub_url(&st.compiled.label),
                             method: st.compiled.method_str().to_string(),
                             url: taint_guard.scrub_url(&join_target_and_path(
-                                &self.runtime.target_base,
+                                st.compiled.target_base(&self.runtime.target_base),
                                 st.compiled.raw_target_path(),
                             )),
                             status: None,
@@ -3339,7 +3628,7 @@ impl ScenarioRunner {
         };
 
         #[cfg(feature = "protocols")]
-        if self.spec.kind == SpecKind::Grpc
+        if crate::config::spec_requires_grpc(&self.spec)
             && self.runtime.max_grpc_connections != Some(0)
             && let Err(err) = ensure_grpc_pool(&self.runtime).await
         {
@@ -3403,9 +3692,9 @@ impl ScenarioRunner {
             if phase_has_zero_workload(phase)
                 || phase.max_in_flight == Some(0)
                 || self.effective_policy.max_in_flight == Some(0)
-                || (self.spec.kind == crate::config::SpecKind::Grpc
+                || (crate::config::spec_requires_grpc(&self.spec)
                     && self.runtime.max_grpc_connections == Some(0))
-                || (self.spec.kind == crate::config::SpecKind::Ws
+                || (crate::config::spec_requires_ws(&self.spec)
                     && self.runtime.max_ws_connections == Some(0))
             {
                 continue;
@@ -3613,7 +3902,10 @@ async fn execute_iteration(
         match &step.compiled.kind {
             CompiledStepKind::Http { .. } => {
                 #[allow(unused_mut)]
-                let (mut req, mut url) = match step.compiled.render_request(&rt.target_base, &ctx) {
+                let (mut req, mut url) = match step
+                    .compiled
+                    .render_request(step.compiled.target_base(&rt.target_base), &ctx)
+                {
                     Ok(r) => r,
                     Err(err) => {
                         rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
@@ -3626,7 +3918,7 @@ async fn execute_iteration(
                             &scenario.name,
                             &step.compiled.label,
                             step.compiled.method_str(),
-                            &rt.target_base,
+                            step.compiled.target_base(&rt.target_base),
                             None,
                             &err.to_string(),
                             &[],
@@ -3685,7 +3977,10 @@ async fn execute_iteration(
                                         detail: e.to_string(),
                                     })?;
                                 if mutated.path != orig_path {
-                                    url = join_target_and_path(&rt.target_base, &mutated.path);
+                                    url = join_target_and_path(
+                                        step.compiled.target_base(&rt.target_base),
+                                        &mutated.path,
+                                    );
                                     req.uri = url.parse::<Uri>().map_err(|e| {
                                         LifecycleError::InvalidUri {
                                             uri: url.clone(),
@@ -3766,7 +4061,9 @@ async fn execute_iteration(
                 }
 
                 #[cfg(feature = "http3")]
-                let req_opt = if let Some(h3_client) = &rt.h3 {
+                let req_opt = if step.compiled.protocol == SpecKind::Http3
+                    && let Some(h3_client) = rt.h3_client_for(&step.compiled)
+                {
                     let req_body_owned = match &req.body {
                         crate::transport::RequestBody::Bytes(b) => Some(b.clone()),
                         _ => None,
@@ -3873,6 +4170,13 @@ async fn execute_iteration(
 
                             #[cfg(feature = "scripting")]
                             if let Some(hook) = &step.after_response {
+                                // Hooks can abort before extraction runs; taint secret extracts first.
+                                taint_secret_extracts(
+                                    &mut taint_guard,
+                                    &step.compiled.extracts,
+                                    &resp_hdrs,
+                                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
+                                );
                                 let hook_resp = HookResponse {
                                     status,
                                     headers: pairs_to_btree(&resp_hdrs),
@@ -4007,6 +4311,7 @@ async fn execute_iteration(
                                 &step.compiled.label,
                                 &step.compiled.extracts,
                                 json_body.as_ref(),
+                                &resp_hdrs,
                             );
 
                             if let Err(chk_err) = evaluate_compiled_checks(
@@ -4237,6 +4542,13 @@ async fn execute_iteration(
 
                             #[cfg(feature = "scripting")]
                             if let Some(hook) = &step.after_response {
+                                // Hooks can abort before extraction runs; taint secret extracts first.
+                                taint_secret_extracts(
+                                    &mut taint_guard,
+                                    &step.compiled.extracts,
+                                    &resp_hdrs,
+                                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
+                                );
                                 let hook_resp = HookResponse {
                                     status,
                                     headers: pairs_to_btree(&resp_hdrs),
@@ -4371,6 +4683,7 @@ async fn execute_iteration(
                                 &step.compiled.label,
                                 &step.compiled.extracts,
                                 json_body.as_ref(),
+                                &resp_hdrs,
                             );
 
                             if let Err(chk_err) = evaluate_compiled_checks(
@@ -4507,42 +4820,78 @@ async fn execute_iteration(
                 #[allow(unused_mut)]
                 let mut rpc_method = method.clone();
                 #[allow(unused_mut)]
-                let mut url = join_target_and_path(&rt.target_base, &rpc_method);
+                let mut url =
+                    join_target_and_path(step.compiled.target_base(&rt.target_base), &rpc_method);
+                let stream_rows =
+                    match next_stream_rows(&rt, &step.compiled, vu_id, &mut taint_guard).await {
+                        StreamRows::Rows(rows) => rows,
+                        StreamRows::Stop => {
+                            rt.shutdown_signal.trigger_graceful_stop();
+                            return;
+                        }
+                        StreamRows::Error(message) => {
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "FEEDER",
+                                &url,
+                                None,
+                                &message,
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                            rt.feeder_exhausted_error.store(true, Ordering::SeqCst);
+                            rt.shutdown_signal.trigger_graceful_stop();
+                            return;
+                        }
+                    };
+                #[cfg(feature = "scripting")]
+                let has_after_hook = step.after_response.is_some();
+                #[cfg(not(feature = "scripting"))]
+                let has_after_hook = false;
+                let collect_messages = has_after_hook
+                    || !step.compiled.extracts.is_empty()
+                    || step.compiled.checks.iter().any(|c| c.jsonpath.is_some());
                 #[allow(unused_mut)]
-                let (mut req_headers, mut req_json) = match step.compiled.render_grpc_request(&ctx)
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                        record_step_error(
-                            &rt,
-                            scenario_idx,
-                            &taint_guard,
-                            &scenario.name,
-                            &step.compiled.label,
-                            "GRPC",
-                            &url,
-                            None,
-                            &err.to_string(),
-                            &[],
-                            None,
-                            &[],
-                            None,
-                        );
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: 1,
-                                http_req_failed: 1,
-                                ..Default::default()
-                            },
-                        );
-                        break;
-                    }
-                };
+                let (mut req_headers, mut req_json) =
+                    match step.compiled.render_grpc_request(&ctx, &stream_rows) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "GRPC",
+                                &url,
+                                None,
+                                &err.to_string(),
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                            record_agg_counters(
+                                &rt.histogram_aggregator,
+                                stamp,
+                                CounterDelta {
+                                    http_reqs_total: 1,
+                                    http_req_failed: 1,
+                                    ..Default::default()
+                                },
+                            );
+                            break;
+                        }
+                    };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
@@ -4576,7 +4925,10 @@ async fn execute_iteration(
                             let apply_res: Result<(), LifecycleError> = (|| {
                                 if mutated.path != orig_path {
                                     rpc_method = mutated.path;
-                                    url = join_target_and_path(&rt.target_base, &rpc_method);
+                                    url = join_target_and_path(
+                                        step.compiled.target_base(&rt.target_base),
+                                        &rpc_method,
+                                    );
                                 }
                                 req_headers = btree_to_header_map(&mutated.headers)?;
                                 if mutated.body != orig_body {
@@ -4668,21 +5020,26 @@ async fn execute_iteration(
                         let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let mut sig_rx = rt.shutdown_signal.subscribe();
                         let call_fut = async {
-                            let client =
-                                get_or_connect_grpc_client(&rt, vu_id, calls_per_connection)
-                                    .await?;
-                            match client
-                                .unary_json_outcome(&rpc_method, &req_json, Some(&req_headers))
-                                .await
+                            let client = get_or_connect_grpc_client(
+                                &rt,
+                                &step.compiled,
+                                vu_id,
+                                calls_per_connection,
+                            )
+                            .await?;
+                            match execute_grpc_call(
+                                &client,
+                                &step.compiled,
+                                &rpc_method,
+                                &req_json,
+                                &req_headers,
+                                collect_messages,
+                            )
+                            .await
                             {
                                 Ok(outcome) => Ok(outcome),
                                 Err(err) => {
-                                    if let Some(grpc_state) = rt.grpc.as_ref() {
-                                        grpc_state
-                                            .clients
-                                            .invalidate(grpc_state.slot_id(vu_id))
-                                            .await;
-                                    }
+                                    invalidate_grpc_client(&rt, &step.compiled, vu_id).await;
                                     Err(err)
                                 }
                             }
@@ -4695,8 +5052,8 @@ async fn execute_iteration(
                         };
 
                         let outcome = match &r {
-                            Ok(call) => AttemptOutcome {
-                                status: u16::try_from(call.status_code).ok(),
+                            Ok(result) => AttemptOutcome {
+                                status: u16::try_from(result.call.status_code).ok(),
                                 retry_after: None,
                                 transport_error: false,
                             },
@@ -4726,7 +5083,7 @@ async fn execute_iteration(
                     .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
 
                 match retry_res.final_output {
-                    Ok(call) => {
+                    Ok(GrpcCallResult { call, stream }) => {
                         let sample = iter_ctx.clock.record_step(step_idx, call.latency);
                         if record_metrics {
                             record_latency(&rt.service_hist, sample.service_latency);
@@ -4769,6 +5126,17 @@ async fn execute_iteration(
                             sample.service_latency,
                         );
 
+                        if let Some(stream) = &stream {
+                            record_grpc_stream_series(
+                                &rt,
+                                stamp,
+                                &scenario.name,
+                                &step.compiled.label,
+                                status_class,
+                                stream,
+                            );
+                        }
+
                         let status_u16 = u16::try_from(call.status_code).ok();
                         let resp_hdrs = header_map_to_pairs(&call.metadata);
                         let resp_body_vec = call
@@ -4783,6 +5151,13 @@ async fn execute_iteration(
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &step.after_response {
+                            // Hooks can abort before extraction runs; taint secret extracts first.
+                            taint_secret_extracts(
+                                &mut taint_guard,
+                                &step.compiled.extracts,
+                                &resp_hdrs,
+                                call.response_json.as_ref(),
+                            );
                             let hook_resp = HookResponse {
                                 status: status_u16.unwrap_or(u16::MAX),
                                 headers: pairs_to_btree(&resp_hdrs),
@@ -4918,12 +5293,13 @@ async fn execute_iteration(
                             &step.compiled.label,
                             &step.compiled.extracts,
                             call.response_json.as_ref(),
+                            &resp_hdrs,
                         );
 
-                        if let Err(chk_err) = evaluate_compiled_grpc_checks(
+                        if let Err(chk_err) = evaluate_grpc_result_checks(
                             &step.compiled.checks,
-                            call.status_code,
-                            call.response_json.as_ref(),
+                            &call,
+                            stream.as_ref(),
                         ) {
                             step_failed = true;
                             rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
@@ -5055,40 +5431,42 @@ async fn execute_iteration(
                 ..
             } => {
                 #[allow(unused_mut)]
-                let (mut uri, mut req_headers, mut payload, mut url) =
-                    match step.compiled.render_ws_request(&rt.target_base, &ctx) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "WS",
-                                &rt.target_base,
-                                None,
-                                &err.to_string(),
-                                &[],
-                                None,
-                                &[],
-                                None,
-                            );
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: 1,
-                                    http_req_failed: 1,
-                                    ..Default::default()
-                                },
-                            );
-                            break;
-                        }
-                    };
+                let (mut uri, mut req_headers, mut payload, mut url) = match step
+                    .compiled
+                    .render_ws_request(step.compiled.target_base(&rt.target_base), &ctx)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            "WS",
+                            step.compiled.target_base(&rt.target_base),
+                            None,
+                            &err.to_string(),
+                            &[],
+                            None,
+                            &[],
+                            None,
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: 1,
+                                http_req_failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                        break;
+                    }
+                };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
@@ -5098,10 +5476,7 @@ async fn execute_iteration(
                     let orig_path = uri
                         .path_and_query()
                         .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
-                    let orig_body = match &payload {
-                        WsFramePayload::Text(t) => t.clone(),
-                        WsFramePayload::Binary(b) => String::from_utf8_lossy(b).into_owned(),
-                    };
+                    let orig_body = ws_payload_text(&payload);
                     let hook_req = HookRequest {
                         method: "WS".to_string(),
                         path: orig_path.clone(),
@@ -5121,7 +5496,10 @@ async fn execute_iteration(
                         Ok((mutated, HookStepControl::Proceed)) => {
                             let apply_res: Result<(), LifecycleError> = (|| {
                                 if mutated.path != orig_path {
-                                    url = join_target_and_path(&rt.target_base, &mutated.path);
+                                    url = join_target_and_path(
+                                        step.compiled.target_base(&rt.target_base),
+                                        &mutated.path,
+                                    );
                                     uri = url.parse::<Uri>().map_err(|e| {
                                         LifecycleError::InvalidUri {
                                             uri: url.clone(),
@@ -5131,14 +5509,7 @@ async fn execute_iteration(
                                 }
                                 req_headers = btree_to_header_map(&mutated.headers)?;
                                 if mutated.body != orig_body {
-                                    payload = match payload {
-                                        WsFramePayload::Text(_) => {
-                                            WsFramePayload::Text(mutated.body)
-                                        }
-                                        WsFramePayload::Binary(_) => {
-                                            WsFramePayload::Binary(Bytes::from(mutated.body))
-                                        }
-                                    };
+                                    payload = replace_ws_payload(&payload, mutated.body)?;
                                 }
                                 Ok(())
                             })(
@@ -5204,9 +5575,19 @@ async fn execute_iteration(
                     }
                 }
 
+                if let WsFramePayload::GraphQl(sub) = &payload
+                    && let Some(init) = &sub.init
+                {
+                    taint_guard.taint_and_scrub_auth_json(init);
+                }
+                let graphql_body = match &payload {
+                    WsFramePayload::GraphQl(_) => Some(ws_payload_text(&payload)),
+                    _ => None,
+                };
                 let req_body_bytes = match &payload {
                     WsFramePayload::Text(t) => Some(t.as_bytes()),
                     WsFramePayload::Binary(b) => Some(b.as_ref()),
+                    WsFramePayload::GraphQl(_) => graphql_body.as_deref().map(str::as_bytes),
                 };
 
                 let attempt_start = Instant::now();
@@ -5222,8 +5603,9 @@ async fn execute_iteration(
                         let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let sig_rx = rt.shutdown_signal.subscribe();
                         let r = execute_ws_step(
-                            &rt.protocol_connector,
+                            rt.connector_for(&step.compiled),
                             rt.ws.as_ref(),
+                            step.compiled.target_base(&rt.target_base),
                             &uri,
                             &req_headers,
                             &payload,
@@ -5281,6 +5663,11 @@ async fn execute_iteration(
 
                 match retry_res.final_output {
                     Ok(ws_out) => {
+                        let status_class = if ws_out.graphql.as_ref().is_some_and(|g| g.errored) {
+                            StatusClass::ServerError5xx
+                        } else {
+                            StatusClass::Success2xx
+                        };
                         for frame_rtt in &ws_out.frame_rtts {
                             let sample = iter_ctx.clock.record_step(step_idx, *frame_rtt);
                             if record_metrics {
@@ -5295,10 +5682,20 @@ async fn execute_iteration(
                                 MetricKey {
                                     scenario: scenario.name.clone(),
                                     step: step.compiled.label.clone(),
-                                    status_class: StatusClass::Success2xx,
+                                    status_class,
                                     phase_id: None,
                                 },
                                 sample.service_latency,
+                            );
+                        }
+                        if let Some(graphql) = &ws_out.graphql {
+                            record_subscription_series(
+                                &rt,
+                                stamp,
+                                &scenario.name,
+                                &step.compiled.label,
+                                status_class,
+                                graphql,
                             );
                         }
                         for ping_rtt in &ws_out.ping_rtts {
@@ -5308,19 +5705,30 @@ async fn execute_iteration(
                                 MetricKey {
                                     scenario: scenario.name.clone(),
                                     step: format!("{}:ping", step.compiled.label),
-                                    status_class: StatusClass::Success2xx,
+                                    status_class,
                                     phase_id: None,
                                 },
                                 *ping_rtt,
                             );
                         }
-                        rt.status_2xx.fetch_add(1, Ordering::Relaxed);
+                        increment_status_class_counter(&rt, status_class);
 
                         let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
                         let resp_body_bytes = ws_out.last_frame_payload.as_deref();
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &step.after_response {
+                            // Hooks can abort before extraction runs; taint secret extracts first.
+                            taint_secret_extracts(
+                                &mut taint_guard,
+                                &step.compiled.extracts,
+                                &resp_hdrs,
+                                ws_out
+                                    .last_frame_text
+                                    .as_deref()
+                                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                                    .as_ref(),
+                            );
                             let resp_body_str = ws_out
                                 .last_frame_text
                                 .clone()
@@ -5462,14 +5870,35 @@ async fn execute_iteration(
                             &step.compiled.label,
                             &step.compiled.extracts,
                             json_body.as_ref(),
+                            &resp_hdrs,
                         );
 
-                        if let Err(chk_err) = evaluate_compiled_checks_with_protocol(
-                            &step.compiled.checks,
-                            None,
-                            None,
-                            json_body.as_ref(),
-                        ) {
+                        let gql_err_body: Option<String> = ws_out
+                            .graphql
+                            .as_ref()
+                            .filter(|g| g.errored)
+                            .and_then(|g| g.error_payload.as_ref())
+                            .map(ToString::to_string);
+                        let err_resp_body = gql_err_body
+                            .as_deref()
+                            .map(str::as_bytes)
+                            .or(resp_body_bytes);
+                        let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
+                            evaluate_compiled_ws_subscription_checks(
+                                &step.compiled.checks,
+                                gql.events_total,
+                                gql.errored,
+                                gql.error_payload.as_ref(),
+                                json_body.as_ref(),
+                            )
+                        } else {
+                            evaluate_compiled_ws_checks(
+                                &step.compiled.checks,
+                                None,
+                                json_body.as_ref(),
+                            )
+                        };
+                        if let Err(chk_err) = gql_check_res {
                             step_failed = true;
                             rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
                             record_step_error(
@@ -5485,7 +5914,24 @@ async fn execute_iteration(
                                 &req_hdrs,
                                 req_body_bytes,
                                 &resp_hdrs,
-                                resp_body_bytes,
+                                err_resp_body,
+                            );
+                        } else if let Some(msg) = subscription_error(&ws_out) {
+                            step_failed = true;
+                            record_step_error(
+                                &rt,
+                                scenario_idx,
+                                &taint_guard,
+                                &scenario.name,
+                                &step.compiled.label,
+                                "WS",
+                                &url,
+                                Some(101),
+                                &msg,
+                                &req_hdrs,
+                                req_body_bytes,
+                                &resp_hdrs,
+                                err_resp_body,
                             );
                         }
 
@@ -5621,43 +6067,46 @@ async fn execute_iteration(
             CompiledStepKind::Sse {
                 max_events,
                 collect_events,
+                graphql,
                 ..
             } => {
                 #[allow(unused_mut)]
-                let (mut method, mut uri, mut req_headers, mut req_body, mut url) =
-                    match step.compiled.render_sse_request(&rt.target_base, &ctx) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                step.compiled.method_str(),
-                                &rt.target_base,
-                                None,
-                                &err.to_string(),
-                                &[],
-                                None,
-                                &[],
-                                None,
-                            );
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: 1,
-                                    http_req_failed: 1,
-                                    ..Default::default()
-                                },
-                            );
-                            break;
-                        }
-                    };
+                let (mut method, mut uri, mut req_headers, mut req_body, mut url) = match step
+                    .compiled
+                    .render_sse_request(step.compiled.target_base(&rt.target_base), &ctx)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        sc_metrics.http_reqs_total.fetch_add(1, Ordering::Relaxed);
+                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
+                        record_step_error(
+                            &rt,
+                            scenario_idx,
+                            &taint_guard,
+                            &scenario.name,
+                            &step.compiled.label,
+                            step.compiled.method_str(),
+                            step.compiled.target_base(&rt.target_base),
+                            None,
+                            &err.to_string(),
+                            &[],
+                            None,
+                            &[],
+                            None,
+                        );
+                        record_agg_counters(
+                            &rt.histogram_aggregator,
+                            stamp,
+                            CounterDelta {
+                                http_reqs_total: 1,
+                                http_req_failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                        break;
+                    }
+                };
                 #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
@@ -5696,7 +6145,10 @@ async fn execute_iteration(
                                             detail: e.to_string(),
                                         })?;
                                     if mutated.path != orig_path {
-                                        url = join_target_and_path(&rt.target_base, &mutated.path);
+                                        url = join_target_and_path(
+                                            step.compiled.target_base(&rt.target_base),
+                                            &mutated.path,
+                                        );
                                         uri = url.parse::<Uri>().map_err(|e| {
                                             LifecycleError::InvalidUri {
                                                 uri: url.clone(),
@@ -5788,6 +6240,7 @@ async fn execute_iteration(
                         body: req_body.clone(),
                         max_events: *max_events,
                         collect_events: *collect_events,
+                graphql: *graphql,
                         scenario: scenario.name.clone(),
                         step: step.compiled.label.clone(),
                     };
@@ -5797,7 +6250,7 @@ async fn execute_iteration(
                         let r = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(&rt.protocol_connector, &sse_cfg, vu_id as u64) => {
+                            res = run_sse_stream(rt.connector_for(&step.compiled), &sse_cfg, vu_id as u64) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -5907,6 +6360,13 @@ async fn execute_iteration(
 
                         #[cfg(feature = "scripting")]
                         if let Some(hook) = &step.after_response {
+                            // Hooks can abort before extraction runs; taint secret extracts first.
+                            taint_secret_extracts(
+                                &mut taint_guard,
+                                &step.compiled.extracts,
+                                &resp_hdrs,
+                                json_body.as_ref(),
+                            );
                             let hook_resp = HookResponse {
                                 status,
                                 headers: pairs_to_btree(&resp_hdrs),
@@ -6041,6 +6501,7 @@ async fn execute_iteration(
                             &step.compiled.label,
                             &step.compiled.extracts,
                             json_body.as_ref(),
+                            &resp_hdrs,
                         );
 
                         if let Err(chk_err) = evaluate_compiled_sse_checks(
@@ -6265,7 +6726,51 @@ struct WsStepOutcome {
     pongs_received: u64,
     last_frame_payload: Option<Bytes>,
     last_frame_text: Option<String>,
+    graphql: Option<GraphQlWsOutcome>,
     total_duration: Duration,
+}
+
+/// Failure message for a subscription the server ended with an `error` message.
+#[cfg(feature = "protocols")]
+fn subscription_error(ws_out: &WsStepOutcome) -> Option<String> {
+    let graphql = ws_out.graphql.as_ref().filter(|g| g.errored)?;
+    let detail = graphql
+        .error_payload
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    Some(format!("GraphQL subscription error: {detail}"))
+}
+
+/// Text form of a WebSocket payload for hooks and error records. `connection_init` is omitted.
+#[cfg(feature = "protocols")]
+fn ws_payload_text(payload: &WsFramePayload) -> String {
+    match payload {
+        WsFramePayload::Text(t) => t.clone(),
+        WsFramePayload::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+        WsFramePayload::GraphQl(sub) => sub.subscribe.to_string(),
+    }
+}
+
+/// Apply a hook-mutated body to a WebSocket payload.
+#[cfg(all(feature = "protocols", feature = "scripting"))]
+fn replace_ws_payload(
+    payload: &WsFramePayload,
+    body: String,
+) -> Result<WsFramePayload, LifecycleError> {
+    Ok(match payload {
+        WsFramePayload::Text(_) => WsFramePayload::Text(body),
+        WsFramePayload::Binary(_) => WsFramePayload::Binary(Bytes::from(body)),
+        WsFramePayload::GraphQl(sub) => {
+            let mut sub = sub.clone();
+            sub.subscribe =
+                serde_json::from_str(&body).map_err(|e| LifecycleError::InvalidJsonPayload {
+                    field: "ws/graphql".to_string(),
+                    detail: e.to_string(),
+                })?;
+            WsFramePayload::GraphQl(sub)
+        }
+    })
 }
 
 #[cfg(feature = "protocols")]
@@ -6350,6 +6855,11 @@ async fn execute_ws_frames(
                     .await
                     .map_err(WsAttemptError::Protocol)?;
             }
+            WsFramePayload::GraphQl(_) => {
+                return Err(WsAttemptError::Protocol(ProtocolError::WebSocket(
+                    "subscriptions are not sent as raw frames".to_string(),
+                )));
+            }
         }
 
         let deadline = tokio::time::Instant::from_std(frame_start + request_timeout);
@@ -6405,6 +6915,7 @@ async fn execute_ws_frames(
 async fn execute_ws_step(
     connector: &ProtocolConnector,
     ws_pool: Option<&WsRuntimeState>,
+    target: &str,
     uri: &http::Uri,
     headers: &HeaderMap,
     payload: &WsFramePayload,
@@ -6425,7 +6936,9 @@ async fn execute_ws_step(
                 ProtocolError::MaxInFlightExceeded { max: 0 },
             ));
         }
-        let slot = ws_state.clients.slot(ws_state.slot_id(vu_id as usize));
+        let slot = ws_state
+            .clients
+            .slot(ws_state.slot_id(vu_id as usize), target);
         let guard = tokio::select! {
             biased;
             _ = wait_for_stop(&mut sig_rx) => return Err(WsAttemptError::Interrupted),
@@ -6439,8 +6952,13 @@ async fn execute_ws_step(
         None
     };
 
+    let subscription = match payload {
+        WsFramePayload::GraphQl(sub) => Some(sub),
+        _ => None,
+    };
     let mut conn = if let Some(cached) = slot_guard.as_mut().and_then(|g| g.take()) {
-        if cached.uri == *uri && cached.headers == *headers {
+        // `connection_init` is allowed once per socket, so subscriptions never reuse one.
+        if subscription.is_none() && cached.uri == *uri && cached.headers == *headers {
             cached.conn
         } else {
             let mut old_conn = cached.conn;
@@ -6471,6 +6989,36 @@ async fn execute_ws_step(
     let start_pongs_received = conn.pongs_received();
 
     let request_timeout = connector.timeouts().request;
+    if let Some(sub) = subscription {
+        let request = GraphQlWsRequest {
+            init: sub.init.clone(),
+            subscribe: sub.subscribe.clone(),
+            max_events: sub.max_events,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut sig_rx) => Err(WsAttemptError::Interrupted),
+            res = run_graphql_subscription(&mut conn, &request, request_timeout) => {
+                res.map_err(WsAttemptError::Protocol)
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(200), conn.close()).await;
+        let mut outcome = result?;
+        let events = Value::Array(std::mem::take(&mut outcome.events)).to_string();
+        return Ok(WsStepOutcome {
+            upgrade_headers,
+            frame_rtts: vec![outcome.duration],
+            ping_rtts: Vec::new(),
+            frames_sent: conn.frames_sent(),
+            frames_received: conn.frames_received(),
+            pings_sent: 0,
+            pongs_received: 0,
+            last_frame_payload: Some(Bytes::from(events.clone())),
+            last_frame_text: Some(events),
+            graphql: Some(outcome),
+            total_duration: step_start.elapsed(),
+        });
+    }
     let (frame_rtts, last_frame_payload, last_frame_text) = match execute_ws_frames(
         &mut conn,
         payload,
@@ -6537,6 +7085,7 @@ async fn execute_ws_step(
         pongs_received,
         last_frame_payload,
         last_frame_text,
+        graphql: None,
         total_duration: step_start.elapsed(),
     })
 }
@@ -6594,81 +7143,314 @@ async fn ensure_grpc_pool(rt: &RunnerRuntime) -> Result<(), RunnerError> {
     let Some(grpc_state) = rt.grpc.as_ref() else {
         return Ok(());
     };
-    if grpc_state.descriptor_pool.get().is_some() {
-        return Ok(());
-    }
-    if !grpc_state.reflection_enabled {
-        return Err(RunnerError::Protocol(ProtocolError::Proto(
-            "gRPC descriptors unavailable and reflection is disabled".to_string(),
-        )));
-    }
-    let scenarios = &rt.scenarios;
-    let first_calls_per_conn =
-        scenarios
+    for (base, target) in &grpc_state.targets {
+        if target.descriptor_pool.get().is_some() {
+            continue;
+        }
+        if !grpc_state.reflection_enabled {
+            return Err(RunnerError::Protocol(ProtocolError::Proto(
+                "gRPC descriptors unavailable and reflection is disabled".to_string(),
+            )));
+        }
+        let steps: Vec<&CompiledStep> = rt
+            .scenarios
             .iter()
-            .flat_map(|s| s.steps.iter())
-            .find_map(|st| match &st.compiled.kind {
-                CompiledStepKind::Grpc {
-                    calls_per_connection,
-                    ..
-                } => *calls_per_connection,
-                _ => None,
-            });
-    let pool = grpc_state
-        .descriptor_pool
-        .get_or_try_init(|| async {
-            let client = DynamicGrpcClient::connect_with_reflection(
-                Arc::clone(&rt.protocol_connector),
-                &grpc_state.target_uri,
-                &[],
-                0,
-            )
-            .await?;
-            let pool = client.descriptor_pool().clone();
-            for sc in scenarios {
-                for st in &sc.steps {
-                    if let CompiledStepKind::Grpc { method, .. } = &st.compiled.kind {
+            .flat_map(|sc| &sc.steps)
+            .map(|st| &st.compiled)
+            .filter(|st| {
+                st.protocol == SpecKind::Grpc && st.target_base(&rt.target_base) == base.as_str()
+            })
+            .collect();
+        let connector = rt
+            .target_connectors
+            .get(base)
+            .unwrap_or(&rt.protocol_connector);
+        target
+            .descriptor_pool
+            .get_or_try_init(|| async {
+                let client = DynamicGrpcClient::connect_with_reflection(
+                    Arc::clone(connector),
+                    &target.uri,
+                    &[],
+                    0,
+                )
+                .await?;
+                let pool = client.descriptor_pool().clone();
+                let mut first_calls_per_conn = None;
+                for step in &steps {
+                    if let CompiledStepKind::Grpc {
+                        method,
+                        calls_per_connection,
+                        ..
+                    } = &step.kind
+                    {
                         resolve_method_in_pool(&pool, method)?;
+                        first_calls_per_conn = first_calls_per_conn.or(*calls_per_connection);
                     }
                 }
-            }
-            if first_calls_per_conn != Some(1) {
-                let slot = grpc_state.clients.slot(0);
-                let mut guard = slot.lock().await;
-                if guard.is_none() {
-                    *guard = Some(CachedGrpcClient {
-                        client,
-                        calls_used: 0,
-                    });
+                if first_calls_per_conn != Some(1) {
+                    let slot = grpc_state.clients.slot(0, &target.uri);
+                    let mut guard = slot.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(CachedGrpcClient {
+                            client,
+                            calls_used: 0,
+                        });
+                    }
                 }
-            }
-            Ok::<prost_reflect::DescriptorPool, ProtocolError>(pool)
-        })
-        .await?;
-    let _ = pool;
+                Ok::<prost_reflect::DescriptorPool, ProtocolError>(pool)
+            })
+            .await?;
+    }
     Ok(())
+}
+
+#[cfg(feature = "protocols")]
+fn grpc_target_for<'a>(
+    rt: &'a RunnerRuntime,
+    step: &CompiledStep,
+) -> Result<(&'a GrpcRuntimeState, &'a GrpcTarget), ProtocolError> {
+    rt.grpc
+        .as_ref()
+        .and_then(|state| {
+            let target = state.targets.get(step.target_base(&rt.target_base))?;
+            Some((state, target))
+        })
+        .ok_or_else(|| ProtocolError::Grpc("gRPC runtime state is not initialized".to_string()))
+}
+
+/// Result of one gRPC step attempt; `stream` is set for streaming modes.
+#[cfg(feature = "protocols")]
+struct GrpcCallResult {
+    call: GrpcJsonCallOutcome,
+    stream: Option<GrpcStreamOutcome>,
+}
+
+/// Dispatch a gRPC step by its configured mode.
+///
+/// Streaming responses are exposed to checks and extraction as a JSON array of messages, except
+/// client streaming, whose single reply is exposed as-is.
+#[cfg(feature = "protocols")]
+async fn execute_grpc_call(
+    client: &DynamicGrpcClient,
+    step: &CompiledStep,
+    method: &str,
+    payload: &Value,
+    headers: &HeaderMap,
+    collect_messages: bool,
+) -> Result<GrpcCallResult, ProtocolError> {
+    use crate::config::GrpcMode;
+
+    let CompiledStepKind::Grpc {
+        mode,
+        send_interval,
+        max_messages,
+        ..
+    } = &step.kind
+    else {
+        return Err(ProtocolError::Grpc("step is not a gRPC step".to_string()));
+    };
+    let options = GrpcStreamOptions {
+        max_messages: *max_messages,
+        collect_messages,
+        send_interval: *send_interval,
+    };
+    // A hook may replace the message array with a single object.
+    let requests = match payload {
+        Value::Array(items) => items.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    let mut outcome = match mode {
+        GrpcMode::Unary => {
+            let call = client
+                .unary_json_outcome(method, payload, Some(headers))
+                .await?;
+            return Ok(GrpcCallResult { call, stream: None });
+        }
+        GrpcMode::ServerStreaming => {
+            client
+                .server_streaming_json_outcome(method, payload, Some(headers), options)
+                .await?
+        }
+        GrpcMode::ClientStreaming => {
+            client
+                .client_streaming_json_outcome(method, requests, Some(headers), options)
+                .await?
+        }
+        GrpcMode::BidiStreaming => {
+            client
+                .bidi_streaming_json_outcome(method, requests, Some(headers), options)
+                .await?
+        }
+    };
+    let messages = std::mem::take(&mut outcome.messages);
+    let response_json = match mode {
+        GrpcMode::ClientStreaming => messages.into_iter().next(),
+        _ => collect_messages.then_some(Value::Array(messages)),
+    };
+    Ok(GrpcCallResult {
+        call: GrpcJsonCallOutcome {
+            status_code: outcome.status_code,
+            status_message: outcome.status_message.clone(),
+            response_json,
+            metadata: outcome.metadata.clone(),
+            latency: outcome.latency,
+        },
+        stream: Some(outcome),
+    })
+}
+
+#[cfg(feature = "protocols")]
+fn evaluate_grpc_result_checks(
+    checks: &[crate::engine::lifecycle::CompiledCheck],
+    call: &GrpcJsonCallOutcome,
+    stream: Option<&GrpcStreamOutcome>,
+) -> Result<(), crate::config::CheckFailure> {
+    match stream {
+        Some(stream) => evaluate_compiled_grpc_stream_checks(
+            checks,
+            call.status_code,
+            usize::try_from(stream.message_count).unwrap_or(usize::MAX),
+            call.response_json.as_ref(),
+        ),
+        None => {
+            evaluate_compiled_grpc_checks(checks, call.status_code, call.response_json.as_ref())
+        }
+    }
+}
+
+/// Record `<step>:ttfm` and `<step>:inter_msg` for one streaming gRPC call.
+#[cfg(feature = "protocols")]
+fn record_grpc_stream_series(
+    rt: &RunnerRuntime,
+    stamp: PhaseStamp,
+    scenario: &str,
+    label: &str,
+    status_class: StatusClass,
+    stream: &GrpcStreamOutcome,
+) {
+    let key = |suffix: &str| MetricKey {
+        scenario: scenario.to_string(),
+        step: format!("{label}:{suffix}"),
+        status_class,
+        phase_id: None,
+    };
+    if let Some(ttfm) = stream.ttfm {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key("ttfm"), ttfm);
+    }
+    record_agg_samples(
+        &rt.histogram_aggregator,
+        stamp,
+        &key("inter_msg"),
+        &stream.inter_msg,
+    );
+}
+
+/// Record `<step>:ttfe` and `<step>:inter_event` for one GraphQL subscription.
+#[cfg(feature = "protocols")]
+fn record_subscription_series(
+    rt: &RunnerRuntime,
+    stamp: PhaseStamp,
+    scenario: &str,
+    label: &str,
+    status_class: StatusClass,
+    outcome: &GraphQlWsOutcome,
+) {
+    let key = |suffix: &str| MetricKey {
+        scenario: scenario.to_string(),
+        step: format!("{label}:{suffix}"),
+        status_class,
+        phase_id: None,
+    };
+    if let Some(ttfe) = outcome.ttfe {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key("ttfe"), ttfe);
+    }
+    record_agg_samples(
+        &rt.histogram_aggregator,
+        stamp,
+        &key("inter_event"),
+        &outcome.inter_event,
+    );
+}
+
+/// Rows drawn from a step's `stream_feeder`.
+#[cfg(feature = "protocols")]
+enum StreamRows {
+    Rows(Vec<BTreeMap<String, String>>),
+    /// `on_exhausted: stop` with no row left for this stream.
+    Stop,
+    Error(String),
+}
+
+/// Draw up to `max_messages` rows. A feeder that runs out part-way yields a shorter stream; the
+/// next attempt reports the exhaustion.
+#[cfg(feature = "protocols")]
+async fn next_stream_rows(
+    rt: &RunnerRuntime,
+    step: &CompiledStep,
+    vu_id: usize,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+) -> StreamRows {
+    let CompiledStepKind::Grpc {
+        stream_feeder: Some(name),
+        max_messages,
+        ..
+    } = &step.kind
+    else {
+        return StreamRows::Rows(Vec::new());
+    };
+    let Some(feeder) = rt.stream_feeders.get(name) else {
+        return StreamRows::Error(format!("stream_feeder '{name}' is not open"));
+    };
+    let mut rows = Vec::new();
+    for _ in 0..max_messages.unwrap_or(1) {
+        match feeder.next_row(vu_id).await {
+            Ok(FeederOutcome::Row(row)) => {
+                for val in row.sensitive_values() {
+                    taint_guard.add_ephemeral_secret(val);
+                }
+                rows.push(row.values);
+            }
+            Ok(_) if !rows.is_empty() => break,
+            Ok(FeederOutcome::ExhaustedStop) => return StreamRows::Stop,
+            Ok(FeederOutcome::ExhaustedError) => {
+                return StreamRows::Error(format!("stream_feeder '{name}' is exhausted"));
+            }
+            Err(err) => return StreamRows::Error(err.to_string()),
+        }
+    }
+    StreamRows::Rows(rows)
+}
+
+/// Drop the cached channel so the next call on this slot and target reconnects.
+#[cfg(feature = "protocols")]
+async fn invalidate_grpc_client(rt: &RunnerRuntime, step: &CompiledStep, vu_id: usize) {
+    if let Ok((state, target)) = grpc_target_for(rt, step) {
+        state
+            .clients
+            .invalidate(state.slot_id(vu_id), &target.uri)
+            .await;
+    }
 }
 
 #[cfg(feature = "protocols")]
 async fn get_or_connect_grpc_client(
     rt: &RunnerRuntime,
+    step: &CompiledStep,
     vu_id: usize,
     calls_per_connection: Option<usize>,
 ) -> Result<DynamicGrpcClient, ProtocolError> {
-    let Some(grpc_state) = rt.grpc.as_ref() else {
-        return Err(ProtocolError::Grpc(
-            "gRPC runtime state is not initialized".to_string(),
-        ));
-    };
+    let (grpc_state, target) = grpc_target_for(rt, step)?;
     if grpc_state.max_connections == Some(0) {
         return Err(ProtocolError::MaxInFlightExceeded { max: 0 });
     }
-    let pool = grpc_state.descriptor_pool.get().cloned().ok_or_else(|| {
+    let pool = target.descriptor_pool.get().cloned().ok_or_else(|| {
         ProtocolError::Proto("gRPC DescriptorPool is not initialized".to_string())
     })?;
 
-    let slot_id = grpc_state.slot_id(vu_id);
-    let slot = grpc_state.clients.slot(slot_id);
+    let slot = grpc_state
+        .clients
+        .slot(grpc_state.slot_id(vu_id), &target.uri);
     let mut guard = slot.lock().await;
 
     if let Some(entry) = guard.as_mut() {
@@ -6681,8 +7463,8 @@ async fn get_or_connect_grpc_client(
     }
 
     let client = DynamicGrpcClient::connect(
-        Arc::clone(&rt.protocol_connector),
-        &grpc_state.target_uri,
+        Arc::clone(rt.connector_for(step)),
+        &target.uri,
         pool,
         vu_id as u64,
     )
@@ -6708,6 +7490,24 @@ fn record_agg_sample(
     let _ = guard.record_sample(stamp, key, us);
 }
 
+/// Record many samples for one series under a single lock.
+#[cfg(feature = "protocols")]
+fn record_agg_samples(
+    agg: &Mutex<HistogramAggregator>,
+    stamp: PhaseStamp,
+    key: &MetricKey,
+    latencies: &[Duration],
+) {
+    if latencies.is_empty() {
+        return;
+    }
+    let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
+    for latency in latencies {
+        let us = (latency.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
+        let _ = guard.record_sample(stamp, key.clone(), us);
+    }
+}
+
 fn record_agg_counters(agg: &Mutex<HistogramAggregator>, stamp: PhaseStamp, delta: CounterDelta) {
     let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
     guard.record_counters(stamp, delta);
@@ -6725,6 +7525,21 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Replace string leaves containing `{{` with `Null` so static pre-run `redactor` tainting
+/// skips runtime template placeholders while still registering literal sibling secrets.
+fn strip_template_leaves(value: &Value) -> Value {
+    match value {
+        Value::String(s) if s.contains("{{") => Value::Null,
+        Value::Array(items) => Value::Array(items.iter().map(strip_template_leaves).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), strip_template_leaves(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &Redactor) {
     for (k, v) in &step.headers {
         if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
@@ -6739,6 +7554,10 @@ fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &
         }
     }
     if let Some(ws) = &step.ws {
+        if let Some(init) = &ws.connection_init {
+            let static_only = strip_template_leaves(init);
+            redactor.taint_and_scrub_auth_json(&static_only);
+        }
         for (k, v) in &ws.headers {
             if (is_sensitive_header_name(k) || is_sensitive_field_name(k)) && !v.contains("{{") {
                 redactor.add_header_secret(v);
@@ -6791,12 +7610,14 @@ fn taint_and_apply_extracts(
     step_label: &str,
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
+    headers: &[(String, String)],
 ) -> Option<LifecycleError> {
-    let (extracted, extract_err) = extract_from_json_partial(step_label, extracts, json_body);
+    let (extracted, extract_err) =
+        extract_from_response_partial(step_label, extracts, json_body, headers);
     for (name, val, is_secret) in &extracted {
         taint_guard.taint_extract(name, val, *is_secret);
         if *is_secret || is_sensitive_field_name(name) {
-            taint_guard.add_ephemeral_secret(val);
+            taint_guard.add_ephemeral_header_secret(val);
         }
     }
     if extract_err.is_none() {
@@ -6805,6 +7626,26 @@ fn taint_and_apply_extracts(
         }
     }
     extract_err
+}
+
+/// Taint secret extract values without binding them, for paths that may record an error before
+/// extraction runs.
+#[cfg(feature = "scripting")]
+fn taint_secret_extracts(
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    extracts: &[CompiledExtractor],
+    headers: &[(String, String)],
+    json_body: Option<&Value>,
+) {
+    if !extracts.iter().any(|e| e.secret) {
+        return;
+    }
+    let (extracted, _) = extract_from_response_partial("", extracts, json_body, headers);
+    for (_, value, is_secret) in &extracted {
+        if *is_secret {
+            taint_guard.add_ephemeral_header_secret(value);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7353,13 +8194,6 @@ fn record_latency(hist: &Mutex<Histogram<u64>>, d: Duration) {
     let us = (d.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
     let mut guard = hist.lock().unwrap_or_else(|p| p.into_inner());
     let _ = guard.record(us);
-}
-
-fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect()
 }
 
 fn spec_has_hooks(spec: &Spec) -> bool {
@@ -8551,6 +9385,138 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn mixed_runner_initializes_only_referenced_protocol_runtimes() {
+        use crate::config::{GrpcSpecConfig, GrpcStepConfig, SpecKind, StepConfig, WsStepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        const PROTO: &str = "syntax = \"proto3\"; package a; message M {} \
+                             service S { rpc Call (M) returns (M); }";
+        let http = StepConfig {
+            get: Some("/".to_string()),
+            ..Default::default()
+        };
+        let grpc = StepConfig {
+            grpc: Some(GrpcStepConfig {
+                method: "a.S/Call".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ws = StepConfig {
+            ws: Some(WsStepConfig::default()),
+            ..Default::default()
+        };
+        for (steps, want_grpc, want_ws) in [
+            (vec![http.clone(), grpc.clone()], true, false),
+            (vec![http.clone(), ws], false, true),
+            (vec![http], false, false),
+        ] {
+            let mut spec = base_runner_spec();
+            spec.kind = SpecKind::Mixed;
+            spec.scenarios[0].steps = steps;
+            spec.grpc = want_grpc.then(|| GrpcSpecConfig {
+                reflection: true,
+                ..Default::default()
+            });
+            let mut options = RunnerOptions::default().with_max_ws_connections(4);
+            options.grpc_descriptor_pool = Some(
+                crate::protocols::load_descriptor_pool_from_proto_source("a.proto", PROTO).unwrap(),
+            );
+            let runner = ScenarioRunner::new_with_options(
+                spec,
+                OperatorPolicy::default().intersect(&Default::default()),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+                4,
+                options,
+            )
+            .await
+            .unwrap();
+            let rt = &runner.runtime;
+            assert_eq!(rt.grpc.is_some(), want_grpc);
+            assert_eq!(rt.ws.is_some(), want_ws);
+            assert_eq!(
+                rt.target_connectors.len(),
+                usize::from(want_grpc) + usize::from(want_ws)
+            );
+            #[cfg(feature = "http3")]
+            assert!(rt.h3.is_none());
+        }
+    }
+
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn mixed_targets_get_isolated_tls_and_share_the_connection_budget() {
+        use crate::config::{GrpcSpecConfig, GrpcStepConfig, SpecKind, StepConfig, WsStepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        const PROTO: &str = "syntax = \"proto3\"; package a; message M {} \
+                             service S { rpc Call (M) returns (M); }";
+        let grpc = |target: &str| StepConfig {
+            target: Some(target.to_string()),
+            grpc: Some(GrpcStepConfig {
+                method: "a.S/Call".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut spec = base_runner_spec();
+        spec.kind = SpecKind::Mixed;
+        // Same host, different ports: rustls would otherwise share sessions by server name.
+        spec.scenarios[0].steps = vec![
+            grpc("https://svc.example.com:8443"),
+            grpc("https://svc.example.com:9443"),
+            StepConfig {
+                ws: Some(WsStepConfig::default()),
+                ..Default::default()
+            },
+        ];
+        spec.grpc = Some(GrpcSpecConfig {
+            reflection: true,
+            ..Default::default()
+        });
+        let mut options = RunnerOptions::default()
+            .with_max_grpc_connections(7)
+            .with_max_ws_connections(7);
+        options.grpc_descriptor_pool = Some(
+            crate::protocols::load_descriptor_pool_from_proto_source("a.proto", PROTO).unwrap(),
+        );
+        let runner = ScenarioRunner::new_with_options(
+            spec,
+            OperatorPolicy::default().intersect(&Default::default()),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            options,
+        )
+        .await
+        .unwrap();
+        let rt = &runner.runtime;
+        let connectors: Vec<&Arc<ProtocolConnector>> = rt.target_connectors.values().collect();
+        assert_eq!(connectors.len(), 3);
+        for (i, a) in connectors.iter().enumerate() {
+            assert!(!Arc::ptr_eq(
+                a.tls_config(),
+                rt.protocol_connector.tls_config()
+            ));
+            for b in &connectors[i + 1..] {
+                assert!(!Arc::ptr_eq(a.tls_config(), b.tls_config()));
+            }
+        }
+        // 7 connections over 3 pooled targets: 2 slots each.
+        assert_eq!(rt.grpc.as_ref().unwrap().max_connections, Some(2));
+        assert_eq!(rt.ws.as_ref().unwrap().max_connections, Some(2));
+        assert_eq!(rt.grpc.as_ref().unwrap().slot_id(5), 1);
+    }
+
     #[tokio::test]
     async fn scenario_runner_fails_fast_on_disabled_features_before_feeder_io() {
         use crate::config::SpecKind;
@@ -8843,5 +9809,140 @@ mod tests {
             smoke.steps[0].url,
             "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&ok=1"
         );
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    async fn mixed_http3_targets_get_isolated_h3_clients_and_tls_configs() {
+        use crate::config::{SpecKind, StepConfig, StepProtocol};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.kind = SpecKind::Mixed;
+        spec.scenarios[0].steps = vec![
+            StepConfig {
+                target: Some("https://h3.example.com:443".to_string()),
+                protocol: Some(StepProtocol::Http3),
+                get: Some("/a".to_string()),
+                ..Default::default()
+            },
+            StepConfig {
+                target: Some("https://h3.example.com:8443".to_string()),
+                protocol: Some(StepProtocol::Http3),
+                get: Some("/b".to_string()),
+                ..Default::default()
+            },
+        ];
+        let runner = ScenarioRunner::new_with_options(
+            spec,
+            OperatorPolicy::default().intersect(&Default::default()),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let rt = &runner.runtime;
+        assert!(rt.h3.is_none());
+        assert_eq!(rt.h3_targets.len(), 2);
+        let c1 = rt.h3_targets.get("https://h3.example.com:443").unwrap();
+        let c2 = rt.h3_targets.get("https://h3.example.com:8443").unwrap();
+        assert!(!Arc::ptr_eq(c1, c2));
+        assert!(!Arc::ptr_eq(
+            c1.connector().tls_config(),
+            c2.connector().tls_config()
+        ));
+    }
+
+    #[test]
+    fn register_step_sensitive_headers_taints_literal_siblings_when_connection_init_has_templates()
+    {
+        use crate::config::{StepConfig, WsStepConfig};
+        use serde_json::json;
+
+        let step = StepConfig {
+            ws: Some(WsStepConfig {
+                connection_init: Some(json!({
+                    "authorization": "Bearer literal-init-secret-999",
+                    "nested": { "api_key": "{{rows.dynamic_key}}" },
+                    "prompt_tokens": 1200
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let redactor = Redactor::new();
+        register_step_sensitive_headers(&step, &redactor);
+        assert_eq!(redactor.scrub_str("literal-init-secret-999"), "[REDACTED]");
+        assert_eq!(
+            redactor.scrub_str("{{rows.dynamic_key}}"),
+            "{{rows.dynamic_key}}"
+        );
+        assert_eq!(redactor.scrub_str("1200"), "1200");
+    }
+
+    #[tokio::test]
+    async fn scenario_runner_enforces_effective_allow_hosts_even_when_ssrf_policy_is_none() {
+        use crate::config::{SpecKind, StepConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.kind = SpecKind::Mixed;
+        spec.safety.allow_hosts = vec!["allowed.example.com".to_string()];
+        spec.scenarios[0].steps = vec![StepConfig {
+            target: Some("https://evil.example.com".to_string()),
+            get: Some("/".to_string()),
+            ..Default::default()
+        }];
+        let policy = OperatorPolicy::default().intersect(&spec.safety);
+        let err = match ScenarioRunner::new(
+            spec,
+            policy,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+        )
+        .await
+        {
+            Ok(_) => panic!("disallowed step target must be rejected even with ssrf_policy: None"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            RunnerError::Config(ConfigError::SemanticValidation { .. })
+        ));
+    }
+
+    #[cfg(feature = "protocols")]
+    #[test]
+    fn top_level_grpc_error_mentions_mixed() {
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://example.com"
+grpc:
+  reflection: true
+phases:
+  - { name: p, executor: constant-vus, vus: 1, duration: 1s }
+scenarios:
+  - name: s
+    steps:
+      - { get: / }
+"#;
+        let err = crate::config::validate_str_with_env(
+            yaml,
+            &crate::config::ProcessEnv,
+            crate::config::EnvOptions::default(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("mixed"), "{msg}");
     }
 }

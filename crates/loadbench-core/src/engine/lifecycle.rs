@@ -16,9 +16,13 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::config::checks::{CheckFailure, CompiledJsonPathCheck, compile_jsonpath};
+use crate::config::checks::{
+    CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_graphql_no_errors,
+    evaluate_message_bounds,
+};
 use crate::config::{
-    AuthConfig, CheckConfig, ConfigError, ExtractConfig, SpecKind, StepConfig, parse_duration,
+    AuthConfig, CheckConfig, ConfigError, ExtractSource, GraphQlRequestConfig, GrpcMode, SpecKind,
+    SsePreset, StepConfig, WsSubprotocol, parse_duration,
 };
 use crate::feeders::template::{CompiledTemplate, TemplateContext, TemplateError};
 use crate::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
@@ -77,9 +81,19 @@ pub enum LifecycleError {
 #[derive(Debug, Clone)]
 pub struct CompiledExtractor {
     pub name: String,
-    pub expr: String,
-    pub path: JsonPath,
+    pub source: CompiledExtractSource,
     pub secret: bool,
+}
+
+/// Pre-compiled source of an extracted variable.
+#[derive(Debug, Clone)]
+pub enum CompiledExtractSource {
+    JsonPath {
+        expr: String,
+        path: JsonPath,
+    },
+    /// Lower-cased HTTP response header or gRPC metadata key.
+    Header(String),
 }
 
 /// Pre-compiled check for a scenario/lifecycle step.
@@ -89,14 +103,35 @@ pub struct CompiledCheck {
     pub grpc_status: Option<u16>,
     pub min_events: Option<usize>,
     pub max_events: Option<usize>,
+    pub min_messages: Option<usize>,
+    pub max_messages: Option<usize>,
+    pub graphql_no_errors: bool,
     pub jsonpath: Option<CompiledJsonPathCheck>,
 }
 
 /// Rendered frame payload for a WebSocket step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WsFramePayload {
     Text(String),
     Binary(Bytes),
+    /// One `graphql-transport-ws` subscription.
+    GraphQl(Box<GraphQlSubscription>),
+}
+
+/// Rendered `graphql-transport-ws` subscription.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphQlSubscription {
+    pub init: Option<Value>,
+    pub subscribe: Value,
+    pub max_events: Option<usize>,
+}
+
+/// Pre-compiled `graphql-transport-ws` subscription.
+#[derive(Debug, Clone)]
+pub struct CompiledGraphQlWs {
+    init: Option<CompiledTemplate>,
+    subscribe: CompiledTemplate,
+    max_events: Option<usize>,
 }
 
 /// Protocol-specific compiled step payload ready for hot-path rendering and dispatch.
@@ -118,6 +153,15 @@ pub enum CompiledStepKind {
         payload_template: Option<CompiledTemplate>,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         calls_per_connection: Option<usize>,
+        mode: GrpcMode,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        message_templates: Vec<CompiledTemplate>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        stream_feeder: Option<String>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        send_interval: Option<Duration>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        max_messages: Option<usize>,
     },
     Ws {
         raw_path: String,
@@ -137,6 +181,8 @@ pub enum CompiledStepKind {
         ping_interval: Option<Duration>,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         send_interval: Option<Duration>,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        graphql: Option<Box<CompiledGraphQlWs>>,
     },
     Sse {
         method: Method,
@@ -153,6 +199,8 @@ pub enum CompiledStepKind {
         max_events: Option<usize>,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         collect_events: bool,
+        #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
+        graphql: bool,
     },
 }
 
@@ -161,6 +209,10 @@ pub enum CompiledStepKind {
 pub struct CompiledStep {
     pub label: String,
     pub kind: CompiledStepKind,
+    /// Resolved concrete protocol (never [`SpecKind::Mixed`]).
+    pub protocol: SpecKind,
+    /// Base URL override; `None` means the spec-level target.
+    pub target: Option<String>,
     pub extracts: Vec<CompiledExtractor>,
     pub checks: Vec<CompiledCheck>,
 }
@@ -182,7 +234,15 @@ impl CompiledStep {
         step_idx: usize,
         instance_path: &str,
     ) -> Result<Self, LifecycleError> {
-        let (label, kind) = match spec_kind {
+        let protocol = step.resolve_kind(spec_kind, instance_path)?;
+        let (label, kind) = match protocol {
+            SpecKind::Mixed => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: instance_path.to_string(),
+                    message: "mixed step protocol was not resolved".to_string(),
+                }
+                .into());
+            }
             SpecKind::Http | SpecKind::Http3 => {
                 let (method_str, raw_path) = step.http_method_and_path(instance_path)?;
                 let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
@@ -277,23 +337,24 @@ impl CompiledStep {
                     })?;
                     metadata.push((k.clone(), tmpl));
                 }
-                let payload_template = if let Some(json_val) = &grpc.json {
-                    let serialized = serde_json::to_string(json_val).map_err(|e| {
-                        ConfigError::SemanticValidation {
-                            instance_path: format!("{instance_path}/grpc/json"),
-                            message: format!("failed to serialize grpc json payload: {e}"),
-                        }
-                    })?;
-                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
-                        LifecycleError::Template {
-                            field: format!("{instance_path}/grpc/json"),
-                            source,
-                        }
-                    })?;
-                    Some(tmpl)
-                } else {
-                    None
-                };
+                let payload_template = grpc
+                    .json
+                    .as_ref()
+                    .map(|value| compile_json_template(value, format!("{instance_path}/grpc/json")))
+                    .transpose()?;
+                let message_templates = grpc
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        compile_json_template(value, format!("{instance_path}/grpc/messages/{i}"))
+                    })
+                    .collect::<Result<Vec<_>, LifecycleError>>()?;
+                let send_interval = grpc
+                    .send_interval
+                    .as_deref()
+                    .map(|raw| parse_duration(raw, &format!("{instance_path}/grpc/send_interval")))
+                    .transpose()?;
                 (
                     label,
                     CompiledStepKind::Grpc {
@@ -301,6 +362,11 @@ impl CompiledStep {
                         metadata,
                         payload_template,
                         calls_per_connection: grpc.calls_per_connection,
+                        mode: grpc.mode,
+                        message_templates,
+                        stream_feeder: grpc.stream_feeder.clone(),
+                        send_interval,
+                        max_messages: grpc.max_messages,
                     },
                 )
             }
@@ -376,6 +442,28 @@ impl CompiledStep {
                     .as_deref()
                     .map(|raw| parse_duration(raw, &format!("{instance_path}/ws/send_interval")))
                     .transpose()?;
+                let graphql = match (ws.subprotocol, &ws.graphql) {
+                    (Some(WsSubprotocol::GraphQlTransportWs), Some(request)) => {
+                        Some(Box::new(CompiledGraphQlWs {
+                            init: ws
+                                .connection_init
+                                .as_ref()
+                                .map(|v| {
+                                    compile_json_template(
+                                        v,
+                                        format!("{instance_path}/ws/connection_init"),
+                                    )
+                                })
+                                .transpose()?,
+                            subscribe: compile_json_template(
+                                &graphql_body(request),
+                                format!("{instance_path}/ws/graphql"),
+                            )?,
+                            max_events: ws.max_events,
+                        }))
+                    }
+                    _ => None,
+                };
                 (
                     label,
                     CompiledStepKind::Ws {
@@ -388,6 +476,7 @@ impl CompiledStep {
                         frames: ws.frames.unwrap_or(1),
                         ping_interval,
                         send_interval,
+                        graphql,
                     },
                 )
             }
@@ -399,7 +488,16 @@ impl CompiledStep {
                     }
                     .into());
                 };
-                let method_str = sse.method.as_deref().unwrap_or("GET");
+                let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
+                let method_str =
+                    sse.method
+                        .as_deref()
+                        .unwrap_or(if is_graphql { "POST" } else { "GET" });
+                let graphql_json = sse
+                    .graphql
+                    .as_ref()
+                    .filter(|_| is_graphql)
+                    .map(graphql_body);
                 let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
                     LifecycleError::InvalidMethod {
                         method: method_str.to_string(),
@@ -428,31 +526,32 @@ impl CompiledStep {
                     })?;
                     headers.push((k.clone(), tmpl));
                 }
-                let (body_template, is_json_body) = if let Some(json_val) = &sse.json {
-                    let serialized = serde_json::to_string(json_val).map_err(|e| {
-                        ConfigError::SemanticValidation {
-                            instance_path: format!("{instance_path}/sse/json"),
-                            message: format!("failed to serialize sse json body: {e}"),
-                        }
-                    })?;
-                    let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
-                        LifecycleError::Template {
-                            field: format!("{instance_path}/sse/json"),
-                            source,
-                        }
-                    })?;
-                    (Some(tmpl), true)
-                } else if let Some(raw_body) = &sse.body {
-                    let tmpl = CompiledTemplate::compile(raw_body).map_err(|source| {
-                        LifecycleError::Template {
-                            field: format!("{instance_path}/sse/body"),
-                            source,
-                        }
-                    })?;
-                    (Some(tmpl), false)
-                } else {
-                    (None, false)
-                };
+                let (body_template, is_json_body) =
+                    if let Some(json_val) = sse.json.as_ref().or(graphql_json.as_ref()) {
+                        let serialized = serde_json::to_string(json_val).map_err(|e| {
+                            ConfigError::SemanticValidation {
+                                instance_path: format!("{instance_path}/sse/json"),
+                                message: format!("failed to serialize sse json body: {e}"),
+                            }
+                        })?;
+                        let tmpl = CompiledTemplate::compile(&serialized).map_err(|source| {
+                            LifecycleError::Template {
+                                field: format!("{instance_path}/sse/json"),
+                                source,
+                            }
+                        })?;
+                        (Some(tmpl), true)
+                    } else if let Some(raw_body) = &sse.body {
+                        let tmpl = CompiledTemplate::compile(raw_body).map_err(|source| {
+                            LifecycleError::Template {
+                                field: format!("{instance_path}/sse/body"),
+                                source,
+                            }
+                        })?;
+                        (Some(tmpl), false)
+                    } else {
+                        (None, false)
+                    };
                 (
                     label,
                     CompiledStepKind::Sse {
@@ -464,19 +563,27 @@ impl CompiledStep {
                         is_json_body,
                         max_events: sse.max_events,
                         collect_events: sse.collect_events,
+                        graphql: is_graphql,
                     },
                 )
             }
         };
 
         let mut extracts = Vec::with_capacity(step.extract.len());
-        for (var_name, ExtractConfig { path, secret }) in &step.extract {
-            let compiled = compile_jsonpath(path, &format!("{instance_path}/extract/{var_name}"))?;
+        for (var_name, extract) in &step.extract {
+            let source = match &extract.source {
+                ExtractSource::JsonPath(path) => CompiledExtractSource::JsonPath {
+                    expr: path.clone(),
+                    path: compile_jsonpath(path, &format!("{instance_path}/extract/{var_name}"))?,
+                },
+                ExtractSource::Header(name) | ExtractSource::GrpcMetadata(name) => {
+                    CompiledExtractSource::Header(name.to_ascii_lowercase())
+                }
+            };
             extracts.push(CompiledExtractor {
                 name: var_name.clone(),
-                expr: path.clone(),
-                path: compiled,
-                secret: *secret,
+                source,
+                secret: extract.is_secret(var_name),
             });
         }
 
@@ -491,9 +598,17 @@ impl CompiledStep {
         Ok(Self {
             label,
             kind,
+            protocol,
+            target: step.target.clone(),
             extracts,
             checks,
         })
+    }
+
+    /// Base URL this step dials, given the spec-level target.
+    #[must_use]
+    pub fn target_base<'a>(&'a self, default_target: &'a str) -> &'a str {
+        self.target.as_deref().unwrap_or(default_target)
     }
 
     /// Canonical method tag for traces and error records (`"GET"`, `"GRPC"`, `"WS"`, etc.).
@@ -586,14 +701,21 @@ impl CompiledStep {
     }
 
     /// Render a gRPC step's metadata headers and JSON request payload using `ctx`.
+    ///
+    /// Client/bidi streaming steps render a JSON array with one element per outbound message;
+    /// `rows` supplies the `stream_feeder` rows.
     #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
     pub fn render_grpc_request(
         &self,
         ctx: &TemplateContext,
+        rows: &[BTreeMap<String, String>],
     ) -> Result<(HeaderMap, Value), LifecycleError> {
         let CompiledStepKind::Grpc {
             metadata,
             payload_template,
+            mode,
+            message_templates,
+            stream_feeder,
             ..
         } = &self.kind
         else {
@@ -604,17 +726,24 @@ impl CompiledStep {
         };
 
         let hdrs = render_header_map(&self.label, metadata, ctx)?;
-        let payload = if let Some(tmpl) = payload_template {
-            let rendered =
-                tmpl.render(|k| ctx.get(k))
-                    .map_err(|source| LifecycleError::Template {
-                        field: format!("{}/grpc/json", self.label),
-                        source,
-                    })?;
-            serde_json::from_str(&rendered).map_err(|e| LifecycleError::InvalidJsonPayload {
-                field: format!("{}/grpc/json", self.label),
-                detail: e.to_string(),
-            })?
+        let render = |tmpl: &CompiledTemplate, ctx: &TemplateContext, field: &str| {
+            render_json_template(tmpl, ctx, format!("{}/grpc/{field}", self.label))
+        };
+        let payload = if mode.streams_requests() {
+            let mut messages = Vec::with_capacity(message_templates.len() + rows.len());
+            for tmpl in message_templates {
+                messages.push(render(tmpl, ctx, "messages")?);
+            }
+            if let (Some(feeder), Some(tmpl)) = (stream_feeder, payload_template) {
+                let mut row_ctx = ctx.clone();
+                for row in rows {
+                    row_ctx.insert_feeder_row(feeder, row);
+                    messages.push(render(tmpl, &row_ctx, "json")?);
+                }
+            }
+            Value::Array(messages)
+        } else if let Some(tmpl) = payload_template {
+            render(tmpl, ctx, "json")?
         } else {
             serde_json::json!({})
         };
@@ -634,6 +763,7 @@ impl CompiledStep {
             send_text,
             send_binary_template,
             send_binary,
+            graphql,
             ..
         } = &self.kind
         else {
@@ -657,6 +787,31 @@ impl CompiledStep {
         })?;
 
         let headers = render_header_map(&self.label, compiled_headers, ctx)?;
+
+        if let Some(graphql) = graphql {
+            let mut headers = headers;
+            headers.insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("graphql-transport-ws"),
+            );
+            let subscription = GraphQlSubscription {
+                init: graphql
+                    .init
+                    .as_ref()
+                    .map(|t| {
+                        render_json_template(t, ctx, format!("{}/ws/connection_init", self.label))
+                    })
+                    .transpose()?,
+                subscribe: render_json_template(
+                    &graphql.subscribe,
+                    ctx,
+                    format!("{}/ws/graphql", self.label),
+                )?,
+                max_events: graphql.max_events,
+            };
+            let payload = WsFramePayload::GraphQl(Box::new(subscription));
+            return Ok((uri, headers, payload, full_url));
+        }
 
         let payload = if let Some(tmpl) = send_text {
             let text = tmpl
@@ -747,6 +902,45 @@ impl CompiledStep {
     }
 }
 
+fn compile_json_template(value: &Value, field: String) -> Result<CompiledTemplate, LifecycleError> {
+    let serialized = serde_json::to_string(value).map_err(|e| ConfigError::SemanticValidation {
+        instance_path: field.clone(),
+        message: format!("failed to serialize json payload: {e}"),
+    })?;
+    CompiledTemplate::compile(&serialized)
+        .map_err(|source| LifecycleError::Template { field, source })
+}
+
+fn render_json_template(
+    tmpl: &CompiledTemplate,
+    ctx: &TemplateContext,
+    field: String,
+) -> Result<Value, LifecycleError> {
+    let rendered = tmpl
+        .render(|k| ctx.get(k))
+        .map_err(|source| LifecycleError::Template {
+            field: field.clone(),
+            source,
+        })?;
+    serde_json::from_str(&rendered).map_err(|e| LifecycleError::InvalidJsonPayload {
+        field,
+        detail: e.to_string(),
+    })
+}
+
+/// Standard GraphQL request body.
+fn graphql_body(request: &GraphQlRequestConfig) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("query".to_string(), Value::String(request.query.clone()));
+    if let Some(variables) = &request.variables {
+        body.insert("variables".to_string(), variables.clone());
+    }
+    if let Some(name) = &request.operation_name {
+        body.insert("operationName".to_string(), Value::String(name.clone()));
+    }
+    Value::Object(body)
+}
+
 fn render_header_map(
     step_label: &str,
     compiled_headers: &[(String, CompiledTemplate)],
@@ -782,18 +976,29 @@ fn compile_check(check: &CheckConfig, instance_path: &str) -> Result<CompiledChe
         grpc_status: check.grpc_status,
         min_events: check.min_events,
         max_events: check.max_events,
+        min_messages: check.min_messages,
+        max_messages: check.max_messages,
+        graphql_no_errors: check.graphql_no_errors == Some(true),
         jsonpath,
     })
+}
+
+/// Returns `true` if `path_or_url` begins with an absolute HTTP(S) or WebSocket scheme.
+#[must_use]
+pub(crate) fn is_full_url(path_or_url: &str) -> bool {
+    ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|prefix| {
+            path_or_url
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }
 
 /// Join `target_base` (e.g. `http://127.0.0.1:8080`) with a rendered `path_or_url`.
 #[must_use]
 pub fn join_target_and_path(target_base: &str, path_or_url: &str) -> String {
-    if path_or_url.starts_with("http://")
-        || path_or_url.starts_with("https://")
-        || path_or_url.starts_with("ws://")
-        || path_or_url.starts_with("wss://")
-    {
+    if is_full_url(path_or_url) {
         return path_or_url.to_string();
     }
     let base = target_base.trim_end_matches('/');
@@ -825,6 +1030,48 @@ pub fn evaluate_compiled_grpc_checks(
     evaluate_compiled_checks_with_protocol(checks, None, Some(grpc_status), json_body)
 }
 
+/// Evaluate pre-compiled checks against a WebSocket step; `events_total` is set for subscriptions.
+pub fn evaluate_compiled_ws_checks(
+    checks: &[CompiledCheck],
+    events_total: Option<usize>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    evaluate_compiled_checks_inner(checks, None, None, events_total, json_body, None)
+}
+
+/// Evaluate pre-compiled checks against a `graphql-transport-ws` subscription outcome.
+///
+/// Fails `graphql_no_errors: true` whenever `errored` is true even if `json_body` (`events`)
+/// contains only `next` payloads or hit its retention cap.
+pub fn evaluate_compiled_ws_subscription_checks(
+    checks: &[CompiledCheck],
+    events_total: usize,
+    errored: bool,
+    error_payload: Option<&Value>,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    let err_count = errored.then(|| {
+        error_payload
+            .and_then(|p| p.as_array().map(Vec::len))
+            .unwrap_or(1)
+            .max(1)
+    });
+    evaluate_compiled_checks_inner(checks, None, None, Some(events_total), json_body, err_count)
+}
+
+/// Evaluate pre-compiled checks against a streaming gRPC outcome.
+pub fn evaluate_compiled_grpc_stream_checks(
+    checks: &[CompiledCheck],
+    grpc_status: i32,
+    messages_total: usize,
+    json_body: Option<&Value>,
+) -> Result<(), CheckFailure> {
+    for chk in checks {
+        evaluate_message_bounds(chk.min_messages, chk.max_messages, Some(messages_total))?;
+    }
+    evaluate_compiled_grpc_checks(checks, grpc_status, json_body)
+}
+
 /// Evaluate pre-compiled checks against an SSE HTTP status code, event count, and optional parsed JSON body.
 pub fn evaluate_compiled_sse_checks(
     checks: &[CompiledCheck],
@@ -832,7 +1079,14 @@ pub fn evaluate_compiled_sse_checks(
     events_total: usize,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
-    evaluate_compiled_checks_full(checks, Some(status), None, Some(events_total), json_body)
+    evaluate_compiled_checks_inner(
+        checks,
+        Some(status),
+        None,
+        Some(events_total),
+        json_body,
+        None,
+    )
 }
 
 /// Evaluate pre-compiled checks against HTTP/gRPC status codes and an optional parsed JSON body.
@@ -842,15 +1096,16 @@ pub fn evaluate_compiled_checks_with_protocol(
     grpc_status: Option<i32>,
     json_body: Option<&Value>,
 ) -> Result<(), CheckFailure> {
-    evaluate_compiled_checks_full(checks, http_status, grpc_status, None, json_body)
+    evaluate_compiled_checks_inner(checks, http_status, grpc_status, None, json_body, None)
 }
 
-fn evaluate_compiled_checks_full(
+fn evaluate_compiled_checks_inner(
     checks: &[CompiledCheck],
     http_status: Option<u16>,
     grpc_status: Option<i32>,
     events_total: Option<usize>,
     json_body: Option<&Value>,
+    graphql_err_count: Option<usize>,
 ) -> Result<(), CheckFailure> {
     for chk in checks {
         if let Some(expected) = chk.status {
@@ -887,6 +1142,12 @@ fn evaluate_compiled_checks_full(
                 return Err(CheckFailure::TooManyEvents { max, actual });
             }
         }
+        if chk.graphql_no_errors {
+            if let Some(count) = graphql_err_count {
+                return Err(CheckFailure::GraphQlErrors { count });
+            }
+            evaluate_graphql_no_errors(json_body)?;
+        }
         if let Some(jp) = &chk.jsonpath {
             let body = json_body.ok_or_else(|| CheckFailure::MissingJsonBody {
                 expr: jp.expr.clone(),
@@ -897,76 +1158,81 @@ fn evaluate_compiled_checks_full(
     Ok(())
 }
 
-/// Extract JSONPath variables from `json_body`, returning `(name, value, is_secret)` pairs.
-pub fn extract_from_json(
+/// Extract variables from a response, returning `(name, value, is_secret)` triples.
+pub fn extract_from_response(
     step_label: &str,
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
+    headers: &[(String, String)],
 ) -> Result<Vec<(String, String, bool)>, LifecycleError> {
-    let (out, first_err) = extract_from_json_partial(step_label, extracts, json_body);
+    let (out, first_err) = extract_from_response_partial(step_label, extracts, json_body, headers);
     match first_err {
         Some(err) => Err(err),
         None => Ok(out),
     }
 }
 
-/// Extract JSONPath variables from `json_body`, collecting all matched `(name, value, is_secret)`
-/// entries along with the first [`LifecycleError`] if any extractor failed.
+/// Extract variables from a JSON body and response headers/metadata, collecting all matched
+/// `(name, value, is_secret)` entries along with the first [`LifecycleError`] if any extractor
+/// failed.
 ///
 /// Collecting partial matches allows callers to taint `secret: true` variables into
 /// `EphemeralTaintGuard` even when another extractor on the same step fails.
-pub fn extract_from_json_partial(
+pub fn extract_from_response_partial(
     step_label: &str,
     extracts: &[CompiledExtractor],
     json_body: Option<&Value>,
+    headers: &[(String, String)],
 ) -> (Vec<(String, String, bool)>, Option<LifecycleError>) {
-    if extracts.is_empty() {
-        return (Vec::new(), None);
-    }
-    let Some(body) = json_body else {
-        return (
-            Vec::new(),
-            Some(LifecycleError::Extract {
-                step: step_label.to_string(),
-                var: extracts[0].name.clone(),
-                reason: "response body is not valid JSON".to_string(),
-            }),
-        );
-    };
-
     let mut out = Vec::with_capacity(extracts.len());
     let mut first_err: Option<LifecycleError> = None;
     for ext in extracts {
-        let nodes = ext.path.query(body);
-        let Some(first) = nodes.first() else {
-            if first_err.is_none() {
-                first_err = Some(LifecycleError::Extract {
+        match extract_one(ext, json_body, headers) {
+            Ok(value) => out.push((ext.name.clone(), value, ext.secret)),
+            Err(reason) => {
+                first_err.get_or_insert_with(|| LifecycleError::Extract {
                     step: step_label.to_string(),
                     var: ext.name.clone(),
-                    reason: format!("jsonpath '{}' matched 0 nodes", ext.expr),
+                    reason,
                 });
             }
-            continue;
-        };
-        let value_str = match first {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => {
-                if first_err.is_none() {
-                    first_err = Some(LifecycleError::Extract {
-                        step: step_label.to_string(),
-                        var: ext.name.clone(),
-                        reason: format!("jsonpath '{}' matched null", ext.expr),
-                    });
-                }
-                continue;
-            }
-            other => serde_json::to_string(other).unwrap_or_default(),
-        };
-        out.push((ext.name.clone(), value_str, ext.secret));
+        }
     }
     (out, first_err)
+}
+
+fn extract_one(
+    ext: &CompiledExtractor,
+    json_body: Option<&Value>,
+    headers: &[(String, String)],
+) -> Result<String, String> {
+    match &ext.source {
+        CompiledExtractSource::JsonPath { expr, path } => {
+            let body = json_body.ok_or_else(|| "response body is not valid JSON".to_string())?;
+            let nodes = path.query(body);
+            match nodes.first() {
+                None => Err(format!("jsonpath '{expr}' matched 0 nodes")),
+                Some(Value::Null) => Err(format!("jsonpath '{expr}' matched null")),
+                Some(Value::String(s)) => Ok(s.clone()),
+                Some(Value::Number(n)) => Ok(n.to_string()),
+                Some(Value::Bool(b)) => Ok(b.to_string()),
+                Some(other) => Ok(serde_json::to_string(other).unwrap_or_default()),
+            }
+        }
+        CompiledExtractSource::Header(name) => headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| format!("response header/metadata '{name}' is missing")),
+    }
+}
+
+/// Convert a response [`HeaderMap`] into `(name, value)` pairs.
+pub(crate) fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect()
 }
 
 /// Execute a single compiled HTTP step on `pool` (using `execute_with_redirects` when `ssrf_policy`
@@ -1136,10 +1402,15 @@ pub async fn run_setup(
             )?;
         }
 
-        let extracted = extract_from_json(&compiled.label, &compiled.extracts, json_body.as_ref())?;
+        let extracted = extract_from_response(
+            &compiled.label,
+            &compiled.extracts,
+            json_body.as_ref(),
+            &header_map_to_pairs(&resp.headers),
+        )?;
         for (name, val, is_secret) in extracted {
             if is_secret || is_sensitive_field_name(&name) {
-                redactor.add_global_secret(&val);
+                redactor.add_header_secret(&val);
             }
             ctx.insert(name, val);
         }
@@ -1255,11 +1526,16 @@ async fn run_auth_once(
         )?;
     }
 
-    let extracted = extract_from_json(&compiled.label, &compiled.extracts, json_body.as_ref())?;
+    let extracted = extract_from_response(
+        &compiled.label,
+        &compiled.extracts,
+        json_body.as_ref(),
+        &header_map_to_pairs(&resp.headers),
+    )?;
     let mut next_ctx = (**shared_vars.load()).clone();
     for (name, val, is_secret) in extracted {
         if is_secret || is_sensitive_field_name(&name) {
-            redactor.add_global_secret(&val);
+            redactor.add_header_secret(&val);
         }
         next_ctx.insert(name, val);
     }
@@ -1381,12 +1657,15 @@ async fn execute_teardown_steps(
                         compiled.label
                     ));
                 } else {
-                    if let Ok(extracted) =
-                        extract_from_json(&compiled.label, &compiled.extracts, json_body.as_ref())
-                    {
+                    if let Ok(extracted) = extract_from_response(
+                        &compiled.label,
+                        &compiled.extracts,
+                        json_body.as_ref(),
+                        &header_map_to_pairs(&resp.headers),
+                    ) {
                         for (name, val, is_secret) in extracted {
                             if is_secret || is_sensitive_field_name(&name) {
-                                redactor.add_global_secret(&val);
+                                redactor.add_header_secret(&val);
                             }
                             ctx.insert(name, val);
                         }

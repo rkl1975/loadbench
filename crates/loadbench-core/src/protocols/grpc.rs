@@ -29,7 +29,7 @@ pub use protox::file::{
 use protox::file::{File, FileResolver};
 use serde::de::DeserializeSeed;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
@@ -144,6 +144,18 @@ impl Codec for DynamicCodec {
 
 /// Maximum bytes read per `.proto` file when compiling from `cap_std` handles (16 MiB).
 const MAX_CAP_PROTO_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum serialized `FileDescriptorSet` file size read from disk (16 MiB).
+pub const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum reflection request/response rounds when resolving transitive dependencies.
+pub const MAX_REFLECTION_ROUNDS: usize = 64;
+
+/// Maximum distinct descriptor files collected during gRPC server reflection.
+pub const MAX_REFLECTION_FILES: usize = 256;
+
+/// Maximum cumulative raw `FileDescriptorProto` bytes buffered during gRPC server reflection (16 MiB).
+pub const MAX_REFLECTION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compile `.proto` files on disk into a [`DescriptorPool`] using `protox` (zero `protoc` binary).
 pub fn load_descriptor_pool_from_proto_files<P1: AsRef<Path>, P2: AsRef<Path>>(
@@ -377,6 +389,35 @@ pub fn load_descriptor_pool_from_proto_source(
         .map_err(|e| ProtocolError::Proto(format!("invalid descriptor set: {e}")))
 }
 
+/// Read a serialized `FileDescriptorSet` file from disk, enforcing [`MAX_DESCRIPTOR_BYTES`].
+pub fn read_descriptor_set_file(path: impl AsRef<Path>) -> Result<Vec<u8>, ProtocolError> {
+    let path = path.as_ref();
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ProtocolError::Proto(format!(
+            "descriptor_set '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_DESCRIPTOR_BYTES as u64 {
+        return Err(ProtocolError::Proto(format!(
+            "descriptor_set '{}' exceeds maximum allowed size ({MAX_DESCRIPTOR_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_DESCRIPTOR_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(ProtocolError::Proto(format!(
+            "descriptor_set '{}' exceeds maximum allowed size ({MAX_DESCRIPTOR_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 /// Decode a serialized `FileDescriptorSet` protobuf payload into a [`DescriptorPool`].
 pub fn load_descriptor_pool_from_bytes(bytes: &[u8]) -> Result<DescriptorPool, ProtocolError> {
     DescriptorPool::decode(bytes)
@@ -389,6 +430,36 @@ pub fn encode_descriptor_pool(pool: &DescriptorPool) -> Vec<u8> {
     pool.encode_to_vec()
 }
 
+/// Merge several serialized `FileDescriptorSet`s (e.g. reflected from different targets) into one.
+///
+/// Identical files are deduplicated; the same file name with different contents is an error.
+pub fn merge_descriptor_sets<B: AsRef<[u8]>>(sets: &[B]) -> Result<Vec<u8>, ProtocolError> {
+    // `DescriptorPool` silently keeps the first file of a given name, so compare explicitly.
+    let mut by_name: HashMap<String, FileDescriptorProto> = HashMap::new();
+    for set in sets {
+        let decoded = FileDescriptorSet::decode(set.as_ref())
+            .map_err(|e| ProtocolError::Proto(format!("invalid FileDescriptorSet: {e}")))?;
+        for file in decoded.file {
+            let name = file.name().to_string();
+            match by_name.get(&name) {
+                Some(existing) if *existing != file => {
+                    return Err(ProtocolError::Proto(format!(
+                        "conflicting gRPC descriptors across targets: '{name}' differs"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    by_name.insert(name, file);
+                }
+            }
+        }
+    }
+    let file = topo_sort_descriptors(by_name.into_values().collect());
+    let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file })
+        .map_err(|e| ProtocolError::Proto(format!("invalid merged descriptor set: {e}")))?;
+    Ok(encode_descriptor_pool(&pool))
+}
+
 /// Resolve a `Spec`'s [`GrpcSpecConfig`](crate::config::GrpcSpecConfig) once into serialized
 /// `FileDescriptorSet` bytes (supporting `descriptor_set`, `proto_files`+`include_paths`,
 /// and `reflection: true`).
@@ -398,7 +469,7 @@ pub async fn resolve_grpc_descriptor_bytes(
     target_uri: &Uri,
 ) -> Result<Vec<u8>, ProtocolError> {
     let pool = if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
-        let bytes = std::fs::read(desc_path)?;
+        let bytes = read_descriptor_set_file(desc_path)?;
         load_descriptor_pool_from_bytes(&bytes)?
     } else if !grpc_cfg.proto_files.is_empty() {
         load_descriptor_pool_from_proto_files(&grpc_cfg.proto_files, &grpc_cfg.include_paths)?
@@ -638,10 +709,52 @@ pub struct DynamicGrpcStream {
     metadata: HeaderMap,
     started_at: Instant,
     first_message_at: Option<Instant>,
+    last_message_at: Option<Instant>,
+    last_interval: Option<Duration>,
     message_count: u64,
+    /// Held until the stream is drained or dropped so streams count against `max_in_flight`.
+    _in_flight_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl DynamicGrpcStream {
+    fn new(
+        response: tonic::Response<Streaming<DynamicMessage>>,
+        started_at: Instant,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
+        let metadata = metadata_to_headers(response.metadata());
+        Self {
+            inner: response.into_inner(),
+            metadata,
+            started_at,
+            first_message_at: None,
+            last_message_at: None,
+            last_interval: None,
+            message_count: 0,
+            _in_flight_permit: permit,
+        }
+    }
+
+    async fn next_raw(&mut self) -> Result<Option<DynamicMessage>, Box<Status>> {
+        let msg = self.inner.message().await.map_err(Box::new)?;
+        if msg.is_some() {
+            let now = Instant::now();
+            self.last_interval = self
+                .last_message_at
+                .map(|prev| now.saturating_duration_since(prev));
+            self.first_message_at.get_or_insert(now);
+            self.last_message_at = Some(now);
+            self.message_count += 1;
+        }
+        Ok(msg)
+    }
+
+    /// Interval between the two most recently received messages.
+    #[must_use]
+    pub const fn last_message_interval(&self) -> Option<Duration> {
+        self.last_interval
+    }
+
     /// Initial response metadata headers returned by the gRPC server.
     #[must_use]
     pub fn metadata(&self) -> &HeaderMap {
@@ -650,20 +763,9 @@ impl DynamicGrpcStream {
 
     /// Receive the next [`DynamicMessage`] from the stream, returning `Ok(None)` on clean EOF.
     pub async fn next_message(&mut self) -> Result<Option<DynamicMessage>, ProtocolError> {
-        match self.inner.message().await {
-            Ok(Some(msg)) => {
-                if self.first_message_at.is_none() {
-                    self.first_message_at = Some(Instant::now());
-                }
-                self.message_count += 1;
-                Ok(Some(msg))
-            }
-            Ok(None) => Ok(None),
-            Err(status) => Err(ProtocolError::GrpcStatus {
-                code: status.code() as i32,
-                message: status.message().to_owned(),
-            }),
-        }
+        self.next_raw()
+            .await
+            .map_err(|status| status_to_protocol_error(*status))
     }
 
     /// Collect all remaining messages in the stream.
@@ -687,6 +789,105 @@ impl DynamicGrpcStream {
     pub const fn message_count(&self) -> u64 {
         self.message_count
     }
+}
+
+/// Maximum decoded response messages a [`GrpcStreamOutcome`] retains for checks and extraction.
+pub const MAX_RETAINED_STREAM_MESSAGES: usize = 1_024;
+/// Maximum encoded bytes of retained response messages per call.
+pub const MAX_RETAINED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum inter-message intervals kept per call for `<step>:inter_msg`.
+pub const MAX_INTERVAL_SAMPLES: usize = 10_000;
+
+/// Limits applied while draining a streaming gRPC call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GrpcStreamOptions {
+    /// Stop (and cancel the RPC) after this many received messages.
+    pub max_messages: Option<usize>,
+    /// Retain decoded messages as JSON, up to [`MAX_RETAINED_STREAM_MESSAGES`].
+    pub collect_messages: bool,
+    /// Delay between consecutive outbound messages.
+    pub send_interval: Option<Duration>,
+}
+
+/// Outcome of a streaming gRPC call, preserving partial results, trailers, and non-OK status.
+#[derive(Debug, Clone)]
+pub struct GrpcStreamOutcome {
+    pub status_code: i32,
+    pub status_message: String,
+    /// Retained response messages (empty unless `collect_messages`).
+    pub messages: Vec<serde_json::Value>,
+    /// Total messages received, including those not retained.
+    pub message_count: u64,
+    /// Initial response metadata merged with trailers.
+    pub metadata: HeaderMap,
+    pub latency: Duration,
+    /// Time to first response message.
+    pub ttfm: Option<Duration>,
+    /// Inter-message intervals (first [`MAX_INTERVAL_SAMPLES`]).
+    pub inter_msg: Vec<Duration>,
+    retained_bytes: usize,
+}
+
+impl GrpcStreamOutcome {
+    fn new() -> Result<Self, ProtocolError> {
+        Ok(Self {
+            status_code: Code::Ok as i32,
+            status_message: String::new(),
+            messages: Vec::new(),
+            message_count: 0,
+            metadata: HeaderMap::new(),
+            latency: Duration::ZERO,
+            ttfm: None,
+            inter_msg: Vec::new(),
+            retained_bytes: 0,
+        })
+    }
+
+    fn set_status(&mut self, status: &Status, started: Instant, limit: Duration) {
+        // tonic reports its own endpoint timeout as `Cancelled`; surface it as a deadline.
+        let timed_out = status.code() == Code::Cancelled && started.elapsed() >= limit;
+        self.status_code = if timed_out {
+            Code::DeadlineExceeded as i32
+        } else {
+            status.code() as i32
+        };
+        self.status_message = status.message().to_owned();
+        self.metadata.extend(metadata_to_headers(status.metadata()));
+    }
+
+    fn set_deadline_exceeded(&mut self, limit: Duration) {
+        self.status_code = Code::DeadlineExceeded as i32;
+        self.status_message = format!("stream exceeded timeouts.request ({limit:?})");
+    }
+
+    fn push(&mut self, msg: &DynamicMessage, collect: bool) -> Result<(), ProtocolError> {
+        let size = msg.encoded_len();
+        if collect
+            && self.messages.len() < MAX_RETAINED_STREAM_MESSAGES
+            && self.retained_bytes + size <= MAX_RETAINED_STREAM_BYTES
+        {
+            self.retained_bytes += size;
+            self.messages.push(dynamic_message_to_json(msg)?);
+        }
+        Ok(())
+    }
+}
+
+/// Pace outbound messages: the first is immediate, the rest wait `interval`.
+fn paced_stream(
+    messages: Vec<DynamicMessage>,
+    interval: Option<Duration>,
+) -> impl Stream<Item = DynamicMessage> + Send + 'static {
+    futures_util::stream::iter(messages.into_iter().enumerate()).then(
+        move |(idx, msg)| async move {
+            if idx > 0
+                && let Some(delay) = interval
+            {
+                tokio::time::sleep(delay).await;
+            }
+            msg
+        },
+    )
 }
 
 /// Dynamic gRPC client backed by a [`DescriptorPool`] and an SSRF-pinned [`ProtocolConnector`].
@@ -913,34 +1114,24 @@ impl DynamicGrpcClient {
         payload: DynamicMessage,
         metadata: Option<&HeaderMap>,
     ) -> Result<DynamicGrpcStream, ProtocolError> {
-        self.connector.limiter().check()?;
-        let _permit = self.connector.acquire_in_flight_permit()?;
+        Ok(self.open_server_stream(method, payload, metadata).await?)
+    }
 
-        let desc = self.resolve_method(method)?;
-        let path = method_path(&desc)?;
-        let codec = DynamicCodec::from_method(&desc);
+    async fn open_server_stream(
+        &self,
+        method: &str,
+        payload: DynamicMessage,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<DynamicGrpcStream, StreamCallError> {
+        let (mut client, path, codec, permit) = self.prepare_call(method)?;
         let req = build_tonic_request(payload, metadata)?;
-
         let started_at = Instant::now();
-        let mut client = Grpc::new(self.channel.clone());
-        client
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
-
+        ready(&mut client).await?;
         let response = client
             .server_streaming(req, path, codec)
             .await
-            .map_err(status_to_protocol_error)?;
-
-        let resp_headers = metadata_to_headers(response.metadata());
-        Ok(DynamicGrpcStream {
-            inner: response.into_inner(),
-            metadata: resp_headers,
-            started_at,
-            first_message_at: None,
-            message_count: 0,
-        })
+            .map_err(|status| StreamCallError::Status(Box::new(status)))?;
+        Ok(DynamicGrpcStream::new(response, started_at, permit))
     }
 
     /// Invoke a client-streaming gRPC call.
@@ -953,33 +1144,33 @@ impl DynamicGrpcClient {
     where
         S: Stream<Item = DynamicMessage> + Send + 'static,
     {
-        self.connector.limiter().check()?;
-        let _permit = self.connector.acquire_in_flight_permit()?;
-
-        let desc = self.resolve_method(method)?;
-        let path = method_path(&desc)?;
-        let codec = DynamicCodec::from_method(&desc);
-        let req = build_tonic_request(requests, metadata)?;
-
         let started = Instant::now();
-        let mut client = Grpc::new(self.channel.clone());
-        client
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
-
-        let response = client
-            .client_streaming(req, path, codec)
-            .await
-            .map_err(status_to_protocol_error)?;
-
+        let response = self.call_client_stream(method, requests, metadata).await?;
         let latency = started.elapsed();
-        let resp_headers = metadata_to_headers(response.metadata());
+        let metadata = metadata_to_headers(response.metadata());
         Ok(GrpcUnaryResponse {
             message: response.into_inner(),
-            metadata: resp_headers,
+            metadata,
             latency,
         })
+    }
+
+    async fn call_client_stream<S>(
+        &self,
+        method: &str,
+        requests: S,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<tonic::Response<DynamicMessage>, StreamCallError>
+    where
+        S: Stream<Item = DynamicMessage> + Send + 'static,
+    {
+        let (mut client, path, codec, _permit) = self.prepare_call(method)?;
+        let req = build_tonic_request(requests, metadata)?;
+        ready(&mut client).await?;
+        client
+            .client_streaming(req, path, codec)
+            .await
+            .map_err(|status| StreamCallError::Status(Box::new(status)))
     }
 
     /// Invoke a bidirectional-streaming gRPC call.
@@ -992,35 +1183,211 @@ impl DynamicGrpcClient {
     where
         S: Stream<Item = DynamicMessage> + Send + 'static,
     {
-        self.connector.limiter().check()?;
-        let _permit = self.connector.acquire_in_flight_permit()?;
+        Ok(self.open_bidi_stream(method, requests, metadata).await?)
+    }
 
-        let desc = self.resolve_method(method)?;
-        let path = method_path(&desc)?;
-        let codec = DynamicCodec::from_method(&desc);
+    async fn open_bidi_stream<S>(
+        &self,
+        method: &str,
+        requests: S,
+        metadata: Option<&HeaderMap>,
+    ) -> Result<DynamicGrpcStream, StreamCallError>
+    where
+        S: Stream<Item = DynamicMessage> + Send + 'static,
+    {
+        let (mut client, path, codec, permit) = self.prepare_call(method)?;
         let req = build_tonic_request(requests, metadata)?;
-
         let started_at = Instant::now();
-        let mut client = Grpc::new(self.channel.clone());
-        client
-            .ready()
-            .await
-            .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))?;
-
+        ready(&mut client).await?;
         let response = client
             .streaming(req, path, codec)
             .await
-            .map_err(status_to_protocol_error)?;
-
-        let resp_headers = metadata_to_headers(response.metadata());
-        Ok(DynamicGrpcStream {
-            inner: response.into_inner(),
-            metadata: resp_headers,
-            started_at,
-            first_message_at: None,
-            message_count: 0,
-        })
+            .map_err(|status| StreamCallError::Status(Box::new(status)))?;
+        Ok(DynamicGrpcStream::new(response, started_at, permit))
     }
+
+    /// Apply policy gates and resolve everything needed to start a streaming call.
+    #[allow(clippy::type_complexity)]
+    fn prepare_call(
+        &self,
+        method: &str,
+    ) -> Result<
+        (
+            Grpc<Channel>,
+            PathAndQuery,
+            DynamicCodec,
+            Option<OwnedSemaphorePermit>,
+        ),
+        ProtocolError,
+    > {
+        self.connector.limiter().check()?;
+        let permit = self.connector.acquire_in_flight_permit()?;
+        let desc = self.resolve_method(method)?;
+        let path = method_path(&desc)?;
+        let codec = DynamicCodec::from_method(&desc);
+        Ok((Grpc::new(self.channel.clone()), path, codec, permit))
+    }
+
+    /// Invoke a server-streaming call with a JSON request, draining it within `timeouts.request`.
+    pub async fn server_streaming_json_outcome(
+        &self,
+        method: &str,
+        request_json: &serde_json::Value,
+        metadata: Option<&HeaderMap>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let desc = self.resolve_method(method)?;
+        let payload = json_to_dynamic_message(&desc.input(), request_json)?;
+        self.drain_outcome(self.open_server_stream(method, payload, metadata), options)
+            .await
+    }
+
+    /// Invoke a bidirectional-streaming call with JSON requests, draining it within
+    /// `timeouts.request`.
+    pub async fn bidi_streaming_json_outcome(
+        &self,
+        method: &str,
+        requests_json: &[serde_json::Value],
+        metadata: Option<&HeaderMap>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let messages = self.encode_requests(method, requests_json)?;
+        let requests = paced_stream(messages, options.send_interval);
+        self.drain_outcome(self.open_bidi_stream(method, requests, metadata), options)
+            .await
+    }
+
+    /// Invoke a client-streaming call with JSON requests, completing within `timeouts.request`.
+    pub async fn client_streaming_json_outcome(
+        &self,
+        method: &str,
+        requests_json: &[serde_json::Value],
+        metadata: Option<&HeaderMap>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let messages = self.encode_requests(method, requests_json)?;
+        let requests = paced_stream(messages, options.send_interval);
+        let mut outcome = GrpcStreamOutcome::new()?;
+        let limit = self.connector.timeouts().request;
+        let started = Instant::now();
+        let call = self.call_client_stream(method, requests, metadata);
+        match tokio::time::timeout(limit, call).await {
+            Err(_) => outcome.set_deadline_exceeded(limit),
+            Ok(Err(StreamCallError::Protocol(err))) => return Err(err),
+            Ok(Err(StreamCallError::Status(status))) => {
+                outcome.set_status(&status, started, limit);
+            }
+            Ok(Ok(response)) => {
+                outcome.metadata = metadata_to_headers(response.metadata());
+                outcome.ttfm = Some(started.elapsed());
+                outcome.message_count = 1;
+                outcome.push(response.get_ref(), options.collect_messages)?;
+            }
+        }
+        outcome.latency = started.elapsed();
+        Ok(outcome)
+    }
+
+    fn encode_requests(
+        &self,
+        method: &str,
+        requests_json: &[serde_json::Value],
+    ) -> Result<Vec<DynamicMessage>, ProtocolError> {
+        let input = self.resolve_method(method)?.input();
+        requests_json
+            .iter()
+            .map(|value| json_to_dynamic_message(&input, value))
+            .collect()
+    }
+
+    async fn drain_outcome(
+        &self,
+        open: impl Future<Output = Result<DynamicGrpcStream, StreamCallError>>,
+        options: GrpcStreamOptions,
+    ) -> Result<GrpcStreamOutcome, ProtocolError> {
+        let mut outcome = GrpcStreamOutcome::new()?;
+        let limit = self.connector.timeouts().request;
+        let started = Instant::now();
+        // `outcome` lives outside the timed future so a deadline keeps partial results.
+        let drained = tokio::time::timeout(limit, async {
+            let mut stream = match open.await {
+                Ok(stream) => stream,
+                Err(StreamCallError::Protocol(err)) => return Err(err),
+                Err(StreamCallError::Status(status)) => {
+                    outcome.set_status(&status, started, limit);
+                    return Ok(());
+                }
+            };
+            outcome.metadata = stream.metadata().clone();
+            loop {
+                match stream.next_raw().await {
+                    Ok(Some(msg)) => {
+                        outcome.message_count = stream.message_count();
+                        if outcome.ttfm.is_none() {
+                            outcome.ttfm = stream.time_to_first_message();
+                        }
+                        if let Some(interval) = stream.last_message_interval()
+                            && outcome.inter_msg.len() < MAX_INTERVAL_SAMPLES
+                        {
+                            outcome.inter_msg.push(interval);
+                        }
+                        outcome.push(&msg, options.collect_messages)?;
+                        if options
+                            .max_messages
+                            .is_some_and(|max| outcome.message_count >= max as u64)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Ok(None) => {
+                        if let Ok(Some(trailers)) = stream.inner.trailers().await {
+                            outcome.metadata.extend(metadata_to_headers(&trailers));
+                        }
+                        return Ok(());
+                    }
+                    Err(status) => {
+                        outcome.set_status(&status, started, limit);
+                        return Ok(());
+                    }
+                }
+            }
+        })
+        .await;
+        match drained {
+            Ok(result) => result?,
+            Err(_) => outcome.set_deadline_exceeded(limit),
+        }
+        outcome.latency = started.elapsed();
+        Ok(outcome)
+    }
+}
+
+/// Streaming call failure that keeps the full [`Status`] (including trailers).
+enum StreamCallError {
+    Protocol(ProtocolError),
+    Status(Box<Status>),
+}
+
+impl From<ProtocolError> for StreamCallError {
+    fn from(err: ProtocolError) -> Self {
+        Self::Protocol(err)
+    }
+}
+
+impl From<StreamCallError> for ProtocolError {
+    fn from(err: StreamCallError) -> Self {
+        match err {
+            StreamCallError::Protocol(err) => err,
+            StreamCallError::Status(status) => status_to_protocol_error(*status),
+        }
+    }
+}
+
+async fn ready(client: &mut Grpc<Channel>) -> Result<(), ProtocolError> {
+    client
+        .ready()
+        .await
+        .map_err(|e| ProtocolError::Grpc(format!("gRPC channel not ready: {e}")))
 }
 
 fn method_path(desc: &MethodDescriptor) -> Result<PathAndQuery, ProtocolError> {
@@ -1082,6 +1449,92 @@ async fn fetch_descriptor_pool_via_reflection(
     }
 }
 
+struct ReflectionCollector {
+    rounds: usize,
+    total_bytes: usize,
+    seen_names: HashSet<String>,
+    requested_files: HashSet<String>,
+    files: Vec<FileDescriptorProto>,
+}
+
+impl ReflectionCollector {
+    fn new() -> Self {
+        Self {
+            rounds: 0,
+            total_bytes: 0,
+            seen_names: HashSet::new(),
+            requested_files: HashSet::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn begin_round(&mut self) -> Result<(), ProtocolError> {
+        self.rounds += 1;
+        if self.rounds > MAX_REFLECTION_ROUNDS {
+            return Err(ProtocolError::Proto(format!(
+                "gRPC reflection exceeded maximum of {MAX_REFLECTION_ROUNDS} dependency rounds"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ingest_descriptor_bytes(&mut self, raw: &[u8]) -> Result<Vec<String>, ProtocolError> {
+        // Count cumulative raw descriptor bytes BEFORE decoding and regardless of duplicate names
+        // so a reflection server cannot bypass the cap via duplicate-name replay or decode CPU bombs.
+        self.total_bytes = self.total_bytes.checked_add(raw.len()).ok_or_else(|| {
+            ProtocolError::Proto(format!(
+                "gRPC reflection descriptor payload exceeds maximum of {MAX_REFLECTION_BYTES} bytes"
+            ))
+        })?;
+        if self.total_bytes > MAX_REFLECTION_BYTES {
+            return Err(ProtocolError::Proto(format!(
+                "gRPC reflection descriptor payload exceeds maximum of {MAX_REFLECTION_BYTES} bytes"
+            )));
+        }
+
+        let fdp = FileDescriptorProto::decode(raw).map_err(|e| {
+            ProtocolError::Proto(format!("invalid reflection FileDescriptorProto: {e}"))
+        })?;
+        let name = fdp.name.clone().unwrap_or_default();
+        if self.seen_names.insert(name) {
+            if self.files.len() >= MAX_REFLECTION_FILES {
+                return Err(ProtocolError::Proto(format!(
+                    "gRPC reflection exceeded maximum of {MAX_REFLECTION_FILES} descriptor files"
+                )));
+            }
+            let mut new_deps = Vec::new();
+            for dep in &fdp.dependency {
+                if !self.seen_names.contains(dep) && self.requested_files.insert(dep.clone()) {
+                    if self.requested_files.len() > MAX_REFLECTION_FILES {
+                        return Err(ProtocolError::Proto(format!(
+                            "gRPC reflection exceeded maximum of {MAX_REFLECTION_FILES} descriptor files"
+                        )));
+                    }
+                    new_deps.push(dep.clone());
+                }
+            }
+            self.files.push(fdp);
+            return Ok(new_deps);
+        }
+        Ok(Vec::new())
+    }
+
+    fn finish(self) -> Result<DescriptorPool, ProtocolError> {
+        let sorted = topo_sort_descriptors(self.files);
+        DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
+            .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+    }
+}
+
+fn validate_reflection_service_list(services: &[&str]) -> Result<Vec<String>, ProtocolError> {
+    if services.len() > MAX_REFLECTION_FILES {
+        return Err(ProtocolError::Proto(format!(
+            "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+        )));
+    }
+    Ok(services.iter().map(|s| (*s).to_owned()).collect())
+}
+
 async fn fetch_reflection_v1(
     channel: Channel,
     services: &[&str],
@@ -1098,14 +1551,29 @@ async fn fetch_reflection_v1(
             .await
             .map_err(status_to_protocol_error)?
             .into_inner();
+        let mut seen_services = HashSet::new();
         let mut names = Vec::new();
+        let mut total_listed = 0usize;
         while let Some(msg) = resp.next().await {
             let msg = msg.map_err(status_to_protocol_error)?;
             match msg.message_response {
                 Some(V1MessageResponse::ListServicesResponse(list)) => {
                     for svc in list.service {
                         if !svc.name.starts_with("grpc.reflection.") {
-                            names.push(svc.name);
+                            total_listed += 1;
+                            if total_listed > MAX_REFLECTION_FILES * 4 {
+                                return Err(ProtocolError::Proto(format!(
+                                    "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                )));
+                            }
+                            if seen_services.insert(svc.name.clone()) {
+                                if names.len() >= MAX_REFLECTION_FILES {
+                                    return Err(ProtocolError::Proto(format!(
+                                        "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                    )));
+                                }
+                                names.push(svc.name);
+                            }
                         }
                     }
                 }
@@ -1120,11 +1588,10 @@ async fn fetch_reflection_v1(
         }
         names
     } else {
-        services.iter().map(|s| (*s).to_owned()).collect()
+        validate_reflection_service_list(services)?
     };
 
-    let mut seen_names = HashSet::new();
-    let mut files = Vec::new();
+    let mut collector = ReflectionCollector::new();
     let mut pending_reqs: Vec<V1ReflectionRequest> = target_services
         .into_iter()
         .map(|sym| V1ReflectionRequest {
@@ -1132,9 +1599,9 @@ async fn fetch_reflection_v1(
             message_request: Some(V1MessageRequest::FileContainingSymbol(sym)),
         })
         .collect();
-    let mut requested_files = HashSet::new();
 
     while !pending_reqs.is_empty() {
+        collector.begin_round()?;
         let mut resp = client
             .server_reflection_info(futures_util::stream::iter(std::mem::take(
                 &mut pending_reqs,
@@ -1148,25 +1615,11 @@ async fn fetch_reflection_v1(
             match msg.message_response {
                 Some(V1MessageResponse::FileDescriptorResponse(fd_resp)) => {
                     for raw in fd_resp.file_descriptor_proto {
-                        let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
-                            ProtocolError::Proto(format!(
-                                "invalid reflection FileDescriptorProto: {e}"
-                            ))
-                        })?;
-                        let name = fdp.name.clone().unwrap_or_default();
-                        if seen_names.insert(name) {
-                            for dep in &fdp.dependency {
-                                if !seen_names.contains(dep) && requested_files.insert(dep.clone())
-                                {
-                                    pending_reqs.push(V1ReflectionRequest {
-                                        host: String::new(),
-                                        message_request: Some(V1MessageRequest::FileByFilename(
-                                            dep.clone(),
-                                        )),
-                                    });
-                                }
-                            }
-                            files.push(fdp);
+                        for dep in collector.ingest_descriptor_bytes(raw.as_slice())? {
+                            pending_reqs.push(V1ReflectionRequest {
+                                host: String::new(),
+                                message_request: Some(V1MessageRequest::FileByFilename(dep)),
+                            });
                         }
                     }
                 }
@@ -1181,9 +1634,7 @@ async fn fetch_reflection_v1(
         }
     }
 
-    let sorted = topo_sort_descriptors(files);
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
-        .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+    collector.finish()
 }
 
 async fn fetch_reflection_v1alpha(
@@ -1202,14 +1653,29 @@ async fn fetch_reflection_v1alpha(
             .await
             .map_err(status_to_protocol_error)?
             .into_inner();
+        let mut seen_services = HashSet::new();
         let mut names = Vec::new();
+        let mut total_listed = 0usize;
         while let Some(msg) = resp.next().await {
             let msg = msg.map_err(status_to_protocol_error)?;
             match msg.message_response {
                 Some(V1AlphaMessageResponse::ListServicesResponse(list)) => {
                     for svc in list.service {
                         if !svc.name.starts_with("grpc.reflection.") {
-                            names.push(svc.name);
+                            total_listed += 1;
+                            if total_listed > MAX_REFLECTION_FILES * 4 {
+                                return Err(ProtocolError::Proto(format!(
+                                    "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                )));
+                            }
+                            if seen_services.insert(svc.name.clone()) {
+                                if names.len() >= MAX_REFLECTION_FILES {
+                                    return Err(ProtocolError::Proto(format!(
+                                        "gRPC reflection service list exceeds maximum of {MAX_REFLECTION_FILES} services"
+                                    )));
+                                }
+                                names.push(svc.name);
+                            }
                         }
                     }
                 }
@@ -1224,11 +1690,10 @@ async fn fetch_reflection_v1alpha(
         }
         names
     } else {
-        services.iter().map(|s| (*s).to_owned()).collect()
+        validate_reflection_service_list(services)?
     };
 
-    let mut seen_names = HashSet::new();
-    let mut files = Vec::new();
+    let mut collector = ReflectionCollector::new();
     let mut pending_reqs: Vec<V1AlphaReflectionRequest> = target_services
         .into_iter()
         .map(|sym| V1AlphaReflectionRequest {
@@ -1236,9 +1701,9 @@ async fn fetch_reflection_v1alpha(
             message_request: Some(V1AlphaMessageRequest::FileContainingSymbol(sym)),
         })
         .collect();
-    let mut requested_files = HashSet::new();
 
     while !pending_reqs.is_empty() {
+        collector.begin_round()?;
         let mut resp = client
             .server_reflection_info(futures_util::stream::iter(std::mem::take(
                 &mut pending_reqs,
@@ -1252,25 +1717,11 @@ async fn fetch_reflection_v1alpha(
             match msg.message_response {
                 Some(V1AlphaMessageResponse::FileDescriptorResponse(fd_resp)) => {
                     for raw in fd_resp.file_descriptor_proto {
-                        let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
-                            ProtocolError::Proto(format!(
-                                "invalid reflection FileDescriptorProto: {e}"
-                            ))
-                        })?;
-                        let name = fdp.name.clone().unwrap_or_default();
-                        if seen_names.insert(name) {
-                            for dep in &fdp.dependency {
-                                if !seen_names.contains(dep) && requested_files.insert(dep.clone())
-                                {
-                                    pending_reqs.push(V1AlphaReflectionRequest {
-                                        host: String::new(),
-                                        message_request: Some(
-                                            V1AlphaMessageRequest::FileByFilename(dep.clone()),
-                                        ),
-                                    });
-                                }
-                            }
-                            files.push(fdp);
+                        for dep in collector.ingest_descriptor_bytes(raw.as_slice())? {
+                            pending_reqs.push(V1AlphaReflectionRequest {
+                                host: String::new(),
+                                message_request: Some(V1AlphaMessageRequest::FileByFilename(dep)),
+                            });
                         }
                     }
                 }
@@ -1285,9 +1736,7 @@ async fn fetch_reflection_v1alpha(
         }
     }
 
-    let sorted = topo_sort_descriptors(files);
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: sorted })
-        .map_err(|e| ProtocolError::Proto(format!("invalid reflection descriptor set: {e}")))
+    collector.finish()
 }
 
 fn topo_sort_descriptors(files: Vec<FileDescriptorProto>) -> Vec<FileDescriptorProto> {
@@ -1476,6 +1925,33 @@ pub async fn run_grpc_scenario(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merged_descriptor_sets_reject_same_name_with_different_contents() {
+        let set = |src: &str| {
+            encode_descriptor_pool(
+                &load_descriptor_pool_from_proto_source("api.proto", src).unwrap(),
+            )
+        };
+        let a = set("syntax = \"proto3\"; package a; message M {}");
+        let b = set("syntax = \"proto3\"; package b; message M {}");
+        let err = merge_descriptor_sets(&[a.clone(), b]).unwrap_err();
+        assert!(err.to_string().contains("'api.proto' differs"), "{err}");
+
+        let merged = merge_descriptor_sets(&[a.clone(), a.clone()]).unwrap();
+        assert!(load_descriptor_pool_from_bytes(&merged).is_ok());
+        let other = encode_descriptor_pool(
+            &load_descriptor_pool_from_proto_source(
+                "other.proto",
+                "syntax = \"proto3\"; package o; message N {}",
+            )
+            .unwrap(),
+        );
+        let union =
+            load_descriptor_pool_from_bytes(&merge_descriptor_sets(&[a, other]).unwrap()).unwrap();
+        assert!(union.get_message_by_name("a.M").is_some());
+        assert!(union.get_message_by_name("o.N").is_some());
+    }
+
     use super::*;
 
     #[test]
@@ -1560,5 +2036,66 @@ service OrderService {
             .expect("resolve method from cap_std pool");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "loadbench_grpc_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_descriptor_set_file_rejects_oversized_and_non_regular_files() {
+        assert_eq!(MAX_DESCRIPTOR_BYTES, 16 * 1024 * 1024);
+        let guard = TempDirGuard::new("desc_cap");
+
+        // 1. Valid regular file succeeds.
+        let valid_bytes = encode_descriptor_pool(
+            &load_descriptor_pool_from_proto_source(
+                "valid.proto",
+                "syntax = \"proto3\"; package valid; message M {}",
+            )
+            .unwrap(),
+        );
+        let valid_path = guard.0.join("valid.binpb");
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+        let read_back = read_descriptor_set_file(&valid_path).expect("valid descriptor_set ok");
+        assert_eq!(read_back, valid_bytes);
+
+        // 2. Sparse oversized file (> MAX_DESCRIPTOR_BYTES) is rejected without reading into OOM.
+        let huge_path = guard.0.join("huge.binpb");
+        let huge_file = std::fs::File::create(&huge_path).unwrap();
+        huge_file
+            .set_len((MAX_DESCRIPTOR_BYTES as u64) + 1)
+            .unwrap();
+        let err = read_descriptor_set_file(&huge_path).expect_err("oversized descriptor_set fails");
+        assert!(
+            matches!(&err, ProtocolError::Proto(msg) if msg.contains("16777216") && msg.contains("exceeds maximum allowed size")),
+            "unexpected oversized error: {err:?}"
+        );
+
+        // 3. Directory path is rejected as non-regular file.
+        let dir_err = read_descriptor_set_file(&guard.0).expect_err("directory must fail");
+        assert!(
+            matches!(&dir_err, ProtocolError::Proto(msg) if msg.contains("not a regular file")),
+            "unexpected directory error: {dir_err:?}"
+        );
     }
 }

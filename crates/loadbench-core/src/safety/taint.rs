@@ -25,13 +25,32 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "x-otlp-key",
     "anthropic-api-key",
     "x-goog-api-key",
+    "private-token",
+    "x-csrf-token",
+    "x-xsrf-token",
 ];
 
 /// Header-name prefixes (lowercase) whose entire family carries cloud credentials or signed
 /// request metadata (`x-amz-security-token`, `x-amz-date`, `x-ms-...`).
 const SENSITIVE_HEADER_PREFIXES: &[&str] = &["x-amz-", "x-ms-"];
 
-const SENSITIVE_QUERY_PARAMS: &[&str] = &["key", "api_key", "token", "sig"];
+const SENSITIVE_QUERY_PARAMS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "client_secret",
+    "password",
+    "sig",
+    "signature",
+    // AWS SigV4 presigned-URL parameters.
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+];
 
 const SENSITIVE_FIELD_SUBSTRINGS: &[&str] =
     &["token", "jwt", "secret", "password", "key", "cookie"];
@@ -498,7 +517,7 @@ fn apply_variants(input: &str, global: &[String], ephemeral: &[String]) -> Strin
     result
 }
 
-/// Scrub sensitive URL query parameters (`key`, `api_key`, `token`, `sig`) in arbitrary text.
+/// Scrub sensitive URL query parameters (see [`is_sensitive_query_param`]) in arbitrary text.
 fn scrub_query_params_in_text(input: &str) -> String {
     if !input.contains('?') && !input.contains('&') {
         return input.to_string();
@@ -534,7 +553,7 @@ fn match_sensitive_query_param(input: &str, start: usize) -> Option<(usize, usiz
     if param_name.is_empty()
         || !param_name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         || !is_sensitive_query_param(param_name)
     {
         return None;

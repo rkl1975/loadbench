@@ -637,6 +637,7 @@ mod tests {
                     ..Default::default()
                 },
                 metrics: BTreeMap::new(),
+                error_rate: None,
             })
             .collect();
 
@@ -651,6 +652,7 @@ mod tests {
                     ..Default::default()
                 },
                 metrics: BTreeMap::new(),
+                error_rate: None,
             })
             .collect();
 

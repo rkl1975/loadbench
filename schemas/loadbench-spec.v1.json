@@ -150,9 +150,9 @@
           "enum": ["auto", "har", "ndjson", "otlp"]
         },
         "speed": {
-          "description": "Time-scale factor for recorded inter-arrival offsets; must be > 0 (default 1.0).",
+          "description": "Time-scale factor for recorded inter-arrival offsets, between 0.001 and 1000 (default 1.0).",
           "oneOf": [
-            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "number", "minimum": 0.001, "maximum": 1000 },
             { "$ref": "#/$defs/envPlaceholder" }
           ]
         },

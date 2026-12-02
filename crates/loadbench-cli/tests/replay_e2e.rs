@@ -751,3 +751,42 @@ fn coordinator_spec_with_kind_replay_exits_3() {
         cli.stderr
     );
 }
+
+#[test]
+fn operator_max_duration_stops_a_long_replay() {
+    let mock = spawn_mock();
+    let tmp = TempDir::new("max-duration");
+    let out = tmp.join("report.json");
+    // Two events 30 s apart; the operator caps the replay at 2 s.
+    let trace = tmp.write(
+        "long.ndjson",
+        concat!(
+            "{\"time_iso8601\": \"2024-03-01T12:00:00+00:00\", \"request\": \"GET /first HTTP/1.1\", \"host\": \"prod.example.com\"}\n",
+            "{\"time_iso8601\": \"2024-03-01T12:00:30+00:00\", \"request\": \"GET /second HTTP/1.1\", \"host\": \"prod.example.com\"}\n",
+        ),
+    );
+    let policy = tmp.write(
+        "policy.yaml",
+        "max_duration: 2\ncidrs:\n  allow_loopback: true\n",
+    );
+    let (trace, target, out_s, policy) = (
+        trace.to_str().unwrap().to_string(),
+        mock.base(),
+        out.to_str().unwrap().to_string(),
+        policy.to_str().unwrap().to_string(),
+    );
+    let mut args = base_args(&trace, &target, &out_s);
+    args.extend(["--policy", &policy]);
+
+    let cli = run_cli(&args);
+    assert_eq!(cli.code, Some(0), "stderr={}", cli.stderr);
+    assert!(
+        cli.wall_secs < 15.0,
+        "replay ran {:.1}s past a 2 s operator cap",
+        cli.wall_secs
+    );
+    assert!(cli.stderr.contains("max_duration"), "stderr={}", cli.stderr);
+    let seen = mock.requests();
+    assert_eq!(seen.len(), 1, "only the first event is due before the cap");
+    assert_eq!(seen[0].target, "/first");
+}

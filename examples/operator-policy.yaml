@@ -3,6 +3,7 @@ allow_hosts:
   - "*.staging.internal"
 max_rps: 200
 max_in_flight: 100
+max_duration: 1800   # whole seconds: caps find-limit budgets and run --repeat (v0.7.0)
 cidrs:
   allow_loopback: false
   allow_private_cidrs: false

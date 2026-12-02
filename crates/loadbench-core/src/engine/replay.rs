@@ -8,9 +8,12 @@
 //! * **Credential stripping** (default): every header for which
 //!   [`is_sensitive_header_name`] is true (`authorization`, `proxy-authorization`, `cookie`,
 //!   `set-cookie`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`,
-//!   `x-goog-api-key`, and every `x-amz-*` / `x-ms-*` header) and every query parameter for which
-//!   [`is_sensitive_query_param`] is true (`key`, `api_key`, `token`, `sig`) is removed, as is any
-//!   `user:password@` URL userinfo. [`ReplayOptions::preserve_auth`] disables this.
+//!   `x-goog-api-key`, `private-token`, `x-csrf-token`, `x-xsrf-token`, and every `x-amz-*` /
+//!   `x-ms-*` header) and every query parameter for which [`is_sensitive_query_param`] is true
+//!   (`key`, `api_key`, `token`, `access_token`, `sig`, the SigV4 `X-Amz-*` presign parameters, …)
+//!   is removed, as is any `user:password@` URL userinfo and the `_method` override parameter.
+//!   [`ReplayOptions::preserve_auth`] disables this. Method-override headers
+//!   (`x-http-method-override`, `x-http-method`, `x-method-override`) are always dropped.
 //! * **Mutation gate** (default): every method other than `GET`, `HEAD`, and `OPTIONS` (so
 //!   `POST`/`PUT`/`PATCH`/`DELETE` and any custom verb) is skipped and counted unless
 //!   [`ReplayOptions::allow_mutations`] is set.
@@ -53,6 +56,11 @@ use crate::transport::{RequestBody, TransportError, TransportPool, TransportRequ
 /// Default concurrent in-flight request ceiling when none is configured.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 256;
 
+/// Slowest allowed replay speed (1000x slower than recorded).
+pub const MIN_REPLAY_SPEED: f64 = 0.001;
+/// Fastest allowed replay speed (1000x faster than recorded).
+pub const MAX_REPLAY_SPEED: f64 = 1000.0;
+
 /// Headers that describe the original connection or framing and are never replayed.
 const DROPPED_HEADERS: &[&str] = &[
     "host",
@@ -66,6 +74,10 @@ const DROPPED_HEADERS: &[&str] = &[
     "upgrade",
     "expect",
     "accept-encoding",
+    // Method-override headers could turn a replayed GET into a mutation server-side.
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
 ];
 
 /// Replay behaviour switches.
@@ -110,10 +122,10 @@ impl ReplayOptions {
 
     /// Validate option ranges.
     pub fn validate(&self) -> Result<(), ReplayError> {
-        if !self.speed.is_finite() || self.speed <= 0.0 {
-            return Err(ReplayError::InvalidOptions(
-                "speed must be a finite number greater than 0".to_string(),
-            ));
+        if !self.speed.is_finite() || !(MIN_REPLAY_SPEED..=MAX_REPLAY_SPEED).contains(&self.speed) {
+            return Err(ReplayError::InvalidOptions(format!(
+                "speed must be between {MIN_REPLAY_SPEED} and {MAX_REPLAY_SPEED}"
+            )));
         }
         if self.max_in_flight == 0 {
             return Err(ReplayError::InvalidOptions(
@@ -236,7 +248,9 @@ pub fn strip_sensitive_query(url: &mut Url) -> usize {
             let decoded = percent_encoding::percent_decode_str(&name.replace('+', " "))
                 .decode_utf8_lossy()
                 .into_owned();
-            if is_sensitive_query_param(&decoded) {
+            // `_method` is a method-override convention (Rails, Laravel): never replay it.
+            if is_sensitive_query_param(&decoded) || decoded.trim().eq_ignore_ascii_case("_method")
+            {
                 removed += 1;
                 false
             } else {
@@ -523,7 +537,14 @@ async fn run_replay_input(
         };
 
         // Pace: event i fires at start + offset_i / speed.
-        let due = start + event.offset.div_f64(options.speed);
+        // Checked arithmetic: a hostile trace offset must not panic the pacer.
+        let Some(due) = Duration::try_from_secs_f64(event.offset.as_secs_f64() / options.speed)
+            .ok()
+            .and_then(|scaled| start.checked_add(scaled))
+        else {
+            summary.skipped_invalid += 1;
+            continue;
+        };
         loop {
             let now = Instant::now();
             if now >= due {
@@ -773,6 +794,32 @@ mod tests {
     }
 
     #[test]
+    fn default_strips_oauth_presign_and_method_override_credentials() {
+        let o = opts("http://127.0.0.1:9000");
+        let ev = event(
+            "GET",
+            "https://prod.example.com/p?page=1&access_token=dummy-token-for-tests&X-Amz-Signature=abc&X-Amz-Credential=def&X-Amz-Security-Token=ghi&_method=DELETE",
+            &[
+                ("Private-Token", "dummy-token-for-tests"),
+                ("X-Csrf-Token", "dummy-token-for-tests"),
+                ("X-HTTP-Method-Override", "DELETE"),
+                ("x-method-override", "PUT"),
+                ("Accept", "application/json"),
+            ],
+        );
+        let mut c = PrepareCounters::default();
+        let req = prepare_request(&ev, &o, &mut c).unwrap();
+        assert_eq!(req.url.query(), Some("page=1"));
+        assert_eq!(c.stripped_query_params, 5);
+        assert_eq!(c.stripped_headers, 2);
+        assert!(req.headers.get("private-token").is_none());
+        assert!(req.headers.get("x-csrf-token").is_none());
+        assert!(req.headers.get("x-http-method-override").is_none());
+        assert!(req.headers.get("x-method-override").is_none());
+        assert_eq!(req.headers.get("accept").unwrap(), "application/json");
+    }
+
+    #[test]
     fn mutation_gate_blocks_everything_but_get_head_options() {
         let mut o = opts("http://127.0.0.1:9000");
         let mut c = PrepareCounters::default();
@@ -821,6 +868,15 @@ mod tests {
         assert!(o.validate().is_err());
         o.speed = f64::NAN;
         assert!(o.validate().is_err());
+        // Extreme speeds would overflow `Duration` arithmetic in the pacer.
+        o.speed = 1e-300;
+        assert!(o.validate().is_err());
+        o.speed = 1e300;
+        assert!(o.validate().is_err());
+        o.speed = MIN_REPLAY_SPEED;
+        assert!(o.validate().is_ok());
+        o.speed = MAX_REPLAY_SPEED;
+        assert!(o.validate().is_ok());
         o.speed = 2.0;
         o.max_in_flight = 0;
         assert!(o.validate().is_err());

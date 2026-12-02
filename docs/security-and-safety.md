@@ -33,7 +33,7 @@ allow_hosts:
 max_rps: 200
 max_in_flight: 100
 max_hook_operations: 5000
-max_duration: 1800        # whole seconds; caps find-limit budgets and run --repeat (0 rejected)
+max_duration: 1800        # whole seconds; caps find-limit budgets, replay and run --repeat (0 rejected)
 cidrs:
   allow_loopback: false
   allow_private_cidrs: false
@@ -48,7 +48,7 @@ cidrs:
   - `max_rps` = `min(policy, cli, spec)` (`0` sheds all traffic).
   - `max_in_flight` = `min(policy, cli, spec)`.
   - `max_hook_operations` = `min(policy, spec.hooks.max_operations).clamp(1, 10_000)` (caps Rhai execution per hook invocation).
-  - `max_duration` = `min(policy, cli)` in whole seconds (`loadbench mcp --max-duration`); spec YAML cannot set or widen it. It bounds the `find-limit` total budget (together with `--max-total-duration`) and stops `run --repeat` from starting further repeats.
+  - `max_duration` = `min(policy, cli)` in whole seconds (`loadbench mcp --max-duration`); spec YAML cannot set or widen it. It bounds the `find-limit` total budget (together with `--max-total-duration`; a probe's graceful drain never extends past it), stops a `replay` when it elapses (CLI and MCP), and stops `run --repeat` from starting further repeats.
   - `allow_hosts` = normalized pattern intersection (`EffectivePolicy::is_host_allowed` rejects all hosts when empty; `SsrfPolicy::validate_host` only restricts hostnames when `allow_hosts` is non-empty).
   - `cidrs.*` = logical `AND` (`allow_private_cidrs: true` **never** implies `allow_metadata: true`).
 - **Non-blocking `MaxRpsLimiter`:** Uses `governor` wait-free `check()`, immediately shedding excess traffic and incrementing `policy_throttled_total` without distorting latency histograms. Assert `policy_throttled_total == 0` in CI thresholds to catch over-throttled runs.
@@ -56,7 +56,7 @@ cidrs:
 ### Capacity & Replay Guardrails (`v0.7.0`, [ADR-0013](./adr/0013-m7-capacity-discovery-regression-gates-and-replay.md))
 
 - **`find-limit` cost caps:** every probe rate is clamped to `min(--max-rate, max_rps)`; at most `--max-probes` probes run; a probe starts only if it fits the remaining `min(--max-total-duration, max_duration)` budget, so a search can never scale a target past the operator ceiling or run unbounded.
-- **`replay` sanitization (default-on):** strips every sensitive header (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`, `x-goog-api-key`, every `x-amz-*` including `x-amz-security-token`, and every `x-ms-*`), every sensitive query parameter, and URL userinfo, unless `--preserve-auth` is passed. The same header set is redacted from reports (`taint::is_sensitive_header_name`).
+- **`replay` sanitization (default-on):** strips every sensitive header (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`, `x-goog-api-key`, `private-token`, `x-csrf-token`, `x-xsrf-token`, every `x-amz-*` including `x-amz-security-token`, and every `x-ms-*`), every sensitive query parameter, the `_method` override parameter, and URL userinfo, unless `--preserve-auth` is passed. Method-override headers (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are always dropped so a replayed `GET` cannot become a mutation server-side. `--speed` is bounded to `0.001`–`1000`. The same header set is redacted from reports (`taint::is_sensitive_header_name`).
 - **`replay` mutation gate:** only `GET`, `HEAD`, and `OPTIONS` are sent by default; every other method is skipped and counted unless `--allow-mutations` is passed.
 - **`replay` host rebasing & SSRF:** recorded URLs are rebased onto `--target` (only the path and query are kept, so scheme-relative `//host` cannot escape). `--replay-recorded-hosts` requires an allow-hosts list. Every final URL passes `SsrfPolicy` before DNS and again on resolved addresses.
 - **MCP:** the `replay` tool and `kind: replay` specs are jailed to `--workspace-root`, default `allow_mutations: false`, and reject `preserve_auth: true` and `replay_recorded_hosts: true`. `find_limit` is clamped to the operator `max_rps` and `--max-duration`.
@@ -78,7 +78,7 @@ cidrs:
 Secrets resolved from `${ENV_VAR}`, extracted via `auth` / `extract` (`secret: true`), read from `feeders.*.sensitive_columns`, or propagated in cluster `SecretSet` updates are tracked by `Redactor` and `EphemeralTaintGuard`:
 
 - **Normalized multi-variant matching:** Scrubs raw secrets alongside URL-encoded, JSON-escaped, and base64-encoded variants whenever lengths meet `MIN_TAINT_LEN` (`6` characters).
-- **Sensitive headers, query parameters, URL userinfo & telemetry errors:** Automatically redacts sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-Otlp-Key`), sensitive query params (`key`, `api_key`, `token`, `sig`), URL authority userinfo (`scheme://user[:pass]@host` via `scrub_url_userinfo_in_text`), and extracted variables whose names match `token|jwt|secret|password|key|cookie` to `[REDACTED]`. `TelemetryError::CollectorHttpStatus` bodies and Rhai hook diagnostics are also scrubbed via `Redactor` and bounded before logging.
+- **Sensitive headers, query parameters, URL userinfo & telemetry errors:** Automatically redacts sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-Otlp-Key`, `Anthropic-Api-Key`, `X-Goog-Api-Key`, `Private-Token`, `X-Csrf-Token`, `X-Xsrf-Token`, every `X-Amz-*` / `X-Ms-*`), sensitive query params (`key`, `api_key`, `apikey`, `token`, `access_token`, `id_token`, `refresh_token`, `client_secret`, `password`, `sig`, `signature`, and the SigV4 presign parameters `X-Amz-Signature` / `X-Amz-Credential` / `X-Amz-Security-Token`), URL authority userinfo (`scheme://user[:pass]@host` via `scrub_url_userinfo_in_text`), and extracted variables whose names match `token|jwt|secret|password|key|cookie` to `[REDACTED]`. `TelemetryError::CollectorHttpStatus` bodies and Rhai hook diagnostics are also scrubbed via `Redactor` and bounded before logging.
 - **Universal sink coverage:** Applies before storing in `ErrorRingBuffer` (strictly capped at `64` entries), printing `--smoke` traces, rendering HTML/JSON/NDJSON/JUnit/Markdown reports, sending MCP responses (which also frame external response bodies as untrusted data), and dispatching `schedule` alerts.
 - **Auth JSON payloads:** `Redactor::taint_and_scrub_auth_json` scrubs only **string** leaves under sensitive keys of `connection_init` payloads. The global JSON scrub deliberately does not treat field names as sensitive, so numeric metrics such as `prompt_tokens` survive.
 - **Header and metadata extraction:** values extracted with `header` / `grpc_metadata` are tainted when marked `secret` or when the variable name or source key looks sensitive.

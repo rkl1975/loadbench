@@ -473,6 +473,9 @@ pub struct RepeatRunSample {
     pub http_req_duration_ms: LatencyStats,
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricSummary>,
+    /// This repeat run's error rate (absent in reports written before v0.7.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_rate: Option<f64>,
 }
 
 impl RepeatRunSample {

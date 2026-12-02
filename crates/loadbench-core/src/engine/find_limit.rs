@@ -712,18 +712,20 @@ where
             request.step_duration,
         );
         let runner = Arc::new((self.build_runner)(spec).await?);
-        // Enforce the per-probe deadline: graceful stop at the deadline, hard stop after the
-        // spec's graceful_stop window.
+        // Enforce the per-probe deadline without ever running past it: the hard stop fires
+        // exactly at the deadline, and the graceful stop fires one graceful_stop window earlier
+        // (but never before the planned load window ends, so a probe that fits is not cut).
         let signal = Arc::clone(runner.shutdown_signal());
         let deadline = request.deadline.saturating_sub(started.elapsed());
-        let graceful = self.graceful_stop;
+        let planned_end = (request.warmup + request.step_duration).min(deadline);
+        let graceful_at = deadline.saturating_sub(self.graceful_stop).max(planned_end);
         let fired = Arc::new(AtomicBool::new(false));
         let fired_flag = Arc::clone(&fired);
         let watchdog = tokio::spawn(async move {
-            tokio::time::sleep(deadline).await;
+            tokio::time::sleep(graceful_at).await;
             fired_flag.store(true, Ordering::SeqCst);
             signal.trigger_graceful_stop();
-            tokio::time::sleep(graceful).await;
+            tokio::time::sleep(deadline.saturating_sub(graceful_at)).await;
             signal.trigger_hard_stop();
         });
         let result = runner.run_with_details(self.install_ctrl_c).await;

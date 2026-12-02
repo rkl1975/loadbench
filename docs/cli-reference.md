@@ -149,7 +149,7 @@ Usage: loadbench compare [OPTIONS]
 | `--format <FMT>` | `markdown` | `markdown`, `json`, or `junit` |
 | `--output <PATH>` | stdout | Write the rendered report to a file |
 
-**Verdict & exit codes:** `1` when any hypothesis is a regression (Holm-adjusted `p < alpha` **and** effect `> --min-effect` in the worse direction; higher is worse for latency and `error_rate`). `0` with an `inconclusive` warning when a group has fewer than `--min-samples` samples or when, with Mann-Whitney, the smallest attainable p-value cannot beat `alpha / m` (for example 3 vs 3 runs). Otherwise `0` (pass). Usage errors exit `3`; unreadable files exit `4`.
+**Verdict & exit codes:** `1` when any hypothesis is a regression (Holm-adjusted `p < alpha` **and** effect `> --min-effect` in the worse direction; higher is worse for latency and `error_rate`). `0` with an `inconclusive` warning when a group has fewer than `--min-samples` samples or when, with Mann-Whitney, the smallest attainable p-value cannot beat `alpha / m` (for example 3 vs 3 runs). When both groups have zero spread (for example `error_rate` `[0,0,0]` vs `[0.5,0.5,0.5]`) the outcome is treated as certain (`p = 0` if the values differ, `p = 1` if equal). `error_rate` uses each repeat run's own error rate (v0.7.0+ reports; older reports contribute their summary value). Otherwise `0` (pass). Usage errors exit `3`; unreadable files exit `4`.
 
 ```bash
 loadbench run loadbench.yaml --repeat 5 --cooldown 10s --runs-dir .loadbench/runs --tag pr-123
@@ -207,9 +207,9 @@ Usage: loadbench replay [OPTIONS] [LOG]
 | `--spec <PATH>` | none | A `kind: replay` spec (see [YAML reference](./yaml-reference.md#6b-kind-replay)); CLI flags override it |
 | `--format <FMT>` | `auto` | `auto`, `har` (HAR 1.2), `ndjson` (Nginx / Envoy JSON access logs), `otlp` (OTLP/HTTP JSON traces) |
 | `--target <BASE_URL>` | none | Rebase every recorded URL onto this base (path and query kept, recorded host discarded) |
-| `--speed <F>` | `1.0` | Time-scale factor (`2.0` replays twice as fast) |
+| `--speed <F>` | `1.0` | Time-scale factor between `0.001` and `1000` (`2.0` replays twice as fast) |
 | `--allow-mutations` | `false` | Send mutating methods; by default only `GET`, `HEAD`, and `OPTIONS` are sent and all others are skipped and counted |
-| `--preserve-auth` | `false` | Keep credentials; by default every sensitive header (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`, `x-goog-api-key`, all `x-amz-*`, all `x-ms-*`), sensitive query parameter, and URL userinfo is stripped |
+| `--preserve-auth` | `false` | Keep credentials; by default every sensitive header (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`, `x-goog-api-key`, `private-token`, `x-csrf-token`, `x-xsrf-token`, all `x-amz-*`, all `x-ms-*`), sensitive query parameter (`access_token`, `api_key`, `X-Amz-Signature`, …), the `_method` override parameter, and URL userinfo is stripped. Method-override headers (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are always dropped |
 | `--replay-recorded-hosts` | `false` | Send to the recorded hosts instead of `--target` (requires an allow-hosts list; exits `3` without one) |
 | `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--tls-ca` | as `run` | Safety policy; every final URL is checked by `SsrfPolicy`, and requests over the `max_rps` ceiling are shed and counted |
 | `--output <PATH>` (alias `--output-json`) | none | Write the `RunReport` JSON |
@@ -296,7 +296,7 @@ Usage: loadbench mcp [OPTIONS]
 | `--policy <PATH>` | none | Operator safety policy YAML |
 | `--env-allow <VAR>` | *(empty)* | Comma-separated env vars specs may access (ambient `AWS_*`/`GCP_*`/`AZURE_*` blocked by default) |
 | `--allow-loopback`, `--allow-private-cidrs`, `--max-rps`, `--max-in-flight` | restrictive defaults | Workload policy intersection bounds |
-| `--max-duration <SECS>` | none | Operator wall-clock ceiling in whole seconds for multi-run tools (`find_limit` budgets); must be `> 0` and can only narrow a `--policy` `max_duration` |
+| `--max-duration <SECS>` | none | Operator wall-clock ceiling in whole seconds for multi-run tools (`find_limit` budgets, `replay` duration); must be `> 0` and can only narrow a `--policy` `max_duration` |
 | `--allow-setup-teardown` | `false` | Explicit opt-in to run `setup`/`teardown` in MCP specs |
 | `--allow-rhai` | `false` | Explicit opt-in to allow `rhai` scripting hooks in MCP specs |
 | `--allow-object-store` | `false` | Explicit opt-in to allow remote `object_store` URIs in MCP specs |

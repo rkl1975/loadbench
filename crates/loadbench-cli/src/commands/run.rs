@@ -526,12 +526,14 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 report.repeat_runs = runs
                     .iter()
                     .enumerate()
-                    .map(|(i, (d, _))| loadbench_report::RepeatRunSample {
-                        run_index: i,
-                        http_req_duration_ms: build_run_report_with_details(&spec, d, 0.001)
-                            .summary
-                            .http_req_duration_ms,
-                        metrics: std::collections::BTreeMap::new(),
+                    .map(|(i, (d, _))| {
+                        let run_summary = build_run_report_with_details(&spec, d, 0.001).summary;
+                        loadbench_report::RepeatRunSample {
+                            run_index: i,
+                            http_req_duration_ms: run_summary.http_req_duration_ms,
+                            metrics: std::collections::BTreeMap::new(),
+                            error_rate: Some(run_summary.error_rate),
+                        }
                     })
                     .collect();
             }

@@ -256,7 +256,7 @@ safety:
 replay:
   source: "./traces/prod-sample.har"    # required; jailed to --workspace-root under MCP
   format: "auto"                        # auto | har | ndjson | otlp
-  speed: 2.0                            # > 0; 2.0 replays twice as fast
+  speed: 2.0                            # 0.001–1000; 2.0 replays twice as fast
   allow_mutations: false                # only GET/HEAD/OPTIONS are sent unless true
   preserve_auth: false                  # strip auth headers / sensitive query params unless true (rejected under MCP)
   replay_recorded_hosts: false          # send to recorded hosts instead of target (needs allow_hosts; rejected under MCP)

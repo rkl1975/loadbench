@@ -179,12 +179,23 @@ impl CompareReport {
     }
 }
 
+/// The common value of `values` if every element is equal (and there is at least one).
+fn constant_value(values: &[f64]) -> Option<f64> {
+    let first = *values.first()?;
+    values.iter().all(|v| *v == first).then_some(first)
+}
+
 /// Extract the per-run samples of `(metric, quantile)` from `report`: its repeat runs when
 /// present, otherwise its summary value.
 #[must_use]
 pub fn run_samples(report: &RunReport, metric: &str, quantile: &str) -> Vec<f64> {
     if metric == "error_rate" {
-        return vec![report.summary.error_rate];
+        // Per-repeat error rates when every repeat run carries one (v0.7.0+ reports).
+        let per_run: Option<Vec<f64>> = report.repeat_runs.iter().map(|r| r.error_rate).collect();
+        return match per_run {
+            Some(v) if !v.is_empty() => v,
+            _ => vec![report.summary.error_rate],
+        };
     }
     if !report.repeat_runs.is_empty() {
         let v: Vec<f64> = report
@@ -328,7 +339,16 @@ pub fn compare_runs(
             CompareTest::MannWhitney => {
                 stats::mann_whitney_u(&p.cur_kept, &p.base_kept).map(|r| r.p_value)
             }
-        };
+        }
+        // Both groups constant (zero spread): the test statistic is undefined, but the outcome is
+        // deterministic. Different constants are a certain shift (p = 0); equal constants are
+        // no change (p = 1). Without this, `[0,0,0]` vs `[0.5,0.5,0.5]` would be inconclusive.
+        .or_else(
+            || match (constant_value(&p.cur_kept), constant_value(&p.base_kept)) {
+                (Some(c), Some(b)) => Some(if c == b { 1.0 } else { 0.0 }),
+                _ => None,
+            },
+        );
         match raw_p {
             Some(raw) => {
                 result.raw_p = Some(raw);
@@ -444,6 +464,7 @@ mod tests {
                         run_index: i,
                         http_req_duration_ms: lat(*v),
                         metrics: BTreeMap::new(),
+                        error_rate: None,
                     })
                     .collect()
             } else {
@@ -469,6 +490,65 @@ mod tests {
         assert_eq!(r.results[0].status, HypothesisStatus::Regression);
         assert!(r.results[0].effect_pct.unwrap() > 25.0);
         assert!(r.results[0].adjusted_p.unwrap() < 0.05);
+    }
+
+    fn with_error_rates(mut r: RunReport, rates: &[f64]) -> RunReport {
+        r.repeat_runs = rates
+            .iter()
+            .enumerate()
+            .map(|(i, e)| RepeatRunSample {
+                run_index: i,
+                http_req_duration_ms: lat(100.0),
+                metrics: BTreeMap::new(),
+                error_rate: Some(*e),
+            })
+            .collect();
+        r
+    }
+
+    fn error_rate_options(test: CompareTest) -> CompareOptions {
+        CompareOptions {
+            metrics: vec!["error_rate".to_string()],
+            test,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn error_rate_regression_from_repeat_runs_is_detected() {
+        let base = vec![
+            with_error_rates(report("b1", &[100.0]), &[0.0, 0.0, 0.0]),
+            with_error_rates(report("b2", &[100.0]), &[0.0, 0.0, 0.0]),
+        ];
+        let cur = vec![with_error_rates(
+            report("c1", &[100.0]),
+            &[0.5, 0.5, 0.5, 0.5, 0.5],
+        )];
+        assert_eq!(run_samples(&cur[0], "error_rate", "value").len(), 5);
+        for test in [CompareTest::MannWhitney, CompareTest::Welch] {
+            let r = compare_runs(&base, &cur, &error_rate_options(test));
+            assert_eq!(r.verdict, CompareVerdict::Regression, "{test:?}: {r:?}");
+            assert_eq!(r.exit_code(), 1);
+        }
+    }
+
+    #[test]
+    fn constant_equal_groups_pass_under_welch() {
+        let base = vec![with_error_rates(report("b1", &[100.0]), &[0.0, 0.0, 0.0])];
+        let cur = vec![with_error_rates(report("c1", &[100.0]), &[0.0, 0.0, 0.0])];
+        let r = compare_runs(&base, &cur, &error_rate_options(CompareTest::Welch));
+        assert_eq!(r.verdict, CompareVerdict::Pass, "{r:?}");
+    }
+
+    #[test]
+    fn pre_v07_reports_without_per_run_error_rate_use_summary() {
+        let mut r = report("old", &[100.0, 101.0, 99.0]);
+        r.summary.error_rate = 0.25;
+        assert_eq!(run_samples(&r, "error_rate", "value"), vec![0.25]);
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("\"error_rate\":null"));
+        let back: RunReport = serde_json::from_str(&json).unwrap();
+        assert!(back.repeat_runs.iter().all(|s| s.error_rate.is_none()));
     }
 
     #[test]
@@ -528,15 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn zero_variance_welch_is_inconclusive() {
-        let base = vec![report("b", &[100.0, 100.0, 100.0, 100.0])];
-        let cur = vec![report("c", &[100.0, 100.0, 100.0, 100.0])];
+    fn zero_variance_welch_is_decided_deterministically() {
         let opts = CompareOptions {
             test: CompareTest::Welch,
             ..Default::default()
         };
-        let r = compare_runs(&base, &cur, &opts);
-        assert_eq!(r.verdict, CompareVerdict::Inconclusive);
+        let base = vec![report("b", &[100.0, 100.0, 100.0, 100.0])];
+        let same = vec![report("c", &[100.0, 100.0, 100.0, 100.0])];
+        let r = compare_runs(&base, &same, &opts);
+        assert_eq!(r.verdict, CompareVerdict::Pass, "{r:?}");
+        assert_eq!(r.results[0].raw_p, Some(1.0));
+
+        let slower = vec![report("c", &[150.0, 150.0, 150.0, 150.0])];
+        let r = compare_runs(&base, &slower, &opts);
+        assert_eq!(r.verdict, CompareVerdict::Regression, "{r:?}");
+        assert_eq!(r.results[0].raw_p, Some(0.0));
     }
 
     #[test]

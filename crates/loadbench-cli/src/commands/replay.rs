@@ -332,6 +332,18 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         }
     });
 
+    // Operator wall-clock cap (`max_duration` from --policy): stop the replay when it elapses.
+    let deadline_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deadline_task = effective.max_duration.map(|secs| {
+        let shutdown = Arc::clone(&shutdown);
+        let hit = Arc::clone(&deadline_hit);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            hit.store(true, std::sync::atomic::Ordering::SeqCst);
+            shutdown.trigger_shutdown();
+        })
+    });
+
     let redactor = Redactor::new();
     redactor.add_env_secrets(std::env::vars());
 
@@ -345,6 +357,16 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
     )
     .await;
     ctrl_c.abort();
+    if let Some(task) = deadline_task {
+        task.abort();
+    }
+    let stopped_by_deadline = deadline_hit.load(std::sync::atomic::Ordering::SeqCst);
+    if stopped_by_deadline {
+        eprintln!(
+            "replay: stopped at the operator max_duration of {}s",
+            effective.max_duration.unwrap_or_default()
+        );
+    }
 
     let summary = match result {
         Ok(s) => s,
@@ -390,7 +412,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
 
     if summary.read_error.is_some() {
         ExitCode::from(4)
-    } else if summary.shutdown {
+    } else if summary.shutdown && !stopped_by_deadline {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS

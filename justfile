@@ -6,6 +6,19 @@ default:
 clean:
     cargo clean
 
+test-fast:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    if [[ "${KEEP_CACHE:-0}" != "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+      tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-test-fast.XXXXXX")"
+      export CARGO_TARGET_DIR="${tmp_target}"
+      trap 'rm -rf "${tmp_target}"' EXIT
+    fi
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo test --workspace --lib --all-features
+
 verify:
     #!/usr/bin/env bash
     set -euo pipefail

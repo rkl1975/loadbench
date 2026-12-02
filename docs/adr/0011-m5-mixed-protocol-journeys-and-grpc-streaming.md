@@ -1,10 +1,10 @@
 # ADR-0011: Support Mixed-Protocol Journeys (`kind: "mixed"`), Full gRPC Streaming, and GraphQL/Importer Expansion (`v0.5.0`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0001`, `ADR-0003` (`ProtocolConnector` / `TransportPool`), `ADR-0004` (`EffectivePolicy` / `Redactor`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`loadbench-cluster`), `ADR-0008` (`grpc` / `ws` / `sse`), `ADR-0010` (`SpecKind` / `CompiledFeatures`)
-- **Related Issues / PRs:** Milestone `#5` (M5 / `v0.5.0`), Epics `#99`, `#103`, `#107`
+- **Related Issues / PRs:** Milestone `#5` (M5 / `v0.5.0`), Epics `#99`, `#103`, `#107`, PR `#183`
 - **Affected Subsystems:** `loadbench-core` (`config/{mod,env,types,lifecycle}.rs`, `engine/{runner,lifecycle}.rs`, `protocols/grpc.rs`, `importers`, `metrics/mod.rs` [`SpecKind::Mixed` in `protocol_series_multiplier`], `safety/taint.rs`), `loadbench-cli` (`main.rs`, `commands/{mod,cluster,init_graphql}.rs` [`pub mod init_graphql;`]), `loadbench-mcp` (`sandbox.rs`), `loadbench-cluster` (`data_sync.rs`, `grpc.rs`), `schemas/loadbench-spec.v1.json`
 
 ---

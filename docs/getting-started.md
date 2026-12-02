@@ -156,6 +156,24 @@ loadbench diff \
 
 ---
 
+### Multi-Run Statistical Gates, Capacity Discovery & Replay (`v0.7.0`)
+
+```bash
+# Gate on a statistically significant regression across repeat runs, not one noisy pair
+loadbench run loadbench.yaml --repeat 5 --cooldown 10s --runs-dir .loadbench/runs --tag main
+loadbench compare --runs-dir .loadbench/runs --baseline-tag main --last-n 10 --current-tag pr-123
+
+# Find max sustainable RPS and the latency knee (bounded by max_rps, --max-probes, max_duration)
+loadbench find-limit examples/find-limit.yaml --policy examples/operator-policy.yaml --output capacity.json
+
+# Replay recorded traffic at 2x speed against staging (auth stripped, mutations skipped)
+loadbench replay --spec examples/replay.yaml
+```
+
+See the [CLI reference](./cli-reference.md#loadbench-compare) for every flag and exit code.
+
+---
+
 ## Next Steps
 
 - Author complex multi-step flows and feeders with the [**YAML v1 Reference**](./yaml-reference.md).

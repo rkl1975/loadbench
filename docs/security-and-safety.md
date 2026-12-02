@@ -33,6 +33,7 @@ allow_hosts:
 max_rps: 200
 max_in_flight: 100
 max_hook_operations: 5000
+max_duration: 1800        # whole seconds; caps find-limit budgets and run --repeat (0 rejected)
 cidrs:
   allow_loopback: false
   allow_private_cidrs: false
@@ -42,14 +43,23 @@ cidrs:
 
 ### Intersection Rules ([`safety/policy.rs`](../crates/loadbench-core/src/safety/policy.rs))
 
-- **Strict schema (`#[serde(deny_unknown_fields)]`):** Typos or unknown keys in `--policy` fail immediately with exit `3` (`max_hook_operations: 0` is also rejected).
+- **Strict schema (`#[serde(deny_unknown_fields)]`):** Typos or unknown keys in `--policy` fail immediately with exit `3` (`max_hook_operations: 0` and `max_duration: 0` are also rejected; `max_duration` takes whole seconds, not duration strings).
 - **Monotonic narrowing (`operator_policy ∩ cli ∩ spec.safety`):**
   - `max_rps` = `min(policy, cli, spec)` (`0` sheds all traffic).
   - `max_in_flight` = `min(policy, cli, spec)`.
   - `max_hook_operations` = `min(policy, spec.hooks.max_operations).clamp(1, 10_000)` (caps Rhai execution per hook invocation).
+  - `max_duration` = `min(policy, cli)` in whole seconds (`loadbench mcp --max-duration`); spec YAML cannot set or widen it. It bounds the `find-limit` total budget (together with `--max-total-duration`) and stops `run --repeat` from starting further repeats.
   - `allow_hosts` = normalized pattern intersection (`EffectivePolicy::is_host_allowed` rejects all hosts when empty; `SsrfPolicy::validate_host` only restricts hostnames when `allow_hosts` is non-empty).
   - `cidrs.*` = logical `AND` (`allow_private_cidrs: true` **never** implies `allow_metadata: true`).
 - **Non-blocking `MaxRpsLimiter`:** Uses `governor` wait-free `check()`, immediately shedding excess traffic and incrementing `policy_throttled_total` without distorting latency histograms. Assert `policy_throttled_total == 0` in CI thresholds to catch over-throttled runs.
+
+### Capacity & Replay Guardrails (`v0.7.0`, [ADR-0013](./adr/0013-m7-capacity-discovery-regression-gates-and-replay.md))
+
+- **`find-limit` cost caps:** every probe rate is clamped to `min(--max-rate, max_rps)`; at most `--max-probes` probes run; a probe starts only if it fits the remaining `min(--max-total-duration, max_duration)` budget, so a search can never scale a target past the operator ceiling or run unbounded.
+- **`replay` sanitization (default-on):** strips every sensitive header (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`, `x-goog-api-key`, every `x-amz-*` including `x-amz-security-token`, and every `x-ms-*`), every sensitive query parameter, and URL userinfo, unless `--preserve-auth` is passed. The same header set is redacted from reports (`taint::is_sensitive_header_name`).
+- **`replay` mutation gate:** only `GET`, `HEAD`, and `OPTIONS` are sent by default; every other method is skipped and counted unless `--allow-mutations` is passed.
+- **`replay` host rebasing & SSRF:** recorded URLs are rebased onto `--target` (only the path and query are kept, so scheme-relative `//host` cannot escape). `--replay-recorded-hosts` requires an allow-hosts list. Every final URL passes `SsrfPolicy` before DNS and again on resolved addresses.
+- **MCP:** the `replay` tool and `kind: replay` specs are jailed to `--workspace-root`, default `allow_mutations: false`, and reject `preserve_auth: true` and `replay_recorded_hosts: true`. `find_limit` is clamped to the operator `max_rps` and `--max-duration`.
 
 ---
 

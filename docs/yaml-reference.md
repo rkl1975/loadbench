@@ -8,7 +8,7 @@
 
 ```yaml
 version: "1"                          # Required: must be "1"
-kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed"
+kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed" | "replay"
 target: "https://staging.example.com" # Required: base URL or ${ENV_VAR} (ws:// or wss:// for kind: ws; https:// for kind: http3)
 
 timeouts: ...                         # Optional connect/tls/request/graceful_stop durations
@@ -239,6 +239,30 @@ hooks:
 ```
 
 > **Telemetry SSRF Note:** Collector URLs (`prometheus_remote_write.endpoint`, `otlp.endpoint`) are validated against `operator_policy.cidrs` and `operator_policy.allow_hosts` (`--policy` / CLI flags), **not** `spec.safety.allow_hosts`. See [`examples/telemetry-and-hooks.yaml`](../examples/telemetry-and-hooks.yaml) and [Security & Safety](./security-and-safety.md).
+
+---
+
+## 6b. `kind: replay`
+
+A `kind: "replay"` spec drives [`loadbench replay --spec`](./cli-reference.md#loadbench-replay) (or the MCP `replay` tool) instead of the scenario engine. It has a `replay:` block and **no** `phases` or `scenarios`. The schema forbids both for this kind, and the `replay:` block is rejected on every other kind. `target`, `safety`, and `timeouts` work as usual. Replay is local-only in M7: `loadbench run` and `loadbench coordinator --spec` reject it with exit `3`.
+
+```yaml
+version: "1"
+kind: "replay"
+target: "https://staging.example.com"   # recorded URLs are rebased onto this base
+safety:
+  allow_hosts: ["staging.example.com"]
+  max_rps: 200
+replay:
+  source: "./traces/prod-sample.har"    # required; jailed to --workspace-root under MCP
+  format: "auto"                        # auto | har | ndjson | otlp
+  speed: 2.0                            # > 0; 2.0 replays twice as fast
+  allow_mutations: false                # only GET/HEAD/OPTIONS are sent unless true
+  preserve_auth: false                  # strip auth headers / sensitive query params unless true (rejected under MCP)
+  replay_recorded_hosts: false          # send to recorded hosts instead of target (needs allow_hosts; rejected under MCP)
+```
+
+See [`examples/replay.yaml`](../examples/replay.yaml).
 
 ---
 

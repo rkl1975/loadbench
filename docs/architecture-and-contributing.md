@@ -42,14 +42,18 @@ All builds must keep zero external C/C++ cryptographic/compression libraries so 
 ### Local Verification (`justfile`)
 
 ```bash
-# Always run with RUST_TEST_THREADS=1 locally to avoid timer lag flakes
+# Fast edit-test loop (reuses ./target with line-tables-only + opt-level=2 deps)
+just test-fast
+
+# Always run final full-matrix verification with RUST_TEST_THREADS=1 locally
 RUST_TEST_THREADS=1 just verify
 
-# Clear the workspace target/ cache manually if needed
+# Clear the workspace target/ cache when finished iterating
 just clean
 ```
 
-`just verify` uses `CARGO_INCREMENTAL=0` and an ephemeral `CARGO_TARGET_DIR` (automatically deleted on exit via `trap`) so the 9-feature matrix leaves 0 GB behind and never bloats your dev `target/` (override with `KEEP_CACHE=1` or an explicit `CARGO_TARGET_DIR`). It executes:
+- **`just test-fast`** reuses `./target` by default (override with `EPHEMERAL=1`) and runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace --lib --all-features`. `Cargo.toml` tunes `[profile.dev]` (`debug = "line-tables-only"`, `[profile.dev.package."*"] opt-level = 2`) with `CARGO_INCREMENTAL=0` so `./target` stays compact and unit-test loops complete in seconds. Optionally pair with `sccache` (`rustc-wrapper = "sccache"` in `~/.cargo/config.toml` and `SCCACHE_CACHE_SIZE="10G"`) to share compiled dependency artifacts across worktrees and ephemeral runs.
+- **`just verify`** uses `CARGO_INCREMENTAL=0` and an ephemeral `CARGO_TARGET_DIR` (automatically deleted on exit via `trap`) so the 9-feature matrix leaves 0 GB behind and never bloats your dev `target/` (override with `KEEP_CACHE=1` or an explicit `CARGO_TARGET_DIR`). It executes:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings` across default, `--no-default-features`, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
 3. `cargo test --workspace` (with `RUST_TEST_THREADS=1` by default and `rm -f "${CARGO_TARGET_DIR:-target}/debug/loadbench"` before each step) across `--no-default-features`, default, `--features protocols`, `--features http3`, `--features telemetry`, `--features scripting`, `--features mcp`, `--features cluster`, and `--all-features`
@@ -67,7 +71,7 @@ Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/ben
 
 ### Architecture Decision Records
 
-Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0010`), with `Proposed` M5–M10 roadmap ADRs in `ADR-0011` through `ADR-0016`. Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
+Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0011`), with `Proposed` M6–M10 roadmap ADRs in `ADR-0012` through `ADR-0016`. Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
 
 ### Release Process ([`.github/workflows/stage.yml`](../.github/workflows/stage.yml) & [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 

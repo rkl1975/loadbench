@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use loadbench_core::safety::Redactor;
 
+use crate::compare::{CompareReport, CompareVerdict, HypothesisStatus};
 use crate::diff::DiffReport;
 use crate::json::RunReport;
 
@@ -173,6 +174,77 @@ pub fn render_diff_summary(diff: &DiffReport, redactor: &Redactor) -> String {
     md
 }
 
+/// Render a [`CompareReport`] as a GitHub-flavored Markdown PR summary, scrubbing all strings
+/// via `redactor`.
+#[must_use]
+pub fn render_compare_summary(report: &CompareReport, redactor: &Redactor) -> String {
+    let c = report.scrubbed(redactor);
+    let mut md = String::new();
+    let verdict = match c.verdict {
+        CompareVerdict::Regression => "REGRESSION",
+        CompareVerdict::Inconclusive => "INCONCLUSIVE",
+        CompareVerdict::Pass => "PASS",
+    };
+    let _ = writeln!(md, "## Loadbench Compare: **{verdict}**\n");
+    let _ = writeln!(
+        md,
+        "- **Baseline runs:** {} (`{}`)\n- **Current runs:** {} (`{}`)\n- **Test:** {} (alpha={}, Holm-Bonferroni; min effect {:.1}%; min samples {}; MAD threshold {})\n",
+        c.baseline_run_ids.len(),
+        c.baseline_run_ids.join("`, `"),
+        c.current_run_ids.len(),
+        c.current_run_ids.join("`, `"),
+        c.test.as_str(),
+        c.alpha,
+        c.min_effect_pct,
+        c.min_samples,
+        c.mad_threshold
+    );
+
+    let warnings = c.inconclusive_warnings();
+    if !warnings.is_empty() {
+        md.push_str("> [!WARNING]\n");
+        for w in &warnings {
+            let _ = writeln!(md, "> - {w}");
+        }
+        md.push('\n');
+    }
+
+    md.push_str(
+        "| Metric | Quantile | Baseline (n) | Current (n) | Effect | p (Holm) | Status |\n",
+    );
+    md.push_str("| --- | --- | ---: | ---: | ---: | ---: | --- |\n");
+    for r in &c.results {
+        let med = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |x| format!("{x:.2}"));
+        let effect = r
+            .effect_pct
+            .map_or_else(|| "-".to_string(), |e| format!("{e:+.1}%"));
+        let p = r
+            .adjusted_p
+            .map_or_else(|| "-".to_string(), |p| format!("{p:.4}"));
+        let status = match r.status {
+            HypothesisStatus::Regression => "**FAIL**",
+            HypothesisStatus::Improvement => "improved",
+            HypothesisStatus::Pass => "PASS",
+            HypothesisStatus::Inconclusive => "inconclusive",
+        };
+        let _ = writeln!(
+            md,
+            "| `{}` | `{}` | {} ({}) | {} ({}) | {} | {} | {} |",
+            r.metric,
+            r.quantile,
+            med(r.baseline_median),
+            r.baseline_samples,
+            med(r.current_median),
+            r.current_samples,
+            effect,
+            p,
+            status
+        );
+    }
+    md.push('\n');
+    md
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -230,5 +302,60 @@ mod tests {
         assert!(md.contains("FAIL"));
         assert!(md.contains("+22.0%"));
         assert!(md.contains("worker_cpu_pct=90.0%"));
+    }
+
+    fn regression_report() -> crate::compare::CompareReport {
+        use crate::compare::*;
+        CompareReport {
+            verdict: CompareVerdict::Regression,
+            test: CompareTest::MannWhitney,
+            alpha: 0.05,
+            min_effect_pct: 5.0,
+            min_samples: 3,
+            mad_threshold: 3.5,
+            baseline_run_ids: vec!["b1".into()],
+            current_run_ids: vec!["c1".into()],
+            results: vec![
+                HypothesisResult {
+                    metric: "http_req_duration".into(),
+                    quantile: "p95".into(),
+                    status: HypothesisStatus::Regression,
+                    baseline_samples: 5,
+                    current_samples: 5,
+                    baseline_outliers_removed: 0,
+                    current_outliers_removed: 0,
+                    baseline_median: Some(100.0),
+                    current_median: Some(130.0),
+                    effect_pct: Some(30.0),
+                    raw_p: Some(0.008),
+                    adjusted_p: Some(0.008),
+                    reason: None,
+                },
+                HypothesisResult {
+                    metric: "http_req_duration".into(),
+                    quantile: "p99".into(),
+                    status: HypothesisStatus::Inconclusive,
+                    baseline_samples: 1,
+                    current_samples: 5,
+                    baseline_outliers_removed: 0,
+                    current_outliers_removed: 0,
+                    baseline_median: Some(1.0),
+                    current_median: Some(2.0),
+                    effect_pct: Some(100.0),
+                    raw_p: None,
+                    adjusted_p: None,
+                    reason: Some("not enough samples".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn markdown_compare_summary_flags_regression_and_inconclusive() {
+        let md = render_compare_summary(&regression_report(), &Redactor::new());
+        assert!(md.contains("REGRESSION"));
+        assert!(md.contains("**FAIL**"));
+        assert!(md.contains("+30.0%"));
+        assert!(md.contains("inconclusive: http_req_duration p99"));
     }
 }

@@ -846,6 +846,7 @@ fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunRe
         errors,
         series: Vec::new(),
         repeat_runs: Vec::new(),
+        capacity: None,
     }
 }
 
@@ -879,6 +880,7 @@ mod tests {
             max_hook_operations: None,
             cidrs: Default::default(),
             abort_on: None,
+            max_duration: None,
         };
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let redactor = Redactor::new();
@@ -1004,6 +1006,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         };
         std::fs::write(
             dir.join("baseline.json"),

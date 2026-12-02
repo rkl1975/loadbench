@@ -409,6 +409,9 @@ pub struct RunSummary {
     pub p95_service_ms: f64,
     pub p99_service_ms: f64,
     pub p95_co_ms: f64,
+    /// p99 open-loop dispatch lag in milliseconds (`IterationClock::dispatch_lag`), `0.0`
+    /// for closed-loop executors.
+    pub dispatch_lag_p99_ms: f64,
     pub aborted_by_circuit_breaker: bool,
     pub aborted_by_sigint: bool,
     pub feeder_exhausted_error: bool,
@@ -3803,6 +3806,7 @@ impl ScenarioRunner {
             feeder_exhausted_error: self.runtime.feeder_exhausted_error.load(Ordering::Relaxed),
             teardown: teardown_report.into(),
             errors: self.runtime.error_ring.snapshot(),
+            dispatch_lag_p99_ms: 0.0,
         })
     }
 }

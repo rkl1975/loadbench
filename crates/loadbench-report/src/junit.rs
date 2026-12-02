@@ -241,6 +241,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         };
 
         let xml = report_to_junit_xml(&report, &redactor);

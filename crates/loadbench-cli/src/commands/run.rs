@@ -256,6 +256,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         },
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -627,6 +628,7 @@ fn assemble_run_report(
             dropped_iterations: summary.dropped_iterations,
             policy_throttled_total: summary.policy_throttled_total,
             histogram_overflow_count: 0,
+            dispatch_lag_p99_ms: summary.dispatch_lag_p99_ms,
         },
         summary: loadbench_report::RunSummary {
             http_reqs_total: summary.http_reqs_total,
@@ -642,6 +644,7 @@ fn assemble_run_report(
         errors,
         series: Vec::new(),
         repeat_runs: Vec::new(),
+        capacity: None,
     }
 }
 
@@ -754,6 +757,7 @@ pub(crate) mod tests {
             feeder_exhausted_error: false,
             teardown: Default::default(),
             errors: Vec::new(),
+            dispatch_lag_p99_ms: 0.0,
         }
     }
 

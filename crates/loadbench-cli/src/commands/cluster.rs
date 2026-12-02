@@ -562,6 +562,7 @@ async fn execute_coordinator_with_spec(
         allow_private_cidrs: args.allow_private_cidrs.then_some(true),
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -1011,6 +1012,7 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         allow_private_cidrs: args.allow_private_cidrs.then_some(true),
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let policy_ceiling =

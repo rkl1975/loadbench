@@ -143,6 +143,7 @@ async fn ws_scaling_keepalive_and_frame_rtt_histograms() {
             allow_metadata: false,
             allow_proxy_env: false,
         },
+        max_duration: None,
     };
     let effective = op_policy.intersect(&SafetyConfig::default());
     let connector = ProtocolConnector::new(
@@ -480,6 +481,7 @@ async fn operator_policy_enforces_allow_hosts_and_max_rps_for_protocols() {
             allow_loopback_ports: vec![addr.port()],
             ..Default::default()
         },
+        max_duration: None,
     };
     let effective = op_policy.intersect(&SafetyConfig::default());
     let connector = ProtocolConnector::new(

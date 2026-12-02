@@ -63,6 +63,12 @@ enum Commands {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+    /// Statistically compare repeat runs against a baseline window (exit 1 on significant regression)
+    Compare(commands::compare::CompareArgs),
+    /// Discover maximum sustainable RPS and the latency knee with adaptive probes
+    FindLimit(commands::find_limit::FindLimitArgs),
+    /// Replay recorded HAR / NDJSON / OTLP traffic with original inter-arrival timing
+    Replay(commands::replay::ReplayArgs),
     /// Scaffold a loadbench.yaml from cURL, HAR, OpenAPI 3.x, Postman v2.1, GraphQL, .proto, Insomnia v4, or Bruno
     Init {
         /// Generate starter config from a cURL command
@@ -204,6 +210,9 @@ fn main() -> ExitCode {
             min_samples,
             format,
         } => commands::diff::run_diff(&baseline, &current, thresholds, min_samples, &format),
+        Commands::Compare(args) => commands::compare::execute_compare(&args),
+        Commands::FindLimit(args) => commands::find_limit::execute_find_limit(&args),
+        Commands::Replay(args) => commands::replay::execute_replay(&args),
         Commands::Init {
             from_curl,
             from_har,

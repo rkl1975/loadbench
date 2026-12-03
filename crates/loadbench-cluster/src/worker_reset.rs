@@ -24,11 +24,16 @@ impl WorkerRuntimeState {
         use std::sync::atomic::Ordering;
         // Release the runner first: this drops its CostLedger and ShutdownSignal so an
         // exhausted budget or tripped breaker cannot leak into the next run.
-        let runner = self
-            .active_runner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        // Bumping the run generation under the runner lock invalidates any older run task, so
+        // a straggler can no longer install a runner or set `run_completed` after the reset.
+        let runner = {
+            let mut guard = self
+                .active_runner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.run_generation.fetch_add(1, Ordering::SeqCst);
+            guard.take()
+        };
         let dropped_runner = runner.is_some();
         drop(runner);
         for flag in [
@@ -89,6 +94,8 @@ pub async fn run_warm_worker_loop(
     max_runs: Option<u64>,
 ) -> Result<u64, ClusterError> {
     let mut completed = 0u64;
+    let mut backoff = WARM_LOOP_MIN_BACKOFF;
+    let mut external_shutdown = external_shutdown;
     loop {
         if *external_shutdown.borrow() || max_runs.is_some_and(|m| completed >= m) {
             break;
@@ -107,13 +114,63 @@ pub async fn run_warm_worker_loop(
             .run_completed
             .load(std::sync::atomic::Ordering::SeqCst);
         runtime_state.reset().await;
-        result?;
         if ran {
             completed += 1;
-        } else if !*external_shutdown.borrow() {
-            // Session ended without a finished run (e.g. lease expiry): back off briefly.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        match result {
+            Ok(()) if ran => {
+                backoff = WARM_LOOP_MIN_BACKOFF;
+                continue;
+            }
+            Ok(()) => {}
+            // Lease expiry, coordinator not up yet / restarting, or a previous incarnation's
+            // session still live: the pool pod stays warm and retries.
+            Err(e) if is_recoverable_session_error(&e) => {}
+            // Auth / config / policy failures will not fix themselves.
+            Err(e) => return Err(e),
+        }
+        if *external_shutdown.borrow() {
+            break;
+        }
+        // Session ended without a finished run: back off (exponentially, capped).
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            _ = external_shutdown.changed() => {}
+        }
+        backoff = (backoff * 2).min(WARM_LOOP_MAX_BACKOFF);
     }
     Ok(completed)
+}
+
+const WARM_LOOP_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+const WARM_LOOP_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a warm-pool session error is transient (retry with backoff) rather than fatal.
+///
+/// Recoverable: dead-man lease expiry, transport / I/O connect failures, transient gRPC
+/// statuses (`Unavailable`, `DeadlineExceeded`, `Aborted`, `Cancelled`, `ResourceExhausted`,
+/// `Unknown`), `AlreadyExists` (a previous incarnation's session has not yet expired), and a
+/// registration rejected because a run is already in progress. Authentication / authorization
+/// failures (`Unauthenticated`, `PermissionDenied`, invalid token, CA pin mismatch) and
+/// configuration / policy errors are fatal.
+#[must_use]
+pub fn is_recoverable_session_error(err: &ClusterError) -> bool {
+    use tonic::Code;
+    match err {
+        ClusterError::LeaseExpired(_)
+        | ClusterError::Transport(_)
+        | ClusterError::Io(_)
+        | ClusterError::RegistrationRejected(_) => true,
+        ClusterError::RpcStatus(status) => matches!(
+            status.code(),
+            Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::Aborted
+                | Code::Cancelled
+                | Code::ResourceExhausted
+                | Code::Unknown
+                | Code::AlreadyExists
+        ),
+        _ => false,
+    }
 }

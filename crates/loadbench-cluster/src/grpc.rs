@@ -1987,7 +1987,13 @@ pub struct WorkerRuntimeState {
     /// Pooled-credential session token returned by `RegisterWorker` (M8 #135).
     pub session_token: std::sync::Mutex<Option<String>>,
     /// `true` while the coordinator has paused the run; applied to a runner that starts late.
+    /// Written only while holding [`Self::active_runner`] so pause / resume and runner
+    /// installation are serialized.
     pub pause_requested: AtomicBool,
+    /// Generation id of the current run task. Bumped when a run task is spawned and by
+    /// [`Self::reset`], so a stale (orphaned) run task can never touch a newer run's state.
+    /// Read and written under [`Self::active_runner`].
+    pub run_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for WorkerRuntimeState {
@@ -2054,6 +2060,78 @@ impl WorkerRuntimeState {
             secret_store: WorkerSecretStore::default(),
             session_token: std::sync::Mutex::new(None),
             pause_requested: AtomicBool::new(false),
+            run_generation: AtomicU64::new(0),
+        }
+    }
+
+    fn lock_runner(&self) -> std::sync::MutexGuard<'_, Option<Arc<ScenarioRunner>>> {
+        self.active_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Start a new run generation (invalidating every older run task) and return its id.
+    pub fn begin_run_generation(&self) -> u64 {
+        let _guard = self.lock_runner();
+        self.run_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Whether `generation` is still the current run generation.
+    #[must_use]
+    pub fn is_current_run(&self, generation: u64) -> bool {
+        self.run_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// Install (or clear) the active runner for run `generation`. A pending pause is applied
+    /// to a newly installed runner under the same lock that `Pause` / `Resume` use, so a
+    /// concurrent resume can never be lost. Returns `false` (no change) for a stale generation.
+    pub fn install_runner(&self, generation: u64, runner: Option<Arc<ScenarioRunner>>) -> bool {
+        let mut guard = self.lock_runner();
+        if !self.is_current_run(generation) {
+            return false;
+        }
+        if let Some(r) = runner.as_ref()
+            && self.pause_requested.load(Ordering::SeqCst)
+        {
+            r.pause();
+        }
+        *guard = runner;
+        true
+    }
+
+    /// Mark run `generation` finished: clears the active runner and sets `run_completed`.
+    /// No-op (returns `false`) for a stale generation.
+    pub fn complete_run(&self, generation: u64) -> bool {
+        let mut guard = self.lock_runner();
+        if !self.is_current_run(generation) {
+            return false;
+        }
+        *guard = None;
+        self.run_completed.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Record a run error for run `generation` (ignored for a stale generation).
+    pub fn record_run_error(&self, generation: u64, err: String) {
+        let _guard = self.lock_runner();
+        if self.is_current_run(generation)
+            && let Ok(mut g) = self.run_error.lock()
+        {
+            *g = Some(err);
+        }
+    }
+
+    /// Apply a coordinator `PauseRun` (`true`) / `ResumeRun` (`false`): records the request
+    /// and forwards it to the active runner, serialized with [`Self::install_runner`].
+    pub fn set_paused(&self, paused: bool) {
+        let guard = self.lock_runner();
+        self.pause_requested.store(paused, Ordering::SeqCst);
+        if let Some(runner) = guard.as_ref() {
+            if paused {
+                runner.pause();
+            } else {
+                runner.resume();
+            }
         }
     }
 
@@ -2528,7 +2606,10 @@ pub async fn run_worker_session_with_options(
                     Ok(Some(cmd)) => {
                         match cmd.payload {
                             Some(control_command::Payload::StartRun(start)) => {
-                                runtime_state.pause_requested.store(false, Ordering::SeqCst);
+                                {
+                                    let _guard = runtime_state.lock_runner();
+                                    runtime_state.pause_requested.store(false, Ordering::SeqCst);
+                                }
                                 if !start.target_url.is_empty()
                                     && let Err(err) = policy_ceiling.check_target_url(&start.target_url)
                                 {
@@ -2558,6 +2639,7 @@ pub async fn run_worker_session_with_options(
                                         trigger_active_runner_stop(&runtime_state);
                                         let _ = prev.await;
                                     }
+                                    let run_generation = runtime_state.begin_run_generation();
                                     let run_client = client.clone();
                                     let run_worker_id = worker_id.clone();
                                     let run_policy = policy_ceiling.clone();
@@ -2578,10 +2660,12 @@ pub async fn run_worker_session_with_options(
                                             clamped_connections,
                                             run_opts,
                                             run_abort_rx,
+                                            run_generation,
                                         ).await {
-                                            if let Ok(mut g) = run_state.run_error.lock() {
-                                                *g = Some(err.to_string());
+                                            if !run_state.is_current_run(run_generation) {
+                                                return;
                                             }
+                                            run_state.record_run_error(run_generation, err.to_string());
                                             let _ = err_tx.send(err).await;
                                         }
                                     }));
@@ -2608,20 +2692,10 @@ pub async fn run_worker_session_with_options(
                                     .apply_secret_set(SecretSet::from_proto(&update));
                             }
                             Some(control_command::Payload::PauseRun(_)) => {
-                                runtime_state.pause_requested.store(true, Ordering::SeqCst);
-                                if let Ok(guard) = runtime_state.active_runner.lock()
-                                    && let Some(runner) = guard.as_ref()
-                                {
-                                    runner.pause();
-                                }
+                                runtime_state.set_paused(true);
                             }
                             Some(control_command::Payload::ResumeRun(_)) => {
-                                runtime_state.pause_requested.store(false, Ordering::SeqCst);
-                                if let Ok(guard) = runtime_state.active_runner.lock()
-                                    && let Some(runner) = guard.as_ref()
-                                {
-                                    runner.resume();
-                                }
+                                runtime_state.set_paused(false);
                             }
                             Some(control_command::Payload::Ping(_)) | None => {}
                         }
@@ -2658,11 +2732,24 @@ pub async fn run_worker_session_with_options(
     let _ = abort_tx.send(true);
     trigger_active_runner_stop(&runtime_state);
     if let Some(handle) = active_run_task {
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        join_run_task(handle, RUN_TASK_STOP_GRACE).await;
     }
     let _ = hb_task.await;
     let _ = watchdog_task.await;
     result
+}
+
+/// How long a run task may take to honour a graceful stop at session end before it is aborted.
+const RUN_TASK_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Wait for a run task that has already been told to stop gracefully; abort it after `grace`
+/// and wait until it is gone. The task is never left running (orphaned) past this call, so
+/// it cannot mutate the [`WorkerRuntimeState`] of a later session.
+async fn join_run_task(mut handle: tokio::task::JoinHandle<()>, grace: Duration) {
+    if tokio::time::timeout(grace, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
 
 /// Attach the pooled-worker session token (if any) to an outgoing request.
@@ -2805,6 +2892,7 @@ async fn execute_worker_spec_run(
     clamped_connections: Option<u64>,
     session_options: WorkerSessionOptions,
     mut abort_rx: watch::Receiver<bool>,
+    run_generation: u64,
 ) -> Result<(), ClusterError> {
     #[cfg(not(feature = "llm"))]
     if start.max_estimated_cost_nano_usd.is_some()
@@ -2955,18 +3043,14 @@ async fn execute_worker_spec_run(
         .await?,
     );
 
-    if let Ok(mut guard) = runtime_state.active_runner.lock() {
-        *guard = Some(Arc::clone(&runner));
-    }
-    if runtime_state.pause_requested.load(Ordering::SeqCst) {
-        runner.pause();
+    if !runtime_state.install_runner(run_generation, Some(Arc::clone(&runner))) {
+        // Superseded (session reset) before the runner was installed.
+        return Ok(());
     }
 
     if *abort_rx.borrow() {
         runner.shutdown_signal().trigger_graceful_stop();
-        if let Ok(mut guard) = runtime_state.active_runner.lock() {
-            *guard = None;
-        }
+        runtime_state.install_runner(run_generation, None);
         return Ok(());
     }
 
@@ -2978,9 +3062,7 @@ async fn execute_worker_spec_run(
             _ = tokio::time::sleep(wait_dur) => {}
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
-                    if let Ok(mut guard) = runtime_state.active_runner.lock() {
-                        *guard = None;
-                    }
+                    runtime_state.install_runner(run_generation, None);
                     return Ok(());
                 }
             }
@@ -3062,10 +3144,7 @@ async fn execute_worker_spec_run(
     drop(metrics_tx);
     let _ = stream_handle.await;
 
-    if let Ok(mut guard) = runtime_state.active_runner.lock() {
-        *guard = None;
-    }
-    runtime_state.run_completed.store(true, Ordering::SeqCst);
+    runtime_state.complete_run(run_generation);
 
     run_res.map(|_| ()).map_err(ClusterError::Runner)
 }
@@ -3774,6 +3853,7 @@ scenarios:
                 None,
                 WorkerSessionOptions::default(),
                 rx,
+                0,
             )
             .await
             .expect_err("slim worker must reject LLM cost/policy StartRunCommand");
@@ -3788,5 +3868,44 @@ scenarios:
                 "{label}: expected UnsupportedFeature(llm), got {err:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod run_task_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn join_run_task_aborts_a_slow_stopping_run_so_it_cannot_outlive_the_session() {
+        let state = Arc::new(WorkerRuntimeState::new("w-slow"));
+        let generation = state.begin_run_generation();
+        let task_state = Arc::clone(&state);
+        // A run that ignores its graceful stop for far longer than the grace period and
+        // would then mark itself complete.
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            task_state.run_completed.store(true, Ordering::SeqCst);
+            task_state.complete_run(generation);
+        });
+        let started = Instant::now();
+        join_run_task(handle, Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_millis(250));
+        // The next session starts; the old task is gone and never touches its state.
+        state.reset().await;
+        let _next = state.begin_run_generation();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!state.run_completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn join_run_task_waits_for_a_prompt_run() {
+        let done = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            d.store(true, Ordering::SeqCst);
+        });
+        join_run_task(handle, Duration::from_secs(5)).await;
+        assert!(done.load(Ordering::SeqCst));
     }
 }

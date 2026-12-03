@@ -314,6 +314,7 @@ mod tests {
                 iterations_total: 200,
                 retries_total: 0,
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![ThresholdOutcome {
                 expression: "http_req_duration{p95} < 50ms".to_string(),

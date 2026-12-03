@@ -49,6 +49,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--allow-hosts <HOSTS>` | none | Comma-separated host allowlist ceiling |
 | `--max-rps <N>` | none | Operator RPS ceiling override |
 | `--max-in-flight <N>` | none | Operator concurrency ceiling override |
+| `--max-cost-usd <USD>` | none | LLM spend cap (`--features llm`), e.g. `5` or `0.25`; converted once to exact nano-USD (`NaN`/`Inf`/`<= 0` exit `3`). Effective cap is `min(--policy, --max-cost-usd, safety.max_estimated_cost_usd)`. When reached the run stops gracefully with exit `2` and `summary.llm_cost` records the estimate. Shared across `--repeat` runs. See [YAML §6d](./yaml-reference.md#6d-llm-pricing-and-the-max_estimated_cost_usd-cost-cap---features-llm) |
 | `--output-json <PATH>` (alias `--output`) | none | Write redacted versioned `RunReport` JSON (`schema_version: "1.0"`) |
 | `--baseline <PATH>` | none | Baseline `RunReport` JSON for inline regression gating |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
@@ -84,6 +85,7 @@ Usage: loadbench schedule [OPTIONS] [SPEC]
 | `--allow-loopback` | `false` | Allow loopback targets and loopback webhook endpoints |
 | `--allow-private-cidrs` | `false` | Allow private RFC1918 / ULA / CGNAT CIDRs |
 | `--allow-hosts <HOSTS>` | none | Override allowed target hosts (comma-separated) |
+| `--max-cost-usd <USD>` | none | LLM spend cap per scheduled run (`--features llm`); exact nano-USD, `min`-intersected with `--policy` / spec; a run that reaches it stops gracefully with exit `2` |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
 | `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
 | `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
@@ -179,7 +181,7 @@ Usage: loadbench find-limit [OPTIONS] [SPEC]
 | `--max-total-duration <DUR>` | `10m` | Wall-clock budget (also capped by the operator `max_duration`) |
 | `--max-dropped-pct <PCT>` | `1` | Generator-health gate: a probe fails if more than this % of scheduled iterations were dropped |
 | `--max-dispatch-lag-ms <MS>` | `50` | Generator-health gate: a probe fails if p99 dispatch lag exceeds this |
-| `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--tls-ca`, `--allow-non-loopback-metrics` | as `run` | Safety policy (`operator_policy ∩ spec`) |
+| `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--max-cost-usd`, `--tls-ca`, `--allow-non-loopback-metrics` | as `run` | Safety policy (`operator_policy ∩ spec`); `--max-cost-usd` is one LLM budget for the whole search (every probe shares it) |
 | `--output <PATH>` (alias `--output-json`) | none | Write the `RunReport` JSON with embedded `capacity` |
 | `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` (`--tag` is repeatable or comma-separated; requires `--runs-dir`) |
 
@@ -300,6 +302,7 @@ Usage: loadbench mcp [OPTIONS]
 | `--allow-setup-teardown` | `false` | Explicit opt-in to run `setup`/`teardown` in MCP specs |
 | `--allow-rhai` | `false` | Explicit opt-in to allow `rhai` scripting hooks in MCP specs |
 | `--allow-object-store` | `false` | Explicit opt-in to allow remote `object_store` URIs in MCP specs |
+| `--max-cost-usd <USD>` | none | Session-wide LLM spend cap (`--features llm`), e.g. `5` or `0.25`; converted once to exact nano-USD (`NaN`/`Inf`/`<= 0` rejected). `min`-intersected with a `--policy` `max_estimated_cost_usd`. Enforced **cumulatively across every `run_test` / `find_limit` call** of the server: each call is granted `min(effective cap, remaining session budget)` and refunds what it did not spend when it finishes; a call made while the budget is spent or fully held by running tests is rejected (`LLM cost budget exhausted`) |
 
 > **Note:** In MCP mode, `telemetry.metrics_server` is disabled (`allow_metrics_server: false`), telemetry collector URLs are governed by `--policy` / operator CIDRs (never `spec.safety.allow_hosts`), and `grpc.proto_files`, `grpc.descriptor_set`, `grpc.include_paths`, plus context-scoped `hooks.*.path` (when `--allow-rhai` is enabled) are jailed via `cap-std`.
 
@@ -337,6 +340,7 @@ Usage: loadbench coordinator [OPTIONS]
 - `--min-workers <N>` (default `1`) — Minimum number of workers required before starting `--spec` pre-flight and dispatch
 - `--connections <N>` — Total gRPC/WS connections to shard across workers. Within a worker, a mixed spec splits its share evenly across distinct gRPC/WS targets (at least one connection per target).
 - `--tls-ca <PATH>` — Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
+- `--max-cost-usd <USD>` — Cluster-wide LLM spend cap (`--features llm`), exact nano-USD, `min`-intersected with `--policy` and `safety.max_estimated_cost_usd`. Each of the `W` dispatched workers receives `floor(cap / W)` nano-USD in `StartRunCommand.max_estimated_cost_nano_usd`; the coordinator sums worker-reported spend and broadcasts `StopCommand` (exit `2`) when the cluster total reaches the cap or any worker exhausts its shard. See [Distributed Cluster §3](./distributed-cluster.md#3-protocol-feature-parity--pacing-guarantees)
 
 ### `loadbench worker`
 
@@ -369,4 +373,4 @@ Usage: loadbench ui [OPTIONS]
 | `LOADBENCH_UI_TOKEN` | `loadbench ui` | Bearer auth secret when `--bearer-token` is omitted |
 | `RUST_TEST_THREADS` | `cargo test` | Set to `1` locally to eliminate CPU contention on microsecond timer tests |
 
-**Exit Codes (`0–4`):** `0` Pass (and `compare` `inconclusive`), `1` Threshold/Regression fail (including a significant `compare` regression and `find-limit` `failed_at_start`), `2` `abort_on` or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `protocols`/`http3`/`telemetry`/`scripting`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, and cluster feature-parity mismatches), `4` Internal/Cluster error.
+**Exit Codes (`0–4`):** `0` Pass (and `compare` `inconclusive`), `1` Threshold/Regression fail (including a significant `compare` regression and `find-limit` `failed_at_start`), `2` `abort_on`, LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `protocols`/`http3`/`telemetry`/`scripting`/`llm`, unpriced non-loopback LLM models, a missing LLM `max_tokens` under an operator-policy cost cap, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, and cluster feature-parity mismatches), `4` Internal/Cluster error.

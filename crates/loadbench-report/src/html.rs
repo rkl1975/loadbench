@@ -745,6 +745,7 @@ mod tests {
                         },
                     },
                 )]),
+                ..Default::default()
             },
             thresholds: vec![ThresholdOutcome {
                 expression: "http_req_duration{p95} < 100ms".to_string(),

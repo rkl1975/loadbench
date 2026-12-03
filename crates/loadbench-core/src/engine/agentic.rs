@@ -90,6 +90,9 @@ pub enum AgenticTermination {
     Ended { finish_reason: Option<String> },
     /// A turn failed (transport error, timeout, non-2xx status, or an unusable first body).
     Failed,
+    /// The cost ledger (#120) refused the next turn before dialing (cost cap reached). Nothing
+    /// was sent for that turn; like a cancelled task, it is not counted as finished.
+    BudgetRefused,
 }
 
 impl AgenticTermination {
@@ -102,6 +105,7 @@ impl AgenticTermination {
             Self::ContextExhausted => "context_exhausted",
             Self::Ended { .. } => "ended",
             Self::Failed => "failed",
+            Self::BudgetRefused => "budget_refused",
         }
     }
 }
@@ -250,6 +254,10 @@ impl AgenticRunStats {
     }
 
     fn finish(&self, run: &AgenticRun) {
+        if run.termination == AgenticTermination::BudgetRefused {
+            // Interrupted by the cost circuit breaker: not a finished task (like a cancellation).
+            return;
+        }
         let idx = (run.turns as usize).min(self.turns_per_task.len() - 1);
         self.turns_per_task[idx].fetch_add(1, Ordering::Relaxed);
         let counter = match run.termination {
@@ -258,6 +266,7 @@ impl AgenticRunStats {
             AgenticTermination::ContextExhausted => &self.tasks_context_exhausted,
             AgenticTermination::Ended { .. } => &self.tasks_ended,
             AgenticTermination::Failed => &self.tasks_failed,
+            AgenticTermination::BudgetRefused => return,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = &run.conversation {
@@ -374,6 +383,12 @@ async fn agentic_loop_inner(
             turn_cfg.body = Some(state.request_body_bytes());
         }
         let call = run_llm_call(connector, &turn_cfg, vu_id, spec, sink).await;
+        if call.outcome.budget_refused {
+            run.termination = AgenticTermination::BudgetRefused;
+            run.stream = call.stream;
+            run.conversation = Some(state);
+            return run;
+        }
         run.turns = turn;
         stats.turns.fetch_add(1, Ordering::Relaxed);
         let summary = match call.stream {

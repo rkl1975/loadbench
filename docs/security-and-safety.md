@@ -34,6 +34,9 @@ max_rps: 200
 max_in_flight: 100
 max_hook_operations: 5000
 max_duration: 1800        # whole seconds; caps find-limit budgets, replay and run --repeat (0 rejected)
+max_estimated_cost_usd: 25.0   # LLM spend cap in USD (stored as exact nano-USD; NaN/Inf/<= 0 rejected)
+pricing:                  # LLM pricing floors, USD per 1M tokens ("*" = any model)
+  "*": { input_per_1m: 1.0, output_per_1m: 4.0 }
 cidrs:
   allow_loopback: false
   allow_private_cidrs: false
@@ -49,6 +52,7 @@ cidrs:
   - `max_in_flight` = `min(policy, cli, spec)`.
   - `max_hook_operations` = `min(policy, spec.hooks.max_operations).clamp(1, 10_000)` (caps Rhai execution per hook invocation).
   - `max_duration` = `min(policy, cli)` in whole seconds (`loadbench mcp --max-duration`); spec YAML cannot set or widen it. It bounds the `find-limit` total budget (together with `--max-total-duration`; a probe's graceful drain never extends past it), stops a `replay` when it elapses (CLI and MCP), and stops `run --repeat` from starting further repeats.
+  - `max_estimated_cost_usd` = `min(policy, --max-cost-usd, spec.safety.max_estimated_cost_usd)`, stored as `Option<u64>` nano-USD (see [LLM cost guardrails](#llm-cost-guardrails---features-llm)).
   - `allow_hosts` = normalized pattern intersection (`EffectivePolicy::is_host_allowed` rejects all hosts when empty; `SsrfPolicy::validate_host` only restricts hostnames when `allow_hosts` is non-empty).
   - `cidrs.*` = logical `AND` (`allow_private_cidrs: true` **never** implies `allow_metadata: true`).
 - **Non-blocking `MaxRpsLimiter`:** Uses `governor` wait-free `check()`, immediately shedding excess traffic and incrementing `policy_throttled_total` without distorting latency histograms. Assert `policy_throttled_total == 0` in CI thresholds to catch over-throttled runs.
@@ -60,6 +64,23 @@ cidrs:
 - **`replay` mutation gate:** only `GET`, `HEAD`, and `OPTIONS` are sent by default; every other method is skipped and counted unless `--allow-mutations` is passed.
 - **`replay` host rebasing & SSRF:** recorded URLs are rebased onto `--target` (only the path and query are kept, so scheme-relative `//host` cannot escape). `--replay-recorded-hosts` requires an allow-hosts list. Every final URL passes `SsrfPolicy` before DNS and again on resolved addresses.
 - **MCP:** the `replay` tool and `kind: replay` specs are jailed to `--workspace-root`, default `allow_mutations: false`, and reject `preserve_auth: true` and `replay_recorded_hosts: true`. `find_limit` is clamped to the operator `max_rps` and `--max-duration`.
+
+### LLM Cost Guardrails (`--features llm`)
+
+Every LLM request (`kind: llm`, `sse.profile` steps) passes one choke point (`engine::llm_exec::run_llm_call`) that drives an `AtomicU64` nano-USD 3-phase ledger ([`safety/cost.rs`](../crates/loadbench-core/src/safety/cost.rs)):
+
+1. **Reserve before dialing** `prompt_est * input + max_tokens * max(output, reasoning)`; a reservation that would exceed the cap sends nothing and trips a graceful stop (exit `2`).
+2. **Reconcile** server-reported `usage`, refunding the unused reservation (`$0` only for HTTP `429` or a failure before response headers).
+3. **Settle** aborted / timed-out / cancelled streams from the emitted `char/4` estimate.
+
+Fail-closed rules (exit `3` at pre-flight):
+
+- The **built-in pricing table is empty**: a non-loopback LLM target whose model has neither YAML `pricing` nor operator-policy `pricing` is rejected. Loopback targets (local Ollama / vLLM) cost `$0`.
+- Under an operator policy (`--policy`) or the MCP sandbox, an active cap requires a literal `max_tokens` on every LLM request; standalone CLI runs reserve `DEFAULT_RESERVATION_MAX_TOKENS = 4096` instead, so an unbounded completion can never bypass the reservation.
+- Under an operator policy or the MCP sandbox, spec `pricing` is floored field-wise at the operator `pricing` rates, so YAML cannot under-price tokens against an operator cap.
+- A call that reaches the choke point without a pre-flight pricing rule is refused whenever a cap is active.
+
+The settled estimate is written to `RunReport.summary.llm_cost`. `run --repeat` and `find-limit` share one ledger across repeats / probes. Distributed runs (`loadbench coordinator --max-cost-usd` or a spec / policy cap) shard the cap as `floor(cap / W)` nano-USD per worker and the coordinator broadcasts `StopCommand` (exit `2`) when the cluster-wide settled spend reaches the cap or a worker exhausts its shard ([Distributed Cluster §3](./distributed-cluster.md#3-protocol-feature-parity--pacing-guarantees)). `loadbench mcp --max-cost-usd` is a session-wide budget enforced cumulatively across all `run_test` / `find_limit` calls ([Integrations §1](./integrations.md#1-mcp-server-loadbench-mcp)).
 
 ---
 

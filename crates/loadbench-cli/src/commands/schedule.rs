@@ -57,6 +57,10 @@ pub struct ScheduleArgs {
     /// Override allowed target hosts (comma-separated)
     #[arg(long, value_delimiter = ',')]
     pub allow_hosts: Option<Vec<String>>,
+    /// LLM spend cap in USD per scheduled run (e.g. `5` or `0.25`), enforced as exact nano-USD;
+    /// a run stops gracefully (exit 2) when reached. Can only lower `--policy` / spec caps
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
     /// Minimum sample count required before evaluating baseline regression thresholds
     #[arg(long, default_value_t = 100)]
     pub min_samples: u64,
@@ -203,6 +207,7 @@ async fn schedule_async(
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        max_estimated_cost_usd: args.max_cost_nano_usd,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -679,6 +684,7 @@ mod tests {
         let spec = build_spec(&target_url, "http_req_failed < 0.01");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: Some("*/5 * * * *".to_string()),
             webhook: Some(webhook_url),
@@ -806,6 +812,7 @@ mod tests {
         };
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: None,
             webhook: Some(webhook_url),
@@ -875,6 +882,7 @@ mod tests {
         .expect("materialized spec");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: None,
             webhook: Some(webhook_url.clone()),
@@ -995,6 +1003,7 @@ mod tests {
         let missing_baseline = unique_temp_path("loadbench_missing_baseline", "json");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: Some("0 0 1 1 *".to_string()),
             webhook: None,
@@ -1074,6 +1083,7 @@ mod tests {
         .expect("materialized spec");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: None,
             webhook: None,
@@ -1135,8 +1145,7 @@ mod tests {
                 teardown: Default::default(),
                 errors: Vec::new(),
                 dispatch_lag_p99_ms: 0.0,
-                llm: None,
-                agentic: None,
+                ..Default::default()
             },
             service_latency: loadbench_core::engine::LatencyStatsMs {
                 samples: 200,
@@ -1181,6 +1190,7 @@ mod tests {
         let dispatcher = AlertDispatcher::new(alert_pool, redactor.clone());
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: None,
             webhook: Some(webhook_url),
@@ -1249,6 +1259,7 @@ mod tests {
             let path = unique_temp_path(&format!("loadbench_schedule_gate_{label}"), "yaml");
             std::fs::write(&path, yaml).unwrap();
             let args = ScheduleArgs {
+                max_cost_nano_usd: None,
                 spec: path.clone(),
                 cron: None,
                 webhook: None,
@@ -1275,6 +1286,7 @@ mod tests {
         use loadbench_core::config::SpecKind;
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("http3.yaml"),
             cron: None,
             webhook: None,
@@ -1326,6 +1338,7 @@ mod tests {
         let missing_ca = unique_temp_path("loadbench_sched_missing_ca", "pem");
         let _ = std::fs::remove_file(&missing_ca);
         let missing_args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("loadbench.yaml"),
             cron: Some("0 0 1 1 *".to_string()),
             webhook: None,
@@ -1403,6 +1416,7 @@ mod tests {
         .expect("materialized grpc spec");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("grpc.yaml"),
             cron: None,
             webhook: None,
@@ -1447,6 +1461,7 @@ mod tests {
         .expect("materialized ws spec");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("ws.yaml"),
             cron: None,
             webhook: None,
@@ -1510,6 +1525,7 @@ mod tests {
         .expect("materialized http3 spec");
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("http3.yaml"),
             cron: None,
             webhook: None,
@@ -1550,6 +1566,7 @@ mod tests {
 
         for once in [true, false] {
             let args = ScheduleArgs {
+                max_cost_nano_usd: None,
                 spec: PathBuf::from("tel.yaml"),
                 cron: (!once).then(|| "0 0 1 1 *".to_string()),
                 webhook: None,
@@ -1592,6 +1609,7 @@ mod tests {
 
         for once in [true, false] {
             let args = ScheduleArgs {
+                max_cost_nano_usd: None,
                 spec: PathBuf::from("tel_ssrf.yaml"),
                 cron: (!once).then(|| "0 0 1 1 *".to_string()),
                 webhook: None,
@@ -1644,6 +1662,7 @@ mod tests {
         .unwrap();
 
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: PathBuf::from("tel_ok.yaml"),
             cron: None,
             webhook: None,
@@ -1701,6 +1720,7 @@ mod tests {
         for spec in [compile_spec, jump_spec] {
             for once in [true, false] {
                 let args = ScheduleArgs {
+                    max_cost_nano_usd: None,
                     spec: PathBuf::from("rhai_err.yaml"),
                     cron: (!once).then(|| "0 0 1 1 *".to_string()),
                     webhook: None,
@@ -1744,6 +1764,7 @@ mod tests {
         .unwrap();
         std::fs::write(&policy_path, "max_hook_operations: 0\n").unwrap();
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: spec_path.clone(),
             cron: None,
             webhook: None,
@@ -1775,6 +1796,7 @@ mod tests {
         )
         .unwrap();
         let args = ScheduleArgs {
+            max_cost_nano_usd: None,
             spec: spec_path.clone(),
             cron: None,
             webhook: None,

@@ -519,6 +519,7 @@ fn write_baseline_report(path: &Path) {
                 max: 5.0,
             },
             metrics: BTreeMap::new(),
+            ..Default::default()
         },
         thresholds: vec![],
         errors: vec![],
@@ -547,6 +548,7 @@ async fn async_run_lifecycle_scale_load_clamping_stop_results_and_diff() {
             ..Default::default()
         },
         max_duration: None,
+        ..Default::default()
     };
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
@@ -1412,6 +1414,7 @@ service OrderService {
                 ..Default::default()
             },
             max_duration: None,
+            ..Default::default()
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
@@ -2058,6 +2061,7 @@ mod scripting_sandbox_tests {
                 ..Default::default()
             },
             max_duration: None,
+            ..Default::default()
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
@@ -2601,6 +2605,7 @@ scenarios:
                 ..Default::default()
             },
             max_duration: None,
+            ..Default::default()
         };
         let collector_sandbox = McpSandbox::new(McpSandboxConfig {
             workspace_root: workspace.to_path_buf(),

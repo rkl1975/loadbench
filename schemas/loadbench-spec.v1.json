@@ -59,6 +59,29 @@
             "window": { "$ref": "#/$defs/durationOrEnv" },
             "min_samples": { "$ref": "#/$defs/intOrEnv" }
           }
+        },
+        "max_estimated_cost_usd": {
+          "description": "LLM spend cap in USD (stored as exact nano-USD). Must be > 0; intersected via min with the operator policy and --max-cost-usd.",
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        }
+      }
+    },
+    "pricing": {
+      "description": "LLM token pricing by model name ('*' matches any model), in USD per 1M tokens. Required for non-loopback LLM targets (the built-in pricing table is empty).",
+      "type": "object",
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input_per_1m", "output_per_1m"],
+        "properties": {
+          "input_per_1m": { "$ref": "#/$defs/numberOrEnv" },
+          "output_per_1m": { "$ref": "#/$defs/numberOrEnv" },
+          "cached_per_1m": { "$ref": "#/$defs/numberOrEnv" },
+          "reasoning_per_1m": { "$ref": "#/$defs/numberOrEnv" }
         }
       }
     },

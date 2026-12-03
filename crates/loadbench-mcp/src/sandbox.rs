@@ -19,8 +19,8 @@ use loadbench_core::config::{
 use loadbench_core::feeders::{Feeder, FeederError};
 use loadbench_core::metrics::ErrorRecord;
 use loadbench_core::safety::{
-    EffectivePolicy, OperatorPolicy, Redactor, SafetyPolicyError, SsrfPolicy,
-    ssrf_policy_for_telemetry,
+    CostLedger, CostReservation, EffectivePolicy, OperatorPolicy, Redactor, SafetyPolicyError,
+    SsrfPolicy, plan_llm_costs, ssrf_policy_for_telemetry,
 };
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,15 @@ pub enum SandboxError {
     ReplayRecordedHostsRejected,
     #[error("telemetry collector URL rejected by MCP SSRF policy: {0}")]
     TelemetrySsrf(String),
+    #[error(
+        "LLM cost budget exhausted for this MCP session: {spent_nano_usd} nano-USD of the \
+         {cap_nano_usd} nano-USD --max-cost-usd / max_estimated_cost_usd cap is spent or held by \
+         running tests"
+    )]
+    LlmBudgetExhausted {
+        cap_nano_usd: u64,
+        spent_nano_usd: u64,
+    },
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -588,20 +597,117 @@ pub struct McpSandbox {
     config: McpSandboxConfig,
     jail: WorkspaceJail,
     env: SandboxEnv,
+    /// Session-wide LLM cost ledger (#181): every `run_test` / `find_limit` invocation reserves
+    /// its budget from here, so the operator's `--max-cost-usd` / policy `max_estimated_cost_usd`
+    /// cap bounds the cumulative spend of the whole MCP server session. `None` without a cap.
+    session_cost: Option<Arc<CostLedger>>,
+}
+
+/// One MCP tool invocation's slice of the session LLM budget (#181).
+///
+/// The run gets its own [`CostLedger`] capped at the granted amount (attach it with
+/// `RunnerOptions::with_cost_ledger`). When the hold is dropped — after the run finishes, or
+/// immediately if the runner never starts — the session ledger is settled with the run's settled
+/// spend plus any still-outstanding reservations (conservative), refunding the rest.
+#[derive(Debug)]
+pub struct McpRunBudget {
+    session: Arc<CostLedger>,
+    reservation: Option<CostReservation>,
+    run_ledger: Arc<CostLedger>,
+}
+
+impl McpRunBudget {
+    /// Per-run ledger capped at [`Self::granted_nano_usd`].
+    #[must_use]
+    pub fn ledger(&self) -> &Arc<CostLedger> {
+        &self.run_ledger
+    }
+
+    /// nano-USD granted to this run from the session budget.
+    #[must_use]
+    pub fn granted_nano_usd(&self) -> u64 {
+        self.reservation.map_or(0, |r| r.nano_usd)
+    }
+}
+
+impl Drop for McpRunBudget {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            let run = self.run_ledger.snapshot();
+            let used = run
+                .estimated_cost_nano_usd
+                .saturating_add(run.reserved_nano_usd)
+                .min(reservation.nano_usd);
+            self.session.settle(reservation, used);
+        }
+    }
 }
 
 impl McpSandbox {
     /// Construct a new [`McpSandbox`] from [`McpSandboxConfig`].
     pub fn new(config: McpSandboxConfig) -> Result<Self, SandboxError> {
-        let jail = WorkspaceJail::open(&config.workspace_root)?;
         let env = SandboxEnv::from_process(config.env_allow.clone());
-        Ok(Self { config, jail, env })
+        Self::with_env(config, env)
     }
 
     /// Construct a new [`McpSandbox`] with an explicit [`SandboxEnv`] (useful for deterministic tests).
     pub fn with_env(config: McpSandboxConfig, env: SandboxEnv) -> Result<Self, SandboxError> {
         let jail = WorkspaceJail::open(&config.workspace_root)?;
-        Ok(Self { config, jail, env })
+        let session_cost = config
+            .operator_policy
+            .max_estimated_cost_usd
+            .map(|cap| Arc::new(CostLedger::new(Some(cap))));
+        Ok(Self {
+            config,
+            jail,
+            env,
+            session_cost,
+        })
+    }
+
+    /// Session-wide LLM cost ledger (`None` when no operator cost cap is configured).
+    #[must_use]
+    pub fn session_cost_ledger(&self) -> Option<&Arc<CostLedger>> {
+        self.session_cost.as_ref()
+    }
+
+    /// Reserve this invocation's share of the session LLM budget (#181).
+    ///
+    /// Returns `Ok(None)` when no operator cost cap is configured or `spec` has no LLM steps.
+    /// Otherwise grants `min(effective cap, session remaining)` nano-USD, narrows
+    /// `effective.max_estimated_cost_usd` to the grant, and returns the hold whose per-run ledger
+    /// the runner must use. Fails with [`SandboxError::LlmBudgetExhausted`] when the session
+    /// budget is fully spent or held by concurrently running tests.
+    pub fn reserve_llm_run_budget(
+        &self,
+        spec: &Spec,
+        effective: &mut EffectivePolicy,
+    ) -> Result<Option<McpRunBudget>, SandboxError> {
+        let Some(session) = &self.session_cost else {
+            return Ok(None);
+        };
+        // A spec without LLM steps spends nothing; a pricing / max_tokens error is reported by
+        // runner construction with its precise instance path.
+        match plan_llm_costs(spec, effective) {
+            Ok(plan) if !plan.is_empty() => {}
+            _ => return Ok(None),
+        }
+        let want = effective.max_estimated_cost_usd.unwrap_or(u64::MAX);
+        let reservation = session.reserve_up_to(want).map_err(|e| {
+            let s = session.snapshot();
+            SandboxError::LlmBudgetExhausted {
+                cap_nano_usd: e.cap_nano_usd,
+                spent_nano_usd: s
+                    .estimated_cost_nano_usd
+                    .saturating_add(s.reserved_nano_usd),
+            }
+        })?;
+        effective.max_estimated_cost_usd = Some(reservation.nano_usd);
+        Ok(Some(McpRunBudget {
+            session: Arc::clone(session),
+            run_ledger: Arc::new(CostLedger::new(Some(reservation.nano_usd))),
+            reservation: Some(reservation),
+        }))
     }
 
     /// Access the sandbox configuration.
@@ -643,13 +749,16 @@ impl McpSandbox {
             validated.has_unresolved_env,
         )?;
 
-        let effective_policy = if let Some(spec) = &validated.spec {
+        let mut effective_policy = if let Some(spec) = &validated.spec {
             self.enforce_spec_capabilities(spec, validated.has_unresolved_env)?;
             self.config.operator_policy.intersect(&spec.safety)
         } else {
             let doc_safety = safety_config_from_document(&validated.document.value);
             self.config.operator_policy.intersect(&doc_safety)
         };
+        // The MCP sandbox is always operator-managed (D5): under an active cost cap every LLM
+        // request needs a literal `max_tokens`, and spec pricing is floored at operator rates.
+        effective_policy.operator_managed = true;
 
         Ok(ValidatedMcpSpec {
             validated,
@@ -837,9 +946,12 @@ impl McpSandbox {
     /// Effective operator policy for tools that carry no spec `safety` block (`replay`).
     #[must_use]
     pub fn operator_effective_policy(&self) -> EffectivePolicy {
-        self.config
+        let mut effective = self
+            .config
             .operator_policy
-            .intersect(&config::SafetyConfig::default())
+            .intersect(&config::SafetyConfig::default());
+        effective.operator_managed = true;
+        effective
     }
 
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
@@ -1451,6 +1563,13 @@ fn safety_config_from_document(doc: &serde_json::Value) -> loadbench_core::confi
             serde_json::from_value::<loadbench_core::config::AbortOnConfig>(abort_on_val.clone())
     {
         safety.abort_on = Some(abort_on);
+    }
+    if let Some(usd) = obj
+        .get("max_estimated_cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        && let Ok(nano) = loadbench_core::safety::usd_to_nano(usd)
+    {
+        safety.max_estimated_cost_usd = Some(nano);
     }
     safety
 }

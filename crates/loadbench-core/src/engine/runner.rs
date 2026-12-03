@@ -425,6 +425,9 @@ pub struct RunSummary {
     /// `None` when the run started no agent task (always `None` without the `llm` feature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agentic: Option<crate::metrics::AgenticSummary>,
+    /// Estimated LLM spend and cost-cap state (#120); `None` without LLM steps or a cost cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_cost: Option<crate::safety::LlmCostSummary>,
 }
 
 /// Genuine histogram-derived latency statistics in milliseconds.
@@ -578,6 +581,11 @@ pub struct RunnerOptions {
     pub max_ws_connections: Option<usize>,
     /// Optional pre-seeded lock-free [`SharedVars`] (e.g. cluster worker `WorkerSecretStore::shared_vars`).
     pub shared_vars: Option<SharedVars>,
+    /// Shared LLM cost ledger (#120), e.g. one ledger across every `run --repeat` iteration so the
+    /// `--max-cost-usd` budget is cumulative. When `None` the runner creates its own ledger from
+    /// `EffectivePolicy::max_estimated_cost_usd`.
+    #[cfg(feature = "llm")]
+    pub cost_ledger: Option<Arc<crate::safety::CostLedger>>,
 }
 
 impl Default for RunnerOptions {
@@ -593,6 +601,8 @@ impl Default for RunnerOptions {
             max_grpc_connections: None,
             max_ws_connections: None,
             shared_vars: None,
+            #[cfg(feature = "llm")]
+            cost_ledger: None,
         }
     }
 }
@@ -644,6 +654,14 @@ impl RunnerOptions {
     #[must_use]
     pub const fn with_max_ws_connections(mut self, max: usize) -> Self {
         self.max_ws_connections = Some(max);
+        self
+    }
+
+    /// Share an LLM [`CostLedger`](crate::safety::CostLedger) across runners (#120).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn with_cost_ledger(mut self, ledger: Arc<crate::safety::CostLedger>) -> Self {
+        self.cost_ledger = Some(ledger);
         self
     }
 
@@ -886,6 +904,12 @@ struct RunnerRuntime {
     /// Aggregate of every `agentic_loop` task (see `engine::agentic`).
     #[cfg(feature = "llm")]
     agentic_stats: crate::engine::agentic::AgenticRunStats,
+    /// 3-phase nano-USD cost ledger every LLM call reserves against (#120).
+    #[cfg(feature = "llm")]
+    cost_ledger: Arc<crate::safety::CostLedger>,
+    /// `true` when at least one scenario step is an LLM request.
+    #[cfg(feature = "llm")]
+    has_llm_steps: bool,
     #[cfg(feature = "telemetry")]
     allow_metrics_server: bool,
     #[cfg(feature = "telemetry")]
@@ -1084,6 +1108,19 @@ impl ScenarioRunner {
             options.max_hook_operations,
         );
 
+        // Pricing / max_tokens pre-flight for every LLM step (exit 3 on unknown non-loopback
+        // models or, under an operator policy / MCP sandbox cap, a missing `max_tokens`).
+        #[cfg(feature = "llm")]
+        let llm_cost_plan = crate::safety::plan_llm_costs(&spec, &effective_policy)?;
+        #[cfg(feature = "llm")]
+        let has_llm_steps = !llm_cost_plan.is_empty();
+        #[cfg(feature = "llm")]
+        let cost_ledger = options.cost_ledger.clone().unwrap_or_else(|| {
+            Arc::new(crate::safety::CostLedger::new(
+                effective_policy.max_estimated_cost_usd,
+            ))
+        });
+
         let mut compiled_scenarios = Vec::with_capacity(spec.scenarios.len());
         for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
             let mut step_index_by_name = HashMap::with_capacity(sc.steps.len());
@@ -1100,6 +1137,12 @@ impl ScenarioRunner {
                     crate::config::validate_hooks(hooks, &format!("{path}/hooks"))?;
                 }
                 let mut compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
+                #[cfg(feature = "llm")]
+                if let Some(rule) = llm_cost_plan.get(&(sc_idx, st_idx))
+                    && let Some(llm) = compiled.llm_spec_mut()
+                {
+                    llm.set_cost_rule(rule.clone());
+                }
                 if spec.kind == crate::config::SpecKind::Mixed {
                     compiled.target =
                         Some(st.effective_target(spec.kind, compiled.protocol, &spec.target));
@@ -1489,6 +1532,10 @@ impl ScenarioRunner {
             llm_stats: crate::engine::llm_exec::LlmRunStats::default(),
             #[cfg(feature = "llm")]
             agentic_stats: crate::engine::agentic::AgenticRunStats::default(),
+            #[cfg(feature = "llm")]
+            cost_ledger,
+            #[cfg(feature = "llm")]
+            has_llm_steps,
             #[cfg(feature = "telemetry")]
             allow_metrics_server,
             #[cfg(feature = "telemetry")]
@@ -1666,12 +1713,36 @@ impl ScenarioRunner {
                 .saturating_add(self.runtime.protocol_in_flight.load(Ordering::Relaxed)),
             open_pool_connections: self.runtime.pool.open_connections() as u64,
             max_rps: self.runtime.limiter.load().max_rps(),
-            aborted_by_circuit_breaker: self
-                .runtime
-                .abort_on
-                .as_ref()
-                .is_some_and(AbortOnTracker::is_tripped),
+            aborted_by_circuit_breaker: self.circuit_breaker_tripped(),
             aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
+        }
+    }
+
+    /// `true` when `safety.abort_on` or the LLM cost circuit breaker stopped the run (exit `2`).
+    fn circuit_breaker_tripped(&self) -> bool {
+        let abort_on = self
+            .runtime
+            .abort_on
+            .as_ref()
+            .is_some_and(AbortOnTracker::is_tripped);
+        #[cfg(feature = "llm")]
+        let cost = self.runtime.cost_ledger.is_tripped();
+        #[cfg(not(feature = "llm"))]
+        let cost = false;
+        abort_on || cost
+    }
+
+    /// Estimated LLM spend so far (`None` when the run has no LLM steps and no cost cap).
+    #[must_use]
+    pub fn llm_cost(&self) -> Option<crate::safety::LlmCostSummary> {
+        #[cfg(feature = "llm")]
+        {
+            (self.runtime.has_llm_steps || self.runtime.cost_ledger.cap().is_some())
+                .then(|| self.runtime.cost_ledger.snapshot())
+        }
+        #[cfg(not(feature = "llm"))]
+        {
+            None
         }
     }
 
@@ -3450,9 +3521,7 @@ impl ScenarioRunner {
                         let sse_res = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0, None) => {
-                                res.map_err(SseAttemptError::Protocol)
-                            }
+                            res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0, None) => res,
                         };
 
                         match sse_res {
@@ -3906,11 +3975,7 @@ impl ScenarioRunner {
             p95_service_ms: p95,
             p99_service_ms: p99,
             p95_co_ms: p95_co,
-            aborted_by_circuit_breaker: self
-                .runtime
-                .abort_on
-                .as_ref()
-                .is_some_and(AbortOnTracker::is_tripped),
+            aborted_by_circuit_breaker: self.circuit_breaker_tripped(),
             aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
             feeder_exhausted_error: self.runtime.feeder_exhausted_error.load(Ordering::Relaxed),
             teardown: teardown_report.into(),
@@ -3918,6 +3983,7 @@ impl ScenarioRunner {
             dispatch_lag_p99_ms: dispatch_lag_p99_ms(&self.runtime.dispatch_lag_hist),
             llm: self.llm_summary(),
             agentic: self.agentic_summary(),
+            llm_cost: self.llm_cost(),
         })
     }
 }
@@ -6366,9 +6432,7 @@ async fn execute_iteration(
                         let r = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64, Some(stamp)) => {
-                                res.map_err(SseAttemptError::Protocol)
-                            }
+                            res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64, Some(stamp)) => res,
                         };
                         let outcome = match &r {
                             Ok(summary) => AttemptOutcome {
@@ -6871,6 +6935,7 @@ fn check_prompt_dataset_columns(
 /// are only recorded when the phase records metrics; with a stamp, the per-step
 /// `<step>:llm_ttft`, `<step>:llm_itl` and `<step>:llm_tpot` series are also recorded into the
 /// run's [`HistogramAggregator`].
+///
 /// Steps with `sse.agentic_loop` run a whole agent task ([`crate::engine::agentic`]); each of
 /// its turns goes through the same choke point and the step result covers the whole task.
 #[cfg(feature = "protocols")]
@@ -6880,53 +6945,99 @@ async fn run_sse_or_llm(
     cfg: &SseConfig,
     vu_id: u64,
     stamp: Option<PhaseStamp>,
-) -> Result<crate::protocols::SseStreamSummary, ProtocolError> {
-    #[cfg(feature = "llm")]
-    if let (Some(spec), Some(limits)) = (step.llm_spec(), step.agentic_limits()) {
-        // Multi-turn agent task: every turn still goes through `run_llm_call`. Tool calls go to
-        // the step's `tool_handlers` over the run's SSRF-pinned connector (or placeholders).
-        let dispatcher =
-            step.tool_handlers()
-                .map(|handlers| crate::engine::tool_dispatch::ToolDispatcher {
-                    handlers,
-                    connector: &rt.protocol_connector,
-                    vu_id,
-                });
-        let tools: &dyn crate::engine::agentic::ToolExecutor = match &dispatcher {
-            Some(d) => d,
-            None => &crate::engine::agentic::PlaceholderToolExecutor,
-        };
-        let run = crate::engine::agentic::run_agentic_loop(
-            rt.connector_for(step),
-            cfg,
-            vu_id,
-            spec,
-            limits,
-            tools,
-            &rt.llm_stats,
-            &rt.agentic_stats,
-        )
-        .await;
-        return run.stream;
-    }
+) -> Result<crate::protocols::SseStreamSummary, SseAttemptError> {
     #[cfg(feature = "llm")]
     if let Some(spec) = step.llm_spec() {
-        let record_distributions = stamp.is_none_or(|s| s.record_metrics);
-        let sink = crate::engine::llm_exec::PhasedLlmSink {
-            stats: &rt.llm_stats,
-            record_distributions,
+        // One sink for every LLM request of this step (single call or every agentic turn):
+        // run telemetry (#113, phase-gated distributions + per-step series), the 3-phase cost
+        // ledger (#120) and the graceful stop when the ledger trips.
+        let on_exhausted = || rt.shutdown_signal.trigger_graceful_stop();
+        let sink = RunnerLlmSink {
+            rt,
+            cfg,
+            stamp,
+            on_exhausted: &on_exhausted,
         };
+        if let Some(limits) = step.agentic_limits() {
+            // Multi-turn agent task: every turn still goes through `run_llm_call` with `sink`.
+            // Tool calls go to the step's `tool_handlers` over the run's SSRF-pinned connector
+            // (or placeholders).
+            let dispatcher =
+                step.tool_handlers()
+                    .map(|handlers| crate::engine::tool_dispatch::ToolDispatcher {
+                        handlers,
+                        connector: &rt.protocol_connector,
+                        vu_id,
+                    });
+            let tools: &dyn crate::engine::agentic::ToolExecutor = match &dispatcher {
+                Some(d) => d,
+                None => &crate::engine::agentic::PlaceholderToolExecutor,
+            };
+            let run = crate::engine::agentic::run_agentic_loop(
+                rt.connector_for(step),
+                cfg,
+                vu_id,
+                spec,
+                limits,
+                tools,
+                &sink,
+                &rt.agentic_stats,
+            )
+            .await;
+            // A turn refused by the cost ledger sent nothing: treat it like a stop.
+            if run.termination == crate::engine::agentic::AgenticTermination::BudgetRefused {
+                return Err(SseAttemptError::Interrupted);
+            }
+            return run.stream.map_err(SseAttemptError::Protocol);
+        }
         let call =
             crate::engine::llm_exec::run_llm_call(rt.connector_for(step), cfg, vu_id, spec, &sink)
                 .await;
-        if let Some(stamp) = stamp.filter(|s| s.record_metrics) {
-            record_llm_step_series(rt, stamp, cfg, &call.outcome);
+        // A call refused by the cost ledger sent nothing: treat it like a stop, not a failure.
+        if call.outcome.budget_refused {
+            return Err(SseAttemptError::Interrupted);
         }
-        return call.stream;
+        return call.stream.map_err(SseAttemptError::Protocol);
     }
     #[cfg(not(feature = "llm"))]
     let _ = stamp;
-    run_sse_stream(rt.connector_for(step), cfg, vu_id).await
+    run_sse_stream(rt.connector_for(step), cfg, vu_id)
+        .await
+        .map_err(SseAttemptError::Protocol)
+}
+
+/// The runner's [`LlmOutcomeSink`](crate::engine::llm_exec::LlmOutcomeSink) for one LLM step
+/// execution: folds every outcome into the run telemetry (distributions only in phases that
+/// record metrics, plus the per-step `<step>:llm_*` aggregator series), exposes the run's cost
+/// ledger to the choke point and triggers the graceful stop when the ledger trips.
+#[cfg(feature = "llm")]
+struct RunnerLlmSink<'a> {
+    rt: &'a RunnerRuntime,
+    cfg: &'a SseConfig,
+    /// Dispatch-time phase stamp (`None` for smoke runs: run-level telemetry only).
+    stamp: Option<PhaseStamp>,
+    on_exhausted: &'a (dyn Fn() + Send + Sync),
+}
+
+#[cfg(feature = "llm")]
+impl crate::engine::llm_exec::LlmOutcomeSink for RunnerLlmSink<'_> {
+    fn record(&self, outcome: &crate::protocols::llm::LlmCallOutcome) {
+        let record_distributions = self.stamp.is_none_or(|s| s.record_metrics);
+        self.rt
+            .llm_stats
+            .record_phased(outcome, record_distributions);
+        if let Some(stamp) = self.stamp.filter(|s| s.record_metrics) {
+            record_llm_step_series(self.rt, stamp, self.cfg, outcome);
+        }
+    }
+
+    fn cost_ledger(&self) -> Option<&crate::safety::CostLedger> {
+        Some(&self.rt.cost_ledger)
+    }
+
+    fn budget_exhausted(&self) {
+        (self.on_exhausted)();
+    }
 }
 
 /// Record one LLM call's TTFT/ITL/TPOT into the per-step aggregator series (2xx only).
@@ -9776,6 +9887,7 @@ mod tests {
                     ..Default::default()
                 }],
             }],
+            pricing: BTreeMap::new(),
         }
     }
 

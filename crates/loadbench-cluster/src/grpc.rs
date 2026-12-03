@@ -43,7 +43,7 @@ use crate::data_sync::verify_inline_proto_bundle;
 use crate::data_sync::{
     DEFAULT_MAX_BUNDLE_BYTES, DataSyncError, FeederBundle, FeederBundleAssembler,
     ProtoBundleAssembler, ProtoBundleData, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
-    assign_global_vu_offsets,
+    assign_global_vu_offsets, shard_cost_cap_nano,
 };
 use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
 use crate::pb::cluster_service_client::ClusterServiceClient;
@@ -108,6 +108,12 @@ pub struct CoordinatorState {
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
     telemetry_export_errors_total: AtomicU64,
+    /// Global LLM cost cap (nano-USD) from the dispatched `StartRunCommand` template (#181).
+    llm_cost_cap_nano_usd: std::sync::Mutex<Option<u64>>,
+    /// Deduplicated cumulative settled LLM spend reported by every worker (nano-USD).
+    total_llm_cost_nano_usd: AtomicU64,
+    /// Set once the global LLM budget was breached or a worker exhausted its shard.
+    llm_budget_exhausted: AtomicBool,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -165,6 +171,9 @@ impl CoordinatorState {
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
             telemetry_export_errors_total: AtomicU64::new(0),
+            llm_cost_cap_nano_usd: std::sync::Mutex::new(None),
+            total_llm_cost_nano_usd: AtomicU64::new(0),
+            llm_budget_exhausted: AtomicBool::new(false),
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
         }
@@ -195,6 +204,57 @@ impl CoordinatorState {
     #[must_use]
     pub fn total_http_failed(&self) -> u64 {
         self.total_http_failed.load(Ordering::Relaxed)
+    }
+
+    /// Global LLM cost cap (nano-USD) of the dispatched run, if any (#181).
+    #[must_use]
+    pub fn llm_cost_cap_nano_usd(&self) -> Option<u64> {
+        self.llm_cost_cap_nano_usd
+            .lock()
+            .map_or(None, |guard| *guard)
+    }
+
+    /// Deduplicated cumulative settled LLM spend across all workers (nano-USD).
+    #[must_use]
+    pub fn total_llm_cost_nano_usd(&self) -> u64 {
+        self.total_llm_cost_nano_usd.load(Ordering::SeqCst)
+    }
+
+    /// `true` once the global LLM cost budget was breached (or a worker exhausted its
+    /// `floor(cap / W)` shard) and the coordinator broadcast a `StopCommand`.
+    #[must_use]
+    pub fn llm_budget_exhausted(&self) -> bool {
+        self.llm_budget_exhausted.load(Ordering::SeqCst)
+    }
+
+    /// Account one merged worker telemetry bucket's settled LLM spend (#181).
+    ///
+    /// Returns the stop reason when the global cumulative spend reached the cap (the same
+    /// `spent >= cap` rule a local `CostLedger` trips on) or the worker reported that its sharded
+    /// ledger is exhausted; the caller broadcasts the existing `StopCommand`. Only the first trip
+    /// returns `Some`, so the stop is broadcast once.
+    pub fn record_worker_llm_cost(
+        &self,
+        worker_id: &str,
+        delta_nano_usd: u64,
+        worker_budget_exhausted: bool,
+    ) -> Option<String> {
+        let total = self
+            .total_llm_cost_nano_usd
+            .fetch_add(delta_nano_usd, Ordering::SeqCst)
+            .saturating_add(delta_nano_usd);
+        let cap = self.llm_cost_cap_nano_usd();
+        let reason = match cap {
+            Some(cap) if total >= cap => Some(format!(
+                "LLM cost cap reached: cluster-wide estimated spend {total} nano-USD >= max_estimated_cost_usd {cap} nano-USD"
+            )),
+            _ if worker_budget_exhausted => Some(format!(
+                "LLM cost cap reached: worker '{worker_id}' exhausted its floor(cap / W) nano-USD budget shard \
+                 (cluster-wide estimated spend {total} nano-USD)"
+            )),
+            _ => None,
+        }?;
+        (!self.llm_budget_exhausted.swap(true, Ordering::SeqCst)).then_some(reason)
     }
 
     /// Whether the coordinator has stopped/aborted the run.
@@ -565,6 +625,13 @@ impl CoordinatorState {
         start_at_unix_ms: u64,
     ) -> u32 {
         let vu_offsets = assign_global_vu_offsets(slices);
+        // #181: shard the global nano-USD LLM budget deterministically as `floor(cap / W)` so the
+        // sum of every worker's local ledger can never exceed the operator's cap.
+        if let Ok(mut guard) = self.llm_cost_cap_nano_usd.lock() {
+            *guard = template.max_estimated_cost_nano_usd;
+        }
+        let worker_cost_cap =
+            shard_cost_cap_nano(template.max_estimated_cost_nano_usd, slices.len());
         let mut delivered = 0u32;
         for (tx, slice) in targets {
             let seq = self.command_seq.fetch_add(1, Ordering::SeqCst);
@@ -584,6 +651,7 @@ impl CoordinatorState {
                     spec_yaml: template.spec_yaml.clone(),
                     proto_bundle: template.proto_bundle.clone(),
                     connections: slice.connections,
+                    max_estimated_cost_nano_usd: worker_cost_cap,
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -1084,6 +1152,16 @@ impl ClusterService for CoordinatorService {
                 self.state
                     .total_http_failed
                     .fetch_add(msg.http_req_failed, Ordering::Relaxed);
+
+                if (msg.llm_cost_nano_usd > 0 || msg.llm_budget_exhausted)
+                    && let Some(reason) = self.state.record_worker_llm_cost(
+                        &msg.worker_id,
+                        msg.llm_cost_nano_usd,
+                        msg.llm_budget_exhausted,
+                    )
+                {
+                    let _ = self.state.broadcast_stop(&self.state.run_id, &reason).await;
+                }
 
                 let maybe_abort_reason = {
                     let mut planner = self.state.planner.lock().await;
@@ -2166,7 +2244,16 @@ async fn execute_worker_spec_run(
     #[cfg(not(feature = "protocols"))]
     let _ = &mut client;
 
-    let effective = policy_ceiling.policy.intersect(&worker_spec.safety);
+    let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
+    // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget. `min` keeps
+    // any tighter local worker `--policy` cap.
+    if let Some(shard) = start.max_estimated_cost_nano_usd {
+        effective.max_estimated_cost_usd = Some(
+            effective
+                .max_estimated_cost_usd
+                .map_or(shard, |local| local.min(shard)),
+        );
+    }
     let ssrf_policy = ssrf_policy_from_effective_policy(&effective);
     let timeouts = TransportTimeouts {
         connect: worker_spec.timeouts.connect_duration()?,

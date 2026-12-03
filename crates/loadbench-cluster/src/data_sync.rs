@@ -1155,6 +1155,19 @@ pub fn assign_global_vu_offsets(slices: &[WorkerSlice]) -> HashMap<String, u64> 
     offsets
 }
 
+/// Deterministic per-worker LLM cost-cap shard (M6 #181): `floor(cap / W)` nano-USD.
+///
+/// Flooring guarantees `W * shard <= cap`, so the sum of every worker's local cost ledger can
+/// never exceed the operator's global `max_estimated_cost_usd` budget. Returns `None` when no
+/// cap is active or there are no workers to shard across. A cap smaller than `W` nano-USD yields
+/// `Some(0)`: every priced LLM reservation is refused (loopback/$0 calls still run).
+#[must_use]
+pub fn shard_cost_cap_nano(cap_nano_usd: Option<u64>, workers: usize) -> Option<u64> {
+    let cap = cap_nano_usd?;
+    let w = u64::try_from(workers).ok().filter(|w| *w > 0)?;
+    Some(cap / w)
+}
+
 /// Half-open row index range `[start_row, end_row)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowRange {
@@ -1428,6 +1441,24 @@ impl UniqueBatchLeaser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_cap_shards_floor_cap_over_workers() {
+        assert_eq!(shard_cost_cap_nano(None, 4), None);
+        assert_eq!(shard_cost_cap_nano(Some(1_000), 0), None);
+        assert_eq!(shard_cost_cap_nano(Some(1_000), 1), Some(1_000));
+        assert_eq!(shard_cost_cap_nano(Some(1_000), 3), Some(333));
+        assert_eq!(shard_cost_cap_nano(Some(2), 3), Some(0));
+        assert_eq!(shard_cost_cap_nano(Some(u64::MAX), 2), Some(u64::MAX / 2));
+        // The sum of every shard never exceeds the global cap.
+        for cap in [1u64, 7, 999, 1_000_000_007, 5_000_000_000] {
+            for w in 1usize..=17 {
+                let shard = shard_cost_cap_nano(Some(cap), w).unwrap();
+                assert!(u128::from(shard) * w as u128 <= u128::from(cap));
+                assert_eq!(shard, cap / w as u64);
+            }
+        }
+    }
 
     #[test]
     fn chunking_and_reassembly_respects_1mb_limit() {

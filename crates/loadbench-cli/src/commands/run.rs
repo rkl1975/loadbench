@@ -45,6 +45,10 @@ pub struct RunArgs {
     /// Operator max_in_flight ceiling override
     #[arg(long)]
     pub max_in_flight: Option<u64>,
+    /// LLM spend cap in USD (e.g. `5` or `0.25`), enforced as exact nano-USD; the run stops
+    /// gracefully with exit 2 when reached. Can only lower `--policy` / spec caps
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
     /// Optional path to write the JSON run summary
     #[arg(long, visible_alias = "output")]
     pub output_json: Option<PathBuf>,
@@ -281,6 +285,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        max_estimated_cost_usd: args.max_cost_nano_usd,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -375,6 +380,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&op_policy))
         .with_allow_metrics_server(true);
+    // One LLM cost ledger for every `--repeat` iteration: the budget is cumulative.
+    #[cfg(feature = "llm")]
+    let runner_options = runner_options.with_cost_ledger(Arc::new(
+        loadbench_core::safety::CostLedger::new(effective.max_estimated_cost_usd),
+    ));
 
     let build_runner = || {
         ScenarioRunner::new_with_options(
@@ -898,6 +908,7 @@ fn assemble_run_report(
             retries_total: summary.retries_total,
             http_req_duration_ms: stats,
             metrics,
+            llm_cost: summary.llm_cost.clone(),
         },
         thresholds,
         errors,
@@ -936,98 +947,12 @@ pub(crate) fn format_llm_summary_line(
     )
 }
 
-/// Render the run's LLM telemetry (#113) into `RunReport.summary.metrics` entries.
-///
-/// Names match the threshold keys so `loadbench compare --metric llm_ttft` and
-/// `baseline_diff{metric:llm_ttft,...}` work unchanged:
-///
-/// * `llm_ttft`, `llm_itl`, `llm_tpot`, `llm_e2e` (`ms`, full distributions; omitted when empty)
-/// * `llm_tokens_per_sec` (= output), `llm_{input,output,cached}_tokens_per_sec` (`tok/s`)
-/// * `llm_{input,output,cached,reasoning}_tokens` (`tokens`, run totals)
-/// * `llm_tool_call_valid_rate` (`ratio`, omitted when no tool calls were made)
-/// * `llm_requests`, `llm_rate_limited`, `llm_timed_out`, `llm_aborted`,
-///   `llm_finish_reason:<reason>` (`count`)
-///
-/// Single-valued entries carry the value in every stat field (see `MetricSummary::scalar`);
-/// their `samples` is the number of LLM requests (tool calls for the valid rate).
+/// `llm_*` entries of `RunReport.summary.metrics` (moved to `loadbench_report` so MCP
+/// `get_results` reports carry them too).
 pub(crate) fn llm_report_metrics(
     llm: &loadbench_core::metrics::LlmTelemetrySummary,
 ) -> std::collections::BTreeMap<String, loadbench_report::MetricSummary> {
-    use loadbench_report::{LatencyStats, MetricSummary};
-
-    let mut out = std::collections::BTreeMap::new();
-    for (name, s) in [
-        ("llm_ttft", &llm.ttft),
-        ("llm_itl", &llm.itl),
-        ("llm_tpot", &llm.tpot),
-        ("llm_e2e", &llm.e2e),
-    ] {
-        if s.samples == 0 {
-            continue;
-        }
-        out.insert(
-            name.to_string(),
-            MetricSummary {
-                unit: "ms".to_string(),
-                stats: LatencyStats {
-                    samples: s.samples,
-                    min: s.min_ms,
-                    mean: s.mean_ms,
-                    p50: s.p50_ms,
-                    p90: s.p90_ms,
-                    p95: s.p95_ms,
-                    p99: s.p99_ms,
-                    max: s.max_ms,
-                },
-            },
-        );
-    }
-    let calls = llm.calls;
-    for (name, unit, value) in [
-        ("llm_tokens_per_sec", "tok/s", llm.output_tokens_per_sec),
-        (
-            "llm_output_tokens_per_sec",
-            "tok/s",
-            llm.output_tokens_per_sec,
-        ),
-        (
-            "llm_input_tokens_per_sec",
-            "tok/s",
-            llm.input_tokens_per_sec,
-        ),
-        (
-            "llm_cached_tokens_per_sec",
-            "tok/s",
-            llm.cached_tokens_per_sec,
-        ),
-        ("llm_input_tokens", "tokens", llm.input_tokens as f64),
-        ("llm_output_tokens", "tokens", llm.output_tokens as f64),
-        ("llm_cached_tokens", "tokens", llm.cached_tokens as f64),
-        (
-            "llm_reasoning_tokens",
-            "tokens",
-            llm.reasoning_tokens as f64,
-        ),
-        ("llm_requests", "count", calls as f64),
-        ("llm_rate_limited", "count", llm.rate_limited as f64),
-        ("llm_timed_out", "count", llm.timed_out as f64),
-        ("llm_aborted", "count", llm.aborted as f64),
-    ] {
-        out.insert(name.to_string(), MetricSummary::scalar(unit, calls, value));
-    }
-    if let Some(rate) = llm.tool_call_valid_rate() {
-        out.insert(
-            "llm_tool_call_valid_rate".to_string(),
-            MetricSummary::scalar("ratio", llm.tool_calls_total, rate),
-        );
-    }
-    for (reason, count) in &llm.finish_reasons {
-        out.insert(
-            format!("llm_finish_reason:{reason}"),
-            MetricSummary::scalar("count", calls, *count as f64),
-        );
-    }
-    out
+    loadbench_report::llm_report_metrics(llm)
 }
 
 pub(crate) fn evaluate_baseline_diff(
@@ -1140,8 +1065,7 @@ pub(crate) mod tests {
             teardown: Default::default(),
             errors: Vec::new(),
             dispatch_lag_p99_ms: 0.0,
-            llm: None,
-            agentic: None,
+            ..Default::default()
         }
     }
 
@@ -1324,6 +1248,7 @@ pub(crate) mod tests {
 
     fn default_run_args(spec: PathBuf) -> RunArgs {
         RunArgs {
+            max_cost_nano_usd: None,
             spec,
             dry_run: false,
             smoke: false,
@@ -2569,5 +2494,42 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(cli.args.output_json, Some(PathBuf::from("out.json")));
         assert_eq!(cli.args.tags, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn max_cost_usd_flag_parses_to_exact_nano_usd_and_rejects_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+
+        let cli = Cli::try_parse_from(["run", "spec.yaml", "--max-cost-usd", "2.5"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(2_500_000_000));
+        let cli = Cli::try_parse_from(["run", "spec.yaml"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, None);
+        for bad in ["0", "-1", "NaN", "inf", "abc", "1e-12"] {
+            assert!(
+                Cli::try_parse_from(["run", "spec.yaml", "--max-cost-usd", bad]).is_err(),
+                "--max-cost-usd {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn max_cost_usd_flag_narrows_the_effective_policy() {
+        let cli = OperatorCliOverrides {
+            max_estimated_cost_usd: Some(3_000_000_000),
+            ..Default::default()
+        };
+        let spec_safety = loadbench_core::config::SafetyConfig {
+            max_estimated_cost_usd: Some(5_000_000_000),
+            ..Default::default()
+        };
+        let eff = OperatorPolicy::from_cli(&cli).intersect(&spec_safety);
+        assert_eq!(eff.max_estimated_cost_usd, Some(3_000_000_000));
+        assert!(!eff.operator_managed, "CLI-only runs are standalone");
     }
 }

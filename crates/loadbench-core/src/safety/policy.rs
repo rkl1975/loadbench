@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use crate::config::{AbortOnConfig, MAX_YAML_BYTES, MAX_YAML_DEPTH, SafetyConfig};
 use crate::metrics::CounterDelta;
-use crate::safety::SsrfPolicy;
+use crate::safety::{PricingTable, SsrfPolicy};
 
 /// Errors raised when loading, intersecting, or evaluating operator safety policies.
 #[derive(Debug, Error)]
@@ -101,6 +101,9 @@ pub struct OperatorCliOverrides {
     pub allow_private_cidrs: Option<bool>,
     pub allow_metadata: Option<bool>,
     pub allow_proxy_env: Option<bool>,
+    /// `--max-cost-usd` LLM spend cap, exact nano-USD (parsed with
+    /// [`parse_max_cost_usd`](crate::safety::parse_max_cost_usd), rejecting `NaN`/`Inf`/`<= 0`).
+    pub max_estimated_cost_usd: Option<u64>,
 }
 
 /// Immutable operator safety policy loaded from a read-only `--policy` YAML file
@@ -122,6 +125,23 @@ pub struct OperatorPolicy {
     pub max_duration: Option<u64>,
     #[serde(default)]
     pub cidrs: CidrPermissions,
+    /// LLM spend cap, exact nano-USD (YAML value is USD). Spec YAML and `--max-cost-usd` can only
+    /// lower it (`min`).
+    #[serde(
+        default,
+        with = "crate::safety::cost::serde_budget_usd",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_estimated_cost_usd: Option<u64>,
+    /// Operator LLM pricing floors by model (`"*"` = any model), USD per 1M tokens in YAML.
+    /// Spec `pricing` can never price tokens below these rates under an operator policy.
+    #[serde(default, skip_serializing_if = "PricingTable::is_empty")]
+    pub pricing: PricingTable,
+    /// `true` when this policy was loaded from an operator `--policy` file (or is enforced by the
+    /// MCP sandbox). Strict LLM budget rules apply: a missing `max_tokens` under an active cost
+    /// cap fails pre-flight with exit `3` instead of reserving the standalone default.
+    #[serde(skip)]
+    pub operator_managed: bool,
 }
 
 impl OperatorPolicy {
@@ -156,6 +176,12 @@ impl OperatorPolicy {
         if let Some(hosts) = &mut policy.allow_hosts {
             *hosts = normalize_host_list(hosts);
         }
+        if policy.pricing.keys().any(|k| k.trim().is_empty()) {
+            return Err(SafetyPolicyError::Deserialize(
+                "pricing model names must not be empty".to_string(),
+            ));
+        }
+        policy.operator_managed = true;
         Ok(policy)
     }
 
@@ -188,6 +214,9 @@ impl OperatorPolicy {
                 allow_metadata: cli.allow_metadata.unwrap_or(false),
                 allow_proxy_env: cli.allow_proxy_env.unwrap_or(false),
             },
+            max_estimated_cost_usd: cli.max_estimated_cost_usd.filter(|n| *n > 0),
+            pricing: PricingTable::new(),
+            operator_managed: false,
         }
     }
 
@@ -227,6 +256,12 @@ impl OperatorPolicy {
             max_hook_operations: self.max_hook_operations,
             max_duration: min_option(self.max_duration, cli.max_duration.filter(|secs| *secs > 0)),
             cidrs: self.cidrs.intersect(&cli_cidrs),
+            max_estimated_cost_usd: min_option(
+                self.max_estimated_cost_usd,
+                cli.max_estimated_cost_usd.filter(|n| *n > 0),
+            ),
+            pricing: self.pricing.clone(),
+            operator_managed: self.operator_managed,
         }
     }
 
@@ -247,6 +282,12 @@ impl OperatorPolicy {
             max_duration: self.max_duration,
             cidrs: self.cidrs.clone(),
             abort_on: spec.abort_on.clone(),
+            max_estimated_cost_usd: min_option(
+                self.max_estimated_cost_usd,
+                spec.max_estimated_cost_usd.filter(|n| *n > 0),
+            ),
+            pricing: self.pricing.clone(),
+            operator_managed: self.operator_managed,
         }
     }
 }
@@ -287,7 +328,7 @@ pub fn ssrf_policy_for_telemetry(op_policy: &OperatorPolicy) -> SsrfPolicy {
 }
 
 /// Effective safety policy computed as `operator_policy ∩ spec`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectivePolicy {
     pub allow_hosts: Vec<String>,
     pub max_rps: Option<u64>,
@@ -297,6 +338,12 @@ pub struct EffectivePolicy {
     pub max_duration: Option<u64>,
     pub cidrs: CidrPermissions,
     pub abort_on: Option<AbortOnConfig>,
+    /// Effective LLM spend cap in exact nano-USD: `min(operator, --max-cost-usd, spec)`.
+    pub max_estimated_cost_usd: Option<u64>,
+    /// Operator LLM pricing floors (see [`OperatorPolicy::pricing`]).
+    pub pricing: PricingTable,
+    /// Operator-managed run (`--policy` file or MCP sandbox); see [`OperatorPolicy::operator_managed`].
+    pub operator_managed: bool,
 }
 
 impl EffectivePolicy {
@@ -613,6 +660,7 @@ max_rps: 100
             max_rps: Some(5000),
             max_in_flight: Some(200),
             abort_on: None,
+            ..Default::default()
         };
 
         let effective = op.intersect(&spec_safety);
@@ -638,6 +686,7 @@ max_rps: 100
                 allow_proxy_env: false,
             },
             max_duration: None,
+            ..Default::default()
         };
 
         let spec_safety = SafetyConfig {
@@ -648,6 +697,7 @@ max_rps: 100
             max_rps: Some(2000),
             max_in_flight: Some(1000),
             abort_on: None,
+            ..Default::default()
         };
 
         let effective = op.intersect(&spec_safety);
@@ -710,6 +760,7 @@ cidrs:
             cidrs: CidrPermissions::default(),
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
 
         let limiter = effective.limiter();
@@ -786,6 +837,7 @@ cidrs:
                 allow_proxy_env: true,
             },
             max_duration: None,
+            ..Default::default()
         };
         let tel_policy = ssrf_policy_for_telemetry(&op);
         assert_eq!(
@@ -898,5 +950,101 @@ cidrs:
         assert!(permissive_ssrf.allow_metadata);
         assert!(permissive_ssrf.respect_proxy_env);
         assert_eq!(permissive_ssrf.max_redirects, 10);
+    }
+
+    #[test]
+    fn max_estimated_cost_usd_parses_to_nano_usd_and_rejects_invalid_values() {
+        let op = OperatorPolicy::from_yaml_str(
+            "max_estimated_cost_usd: 2.5\npricing:\n  m1:\n    input_per_1m: 3\n    output_per_1m: 15\n    reasoning_per_1m: 20\n",
+        )
+        .unwrap();
+        assert_eq!(op.max_estimated_cost_usd, Some(2_500_000_000));
+        assert!(op.operator_managed, "policy files are operator-managed");
+        let m1 = op.pricing.get("m1").unwrap();
+        assert_eq!(m1.input_per_1m, 3_000_000_000);
+        assert_eq!(m1.output_per_1m, 15_000_000_000);
+        assert_eq!(m1.reasoning_per_1m, Some(20_000_000_000));
+        assert_eq!(m1.cached_per_1m, None);
+
+        for bad in [
+            "max_estimated_cost_usd: 0\n",
+            "max_estimated_cost_usd: -1\n",
+            "max_estimated_cost_usd: .nan\n",
+            "max_estimated_cost_usd: .inf\n",
+            "max_estimated_cost_usd: \"five\"\n",
+            "pricing:\n  m1:\n    input_per_1m: -1\n    output_per_1m: 1\n",
+            "pricing:\n  m1:\n    input_per_1m: 1\n",
+            "pricing:\n  \"\":\n    input_per_1m: 1\n    output_per_1m: 1\n",
+        ] {
+            assert!(
+                OperatorPolicy::from_yaml_str(bad).is_err(),
+                "must reject: {bad}"
+            );
+        }
+        assert!(!OperatorPolicy::from_cli(&OperatorCliOverrides::default()).operator_managed);
+    }
+
+    #[test]
+    fn max_estimated_cost_usd_intersects_via_min_across_policy_cli_and_spec() {
+        let file = OperatorPolicy {
+            max_estimated_cost_usd: Some(10),
+            operator_managed: true,
+            ..Default::default()
+        };
+        let narrower_cli = OperatorCliOverrides {
+            max_estimated_cost_usd: Some(4),
+            ..Default::default()
+        };
+        let wider_cli = OperatorCliOverrides {
+            max_estimated_cost_usd: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(
+            file.intersect_cli(&narrower_cli).max_estimated_cost_usd,
+            Some(4)
+        );
+        assert_eq!(
+            file.intersect_cli(&wider_cli).max_estimated_cost_usd,
+            Some(10),
+            "CLI can never widen the policy cap"
+        );
+        assert!(file.intersect_cli(&wider_cli).operator_managed);
+        assert_eq!(
+            OperatorPolicy::default()
+                .intersect_cli(&narrower_cli)
+                .max_estimated_cost_usd,
+            Some(4)
+        );
+
+        let spec_low = SafetyConfig {
+            max_estimated_cost_usd: Some(2),
+            ..Default::default()
+        };
+        let spec_high = SafetyConfig {
+            max_estimated_cost_usd: Some(99),
+            ..Default::default()
+        };
+        assert_eq!(file.intersect(&spec_low).max_estimated_cost_usd, Some(2));
+        assert_eq!(
+            file.intersect(&spec_high).max_estimated_cost_usd,
+            Some(10),
+            "spec YAML can never widen the operator cap"
+        );
+        assert_eq!(
+            OperatorPolicy::default()
+                .intersect(&spec_high)
+                .max_estimated_cost_usd,
+            Some(99)
+        );
+        assert_eq!(
+            OperatorPolicy::default()
+                .intersect(&SafetyConfig::default())
+                .max_estimated_cost_usd,
+            None
+        );
+        let eff = file.intersect(&spec_low);
+        assert!(eff.operator_managed);
+        assert_eq!(EffectivePolicy::default().max_estimated_cost_usd, None);
+        assert!(!EffectivePolicy::default().operator_managed);
     }
 }

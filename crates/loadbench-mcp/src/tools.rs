@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::sandbox::{McpSandbox, SandboxError, frame_error_records};
+use crate::sandbox::{McpRunBudget, McpSandbox, SandboxError, frame_error_records};
 
 /// Lifecycle state of an async load test registered in [`RunRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,7 +518,7 @@ async fn handle_run_test(
             None,
         ));
     };
-    let effective = validated.effective_policy;
+    let mut effective = validated.effective_policy;
 
     if spec.kind == SpecKind::Replay {
         return Err(McpError::invalid_params(
@@ -526,6 +526,11 @@ async fn handle_run_test(
             None,
         ));
     }
+
+    // #181: reserve this run's slice of the session-wide LLM budget (`--max-cost-usd`).
+    let llm_budget = sandbox
+        .reserve_llm_run_budget(&spec, &mut effective)
+        .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
 
     if let Err(err) = sandbox.resolve_jailed_hooks(&mut spec) {
         return Err(McpError::invalid_params(
@@ -560,6 +565,10 @@ async fn handle_run_test(
         .with_allow_scripting(sandbox.config().allow_rhai);
     if let Some(max_ops) = sandbox.config().operator_policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
+    }
+    #[cfg(feature = "llm")]
+    if let Some(budget) = &llm_budget {
+        runner_options = runner_options.with_cost_ledger(Arc::clone(budget.ledger()));
     }
     #[cfg(feature = "protocols")]
     {
@@ -622,8 +631,11 @@ async fn handle_run_test(
     let reg_clone = registry.clone();
     let run_id_clone = run_id.clone();
     let runner_clone = Arc::clone(&runner);
+    let llm_budget_nano_usd = llm_budget.as_ref().map(McpRunBudget::granted_nano_usd);
     tokio::spawn(async move {
         let outcome = runner_clone.run_with_details(false).await;
+        // Settle the session LLM budget with this run's actual spend (refunding the rest).
+        drop(llm_budget);
         let elapsed = started_at.elapsed().as_secs_f64();
         let completed_at = SystemTime::now();
         let mut guard = reg_clone.entries.write().await;
@@ -657,7 +669,9 @@ async fn handle_run_test(
             "allow_hosts": effective.allow_hosts,
             "max_rps": effective.max_rps,
             "max_in_flight": effective.max_in_flight,
-        }
+            "max_estimated_cost_nano_usd": effective.max_estimated_cost_usd,
+        },
+        "llm_budget_nano_usd": llm_budget_nano_usd,
     })))
 }
 
@@ -1001,7 +1015,11 @@ async fn handle_find_limit(
             None,
         ));
     }
-    let effective = validated.effective_policy;
+    let mut effective = validated.effective_policy;
+    // #181: one slice of the session LLM budget shared by every probe of this search.
+    let llm_budget = sandbox
+        .reserve_llm_run_budget(&spec, &mut effective)
+        .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
     sandbox.resolve_jailed_hooks(&mut spec).map_err(|err| {
         McpError::invalid_params(
             redactor.scrub_str(&format!("hook script rejected by MCP sandbox: {err}")),
@@ -1061,6 +1079,10 @@ async fn handle_find_limit(
     if let Some(max_ops) = sandbox.config().operator_policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
     }
+    #[cfg(feature = "llm")]
+    if let Some(budget) = &llm_budget {
+        runner_options = runner_options.with_cost_ledger(Arc::clone(budget.ledger()));
+    }
     #[cfg(feature = "protocols")]
     {
         sandbox
@@ -1099,6 +1121,8 @@ async fn handle_find_limit(
             ));
         }
     };
+    // Settle the session LLM budget with the search's actual spend (refunding the rest).
+    drop(llm_budget);
     let capacity = build_capacity_report(&outcome);
     let (ceiling, _) = config.rate_ceiling();
     Ok(json_text_result(serde_json::json!({
@@ -1306,15 +1330,17 @@ fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunRe
                 p99: detailed.service_latency.p99_ms,
                 max: detailed.service_latency.max_ms,
             },
-            metrics: summary
-                .agentic
-                .as_ref()
-                .map(|a| {
-                    loadbench_report::agentic_report_metrics(a)
-                        .into_iter()
-                        .collect()
-                })
-                .unwrap_or_default(),
+            metrics: {
+                let mut metrics = BTreeMap::new();
+                if let Some(llm) = &summary.llm {
+                    metrics.extend(loadbench_report::llm_report_metrics(llm));
+                }
+                if let Some(agentic) = &summary.agentic {
+                    metrics.extend(loadbench_report::agentic_report_metrics(agentic));
+                }
+                metrics
+            },
+            llm_cost: summary.llm_cost.clone(),
         },
         thresholds,
         errors,
@@ -1355,6 +1381,7 @@ mod tests {
             cidrs: Default::default(),
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let redactor = Redactor::new();
@@ -1412,6 +1439,26 @@ mod tests {
                     response_headers: Vec::new(),
                     response_body_snippet: None,
                 }],
+                // M6 integration: LLM telemetry, agentic and cost summaries all reach the MCP
+                // `get_results` report, like the CLI report.
+                llm: Some(loadbench_core::metrics::LlmTelemetrySummary {
+                    calls: 6,
+                    tool_calls_total: 4,
+                    tool_calls_valid: 2,
+                    ..Default::default()
+                }),
+                agentic: Some(loadbench_core::metrics::AgenticSummary {
+                    tasks_started: 3,
+                    tasks_finished: 3,
+                    tasks_succeeded: 3,
+                    turns_total: 6,
+                    ..Default::default()
+                }),
+                llm_cost: Some(loadbench_core::safety::LlmCostSummary {
+                    estimated_cost_nano_usd: 120_000,
+                    calls_settled: 6,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             service_latency: LatencyStatsMs {
@@ -1461,6 +1508,19 @@ mod tests {
         );
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].message, "bad gateway");
+        let metrics = &report.summary.metrics;
+        assert_eq!(metrics["llm_requests"].stats.mean, 6.0);
+        assert_eq!(metrics["llm_tool_call_valid_rate"].stats.mean, 0.5);
+        assert!(metrics.contains_key("agent_turns"), "{metrics:?}");
+        assert_eq!(metrics["agent_task_success_rate"].stats.mean, 1.0);
+        assert_eq!(
+            report
+                .summary
+                .llm_cost
+                .as_ref()
+                .map(|c| c.estimated_cost_nano_usd),
+            Some(120_000)
+        );
     }
 
     #[tokio::test]

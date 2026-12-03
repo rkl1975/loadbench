@@ -532,6 +532,7 @@ async fn telemetry_ssrf_n1_and_allow_metrics_server_rejected_at_startup_and_dry_
             allow_proxy_env: false,
         },
         max_duration: None,
+        ..Default::default()
     };
     let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
 

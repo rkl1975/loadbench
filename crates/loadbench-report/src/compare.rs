@@ -453,6 +453,7 @@ mod tests {
                 retries_total: 0,
                 http_req_duration_ms: lat(p95s.first().copied().unwrap_or(0.0)),
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![],
             errors: vec![],

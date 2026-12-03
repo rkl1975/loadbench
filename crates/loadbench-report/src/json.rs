@@ -314,6 +314,10 @@ pub struct RunSummary {
     pub http_req_duration_ms: LatencyStats,
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricSummary>,
+    /// Estimated LLM spend (exact nano-USD + display USD) and cost-cap state (M6, #120).
+    /// Omitted when the run had no LLM steps and no cost cap, so v1.0 reports round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_cost: Option<loadbench_core::safety::LlmCostSummary>,
 }
 
 /// Latency distribution summary in milliseconds.
@@ -379,6 +383,90 @@ impl MetricSummary {
 
 fn default_ms_unit() -> String {
     "ms".to_string()
+}
+
+/// `llm_*` entries of `RunReport.summary.metrics` built from the run's LLM telemetry (#113):
+/// latency distributions (`llm_ttft`, `llm_itl`, `llm_tpot`, `llm_e2e`, unit `ms`, only when they
+/// have samples), token rates and totals, request / rate-limit / timeout / abort counts,
+/// `llm_tool_call_valid_rate` (when tool calls were made) and `llm_finish_reason:<reason>` counts.
+/// Scalar entries repeat the value in every stat field.
+#[must_use]
+pub fn llm_report_metrics(
+    llm: &loadbench_core::metrics::LlmTelemetrySummary,
+) -> std::collections::BTreeMap<String, MetricSummary> {
+    let mut out = std::collections::BTreeMap::new();
+    for (name, s) in [
+        ("llm_ttft", &llm.ttft),
+        ("llm_itl", &llm.itl),
+        ("llm_tpot", &llm.tpot),
+        ("llm_e2e", &llm.e2e),
+    ] {
+        if s.samples == 0 {
+            continue;
+        }
+        out.insert(
+            name.to_string(),
+            MetricSummary {
+                unit: "ms".to_string(),
+                stats: LatencyStats {
+                    samples: s.samples,
+                    min: s.min_ms,
+                    mean: s.mean_ms,
+                    p50: s.p50_ms,
+                    p90: s.p90_ms,
+                    p95: s.p95_ms,
+                    p99: s.p99_ms,
+                    max: s.max_ms,
+                },
+            },
+        );
+    }
+    let calls = llm.calls;
+    for (name, unit, value) in [
+        ("llm_tokens_per_sec", "tok/s", llm.output_tokens_per_sec),
+        (
+            "llm_output_tokens_per_sec",
+            "tok/s",
+            llm.output_tokens_per_sec,
+        ),
+        (
+            "llm_input_tokens_per_sec",
+            "tok/s",
+            llm.input_tokens_per_sec,
+        ),
+        (
+            "llm_cached_tokens_per_sec",
+            "tok/s",
+            llm.cached_tokens_per_sec,
+        ),
+        ("llm_input_tokens", "tokens", llm.input_tokens as f64),
+        ("llm_output_tokens", "tokens", llm.output_tokens as f64),
+        ("llm_cached_tokens", "tokens", llm.cached_tokens as f64),
+        (
+            "llm_reasoning_tokens",
+            "tokens",
+            llm.reasoning_tokens as f64,
+        ),
+        ("llm_requests", "count", calls as f64),
+        ("llm_rate_limited", "count", llm.rate_limited as f64),
+        ("llm_timed_out", "count", llm.timed_out as f64),
+        ("llm_aborted", "count", llm.aborted as f64),
+    ] {
+        out.insert(name.to_string(), MetricSummary::scalar(unit, calls, value));
+    }
+    if let Some(rate) = llm.tool_call_valid_rate() {
+        out.insert(
+            "llm_tool_call_valid_rate".to_string(),
+            MetricSummary::scalar("ratio", llm.tool_calls_total, rate),
+        );
+    }
+    for (reason, count) in &llm.finish_reasons {
+        out.insert(
+            format!("llm_finish_reason:{reason}"),
+            MetricSummary::scalar("count", calls, *count as f64),
+        );
+    }
+    out
 }
 
 /// `summary.metrics` entries for a run's `agentic_loop` aggregate (M6 #118):
@@ -649,6 +737,7 @@ mod tests {
                     max: 120.0,
                 },
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![ThresholdOutcome {
                 expression: "http_req_duration{p95} < 100ms".to_string(),

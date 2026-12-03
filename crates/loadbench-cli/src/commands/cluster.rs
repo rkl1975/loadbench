@@ -102,6 +102,11 @@ pub struct CoordinatorArgs {
     /// Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
     #[arg(long, value_name = "PATH")]
     pub tls_ca: Option<PathBuf>,
+    /// Cluster-wide LLM spend cap in USD, enforced as exact nano-USD. Each of the `W` workers
+    /// gets `floor(cap / W)`; the coordinator stops the run (exit 2) on a global breach. Can only
+    /// lower `--policy` / spec `max_estimated_cost_usd` caps
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
 }
 
 /// Arguments for `loadbench worker`.
@@ -570,6 +575,8 @@ async fn execute_coordinator_with_spec(
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // #181: the global cap is sharded `floor(cap / W)` across workers at dispatch.
+        max_estimated_cost_usd: args.max_cost_nano_usd,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -905,6 +912,8 @@ async fn execute_coordinator_with_spec(
             spec_yaml,
             proto_bundle: proto_bundle_proto,
             connections,
+            // Global nano-USD LLM budget; `broadcast_start_run_scheduled` shards it per worker.
+            max_estimated_cost_nano_usd: effective.max_estimated_cost_usd,
         })
         .await;
 
@@ -971,6 +980,15 @@ async fn execute_coordinator_with_spec(
         h.finish(&state, timeouts.graceful_stop).await;
     }
 
+    if state.llm_budget_exhausted() {
+        eprintln!(
+            "error: LLM cost circuit breaker tripped: cluster-wide estimated spend {} nano-USD (cap {} nano-USD)",
+            state.total_llm_cost_nano_usd(),
+            state
+                .llm_cost_cap_nano_usd()
+                .map_or_else(|| "none".to_string(), |c| c.to_string())
+        );
+    }
     let aborted_by_breaker = !ctrl_c_aborted && state.is_stopped();
     if !state.is_stopped() {
         let _ = state.broadcast_stop(&run_id, "run completed").await;
@@ -1020,6 +1038,8 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // Distributed cost-cap sharding (`floor(cap / W)`) lands with #181.
+        max_estimated_cost_usd: None,
     };
 
     let policy_ceiling =
@@ -1122,6 +1142,29 @@ mod tests {
             min_workers: 1,
             connections: None,
             tls_ca: None,
+            max_cost_nano_usd: None,
+        }
+    }
+
+    #[test]
+    fn coordinator_max_cost_usd_parses_to_exact_nano_usd_and_rejects_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: CoordinatorArgs,
+        }
+
+        let cli = Cli::try_parse_from(["coordinator", "--max-cost-usd", "0.5"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(500_000_000));
+        let cli = Cli::try_parse_from(["coordinator"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, None);
+        for bad in ["0", "-2", "NaN", "inf", "abc"] {
+            assert!(
+                Cli::try_parse_from(["coordinator", "--max-cost-usd", bad]).is_err(),
+                "--max-cost-usd {bad} must be rejected"
+            );
         }
     }
 
@@ -1569,6 +1612,7 @@ scenarios:
                     spec_yaml,
                     proto_bundle: None,
                     connections: None,
+                    max_estimated_cost_nano_usd: None,
                 })
                 .await;
 

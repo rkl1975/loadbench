@@ -179,6 +179,9 @@ pub struct LlmStreamSpec {
     custom: Option<std::sync::Arc<CompiledCustomPaths>>,
     /// Declared tool schemas used to validate assembled tool-call arguments (#113, D10).
     tools: Option<std::sync::Arc<super::llm_tools::ToolSchemaSet>>,
+    /// Pricing / reservation recipe attached by the runner's cost pre-flight (#120). `None`
+    /// means the call cannot be priced: under an active cost cap the choke point refuses it.
+    cost: Option<std::sync::Arc<crate::safety::LlmCostRule>>,
 }
 
 impl LlmStreamSpec {
@@ -198,6 +201,7 @@ impl LlmStreamSpec {
             profile,
             custom,
             tools: None,
+            cost: None,
         })
     }
 
@@ -213,6 +217,17 @@ impl LlmStreamSpec {
     #[must_use]
     pub fn tools(&self) -> Option<&super::llm_tools::ToolSchemaSet> {
         self.tools.as_deref()
+    }
+
+    /// Attach the step's pre-flight cost rule (see `safety::plan_llm_costs`).
+    pub fn set_cost_rule(&mut self, rule: crate::safety::LlmCostRule) {
+        self.cost = Some(std::sync::Arc::new(rule));
+    }
+
+    /// Pre-flight cost rule, if one was attached.
+    #[must_use]
+    pub fn cost_rule(&self) -> Option<&crate::safety::LlmCostRule> {
+        self.cost.as_deref()
     }
 
     /// Fresh decoder for one response stream.
@@ -916,6 +931,10 @@ pub struct LlmCallOutcome {
     /// Request-side facts (prompt `char/4` estimate, requested `max_tokens`, model), set by the
     /// LLM choke point from the outgoing body before dialing.
     pub request: super::llm_request::LlmRequestEstimate,
+    /// Estimated cost settled against the cost ledger for this call, exact nano-USD (#120).
+    pub cost_nano_usd: u64,
+    /// The cost ledger refused the call before dialing (cap reached); nothing was sent.
+    pub budget_refused: bool,
 }
 
 impl LlmCallOutcome {
@@ -946,6 +965,8 @@ impl LlmCallOutcome {
             events_decoded: 0,
             malformed_events: 0,
             request: super::llm_request::LlmRequestEstimate::default(),
+            cost_nano_usd: 0,
+            budget_refused: false,
         }
     }
 
@@ -1126,6 +1147,8 @@ impl LlmObserver {
             events_decoded: self.acc.events_decoded(),
             malformed_events: self.acc.malformed_events(),
             request: super::llm_request::LlmRequestEstimate::default(),
+            cost_nano_usd: 0,
+            budget_refused: false,
         }
     }
 }

@@ -4,14 +4,27 @@
 # (default `openai_chat`, which also covers vLLM, Ollama, Azure OpenAI and most gateways):
 #   openai_chat | openai_responses | anthropic_messages | gemini_sse | custom_sse
 # The same `sse.profile` key also works on SSE steps inside `kind: mixed`.
+#
+# Cost guardrails: the built-in pricing table is empty, so a non-loopback target needs a
+# `pricing` entry for its model (or "*"), else the run exits 3. The prices below are
+# placeholders; use your provider's current rates. `safety.max_estimated_cost_usd` (or
+# `--max-cost-usd`) stops the run gracefully with exit 2 once the estimated spend reaches it.
 version: "1"
 kind: "llm"
 target: "https://llm.staging.example.com"
+
+pricing:
+  example-model:
+    input_per_1m: 3.0
+    output_per_1m: 15.0
+    cached_per_1m: 0.3
+    reasoning_per_1m: 15.0
 
 safety:
   allow_hosts:
     - "llm.staging.example.com"
   max_in_flight: 8
+  max_estimated_cost_usd: 2.0
 
 phases:
   - name: "steady_chat"
@@ -38,6 +51,7 @@ scenarios:
             authorization: "Bearer ${LLM_API_KEY}"
           json:
             model: "example-model"
+            max_tokens: 256            # bounds the per-call cost reservation
             stream: true
             stream_options: { include_usage: true }
             messages:
@@ -50,7 +64,7 @@ scenarios:
       #   sse:
       #     path: "/generate_stream"
       #     profile: "custom_sse"
-      #     json: { prompt: "hello" }
+      #     json: { prompt: "hello", max_new_tokens: 128 }   # needs a pricing entry (or "*")
       #     custom:
       #       content: "$.token.text"
       #       finish_reason: "$.details.finish_reason"

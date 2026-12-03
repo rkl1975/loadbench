@@ -151,8 +151,8 @@ loadbench diff \
 | :--- | :--- |
 | `0` | Pass — run completed and all thresholds / baseline diffs passed |
 | `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
-| `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
-| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`/`llm`), invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
+| `2` | Aborted — `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or two-stage `SIGINT` received (takes precedence over `1`) |
+| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`/`llm`), unpriced non-loopback LLM model or missing LLM `max_tokens` under an operator-policy cost cap, invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
 | `4` | Runtime / Cluster error — internal execution or distributed transport failure |
 
 ---

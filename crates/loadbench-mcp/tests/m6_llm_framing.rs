@@ -95,6 +95,7 @@ async fn get_results_frames_llm_error_snippets_case_insensitively() {
                 ..Default::default()
             },
             max_duration: None,
+            ..Default::default()
         },
         ..Default::default()
     })

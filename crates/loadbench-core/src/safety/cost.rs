@@ -1,0 +1,1177 @@
+//! LLM token pricing and the exact-integer nano-USD cost ledger (M6, ADR-0012, #120).
+//!
+//! Every monetary amount is an integer number of **nano-USD** (`1 USD = 1_000_000_000`), so
+//! budgets and spend never drift through floating-point accumulation. USD values only appear at
+//! the edges: YAML / CLI input (converted once, rejecting `NaN`/`Inf`/`<= 0`) and report output.
+//!
+//! * [`ModelPricing`] / [`PricingTable`]: per-model rates in nano-USD per 1M tokens
+//!   (`input_per_1m`, `output_per_1m`, `cached_per_1m`, `reasoning_per_1m`). The built-in table
+//!   ([`builtin_pricing_table`]) is deliberately **empty** (maintainer decision D4): a
+//!   non-loopback LLM target needs YAML `pricing` or operator-policy `pricing`, else the run
+//!   fails closed with exit `3`. Loopback targets (local Ollama / vLLM) are `$0`.
+//! * [`plan_llm_costs`]: pre-flight validation that resolves a [`LlmCostRule`] for every LLM step.
+//! * [`CostLedger`]: the `AtomicU64` 3-phase ledger — (1) [`CostLedger::reserve`] the worst case
+//!   before dialing, (2)/(3) [`CostLedger::settle`] the reconciled / aborted-stream cost,
+//!   refunding the unused reservation. It is driven exclusively by the LLM choke point
+//!   (`engine::llm_exec::run_llm_call`).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::config::{ConfigError, Spec, SpecKind, StepConfig};
+use crate::safety::{EffectivePolicy, canonicalize_ip};
+
+/// nano-USD per USD.
+pub const NANO_USD_PER_USD: u64 = 1_000_000_000;
+/// Rates are quoted per this many tokens.
+pub const TOKENS_PER_PRICING_UNIT: u64 = 1_000_000;
+/// Output-token reservation used in standalone CLI mode when an LLM request omits `max_tokens`
+/// while a cost cap is active (maintainer decision D5).
+pub const DEFAULT_RESERVATION_MAX_TOKENS: u64 = 4096;
+/// Pricing-table key matching any model without an exact entry.
+pub const WILDCARD_MODEL: &str = "*";
+/// Largest accepted USD amount for budgets and per-1M rates (keeps nano-USD far below `u64::MAX`).
+pub const MAX_USD_AMOUNT: f64 = 1_000_000_000.0;
+
+/// Error converting a USD amount into nano-USD.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CostParseError {
+    #[error("amount must be a finite number (got {0})")]
+    NotFinite(String),
+    #[error("amount must be greater than 0 (got {0})")]
+    NotPositive(String),
+    #[error("amount must not be negative (got {0})")]
+    Negative(String),
+    #[error("amount must not exceed {MAX_USD_AMOUNT} USD (got {0})")]
+    TooLarge(String),
+    #[error("'{0}' is not a number")]
+    Unparseable(String),
+}
+
+fn usd_to_nano_inner(usd: f64, allow_zero: bool) -> Result<u64, CostParseError> {
+    if !usd.is_finite() {
+        return Err(CostParseError::NotFinite(usd.to_string()));
+    }
+    if usd < 0.0 {
+        return Err(if allow_zero {
+            CostParseError::Negative(usd.to_string())
+        } else {
+            CostParseError::NotPositive(usd.to_string())
+        });
+    }
+    if usd > MAX_USD_AMOUNT {
+        return Err(CostParseError::TooLarge(usd.to_string()));
+    }
+    // `usd <= 1e9` so the product is `<= 1e18 < u64::MAX`; the cast cannot saturate.
+    let nano = (usd * NANO_USD_PER_USD as f64).round() as u64;
+    if nano == 0 && !allow_zero {
+        return Err(CostParseError::NotPositive(usd.to_string()));
+    }
+    Ok(nano)
+}
+
+/// Convert a cost **budget** in USD into nano-USD, rejecting `NaN`, `Inf`, `<= 0`, amounts
+/// that round to zero nano-USD, and amounts above [`MAX_USD_AMOUNT`].
+pub fn usd_to_nano(usd: f64) -> Result<u64, CostParseError> {
+    usd_to_nano_inner(usd, false)
+}
+
+/// Convert a per-1M-token **rate** in USD into nano-USD (`0` allowed; negative/`NaN`/`Inf` rejected).
+pub fn rate_usd_to_nano(usd: f64) -> Result<u64, CostParseError> {
+    usd_to_nano_inner(usd, true)
+}
+
+/// Parse a `--max-cost-usd` CLI value into nano-USD (clap `value_parser`).
+pub fn parse_max_cost_usd(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().trim_start_matches('$');
+    let usd: f64 = trimmed
+        .parse()
+        .map_err(|_| CostParseError::Unparseable(raw.to_string()).to_string())?;
+    usd_to_nano(usd).map_err(|e| e.to_string())
+}
+
+/// nano-USD as (display-only) USD.
+#[must_use]
+pub fn nano_to_usd(nano: u64) -> f64 {
+    nano as f64 / NANO_USD_PER_USD as f64
+}
+
+/// `serde` adapter: an optional positive USD budget in YAML/JSON <-> `Option<u64>` nano-USD.
+pub mod serde_budget_usd {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(nano) => s.serialize_some(&super::nano_to_usd(*nano)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        Option::<f64>::deserialize(d)?
+            .map(|usd| super::usd_to_nano(usd).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+/// `serde` adapter: a non-negative USD per-1M-token rate <-> `u64` nano-USD.
+pub mod serde_rate_usd {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(super::nano_to_usd(*value))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        super::rate_usd_to_nano(f64::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `serde` adapter: an optional non-negative USD per-1M-token rate <-> `Option<u64>` nano-USD.
+pub mod serde_rate_usd_opt {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(nano) => s.serialize_some(&super::nano_to_usd(*nano)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        Option::<f64>::deserialize(d)?
+            .map(|usd| super::rate_usd_to_nano(usd).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+/// Token prices for one model, stored as nano-USD per 1M tokens.
+///
+/// YAML values are USD per 1M tokens (`input_per_1m: 3.0`). `cached_per_1m` defaults to
+/// `input_per_1m`; `reasoning_per_1m` defaults to `output_per_1m`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPricing {
+    #[serde(with = "serde_rate_usd")]
+    pub input_per_1m: u64,
+    #[serde(with = "serde_rate_usd")]
+    pub output_per_1m: u64,
+    #[serde(
+        default,
+        with = "serde_rate_usd_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cached_per_1m: Option<u64>,
+    #[serde(
+        default,
+        with = "serde_rate_usd_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_per_1m: Option<u64>,
+}
+
+/// Token counts charged for one LLM call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChargedTokens {
+    /// Prompt tokens, **including** `cached`.
+    pub prompt: u64,
+    /// Prompt tokens served from the provider cache.
+    pub cached: u64,
+    /// Completion tokens, **including** `reasoning`.
+    pub completion: u64,
+    /// Hidden reasoning tokens.
+    pub reasoning: u64,
+}
+
+fn mul_div_ceil(sum: u128) -> u64 {
+    let unit = u128::from(TOKENS_PER_PRICING_UNIT);
+    u64::try_from(sum.div_ceil(unit)).unwrap_or(u64::MAX)
+}
+
+impl ModelPricing {
+    /// All-zero pricing (loopback targets).
+    pub const FREE: Self = Self {
+        input_per_1m: 0,
+        output_per_1m: 0,
+        cached_per_1m: None,
+        reasoning_per_1m: None,
+    };
+
+    /// Effective cached-prompt rate (defaults to `input_per_1m`).
+    #[must_use]
+    pub fn cached_rate(&self) -> u64 {
+        self.cached_per_1m.unwrap_or(self.input_per_1m)
+    }
+
+    /// Effective reasoning rate (defaults to `output_per_1m`).
+    #[must_use]
+    pub fn reasoning_rate(&self) -> u64 {
+        self.reasoning_per_1m.unwrap_or(self.output_per_1m)
+    }
+
+    /// Field-wise maximum of `self` and `floor`: spec pricing can never price a token below an
+    /// operator / built-in floor.
+    #[must_use]
+    pub fn at_least(&self, floor: &Self) -> Self {
+        let opt = |a: Option<u64>, a_eff: u64, b: Option<u64>, b_eff: u64| {
+            if a.is_none() && b.is_none() {
+                None
+            } else {
+                Some(a_eff.max(b_eff))
+            }
+        };
+        Self {
+            input_per_1m: self.input_per_1m.max(floor.input_per_1m),
+            output_per_1m: self.output_per_1m.max(floor.output_per_1m),
+            cached_per_1m: opt(
+                self.cached_per_1m,
+                self.cached_rate(),
+                floor.cached_per_1m,
+                floor.cached_rate(),
+            ),
+            reasoning_per_1m: opt(
+                self.reasoning_per_1m,
+                self.reasoning_rate(),
+                floor.reasoning_per_1m,
+                floor.reasoning_rate(),
+            ),
+        }
+    }
+
+    /// Exact cost of `tokens` in nano-USD, rounded up to the next nano-USD.
+    #[must_use]
+    pub fn cost_nano(&self, tokens: ChargedTokens) -> u64 {
+        let cached = tokens.cached.min(tokens.prompt);
+        let reasoning = tokens.reasoning.min(tokens.completion);
+        let sum = u128::from(tokens.prompt - cached) * u128::from(self.input_per_1m)
+            + u128::from(cached) * u128::from(self.cached_rate())
+            + u128::from(tokens.completion - reasoning) * u128::from(self.output_per_1m)
+            + u128::from(reasoning) * u128::from(self.reasoning_rate());
+        mul_div_ceil(sum)
+    }
+
+    /// Worst-case pre-flight reservation:
+    /// `prompt_est * max(input, cached) + max_tokens * max(output, reasoning)`.
+    #[must_use]
+    pub fn reservation_nano(&self, prompt_est: u64, max_tokens: u64) -> u64 {
+        let in_rate = self.input_per_1m.max(self.cached_rate());
+        let out_rate = self.output_per_1m.max(self.reasoning_rate());
+        mul_div_ceil(
+            u128::from(prompt_est) * u128::from(in_rate)
+                + u128::from(max_tokens) * u128::from(out_rate),
+        )
+    }
+
+    /// Settlement for an aborted / timed-out / cancelled stream: the prompt plus every emitted
+    /// output token (`char/4` estimate) charged at `max(output, reasoning)`.
+    #[must_use]
+    pub fn aborted_cost_nano(&self, prompt: u64, cached: u64, output_tokens: u64) -> u64 {
+        let cached = cached.min(prompt);
+        let out_rate = self.output_per_1m.max(self.reasoning_rate());
+        mul_div_ceil(
+            u128::from(prompt - cached) * u128::from(self.input_per_1m)
+                + u128::from(cached) * u128::from(self.cached_rate())
+                + u128::from(output_tokens) * u128::from(out_rate),
+        )
+    }
+}
+
+/// Model name -> [`ModelPricing`]; the [`WILDCARD_MODEL`] key (`"*"`) matches any model.
+pub type PricingTable = BTreeMap<String, ModelPricing>;
+
+static BUILTIN_PRICING: PricingTable = BTreeMap::new();
+
+/// Built-in pricing floors. **Empty** by design (maintainer decision D4) so the binary never
+/// carries stale provider prices; configure YAML or operator-policy `pricing` instead.
+#[must_use]
+pub fn builtin_pricing_table() -> &'static PricingTable {
+    &BUILTIN_PRICING
+}
+
+/// Look `model` up in `table`, falling back to the `"*"` wildcard entry.
+#[must_use]
+pub fn lookup_pricing<'a>(
+    table: &'a PricingTable,
+    model: Option<&str>,
+) -> Option<&'a ModelPricing> {
+    model
+        .and_then(|m| table.get(m))
+        .or_else(|| table.get(WILDCARD_MODEL))
+}
+
+/// Static, per-step cost recipe resolved by [`plan_llm_costs`] before the run starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmCostRule {
+    /// Model name as written in the spec (`None` when templated or absent).
+    pub model: Option<String>,
+    /// Effective pricing after floors (all-zero for loopback targets without pricing).
+    pub pricing: ModelPricing,
+    /// `true` when the step targets a loopback host.
+    pub loopback: bool,
+    /// Output-token reservation used when a rendered request body carries no readable
+    /// `max_tokens`: the spec literal, else [`DEFAULT_RESERVATION_MAX_TOKENS`].
+    pub fallback_max_tokens: u64,
+}
+
+impl LlmCostRule {
+    /// Worst-case reservation for one rendered request body.
+    #[must_use]
+    pub fn reservation_nano(&self, prompt_est: u64, body: Option<&[u8]>) -> u64 {
+        let max_tokens = body
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| request_max_tokens(&v))
+            .unwrap_or(self.fallback_max_tokens);
+        self.pricing.reservation_nano(prompt_est, max_tokens)
+    }
+}
+
+/// JSON pointers that carry an output-token limit across provider request formats.
+const MAX_TOKEN_POINTERS: &[&str] = &[
+    "/max_completion_tokens",
+    "/max_tokens",
+    "/max_output_tokens",
+    "/generationConfig/maxOutputTokens",
+    "/generation_config/max_output_tokens",
+    "/max_new_tokens",
+    "/parameters/max_new_tokens",
+    "/options/num_predict",
+];
+
+fn as_token_count(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Output-token limit (`max_tokens` and provider equivalents) of a request body, if literal.
+#[must_use]
+pub fn request_max_tokens(body: &Value) -> Option<u64> {
+    MAX_TOKEN_POINTERS
+        .iter()
+        .find_map(|p| body.pointer(p).and_then(as_token_count))
+}
+
+fn is_templated(s: &str) -> bool {
+    s.contains("{{") || s.contains("${")
+}
+
+/// Model name addressed by a request: the body `model` field, else a Gemini-style
+/// `models/<name>:` path segment. Templated values yield `None`.
+#[must_use]
+pub fn request_model(body: Option<&Value>, path: &str) -> Option<String> {
+    if let Some(model) = body.and_then(|b| b.get("model")).and_then(Value::as_str) {
+        let model = model.trim();
+        return (!model.is_empty() && !is_templated(model)).then(|| model.to_string());
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    let idx = path.find("models/")?;
+    let rest = &path[idx + "models/".len()..];
+    let name = rest.split([':', '/']).next().unwrap_or(rest).trim();
+    (!name.is_empty() && !is_templated(name)).then(|| name.to_string())
+}
+
+/// `true` when `url`'s host is a loopback address or `localhost`.
+#[must_use]
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => canonicalize_ip(ip.into()).is_loopback(),
+        Some(url::Host::Ipv6(ip)) => canonicalize_ip(ip.into()).is_loopback(),
+        None => false,
+    }
+}
+
+fn is_llm_step(kind: SpecKind, step: &StepConfig) -> bool {
+    step.sse
+        .as_ref()
+        .is_some_and(|sse| kind == SpecKind::Llm || sse.profile.is_some())
+}
+
+fn step_body(step: &StepConfig) -> Option<Value> {
+    let sse = step.sse.as_ref()?;
+    sse.json.clone().or_else(|| {
+        sse.body
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+    })
+}
+
+/// Pre-flight cost plan: one [`LlmCostRule`] per LLM scenario step, keyed by
+/// `(scenario_index, step_index)`.
+///
+/// Fails with a [`ConfigError`] (exit `3`) when:
+/// * a non-loopback step's model has no pricing in spec `pricing`, operator-policy `pricing` or
+///   the (empty) built-in table — unknown models fail closed;
+/// * a cost cap is active, the run is operator-managed (`--policy` or MCP sandbox), and a step
+///   omits a literal `max_tokens` (standalone CLI reserves [`DEFAULT_RESERVATION_MAX_TOKENS`]).
+///
+/// When the run is operator-managed, spec pricing is floored field-wise at the operator /
+/// built-in rates so YAML can never under-price tokens against an operator cap.
+pub fn plan_llm_costs(
+    spec: &Spec,
+    effective: &EffectivePolicy,
+) -> Result<BTreeMap<(usize, usize), LlmCostRule>, ConfigError> {
+    let mut plan = BTreeMap::new();
+    let cap_active = effective.max_estimated_cost_usd.is_some();
+    for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+        for (st_idx, step) in sc.steps.iter().enumerate() {
+            if !is_llm_step(spec.kind, step) {
+                continue;
+            }
+            let Some(sse) = step.sse.as_ref() else {
+                continue;
+            };
+            let path = format!("/scenarios/{sc_idx}/steps/{st_idx}");
+            let base = step.target.as_deref().unwrap_or(&spec.target);
+            let dial_url = if sse.path.starts_with("http://") || sse.path.starts_with("https://") {
+                sse.path.as_str()
+            } else {
+                base
+            };
+            let loopback = is_loopback_url(dial_url);
+            let body = step_body(step);
+            let model = request_model(body.as_ref(), &sse.path);
+
+            let spec_price = lookup_pricing(&spec.pricing, model.as_deref());
+            let operator_price = lookup_pricing(&effective.pricing, model.as_deref());
+            let builtin_price = lookup_pricing(builtin_pricing_table(), model.as_deref());
+            let floor = match (operator_price, builtin_price) {
+                (Some(o), Some(b)) => Some(o.at_least(b)),
+                (o, b) => o.or(b).copied(),
+            };
+            let pricing = match (spec_price, floor) {
+                (Some(s), Some(f)) if effective.operator_managed => s.at_least(&f),
+                (Some(s), _) => *s,
+                (None, Some(f)) => f,
+                (None, None) if loopback => ModelPricing::FREE,
+                (None, None) => {
+                    return Err(ConfigError::SemanticValidation {
+                        instance_path: format!("{path}/sse"),
+                        message: format!(
+                            "no pricing for model '{}' on non-loopback LLM target '{dial_url}': \
+                             the built-in pricing table is empty, so add a `pricing:` entry for \
+                             this model (or '*') with input_per_1m/output_per_1m",
+                            model.as_deref().unwrap_or("<unknown>")
+                        ),
+                    });
+                }
+            };
+
+            let literal_max_tokens = body.as_ref().and_then(request_max_tokens);
+            if cap_active && literal_max_tokens.is_none() && effective.operator_managed {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/sse/json"),
+                    message: "max_estimated_cost_usd is active under an operator policy / MCP \
+                              sandbox: every LLM request must set a literal `max_tokens` (or the \
+                              provider equivalent) so its cost can be reserved before dialing"
+                        .to_string(),
+                });
+            }
+            plan.insert(
+                (sc_idx, st_idx),
+                LlmCostRule {
+                    model,
+                    pricing,
+                    loopback,
+                    fallback_max_tokens: literal_max_tokens
+                        .unwrap_or(DEFAULT_RESERVATION_MAX_TOKENS),
+                },
+            );
+        }
+    }
+    Ok(plan)
+}
+
+/// A successful [`CostLedger::reserve`]: the amount held against the cap until settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a reservation must be settled"]
+pub struct CostReservation {
+    pub nano_usd: u64,
+}
+
+/// [`CostLedger::reserve`] refused the call: the cap would be exceeded (or already tripped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "LLM cost cap reached: reserving {requested_nano_usd} nano-USD would exceed the {cap_nano_usd} nano-USD budget"
+)]
+pub struct BudgetExhausted {
+    pub requested_nano_usd: u64,
+    pub cap_nano_usd: u64,
+}
+
+/// Exact-integer `AtomicU64` nano-USD 3-phase cost ledger shared by every LLM call of a run
+/// (and across `run --repeat` iterations).
+#[derive(Debug, Default)]
+pub struct CostLedger {
+    cap: Option<u64>,
+    /// Settled spend plus outstanding reservations; the value the cap is enforced against.
+    committed: AtomicU64,
+    /// Settled (reconciled) spend only.
+    spent: AtomicU64,
+    /// Outstanding reservations.
+    reserved: AtomicU64,
+    calls_settled: AtomicU64,
+    reservations_denied: AtomicU64,
+    tripped: AtomicBool,
+}
+
+impl CostLedger {
+    /// New ledger enforcing `cap_nano_usd` (`None` = track spend only).
+    #[must_use]
+    pub fn new(cap_nano_usd: Option<u64>) -> Self {
+        Self {
+            cap: cap_nano_usd,
+            ..Self::default()
+        }
+    }
+
+    /// Configured cap in nano-USD.
+    #[must_use]
+    pub fn cap(&self) -> Option<u64> {
+        self.cap
+    }
+
+    /// `true` once the budget is exhausted (a reservation was denied or settled spend reached the cap).
+    #[must_use]
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::SeqCst)
+    }
+
+    /// Phase 1: atomically reserve `nano_usd` before dialing. Fails (and trips the breaker) when
+    /// `committed + nano_usd` would exceed the cap or the breaker has already tripped.
+    pub fn reserve(&self, nano_usd: u64) -> Result<CostReservation, BudgetExhausted> {
+        let Some(cap) = self.cap else {
+            add_saturating(&self.committed, nano_usd);
+            add_saturating(&self.reserved, nano_usd);
+            return Ok(CostReservation { nano_usd });
+        };
+        let deny = || {
+            self.reservations_denied.fetch_add(1, Ordering::Relaxed);
+            self.tripped.store(true, Ordering::SeqCst);
+            BudgetExhausted {
+                requested_nano_usd: nano_usd,
+                cap_nano_usd: cap,
+            }
+        };
+        if self.is_tripped() {
+            return Err(deny());
+        }
+        match cas_update(&self.committed, |c| {
+            c.checked_add(nano_usd).filter(|n| *n <= cap)
+        }) {
+            Ok(_) => {
+                add_saturating(&self.reserved, nano_usd);
+                Ok(CostReservation { nano_usd })
+            }
+            Err(_) => Err(deny()),
+        }
+    }
+
+    /// Budget still available (`cap - committed`), or `None` without a cap.
+    #[must_use]
+    pub fn remaining(&self) -> Option<u64> {
+        self.cap
+            .map(|cap| cap.saturating_sub(self.committed.load(Ordering::SeqCst)))
+    }
+
+    /// Atomically reserve `min(max_nano_usd, cap - committed)` — the largest grant that still fits
+    /// the cap (#181: an MCP session hands each `run_test` / `find_limit` a slice of its remaining
+    /// `--max-cost-usd` budget). Without a cap the full `max_nano_usd` is reserved. Fails (without
+    /// tripping the breaker) when nothing is left or the breaker has already tripped.
+    pub fn reserve_up_to(&self, max_nano_usd: u64) -> Result<CostReservation, BudgetExhausted> {
+        let Some(cap) = self.cap else {
+            return self.reserve(max_nano_usd);
+        };
+        let refuse = || {
+            self.reservations_denied.fetch_add(1, Ordering::Relaxed);
+            BudgetExhausted {
+                requested_nano_usd: max_nano_usd,
+                cap_nano_usd: cap,
+            }
+        };
+        if self.is_tripped() {
+            return Err(refuse());
+        }
+        let grant_for = |c: u64| cap.saturating_sub(c).min(max_nano_usd);
+        match cas_update(&self.committed, |c| {
+            let grant = grant_for(c);
+            (grant > 0).then(|| c.saturating_add(grant))
+        }) {
+            Ok(prev) => {
+                let granted = grant_for(prev);
+                add_saturating(&self.reserved, granted);
+                Ok(CostReservation { nano_usd: granted })
+            }
+            Err(_) => Err(refuse()),
+        }
+    }
+
+    /// Phases 2 and 3: replace `reservation` with the reconciled `actual_nano_usd` (refunding any
+    /// unused part). Returns `true` if this settlement tripped the breaker (spend reached the cap).
+    pub fn settle(&self, reservation: CostReservation, actual_nano_usd: u64) -> bool {
+        let held = reservation.nano_usd;
+        let after = cas_update(&self.committed, |c| {
+            Some(c.saturating_sub(held).saturating_add(actual_nano_usd))
+        })
+        .map_or(0, |prev| {
+            prev.saturating_sub(held).saturating_add(actual_nano_usd)
+        });
+        let _ = cas_update(&self.reserved, |r| Some(r.saturating_sub(held)));
+        add_saturating(&self.spent, actual_nano_usd);
+        self.calls_settled.fetch_add(1, Ordering::Relaxed);
+        match self.cap {
+            Some(cap) if after >= cap => !self.tripped.swap(true, Ordering::SeqCst),
+            _ => false,
+        }
+    }
+
+    /// Plain-value snapshot for reports.
+    #[must_use]
+    pub fn snapshot(&self) -> LlmCostSummary {
+        let spent = self.spent.load(Ordering::SeqCst);
+        LlmCostSummary {
+            estimated_cost_nano_usd: spent,
+            estimated_cost_usd: nano_to_usd(spent),
+            max_estimated_cost_nano_usd: self.cap,
+            max_estimated_cost_usd: self.cap.map(nano_to_usd),
+            reserved_nano_usd: self.reserved.load(Ordering::SeqCst),
+            calls_settled: self.calls_settled.load(Ordering::Relaxed),
+            reservations_denied: self.reservations_denied.load(Ordering::Relaxed),
+            budget_exhausted: self.is_tripped(),
+        }
+    }
+}
+
+/// Lock-free compare-and-swap update; returns the previous value, or `Err(current)` when `f`
+/// declines the update.
+fn cas_update(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Result<u64, u64> {
+    let mut cur = a.load(Ordering::SeqCst);
+    loop {
+        let next = f(cur).ok_or(cur)?;
+        match a.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(prev) => return Ok(prev),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn add_saturating(a: &AtomicU64, v: u64) {
+    let _ = cas_update(a, |x| Some(x.saturating_add(v)));
+}
+
+/// Estimated LLM spend recorded in run summaries / `RunReport` (`summary.llm_cost`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmCostSummary {
+    /// Settled estimated spend, exact integer nano-USD.
+    pub estimated_cost_nano_usd: u64,
+    /// `estimated_cost_nano_usd` in USD (display only).
+    pub estimated_cost_usd: f64,
+    /// Effective cap (`--max-cost-usd` / `max_estimated_cost_usd`), nano-USD.
+    #[serde(default)]
+    pub max_estimated_cost_nano_usd: Option<u64>,
+    /// Effective cap in USD (display only).
+    #[serde(default)]
+    pub max_estimated_cost_usd: Option<f64>,
+    /// Reservations still outstanding when the snapshot was taken.
+    #[serde(default)]
+    pub reserved_nano_usd: u64,
+    /// LLM calls settled against the ledger.
+    #[serde(default)]
+    pub calls_settled: u64,
+    /// Calls refused before dialing because the reservation would exceed the cap.
+    #[serde(default)]
+    pub reservations_denied: u64,
+    /// `true` when the cost circuit breaker stopped the run (exit `2`).
+    #[serde(default)]
+    pub budget_exhausted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn price(input: f64, output: f64) -> ModelPricing {
+        ModelPricing {
+            input_per_1m: rate_usd_to_nano(input).unwrap(),
+            output_per_1m: rate_usd_to_nano(output).unwrap(),
+            cached_per_1m: None,
+            reasoning_per_1m: None,
+        }
+    }
+
+    #[test]
+    fn usd_conversion_rejects_nan_inf_and_non_positive() {
+        assert_eq!(usd_to_nano(1.0), Ok(NANO_USD_PER_USD));
+        assert_eq!(usd_to_nano(0.25), Ok(250_000_000));
+        assert_eq!(usd_to_nano(0.000_000_001), Ok(1));
+        assert!(matches!(
+            usd_to_nano(f64::NAN),
+            Err(CostParseError::NotFinite(_))
+        ));
+        assert!(matches!(
+            usd_to_nano(f64::INFINITY),
+            Err(CostParseError::NotFinite(_))
+        ));
+        assert!(matches!(
+            usd_to_nano(f64::NEG_INFINITY),
+            Err(CostParseError::NotFinite(_))
+        ));
+        assert!(matches!(
+            usd_to_nano(0.0),
+            Err(CostParseError::NotPositive(_))
+        ));
+        assert!(matches!(
+            usd_to_nano(-1.0),
+            Err(CostParseError::NotPositive(_))
+        ));
+        assert!(matches!(
+            usd_to_nano(1e-12),
+            Err(CostParseError::NotPositive(_))
+        ));
+        assert!(matches!(usd_to_nano(2e9), Err(CostParseError::TooLarge(_))));
+        assert_eq!(rate_usd_to_nano(0.0), Ok(0));
+        assert!(matches!(
+            rate_usd_to_nano(-0.5),
+            Err(CostParseError::Negative(_))
+        ));
+    }
+
+    #[test]
+    fn cli_parser_accepts_dollar_prefix_and_rejects_garbage() {
+        assert_eq!(parse_max_cost_usd("5"), Ok(5 * NANO_USD_PER_USD));
+        assert_eq!(parse_max_cost_usd("$0.5"), Ok(NANO_USD_PER_USD / 2));
+        assert!(parse_max_cost_usd("NaN").is_err());
+        assert!(parse_max_cost_usd("inf").is_err());
+        assert!(parse_max_cost_usd("0").is_err());
+        assert!(parse_max_cost_usd("-3").is_err());
+        assert!(parse_max_cost_usd("five").is_err());
+    }
+
+    #[test]
+    fn serde_budget_round_trips_and_rejects_invalid() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct W {
+            #[serde(default, with = "serde_budget_usd")]
+            cap: Option<u64>,
+        }
+        let w: W = serde_json::from_str(r#"{"cap": 2.5}"#).unwrap();
+        assert_eq!(w.cap, Some(2_500_000_000));
+        let back: W = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back, w);
+        let w: W = serde_json::from_str(r#"{"cap": 3}"#).unwrap();
+        assert_eq!(w.cap, Some(3 * NANO_USD_PER_USD));
+        assert!(serde_json::from_str::<W>(r#"{"cap": 0}"#).is_err());
+        assert!(serde_json::from_str::<W>(r#"{"cap": -1}"#).is_err());
+        assert_eq!(serde_json::from_str::<W>("{}").unwrap().cap, None);
+    }
+
+    #[test]
+    fn pricing_cost_is_exact_integer_and_rounds_up() {
+        let p = ModelPricing {
+            input_per_1m: rate_usd_to_nano(3.0).unwrap(),
+            output_per_1m: rate_usd_to_nano(15.0).unwrap(),
+            cached_per_1m: Some(rate_usd_to_nano(0.3).unwrap()),
+            reasoning_per_1m: Some(rate_usd_to_nano(20.0).unwrap()),
+        };
+        // 1M uncached prompt tokens = $3 exactly.
+        let c = p.cost_nano(ChargedTokens {
+            prompt: 1_000_000,
+            ..ChargedTokens::default()
+        });
+        assert_eq!(c, 3 * NANO_USD_PER_USD);
+        // $3 / 1M tokens = 3000 nano-USD per token. prompt 100 (40 cached), completion 50
+        // (10 reasoning) -> 60 input + 40 cached + 40 output + 10 reasoning tokens.
+        let c = p.cost_nano(ChargedTokens {
+            prompt: 100,
+            cached: 40,
+            completion: 50,
+            reasoning: 10,
+        });
+        assert_eq!(c, 60 * 3000 + 40 * 300 + 40 * 15_000 + 10 * 20_000);
+        // A single token at $0.000001/1M rounds up to 1 nano-USD.
+        let tiny = ModelPricing {
+            input_per_1m: 1,
+            ..ModelPricing::FREE
+        };
+        assert_eq!(
+            tiny.cost_nano(ChargedTokens {
+                prompt: 1,
+                ..ChargedTokens::default()
+            }),
+            1
+        );
+        // Cached/reasoning greater than totals are clamped.
+        assert_eq!(
+            p.cost_nano(ChargedTokens {
+                prompt: 1,
+                cached: 5,
+                completion: 1,
+                reasoning: 9,
+            }),
+            300 + 20_000
+        );
+    }
+
+    #[test]
+    fn reservation_uses_worst_case_rates() {
+        let p = ModelPricing {
+            input_per_1m: 2_000,
+            output_per_1m: 10_000,
+            cached_per_1m: None,
+            reasoning_per_1m: Some(30_000),
+        };
+        // ceil((1000*2000 + 500*30000) / 1e6) = ceil(17_000_000/1e6) = 17
+        assert_eq!(p.reservation_nano(1000, 500), 17);
+        assert_eq!(p.aborted_cost_nano(1000, 0, 500), 17);
+        assert_eq!(ModelPricing::FREE.reservation_nano(1_000_000, 1_000_000), 0);
+    }
+
+    #[test]
+    fn at_least_floors_every_rate() {
+        let spec = ModelPricing {
+            input_per_1m: 1,
+            output_per_1m: 50,
+            cached_per_1m: Some(1),
+            reasoning_per_1m: None,
+        };
+        let floor = ModelPricing {
+            input_per_1m: 10,
+            output_per_1m: 20,
+            cached_per_1m: None,
+            reasoning_per_1m: Some(100),
+        };
+        let eff = spec.at_least(&floor);
+        assert_eq!(eff.input_per_1m, 10);
+        assert_eq!(eff.output_per_1m, 50);
+        assert_eq!(eff.cached_per_1m, Some(10));
+        assert_eq!(eff.reasoning_per_1m, Some(100));
+        assert_eq!(price(1.0, 2.0).at_least(&price(0.5, 0.5)), price(1.0, 2.0));
+    }
+
+    #[test]
+    fn pricing_yaml_shape_deserializes_and_rejects_unknown_fields() {
+        let p: ModelPricing = serde_json::from_value(serde_json::json!({
+            "input_per_1m": 3, "output_per_1m": 15.5, "cached_per_1m": 0.3, "reasoning_per_1m": 15.5
+        }))
+        .unwrap();
+        assert_eq!(p.input_per_1m, 3_000_000_000);
+        assert_eq!(p.output_per_1m, 15_500_000_000);
+        assert_eq!(p.cached_per_1m, Some(300_000_000));
+        assert!(
+            serde_json::from_value::<ModelPricing>(serde_json::json!({
+                "input_per_1m": 1, "output_per_1m": 1, "bogus": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ModelPricing>(serde_json::json!({
+                "input_per_1m": -1, "output_per_1m": 1
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lookup_prefers_exact_then_wildcard() {
+        let mut t = PricingTable::new();
+        t.insert("a".into(), price(1.0, 1.0));
+        assert_eq!(lookup_pricing(&t, Some("a")), Some(&price(1.0, 1.0)));
+        assert_eq!(lookup_pricing(&t, Some("b")), None);
+        assert_eq!(lookup_pricing(&t, None), None);
+        t.insert("*".into(), price(2.0, 2.0));
+        assert_eq!(lookup_pricing(&t, Some("b")), Some(&price(2.0, 2.0)));
+        assert_eq!(lookup_pricing(&t, None), Some(&price(2.0, 2.0)));
+        assert!(builtin_pricing_table().is_empty());
+    }
+
+    #[test]
+    fn request_helpers_extract_model_and_max_tokens() {
+        let body = serde_json::json!({"model": "m-1", "max_tokens": 64});
+        assert_eq!(request_model(Some(&body), "/v1/chat"), Some("m-1".into()));
+        assert_eq!(request_max_tokens(&body), Some(64));
+        let body = serde_json::json!({"model": "{{model}}", "max_completion_tokens": "128"});
+        assert_eq!(request_model(Some(&body), "/v1/chat"), None);
+        assert_eq!(request_max_tokens(&body), Some(128));
+        let gem = serde_json::json!({"generationConfig": {"maxOutputTokens": 10}});
+        assert_eq!(request_max_tokens(&gem), Some(10));
+        assert_eq!(
+            request_model(
+                Some(&gem),
+                "/v1beta/models/gemini-x:streamGenerateContent?alt=sse"
+            ),
+            Some("gemini-x".into())
+        );
+        assert_eq!(request_model(None, "/generate_stream"), None);
+        assert_eq!(
+            request_max_tokens(&serde_json::json!({"max_tokens": "{{n}}"})),
+            None
+        );
+    }
+
+    #[test]
+    fn loopback_detection() {
+        assert!(is_loopback_url("http://127.0.0.1:11434"));
+        assert!(is_loopback_url("http://localhost:8000/v1"));
+        assert!(is_loopback_url("http://[::1]:8000"));
+        assert!(is_loopback_url("http://[::ffff:127.0.0.1]:8000"));
+        assert!(!is_loopback_url("https://llm.example.com"));
+        assert!(!is_loopback_url("http://10.0.0.1"));
+        assert!(!is_loopback_url("not a url"));
+    }
+
+    #[cfg(feature = "llm")]
+    mod plan {
+        use super::super::*;
+        use crate::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+
+        fn spec(kind: &str, target: &str, extra: &str, steps: &str) -> Spec {
+            let yaml = format!(
+                "version: \"1\"\nkind: \"{kind}\"\ntarget: \"{target}\"\n{extra}phases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n{steps}"
+            );
+            validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+                .unwrap()
+                .spec
+                .unwrap()
+        }
+
+        const STEP_NO_MAX: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          json: { model: \"m1\", stream: true }\n";
+        const STEP_MAX: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          json: { model: \"m1\", max_tokens: 64 }\n";
+        const PRICING: &str =
+            "pricing:\n  m1: { input_per_1m: 1, output_per_1m: 2, reasoning_per_1m: 3 }\n";
+
+        fn standalone(cap: Option<u64>) -> EffectivePolicy {
+            EffectivePolicy {
+                max_estimated_cost_usd: cap,
+                ..Default::default()
+            }
+        }
+
+        fn managed(cap: Option<u64>, pricing: PricingTable) -> EffectivePolicy {
+            EffectivePolicy {
+                max_estimated_cost_usd: cap,
+                pricing,
+                operator_managed: true,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn unknown_non_loopback_model_fails_closed() {
+            let s = spec("llm", "https://llm.example.com", "", STEP_NO_MAX);
+            let err = plan_llm_costs(&s, &standalone(None)).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/scenarios/0/steps/0/sse"),
+                "{msg}"
+            );
+            // A wildcard spec entry or an operator-policy entry prices it.
+            let s = spec(
+                "llm",
+                "https://llm.example.com",
+                "pricing:\n  \"*\": { input_per_1m: 1, output_per_1m: 1 }\n",
+                STEP_NO_MAX,
+            );
+            assert!(plan_llm_costs(&s, &standalone(None)).is_ok());
+            let s = spec("llm", "https://llm.example.com", "", STEP_NO_MAX);
+            let mut op = PricingTable::new();
+            op.insert("m1".into(), ModelPricing::FREE);
+            assert!(plan_llm_costs(&s, &managed(None, op)).is_ok());
+        }
+
+        #[test]
+        fn loopback_targets_are_free_without_pricing() {
+            let s = spec("llm", "http://127.0.0.1:11434", "", STEP_NO_MAX);
+            let plan = plan_llm_costs(&s, &standalone(None)).unwrap();
+            let rule = &plan[&(0, 0)];
+            assert!(rule.loopback);
+            assert_eq!(rule.pricing, ModelPricing::FREE);
+            assert_eq!(rule.model.as_deref(), Some("m1"));
+            let s = spec("llm", "http://localhost:8000", PRICING, STEP_MAX);
+            let rule = plan_llm_costs(&s, &standalone(None)).unwrap()[&(0, 0)].clone();
+            assert_eq!(
+                rule.pricing.output_per_1m, 2_000_000_000,
+                "explicit pricing wins"
+            );
+        }
+
+        #[test]
+        fn missing_max_tokens_fails_only_when_operator_managed_with_a_cap() {
+            let s = spec("llm", "https://llm.example.com", PRICING, STEP_NO_MAX);
+            let err = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::SemanticValidation { ref instance_path, ref message }
+                    if instance_path == "/scenarios/0/steps/0/sse/json" && message.contains("max_tokens")),
+                "{err:?}"
+            );
+            // Standalone CLI: reserve the conservative default.
+            let rule = plan_llm_costs(&s, &standalone(Some(1))).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.fallback_max_tokens, DEFAULT_RESERVATION_MAX_TOKENS);
+            // No cap: nothing to reserve against, so no error even when operator-managed.
+            assert!(plan_llm_costs(&s, &managed(None, PricingTable::new())).is_ok());
+            // Literal max_tokens satisfies the strict rule and becomes the fallback.
+            let s = spec("llm", "https://llm.example.com", PRICING, STEP_MAX);
+            let rule = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap()[&(0, 0)]
+                .clone();
+            assert_eq!(rule.fallback_max_tokens, 64);
+        }
+
+        #[test]
+        fn spec_pricing_cannot_undercut_operator_floor() {
+            let s = spec("llm", "https://llm.example.com", PRICING, STEP_MAX);
+            let mut floor = PricingTable::new();
+            floor.insert(
+                "*".into(),
+                ModelPricing {
+                    input_per_1m: 5_000_000_000,
+                    output_per_1m: 1,
+                    cached_per_1m: None,
+                    reasoning_per_1m: None,
+                },
+            );
+            let rule =
+                plan_llm_costs(&s, &managed(Some(10), floor.clone())).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.pricing.input_per_1m, 5_000_000_000, "floored");
+            assert_eq!(
+                rule.pricing.output_per_1m, 2_000_000_000,
+                "spec higher wins"
+            );
+            assert_eq!(rule.pricing.reasoning_per_1m, Some(3_000_000_000));
+            // Without operator management the YAML price is used as written.
+            let eff = EffectivePolicy {
+                pricing: floor,
+                ..Default::default()
+            };
+            let rule = plan_llm_costs(&s, &eff).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.pricing.input_per_1m, 1_000_000_000);
+        }
+
+        #[test]
+        fn mixed_specs_plan_only_profile_steps() {
+            let steps = "      - get: \"/health\"\n      - sse:\n          path: \"/events\"\n      - sse:\n          path: \"https://llm.example.com/v1/chat/completions\"\n          profile: \"openai_chat\"\n          json: { model: \"m1\", max_tokens: 8 }\n";
+            let s = spec(
+                "mixed",
+                "http://127.0.0.1:8080",
+                &format!("safety:\n  allow_hosts: [\"llm.example.com\", \"127.0.0.1\"]\n{PRICING}"),
+                steps,
+            );
+            let plan = plan_llm_costs(&s, &standalone(None)).unwrap();
+            assert_eq!(plan.keys().copied().collect::<Vec<_>>(), vec![(0, 2)]);
+            assert!(
+                !plan[&(0, 2)].loopback,
+                "absolute step URL decides loopback"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_reserves_settles_refunds_and_trips() {
+        let ledger = CostLedger::new(Some(100));
+        let r1 = ledger.reserve(60).unwrap();
+        // 60 held: another 60 would exceed the cap -> denied and tripped.
+        let denied = ledger.reserve(60).unwrap_err();
+        assert_eq!(denied.cap_nano_usd, 100);
+        assert!(ledger.is_tripped());
+        // Settling refunds the unused reservation.
+        assert!(!ledger.settle(r1, 10));
+        let s = ledger.snapshot();
+        assert_eq!(s.estimated_cost_nano_usd, 10);
+        assert_eq!(s.reserved_nano_usd, 0);
+        assert_eq!(s.reservations_denied, 1);
+        assert_eq!(s.calls_settled, 1);
+        assert!(s.budget_exhausted);
+        // Once tripped, every further reservation is refused.
+        assert!(ledger.reserve(1).is_err());
+    }
+
+    #[test]
+    fn ledger_settle_reaching_cap_trips_once() {
+        let ledger = CostLedger::new(Some(100));
+        let r = ledger.reserve(50).unwrap();
+        // Server reported more than reserved: spend may overshoot, breaker trips.
+        assert!(ledger.settle(r, 120));
+        assert!(ledger.is_tripped());
+        let r = CostReservation { nano_usd: 0 };
+        assert!(!ledger.settle(r, 0), "trips only once");
+        assert_eq!(ledger.snapshot().estimated_cost_nano_usd, 120);
+    }
+
+    #[test]
+    fn ledger_without_cap_only_tracks() {
+        let ledger = CostLedger::new(None);
+        let r = ledger.reserve(u64::MAX).unwrap();
+        assert!(!ledger.settle(r, 7));
+        assert!(!ledger.is_tripped());
+        let s = ledger.snapshot();
+        assert_eq!(s.estimated_cost_nano_usd, 7);
+        assert_eq!(s.max_estimated_cost_nano_usd, None);
+    }
+
+    #[test]
+    fn ledger_reserve_up_to_grants_remaining_budget() {
+        let ledger = CostLedger::new(Some(1_000));
+        assert_eq!(ledger.remaining(), Some(1_000));
+        let first = ledger.reserve_up_to(600).unwrap();
+        assert_eq!(first.nano_usd, 600);
+        // Only 400 left: the grant shrinks to fit the cap.
+        let second = ledger.reserve_up_to(600).unwrap();
+        assert_eq!(second.nano_usd, 400);
+        assert_eq!(ledger.remaining(), Some(0));
+        // Nothing left: refused, but the breaker is not tripped by a grant request.
+        assert!(ledger.reserve_up_to(1).is_err());
+        assert!(!ledger.is_tripped());
+        // Settling under the grant refunds the unused part.
+        ledger.settle(first, 100);
+        assert_eq!(ledger.remaining(), Some(500));
+        let third = ledger.reserve_up_to(u64::MAX).unwrap();
+        assert_eq!(third.nano_usd, 500);
+        let s = ledger.snapshot();
+        assert_eq!(s.estimated_cost_nano_usd, 100);
+        assert_eq!(s.reserved_nano_usd, 900);
+        assert_eq!(s.reservations_denied, 1);
+    }
+
+    #[test]
+    fn ledger_reserve_up_to_without_cap_reserves_request() {
+        let ledger = CostLedger::new(None);
+        assert_eq!(ledger.remaining(), None);
+        assert_eq!(ledger.reserve_up_to(42).unwrap().nano_usd, 42);
+    }
+
+    #[test]
+    fn ledger_is_exact_under_concurrency() {
+        use std::sync::Arc;
+        let ledger = Arc::new(CostLedger::new(Some(1_000)));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let l = Arc::clone(&ledger);
+                std::thread::spawn(move || {
+                    let mut ok = 0u64;
+                    for _ in 0..1_000 {
+                        if let Ok(r) = l.reserve(3) {
+                            l.settle(r, 1);
+                            ok += 1;
+                        }
+                    }
+                    ok
+                })
+            })
+            .collect();
+        let ok: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let s = ledger.snapshot();
+        assert_eq!(s.estimated_cost_nano_usd, ok);
+        assert!(s.estimated_cost_nano_usd <= 1_000);
+        assert_eq!(s.reserved_nano_usd, 0);
+    }
+}

@@ -563,6 +563,7 @@ mod tests {
                     max: p95 * 2.0,
                 },
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![],
             errors: vec![],

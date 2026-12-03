@@ -302,6 +302,7 @@ fn make_connector(
             allow_proxy_env: false,
         },
         max_duration: None,
+        ..Default::default()
     };
     let effective = op_policy.intersect(&SafetyConfig::default());
     Arc::new(

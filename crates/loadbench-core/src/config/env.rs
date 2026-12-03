@@ -418,6 +418,12 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
         }
         ["safety", "max_rps" | "max_in_flight"] => ScalarCoercionKind::Integer,
         ["safety", "abort_on", "error_rate"] => ScalarCoercionKind::Number,
+        ["safety", "max_estimated_cost_usd"] => ScalarCoercionKind::Number,
+        [
+            "pricing",
+            _,
+            "input_per_1m" | "output_per_1m" | "cached_per_1m" | "reasoning_per_1m",
+        ] => ScalarCoercionKind::Number,
         ["safety", "abort_on", "window"] => ScalarCoercionKind::Duration,
         ["safety", "abort_on", "min_samples"] => ScalarCoercionKind::Integer,
         ["auth", "refresh_interval"] => ScalarCoercionKind::Duration,
@@ -467,6 +473,30 @@ pub(crate) fn redact_resolved_values(message: &str, resolved_values: &[String]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_cost_pointers_coerce_to_numbers() {
+        assert_eq!(
+            coercion_kind_for_pointer("/safety/max_estimated_cost_usd"),
+            ScalarCoercionKind::Number
+        );
+        for field in [
+            "input_per_1m",
+            "output_per_1m",
+            "cached_per_1m",
+            "reasoning_per_1m",
+        ] {
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("/pricing/test-model/{field}")),
+                ScalarCoercionKind::Number,
+                "{field}"
+            );
+        }
+        assert_eq!(
+            coercion_kind_for_pointer("/pricing/test-model/bogus"),
+            ScalarCoercionKind::StringOnly
+        );
+    }
 
     #[test]
     fn v04_pointers_resolve_expected_coercion_kinds_and_preserve_header_keys() {

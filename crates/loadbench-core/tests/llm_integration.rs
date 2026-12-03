@@ -38,7 +38,7 @@ use loadbench_core::config::{
     EnvOptions, LlmCustomPaths, LlmProfile, ProcessEnv, validate_str_with_env,
 };
 use loadbench_core::engine::ScenarioRunner;
-use loadbench_core::engine::llm_exec::{LlmRunStats, NoopLlmSink, run_llm_call};
+use loadbench_core::engine::llm_exec::{BudgetedSink, LlmRunStats, NoopLlmSink, run_llm_call};
 use loadbench_core::engine::retry::{
     AttemptOutcome, BackoffStrategy, RetryPolicy, execute_with_retry,
 };
@@ -47,7 +47,10 @@ use loadbench_core::protocols::llm::{
 };
 use loadbench_core::protocols::llm_tools::ToolSchemaSet;
 use loadbench_core::protocols::{ProtocolConnector, SseConfig, SseFramer, SseObserver};
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
+use loadbench_core::safety::{
+    CostLedger, LlmCostRule, ModelPricing, OperatorCliOverrides, OperatorPolicy, Redactor,
+    SsrfPolicy,
+};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TlsOptions, TransportConfig, TransportTimeouts,
 };
@@ -919,14 +922,33 @@ async fn live_tool_calls_are_assembled_validated_and_timed_within_25ms() {
 async fn live_429_is_rate_limited_unbilled_and_carries_retry_after() {
     let mock = MockLlm::new([("/limited", Reply::RateLimited { retry_after: "7" })]);
     let addr = spawn_live_server(mock).await;
-    let spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    let mut spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    // Priced call under an active cap: the cost ledger (#120) must settle the 429 at $0.
+    spec.set_cost_rule(LlmCostRule {
+        model: Some("m".into()),
+        pricing: ModelPricing {
+            input_per_1m: 1_000_000_000,
+            output_per_1m: 2_000_000_000,
+            cached_per_1m: None,
+            reasoning_per_1m: None,
+        },
+        loopback: false,
+        fallback_max_tokens: 16,
+    });
     let stats = LlmRunStats::default();
+    let ledger = CostLedger::new(Some(1_000_000_000));
+    let on_exhausted = || {};
+    let sink = BudgetedSink {
+        inner: &stats,
+        ledger: &ledger,
+        on_exhausted: &on_exhausted,
+    };
     let call = run_llm_call(
         &live_connector(),
         &live_sse_cfg(addr, "/limited", &chat_body()),
         0,
         &spec,
-        &stats,
+        &sink,
     )
     .await;
     let summary = call
@@ -943,6 +965,18 @@ async fn live_429_is_rate_limited_unbilled_and_carries_retry_after() {
     assert_eq!((o.emitted_chars, o.output_tokens().0), (0, 0));
     assert!(o.estimated_input_tokens > 0, "request body was estimated");
     assert_eq!(o.billable_input_tokens(), 0);
+    assert_eq!(
+        o.cost_nano_usd, 0,
+        "a 429 settles at $0 in the nano-USD ledger"
+    );
+    let cost = ledger.snapshot();
+    assert_eq!(cost.estimated_cost_nano_usd, 0);
+    assert_eq!(
+        cost.reserved_nano_usd, 0,
+        "the reservation was fully refunded"
+    );
+    assert_eq!(cost.calls_settled, 1);
+    assert!(!cost.budget_exhausted);
 
     let s = stats.summary();
     assert_eq!((s.calls, s.rate_limited), (1, 1));

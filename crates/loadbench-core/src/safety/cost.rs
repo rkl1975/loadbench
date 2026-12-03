@@ -401,6 +401,18 @@ fn is_llm_step(kind: SpecKind, step: &StepConfig) -> bool {
 
 fn step_body(step: &StepConfig) -> Option<Value> {
     let sse = step.sse.as_ref()?;
+    if let Some(req) = &sse.llm {
+        // `sse.llm` preset (#116): the rendered body carries exactly these pricing-relevant
+        // fields (Gemini names the model in the URL path instead, which `request_model` reads).
+        let mut body = serde_json::Map::new();
+        if let Some(model) = &req.model {
+            body.insert("model".to_string(), Value::String(model.clone()));
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            body.insert("max_tokens".to_string(), Value::from(max_tokens));
+        }
+        return Some(Value::Object(body));
+    }
     sse.json.clone().or_else(|| {
         sse.body
             .as_deref()
@@ -472,7 +484,11 @@ pub fn plan_llm_costs(
             let literal_max_tokens = body.as_ref().and_then(request_max_tokens);
             if cap_active && literal_max_tokens.is_none() && effective.operator_managed {
                 return Err(ConfigError::SemanticValidation {
-                    instance_path: format!("{path}/sse/json"),
+                    instance_path: if sse.llm.is_some() {
+                        format!("{path}/sse/llm/max_tokens")
+                    } else {
+                        format!("{path}/sse/json")
+                    },
                     message: "max_estimated_cost_usd is active under an operator policy / MCP \
                               sandbox: every LLM request must set a literal `max_tokens` (or the \
                               provider equivalent) so its cost can be reserved before dialing"
@@ -1025,6 +1041,37 @@ mod tests {
             let rule = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap()[&(0, 0)]
                 .clone();
             assert_eq!(rule.fallback_max_tokens, 64);
+        }
+
+        /// M6 integration: `sse.llm` presets (#116) are priced from `sse.llm.model` /
+        /// `sse.llm.max_tokens` (there is no static `sse.json` body to read).
+        #[test]
+        fn sse_llm_preset_model_and_max_tokens_drive_the_cost_plan() {
+            const PRESET: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          llm: { model: \"m1\", prompt: \"hi\", max_tokens: 48 }\n";
+            const PRESET_NO_MAX: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          llm: { model: \"unpriced\", prompt: \"hi\" }\n";
+            let s = spec("llm", "https://llm.example.com", PRICING, PRESET);
+            let rule = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap()[&(0, 0)]
+                .clone();
+            assert_eq!(rule.model.as_deref(), Some("m1"));
+            assert_eq!(rule.pricing.output_per_1m, 2_000_000_000);
+            assert_eq!(rule.fallback_max_tokens, 48);
+            // An unpriced preset model fails closed on a non-loopback target.
+            let s = spec("llm", "https://llm.example.com", "", PRESET_NO_MAX);
+            let err = plan_llm_costs(&s, &standalone(None)).unwrap_err();
+            assert!(err.to_string().contains("unpriced"), "{err}");
+            // Operator-managed cap without `sse.llm.max_tokens` points at the preset field.
+            let s = spec(
+                "llm",
+                "https://llm.example.com",
+                "pricing:\n  unpriced: { input_per_1m: 1, output_per_1m: 1 }\n",
+                PRESET_NO_MAX,
+            );
+            let err = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::SemanticValidation { ref instance_path, .. }
+                    if instance_path == "/scenarios/0/steps/0/sse/llm/max_tokens"),
+                "{err:?}"
+            );
         }
 
         #[test]

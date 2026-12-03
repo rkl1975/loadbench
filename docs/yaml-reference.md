@@ -338,12 +338,12 @@ Every LLM step (`kind: llm`, or any step with `sse.profile`) records, from the `
 | `llm_e2e` | Request start to the clean end of the response stream |
 | `llm_{input,output,cached}_tokens_per_sec` | Run token totals divided by the LLM activity window (first LLM request start to last LLM response end) |
 | `llm_finish_reason:<reason>` | Normalised `finish_reason` counts (`stop`, `length`, `tool_calls`, `content_filter`, ...; at most 16 distinct labels, the rest fold into `other`) |
-| `llm_tool_call_valid_rate` | Share of assembled tool calls whose arguments validate against the request's `tools` JSON Schemas |
+| `llm_tool_call_valid_rate` | Share of assembled tool calls whose arguments validate against the step's `sse.llm.tools[]` (or request-body `tools`) JSON Schemas |
 | `llm_rate_limited` | HTTP `429` responses |
 
 Token counts use server `usage` where reported, else the deterministic `ceil(chars / 4)` estimate (output: emitted content + reasoning + tool-call text; input: the request body; `429`s and pre-header failures count `0`). Latency histograms are recorded only for `2xx` responses in phases that record metrics (not warmup); counters, token totals, `finish_reason`s and tool-call validity count every call.
 
-**Tool-call validation:** the `tools` array of the step's static `json:` (or JSON `body:`) request body is compiled with JSON Schema in any provider shape — OpenAI Chat `function.parameters`, OpenAI Responses `parameters`, Anthropic `input_schema`, Gemini `functionDeclarations[].parameters` / `parametersJsonSchema`. A call is valid when its arguments are complete (not truncated at 64 KiB), parse as JSON (empty means `{}`), and validate against the named tool's schema. Calls to undeclared tools are invalid. Tools declared without a usable schema (or a schema in a provider dialect the validator rejects, such as Gemini's upper-case `OBJECT`) and requests that declare no tools only require a JSON-object argument.
+**Tool-call validation:** the step's `sse.llm.tools[]` `parameters` schemas (when the `sse.llm` preset declares tools), else the `tools` array of the step's static `json:` (or JSON `body:`) request body, are compiled with JSON Schema in any provider shape — OpenAI Chat `function.parameters`, OpenAI Responses `parameters`, Anthropic `input_schema`, Gemini `functionDeclarations[].parameters` / `parametersJsonSchema`. A call is valid when its arguments are complete (not truncated at 64 KiB), parse as JSON (empty means `{}`), and validate against the named tool's schema. Calls to undeclared tools are invalid. Tools declared without a usable schema (or a schema in a provider dialect the validator rejects, such as Gemini's upper-case `OBJECT`) and requests that declare no tools only require a JSON-object argument.
 
 All of these appear in `RunReport.summary.metrics` (see §7 and [`loadbench compare`](./cli-reference.md)), and `loadbench run` prints a one-line `llm:` summary. LLM steps add three per-step series to the label cardinality estimate: `<step>:llm_ttft`, `<step>:llm_itl`, `<step>:llm_tpot` (6 series per step instead of SSE's 3).
 
@@ -481,7 +481,7 @@ All five accept `${ENV}` placeholders (coerced to integers).
 | `agent_turns` | `turns` | Distribution (`min`/`mean`/`p50`/`p90`/`p95`/`p99`/`max`, exact) of LLM requests per finished agent task; `samples` = finished tasks. |
 | `agent_task_success_rate` | `ratio` | Tasks that ended with `finish_reason: stop` divided by finished tasks (the value is repeated in every stat field); `samples` = finished tasks. |
 
-The full aggregate (tasks by outcome, `turns_total`, tool calls executed / failed / dropped, truncations, context trims) is also available programmatically as `RunSummary.agentic`.
+The full aggregate (tasks by outcome, `turns_total`, tool calls executed / failed / dropped, truncations, context trims) is also available programmatically as `RunSummary.agentic`. Every turn also lands in the `llm_*` telemetry (run summary and the per-step `<step>:llm_ttft` / `llm_itl` / `llm_tpot` series), so `llm_requests` counts turns, not tasks. Both the `llm_*` and the `agent_*` entries appear in CLI `--output-json` reports and in MCP `diff_baseline` reports; MCP `get_results` returns the underlying `RunSummary` (`llm`, `agentic`, `llm_cost`).
 
 ```yaml
       - name: "task"
@@ -524,7 +524,7 @@ safety:
   max_estimated_cost_usd: 5.0  # USD; must be > 0 (NaN/Inf/<= 0 rejected at parse time)
 ```
 
-- **Model resolution:** the request body's `model` field, else a Gemini-style `models/<name>:` path segment. Templated values (`{{...}}` / `${...}`) count as unknown and match only `"*"`.
+- **Model resolution:** the request body's `model` field (for `sse.llm` presets: `sse.llm.model`, and the literal `max_tokens` is `sse.llm.max_tokens`), else a Gemini-style `models/<name>:` path segment. Templated values (`{{...}}` / `${...}`) count as unknown and match only `"*"`.
 - **The built-in pricing table is empty.** A **non-loopback** LLM target whose model has no YAML `pricing` entry (or operator-policy `pricing` entry) fails pre-flight with exit `3` — unknown models fail closed. Loopback targets (`localhost`, `127.0.0.0/8`, `::1`; local Ollama / vLLM) cost `$0` unless you price them.
 - **Operator floors:** under an operator policy (`--policy`) or the MCP sandbox, spec `pricing` is raised field-wise to the operator's `pricing` rates — YAML can never under-price tokens against an operator cap.
 - **Cap intersection:** the effective cap is `min(operator policy, --max-cost-usd, safety.max_estimated_cost_usd)`; YAML can only lower it.
@@ -554,6 +554,8 @@ The JSON report records the estimate under `summary.llm_cost`:
   "budget_exhausted": true
 }
 ```
+
+**`agentic_loop` steps** reserve, reconcile and settle **every turn** separately (each turn's `prompt_est` covers the whole conversation resent on that turn). A turn refused by the ledger ends the agent task as `budget_refused`: it is not counted as a finished or failed task, nor as a failed request, and the run stops gracefully with exit `2`.
 
 `run --repeat N` and `find-limit` share one ledger across every repeat / probe, so the cap is cumulative. Costs are **estimates** from your configured prices and the server-reported (or estimated) token counts, not provider invoices.
 

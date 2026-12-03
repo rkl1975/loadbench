@@ -43,13 +43,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy (all-features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
 
       - name: Run tests (all-features, nextest)
-        run: cargo nextest run --workspace --all-features --no-fail-fast
+        run: cargo nextest run --workspace --exclude loadbench-operator --all-features --no-fail-fast
 
       - name: Run doctests (all-features)
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --exclude loadbench-operator --doc --all-features
 
   rust-slim:
     name: Rust (no-default-features)
@@ -69,13 +69,13 @@ jobs:
       - uses: taiki-e/install-action@nextest
 
       - name: Run clippy (no-default-features)
-        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
 
       - name: Run tests (no-default-features, nextest)
-        run: cargo nextest run --workspace --no-default-features --no-fail-fast
+        run: cargo nextest run --workspace --exclude loadbench-operator --no-default-features --no-fail-fast
 
       - name: Run doctests (no-default-features)
-        run: cargo test --workspace --doc --no-default-features
+        run: cargo test --workspace --exclude loadbench-operator --doc --no-default-features
 
   feature-clippy:
     name: Rust (feature-clippy)
@@ -94,11 +94,37 @@ jobs:
 
       - name: Check individual feature gates (clippy)
         run: |
-          for feat in protocols http3 telemetry scripting mcp cluster llm; do
+          for feat in protocols http3 telemetry scripting mcp cluster llm dashboard tui; do
             echo "::group::clippy --features ${feat}"
-            cargo clippy --workspace --all-targets --features "${feat}" -- -D warnings
+            cargo clippy --workspace --exclude loadbench-operator --all-targets --features "${feat}" -- -D warnings
             echo "::endgroup::"
           done
+
+  operator:
+    name: Rust (operator, Linux-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: operator
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Run clippy (operator)
+        run: cargo clippy -p loadbench-operator --all-targets -- -D warnings
+
+      - name: Run tests (operator, nextest)
+        run: cargo nextest run -p loadbench-operator --no-fail-fast
+
+      - name: Run doctests (operator)
+        run: cargo test -p loadbench-operator --doc
 
   security:
     name: Security (gitleaks, deny)

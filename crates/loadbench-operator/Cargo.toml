@@ -21,6 +21,7 @@ k8s-openapi.workspace = true
 kube.workspace = true
 loadbench-cluster = { path = "../loadbench-cluster" }
 loadbench-core = { path = "../loadbench-core" }
+ring.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

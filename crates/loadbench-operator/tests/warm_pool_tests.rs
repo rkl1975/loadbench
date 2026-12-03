@@ -88,6 +88,28 @@ async fn deployment_builder_is_hardened_and_sized() {
     assert_eq!(sc.allow_privilege_escalation, Some(false));
     let args = c.args.as_ref().unwrap();
     assert!(args.contains(&"https://c1-coordinator.ns1.svc:50051".to_string()));
+    // The join token travels only via the env Secret reference, never argv.
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "--token" || a.contains("JOIN_TOKEN"))
+    );
+    let tok = c
+        .env
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.name == "LOADBENCH_JOIN_TOKEN")
+        .expect("token env");
+    let sel = tok
+        .value_from
+        .as_ref()
+        .unwrap()
+        .secret_key_ref
+        .as_ref()
+        .unwrap();
+    assert_eq!(sel.name, "c1-mtls");
+    assert_eq!(sel.key, "join-token");
     assert_eq!(
         pod.volumes.unwrap()[0]
             .secret

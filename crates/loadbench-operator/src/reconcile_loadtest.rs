@@ -33,7 +33,7 @@ use crate::podsec::harden_pod_spec;
 use crate::policy::{effective_policy_for, validate_loadtest};
 use crate::secrets::ensure_mtls_secret;
 use crate::status::{ensure_status_sync, stop_status_sync};
-use crate::warm_pool::{claim_pool, release_pool};
+use crate::warm_pool::{claim_pool, pool_coordinator_service, pool_secret_name, release_pool};
 
 /// Finalizer guarding Job / Secret / status-task cleanup.
 pub const FINALIZER: &str = "loadbench.dev/cleanup";
@@ -48,6 +48,8 @@ pub const POLICY_MOUNT: &str = "/etc/loadbench/policy";
 pub const DEFAULT_SPEC_KEY: &str = "loadbench.yaml";
 /// Default heartbeat interval in seconds.
 pub const DEFAULT_HEARTBEAT_SECONDS: u32 = 5;
+/// Env var carrying the join token (never passed on argv).
+pub const JOIN_TOKEN_ENV: &str = "LOADBENCH_JOIN_TOKEN";
 
 /// Run the `LoadTest` controller until shutdown.
 pub async fn run_controller(ctx: Arc<Context>) {
@@ -94,6 +96,30 @@ fn meta(lt: &LoadTest, ctx: &Context, name: String, role: &str) -> Result<Object
         owner_references: Some(vec![owner_ref(lt)?]),
         ..Default::default()
     })
+}
+
+/// Name of the mTLS Secret this run uses: the pool's when `clusterRef` is set, else per-run.
+fn mtls_secret_name(lt: &LoadTest) -> String {
+    match &lt.spec.cluster_ref {
+        Some(cluster) => pool_secret_name(cluster),
+        None => loadtest_mtls_secret(&lt.name_any()),
+    }
+}
+
+/// Coordinator Service name: the pool's (which pool workers dial) when `clusterRef` is set.
+fn coordinator_service_name(lt: &LoadTest) -> String {
+    match &lt.spec.cluster_ref {
+        Some(cluster) => pool_coordinator_service(cluster),
+        None => loadtest_coordinator_service(&lt.name_any()),
+    }
+}
+
+/// Coordinator Job name (same `{ltc}-coordinator` shape as the Service for pooled runs).
+fn coordinator_job_name(lt: &LoadTest) -> String {
+    match &lt.spec.cluster_ref {
+        Some(cluster) => pool_coordinator_service(cluster),
+        None => loadtest_coordinator_job(&lt.name_any()),
+    }
 }
 
 fn check_spec(lt: &LoadTest) -> Result<()> {
@@ -225,7 +251,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
     let _ = policy;
     check_spec(lt)?;
     let name = lt.name_any();
-    let secret = loadtest_mtls_secret(&name);
+    let secret = mtls_secret_name(lt);
     let spec_ref = &lt.spec.spec_config_map_ref;
     let spec_key = spec_ref.key.as_deref().unwrap_or(DEFAULT_SPEC_KEY);
     let hb = lt
@@ -242,8 +268,6 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
         &format!("{TLS_MOUNT}/{SECRET_KEY_COORDINATOR_CRT}"),
         "--key",
         &format!("{TLS_MOUNT}/{SECRET_KEY_COORDINATOR_KEY}"),
-        "--token",
-        "$(JOIN_TOKEN)",
         "--heartbeat-interval",
         &format!("{hb}s"),
         "--spec",
@@ -264,7 +288,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
         image_pull_policy: Some("IfNotPresent".to_string()),
         args: Some(args),
         env: Some(vec![env_from_secret(
-            "JOIN_TOKEN",
+            JOIN_TOKEN_ENV,
             &secret,
             SECRET_KEY_JOIN_TOKEN,
         )]),
@@ -319,7 +343,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
     job_meta_and_spec(
         lt,
         ctx,
-        loadtest_coordinator_job(&name),
+        coordinator_job_name(lt),
         ROLE_COORDINATOR,
         container,
         volumes,
@@ -349,8 +373,6 @@ pub fn build_worker_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -
         &format!("{TLS_MOUNT}/{SECRET_KEY_WORKER_KEY}"),
         "--ca-pin",
         "$(CA_PIN_SHA256)",
-        "--token",
-        "$(JOIN_TOKEN)",
         "--policy",
         &format!("{POLICY_MOUNT}/{}", crate::policy::POLICY_CONFIGMAP_KEY),
     ]
@@ -370,7 +392,7 @@ pub fn build_worker_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -
         args: Some(args),
         env: Some(vec![
             env_from_secret("CA_PIN_SHA256", &secret, SECRET_KEY_CA_PIN),
-            env_from_secret("JOIN_TOKEN", &secret, SECRET_KEY_JOIN_TOKEN),
+            env_from_secret(JOIN_TOKEN_ENV, &secret, SECRET_KEY_JOIN_TOKEN),
         ]),
         resources: lt.spec.resources.clone(),
         volume_mounts: Some(vec![
@@ -419,12 +441,7 @@ pub fn build_coordinator_service(
         (LABEL_ROLE.to_string(), ROLE_COORDINATOR.to_string()),
     ]);
     Ok(Service {
-        metadata: meta(
-            lt,
-            ctx,
-            loadtest_coordinator_service(&name),
-            ROLE_COORDINATOR,
-        )?,
+        metadata: meta(lt, ctx, coordinator_service_name(lt), ROLE_COORDINATOR)?,
         spec: Some(ServiceSpec {
             type_: Some("ClusterIP".to_string()),
             selector: Some(selector),
@@ -489,10 +506,13 @@ async fn cleanup(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Resu
     let jobs: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
     let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), &ns);
     let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &ns);
-    delete_ignore_missing(&jobs, &loadtest_workers_job(&name)).await?;
-    delete_ignore_missing(&jobs, &loadtest_coordinator_job(&name)).await?;
-    delete_ignore_missing(&svcs, &loadtest_coordinator_service(&name)).await?;
-    delete_ignore_missing(&secrets, &loadtest_mtls_secret(&name)).await?;
+    delete_ignore_missing(&jobs, &coordinator_job_name(lt)).await?;
+    delete_ignore_missing(&svcs, &coordinator_service_name(lt)).await?;
+    if lt.spec.cluster_ref.is_none() {
+        // The pool's Secret belongs to the LoadTestCluster and must survive the run.
+        delete_ignore_missing(&jobs, &loadtest_workers_job(&name)).await?;
+        delete_ignore_missing(&secrets, &loadtest_mtls_secret(&name)).await?;
+    }
     let remaining: Vec<String> = lt
         .finalizers()
         .iter()
@@ -526,15 +546,19 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         return Ok(Action::await_change());
     }
 
-    let owner = owner_ref(lt)?;
-    let svc_name = loadtest_coordinator_service(&name);
-    let sans = vec![
-        svc_name.clone(),
-        format!("{svc_name}.{ns}"),
-        coordinator_dns(&svc_name, &ns),
-        format!("{}.cluster.local", coordinator_dns(&svc_name, &ns)),
-    ];
-    ensure_mtls_secret(&ctx.client, &ns, &loadtest_mtls_secret(&name), owner, &sans).await?;
+    // With `clusterRef` the pool owns the CA / Secret (created by the pool reconciler), so no
+    // per-run Secret is made: the coordinator must present a cert the pool workers trust.
+    if lt.spec.cluster_ref.is_none() {
+        let owner = owner_ref(lt)?;
+        let svc_name = coordinator_service_name(lt);
+        let sans = vec![
+            svc_name.clone(),
+            format!("{svc_name}.{ns}"),
+            coordinator_dns(&svc_name, &ns),
+            format!("{}.cluster.local", coordinator_dns(&svc_name, &ns)),
+        ];
+        ensure_mtls_secret(&ctx.client, &ns, &loadtest_mtls_secret(&name), owner, &sans).await?;
+    }
 
     if let Some(cluster) = &lt.spec.cluster_ref
         && !claim_pool(ctx, &ns, cluster, &name).await?

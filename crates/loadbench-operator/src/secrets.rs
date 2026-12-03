@@ -8,7 +8,7 @@ use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use kube::api::PostParams;
 use kube::{Api, Client};
-use loadbench_cluster::certs::{generate_ca, generate_cluster_pki_in_memory, sha256_hex};
+use loadbench_cluster::certs::generate_cluster_pki_in_memory;
 
 use crate::error::{OperatorError, Result};
 use crate::naming::{
@@ -58,12 +58,18 @@ pub fn build_mtls_secret(
     })
 }
 
-/// 256-bit join token (hex). Derived from the SHA-256 of a freshly generated private key, so the
-/// entropy comes from the CSPRNG behind `rcgen`/`ring` without adding a direct RNG dependency.
+/// 256-bit join token (hex) from the `ring` system CSPRNG.
 fn generate_join_token() -> Result<String> {
-    let (ca, _cert, _key) =
-        generate_ca("loadbench-join-token").map_err(|e| OperatorError::Cert(e.to_string()))?;
-    Ok(sha256_hex(ca.key_pem.as_bytes()))
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| OperatorError::Cert("system RNG failure".to_string()))?;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 /// Create the mTLS Secret if it does not already exist (never rotates a live run's PKI).

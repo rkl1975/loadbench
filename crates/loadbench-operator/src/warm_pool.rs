@@ -203,8 +203,6 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
             format!("{MTLS_MOUNT}/{SECRET_KEY_WORKER_CRT}"),
             "--key".to_string(),
             format!("{MTLS_MOUNT}/{SECRET_KEY_WORKER_KEY}"),
-            "--token".to_string(),
-            "$(LOADBENCH_JOIN_TOKEN)".to_string(),
             "--worker-id".to_string(),
             "$(POD_NAME)".to_string(),
         ]),

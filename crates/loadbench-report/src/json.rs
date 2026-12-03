@@ -314,6 +314,10 @@ pub struct RunSummary {
     pub http_req_duration_ms: LatencyStats,
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricSummary>,
+    /// Estimated LLM spend (exact nano-USD + display USD) and cost-cap state (M6, #120).
+    /// Omitted when the run had no LLM steps and no cost cap, so v1.0 reports round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_cost: Option<loadbench_core::safety::LlmCostSummary>,
 }
 
 /// Latency distribution summary in milliseconds.
@@ -355,8 +359,162 @@ pub struct MetricSummary {
     pub stats: LatencyStats,
 }
 
+impl MetricSummary {
+    /// A single-valued metric (a rate, ratio or count): every stat field (`min` ..= `max`) is
+    /// `value`, so quantile lookups in `compare` / `baseline_diff` resolve to it. `samples` is the
+    /// number of observations the value was derived from.
+    #[must_use]
+    pub fn scalar(unit: &str, samples: u64, value: f64) -> Self {
+        Self {
+            unit: unit.to_string(),
+            stats: LatencyStats {
+                samples,
+                min: value,
+                mean: value,
+                p50: value,
+                p90: value,
+                p95: value,
+                p99: value,
+                max: value,
+            },
+        }
+    }
+}
+
 fn default_ms_unit() -> String {
     "ms".to_string()
+}
+
+/// `llm_*` entries of `RunReport.summary.metrics` built from the run's LLM telemetry (#113):
+/// latency distributions (`llm_ttft`, `llm_itl`, `llm_tpot`, `llm_e2e`, unit `ms`, only when they
+/// have samples), token rates and totals, request / rate-limit / timeout / abort counts,
+/// `llm_tool_call_valid_rate` (when tool calls were made) and `llm_finish_reason:<reason>` counts.
+/// Scalar entries repeat the value in every stat field.
+#[must_use]
+pub fn llm_report_metrics(
+    llm: &loadbench_core::metrics::LlmTelemetrySummary,
+) -> std::collections::BTreeMap<String, MetricSummary> {
+    let mut out = std::collections::BTreeMap::new();
+    for (name, s) in [
+        ("llm_ttft", &llm.ttft),
+        ("llm_itl", &llm.itl),
+        ("llm_tpot", &llm.tpot),
+        ("llm_e2e", &llm.e2e),
+    ] {
+        if s.samples == 0 {
+            continue;
+        }
+        out.insert(
+            name.to_string(),
+            MetricSummary {
+                unit: "ms".to_string(),
+                stats: LatencyStats {
+                    samples: s.samples,
+                    min: s.min_ms,
+                    mean: s.mean_ms,
+                    p50: s.p50_ms,
+                    p90: s.p90_ms,
+                    p95: s.p95_ms,
+                    p99: s.p99_ms,
+                    max: s.max_ms,
+                },
+            },
+        );
+    }
+    let calls = llm.calls;
+    for (name, unit, value) in [
+        ("llm_tokens_per_sec", "tok/s", llm.output_tokens_per_sec),
+        (
+            "llm_output_tokens_per_sec",
+            "tok/s",
+            llm.output_tokens_per_sec,
+        ),
+        (
+            "llm_input_tokens_per_sec",
+            "tok/s",
+            llm.input_tokens_per_sec,
+        ),
+        (
+            "llm_cached_tokens_per_sec",
+            "tok/s",
+            llm.cached_tokens_per_sec,
+        ),
+        ("llm_input_tokens", "tokens", llm.input_tokens as f64),
+        ("llm_output_tokens", "tokens", llm.output_tokens as f64),
+        ("llm_cached_tokens", "tokens", llm.cached_tokens as f64),
+        (
+            "llm_reasoning_tokens",
+            "tokens",
+            llm.reasoning_tokens as f64,
+        ),
+        ("llm_requests", "count", calls as f64),
+        ("llm_rate_limited", "count", llm.rate_limited as f64),
+        ("llm_timed_out", "count", llm.timed_out as f64),
+        ("llm_aborted", "count", llm.aborted as f64),
+    ] {
+        out.insert(name.to_string(), MetricSummary::scalar(unit, calls, value));
+    }
+    if let Some(rate) = llm.tool_call_valid_rate() {
+        out.insert(
+            "llm_tool_call_valid_rate".to_string(),
+            MetricSummary::scalar("ratio", llm.tool_calls_total, rate),
+        );
+    }
+    for (reason, count) in &llm.finish_reasons {
+        out.insert(
+            format!("llm_finish_reason:{reason}"),
+            MetricSummary::scalar("count", calls, *count as f64),
+        );
+    }
+    out
+}
+
+/// `summary.metrics` entries for a run's `agentic_loop` aggregate (M6 #118):
+///
+/// - `agent_turns` (unit `turns`): distribution of LLM requests per finished agent task;
+///   `samples` = finished tasks.
+/// - `agent_task_success_rate` (unit `ratio`): tasks that ended with `finish_reason == "stop"`
+///   divided by finished tasks, repeated in every stat field; `samples` = finished tasks.
+#[must_use]
+pub fn agentic_report_metrics(
+    agentic: &loadbench_core::metrics::AgenticSummary,
+) -> Vec<(String, MetricSummary)> {
+    let t = &agentic.turns_per_task;
+    let rate = agentic.task_success_rate();
+    vec![
+        (
+            loadbench_core::metrics::AGENT_TURNS_METRIC.to_string(),
+            MetricSummary {
+                unit: "turns".to_string(),
+                stats: LatencyStats {
+                    samples: t.samples,
+                    min: t.min,
+                    mean: t.mean,
+                    p50: t.p50,
+                    p90: t.p90,
+                    p95: t.p95,
+                    p99: t.p99,
+                    max: t.max,
+                },
+            },
+        ),
+        (
+            loadbench_core::metrics::AGENT_TASK_SUCCESS_RATE_METRIC.to_string(),
+            MetricSummary {
+                unit: "ratio".to_string(),
+                stats: LatencyStats {
+                    samples: agentic.tasks_finished,
+                    min: rate,
+                    mean: rate,
+                    p50: rate,
+                    p90: rate,
+                    p95: rate,
+                    p99: rate,
+                    max: rate,
+                },
+            },
+        ),
+    ]
 }
 
 /// Result of evaluating a spec threshold during a run.
@@ -503,6 +661,49 @@ impl RepeatRunSample {
 mod tests {
     use super::*;
 
+    #[test]
+    fn agentic_metrics_are_named_and_scalar_rate_is_repeated() {
+        let agentic = loadbench_core::metrics::AgenticSummary {
+            tasks_started: 5,
+            tasks_finished: 4,
+            tasks_succeeded: 3,
+            turns_per_task: loadbench_core::metrics::AgentTurnStats::from_histogram(&[
+                0, 1, 2, 0, 1,
+            ]),
+            ..Default::default()
+        };
+        let metrics: BTreeMap<String, MetricSummary> =
+            agentic_report_metrics(&agentic).into_iter().collect();
+        let turns = &metrics["agent_turns"];
+        assert_eq!(turns.unit, "turns");
+        assert_eq!(turns.stats.samples, 4);
+        assert_eq!(turns.stats.min, 1.0);
+        assert_eq!(turns.stats.p50, 2.0);
+        assert_eq!(turns.stats.max, 4.0);
+        let rate = &metrics["agent_task_success_rate"];
+        assert_eq!(rate.unit, "ratio");
+        assert_eq!(rate.stats.samples, 4);
+        for v in [
+            rate.stats.min,
+            rate.stats.mean,
+            rate.stats.p50,
+            rate.stats.p95,
+            rate.stats.max,
+        ] {
+            assert!((v - 0.75).abs() < 1e-12);
+        }
+        // Survives a JSON round trip as ordinary summary.metrics entries.
+        let mut report = sample_report();
+        report.summary.metrics.extend(metrics);
+        let back: RunReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(
+            back.summary.metrics["agent_task_success_rate"].unit,
+            "ratio"
+        );
+        assert_eq!(back.summary.metrics["agent_turns"].stats.p50, 2.0);
+    }
+
     fn sample_report() -> RunReport {
         RunReport {
             schema_version: SCHEMA_VERSION.to_string(),
@@ -536,6 +737,7 @@ mod tests {
                     max: 120.0,
                 },
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![ThresholdOutcome {
                 expression: "http_req_duration{p95} < 100ms".to_string(),
@@ -575,6 +777,25 @@ mod tests {
         let bad_version = json.replace("\"1.0\"", "\"2.0\"");
         let err = RunReport::from_json_str(&bad_version).unwrap_err();
         assert!(matches!(err, ReportError::UnsupportedSchemaVersion(v) if v == "2.0"));
+    }
+
+    #[test]
+    fn json_report_scrubs_llm_provider_credential_headers() {
+        let redactor = Redactor::new();
+        let mut report = sample_report();
+        report.errors[0].message = "provider rejected request\nx-api-key: test-key-not-real-a\nanthropic-api-key: test-key-not-real-b\nx-goog-api-key: test-key-not-real-g\nOpenAI-Organization: org-test-not-real\nContent-Type: application/json".to_string();
+        report.thresholds[0].message = Some("openai-organization: org-test-not-real".to_string());
+
+        let json = report.to_json_string(&redactor).unwrap();
+        for secret in [
+            "test-key-not-real-a",
+            "test-key-not-real-b",
+            "test-key-not-real-g",
+            "org-test-not-real",
+        ] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+        assert!(json.contains("Content-Type: application/json"), "{json}");
     }
 
     #[test]

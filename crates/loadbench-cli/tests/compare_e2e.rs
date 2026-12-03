@@ -141,6 +141,7 @@ fn synthetic_report(id: &str, ts: &str, p95s: &[f64]) -> RunReport {
             retries_total: 0,
             http_req_duration_ms: lat(p95s[0]),
             metrics: BTreeMap::new(),
+            ..Default::default()
         },
         thresholds: vec![],
         errors: vec![],

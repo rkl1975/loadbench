@@ -102,6 +102,11 @@ pub struct CoordinatorArgs {
     /// Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
     #[arg(long, value_name = "PATH")]
     pub tls_ca: Option<PathBuf>,
+    /// Cluster-wide LLM spend cap in USD, enforced as exact nano-USD. Each of the `W` workers
+    /// gets `floor(cap / W)`; the coordinator stops the run (exit 2) on a global breach. Can only
+    /// lower `--policy` / spec `max_estimated_cost_usd` caps
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
 }
 
 /// Arguments for `loadbench worker`.
@@ -570,6 +575,8 @@ async fn execute_coordinator_with_spec(
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // #181: the global cap is sharded `floor(cap / W)` across workers at dispatch.
+        max_estimated_cost_usd: args.max_cost_nano_usd,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -578,6 +585,27 @@ async fn execute_coordinator_with_spec(
         OperatorPolicy::from_cli(&cli_overrides)
     };
     let effective = op_policy.intersect(&spec.safety);
+    if let Err(err) = config::check_policy_features(&effective) {
+        match err {
+            ConfigError::UnsupportedFeature {
+                feature,
+                capability,
+                path,
+            } => print_unsupported_feature_error(feature, capability, &path),
+            other => eprintln!("error: {other}"),
+        }
+        return ExitCode::from(3);
+    }
+    // LLM cost pre-flight on the coordinator (exit 3), forwarding operator management and
+    // operator pricing floors to every worker (#120 AC3 / #181, review round 1).
+    let (llm_operator_managed, llm_operator_pricing) =
+        match loadbench_cluster::data_sync::coordinator_llm_preflight(&spec, &effective) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        };
     let ssrf_policy = build_ssrf_policy_from_effective(&effective);
 
     let timeouts = match (
@@ -744,7 +772,10 @@ async fn execute_coordinator_with_spec(
         return ExitCode::from(130);
     }
 
-    if let Err(err) = state.check_and_bind_feature_parity(&spec).await {
+    if let Err(err) = state
+        .check_and_bind_feature_parity_with_policy(&spec, &effective)
+        .await
+    {
         eprintln!("error: {err}");
         let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
         #[cfg(feature = "telemetry")]
@@ -840,7 +871,10 @@ async fn execute_coordinator_with_spec(
         return ExitCode::from(130);
     }
 
-    if let Err(err) = state.check_worker_feature_parity(&spec).await {
+    if let Err(err) = state
+        .check_worker_feature_parity_with_policy(&spec, &effective)
+        .await
+    {
         eprintln!("error: {err}");
         if let Some(auth) = auth_handle {
             auth.stop().await;
@@ -870,7 +904,10 @@ async fn execute_coordinator_with_spec(
             shutdown_coordinator_server(shutdown_tx, server_handle).await;
             return ExitCode::from(130);
         }
-        if let Err(err) = state.check_worker_feature_parity(&spec).await {
+        if let Err(err) = state
+            .check_worker_feature_parity_with_policy(&spec, &effective)
+            .await
+        {
             eprintln!("error: {err}");
             if let Some(auth) = auth_handle {
                 auth.stop().await;
@@ -891,8 +928,8 @@ async fn execute_coordinator_with_spec(
     let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
         derive_cluster_workload(&spec, &effective, args.connections);
 
-    let _ = state
-        .broadcast_start_run_scheduled(StartRunCommand {
+    if let Err(err) = state
+        .try_broadcast_start_run_scheduled(StartRunCommand {
             run_id: run_id.clone(),
             target_url: spec.target.clone(),
             rate_per_sec,
@@ -905,8 +942,28 @@ async fn execute_coordinator_with_spec(
             spec_yaml,
             proto_bundle: proto_bundle_proto,
             connections,
+            // Global nano-USD LLM budget; `try_broadcast_start_run_scheduled` shards it per worker.
+            max_estimated_cost_nano_usd: effective.max_estimated_cost_usd,
+            llm_operator_managed,
+            llm_operator_pricing,
         })
-        .await;
+        .await
+    {
+        eprintln!("error: {err}");
+        if let Some(auth) = auth_handle {
+            auth.stop().await;
+        }
+        let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
+        state
+            .wait_for_control_drain(Duration::from_millis(250))
+            .await;
+        #[cfg(feature = "telemetry")]
+        if let Some(h) = telemetry_handle {
+            h.finish(&state, timeouts.graceful_stop).await;
+        }
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
+        return exit_code_for_cluster_error(&err);
+    }
 
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(total_duration_ms)
@@ -971,6 +1028,15 @@ async fn execute_coordinator_with_spec(
         h.finish(&state, timeouts.graceful_stop).await;
     }
 
+    if state.llm_budget_exhausted() {
+        eprintln!(
+            "error: LLM cost circuit breaker tripped: cluster-wide estimated spend {} nano-USD (cap {} nano-USD)",
+            state.total_llm_cost_nano_usd(),
+            state
+                .llm_cost_cap_nano_usd()
+                .map_or_else(|| "none".to_string(), |c| c.to_string())
+        );
+    }
     let aborted_by_breaker = !ctrl_c_aborted && state.is_stopped();
     if !state.is_stopped() {
         let _ = state.broadcast_stop(&run_id, "run completed").await;
@@ -1020,6 +1086,8 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // Distributed cost-cap sharding (`floor(cap / W)`) lands with #181.
+        max_estimated_cost_usd: None,
     };
 
     let policy_ceiling =
@@ -1122,6 +1190,29 @@ mod tests {
             min_workers: 1,
             connections: None,
             tls_ca: None,
+            max_cost_nano_usd: None,
+        }
+    }
+
+    #[test]
+    fn coordinator_max_cost_usd_parses_to_exact_nano_usd_and_rejects_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: CoordinatorArgs,
+        }
+
+        let cli = Cli::try_parse_from(["coordinator", "--max-cost-usd", "0.5"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(500_000_000));
+        let cli = Cli::try_parse_from(["coordinator"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, None);
+        for bad in ["0", "-2", "NaN", "inf", "abc"] {
+            assert!(
+                Cli::try_parse_from(["coordinator", "--max-cost-usd", bad]).is_err(),
+                "--max-cost-usd {bad} must be rejected"
+            );
         }
     }
 
@@ -1569,6 +1660,9 @@ scenarios:
                     spec_yaml,
                     proto_bundle: None,
                     connections: None,
+                    max_estimated_cost_nano_usd: None,
+                    llm_operator_managed: false,
+                    llm_operator_pricing: Vec::new(),
                 })
                 .await;
 

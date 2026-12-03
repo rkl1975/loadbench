@@ -1188,6 +1188,10 @@ async fn grpc_tls_custom_ca_grpcs_loopback_works() {
             .await;
     });
 
+    // The constant-vus executor hard-cuts in-flight iterations at phase end without counting
+    // them, and the first iteration here pays TCP + TLS + HTTP/2 setup on a debug build. A
+    // 100ms phase let that first iteration be cut off under host CPU contention, leaving
+    // `http_reqs_total == 0`; 1s keeps the assertions unchanged while removing the race.
     let yaml = format!(
         r#"
 version: "1"
@@ -1199,7 +1203,7 @@ phases:
   - name: "tls"
     executor: "constant-vus"
     vus: 1
-    duration: "100ms"
+    duration: "1s"
 scenarios:
   - name: "s_tls"
     steps:

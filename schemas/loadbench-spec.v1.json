@@ -25,7 +25,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed", "replay"]
+      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed", "replay", "llm"]
     },
     "target": {
       "$ref": "#/$defs/stringOrEnv"
@@ -59,6 +59,29 @@
             "window": { "$ref": "#/$defs/durationOrEnv" },
             "min_samples": { "$ref": "#/$defs/intOrEnv" }
           }
+        },
+        "max_estimated_cost_usd": {
+          "description": "LLM spend cap in USD (stored as exact nano-USD). Must be > 0; intersected via min with the operator policy and --max-cost-usd.",
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        }
+      }
+    },
+    "pricing": {
+      "description": "LLM token pricing by model name ('*' matches any model), in USD per 1M tokens. Required for non-loopback LLM targets (the built-in pricing table is empty).",
+      "type": "object",
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input_per_1m", "output_per_1m"],
+        "properties": {
+          "input_per_1m": { "$ref": "#/$defs/numberOrEnv" },
+          "output_per_1m": { "$ref": "#/$defs/numberOrEnv" },
+          "cached_per_1m": { "$ref": "#/$defs/numberOrEnv" },
+          "reasoning_per_1m": { "$ref": "#/$defs/numberOrEnv" }
         }
       }
     },
@@ -390,7 +413,173 @@
         "max_events": { "$ref": "#/$defs/intOrEnv" },
         "collect_events": { "$ref": "#/$defs/boolOrEnv" },
         "preset": { "type": "string", "enum": ["graphql-sse"] },
-        "graphql": { "$ref": "#/$defs/graphqlRequest" }
+        "graphql": { "$ref": "#/$defs/graphqlRequest" },
+        "profile": {
+          "type": "string",
+          "enum": ["openai_chat", "openai_responses", "anthropic_messages", "gemini_sse", "custom_sse"]
+        },
+        "custom": { "$ref": "#/$defs/llmCustomPaths" },
+        "llm": { "$ref": "#/$defs/llmRequest" },
+        "agentic_loop": { "$ref": "#/$defs/agenticLoop" }
+      }
+    },
+    "agenticLoop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_turns", "max_context_tokens"],
+      "properties": {
+        "max_turns": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 256 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "max_context_tokens": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 10000000 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "max_tool_calls_per_turn": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 64 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "max_tool_argument_bytes": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 65536 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "max_tool_result_bytes": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 65536 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "tool_handlers": {
+          "type": "object",
+          "maxProperties": 128,
+          "propertyNames": { "pattern": "^([A-Za-z0-9_-]{1,64}|\\*)$" },
+          "additionalProperties": { "$ref": "#/$defs/toolHandler" }
+        }
+      }
+    },
+    "toolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "maxProperties": 1,
+      "properties": {
+        "mock": { "$ref": "#/$defs/mockToolHandler" },
+        "http": { "$ref": "#/$defs/httpToolHandler" },
+        "grpc": { "$ref": "#/$defs/grpcToolHandler" },
+        "mcp": { "$ref": "#/$defs/mcpToolHandler" },
+        "stdio": false
+      }
+    },
+    "mockToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "latency": { "type": "string", "minLength": 1 },
+        "result": true,
+        "is_error": { "$ref": "#/$defs/boolOrEnv" },
+        "seed": { "$ref": "#/$defs/intOrEnv" }
+      }
+    },
+    "httpToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        "url": { "type": "string", "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|\\$\\{)" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "json": true,
+        "timeout": { "$ref": "#/$defs/durationOrEnv" }
+      }
+    },
+    "grpcToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "method"],
+      "properties": {
+        "target": { "type": "string", "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|\\$\\{)" },
+        "method": { "type": "string", "minLength": 3 },
+        "metadata": { "type": "object", "additionalProperties": { "type": "string" } },
+        "json": true,
+        "timeout": { "$ref": "#/$defs/durationOrEnv" }
+      }
+    },
+    "mcpToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|\\$\\{)" },
+        "tool": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "json": { "type": "object" },
+        "timeout": { "$ref": "#/$defs/durationOrEnv" }
+      }
+    },
+    "llmRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "system_prompt": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string", "minLength": 1 },
+        "prompt_dataset": { "type": "string", "minLength": 1 },
+        "prompt_column": { "type": "string", "minLength": 1 },
+        "max_tokens": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "temperature": {
+          "oneOf": [
+            { "type": "number", "minimum": 0, "maximum": 2 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "$ref": "#/$defs/llmTool" }
+        },
+        "extra_body": { "type": "object" }
+      },
+      "not": { "required": ["prompt", "prompt_dataset"] },
+      "anyOf": [
+        { "required": ["prompt"] },
+        { "required": ["prompt_dataset"] }
+      ]
+    },
+    "llmTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "description": { "type": "string" },
+        "parameters": { "type": "object" }
+      }
+    },
+    "llmCustomPaths": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "content": { "type": "string", "minLength": 1 },
+        "reasoning": { "type": "string", "minLength": 1 },
+        "finish_reason": { "type": "string", "minLength": 1 },
+        "prompt_tokens": { "type": "string", "minLength": 1 },
+        "completion_tokens": { "type": "string", "minLength": 1 },
+        "cached_tokens": { "type": "string", "minLength": 1 },
+        "reasoning_tokens": { "type": "string", "minLength": 1 }
       }
     },
     "step": {

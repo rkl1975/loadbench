@@ -132,6 +132,7 @@ fn loopback_connector(server_port: u16, cert_pem: String) -> Arc<ProtocolConnect
         },
         abort_on: None,
         max_duration: None,
+        ..Default::default()
     };
     let tls_opts = TlsOptions {
         custom_ca_pem: Some(cert_pem.into_bytes()),
@@ -260,6 +261,7 @@ async fn h3_integration_enforces_ssrf_and_policy_checks() {
         cidrs: CidrPermissions::default(),
         abort_on: None,
         max_duration: None,
+        ..Default::default()
     };
     let default_conn = Arc::new(
         ProtocolConnector::new(
@@ -316,6 +318,7 @@ async fn h3_integration_enforces_ssrf_and_policy_checks() {
         },
         abort_on: None,
         max_duration: None,
+        ..Default::default()
     };
     let port_conn = Arc::new(
         ProtocolConnector::new(
@@ -393,6 +396,7 @@ async fn h3_integration_request_timeout_closes_connection_and_releases_permit() 
         },
         abort_on: None,
         max_duration: None,
+        ..Default::default()
     };
     let timeouts = TransportTimeouts {
         connect: Duration::from_secs(2),
@@ -558,6 +562,7 @@ async fn h3_client_pools_lazy_v4_and_v6_endpoints_across_requests() {
             },
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let v6_tls = TlsOptions {
             custom_ca_pem: Some(v6_cert_pem.into_bytes()),
@@ -604,6 +609,7 @@ async fn h3_client_canonicalizes_v4_mapped_ipv6_and_enforces_pre_bind_ssrf() {
         cidrs: CidrPermissions::default(),
         abort_on: None,
         max_duration: None,
+        ..Default::default()
     };
     let default_conn = Arc::new(
         ProtocolConnector::new(
@@ -671,6 +677,7 @@ async fn h3_client_canonicalizes_v4_mapped_ipv6_and_enforces_pre_bind_ssrf() {
         },
         abort_on: None,
         max_duration: None,
+        ..Default::default()
     };
     let tls_opts = TlsOptions {
         custom_ca_pem: Some(cert_pem.into_bytes()),

@@ -229,6 +229,9 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -497,6 +500,9 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 3);
@@ -663,6 +669,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         },
         // Duplicate (worker-1, 1) packet
         MetricsDeltaMsg {
@@ -683,6 +691,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         },
         // Second worker with high failure count -> trips global abort_on (15/25 = 0.60 > 0.20)
         MetricsDeltaMsg {
@@ -703,6 +713,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         },
     ];
 
@@ -1427,6 +1439,9 @@ scenarios:
             spec_yaml,
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -1762,6 +1777,9 @@ scenarios:
                 spec_yaml: spec_yaml.clone(),
                 proto_bundle: Some(pb_inline),
                 connections: Some(2),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -1893,6 +1911,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(pb_streamed),
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2049,6 +2070,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(2),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2401,6 +2425,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2563,6 +2590,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2663,6 +2693,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: None,
                 connections,
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2906,6 +2939,9 @@ scenarios:
                         .unwrap(),
                     proto_bundle: Some(bundle.to_proto_bundle()),
                     connections: Some(0),
+                    max_estimated_cost_nano_usd: None,
+                    llm_operator_managed: false,
+                    llm_operator_pricing: Vec::new(),
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -2977,6 +3013,9 @@ scenarios:
                         .unwrap(),
                     proto_bundle: None,
                     connections: Some(0),
+                    max_estimated_cost_nano_usd: None,
+                    llm_operator_managed: false,
+                    llm_operator_pricing: Vec::new(),
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3123,6 +3162,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(2),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -3261,6 +3303,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: None,
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -3517,6 +3562,9 @@ scenarios:
                 spec_yaml,
                 proto_bundle: None,
                 connections: None,
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -3771,6 +3819,9 @@ scenarios:
             spec_yaml: serde_json::to_string(&worker_spec).unwrap(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4200,6 +4251,9 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: Some(2),
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 3);
@@ -4388,6 +4442,8 @@ async fn reap_dropped_workers_handles_lease_expiry_closed_stream_and_ignores_fin
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
         .await
@@ -4566,6 +4622,9 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: Some(2),
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -4698,6 +4757,9 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: Some(2),
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4773,6 +4835,8 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c_live
         .stream_metrics(tokio_stream::iter(vec![final_msg]))
@@ -4862,6 +4926,9 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4975,6 +5042,8 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c_live
         .stream_metrics(tokio_stream::iter(vec![final_msg]))
@@ -5075,6 +5144,9 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -5119,6 +5191,8 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
         .await
@@ -5221,4 +5295,228 @@ async fn pre_v05_workers_are_refused_for_specs_using_v05_fields() {
             .await
             .is_err()
     );
+}
+
+// The coordinator itself needs the `llm` feature to accept an LLM spec; a slim coordinator
+// refuses it earlier with `UnsupportedFeature`, before any worker parity check.
+#[cfg(feature = "llm")]
+#[tokio::test]
+async fn workers_without_llm_are_refused_for_llm_specs() {
+    use loadbench_cluster::pb::CompiledFeatures as PbCompiledFeatures;
+    use loadbench_cluster::pb::RegisterWorkerRequest;
+    use loadbench_core::config::{Spec, validate_str};
+
+    loadbench_core::transport::install_rustls_ring_provider();
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-llm-parity",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, _server) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+    // Every feature except `llm`.
+    let reg = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "worker-no-llm".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures {
+                protocols: true,
+                http3: true,
+                telemetry: true,
+                scripting: true,
+                m5_spec: true,
+                llm: false,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+
+    let llm_spec: Spec = serde_json::from_value(
+        validate_str(
+            "version: \"1\"\nkind: llm\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - { name: p, executor: constant-vus, vus: 1, duration: 1s }\nscenarios:\n  - name: s\n    steps:\n      - sse: { path: /v1/chat/completions, json: { model: test-model } }\n",
+        )
+        .unwrap()
+        .value,
+    )
+    .unwrap();
+    let err = coord_state
+        .check_worker_feature_parity(&llm_spec)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClusterError::FeatureParityMismatch { ref worker_id, ref feature, .. }
+                if worker_id == "worker-no-llm" && feature == "llm"
+        ),
+        "{err}"
+    );
+}
+
+#[cfg(feature = "llm")]
+#[tokio::test]
+async fn required_spec_features_and_policy_parity_enforce_llm_for_cost_controls() {
+    use loadbench_cluster::pb::CompiledFeatures as PbCompiledFeatures;
+    use loadbench_cluster::pb::{ControlSubscribeRequest, RegisterWorkerRequest};
+    use loadbench_core::config::{Spec, required_spec_features, validate_str};
+    use loadbench_core::safety::{EffectivePolicy, ModelPricing};
+
+    let parse_spec =
+        |yaml: &str| -> Spec { serde_json::from_value(validate_str(yaml).unwrap().value).unwrap() };
+
+    let plain_spec = parse_spec(
+        "version: \"1\"\nkind: http\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - { name: p, executor: constant-vus, vus: 1, duration: 1s }\nscenarios:\n  - name: s\n    steps:\n      - get: /\n",
+    );
+    let cost_spec = parse_spec(
+        "version: \"1\"\nkind: http\ntarget: \"http://127.0.0.1:8080\"\nsafety:\n  max_estimated_cost_usd: 1.0\nphases:\n  - { name: p, executor: constant-vus, vus: 1, duration: 1s }\nscenarios:\n  - name: s\n    steps:\n      - get: /\n",
+    );
+    let priced_spec = parse_spec(
+        "version: \"1\"\nkind: http\ntarget: \"http://127.0.0.1:8080\"\npricing:\n  test-model: { input_per_1m: 1, output_per_1m: 2 }\nphases:\n  - { name: p, executor: constant-vus, vus: 1, duration: 1s }\nscenarios:\n  - name: s\n    steps:\n      - get: /\n",
+    );
+
+    assert!(required_spec_features(&plain_spec).is_empty());
+    assert!(
+        required_spec_features(&cost_spec)
+            .iter()
+            .any(|(f, _, _)| *f == "llm")
+    );
+    assert!(
+        required_spec_features(&priced_spec)
+            .iter()
+            .any(|(f, _, _)| *f == "llm")
+    );
+
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-policy-parity",
+        Duration::from_millis(100),
+        None,
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, server) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+    let reg = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "worker-no-llm".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(PbCompiledFeatures {
+                protocols: true,
+                http3: true,
+                telemetry: true,
+                scripting: true,
+                m5_spec: true,
+                llm: false,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+
+    for spec in [&cost_spec, &priced_spec] {
+        let err = coord_state
+            .check_worker_feature_parity(spec)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClusterError::FeatureParityMismatch { ref worker_id, ref feature, .. }
+                    if worker_id == "worker-no-llm" && feature == "llm"
+            ),
+            "{err}"
+        );
+    }
+
+    coord_state
+        .check_worker_feature_parity(&plain_spec)
+        .await
+        .unwrap();
+
+    let cap_policy = EffectivePolicy {
+        max_estimated_cost_usd: Some(1_000),
+        ..Default::default()
+    };
+    let err = coord_state
+        .check_worker_feature_parity_with_policy(&plain_spec, &cap_policy)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClusterError::FeatureParityMismatch { ref worker_id, ref feature, .. }
+            if worker_id == "worker-no-llm" && feature == "llm"
+    ));
+
+    let mut pricing_policy = EffectivePolicy::default();
+    pricing_policy.pricing.insert(
+        "test-model".to_string(),
+        ModelPricing {
+            input_per_1m: 1_000,
+            output_per_1m: 2_000,
+            cached_per_1m: None,
+            reasoning_per_1m: None,
+        },
+    );
+    let err = coord_state
+        .check_and_bind_feature_parity_with_policy(&plain_spec, &pricing_policy)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClusterError::FeatureParityMismatch { ref worker_id, ref feature, .. }
+            if worker_id == "worker-no-llm" && feature == "llm"
+    ));
+
+    // ControlStream rejects unregistered workers even before any non-empty feature binding.
+    let err_unreg = client
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "never-registered".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_unreg.code(), tonic::Code::FailedPrecondition);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
 }

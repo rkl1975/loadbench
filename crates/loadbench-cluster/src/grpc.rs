@@ -43,7 +43,7 @@ use crate::data_sync::verify_inline_proto_bundle;
 use crate::data_sync::{
     DEFAULT_MAX_BUNDLE_BYTES, DataSyncError, FeederBundle, FeederBundleAssembler,
     ProtoBundleAssembler, ProtoBundleData, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
-    assign_global_vu_offsets,
+    assign_global_vu_offsets, shard_cost_cap_nano,
 };
 use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
 use crate::pb::cluster_service_client::ClusterServiceClient;
@@ -108,6 +108,12 @@ pub struct CoordinatorState {
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
     telemetry_export_errors_total: AtomicU64,
+    /// Global LLM cost cap (nano-USD) from the dispatched `StartRunCommand` template (#181).
+    llm_cost_cap_nano_usd: std::sync::Mutex<Option<u64>>,
+    /// Deduplicated cumulative settled LLM spend reported by every worker (nano-USD).
+    total_llm_cost_nano_usd: AtomicU64,
+    /// Set once the global LLM budget was breached or a worker exhausted its shard.
+    llm_budget_exhausted: AtomicBool,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -165,6 +171,9 @@ impl CoordinatorState {
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
             telemetry_export_errors_total: AtomicU64::new(0),
+            llm_cost_cap_nano_usd: std::sync::Mutex::new(None),
+            total_llm_cost_nano_usd: AtomicU64::new(0),
+            llm_budget_exhausted: AtomicBool::new(false),
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
         }
@@ -195,6 +204,57 @@ impl CoordinatorState {
     #[must_use]
     pub fn total_http_failed(&self) -> u64 {
         self.total_http_failed.load(Ordering::Relaxed)
+    }
+
+    /// Global LLM cost cap (nano-USD) of the dispatched run, if any (#181).
+    #[must_use]
+    pub fn llm_cost_cap_nano_usd(&self) -> Option<u64> {
+        self.llm_cost_cap_nano_usd
+            .lock()
+            .map_or(None, |guard| *guard)
+    }
+
+    /// Deduplicated cumulative settled LLM spend across all workers (nano-USD).
+    #[must_use]
+    pub fn total_llm_cost_nano_usd(&self) -> u64 {
+        self.total_llm_cost_nano_usd.load(Ordering::SeqCst)
+    }
+
+    /// `true` once the global LLM cost budget was breached (or a worker exhausted its
+    /// `floor(cap / W)` shard) and the coordinator broadcast a `StopCommand`.
+    #[must_use]
+    pub fn llm_budget_exhausted(&self) -> bool {
+        self.llm_budget_exhausted.load(Ordering::SeqCst)
+    }
+
+    /// Account one merged worker telemetry bucket's settled LLM spend (#181).
+    ///
+    /// Returns the stop reason when the global cumulative spend reached the cap (the same
+    /// `spent >= cap` rule a local `CostLedger` trips on) or the worker reported that its sharded
+    /// ledger is exhausted; the caller broadcasts the existing `StopCommand`. Only the first trip
+    /// returns `Some`, so the stop is broadcast once.
+    pub fn record_worker_llm_cost(
+        &self,
+        worker_id: &str,
+        delta_nano_usd: u64,
+        worker_budget_exhausted: bool,
+    ) -> Option<String> {
+        let total = self
+            .total_llm_cost_nano_usd
+            .fetch_add(delta_nano_usd, Ordering::SeqCst)
+            .saturating_add(delta_nano_usd);
+        let cap = self.llm_cost_cap_nano_usd();
+        let reason = match cap {
+            Some(cap) if total >= cap => Some(format!(
+                "LLM cost cap reached: cluster-wide estimated spend {total} nano-USD >= max_estimated_cost_usd {cap} nano-USD"
+            )),
+            _ if worker_budget_exhausted => Some(format!(
+                "LLM cost cap reached: worker '{worker_id}' exhausted its floor(cap / W) nano-USD budget shard \
+                 (cluster-wide estimated spend {total} nano-USD)"
+            )),
+            _ => None,
+        }?;
+        (!self.llm_budget_exhausted.swap(true, Ordering::SeqCst)).then_some(reason)
     }
 
     /// Whether the coordinator has stopped/aborted the run.
@@ -279,10 +339,23 @@ impl CoordinatorState {
 
     /// Verify both coordinator compiled features (`check_spec_features`) and every registered
     /// worker's compiled features against all optional capabilities required by `spec`
-    /// (`protocols`, `http3`, `telemetry`, `scripting`).
+    /// (`protocols`, `http3`, `telemetry`, `scripting`, `llm`, `m5-spec`).
     pub async fn check_worker_feature_parity(&self, spec: &Spec) -> Result<(), ClusterError> {
+        self.check_worker_feature_parity_with_policy(spec, &EffectivePolicy::default())
+            .await
+    }
+
+    /// Verify coordinator and every registered worker's compiled features against all optional
+    /// capabilities required by `spec` and `effective` policy (including LLM cost caps and
+    /// pricing floors).
+    pub async fn check_worker_feature_parity_with_policy(
+        &self,
+        spec: &Spec,
+        effective: &EffectivePolicy,
+    ) -> Result<(), ClusterError> {
         loadbench_core::config::check_spec_features(spec)?;
-        let required = loadbench_core::config::required_spec_features(spec);
+        loadbench_core::config::check_policy_features(effective)?;
+        let required = loadbench_core::config::required_run_features(spec, effective);
         if required.is_empty() {
             return Ok(());
         }
@@ -314,8 +387,21 @@ impl CoordinatorState {
     /// so subsequent late-joining workers missing required features are rejected at `register_worker`
     /// and `control_stream` (closing the pre-flight -> `broadcast_start_run_scheduled` TOCTOU window).
     pub async fn check_and_bind_feature_parity(&self, spec: &Spec) -> Result<(), ClusterError> {
+        self.check_and_bind_feature_parity_with_policy(spec, &EffectivePolicy::default())
+            .await
+    }
+
+    /// Atomically verify worker feature parity against `spec` and `effective` policy and bind
+    /// `required_run_features` so subsequent late-joining workers missing required features are
+    /// rejected at `register_worker` and `control_stream`.
+    pub async fn check_and_bind_feature_parity_with_policy(
+        &self,
+        spec: &Spec,
+        effective: &EffectivePolicy,
+    ) -> Result<(), ClusterError> {
         loadbench_core::config::check_spec_features(spec)?;
-        let required = loadbench_core::config::required_spec_features(spec);
+        loadbench_core::config::check_policy_features(effective)?;
+        let required = loadbench_core::config::required_run_features(spec, effective);
 
         let mut bound_guard = self.bound_spec_features.write().await;
         let workers_guard = self.workers.read().await;
@@ -460,15 +546,67 @@ impl CoordinatorState {
         delivered
     }
 
-    async fn prepare_start_run_slices(
+    fn required_features_for_start_cmd(
+        template: &StartRunCommand,
+    ) -> Result<Vec<(&'static str, &'static str, String)>, ClusterError> {
+        let mut required = if template.spec_yaml.trim().is_empty() {
+            Vec::new()
+        } else {
+            let spec: Spec = serde_json::from_str(&template.spec_yaml).map_err(|e| {
+                ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
+                    "invalid serialized worker spec: {e}"
+                )))
+            })?;
+            loadbench_core::config::required_spec_features(&spec)
+        };
+
+        if template.max_estimated_cost_nano_usd.is_some()
+            || template.llm_operator_managed
+            || !template.llm_operator_pricing.is_empty()
+        {
+            let (capability, path) = if template.max_estimated_cost_nano_usd.is_some() {
+                ("llm_cost_cap", "/safety/max_estimated_cost_usd")
+            } else if !template.llm_operator_pricing.is_empty() {
+                ("llm_pricing", "/pricing")
+            } else {
+                ("llm", "/safety/max_estimated_cost_usd")
+            };
+            if !required.iter().any(|(feature, _, _)| *feature == "llm") {
+                required.push(("llm", capability, path.to_string()));
+            }
+        }
+
+        let coordinator_features = CompiledFeatures::current();
+        for (feature, capability, path) in &required {
+            if !coordinator_features.supports(feature) {
+                return Err(ClusterError::Config(
+                    loadbench_core::config::ConfigError::UnsupportedFeature {
+                        feature,
+                        capability,
+                        path: path.clone(),
+                    },
+                ));
+            }
+        }
+
+        Ok(required)
+    }
+
+    async fn prepare_start_run_slices_checked(
         &self,
+        template: &StartRunCommand,
         workload: ClusterWorkload,
         now_ms: u64,
-    ) -> (
-        Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)>,
-        Vec<WorkerSlice>,
-        StartSchedule,
-    ) {
+    ) -> Result<
+        (
+            Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)>,
+            Vec<WorkerSlice>,
+            StartSchedule,
+        ),
+        ClusterError,
+    > {
+        let required = Self::required_features_for_start_cmd(template)?;
+
         let mut workers = self.workers.write().await;
         let mut merger = self.merger.lock().await;
         let mut leasers = self.unique_leasers.lock().await;
@@ -490,6 +628,27 @@ impl CoordinatorState {
             }
         }
 
+        // Validate every participating worker's features before mutating `planner`,
+        // `dispatched_workers`, `run_dispatched`, or `llm_cost_cap_nano_usd`.
+        if !required.is_empty() {
+            let mut active_workers: Vec<(String, CompiledFeatures)> = workers
+                .iter()
+                .map(|(id, w)| (id.clone(), w.features))
+                .collect();
+            active_workers.sort_by(|a, b| a.0.cmp(&b.0));
+            for (worker_id, features) in active_workers {
+                for (feature, capability, _) in &required {
+                    if !features.supports(feature) {
+                        return Err(ClusterError::FeatureParityMismatch {
+                            worker_id,
+                            feature: (*feature).to_string(),
+                            capability: (*capability).to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
         planner.set_workload(workload);
         let slices = planner.compute_slices();
         let schedule = planner.compute_start_schedule(now_ms);
@@ -507,17 +666,18 @@ impl CoordinatorState {
             *dispatched = targets.iter().map(|(_, s)| s.worker_id.clone()).collect();
             self.run_dispatched.store(true, Ordering::SeqCst);
         }
-        (targets, slices, schedule)
+        Ok((targets, slices, schedule))
     }
 
-    /// Broadcast a `StartRunCommand` sharded (`N / W` + remainder) across active workers.
+    /// Validate coordinator and every target worker's capabilities against `cmd`, then shard and
+    /// broadcast a `StartRunCommand` across active workers.
     ///
-    /// If `cmd.start_at_unix_ms == 0`, starts immediately; otherwise preserves the provided
-    /// `start_at_unix_ms`. Use [`Self::broadcast_start_run_scheduled`] to compute
-    /// RTT-compensated `T_lead = max(500ms, max_rtt / 2 + 100ms)`.
-    pub async fn broadcast_start_run(&self, cmd: StartRunCommand) -> u32 {
+    /// Fails closed before mutating `run_dispatched` or `llm_cost_cap_nano_usd` or sending any
+    /// command when the coordinator or any worker lacks required capabilities.
+    pub async fn try_broadcast_start_run(&self, cmd: StartRunCommand) -> Result<u32, ClusterError> {
         let (targets, slices, _) = self
-            .prepare_start_run_slices(
+            .prepare_start_run_slices_checked(
+                &cmd,
                 ClusterWorkload {
                     rate_per_sec: cmd.rate_per_sec,
                     vus: cmd.vus,
@@ -527,20 +687,25 @@ impl CoordinatorState {
                 },
                 unix_ms_now(),
             )
-            .await;
-        self.send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms)
-            .await
+            .await?;
+        Ok(self
+            .send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms)
+            .await)
     }
 
-    /// Shard `rate`, `vus`, `max_in_flight`, `max_rps`, and `connections` across active workers and
+    /// Validate coordinator and every target worker's capabilities against `cmd`, then shard and
     /// schedule a synchronized RTT-compensated start (`T_lead = max(500ms, max_rtt / 2 + 100ms)`).
-    pub async fn broadcast_start_run_scheduled(
+    ///
+    /// Fails closed before mutating `run_dispatched` or `llm_cost_cap_nano_usd` or sending any
+    /// command when the coordinator or any worker lacks required capabilities.
+    pub async fn try_broadcast_start_run_scheduled(
         &self,
         cmd: StartRunCommand,
-    ) -> (u32, StartSchedule) {
+    ) -> Result<(u32, StartSchedule), ClusterError> {
         let now_ms = unix_ms_now();
         let (targets, slices, schedule) = self
-            .prepare_start_run_slices(
+            .prepare_start_run_slices_checked(
+                &cmd,
                 ClusterWorkload {
                     rate_per_sec: cmd.rate_per_sec,
                     vus: cmd.vus,
@@ -550,11 +715,46 @@ impl CoordinatorState {
                 },
                 now_ms,
             )
-            .await;
+            .await?;
         let delivered = self
             .send_sharded_start_targets(&cmd, &targets, &slices, schedule.start_at_unix_ms)
             .await;
-        (delivered, schedule)
+        Ok((delivered, schedule))
+    }
+
+    /// Broadcast a `StartRunCommand` sharded (`N / W` + remainder) across active workers.
+    ///
+    /// Fails closed (returns `0` without dispatching any commands) if the coordinator or any
+    /// worker lacks required capabilities. If `cmd.start_at_unix_ms == 0`, starts immediately;
+    /// otherwise preserves the provided `start_at_unix_ms`. Use
+    /// [`Self::broadcast_start_run_scheduled`] to compute RTT-compensated
+    /// `T_lead = max(500ms, max_rtt / 2 + 100ms)`.
+    pub async fn broadcast_start_run(&self, cmd: StartRunCommand) -> u32 {
+        match self.try_broadcast_start_run(cmd).await {
+            Ok(delivered) => delivered,
+            Err(err) => {
+                eprintln!("error: refusing StartRunCommand broadcast: {err}");
+                0
+            }
+        }
+    }
+
+    /// Shard `rate`, `vus`, `max_in_flight`, `max_rps`, and `connections` across active workers and
+    /// schedule a synchronized RTT-compensated start (`T_lead = max(500ms, max_rtt / 2 + 100ms)`).
+    ///
+    /// Fails closed (returns `(0, StartSchedule::default())` without dispatching any commands) if
+    /// the coordinator or any worker lacks required capabilities.
+    pub async fn broadcast_start_run_scheduled(
+        &self,
+        cmd: StartRunCommand,
+    ) -> (u32, StartSchedule) {
+        match self.try_broadcast_start_run_scheduled(cmd).await {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("error: refusing scheduled StartRunCommand broadcast: {err}");
+                (0, StartSchedule::default())
+            }
+        }
     }
 
     async fn send_sharded_start_targets(
@@ -565,6 +765,13 @@ impl CoordinatorState {
         start_at_unix_ms: u64,
     ) -> u32 {
         let vu_offsets = assign_global_vu_offsets(slices);
+        // #181: shard the global nano-USD LLM budget deterministically as `floor(cap / W)` so the
+        // sum of every worker's local ledger can never exceed the operator's cap.
+        if let Ok(mut guard) = self.llm_cost_cap_nano_usd.lock() {
+            *guard = template.max_estimated_cost_nano_usd;
+        }
+        let worker_cost_cap =
+            shard_cost_cap_nano(template.max_estimated_cost_nano_usd, slices.len());
         let mut delivered = 0u32;
         for (tx, slice) in targets {
             let seq = self.command_seq.fetch_add(1, Ordering::SeqCst);
@@ -584,6 +791,9 @@ impl CoordinatorState {
                     spec_yaml: template.spec_yaml.clone(),
                     proto_bundle: template.proto_bundle.clone(),
                     connections: slice.connections,
+                    max_estimated_cost_nano_usd: worker_cost_cap,
+                    llm_operator_managed: template.llm_operator_managed,
+                    llm_operator_pricing: template.llm_operator_pricing.clone(),
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -898,6 +1108,7 @@ impl ClusterService for CoordinatorService {
                 http3: f.http3,
                 telemetry: f.telemetry,
                 scripting: f.scripting,
+                llm: f.llm,
                 m5_spec: f.m5_spec,
             })
             .unwrap_or_default();
@@ -1010,13 +1221,13 @@ impl ClusterService for CoordinatorService {
         if self.state.run_dispatched.load(Ordering::SeqCst) {
             return Err(Status::failed_precondition("run already started"));
         }
-        if let Some(required) = bound.as_ref().filter(|req| !req.is_empty()) {
-            let Some(entry) = workers.get_mut(&req.worker_id) else {
-                return Err(Status::failed_precondition(format!(
-                    "worker '{}' must register before opening control stream",
-                    req.worker_id
-                )));
-            };
+        let Some(entry) = workers.get_mut(&req.worker_id) else {
+            return Err(Status::failed_precondition(format!(
+                "worker '{}' must register before opening control stream",
+                req.worker_id
+            )));
+        };
+        if let Some(required) = bound.as_ref() {
             for &(feature, capability) in required {
                 if !entry.features.supports(feature) {
                     return Err(Status::failed_precondition(format!(
@@ -1025,21 +1236,9 @@ impl ClusterService for CoordinatorService {
                     )));
                 }
             }
-            entry.control_tx = Some(tx.clone());
-            entry.last_heartbeat_unix_ms = unix_ms_now();
-        } else {
-            let entry = workers
-                .entry(req.worker_id)
-                .or_insert_with(|| RegisteredWorker {
-                    control_tx: None,
-                    last_heartbeat_unix_ms: unix_ms_now(),
-                    active_vus: 0,
-                    sent_requests: 0,
-                    features: CompiledFeatures::default(),
-                });
-            entry.control_tx = Some(tx.clone());
-            entry.last_heartbeat_unix_ms = unix_ms_now();
         }
+        entry.control_tx = Some(tx.clone());
+        entry.last_heartbeat_unix_ms = unix_ms_now();
         planner.register_worker(worker_id);
         drop(planner);
         drop(workers);
@@ -1083,6 +1282,16 @@ impl ClusterService for CoordinatorService {
                 self.state
                     .total_http_failed
                     .fetch_add(msg.http_req_failed, Ordering::Relaxed);
+
+                if (msg.llm_cost_nano_usd > 0 || msg.llm_budget_exhausted)
+                    && let Some(reason) = self.state.record_worker_llm_cost(
+                        &msg.worker_id,
+                        msg.llm_cost_nano_usd,
+                        msg.llm_budget_exhausted,
+                    )
+                {
+                    let _ = self.state.broadcast_stop(&self.state.run_id, &reason).await;
+                }
 
                 let maybe_abort_reason = {
                     let mut planner = self.state.planner.lock().await;
@@ -1725,6 +1934,7 @@ pub async fn run_worker_session_with_options(
             http3: compiled.http3,
             telemetry: compiled.telemetry,
             scripting: compiled.scripting,
+            llm: compiled.llm,
             m5_spec: compiled.m5_spec,
         }),
     });
@@ -2110,6 +2320,35 @@ async fn execute_worker_spec_run(
     session_options: WorkerSessionOptions,
     mut abort_rx: watch::Receiver<bool>,
 ) -> Result<(), ClusterError> {
+    #[cfg(not(feature = "llm"))]
+    if start.max_estimated_cost_nano_usd.is_some()
+        || start.llm_operator_managed
+        || !start.llm_operator_pricing.is_empty()
+    {
+        let _ = (&mut client, &worker_id, &policy_ceiling, &runtime_state);
+        let _ = (
+            clamped_rate,
+            clamped_in_flight,
+            clamped_max_rps,
+            clamped_connections,
+        );
+        let _ = (&session_options, &mut abort_rx);
+        let (capability, path) = if start.max_estimated_cost_nano_usd.is_some() {
+            ("llm_cost_cap", "/safety/max_estimated_cost_usd")
+        } else if !start.llm_operator_pricing.is_empty() {
+            ("llm_pricing", "/pricing")
+        } else {
+            ("llm", "/safety/max_estimated_cost_usd")
+        };
+        return Err(ClusterError::Config(
+            loadbench_core::config::ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability,
+                path: path.to_string(),
+            },
+        ));
+    }
+
     let mut worker_spec: Spec = serde_json::from_str(&start.spec_yaml).map_err(|e| {
         ClusterError::DataSync(crate::data_sync::DataSyncError::InvalidConfig(format!(
             "invalid serialized worker spec: {e}"
@@ -2164,7 +2403,10 @@ async fn execute_worker_spec_run(
     #[cfg(not(feature = "protocols"))]
     let _ = &mut client;
 
-    let effective = policy_ceiling.policy.intersect(&worker_spec.safety);
+    let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
+    // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors, and
+    // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
+    crate::data_sync::apply_worker_llm_policy(&mut effective, &start);
     let ssrf_policy = ssrf_policy_from_effective_policy(&effective);
     let timeouts = TransportTimeouts {
         connect: worker_spec.timeouts.connect_duration()?,
@@ -2915,4 +3157,94 @@ pub async fn fetch_feeder_bundle(
             "feeder bundle stream '{feeder_name}' ended before final chunk"
         )),
     ))
+}
+
+#[cfg(all(test, not(feature = "llm")))]
+mod tests {
+    use super::*;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+
+    #[tokio::test]
+    async fn slim_worker_execute_worker_spec_run_rejects_cost_cap_and_operator_llm_flags() {
+        let plain_yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/"
+"#;
+        let spec = validate_str_with_env(plain_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let spec_json = serde_json::to_string(&spec).unwrap();
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+
+        for (label, cap, managed, pricing) in [
+            ("cost_cap", Some(1_000), false, Vec::new()),
+            ("operator_managed", None, true, Vec::new()),
+            (
+                "operator_pricing",
+                None,
+                false,
+                vec![crate::pb::LlmModelPricing {
+                    model: "test-model".to_string(),
+                    input_per_1m: 1_000,
+                    output_per_1m: 2_000,
+                    cached_per_1m: None,
+                    reasoning_per_1m: None,
+                }],
+            ),
+        ] {
+            let (_tx, rx) = watch::channel(false);
+            let err = execute_worker_spec_run(
+                ClusterServiceClient::new(channel.clone()),
+                "w-slim".to_string(),
+                WorkerPolicyCeiling::default(),
+                Arc::new(WorkerRuntimeState::new("w-slim")),
+                StartRunCommand {
+                    run_id: "r1".to_string(),
+                    target_url: spec.target.clone(),
+                    rate_per_sec: 1,
+                    vus: 1,
+                    max_in_flight: 1,
+                    max_rps: 1,
+                    duration_ms: 1_000,
+                    start_at_unix_ms: 0,
+                    global_vu_offset: 0,
+                    spec_yaml: spec_json.clone(),
+                    proto_bundle: None,
+                    connections: None,
+                    max_estimated_cost_nano_usd: cap,
+                    llm_operator_managed: managed,
+                    llm_operator_pricing: pricing,
+                },
+                1,
+                1,
+                1,
+                None,
+                WorkerSessionOptions::default(),
+                rx,
+            )
+            .await
+            .expect_err("slim worker must reject LLM cost/policy StartRunCommand");
+            assert!(
+                matches!(
+                    err,
+                    ClusterError::Config(loadbench_core::config::ConfigError::UnsupportedFeature {
+                        feature: "llm",
+                        ..
+                    })
+                ),
+                "{label}: expected UnsupportedFeature(llm), got {err:?}"
+            );
+        }
+    }
 }

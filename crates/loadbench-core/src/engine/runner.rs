@@ -42,7 +42,7 @@ use crate::engine::lifecycle::{
     evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
     evaluate_compiled_ws_subscription_checks,
 };
-use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
+use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase_two_stage};
 use crate::engine::retry::{
     AttemptOutcome, BackoffStrategy as EngineBackoff, RetryPolicy, execute_with_retry,
 };
@@ -417,6 +417,17 @@ pub struct RunSummary {
     pub feeder_exhausted_error: bool,
     pub teardown: TeardownSummary,
     pub errors: Vec<ErrorRecord>,
+    /// LLM streaming telemetry (#113); `None` when the run made no LLM calls or the build lacks
+    /// the `llm` feature.
+    #[serde(default)]
+    pub llm: Option<crate::metrics::LlmTelemetrySummary>,
+    /// `agentic_loop` aggregate (`agent_turns`, `agent_task_success_rate`, tool-call counts);
+    /// `None` when the run started no agent task (always `None` without the `llm` feature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentic: Option<crate::metrics::AgenticSummary>,
+    /// Estimated LLM spend and cost-cap state (#120); `None` without LLM steps or a cost cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_cost: Option<crate::safety::LlmCostSummary>,
 }
 
 /// Genuine histogram-derived latency statistics in milliseconds.
@@ -570,6 +581,11 @@ pub struct RunnerOptions {
     pub max_ws_connections: Option<usize>,
     /// Optional pre-seeded lock-free [`SharedVars`] (e.g. cluster worker `WorkerSecretStore::shared_vars`).
     pub shared_vars: Option<SharedVars>,
+    /// Shared LLM cost ledger (#120), e.g. one ledger across every `run --repeat` iteration so the
+    /// `--max-cost-usd` budget is cumulative. When `None` the runner creates its own ledger from
+    /// `EffectivePolicy::max_estimated_cost_usd`.
+    #[cfg(feature = "llm")]
+    pub cost_ledger: Option<Arc<crate::safety::CostLedger>>,
 }
 
 impl Default for RunnerOptions {
@@ -585,6 +601,8 @@ impl Default for RunnerOptions {
             max_grpc_connections: None,
             max_ws_connections: None,
             shared_vars: None,
+            #[cfg(feature = "llm")]
+            cost_ledger: None,
         }
     }
 }
@@ -636,6 +654,14 @@ impl RunnerOptions {
     #[must_use]
     pub const fn with_max_ws_connections(mut self, max: usize) -> Self {
         self.max_ws_connections = Some(max);
+        self
+    }
+
+    /// Share an LLM [`CostLedger`](crate::safety::CostLedger) across runners (#120).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn with_cost_ledger(mut self, ledger: Arc<crate::safety::CostLedger>) -> Self {
+        self.cost_ledger = Some(ledger);
         self
     }
 
@@ -872,6 +898,18 @@ struct RunnerRuntime {
     active_vus: AtomicU64,
     protocol_in_flight: AtomicU64,
     telemetry_export_errors_total: AtomicU64,
+    /// Aggregate of every LLM call outcome (see `engine::llm_exec`).
+    #[cfg(feature = "llm")]
+    llm_stats: crate::engine::llm_exec::LlmRunStats,
+    /// Aggregate of every `agentic_loop` task (see `engine::agentic`).
+    #[cfg(feature = "llm")]
+    agentic_stats: crate::engine::agentic::AgenticRunStats,
+    /// 3-phase nano-USD cost ledger every LLM call reserves against (#120).
+    #[cfg(feature = "llm")]
+    cost_ledger: Arc<crate::safety::CostLedger>,
+    /// `true` when at least one scenario step is an LLM request.
+    #[cfg(feature = "llm")]
+    has_llm_steps: bool,
     #[cfg(feature = "telemetry")]
     allow_metrics_server: bool,
     #[cfg(feature = "telemetry")]
@@ -881,6 +919,20 @@ struct RunnerRuntime {
     has_hooks: bool,
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
+    graceful_stop: Duration,
+}
+
+impl RunnerRuntime {
+    fn has_llm_steps(&self) -> bool {
+        #[cfg(feature = "llm")]
+        {
+            self.has_llm_steps
+        }
+        #[cfg(not(feature = "llm"))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(feature = "protocols")]
@@ -1070,6 +1122,19 @@ impl ScenarioRunner {
             options.max_hook_operations,
         );
 
+        // Pricing / max_tokens pre-flight for every LLM step (exit 3 on unknown non-loopback
+        // models or, under an operator policy / MCP sandbox cap, a missing `max_tokens`).
+        #[cfg(feature = "llm")]
+        let llm_cost_plan = crate::safety::plan_llm_costs(&spec, &effective_policy)?;
+        #[cfg(feature = "llm")]
+        let has_llm_steps = !llm_cost_plan.is_empty();
+        #[cfg(feature = "llm")]
+        let cost_ledger = options.cost_ledger.clone().unwrap_or_else(|| {
+            Arc::new(crate::safety::CostLedger::new(
+                effective_policy.max_estimated_cost_usd,
+            ))
+        });
+
         let mut compiled_scenarios = Vec::with_capacity(spec.scenarios.len());
         for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
             let mut step_index_by_name = HashMap::with_capacity(sc.steps.len());
@@ -1086,6 +1151,12 @@ impl ScenarioRunner {
                     crate::config::validate_hooks(hooks, &format!("{path}/hooks"))?;
                 }
                 let mut compiled = CompiledStep::compile_for_kind(spec.kind, st, st_idx, &path)?;
+                #[cfg(feature = "llm")]
+                if let Some(rule) = llm_cost_plan.get(&(sc_idx, st_idx))
+                    && let Some(llm) = compiled.llm_spec_mut()
+                {
+                    llm.set_cost_rule(rule.clone());
+                }
                 if spec.kind == crate::config::SpecKind::Mixed {
                     compiled.target =
                         Some(st.effective_target(spec.kind, compiled.protocol, &spec.target));
@@ -1217,6 +1288,49 @@ impl ScenarioRunner {
             let targets = pooled_targets.len().max(1);
             move |cap: usize| if cap == 0 { 0 } else { (cap / targets).max(1) }
         };
+
+        // gRPC `agentic_loop` tool handlers reuse the spec-level `grpc` descriptor configuration
+        // (D9): load it once, check every tool method exists and is unary, or enable reflection.
+        #[cfg(feature = "llm")]
+        {
+            let tool_sets: Vec<&crate::engine::tool_dispatch::CompiledToolHandlers> =
+                compiled_scenarios
+                    .iter()
+                    .flat_map(|sc| &sc.steps)
+                    .filter_map(|st| st.compiled.tool_handlers())
+                    .filter(|h| h.has_grpc())
+                    .collect();
+            if !tool_sets.is_empty() {
+                let Some(grpc_cfg) = &spec.grpc else {
+                    return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                        instance_path: "/grpc".to_string(),
+                        message: "gRPC tool handlers require top-level 'grpc' configuration"
+                            .to_string(),
+                    }));
+                };
+                let pool = if let Some(preloaded) = options.grpc_descriptor_pool.as_ref() {
+                    Some(preloaded.clone())
+                } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
+                    let bytes = read_descriptor_set_file(desc_path).map_err(|e| {
+                        RunnerError::Config(ConfigError::SemanticValidation {
+                            instance_path: "/grpc/descriptor_set".to_string(),
+                            message: format!("failed to read descriptor_set '{desc_path}': {e}"),
+                        })
+                    })?;
+                    Some(load_descriptor_pool_from_bytes(&bytes)?)
+                } else if !grpc_cfg.proto_files.is_empty() {
+                    Some(load_descriptor_pool_from_proto_files(
+                        &grpc_cfg.proto_files,
+                        &grpc_cfg.include_paths,
+                    )?)
+                } else {
+                    None
+                };
+                for set in tool_sets {
+                    set.install_grpc_descriptors(pool.as_ref(), grpc_cfg.reflection)?;
+                }
+            }
+        }
 
         #[cfg(feature = "protocols")]
         let grpc = if crate::config::spec_requires_grpc(&spec) {
@@ -1360,9 +1474,13 @@ impl ScenarioRunner {
 
         let max_grpc_connections = options.max_grpc_connections;
         let max_ws_connections = options.max_ws_connections;
+        let graceful_stop = spec.timeouts.graceful_stop_duration()?;
         let shared_vars = options
             .shared_vars
             .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
+
+        #[cfg(feature = "llm")]
+        check_prompt_dataset_columns(&spec, &feeders)?;
 
         let (stream_feeders, feeders): (Vec<_>, Vec<_>) =
             feeders.into_iter().partition(|(name, _)| {
@@ -1425,6 +1543,14 @@ impl ScenarioRunner {
             active_vus: AtomicU64::new(0),
             protocol_in_flight: AtomicU64::new(0),
             telemetry_export_errors_total: AtomicU64::new(0),
+            #[cfg(feature = "llm")]
+            llm_stats: crate::engine::llm_exec::LlmRunStats::default(),
+            #[cfg(feature = "llm")]
+            agentic_stats: crate::engine::agentic::AgenticRunStats::default(),
+            #[cfg(feature = "llm")]
+            cost_ledger,
+            #[cfg(feature = "llm")]
+            has_llm_steps,
             #[cfg(feature = "telemetry")]
             allow_metrics_server,
             #[cfg(feature = "telemetry")]
@@ -1433,6 +1559,7 @@ impl ScenarioRunner {
             has_hooks,
             max_grpc_connections,
             max_ws_connections,
+            graceful_stop,
         });
 
         Ok(Self {
@@ -1511,6 +1638,46 @@ impl ScenarioRunner {
             .store(Arc::new(MaxRpsLimiter::new(max_rps)));
     }
 
+    /// LLM telemetry summary (TTFT/ITL/TPOT, tokens/sec, `finish_reason`s, tool-call validity),
+    /// or `None` when no LLM call was made (always `None` without the `llm` feature).
+    #[must_use]
+    pub fn llm_summary(&self) -> Option<crate::metrics::LlmTelemetrySummary> {
+        #[cfg(feature = "llm")]
+        {
+            let s = self.runtime.llm_stats.summary();
+            (s.calls > 0).then_some(s)
+        }
+        #[cfg(not(feature = "llm"))]
+        None
+    }
+
+    /// Totals over every LLM call made so far (requires the `llm` feature).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn llm_totals(&self) -> crate::engine::llm_exec::LlmRunTotals {
+        self.runtime.llm_stats.snapshot()
+    }
+
+    /// Totals over every `agentic_loop` task run so far (requires the `llm` feature).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn agentic_totals(&self) -> crate::engine::agentic::AgenticRunTotals {
+        self.runtime.agentic_stats.snapshot()
+    }
+
+    /// Report-ready `agentic_loop` summary (`None` without agent tasks or the `llm` feature).
+    #[must_use]
+    pub fn agentic_summary(&self) -> Option<crate::metrics::AgenticSummary> {
+        #[cfg(feature = "llm")]
+        {
+            self.runtime.agentic_stats.summary()
+        }
+        #[cfg(not(feature = "llm"))]
+        {
+            None
+        }
+    }
+
     /// Read a live snapshot of counters and service latency percentiles.
     #[must_use]
     pub fn live_metrics(&self) -> LiveMetricsSnapshot {
@@ -1562,12 +1729,36 @@ impl ScenarioRunner {
                 .saturating_add(self.runtime.protocol_in_flight.load(Ordering::Relaxed)),
             open_pool_connections: self.runtime.pool.open_connections() as u64,
             max_rps: self.runtime.limiter.load().max_rps(),
-            aborted_by_circuit_breaker: self
-                .runtime
-                .abort_on
-                .as_ref()
-                .is_some_and(AbortOnTracker::is_tripped),
+            aborted_by_circuit_breaker: self.circuit_breaker_tripped(),
             aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
+        }
+    }
+
+    /// `true` when `safety.abort_on` or the LLM cost circuit breaker stopped the run (exit `2`).
+    fn circuit_breaker_tripped(&self) -> bool {
+        let abort_on = self
+            .runtime
+            .abort_on
+            .as_ref()
+            .is_some_and(AbortOnTracker::is_tripped);
+        #[cfg(feature = "llm")]
+        let cost = self.runtime.cost_ledger.is_tripped();
+        #[cfg(not(feature = "llm"))]
+        let cost = false;
+        abort_on || cost
+    }
+
+    /// Estimated LLM spend so far (`None` when the run has no LLM steps and no cost cap).
+    #[must_use]
+    pub fn llm_cost(&self) -> Option<crate::safety::LlmCostSummary> {
+        #[cfg(feature = "llm")]
+        {
+            (self.runtime.has_llm_steps || self.runtime.cost_ledger.cap().is_some())
+                .then(|| self.runtime.cost_ledger.snapshot())
+        }
+        #[cfg(not(feature = "llm"))]
+        {
+            None
         }
     }
 
@@ -3343,12 +3534,11 @@ impl ScenarioRunner {
                             step: st.compiled.label.clone(),
                         };
                         let mut sig_rx = self.runtime.shutdown_signal.subscribe();
+                        let is_llm_step = step_is_llm(&st.compiled);
                         let sse_res = tokio::select! {
                             biased;
-                            _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(self.runtime.connector_for(&st.compiled), &sse_cfg, 0) => {
-                                res.map_err(SseAttemptError::Protocol)
-                            }
+                            _ = wait_for_step_stop(&mut sig_rx, is_llm_step, self.runtime.graceful_stop) => Err(SseAttemptError::Interrupted),
+                            res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0, None) => res,
                         };
 
                         match sse_res {
@@ -3579,7 +3769,6 @@ impl ScenarioRunner {
         if let Some(auth) = auth_refresher {
             auth.stop().await;
         }
-        let graceful_stop = self.spec.timeouts.graceful_stop_duration()?;
         let _ = run_teardown(
             &self.spec.teardown,
             &self.runtime.target_base,
@@ -3587,7 +3776,7 @@ impl ScenarioRunner {
             self.runtime.ssrf_policy.as_ref(),
             &self.runtime.shared_vars,
             &self.runtime.redactor,
-            graceful_stop,
+            self.runtime.graceful_stop,
             &self.runtime.shutdown_signal,
         )
         .await;
@@ -3649,18 +3838,7 @@ impl ScenarioRunner {
             return Err(err);
         }
 
-        let graceful_stop = match self.spec.timeouts.graceful_stop_duration() {
-            Ok(d) => d,
-            Err(err) => {
-                if let Some(auth) = auth_refresher {
-                    auth.stop().await;
-                }
-                if let Some(h) = ctrl_c_handle {
-                    h.abort();
-                }
-                return Err(err.into());
-            }
-        };
+        let graceful_stop = self.runtime.graceful_stop;
 
         #[cfg(feature = "telemetry")]
         let telemetry_handle = match start_telemetry_run(&self.runtime).await {
@@ -3676,12 +3854,25 @@ impl ScenarioRunner {
             }
         };
 
-        let (pacer_cancel_tx, pacer_cancel_rx) = watch::channel(false);
+        let (dispatch_cancel_tx, dispatch_cancel_rx) = watch::channel(false);
+        let (force_cancel_tx, force_cancel_rx) = watch::channel(false);
         let mut sig_rx = self.runtime.shutdown_signal.subscribe();
+        let has_llm_steps = self.runtime.has_llm_steps();
+        let bridge_graceful_stop = graceful_stop;
         let cancel_bridge = tokio::spawn(async move {
             loop {
                 if *sig_rx.borrow() >= 1 {
-                    let _ = pacer_cancel_tx.send(true);
+                    let _ = dispatch_cancel_tx.send(true);
+                    if !has_llm_steps || *sig_rx.borrow() >= 2 {
+                        let _ = force_cancel_tx.send(true);
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_hard_stop(&mut sig_rx) => {}
+                            () = tokio::time::sleep(bridge_graceful_stop) => {}
+                        }
+                        let _ = force_cancel_tx.send(true);
+                    }
                     break;
                 }
                 if sig_rx.changed().await.is_err() {
@@ -3711,10 +3902,11 @@ impl ScenarioRunner {
             let phase_id = phase_idx as u32;
             let rt = Arc::clone(&self.runtime);
 
-            let summary = run_phase(
+            let summary = run_phase_two_stage(
                 schedule,
                 PacerConfig::default(),
-                pacer_cancel_rx.clone(),
+                dispatch_cancel_rx.clone(),
+                force_cancel_rx.clone(),
                 move |iter_ctx| {
                     let rt = Arc::clone(&rt);
                     async move {
@@ -3802,16 +3994,15 @@ impl ScenarioRunner {
             p95_service_ms: p95,
             p99_service_ms: p99,
             p95_co_ms: p95_co,
-            aborted_by_circuit_breaker: self
-                .runtime
-                .abort_on
-                .as_ref()
-                .is_some_and(AbortOnTracker::is_tripped),
+            aborted_by_circuit_breaker: self.circuit_breaker_tripped(),
             aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
             feeder_exhausted_error: self.runtime.feeder_exhausted_error.load(Ordering::Relaxed),
             teardown: teardown_report.into(),
             errors: self.runtime.error_ring.snapshot(),
             dispatch_lag_p99_ms: dispatch_lag_p99_ms(&self.runtime.dispatch_lag_hist),
+            llm: self.llm_summary(),
+            agentic: self.agentic_summary(),
+            llm_cost: self.llm_cost(),
         })
     }
 }
@@ -6241,6 +6432,7 @@ async fn execute_iteration(
                 let req_body_bytes = req_body.as_deref();
 
                 let attempt_start = Instant::now();
+                let is_llm_step = step_is_llm(&step.compiled);
                 let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
                     let rt = Arc::clone(&rt);
                     let sse_cfg = SseConfig {
@@ -6250,25 +6442,34 @@ async fn execute_iteration(
                         body: req_body.clone(),
                         max_events: *max_events,
                         collect_events: *collect_events,
-                graphql: *graphql,
+                        graphql: *graphql,
                         scenario: scenario.name.clone(),
                         step: step.compiled.label.clone(),
                     };
                     async move {
+                        if rt.shutdown_signal.stage() >= 1 {
+                            return (
+                                Err(SseAttemptError::Interrupted),
+                                AttemptOutcome {
+                                    status: None,
+                                    retry_after: None,
+                                    transport_error: false,
+                                },
+                            );
+                        }
                         let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let mut sig_rx = rt.shutdown_signal.subscribe();
                         let r = tokio::select! {
                             biased;
-                            _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(rt.connector_for(&step.compiled), &sse_cfg, vu_id as u64) => {
-                                res.map_err(SseAttemptError::Protocol)
-                            }
+                            _ = wait_for_step_stop(&mut sig_rx, is_llm_step, rt.graceful_stop) => Err(SseAttemptError::Interrupted),
+                            res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64, Some(stamp)) => res,
                         };
+                        let stop_requested = rt.shutdown_signal.stage() >= 1;
                         let outcome = match &r {
                             Ok(summary) => AttemptOutcome {
                                 status: Some(summary.status.as_u16()),
                                 retry_after: parse_retry_after(&summary.response_headers),
-                                transport_error: false,
+                                transport_error: stop_requested && !summary.status.is_success(),
                             },
                             Err(SseAttemptError::Protocol(_)) => AttemptOutcome {
                                 status: None,
@@ -6717,6 +6918,199 @@ enum GrpcAttemptError {
 enum WsAttemptError {
     Interrupted,
     Protocol(ProtocolError),
+}
+
+/// Fail before any load when an `sse.llm.prompt_dataset` feeder is missing, or is a CSV feeder
+/// whose header row lacks `prompt_column` (JSONL / NDJSON rows are checked per iteration).
+#[cfg(feature = "llm")]
+fn check_prompt_dataset_columns(
+    spec: &Spec,
+    feeders: &[(String, Arc<Feeder>)],
+) -> Result<(), RunnerError> {
+    for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+        for (st_idx, st) in sc.steps.iter().enumerate() {
+            let Some(req) = st.sse.as_ref().and_then(|s| s.llm.as_ref()) else {
+                continue;
+            };
+            let Some(dataset) = req.prompt_dataset.as_deref() else {
+                continue;
+            };
+            let path = format!("/scenarios/{sc_idx}/steps/{st_idx}/sse/llm");
+            let Some((_, feeder)) = feeders.iter().find(|(name, _)| name == dataset) else {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/prompt_dataset"),
+                    message: format!(
+                        "sse.llm.prompt_dataset '{dataset}' does not name an opened feeder"
+                    ),
+                }));
+            };
+            let column = req.prompt_column();
+            if !feeder.headers().is_empty() && !feeder.headers().iter().any(|h| h == column) {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/prompt_column"),
+                    message: format!(
+                        "feeder '{dataset}' has no column '{column}' (columns: {})",
+                        feeder.headers().join(", ")
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run one SSE step. Steps carrying an LLM profile go through the single LLM choke point
+/// ([`crate::engine::llm_exec::run_llm_call`]) and have their outcome folded into the run totals.
+///
+/// `stamp` is the dispatch-time phase stamp (`None` for smoke runs). LLM latency distributions
+/// are only recorded when the phase records metrics; with a stamp, the per-step
+/// `<step>:llm_ttft`, `<step>:llm_itl` and `<step>:llm_tpot` series are also recorded into the
+/// run's [`HistogramAggregator`].
+///
+/// Steps with `sse.agentic_loop` run a whole agent task ([`crate::engine::agentic`]); each of
+/// its turns goes through the same choke point and the step result covers the whole task.
+#[cfg(feature = "protocols")]
+async fn run_sse_or_llm(
+    rt: &RunnerRuntime,
+    step: &CompiledStep,
+    cfg: &SseConfig,
+    vu_id: u64,
+    stamp: Option<PhaseStamp>,
+) -> Result<crate::protocols::SseStreamSummary, SseAttemptError> {
+    #[cfg(feature = "llm")]
+    if let Some(spec) = step.llm_spec() {
+        // One sink for every LLM request of this step (single call or every agentic turn):
+        // run telemetry (#113, phase-gated distributions + per-step series), the 3-phase cost
+        // ledger (#120) and the graceful stop when the ledger trips.
+        let on_exhausted = || rt.shutdown_signal.trigger_graceful_stop();
+        let sink = RunnerLlmSink {
+            rt,
+            cfg,
+            stamp,
+            on_exhausted: &on_exhausted,
+        };
+        if let Some(limits) = step.agentic_limits() {
+            // Multi-turn agent task: every turn still goes through `run_llm_call` with `sink`.
+            // Tool calls go to the step's `tool_handlers` over the run's SSRF-pinned connector
+            // (or placeholders).
+            let dispatcher =
+                step.tool_handlers()
+                    .map(|handlers| crate::engine::tool_dispatch::ToolDispatcher {
+                        handlers,
+                        connector: &rt.protocol_connector,
+                        vu_id,
+                    });
+            let tools: &dyn crate::engine::agentic::ToolExecutor = match &dispatcher {
+                Some(d) => d,
+                None => &crate::engine::agentic::PlaceholderToolExecutor,
+            };
+            let run = crate::engine::agentic::run_agentic_loop(
+                rt.connector_for(step),
+                cfg,
+                vu_id,
+                spec,
+                limits,
+                tools,
+                &sink,
+                &rt.agentic_stats,
+            )
+            .await;
+            // A turn refused by the cost ledger or stopped by graceful stop sent nothing: treat it like a stop.
+            if matches!(
+                run.termination,
+                crate::engine::agentic::AgenticTermination::BudgetRefused
+                    | crate::engine::agentic::AgenticTermination::Cancelled
+            ) {
+                return Err(SseAttemptError::Interrupted);
+            }
+            return run.stream.map_err(SseAttemptError::Protocol);
+        }
+        let call =
+            crate::engine::llm_exec::run_llm_call(rt.connector_for(step), cfg, vu_id, spec, &sink)
+                .await;
+        // A call refused by the cost ledger or skipped due to graceful stop sent nothing: treat it like a stop, not a failure.
+        if call.outcome.budget_refused
+            || (call.outcome.cancelled && rt.shutdown_signal.stage() >= 1)
+        {
+            return Err(SseAttemptError::Interrupted);
+        }
+        return call.stream.map_err(SseAttemptError::Protocol);
+    }
+    #[cfg(not(feature = "llm"))]
+    let _ = stamp;
+    run_sse_stream(rt.connector_for(step), cfg, vu_id)
+        .await
+        .map_err(SseAttemptError::Protocol)
+}
+
+/// The runner's [`LlmOutcomeSink`](crate::engine::llm_exec::LlmOutcomeSink) for one LLM step
+/// execution: folds every outcome into the run telemetry (distributions only in phases that
+/// record metrics, plus the per-step `<step>:llm_*` aggregator series), exposes the run's cost
+/// ledger to the choke point and triggers the graceful stop when the ledger trips.
+#[cfg(feature = "llm")]
+struct RunnerLlmSink<'a> {
+    rt: &'a RunnerRuntime,
+    cfg: &'a SseConfig,
+    /// Dispatch-time phase stamp (`None` for smoke runs: run-level telemetry only).
+    stamp: Option<PhaseStamp>,
+    on_exhausted: &'a (dyn Fn() + Send + Sync),
+}
+
+#[cfg(feature = "llm")]
+impl crate::engine::llm_exec::LlmOutcomeSink for RunnerLlmSink<'_> {
+    fn record(&self, outcome: &crate::protocols::llm::LlmCallOutcome) {
+        let record_distributions = self.stamp.is_none_or(|s| s.record_metrics);
+        self.rt
+            .llm_stats
+            .record_phased(outcome, record_distributions);
+        if let Some(stamp) = self.stamp.filter(|s| s.record_metrics) {
+            record_llm_step_series(self.rt, stamp, self.cfg, outcome);
+        }
+    }
+
+    fn cost_ledger(&self) -> Option<&crate::safety::CostLedger> {
+        Some(&self.rt.cost_ledger)
+    }
+
+    fn budget_exhausted(&self) {
+        (self.on_exhausted)();
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.rt.shutdown_signal.stage() >= 1
+    }
+
+    fn stop_watch(&self) -> Option<watch::Receiver<u8>> {
+        Some(self.rt.shutdown_signal.subscribe())
+    }
+}
+
+/// Record one LLM call's TTFT/ITL/TPOT into the per-step aggregator series (2xx only).
+#[cfg(feature = "llm")]
+fn record_llm_step_series(
+    rt: &RunnerRuntime,
+    stamp: PhaseStamp,
+    cfg: &SseConfig,
+    outcome: &crate::protocols::llm::LlmCallOutcome,
+) {
+    let Some(status) = outcome.status.filter(|s| (200..300).contains(s)) else {
+        return;
+    };
+    let timings = outcome.timings();
+    let key = |suffix: &str| MetricKey {
+        scenario: cfg.scenario.clone(),
+        step: format!("{}:{suffix}", cfg.step),
+        status_class: StatusClass::from_status(Some(status)),
+        phase_id: None,
+    };
+    let [ttft_s, itl_s, tpot_s] = crate::metrics::LLM_STEP_SERIES;
+    if let Some(ttft) = timings.ttft {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key(ttft_s), ttft);
+    }
+    record_agg_samples(&rt.histogram_aggregator, stamp, &key(itl_s), &timings.itl);
+    if let Some(tpot) = timings.tpot {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key(tpot_s), tpot);
+    }
 }
 
 #[cfg(feature = "protocols")]
@@ -7580,6 +7974,23 @@ fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &
                 redactor.add_header_secret(v);
             }
         }
+        // Review round 2, finding 3: credentials of `agentic_loop` tool servers. A tool server
+        // that echoes its credential puts it into the tool result, the conversation, the next
+        // LLM request body and the error ring.
+        if let Some(agentic) = &sse.agentic_loop {
+            for handler in agentic.tool_handlers.values() {
+                let http = handler.http.iter().flat_map(|h| &h.headers);
+                let grpc = handler.grpc.iter().flat_map(|g| &g.metadata);
+                let mcp = handler.mcp.iter().flat_map(|m| &m.headers);
+                for (k, v) in http.chain(grpc).chain(mcp) {
+                    if (is_sensitive_header_name(k) || is_sensitive_field_name(k))
+                        && !v.contains("{{")
+                    {
+                        redactor.add_header_secret(v);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -7732,7 +8143,7 @@ fn record_step_error_with_count(
     );
 }
 
-fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
+pub(crate) fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
     if hist.is_empty() {
         return LatencyStatsMs::default();
     }
@@ -7757,13 +8168,51 @@ async fn wait_for_stop(rx: &mut watch::Receiver<u8>) {
     }
 }
 
-#[cfg(feature = "telemetry")]
 async fn wait_for_hard_stop(rx: &mut watch::Receiver<u8>) {
     while *rx.borrow() < 2 {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
     }
+}
+
+#[cfg(feature = "llm")]
+async fn wait_for_llm_stop(rx: &mut watch::Receiver<u8>, graceful_stop: Duration) {
+    wait_for_stop(rx).await;
+    if *rx.borrow() >= 2 {
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_hard_stop(rx) => {}
+        () = tokio::time::sleep(graceful_stop) => {}
+    }
+}
+
+#[cfg(feature = "protocols")]
+fn step_is_llm(step: &CompiledStep) -> bool {
+    #[cfg(feature = "llm")]
+    {
+        step.llm_spec().is_some()
+    }
+    #[cfg(not(feature = "llm"))]
+    {
+        let _ = step;
+        false
+    }
+}
+
+#[cfg(feature = "protocols")]
+async fn wait_for_step_stop(rx: &mut watch::Receiver<u8>, is_llm: bool, graceful_stop: Duration) {
+    if is_llm {
+        #[cfg(feature = "llm")]
+        {
+            wait_for_llm_stop(rx, graceful_stop).await;
+            return;
+        }
+    }
+    let _ = graceful_stop;
+    wait_for_stop(rx).await;
 }
 
 struct AtomicCounterGuard<'a>(&'a AtomicU64);
@@ -9112,6 +9561,22 @@ fn evaluate_parsed_run_threshold(
             actual: None,
             message: None,
         },
+        ThresholdMetric::LlmTtft
+        | ThresholdMetric::LlmItl
+        | ThresholdMetric::LlmTpot
+        | ThresholdMetric::LlmTokensPerSec
+        | ThresholdMetric::LlmToolCallValidRate
+        | ThresholdMetric::LlmRateLimited => {
+            match crate::thresholds::evaluate_llm_threshold(expr, summary.llm.as_ref()) {
+                Ok(r) => RunThresholdOutcome {
+                    expression: expr.raw.clone(),
+                    passed: r.passed,
+                    actual: Some(r.display),
+                    message: None,
+                },
+                Err(msg) => fail(msg, None),
+            }
+        }
     }
 }
 
@@ -9522,6 +9987,7 @@ mod tests {
                     ..Default::default()
                 }],
             }],
+            pricing: BTreeMap::new(),
         }
     }
 
@@ -10023,6 +10489,130 @@ mod tests {
             "{{rows.dynamic_key}}"
         );
         assert_eq!(redactor.scrub_str("1200"), "1200");
+    }
+
+    #[test]
+    fn register_step_sensitive_headers_taints_llm_provider_credentials_on_sse_steps() {
+        use crate::config::{SseStepConfig, StepConfig};
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-api-key".to_string(), "test-key-not-real-a".to_string());
+        headers.insert(
+            "anthropic-api-key".to_string(),
+            "test-key-not-real-b".to_string(),
+        );
+        headers.insert(
+            "x-goog-api-key".to_string(),
+            "test-key-not-real-g".to_string(),
+        );
+        headers.insert(
+            "OpenAI-Organization".to_string(),
+            "org-test-not-real".to_string(),
+        );
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        let step = StepConfig {
+            sse: Some(SseStepConfig {
+                path: "/v1/chat/completions".to_string(),
+                headers,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let redactor = Redactor::new();
+        register_step_sensitive_headers(&step, &redactor);
+        for secret in [
+            "test-key-not-real-a",
+            "test-key-not-real-b",
+            "test-key-not-real-g",
+            "org-test-not-real",
+        ] {
+            assert_eq!(
+                redactor.scrub_str(&format!("provider echoed {secret}")),
+                "provider echoed [REDACTED]",
+                "{secret}"
+            );
+        }
+        assert_eq!(redactor.scrub_str("application/json"), "application/json");
+    }
+
+    /// Review round 2, finding 3: `agentic_loop` tool-handler credentials (HTTP headers, gRPC
+    /// metadata, MCP headers) are tainted like step headers.
+    #[test]
+    fn register_step_sensitive_headers_taints_agentic_tool_handler_credentials() {
+        use crate::config::{
+            AgenticLoopConfig, GrpcToolHandlerConfig, HttpToolHandlerConfig, McpToolHandlerConfig,
+            SseStepConfig, StepConfig, ToolHandlerConfig,
+        };
+
+        let hdrs = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut handlers = std::collections::BTreeMap::new();
+        handlers.insert(
+            "http_tool".to_string(),
+            ToolHandlerConfig {
+                http: Some(HttpToolHandlerConfig {
+                    headers: hdrs(&[
+                        ("Authorization", "Bearer test-tool-secret-http"),
+                        ("X-Dynamic-Key", "{{rows.k}}"),
+                        ("Accept", "application/json"),
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        handlers.insert(
+            "grpc_tool".to_string(),
+            ToolHandlerConfig {
+                grpc: Some(GrpcToolHandlerConfig {
+                    metadata: hdrs(&[("x-api-key", "test-tool-secret-grpc")]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        handlers.insert(
+            "mcp_tool".to_string(),
+            ToolHandlerConfig {
+                mcp: Some(McpToolHandlerConfig {
+                    headers: hdrs(&[("authorization", "Bearer test-tool-secret-mcp")]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let step = StepConfig {
+            sse: Some(SseStepConfig {
+                path: "/v1/chat/completions".to_string(),
+                agentic_loop: Some(AgenticLoopConfig {
+                    max_turns: 2,
+                    max_context_tokens: 1000,
+                    max_tool_calls_per_turn: None,
+                    max_tool_argument_bytes: None,
+                    max_tool_result_bytes: None,
+                    tool_handlers: handlers,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let redactor = Redactor::new();
+        register_step_sensitive_headers(&step, &redactor);
+        for secret in [
+            "test-tool-secret-http",
+            "test-tool-secret-grpc",
+            "test-tool-secret-mcp",
+        ] {
+            let scrubbed = redactor.scrub_str(&format!("401: bad credential Bearer {secret}"));
+            assert!(!scrubbed.contains(secret), "{scrubbed}");
+            assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+        }
+        assert_eq!(redactor.scrub_str("{{rows.k}}"), "{{rows.k}}");
+        assert_eq!(redactor.scrub_str("application/json"), "application/json");
     }
 
     #[tokio::test]

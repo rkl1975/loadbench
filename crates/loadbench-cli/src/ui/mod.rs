@@ -795,6 +795,7 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        max_estimated_cost_usd: None,
     };
 
     let policy = if args.policy.is_some() {
@@ -945,6 +946,7 @@ mod tests {
                     max: 120.0,
                 },
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: Vec::new(),
             errors: Vec::new(),

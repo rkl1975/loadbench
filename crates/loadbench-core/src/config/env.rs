@@ -367,6 +367,40 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
             ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,
             ["sse", "max_events"] => return ScalarCoercionKind::Integer,
             ["sse", "collect_events"] => return ScalarCoercionKind::Boolean,
+            ["sse", "llm", "max_tokens"] => return ScalarCoercionKind::Integer,
+            ["sse", "llm", "temperature"] => return ScalarCoercionKind::Number,
+            [
+                "sse",
+                "agentic_loop",
+                "max_turns"
+                | "max_context_tokens"
+                | "max_tool_calls_per_turn"
+                | "max_tool_argument_bytes"
+                | "max_tool_result_bytes",
+            ] => return ScalarCoercionKind::Integer,
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "seed"] => {
+                return ScalarCoercionKind::Integer;
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "mock",
+                "is_error",
+            ] => {
+                return ScalarCoercionKind::Boolean;
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "http" | "grpc" | "mcp",
+                "timeout",
+            ] => {
+                return ScalarCoercionKind::Duration;
+            }
             [
                 "checks",
                 _,
@@ -384,6 +418,12 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
         }
         ["safety", "max_rps" | "max_in_flight"] => ScalarCoercionKind::Integer,
         ["safety", "abort_on", "error_rate"] => ScalarCoercionKind::Number,
+        ["safety", "max_estimated_cost_usd"] => ScalarCoercionKind::Number,
+        [
+            "pricing",
+            _,
+            "input_per_1m" | "output_per_1m" | "cached_per_1m" | "reasoning_per_1m",
+        ] => ScalarCoercionKind::Number,
         ["safety", "abort_on", "window"] => ScalarCoercionKind::Duration,
         ["safety", "abort_on", "min_samples"] => ScalarCoercionKind::Integer,
         ["auth", "refresh_interval"] => ScalarCoercionKind::Duration,
@@ -433,6 +473,30 @@ pub(crate) fn redact_resolved_values(message: &str, resolved_values: &[String]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_cost_pointers_coerce_to_numbers() {
+        assert_eq!(
+            coercion_kind_for_pointer("/safety/max_estimated_cost_usd"),
+            ScalarCoercionKind::Number
+        );
+        for field in [
+            "input_per_1m",
+            "output_per_1m",
+            "cached_per_1m",
+            "reasoning_per_1m",
+        ] {
+            assert_eq!(
+                coercion_kind_for_pointer(&format!("/pricing/test-model/{field}")),
+                ScalarCoercionKind::Number,
+                "{field}"
+            );
+        }
+        assert_eq!(
+            coercion_kind_for_pointer("/pricing/test-model/bogus"),
+            ScalarCoercionKind::StringOnly
+        );
+    }
 
     #[test]
     fn v04_pointers_resolve_expected_coercion_kinds_and_preserve_header_keys() {

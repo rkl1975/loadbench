@@ -1,9 +1,14 @@
 //! Per-thread sharded metrics, dispatch-time phase stamping, and label cardinality validation.
 
+pub mod agentic;
 pub mod bench;
 pub mod error_ring;
 pub mod histogram;
+pub mod llm;
 
+pub use agentic::{
+    AGENT_TASK_SUCCESS_RATE_METRIC, AGENT_TURNS_METRIC, AgentTurnStats, AgenticSummary,
+};
 pub use bench::{
     BenchError, BenchmarkConfig, BenchmarkResult, BinarySizeBudget, BinarySizeCheck,
     DEFAULT_FULL_BINARY_BUDGET_BYTES, DEFAULT_SLIM_BINARY_BUDGET_BYTES, check_binary_size_budget,
@@ -13,6 +18,7 @@ pub use error_ring::{
     DEFAULT_ERROR_RING_CAPACITY, DEFAULT_SNIPPET_MAX_BYTES, ErrorRecord, ErrorRingBuffer,
     RawErrorSample,
 };
+pub use llm::{LlmCallTimings, LlmTelemetry, LlmTelemetrySummary};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -154,10 +160,12 @@ pub struct CardinalityError {
 /// - `Http` / `Grpc`: `1` (`<step>`)
 /// - `Ws`: `2` (`<step>` + `<step>:ping`)
 /// - `Sse`: `3` (`<step>` + `<step>:ttfe` + `<step>:inter_event`)
+/// - `Llm`: `6` (the SSE series + [`LLM_STEP_SERIES`] `<step>:llm_ttft`, `<step>:llm_itl`,
+///   `<step>:llm_tpot`)
 /// - `Http3`: `2` (`<step>` + `<step>:quic_handshake`)
 /// - `Replay`: `1`; replay emits one aggregate series (it has no scenario steps).
-/// - `Mixed`: `3`, the upper bound of any single step; use [`step_json_series_multiplier`] for the
-///   exact per-step value.
+/// - `Mixed`: `6`, the upper bound of any single step (an `sse.profile` step); use
+///   [`step_json_series_multiplier`] for the exact per-step value.
 #[must_use]
 pub const fn protocol_series_multiplier(kind: crate::config::SpecKind) -> usize {
     match kind {
@@ -165,9 +173,14 @@ pub const fn protocol_series_multiplier(kind: crate::config::SpecKind) -> usize 
         | crate::config::SpecKind::Grpc
         | crate::config::SpecKind::Replay => 1,
         crate::config::SpecKind::Ws | crate::config::SpecKind::Http3 => 2,
-        crate::config::SpecKind::Sse | crate::config::SpecKind::Mixed => 3,
+        crate::config::SpecKind::Sse => 3,
+        crate::config::SpecKind::Llm | crate::config::SpecKind::Mixed => 3 + LLM_STEP_SERIES.len(),
     }
 }
+
+/// Per-step LLM telemetry series suffixes recorded (in addition to the SSE series) for every
+/// step that goes through the LLM choke point (`kind: llm` or an `sse.profile` step).
+pub const LLM_STEP_SERIES: [&str; 3] = ["llm_ttft", "llm_itl", "llm_tpot"];
 
 /// Return the exact histogram series multiplier of one raw JSON scenario step.
 #[must_use]
@@ -196,6 +209,14 @@ pub fn step_json_series_multiplier(kind: crate::config::SpecKind, step: &Value) 
         } else {
             3
         };
+    }
+    // `sse.profile` steps (any kind) also record the LLM telemetry series.
+    let has_llm_profile = step
+        .get("sse")
+        .and_then(|s| s.get("profile"))
+        .is_some_and(|v| !v.is_null());
+    if matches!(step_kind, SpecKind::Sse | SpecKind::Llm) && has_llm_profile {
+        return protocol_series_multiplier(SpecKind::Llm);
     }
     // Framed subscriptions record `<step>`, `<step>:ttfe`, and `<step>:inter_event`.
     let has_subprotocol = step
@@ -297,6 +318,7 @@ pub fn validate_spec_json_cardinality(
         Some(s) if s.eq_ignore_ascii_case("http3") => crate::config::SpecKind::Http3,
         Some(s) if s.eq_ignore_ascii_case("mixed") => crate::config::SpecKind::Mixed,
         Some(s) if s.eq_ignore_ascii_case("replay") => crate::config::SpecKind::Replay,
+        Some(s) if s.eq_ignore_ascii_case("llm") => crate::config::SpecKind::Llm,
         _ => crate::config::SpecKind::Http,
     };
     // Each step is weighted by its own series multiplier, so the estimate below uses a base of 1.

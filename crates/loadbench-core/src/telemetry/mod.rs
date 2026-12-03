@@ -1423,6 +1423,43 @@ mod tests {
     use crate::metrics::{CounterDelta, MetricKey, PhaseStamp};
     use tokio::sync::Mutex;
 
+    #[test]
+    fn collector_error_body_scrubs_llm_provider_credential_headers() {
+        let redactor = Redactor::new();
+        // Exporters taint every configured header value (see `OtlpExporter::new_with_transport`).
+        for val in [
+            "test-key-not-real-a",
+            "test-key-not-real-b",
+            "test-key-not-real-g",
+            "org-test-not-real",
+        ] {
+            assert!(redactor.add_header_secret(val));
+        }
+        let body = b"denied\nx-api-key: test-key-not-real-a\nanthropic-api-key: test-key-not-real-b\nX-Goog-Api-Key: test-key-not-real-g\nopenai-organization: org-test-not-real\nechoed org-test-not-real";
+        let out = format_collector_error_body(body, &redactor);
+        for secret in [
+            "test-key-not-real-a",
+            "test-key-not-real-b",
+            "test-key-not-real-g",
+            "org-test-not-real",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert!(out.contains("openai-organization: [REDACTED]"), "{out}");
+
+        let headers = build_custom_headers(
+            &[(
+                "OpenAI-Organization".to_string(),
+                "org-test-not-real".to_string(),
+            )],
+            &redactor,
+        )
+        .unwrap();
+        let mut scrubbed = headers.clone();
+        redactor.scrub_http_headers(&mut scrubbed);
+        assert_eq!(scrubbed.get("openai-organization").unwrap(), "[REDACTED]");
+    }
+
     fn sample_snapshot() -> TelemetrySnapshot {
         let mut worker = WorkerMetricsBuffer::new();
         let stamp = PhaseStamp {

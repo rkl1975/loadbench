@@ -454,6 +454,8 @@ pub struct WorkerMetricsDeltaExtractor {
     prev_policy_throttled: u64,
     prev_overflow: u64,
     prev_interrupted: u64,
+    prev_llm_cost_nano_usd: u64,
+    llm_budget_exhausted_sent: bool,
     last_gauges: (u64, u64),
     next_bucket_seq: u64,
 }
@@ -475,6 +477,8 @@ impl WorkerMetricsDeltaExtractor {
             prev_policy_throttled: 0,
             prev_overflow: 0,
             prev_interrupted: 0,
+            prev_llm_cost_nano_usd: 0,
+            llm_budget_exhausted_sent: false,
             last_gauges: (0, 0),
             next_bucket_seq: 1,
         }
@@ -496,6 +500,10 @@ impl WorkerMetricsDeltaExtractor {
         let active_vus = if is_final { 0 } else { runner.active_vus() };
         let in_flight_requests = if is_final { 0 } else { live.in_flight_requests };
         let interrupted_total = runner.interrupted_iterations_total();
+        // #181: settled LLM spend of this worker's local (sharded) cost ledger.
+        let (llm_cost_total, llm_budget_exhausted) = runner.llm_cost().map_or((0, false), |c| {
+            (c.estimated_cost_nano_usd, c.budget_exhausted)
+        });
 
         let (recorded, overflow_total, series_deltas) = {
             let agg = runner
@@ -548,6 +556,8 @@ impl WorkerMetricsDeltaExtractor {
             .saturating_sub(self.prev_policy_throttled);
         let delta_overflow = overflow_total.saturating_sub(self.prev_overflow);
         let delta_interrupted = interrupted_total.saturating_sub(self.prev_interrupted);
+        let delta_llm_cost = llm_cost_total.saturating_sub(self.prev_llm_cost_nano_usd);
+        let report_exhausted = llm_budget_exhausted && !self.llm_budget_exhausted_sent;
 
         let gauges = (active_vus, in_flight_requests);
         let has_changes = delta_reqs > 0
@@ -556,6 +566,8 @@ impl WorkerMetricsDeltaExtractor {
             || delta_throttled > 0
             || delta_overflow > 0
             || delta_interrupted > 0
+            || delta_llm_cost > 0
+            || report_exhausted
             || !series_deltas.is_empty()
             || gauges != self.last_gauges;
 
@@ -569,6 +581,8 @@ impl WorkerMetricsDeltaExtractor {
         self.prev_policy_throttled = recorded.policy_throttled_total;
         self.prev_overflow = overflow_total;
         self.prev_interrupted = interrupted_total;
+        self.prev_llm_cost_nano_usd = llm_cost_total;
+        self.llm_budget_exhausted_sent |= llm_budget_exhausted;
         self.last_gauges = gauges;
 
         let bucket_seq = self.next_bucket_seq;
@@ -592,6 +606,8 @@ impl WorkerMetricsDeltaExtractor {
             histogram_overflow_total: delta_overflow,
             interrupted_iterations_total: delta_interrupted,
             is_final,
+            llm_cost_nano_usd: delta_llm_cost,
+            llm_budget_exhausted,
         }))
     }
 }
@@ -632,6 +648,8 @@ mod tests {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         };
         let msg2 = MetricsDeltaMsg {
             worker_id: "worker-2".to_string(),
@@ -651,6 +669,8 @@ mod tests {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         };
 
         assert_eq!(merger.merge_delta(&msg1).unwrap(), MergeOutcome::Merged);
@@ -691,6 +711,8 @@ mod tests {
                 histogram_overflow_total: 0,
                 interrupted_iterations_total: 0,
                 is_final: false,
+                llm_cost_nano_usd: 0,
+                llm_budget_exhausted: false,
             });
             assert!(outcome.buffered_len <= 3);
         }
@@ -752,6 +774,8 @@ mod tests {
             histogram_overflow_total: 1,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         };
         assert_eq!(
             merger.merge_delta(&msg_series_only).unwrap(),
@@ -791,6 +815,8 @@ mod tests {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         };
         assert_eq!(merger.merge_delta(&msg_both).unwrap(), MergeOutcome::Merged);
         assert_eq!(merger.histogram().len(), 4);
@@ -835,6 +861,8 @@ mod tests {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         };
         assert!(matches!(
             merger.merge_delta(&msg_bad).unwrap_err(),

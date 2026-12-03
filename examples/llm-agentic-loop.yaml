@@ -1,0 +1,114 @@
+# Agentic multi-turn tool-calling benchmark with `sse.agentic_loop` (requires `--features llm`).
+#
+# Each VU iteration runs one agent task: the first request is rendered from `sse.llm`, then
+# loadbench keeps a bounded per-VU conversation, executes every tool call the model requests,
+# appends the results and sends the conversation again until the model answers with
+# `finish_reason: stop` (Anthropic `end_turn`) or `max_turns` requests were made. Every turn is
+# a full LLM call (TTFT/ITL/token telemetry and cost accounting apply per turn); the step's
+# latency covers the whole task.
+#
+# Supported profiles: `openai_chat` and `anthropic_messages` (others exit 3 at validation).
+# Tool calls are dispatched to `tool_handlers`: `mock` (seeded latency + static JSON, no I/O),
+# live `http` (static origin; `{arg}` path/query placeholders are percent-encoded), unary
+# `grpc` (descriptors from the top-level `grpc` block) or `mcp` (JSON-RPC 2.0 `tools/call` on a
+# static MCP Streamable-HTTP endpoint, pure-Rust client). `stdio` handlers are always rejected.
+# Tools without a handler (and no "*" entry) get a tool error. Run reports include
+# `agent_turns` and `agent_task_success_rate`.
+#
+# Everything here runs on loopback (a local model server on :8000, a tool API on :9000 and an
+# MCP server on :9100); run it with `loadbench run examples/llm-agentic-loop.yaml --allow-loopback`.
+# Every turn is priced and reserved against `max_estimated_cost_usd` (shadow pricing below, with
+# placeholder rates; loopback is $0 unless priced), so a runaway agent stops with exit 2.
+# For a hosted provider, change `target`, list the hosts in `safety.allow_hosts` and add the
+# credential header; under `loadbench mcp` that also needs `--allow-external-llm` and
+# `--max-cost-usd`.
+version: "1"
+kind: "llm"
+target: "http://127.0.0.1:8000"
+
+pricing:
+  example-model:
+    input_per_1m: 3.0
+    output_per_1m: 15.0
+
+safety:
+  max_in_flight: 8
+  max_estimated_cost_usd: 2.0
+
+feeders:
+  tasks:
+    path: "./examples/llm-prompts.jsonl"
+    mode: "random"
+
+phases:
+  - name: "agents"
+    executor: "constant-vus"
+    vus: 2
+    duration: "30s"
+
+scenarios:
+  - name: "agent"
+    steps:
+      - name: "task"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          llm:
+            model: "example-model"
+            system_prompt: "You are an agent. Use tools when they help."
+            prompt_dataset: "tasks"
+            max_tokens: 256
+            tools:
+              - name: "get_weather"
+                description: "Current weather for a city"
+                parameters:
+                  type: "object"
+                  properties:
+                    city: { type: "string" }
+                  required: ["city"]
+              - name: "search_docs"
+                description: "Search the product documentation"
+                parameters:
+                  type: "object"
+                  properties:
+                    query: { type: "string" }
+                    limit: { type: "integer" }
+                  required: ["query", "limit"]   # every {placeholder} in the handler URL must be required
+              - name: "lookup_ticket"
+                description: "Fetch a support ticket"
+                parameters:
+                  type: "object"
+                  properties:
+                    id: { type: "string" }
+                  required: ["id"]
+          agentic_loop:
+            max_turns: 6                   # LLM requests per task (1..=256)
+            max_context_tokens: 16000      # bound on each request's ceil(chars/4) prompt estimate
+            max_tool_calls_per_turn: 8     # default 8 (1..=64); extra calls are dropped
+            max_tool_result_bytes: 65536   # default/maximum 64 KiB
+            tool_handlers:
+              get_weather:                 # local mock: seeded per-VU latency, static result
+                mock:
+                  latency: "uniform(5ms, 40ms)"
+                  seed: 42
+                  result: { temp_c: 21, sky: "clear" }
+              search_docs:                 # live HTTP tool; origin is fixed, args are encoded
+                http:
+                  method: "GET"
+                  url: "http://127.0.0.1:9000/v1/search/{query}?limit={limit}"
+                  timeout: "2s"
+              lookup_ticket:               # live MCP server over Streamable HTTP (never stdio)
+                mcp:
+                  url: "http://127.0.0.1:9100/mcp"   # static endpoint, SSRF-checked
+                  tool: "tickets.get"      # MCP tool name (default: the name the model used)
+                  json: { ticket_id: "{id}" }                  # arguments template
+                  timeout: "5s"
+              "*":                         # any other tool name
+                mock:
+                  result: { error: "unknown tool" }
+                  is_error: true
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_failed < 0.01"

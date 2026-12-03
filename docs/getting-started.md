@@ -46,7 +46,7 @@ Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ system librarie
 # Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)
 cargo build --release -p loadbench-cli
 
-# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting)
+# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting, llm)
 cargo build --release -p loadbench-cli --all-features
 ```
 
@@ -60,6 +60,7 @@ cargo build --release -p loadbench-cli --all-features
 | `http3` | HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`) | `kind: http3` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
 | `telemetry` | Prometheus `/metrics` & Remote Write, OTLP/HTTP protobuf | `telemetry:` block in `loadbench.yaml` (`run`, `schedule`, `coordinator --spec`, `--allow-non-loopback-metrics`) |
 | `scripting` | Sandboxed `rhai` (`sync`) `before_request` / `after_response` hooks | `hooks:` block in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
+| `llm` | LLM streaming decoders (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_sse`, `custom_sse`) with server `usage` + `ceil(chars/4)` token fallback, TTFT/ITL/TPOT telemetry, `sse.llm` prompt presets, native `sse.agentic_loop` tool calling, and the nano-USD cost ledger; implies `protocols` | `kind: llm`, `sse.profile` / `sse.llm` / `sse.agentic_loop` steps and `pricing:` (`validate`, `run`, `schedule`, `find-limit`, `coordinator --spec`), `--max-cost-usd`, `mcp --allow-external-llm` |
 | `tui` | Live `ratatui` terminal UI (`--tui`, auto-disabled on non-TTY) | `run --tui` |
 | `dashboard` | Embedded `axum` + `rust-embed` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |
 
@@ -150,8 +151,8 @@ loadbench diff \
 | :--- | :--- |
 | `0` | Pass — run completed and all thresholds / baseline diffs passed |
 | `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
-| `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
-| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`), invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
+| `2` | Aborted — `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or two-stage `SIGINT` received (takes precedence over `1`) |
+| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`/`llm`), unpriced non-loopback LLM model, or a missing LLM `max_tokens` or operator price under an operator-policy cost cap, `loadbench mcp --allow-external-llm` without an operator cost cap, invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
 | `4` | Runtime / Cluster error — internal execution or distributed transport failure |
 
 ---
@@ -171,6 +172,19 @@ loadbench replay --spec examples/replay.yaml
 ```
 
 See the [CLI reference](./cli-reference.md#loadbench-compare) for every flag and exit code.
+
+### LLM & Agentic Benchmarks (`--features llm`)
+
+```bash
+# Benchmark a local OpenAI-compatible model server (vLLM on :8000, Ollama on :11434, ...)
+loadbench validate examples/llm-openai-chat.yaml
+loadbench run examples/llm-openai-chat.yaml --allow-loopback --output-json llm.json
+
+# Multi-turn agent tasks with tool calls; stop gracefully (exit 2) once $1 of estimated spend is reached
+loadbench run examples/llm-agentic-loop.yaml --allow-loopback --max-cost-usd 1
+```
+
+Reports gain `llm_ttft`, `llm_itl`, `llm_tpot`, `llm_tokens_per_sec`, `agent_turns` and friends, plus `summary.llm_cost`. A non-loopback model needs a `pricing:` entry (the built-in table is empty), and provider keys (`authorization`, `x-api-key`, `x-goog-api-key`, `openai-organization`) are always redacted. See [Protocols §5a](./protocols-and-scripting.md#5a-llm-streaming-profiles---features-llm) and [LLM cost guardrails](./security-and-safety.md#llm-cost-guardrails---features-llm).
 
 ---
 

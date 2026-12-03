@@ -1,0 +1,86 @@
+# LLM streaming benchmark (requires a build with `--features llm`).
+#
+# `kind: llm` steps use the `sse:` block; `sse.profile` selects the provider wire format
+# (default `openai_chat`, which also covers vLLM, Ollama, Azure OpenAI and most gateways):
+#   openai_chat | openai_responses | anthropic_messages | gemini_sse | custom_sse
+# The same `sse.profile` key also works on SSE steps inside `kind: mixed`.
+#
+# This example targets a local OpenAI-compatible server on loopback; run it with
+# `loadbench run examples/llm-chat.yaml --allow-loopback`.
+#
+# Cost guardrails: the built-in pricing table is empty. Loopback targets cost $0 unless priced;
+# a non-loopback target needs a `pricing` entry for its model (or "*"), else the run exits 3.
+# The prices below are placeholders; use your provider's current rates.
+# `safety.max_estimated_cost_usd` (or `--max-cost-usd`) stops the run gracefully with exit 2
+# once the estimated spend reaches it.
+#
+# Hosted provider: set `target` to the provider URL, list it in `safety.allow_hosts`, and add the
+# credential header, e.g. `authorization: "Bearer ${LLM_API_KEY}"` (Anthropic: `x-api-key`,
+# Gemini: `x-goog-api-key`). Those headers are redacted from every report and error record and
+# are stripped on cross-origin redirects. Under `loadbench mcp`, external LLM targets are
+# rejected unless the operator passes `--allow-external-llm` and `--max-cost-usd`.
+version: "1"
+kind: "llm"
+target: "http://127.0.0.1:8000"
+
+pricing:
+  example-model:
+    input_per_1m: 3.0
+    output_per_1m: 15.0
+    cached_per_1m: 0.3
+    reasoning_per_1m: 15.0
+
+safety:
+  max_in_flight: 8
+  max_estimated_cost_usd: 2.0
+
+phases:
+  - name: "steady_chat"
+    executor: "constant-vus"
+    vus: 2
+    duration: "30s"
+
+scenarios:
+  - name: "chat"
+    # LLM steps are never retried implicitly. List 429 here to retry rate-limited calls
+    # (integer-second Retry-After honoured, capped at 2s); every attempt, including each 429,
+    # is counted in the LLM telemetry, and a 429 is charged $0.
+    retry_on:
+      statuses: [429]
+      max_retries: 2
+      backoff: "exponential"
+    steps:
+      - name: "ask"
+        sse:
+          # `kind: llm` steps default to POST.
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          json:
+            model: "example-model"
+            max_tokens: 256            # bounds the per-call cost reservation
+            stream: true
+            stream_options: { include_usage: true }
+            messages:
+              - { role: "user", content: "Summarise the plot of Hamlet in two sentences." }
+        checks:
+          - status: 200
+
+      # A provider without a built-in profile: decode with JSONPaths.
+      # - name: "ask_custom"
+      #   sse:
+      #     path: "/generate_stream"
+      #     profile: "custom_sse"
+      #     json: { prompt: "hello", max_new_tokens: 128 }   # needs a pricing entry (or "*")
+      #     custom:
+      #       content: "$.token.text"
+      #       finish_reason: "$.details.finish_reason"
+      #       prompt_tokens: "$.details.prompt_tokens"
+      #       completion_tokens: "$.details.generated_tokens"
+
+thresholds:
+  - "http_req_failed < 0.01"
+  # LLM telemetry gates (see docs/yaml-reference.md §6c / §7).
+  - "llm_ttft{quantile:p95} < 2s"
+  - "llm_tpot{quantile:p50} < 100ms"
+  - "llm_tokens_per_sec{type:output} > 5"
+  - "llm_rate_limited == 0"

@@ -45,6 +45,10 @@ pub struct RunArgs {
     /// Operator max_in_flight ceiling override
     #[arg(long)]
     pub max_in_flight: Option<u64>,
+    /// LLM spend cap in USD (e.g. `5` or `0.25`), enforced as exact nano-USD; the run stops
+    /// gracefully with exit 2 when reached. Can only lower `--policy` / spec caps
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
     /// Optional path to write the JSON run summary
     #[arg(long, visible_alias = "output")]
     pub output_json: Option<PathBuf>,
@@ -281,6 +285,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        max_estimated_cost_usd: args.max_cost_nano_usd,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -375,6 +380,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&op_policy))
         .with_allow_metrics_server(true);
+    // One LLM cost ledger for every `--repeat` iteration: the budget is cumulative.
+    #[cfg(feature = "llm")]
+    let runner_options = runner_options.with_cost_ledger(Arc::new(
+        loadbench_core::safety::CostLedger::new(effective.max_estimated_cost_usd),
+    ));
 
     let build_runner = || {
         ScenarioRunner::new_with_options(
@@ -547,6 +557,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             let mut report = build_run_report_with_details(&spec, &detailed, elapsed_secs);
             if repeat > 1 {
                 report.repeat_runs = build_repeat_run_samples(&spec, &runs);
+                // `CostLedger` is shared cumulatively across `--repeat` iterations, so surface the
+                // final iteration's snapshot (total settled spend and `budget_exhausted` state).
+                if let Some(final_cost) = runs.last().and_then(|(d, _)| d.summary.llm_cost.clone())
+                {
+                    report.summary.llm_cost = Some(final_cost);
+                }
             }
             let any_aborted = runs
                 .iter()
@@ -597,6 +613,9 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 summary.p95_service_ms,
                 summary.p99_service_ms,
             );
+            if let Some(llm) = &summary.llm {
+                println!("{}", format_llm_summary_line(llm));
+            }
 
             let baseline_failed = if let Some(baseline_path) = &args.baseline {
                 match evaluate_baseline_diff(
@@ -839,8 +858,6 @@ fn assemble_run_report(
     threshold_outcomes: &[loadbench_core::engine::RunThresholdOutcome],
     elapsed_secs: f64,
 ) -> loadbench_report::RunReport {
-    use std::collections::BTreeMap;
-
     let mut env = loadbench_report::EnvironmentFingerprint::capture();
     env.target_host = Some(spec.target.clone());
 
@@ -866,6 +883,14 @@ fn assemble_run_report(
         })
         .collect();
 
+    let mut metrics = std::collections::BTreeMap::new();
+    if let Some(llm) = &summary.llm {
+        metrics.extend(llm_report_metrics(llm));
+    }
+    if let Some(agentic) = &summary.agentic {
+        metrics.extend(loadbench_report::agentic_report_metrics(agentic));
+    }
+
     loadbench_report::RunReport {
         schema_version: loadbench_report::SCHEMA_VERSION.to_string(),
         run_id: loadbench_report::generate_run_id(),
@@ -888,7 +913,8 @@ fn assemble_run_report(
             iterations_total: summary.completed_iterations + summary.interrupted_iterations,
             retries_total: summary.retries_total,
             http_req_duration_ms: stats,
-            metrics: BTreeMap::new(),
+            metrics,
+            llm_cost: summary.llm_cost.clone(),
         },
         thresholds,
         errors,
@@ -896,6 +922,43 @@ fn assemble_run_report(
         repeat_runs: Vec::new(),
         capacity: None,
     }
+}
+
+/// One-line console summary of the run's LLM telemetry (#113).
+pub(crate) fn format_llm_summary_line(
+    llm: &loadbench_core::metrics::LlmTelemetrySummary,
+) -> String {
+    let finish = llm
+        .finish_reasons
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let valid = llm
+        .tool_call_valid_rate()
+        .map_or_else(|| "-".to_string(), |r| format!("{:.2}%", r * 100.0));
+    format!(
+        "llm: requests={} ttft_p95={:.2}ms itl_p95={:.2}ms tpot_p95={:.2}ms \
+         tok/s(in={:.1} out={:.1} cached={:.1}) rate_limited={} tool_call_valid={} finish={{{}}}",
+        llm.calls,
+        llm.ttft.p95_ms,
+        llm.itl.p95_ms,
+        llm.tpot.p95_ms,
+        llm.input_tokens_per_sec,
+        llm.output_tokens_per_sec,
+        llm.cached_tokens_per_sec,
+        llm.rate_limited,
+        valid,
+        finish,
+    )
+}
+
+/// `llm_*` entries of `RunReport.summary.metrics` (moved to `loadbench_report` so MCP
+/// `get_results` reports carry them too).
+pub(crate) fn llm_report_metrics(
+    llm: &loadbench_core::metrics::LlmTelemetrySummary,
+) -> std::collections::BTreeMap<String, loadbench_report::MetricSummary> {
+    loadbench_report::llm_report_metrics(llm)
 }
 
 pub(crate) fn evaluate_baseline_diff(
@@ -1008,6 +1071,7 @@ pub(crate) mod tests {
             teardown: Default::default(),
             errors: Vec::new(),
             dispatch_lag_p99_ms: 0.0,
+            ..Default::default()
         }
     }
 
@@ -1190,6 +1254,7 @@ pub(crate) mod tests {
 
     fn default_run_args(spec: PathBuf) -> RunArgs {
         RunArgs {
+            max_cost_nano_usd: None,
             spec,
             dry_run: false,
             smoke: false,
@@ -1233,6 +1298,10 @@ pub(crate) mod tests {
                 "version: \"1\"\nkind: \"sse\"\ntarget: \"https://sse.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/events\"\n",
             ),
             (
+                "llm",
+                "version: \"1\"\nkind: \"llm\"\ntarget: \"https://llm.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/v1/chat/completions\"\n          json:\n            model: \"test-model\"\n            stream: true\n",
+            ),
+            (
                 "http3",
                 "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
             ),
@@ -1257,6 +1326,7 @@ pub(crate) mod tests {
                 // In both slim builds (UnsupportedFeature) and pre-Phase-2 protocol builds (guard),
                 // non-ready specs fail cleanly with ExitCode::from(3).
                 if matches!(label, "grpc" | "ws" | "sse") && !cfg!(feature = "protocols")
+                    || label == "llm" && !cfg!(feature = "llm")
                     || label == "http3" && !cfg!(feature = "http3")
                     || label == "telemetry" && !cfg!(feature = "telemetry")
                     || label == "hooks" && !cfg!(feature = "scripting")
@@ -2315,6 +2385,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn assemble_run_report_populates_llm_metrics_and_evaluates_llm_thresholds() {
+        let stats = |v: f64| loadbench_core::engine::LatencyStatsMs {
+            samples: 4,
+            min_ms: v,
+            mean_ms: v,
+            p50_ms: v,
+            p90_ms: v,
+            p95_ms: v,
+            p99_ms: v,
+            p999_ms: v,
+            max_ms: v,
+        };
+        let mut llm = loadbench_core::metrics::LlmTelemetrySummary {
+            calls: 4,
+            rate_limited: 1,
+            input_tokens: 400,
+            output_tokens: 80,
+            ttft: stats(120.0),
+            itl: stats(15.0),
+            tpot: stats(18.0),
+            e2e: stats(900.0),
+            output_tokens_per_sec: 40.0,
+            input_tokens_per_sec: 200.0,
+            tool_calls_total: 2,
+            tool_calls_valid: 1,
+            ..Default::default()
+        };
+        llm.finish_reasons.insert("stop".into(), 2);
+        llm.finish_reasons.insert("tool_calls".into(), 1);
+        let mut summary = make_summary(10.0, 20.0, 30.0);
+        summary.llm = Some(llm.clone());
+        let spec = minimal_spec(vec![
+            "llm_ttft{quantile:p95} < 200ms".into(),
+            "llm_tpot < 10ms".into(),
+            "llm_tokens_per_sec > 30".into(),
+            "llm_tool_call_valid_rate >= 0.5".into(),
+            "llm_rate_limited == 0".into(),
+        ]);
+        let report = build_run_report(&spec, &summary, 2.0);
+        let m = &report.summary.metrics;
+        assert_eq!(m["llm_ttft"].unit, "ms");
+        assert!((m["llm_ttft"].stats.p95 - 120.0).abs() < f64::EPSILON);
+        assert_eq!(m["llm_ttft"].stats.samples, 4);
+        assert!((m["llm_tpot"].stats.p50 - 18.0).abs() < f64::EPSILON);
+        assert!((m["llm_itl"].stats.p99 - 15.0).abs() < f64::EPSILON);
+        assert_eq!(m["llm_tokens_per_sec"].unit, "tok/s");
+        assert!((m["llm_tokens_per_sec"].stats.p95 - 40.0).abs() < f64::EPSILON);
+        assert!((m["llm_input_tokens_per_sec"].stats.mean - 200.0).abs() < f64::EPSILON);
+        assert!((m["llm_tool_call_valid_rate"].stats.p50 - 0.5).abs() < f64::EPSILON);
+        assert!((m["llm_rate_limited"].stats.max - 1.0).abs() < f64::EPSILON);
+        assert!((m["llm_finish_reason:stop"].stats.p50 - 2.0).abs() < f64::EPSILON);
+        assert!((m["llm_output_tokens"].stats.p50 - 80.0).abs() < f64::EPSILON);
+        // Compare / baseline_diff read the same entries.
+        assert_eq!(
+            report
+                .metric_stats("llm_ttft")
+                .and_then(|s| s.quantile("p95")),
+            Some(120.0)
+        );
+        let passed: Vec<bool> = report.thresholds.iter().map(|t| t.passed).collect();
+        assert_eq!(passed, vec![true, false, true, true, false]);
+        assert_eq!(report.thresholds[0].actual.as_deref(), Some("120.000ms"));
+
+        // Empty distributions are omitted; no tool calls means no valid-rate entry.
+        let empty = llm_report_metrics(&loadbench_core::metrics::LlmTelemetrySummary {
+            calls: 1,
+            ..Default::default()
+        });
+        assert!(!empty.contains_key("llm_ttft"));
+        assert!(!empty.contains_key("llm_tool_call_valid_rate"));
+        assert!(empty.contains_key("llm_requests"));
+        let line = format_llm_summary_line(&llm);
+        assert!(
+            line.contains("ttft_p95=120.00ms") && line.contains("finish={stop:2,tool_calls:1}")
+        );
+
+        // Without LLM telemetry the report carries no llm_* metrics and llm thresholds fail closed.
+        let report = build_run_report(&spec, &make_summary(10.0, 20.0, 30.0), 2.0);
+        assert!(
+            report
+                .summary
+                .metrics
+                .keys()
+                .all(|k| !k.starts_with("llm_"))
+        );
+        assert!(!report.thresholds[0].passed);
+        assert!(
+            report.thresholds[4].passed,
+            "llm_rate_limited is 0 with no LLM calls"
+        );
+    }
+
+    #[test]
     fn run_args_accepts_output_alias_and_comma_delimited_tags() {
         use clap::Parser;
 
@@ -2337,5 +2500,42 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(cli.args.output_json, Some(PathBuf::from("out.json")));
         assert_eq!(cli.args.tags, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn max_cost_usd_flag_parses_to_exact_nano_usd_and_rejects_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+
+        let cli = Cli::try_parse_from(["run", "spec.yaml", "--max-cost-usd", "2.5"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(2_500_000_000));
+        let cli = Cli::try_parse_from(["run", "spec.yaml"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, None);
+        for bad in ["0", "-1", "NaN", "inf", "abc", "1e-12"] {
+            assert!(
+                Cli::try_parse_from(["run", "spec.yaml", "--max-cost-usd", bad]).is_err(),
+                "--max-cost-usd {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn max_cost_usd_flag_narrows_the_effective_policy() {
+        let cli = OperatorCliOverrides {
+            max_estimated_cost_usd: Some(3_000_000_000),
+            ..Default::default()
+        };
+        let spec_safety = loadbench_core::config::SafetyConfig {
+            max_estimated_cost_usd: Some(5_000_000_000),
+            ..Default::default()
+        };
+        let eff = OperatorPolicy::from_cli(&cli).intersect(&spec_safety);
+        assert_eq!(eff.max_estimated_cost_usd, Some(3_000_000_000));
+        assert!(!eff.operator_managed, "CLI-only runs are standalone");
     }
 }

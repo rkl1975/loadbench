@@ -579,6 +579,45 @@ impl CostLedger {
         }
     }
 
+    /// Budget still available (`cap - committed`), or `None` without a cap.
+    #[must_use]
+    pub fn remaining(&self) -> Option<u64> {
+        self.cap
+            .map(|cap| cap.saturating_sub(self.committed.load(Ordering::SeqCst)))
+    }
+
+    /// Atomically reserve `min(max_nano_usd, cap - committed)` — the largest grant that still fits
+    /// the cap (#181: an MCP session hands each `run_test` / `find_limit` a slice of its remaining
+    /// `--max-cost-usd` budget). Without a cap the full `max_nano_usd` is reserved. Fails (without
+    /// tripping the breaker) when nothing is left or the breaker has already tripped.
+    pub fn reserve_up_to(&self, max_nano_usd: u64) -> Result<CostReservation, BudgetExhausted> {
+        let Some(cap) = self.cap else {
+            return self.reserve(max_nano_usd);
+        };
+        let refuse = || {
+            self.reservations_denied.fetch_add(1, Ordering::Relaxed);
+            BudgetExhausted {
+                requested_nano_usd: max_nano_usd,
+                cap_nano_usd: cap,
+            }
+        };
+        if self.is_tripped() {
+            return Err(refuse());
+        }
+        let grant_for = |c: u64| cap.saturating_sub(c).min(max_nano_usd);
+        match cas_update(&self.committed, |c| {
+            let grant = grant_for(c);
+            (grant > 0).then(|| c.saturating_add(grant))
+        }) {
+            Ok(prev) => {
+                let granted = grant_for(prev);
+                add_saturating(&self.reserved, granted);
+                Ok(CostReservation { nano_usd: granted })
+            }
+            Err(_) => Err(refuse()),
+        }
+    }
+
     /// Phases 2 and 3: replace `reservation` with the reconciled `actual_nano_usd` (refunding any
     /// unused part). Returns `true` if this settlement tripped the breaker (spend reached the cap).
     pub fn settle(&self, reservation: CostReservation, actual_nano_usd: u64) -> bool {
@@ -1077,6 +1116,37 @@ mod tests {
         let s = ledger.snapshot();
         assert_eq!(s.estimated_cost_nano_usd, 7);
         assert_eq!(s.max_estimated_cost_nano_usd, None);
+    }
+
+    #[test]
+    fn ledger_reserve_up_to_grants_remaining_budget() {
+        let ledger = CostLedger::new(Some(1_000));
+        assert_eq!(ledger.remaining(), Some(1_000));
+        let first = ledger.reserve_up_to(600).unwrap();
+        assert_eq!(first.nano_usd, 600);
+        // Only 400 left: the grant shrinks to fit the cap.
+        let second = ledger.reserve_up_to(600).unwrap();
+        assert_eq!(second.nano_usd, 400);
+        assert_eq!(ledger.remaining(), Some(0));
+        // Nothing left: refused, but the breaker is not tripped by a grant request.
+        assert!(ledger.reserve_up_to(1).is_err());
+        assert!(!ledger.is_tripped());
+        // Settling under the grant refunds the unused part.
+        ledger.settle(first, 100);
+        assert_eq!(ledger.remaining(), Some(500));
+        let third = ledger.reserve_up_to(u64::MAX).unwrap();
+        assert_eq!(third.nano_usd, 500);
+        let s = ledger.snapshot();
+        assert_eq!(s.estimated_cost_nano_usd, 100);
+        assert_eq!(s.reserved_nano_usd, 900);
+        assert_eq!(s.reservations_denied, 1);
+    }
+
+    #[test]
+    fn ledger_reserve_up_to_without_cap_reserves_request() {
+        let ledger = CostLedger::new(None);
+        assert_eq!(ledger.remaining(), None);
+        assert_eq!(ledger.reserve_up_to(42).unwrap().nano_usd, 42);
     }
 
     #[test]

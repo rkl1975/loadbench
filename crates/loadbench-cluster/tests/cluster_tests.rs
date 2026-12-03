@@ -229,6 +229,7 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 1);
@@ -497,6 +498,7 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 3);
@@ -663,6 +665,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         },
         // Duplicate (worker-1, 1) packet
         MetricsDeltaMsg {
@@ -683,6 +687,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         },
         // Second worker with high failure count -> trips global abort_on (15/25 = 0.60 > 0.20)
         MetricsDeltaMsg {
@@ -703,6 +709,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             histogram_overflow_total: 0,
             interrupted_iterations_total: 0,
             is_final: false,
+            llm_cost_nano_usd: 0,
+            llm_budget_exhausted: false,
         },
     ];
 
@@ -1427,6 +1435,7 @@ scenarios:
             spec_yaml,
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 2);
@@ -1762,6 +1771,7 @@ scenarios:
                 spec_yaml: spec_yaml.clone(),
                 proto_bundle: Some(pb_inline),
                 connections: Some(2),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -1893,6 +1903,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(pb_streamed),
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -2049,6 +2060,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(2),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -2401,6 +2413,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -2563,6 +2576,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -2663,6 +2677,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: None,
                 connections,
+                max_estimated_cost_nano_usd: None,
             })
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2906,6 +2921,7 @@ scenarios:
                         .unwrap(),
                     proto_bundle: Some(bundle.to_proto_bundle()),
                     connections: Some(0),
+                    max_estimated_cost_nano_usd: None,
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -2977,6 +2993,7 @@ scenarios:
                         .unwrap(),
                     proto_bundle: None,
                     connections: Some(0),
+                    max_estimated_cost_nano_usd: None,
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3123,6 +3140,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(2),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -3261,6 +3279,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: None,
                 connections: Some(1),
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -3517,6 +3536,7 @@ scenarios:
                 spec_yaml,
                 proto_bundle: None,
                 connections: None,
+                max_estimated_cost_nano_usd: None,
             })
             .await;
 
@@ -3771,6 +3791,7 @@ scenarios:
             spec_yaml: serde_json::to_string(&worker_spec).unwrap(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4200,6 +4221,7 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: Some(2),
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 3);
@@ -4388,6 +4410,8 @@ async fn reap_dropped_workers_handles_lease_expiry_closed_stream_and_ignores_fin
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
         .await
@@ -4566,6 +4590,7 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: Some(2),
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 2);
@@ -4698,6 +4723,7 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: Some(2),
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4773,6 +4799,8 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c_live
         .stream_metrics(tokio_stream::iter(vec![final_msg]))
@@ -4862,6 +4890,7 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4975,6 +5004,8 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c_live
         .stream_metrics(tokio_stream::iter(vec![final_msg]))
@@ -5075,6 +5106,7 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
         })
         .await;
     assert_eq!(delivered, 2);
@@ -5119,6 +5151,8 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
         histogram_overflow_total: 0,
         interrupted_iterations_total: 0,
         is_final: true,
+        llm_cost_nano_usd: 0,
+        llm_budget_exhausted: false,
     };
     c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
         .await
@@ -5223,6 +5257,9 @@ async fn pre_v05_workers_are_refused_for_specs_using_v05_fields() {
     );
 }
 
+// The coordinator itself needs the `llm` feature to accept an LLM spec; a slim coordinator
+// refuses it earlier with `UnsupportedFeature`, before any worker parity check.
+#[cfg(feature = "llm")]
 #[tokio::test]
 async fn workers_without_llm_are_refused_for_llm_specs() {
     use loadbench_cluster::pb::CompiledFeatures as PbCompiledFeatures;

@@ -302,6 +302,7 @@ Usage: loadbench mcp [OPTIONS]
 | `--allow-setup-teardown` | `false` | Explicit opt-in to run `setup`/`teardown` in MCP specs |
 | `--allow-rhai` | `false` | Explicit opt-in to allow `rhai` scripting hooks in MCP specs |
 | `--allow-object-store` | `false` | Explicit opt-in to allow remote `object_store` URIs in MCP specs |
+| `--max-cost-usd <USD>` | none | Session-wide LLM spend cap (`--features llm`), e.g. `5` or `0.25`; converted once to exact nano-USD (`NaN`/`Inf`/`<= 0` rejected). `min`-intersected with a `--policy` `max_estimated_cost_usd`. Enforced **cumulatively across every `run_test` / `find_limit` call** of the server: each call is granted `min(effective cap, remaining session budget)` and refunds what it did not spend when it finishes; a call made while the budget is spent or fully held by running tests is rejected (`LLM cost budget exhausted`) |
 
 > **Note:** In MCP mode, `telemetry.metrics_server` is disabled (`allow_metrics_server: false`), telemetry collector URLs are governed by `--policy` / operator CIDRs (never `spec.safety.allow_hosts`), and `grpc.proto_files`, `grpc.descriptor_set`, `grpc.include_paths`, plus context-scoped `hooks.*.path` (when `--allow-rhai` is enabled) are jailed via `cap-std`.
 
@@ -339,6 +340,7 @@ Usage: loadbench coordinator [OPTIONS]
 - `--min-workers <N>` (default `1`) — Minimum number of workers required before starting `--spec` pre-flight and dispatch
 - `--connections <N>` — Total gRPC/WS connections to shard across workers. Within a worker, a mixed spec splits its share evenly across distinct gRPC/WS targets (at least one connection per target).
 - `--tls-ca <PATH>` — Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS
+- `--max-cost-usd <USD>` — Cluster-wide LLM spend cap (`--features llm`), exact nano-USD, `min`-intersected with `--policy` and `safety.max_estimated_cost_usd`. Each of the `W` dispatched workers receives `floor(cap / W)` nano-USD in `StartRunCommand.max_estimated_cost_nano_usd`; the coordinator sums worker-reported spend and broadcasts `StopCommand` (exit `2`) when the cluster total reaches the cap or any worker exhausts its shard. See [Distributed Cluster §3](./distributed-cluster.md#3-protocol-feature-parity--pacing-guarantees)
 
 ### `loadbench worker`
 

@@ -9,8 +9,8 @@ pub mod tools;
 
 pub use http_auth::{HttpAuthConfig, HttpAuthError, HttpAuthLayer, MtlsConfig, MtlsPeerVerified};
 pub use sandbox::{
-    ClampedRate, MAX_JAILED_READ_BYTES, McpSandbox, McpSandboxConfig, SandboxEnv, SandboxError,
-    UntrustedResponseBody, ValidatedMcpSpec, WorkspaceJail, frame_error_records,
+    ClampedRate, MAX_JAILED_READ_BYTES, McpRunBudget, McpSandbox, McpSandboxConfig, SandboxEnv,
+    SandboxError, UntrustedResponseBody, ValidatedMcpSpec, WorkspaceJail, frame_error_records,
     frame_untrusted_response_body,
 };
 pub use server::{

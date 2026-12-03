@@ -80,7 +80,7 @@ Fail-closed rules (exit `3` at pre-flight):
 - Under an operator policy or the MCP sandbox, spec `pricing` is floored field-wise at the operator `pricing` rates, so YAML cannot under-price tokens against an operator cap.
 - A call that reaches the choke point without a pre-flight pricing rule is refused whenever a cap is active.
 
-The settled estimate is written to `RunReport.summary.llm_cost`. `run --repeat` and `find-limit` share one ledger across repeats / probes. Distributed cluster sharding of the cap (`floor(cap / W)`) and `loadbench mcp --max-cost-usd` are tracked separately (#181).
+The settled estimate is written to `RunReport.summary.llm_cost`. `run --repeat` and `find-limit` share one ledger across repeats / probes. Distributed runs (`loadbench coordinator --max-cost-usd` or a spec / policy cap) shard the cap as `floor(cap / W)` nano-USD per worker and the coordinator broadcasts `StopCommand` (exit `2`) when the cluster-wide settled spend reaches the cap or a worker exhausts its shard ([Distributed Cluster §3](./distributed-cluster.md#3-protocol-feature-parity--pacing-guarantees)). `loadbench mcp --max-cost-usd` is a session-wide budget enforced cumulatively across all `run_test` / `find_limit` calls ([Integrations §1](./integrations.md#1-mcp-server-loadbench-mcp)).
 
 ---
 

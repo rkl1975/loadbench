@@ -74,6 +74,13 @@ fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
     let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = Arc::clone(&recorded);
     let lt_json = serde_json::to_vec(lt).unwrap();
+    let ltc_json = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTestCluster",
+        "metadata": { "name": "pool1", "namespace": "ns", "uid": "uid-pool", "resourceVersion": "1" },
+        "spec": { "poolSize": 3 },
+    }))
+    .unwrap();
     tokio::spawn(async move {
         while let Some((req, send)) = handle.next_request().await {
             let method = req.method().to_string();
@@ -84,7 +91,10 @@ fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
                 path.clone(),
                 String::from_utf8_lossy(&body).into(),
             ));
+            let is_pool = path.contains("/loadtestclusters/");
             let (code, out) = match method.as_str() {
+                // Pool claim (`warm_pool::claim_pool`): GET then optimistic status PATCH.
+                "GET" | "PATCH" if is_pool => (200, ltc_json.clone()),
                 "GET" => (
                     404,
                     br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"nf"}"#.to_vec(),
@@ -145,7 +155,6 @@ fn coordinator_job_args_env_labels_and_hardening() {
         "/etc/loadbench/tls/coordinator.key",
         "/etc/loadbench/spec/loadbench.yaml",
         "/etc/loadbench/policy/policy.yaml",
-        "$(JOIN_TOKEN)",
         "5s",
     ] {
         assert!(
@@ -153,8 +162,15 @@ fn coordinator_job_args_env_labels_and_hardening() {
             "missing {needle}: {args:?}"
         );
     }
+    // Never on argv (visible in /proc and `kubectl describe`).
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "--token" || a.contains("JOIN_TOKEN"))
+    );
     // The join token comes from the Secret, never inline.
     let env = c.env.as_ref().unwrap();
+    assert_eq!(env[0].name, "LOADBENCH_JOIN_TOKEN");
     let sel = env[0]
         .value_from
         .as_ref()
@@ -217,7 +233,12 @@ fn worker_job_parallelism_endpoint_and_policy_flags() {
         .iter()
         .map(|e| e.name.as_str())
         .collect();
-    assert_eq!(env_names, ["CA_PIN_SHA256", "JOIN_TOKEN"]);
+    assert_eq!(env_names, ["CA_PIN_SHA256", "LOADBENCH_JOIN_TOKEN"]);
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "--token" || a.contains("JOIN_TOKEN"))
+    );
     assert_eq!(
         job.metadata.labels.as_ref().unwrap()["loadbench.dev/role"],
         "worker"
@@ -298,7 +319,7 @@ async fn reconcile_creates_children_and_finalizer() {
 }
 
 #[tokio::test]
-async fn reconcile_with_cluster_ref_skips_worker_job() {
+async fn reconcile_with_cluster_ref_uses_pool_secret_and_service() {
     let (ctx, handle) = make_ctx(true);
     let lt = make_lt(serde_json::json!({
         "spec": { "clusterRef": "pool1" },
@@ -307,12 +328,81 @@ async fn reconcile_with_cluster_ref_skips_worker_job() {
     let rec = spawn_fake_api(handle, &lt);
     reconcile(Arc::new(lt), ctx).await.unwrap();
     let reqs = rec.lock().unwrap().clone();
+    // The pool is claimed (GET + status PATCH with the LoadTest name).
+    assert!(has(
+        &rec,
+        "GET",
+        "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtestclusters/pool1"
+    ));
+    let claim = reqs
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p.ends_with("/loadtestclusters/pool1/status"))
+        .expect("claim patch");
+    assert!(claim.2.contains("lt1"), "claim body: {}", claim.2);
+    // No per-run CA / Secret: the pool's Secret is used.
+    assert!(
+        !reqs
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/secrets"))
+    );
+    // No worker Job; the pool's coordinator Job + Service are created, owned by the LoadTest.
     let jobs: Vec<_> = reqs
         .iter()
         .filter(|(m, p, _)| m == "POST" && p.ends_with("/jobs"))
         .collect();
     assert_eq!(jobs.len(), 1);
-    assert!(jobs[0].2.contains("lt1-coordinator"));
+    let job: serde_json::Value = serde_json::from_str(&jobs[0].2).unwrap();
+    assert_eq!(job["metadata"]["name"], "pool1-coordinator");
+    assert_eq!(job["metadata"]["ownerReferences"][0]["kind"], "LoadTest");
+    assert_eq!(job["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+    let pod = &job["spec"]["template"]["spec"];
+    let tls = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "tls-certs")
+        .unwrap();
+    assert_eq!(tls["secret"]["secretName"], "pool1-mtls");
+    let env = &pod["containers"][0]["env"][0];
+    assert_eq!(env["name"], "LOADBENCH_JOIN_TOKEN");
+    assert_eq!(env["valueFrom"]["secretKeyRef"]["name"], "pool1-mtls");
+    let svc = reqs
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p.ends_with("/services"))
+        .expect("service");
+    let svc: serde_json::Value = serde_json::from_str(&svc.2).unwrap();
+    assert_eq!(svc["metadata"]["name"], "pool1-coordinator");
+    assert_eq!(svc["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+}
+
+#[tokio::test]
+async fn reconcile_delete_with_cluster_ref_keeps_pool_secret() {
+    let (ctx, handle) = make_ctx(true);
+    let lt = make_lt(serde_json::json!({
+        "spec": { "clusterRef": "pool1" },
+        "metadata": {
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+            "finalizers": [FINALIZER]
+        }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+    assert!(has(
+        &rec,
+        "DELETE",
+        "/apis/batch/v1/namespaces/ns/jobs/pool1-coordinator"
+    ));
+    assert!(has(
+        &rec,
+        "DELETE",
+        "/api/v1/namespaces/ns/services/pool1-coordinator"
+    ));
+    let reqs = rec.lock().unwrap().clone();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && p.contains("/secrets/"))
+    );
 }
 
 #[tokio::test]

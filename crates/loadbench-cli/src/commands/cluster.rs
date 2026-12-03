@@ -124,12 +124,16 @@ pub struct WorkerArgs {
     /// Worker client private key PEM path for mTLS
     #[arg(long)]
     pub key: Option<PathBuf>,
-    /// Join token (raw secret or ca256:<sha256>:<secret>)
+    /// Join token (raw secret or ca256:<sha256>:<secret>); falls back to env LOADBENCH_JOIN_TOKEN
     #[arg(long)]
     pub token: Option<String>,
     /// Explicit SHA-256 fingerprint pin for the coordinator CA certificate
     #[arg(long)]
     pub ca_pin: Option<String>,
+    /// Warm-pool mode: serve up to N runs back-to-back, resetting state between runs
+    /// (falls back to env LOADBENCH_MAX_RUNS; default: a single run)
+    #[arg(long, value_name = "N")]
+    pub max_runs: Option<u64>,
     /// Worker identifier
     #[arg(long)]
     pub worker_id: Option<String>,
@@ -343,7 +347,12 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         })
     };
 
-    let token_secret = match &args.token {
+    let token_arg = args.token.clone().or_else(|| {
+        std::env::var("LOADBENCH_JOIN_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+    });
+    let token_secret = match &token_arg {
         Some(raw) => match ParsedJoinToken::parse(raw) {
             Ok(parsed) => Some(parsed.secret),
             Err(err) => {
@@ -1071,6 +1080,13 @@ async fn execute_coordinator_with_spec(
 
 /// Execute `loadbench worker`.
 pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
+    let max_runs = match worker_max_runs(args) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(3);
+        }
+    };
     let security = match build_worker_security_config(args) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -1149,17 +1165,32 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
             metrics_flush_interval: None,
         };
 
-        match run_worker_session_with_options(
-            &security,
-            worker_id,
-            policy_ceiling,
-            state,
-            shutdown_rx,
-            ConnectRetryConfig::default(),
-            session_opts,
-        )
-        .await
-        {
+        let result = if let Some(max_runs) = max_runs {
+            loadbench_cluster::worker_reset::run_warm_worker_loop(
+                &security,
+                worker_id,
+                policy_ceiling,
+                state,
+                shutdown_rx,
+                ConnectRetryConfig::default(),
+                session_opts,
+                Some(max_runs),
+            )
+            .await
+            .map(|_| ())
+        } else {
+            run_worker_session_with_options(
+                &security,
+                worker_id,
+                policy_ceiling,
+                state,
+                shutdown_rx,
+                ConnectRetryConfig::default(),
+                session_opts,
+            )
+            .await
+        };
+        match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1169,6 +1200,21 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
     })
 }
 
+/// `--max-runs`, else env `LOADBENCH_MAX_RUNS`; `None` means a single run.
+fn worker_max_runs(args: &WorkerArgs) -> Result<Option<u64>, String> {
+    if args.max_runs.is_some() {
+        return Ok(args.max_runs);
+    }
+    match std::env::var("LOADBENCH_MAX_RUNS") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid LOADBENCH_MAX_RUNS '{raw}'")),
+        _ => Ok(None),
+    }
+}
+
 fn build_worker_security_config(args: &WorkerArgs) -> Result<EndpointSecurityConfig, ClusterError> {
     let ca_cert_pem = args.ca.as_ref().map(std::fs::read).transpose()?;
     let client_cert_pem = args.cert.as_ref().map(std::fs::read).transpose()?;
@@ -1176,7 +1222,11 @@ fn build_worker_security_config(args: &WorkerArgs) -> Result<EndpointSecurityCon
 
     Ok(EndpointSecurityConfig {
         endpoint: args.connect.clone(),
-        token: args.token.clone(),
+        token: args.token.clone().or_else(|| {
+            std::env::var("LOADBENCH_JOIN_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        }),
         allow_insecure_http: args.allow_insecure_http,
         ca_cert_pem,
         client_cert_pem,
@@ -1269,6 +1319,7 @@ mod tests {
             key: None,
             token: None,
             ca_pin: None,
+            max_runs: None,
             worker_id: Some("w1".to_string()),
             allow_insecure_http: true,
             policy: None,

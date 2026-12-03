@@ -63,6 +63,8 @@ async fn reset_after_exhausted_cost_cap_yields_fresh_state() {
     state.local_abort_tripped.store(true, Ordering::SeqCst);
     state.partitioned.store(true, Ordering::SeqCst);
     state.run_completed.store(true, Ordering::SeqCst);
+    state.pause_requested.store(true, Ordering::SeqCst);
+    *state.session_token.lock().unwrap() = Some("dummy-session-token".to_string());
     state.effective_rate_per_sec.store(500, Ordering::SeqCst);
     *state.run_error.lock().unwrap() = Some("boom".to_string());
     assert!(
@@ -105,9 +107,11 @@ async fn reset_after_exhausted_cost_cap_yields_fresh_state() {
         &state.local_abort_tripped,
         &state.partitioned,
         &state.run_completed,
+        &state.pause_requested,
     ] {
         assert!(!flag.load(Ordering::SeqCst));
     }
+    assert!(state.session_token().is_none());
     assert_eq!(state.effective_rate_per_sec.load(Ordering::SeqCst), 0);
     assert!(state.stop_reason.lock().unwrap().is_none());
     assert!(state.run_error.lock().unwrap().is_none());

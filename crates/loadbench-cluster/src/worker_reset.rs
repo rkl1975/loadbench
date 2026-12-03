@@ -37,6 +37,7 @@ impl WorkerRuntimeState {
             &self.aborted,
             &self.lease_expired,
             &self.run_completed,
+            &self.pause_requested,
         ] {
             flag.store(false, Ordering::SeqCst);
         }
@@ -51,6 +52,11 @@ impl WorkerRuntimeState {
         ] {
             counter.store(0, Ordering::SeqCst);
         }
+        // Pooled session token belongs to the finished session; the next registration mints one.
+        *self
+            .session_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .stop_reason
             .lock()

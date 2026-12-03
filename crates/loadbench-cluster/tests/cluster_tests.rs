@@ -320,7 +320,7 @@ async fn dead_man_lease_expires_at_3x_heartbeat_when_coordinator_stops() {
     let written = write_cluster_certs(
         &dir,
         &["localhost".to_string(), "127.0.0.1".to_string()],
-        &["worker-1".to_string()],
+        &["worker-lease".to_string()],
     )
     .expect("write_cluster_certs");
 
@@ -606,7 +606,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     let written = write_cluster_certs(
         &dir,
         &["localhost".to_string(), "127.0.0.1".to_string()],
-        &["worker-1".to_string()],
+        &["worker-1".to_string(), "worker-2".to_string()],
     )
     .expect("write_cluster_certs");
 
@@ -649,6 +649,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     };
 
     let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+    // Per-worker certs: each stream's deltas must come from the worker whose CN matches.
+    let sec2 = EndpointSecurityConfig {
+        client_cert_pem: Some(std::fs::read(&written.worker_certs[1].1).unwrap()),
+        client_key_pem: Some(std::fs::read(&written.worker_certs[1].2).unwrap()),
+        ..sec.clone()
+    };
+    let (mut client2, _) = connect_coordinator_client(&sec2).await.unwrap();
 
     let mut h1 = new_u32_shard().unwrap();
     h1.record(1_500).unwrap();
@@ -659,7 +666,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     h2.record(3_500).unwrap();
     let enc2 = encode_histogram_v2_deflate(&h2).unwrap();
 
-    let deltas = vec![
+    let deltas_w1 = vec![
         MetricsDeltaMsg {
             worker_id: "worker-1".to_string(),
             run_id: "run-merge-abort".to_string(),
@@ -703,6 +710,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
         },
+    ];
+    let deltas_w2 = vec![
         // Second worker with high failure count -> trips global abort_on (15/25 = 0.60 > 0.20)
         MetricsDeltaMsg {
             worker_id: "worker-2".to_string(),
@@ -728,7 +737,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     ];
 
     let ack = client
-        .stream_metrics(tokio_stream::iter(deltas))
+        .stream_metrics(tokio_stream::iter(deltas_w1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ack.accepted);
+    let ack = client2
+        .stream_metrics(tokio_stream::iter(deltas_w2))
         .await
         .unwrap()
         .into_inner();

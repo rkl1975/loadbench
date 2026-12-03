@@ -107,6 +107,39 @@ pub struct CoordinatorArgs {
     /// lower `--policy` / spec `max_estimated_cost_usd` caps
     #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
     pub max_cost_nano_usd: Option<u64>,
+    /// Live operator consoles (`--ui-bind`, `--tui`; M8 #136 / #143)
+    #[command(flatten)]
+    pub ui: CoordinatorUiArgs,
+}
+
+/// Coordinator live-console flags. `--ui-*` HTTP flags are distinct from the SSRF
+/// `--allow-hosts` target allowlist.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CoordinatorUiArgs {
+    /// Serve the embedded web dashboard on this address with live cluster control
+    /// (requires the `dashboard` feature; non-loopback binds require a bearer token)
+    #[arg(long, value_name = "ADDR")]
+    pub ui_bind: Option<SocketAddr>,
+    /// Dashboard bearer token (also reads LOADBENCH_UI_TOKEN)
+    #[arg(long, value_name = "TOKEN", requires = "ui_bind")]
+    pub ui_bearer_token: Option<String>,
+    /// Additional allowed dashboard `Host` header values (comma-separated)
+    #[arg(long, value_delimiter = ',', value_name = "HOST", requires = "ui_bind")]
+    pub ui_allow_hosts: Vec<String>,
+    /// Additional allowed dashboard `Origin` header values (comma-separated)
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "ORIGIN",
+        requires = "ui_bind"
+    )]
+    pub ui_allow_origins: Vec<String>,
+    /// Run history directory shown by the dashboard (default: ~/.loadbench/runs)
+    #[arg(long, value_name = "PATH", requires = "ui_bind")]
+    pub ui_runs_dir: Option<PathBuf>,
+    /// Interactive terminal console with live cluster controls (requires the `tui` feature)
+    #[arg(long)]
+    pub tui: bool,
 }
 
 /// Arguments for `loadbench worker`.
@@ -287,6 +320,10 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         eprintln!("error: --connections must be at least 1");
         return ExitCode::from(3);
     }
+    let ui_config = match prepare_coordinator_ui(&args.ui) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
 
     let hb_interval = match parse_duration(&args.heartbeat_interval, "$.heartbeat_interval") {
         Ok(d) => d,
@@ -457,6 +494,7 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             token_secret,
             on_worker_drop,
             custom_ca_pem,
+            ui_config,
         ));
     }
 
@@ -478,29 +516,49 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             .clone()
             .unwrap_or_else(loadbench_cluster::new_id);
         let state = Arc::new(
-            CoordinatorState::with_options(
-                run_id,
-                hb_interval,
-                token_secret,
-                on_worker_drop,
-                None,
-            )
-            .with_operator_policy(standalone_policy),
+            CoordinatorState::with_options(run_id, hb_interval, token_secret, on_worker_drop, None)
+                .with_operator_policy(standalone_policy),
         );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let (bound_addr, handle) =
-            match spawn_coordinator_server(args.listen, state, tls, shutdown_rx).await {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: failed to start coordinator: {err}");
-                    return ExitCode::from(4);
-                }
-            };
+        let (bound_addr, handle) = match spawn_coordinator_server(
+            args.listen,
+            Arc::clone(&state),
+            tls,
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: failed to start coordinator: {err}");
+                return ExitCode::from(4);
+            }
+        };
 
         println!("coordinator listening on {bound_addr}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        let _ = tokio::signal::ctrl_c().await;
+        let mut console = match CoordinatorConsole::start(
+            &args.ui,
+            ui_config,
+            &state,
+            &shutdown_rx,
+            format!("coordinator {bound_addr}"),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                shutdown_coordinator_server(shutdown_tx, handle).await;
+                return ExitCode::from(4);
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = console.tui_exited() => {}
+        }
+        console.finish().await;
         match shutdown_coordinator_server_checked(shutdown_tx, handle).await {
             None | Some(Ok(Ok(()))) => ExitCode::SUCCESS,
             Some(Ok(Err(err))) => {
@@ -537,12 +595,138 @@ async fn shutdown_coordinator_server(
     let _ = shutdown_coordinator_server_checked(shutdown_tx, server_handle).await;
 }
 
+#[cfg(feature = "dashboard")]
+type CoordinatorUiConfig = Option<crate::ui::DashboardConfig>;
+#[cfg(not(feature = "dashboard"))]
+type CoordinatorUiConfig = Option<std::convert::Infallible>;
+
+/// Validate `--ui-bind` / `--tui` before any listener starts (exit `3` when the needed
+/// feature is compiled out or the dashboard bind/auth config is unsafe).
+fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig, ExitCode> {
+    if ui.tui && !cfg!(feature = "tui") {
+        eprintln!(
+            "error: --tui requires a loadbench build with the 'tui' feature (rebuild with --features tui)"
+        );
+        return Err(ExitCode::from(3));
+    }
+    #[cfg(feature = "dashboard")]
+    {
+        match ui.ui_bind {
+            None => Ok(None),
+            Some(bind) => crate::ui::build_dashboard_config(
+                bind,
+                ui.ui_runs_dir.clone(),
+                ui.ui_bearer_token.clone(),
+                &ui.ui_allow_hosts,
+                &ui.ui_allow_origins,
+                OperatorPolicy::default(),
+            )
+            .map(Some)
+            .map_err(|msg| {
+                eprintln!("error: {msg}");
+                ExitCode::from(3)
+            }),
+        }
+    }
+    #[cfg(not(feature = "dashboard"))]
+    {
+        if ui.ui_bind.is_some() {
+            eprintln!(
+                "error: --ui-bind requires a loadbench build with the 'dashboard' feature (rebuild with --features cluster,dashboard)"
+            );
+            return Err(ExitCode::from(3));
+        }
+        Ok(None)
+    }
+}
+
+/// Running coordinator consoles (embedded dashboard and/or interactive TUI).
+#[derive(Default)]
+struct CoordinatorConsole {
+    #[cfg(feature = "tui")]
+    tui: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+}
+
+impl CoordinatorConsole {
+    /// Start the dashboard (`--ui-bind`, stopped by `shutdown`) and the TUI (`--tui`).
+    #[allow(clippy::unused_async)]
+    async fn start(
+        ui: &CoordinatorUiArgs,
+        ui_config: CoordinatorUiConfig,
+        state: &Arc<CoordinatorState>,
+        shutdown: &watch::Receiver<bool>,
+        label: String,
+    ) -> Result<Self, String> {
+        #[cfg(feature = "dashboard")]
+        if let Some(mut cfg) = ui_config {
+            // Clamp and report against the coordinator's own operator policy.
+            cfg.policy = state.operator_policy().clone();
+            let (addr, _handle) = crate::ui::attach::spawn_cluster_dashboard(
+                cfg,
+                crate::ui::attach::ClusterControl::Coordinator(Arc::clone(state)),
+                crate::ui::DashboardMode::Coordinator,
+                shutdown.clone(),
+            )
+            .await?;
+            println!("coordinator dashboard listening on http://{addr}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        #[cfg(not(feature = "dashboard"))]
+        let _ = ui_config;
+        let _ = shutdown;
+
+        #[allow(unused_mut)]
+        let mut console = Self::default();
+        #[cfg(feature = "tui")]
+        if ui.tui {
+            if crate::tui::is_interactive_tty() {
+                let (controller, _feeder) =
+                    crate::tui::spawn_coordinator_tui_controller(Arc::clone(state), label);
+                let (finished_tx, finished_rx) = watch::channel(false);
+                let handle = tokio::spawn(async move {
+                    let _ = crate::tui::run_controlled_tui(controller, finished_rx).await;
+                });
+                console.tui = Some((finished_tx, handle));
+            } else {
+                eprintln!("warning: --tui ignored: stdout/stderr is not an interactive terminal");
+            }
+        }
+        #[cfg(not(feature = "tui"))]
+        let _ = (ui, state, label);
+        Ok(console)
+    }
+
+    /// Resolves when the user leaves the TUI; never resolves without a TUI.
+    async fn tui_exited(&mut self) {
+        #[cfg(feature = "tui")]
+        if let Some((_, handle)) = self.tui.as_mut() {
+            let _ = handle.await;
+            self.tui = None;
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+
+    /// Tell the TUI the run finished and wait for it to restore the terminal.
+    async fn finish(self) {
+        #[cfg(feature = "tui")]
+        if let Some((finished_tx, handle)) = self.tui {
+            let _ = finished_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+}
+
 async fn wait_for_pruned_min_workers(
     state: &CoordinatorState,
     min_workers: usize,
     run_id: &str,
 ) -> bool {
     loop {
+        // An operator Stop (RPC, dashboard, or TUI) before dispatch ends the wait.
+        if state.is_stopped() {
+            return false;
+        }
         let _ = state.prune_prerun_dropped_workers().await;
         if state.connected_control_count().await >= min_workers {
             return true;
@@ -567,6 +751,7 @@ async fn execute_coordinator_with_spec(
     token_secret: Option<String>,
     on_worker_drop: OnWorkerDrop,
     custom_ca_pem: Option<Vec<u8>>,
+    ui_config: CoordinatorUiConfig,
 ) -> ExitCode {
     let base_policy = if let Some(policy_path) = &args.policy {
         match OperatorPolicy::from_file(policy_path) {
@@ -758,7 +943,9 @@ async fn execute_coordinator_with_spec(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (bound_addr, server_handle) =
-        match spawn_coordinator_server(args.listen, Arc::clone(&state), tls, shutdown_rx).await {
+        match spawn_coordinator_server(args.listen, Arc::clone(&state), tls, shutdown_rx.clone())
+            .await
+        {
             Ok(v) => v,
             Err(err) => {
                 eprintln!("error: failed to start coordinator: {err}");
@@ -767,6 +954,22 @@ async fn execute_coordinator_with_spec(
         };
     println!("coordinator listening on {bound_addr}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
+    let console = match CoordinatorConsole::start(
+        &args.ui,
+        ui_config,
+        &state,
+        &shutdown_rx,
+        format!("cluster {}", redactor.scrub_url(&spec.target)),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            shutdown_coordinator_server(shutdown_tx, server_handle).await;
+            return ExitCode::from(4);
+        }
+    };
 
     #[cfg(feature = "telemetry")]
     let telemetry_handle = if let Some(compiled) = compiled_telemetry {
@@ -1035,6 +1238,7 @@ async fn execute_coordinator_with_spec(
     if let Some(auth) = auth_handle {
         auth.stop().await;
     }
+    console.finish().await;
 
     if !spec.teardown.is_empty() {
         let signal = ShutdownSignal::new(Arc::clone(&shutdown_ctrl), shutdown_ctrl);
@@ -1211,6 +1415,7 @@ mod tests {
             connections: None,
             tls_ca: None,
             max_cost_nano_usd: None,
+            ui: CoordinatorUiArgs::default(),
         }
     }
 

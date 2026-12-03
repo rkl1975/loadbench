@@ -1,9 +1,13 @@
 //! Per-thread sharded metrics, dispatch-time phase stamping, and label cardinality validation.
 
+pub mod agentic;
 pub mod bench;
 pub mod error_ring;
 pub mod histogram;
 
+pub use agentic::{
+    AGENT_TASK_SUCCESS_RATE_METRIC, AGENT_TURNS_METRIC, AgentTurnStats, AgenticSummary,
+};
 pub use bench::{
     BenchError, BenchmarkConfig, BenchmarkResult, BinarySizeBudget, BinarySizeCheck,
     DEFAULT_FULL_BINARY_BUDGET_BYTES, DEFAULT_SLIM_BINARY_BUDGET_BYTES, check_binary_size_budget,

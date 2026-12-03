@@ -1306,7 +1306,15 @@ fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunRe
                 p99: detailed.service_latency.p99_ms,
                 max: detailed.service_latency.max_ms,
             },
-            metrics: BTreeMap::new(),
+            metrics: summary
+                .agentic
+                .as_ref()
+                .map(|a| {
+                    loadbench_report::agentic_report_metrics(a)
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         thresholds,
         errors,

@@ -251,7 +251,7 @@ fn validate_agentic_loop(
             ));
         }
     }
-    Ok(())
+    super::tool_handlers::validate_tool_handlers(cfg, &base)
 }
 
 /// Validate the `sse.llm` request preset (prompt / dataset / sampling / tools).

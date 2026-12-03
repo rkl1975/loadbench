@@ -378,6 +378,29 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
                 | "max_tool_argument_bytes"
                 | "max_tool_result_bytes",
             ] => return ScalarCoercionKind::Integer,
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "seed"] => {
+                return ScalarCoercionKind::Integer;
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "mock",
+                "is_error",
+            ] => {
+                return ScalarCoercionKind::Boolean;
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "http" | "grpc",
+                "timeout",
+            ] => {
+                return ScalarCoercionKind::Duration;
+            }
             [
                 "checks",
                 _,

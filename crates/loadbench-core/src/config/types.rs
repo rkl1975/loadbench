@@ -193,7 +193,7 @@ pub const MAX_TOOL_PAYLOAD_BYTES: u32 = 64 * 1024;
 /// `max_turns` requests were made. The estimated prompt (`ceil(chars / 4)`) of every request is
 /// kept within `max_context_tokens` by dropping the oldest assistant/tool exchanges.
 /// Supported for the `openai_chat` and `anthropic_messages` profiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgenticLoopConfig {
     /// Maximum LLM requests (turns) per agent task, `1..=256`.
@@ -209,6 +209,116 @@ pub struct AgenticLoopConfig {
     /// Cap on each tool result appended to the conversation, `1..=65536` bytes.
     #[serde(default)]
     pub max_tool_result_bytes: Option<u32>,
+    /// How tool calls are answered, keyed by tool name (`"*"` matches any other tool). Without
+    /// this map every call gets a deterministic `{"tool": <name>, "status": "ok"}` placeholder.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_handlers: BTreeMap<String, ToolHandlerConfig>,
+}
+
+/// `tool_handlers` key that answers every tool without its own entry.
+pub const TOOL_HANDLER_WILDCARD: &str = "*";
+/// Upper bound on `sse.agentic_loop.tool_handlers` entries.
+pub const MAX_TOOL_HANDLERS: usize = 128;
+
+/// How one tool is executed inside an `agentic_loop` (M6 #118). Exactly one of `mock`, `http`
+/// or `grpc` must be set. `stdio` (spawning a local tool process) is always rejected.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolHandlerConfig {
+    /// Answer locally after a seeded latency sample (no network I/O).
+    #[serde(default)]
+    pub mock: Option<MockToolHandlerConfig>,
+    /// Call a live HTTP(S) endpoint whose origin is fixed in YAML.
+    #[serde(default)]
+    pub http: Option<HttpToolHandlerConfig>,
+    /// Call a live unary gRPC method, using the spec-level `grpc` descriptor configuration.
+    #[serde(default)]
+    pub grpc: Option<GrpcToolHandlerConfig>,
+    /// Never allowed: present only so validation can explain why (no process spawning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdio: Option<Value>,
+}
+
+impl ToolHandlerConfig {
+    /// Name of the configured handler kind (`mock`, `http`, `grpc`), `None` when not exactly one.
+    #[must_use]
+    pub fn kind(&self) -> Option<&'static str> {
+        match (
+            self.mock.is_some(),
+            self.http.is_some(),
+            self.grpc.is_some(),
+            self.stdio.is_some(),
+        ) {
+            (true, false, false, false) => Some("mock"),
+            (false, true, false, false) => Some("http"),
+            (false, false, true, false) => Some("grpc"),
+            _ => None,
+        }
+    }
+}
+
+/// Local mock tool: sleeps for a latency sampled from a per-VU seeded `StdRng`, then returns
+/// `result` (strings verbatim, anything else as compact JSON).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MockToolHandlerConfig {
+    /// Latency distribution, same syntax as `think_time`: `20ms`, `uniform(5ms, 50ms)`,
+    /// `normal(20ms, 5ms)` or `exponential(20ms)`. Default: no delay.
+    #[serde(default)]
+    pub latency: Option<String>,
+    /// Static tool result. Default: `{"tool": <name>, "status": "ok"}`.
+    #[serde(default)]
+    pub result: Option<Value>,
+    /// Report the result as a tool error (`is_error` / error tool message).
+    #[serde(default)]
+    pub is_error: bool,
+    /// Seed of the latency `StdRng` (mixed with the VU id). Default `0`.
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+/// Live HTTP tool. `url` is a static `http(s)://host[:port]` origin followed by a path / query
+/// template whose `{arg}` placeholders are replaced with top-level tool arguments, encoded with
+/// `percent_encoding::NON_ALPHANUMERIC`. Placeholders are not allowed in the origin.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpToolHandlerConfig {
+    /// `GET`, `POST` (default), `PUT`, `PATCH` or `DELETE`.
+    #[serde(default)]
+    pub method: Option<String>,
+    pub url: String,
+    /// Static request headers.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// JSON body template. A string that is exactly `"{arg}"` becomes the argument's JSON value;
+    /// `{arg}` inside a longer string is replaced by the scalar's text (JSON-escaped). Default
+    /// for `POST` / `PUT` / `PATCH`: the tool arguments object; `GET` / `DELETE`: no body.
+    #[serde(default)]
+    pub json: Option<Value>,
+    /// Per-call timeout (default: the spec request timeout).
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+/// Live unary gRPC tool. Descriptors come from the spec-level `grpc` block (`proto_files`,
+/// `descriptor_set` or `reflection: true`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcToolHandlerConfig {
+    /// Static `http(s)://host[:port]` origin of the gRPC server.
+    pub target: String,
+    /// Full method name (`package.Service/Method`).
+    pub method: String,
+    /// Static request metadata.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    /// Request message template (same placeholder rules as `http.json`). Default: the tool
+    /// arguments object.
+    #[serde(default)]
+    pub json: Option<Value>,
+    /// Per-call timeout (default: the spec request timeout).
+    #[serde(default)]
+    pub timeout: Option<String>,
 }
 
 impl AgenticLoopConfig {

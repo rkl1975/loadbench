@@ -11,9 +11,10 @@
 //!    [`ToolExecutor`], append the assistant turn and the (`<= 64 KiB`) results, bound the
 //!    context to `max_context_tokens`, and send again — until `stop` or `max_turns` requests.
 //!
-//! Tool execution is pluggable: #118 (mock / HTTP / gRPC `tool_handlers`) and #179 (MCP) provide
-//! real executors; until then the engine uses [`PlaceholderToolExecutor`], which answers every
-//! call immediately with a deterministic JSON acknowledgement.
+//! Tool execution is pluggable: `sse.agentic_loop.tool_handlers` (mock / HTTP / gRPC, #118) are
+//! dispatched by [`super::tool_dispatch::ToolDispatcher`] (#179 adds MCP). Steps without
+//! `tool_handlers` use [`PlaceholderToolExecutor`], which answers every call immediately with a
+//! deterministic JSON acknowledgement.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::llm_exec::{LlmOutcomeSink, run_llm_call};
+use crate::config::MAX_AGENTIC_TURNS;
+pub use crate::metrics::agentic::{AgentTurnStats, AgenticSummary};
 use crate::protocols::llm::LlmStreamSpec;
 use crate::protocols::llm_conversation::{
     ConversationLimits, ConversationState, assistant_tool_turn, truncate_on_char_boundary,
@@ -121,7 +124,7 @@ pub struct AgenticRun {
 }
 
 /// Run-wide agentic-loop counters (one update per finished agent task).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AgenticRunStats {
     pub tasks_started: AtomicU64,
     pub tasks_stopped: AtomicU64,
@@ -131,10 +134,36 @@ pub struct AgenticRunStats {
     pub tasks_failed: AtomicU64,
     pub turns: AtomicU64,
     pub tool_calls_executed: AtomicU64,
+    /// Executed tool calls whose handler reported an error (`is_error`).
+    pub tool_calls_failed: AtomicU64,
     pub tool_calls_dropped: AtomicU64,
     pub tool_arguments_truncated: AtomicU64,
     pub tool_results_truncated: AtomicU64,
     pub context_trims: AtomicU64,
+    /// `turns_per_task[n]` = finished tasks that made exactly `n` LLM requests (exact, lock-free
+    /// distribution behind the `agent_turns` report metric; `n <= MAX_AGENTIC_TURNS`).
+    turns_per_task: Box<[AtomicU64]>,
+}
+
+impl Default for AgenticRunStats {
+    fn default() -> Self {
+        Self {
+            tasks_started: AtomicU64::new(0),
+            tasks_stopped: AtomicU64::new(0),
+            tasks_max_turns: AtomicU64::new(0),
+            tasks_context_exhausted: AtomicU64::new(0),
+            tasks_ended: AtomicU64::new(0),
+            tasks_failed: AtomicU64::new(0),
+            turns: AtomicU64::new(0),
+            tool_calls_executed: AtomicU64::new(0),
+            tool_calls_failed: AtomicU64::new(0),
+            tool_calls_dropped: AtomicU64::new(0),
+            tool_arguments_truncated: AtomicU64::new(0),
+            tool_results_truncated: AtomicU64::new(0),
+            context_trims: AtomicU64::new(0),
+            turns_per_task: (0..=MAX_AGENTIC_TURNS).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
 }
 
 /// Plain-value snapshot of [`AgenticRunStats`].
@@ -148,6 +177,7 @@ pub struct AgenticRunTotals {
     pub tasks_failed: u64,
     pub turns: u64,
     pub tool_calls_executed: u64,
+    pub tool_calls_failed: u64,
     pub tool_calls_dropped: u64,
     pub tool_arguments_truncated: u64,
     pub tool_results_truncated: u64,
@@ -179,6 +209,7 @@ impl AgenticRunStats {
             tasks_failed: l(&self.tasks_failed),
             turns: l(&self.turns),
             tool_calls_executed: l(&self.tool_calls_executed),
+            tool_calls_failed: l(&self.tool_calls_failed),
             tool_calls_dropped: l(&self.tool_calls_dropped),
             tool_arguments_truncated: l(&self.tool_arguments_truncated),
             tool_results_truncated: l(&self.tool_results_truncated),
@@ -186,7 +217,41 @@ impl AgenticRunStats {
         }
     }
 
+    /// Report-ready summary (`agent_turns`, `agent_task_success_rate`, ...); `None` when no
+    /// agent task was started.
+    #[must_use]
+    pub fn summary(&self) -> Option<AgenticSummary> {
+        let totals = self.snapshot();
+        if totals.tasks_started == 0 {
+            return None;
+        }
+        let histogram: Vec<u64> = self
+            .turns_per_task
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        Some(AgenticSummary {
+            tasks_started: totals.tasks_started,
+            tasks_finished: totals.tasks_finished(),
+            tasks_succeeded: totals.tasks_stopped,
+            tasks_max_turns: totals.tasks_max_turns,
+            tasks_context_exhausted: totals.tasks_context_exhausted,
+            tasks_ended: totals.tasks_ended,
+            tasks_failed: totals.tasks_failed,
+            turns_total: totals.turns,
+            turns_per_task: AgentTurnStats::from_histogram(&histogram),
+            tool_calls_executed: totals.tool_calls_executed,
+            tool_calls_failed: totals.tool_calls_failed,
+            tool_calls_dropped: totals.tool_calls_dropped,
+            tool_arguments_truncated: totals.tool_arguments_truncated,
+            tool_results_truncated: totals.tool_results_truncated,
+            context_trims: totals.context_trims,
+        })
+    }
+
     fn finish(&self, run: &AgenticRun) {
+        let idx = (run.turns as usize).min(self.turns_per_task.len() - 1);
+        self.turns_per_task[idx].fetch_add(1, Ordering::Relaxed);
         let counter = match run.termination {
             AgenticTermination::Stop => &self.tasks_stopped,
             AgenticTermination::MaxTurns => &self.tasks_max_turns,
@@ -377,6 +442,9 @@ async fn agentic_loop_inner(
             }
             run.tool_calls_executed += 1;
             stats.tool_calls_executed.fetch_add(1, Ordering::Relaxed);
+            if out.is_error {
+                stats.tool_calls_failed.fetch_add(1, Ordering::Relaxed);
+            }
             exchange.push(LlmMessage::ToolResult {
                 call_id: c.id.clone(),
                 name: c.name.clone(),

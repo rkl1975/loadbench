@@ -210,6 +210,10 @@ pub enum CompiledStepKind {
         /// `sse.agentic_loop` limits; when `Some` the step runs a multi-turn agent task.
         #[cfg(feature = "llm")]
         agentic: Option<crate::protocols::llm_conversation::ConversationLimits>,
+        /// Compiled `sse.agentic_loop.tool_handlers` (shared by every VU); `None` answers tool
+        /// calls with deterministic placeholders.
+        #[cfg(feature = "llm")]
+        tool_handlers: Option<std::sync::Arc<crate::engine::tool_dispatch::CompiledToolHandlers>>,
     },
 }
 
@@ -562,6 +566,17 @@ impl CompiledStep {
                     }
                     _ => None,
                 };
+                #[cfg(feature = "llm")]
+                let tool_handlers = match (&agentic, &sse.agentic_loop) {
+                    (Some(_), Some(cfg)) => {
+                        crate::engine::tool_dispatch::CompiledToolHandlers::compile(
+                            cfg,
+                            &format!("{instance_path}/sse/agentic_loop"),
+                        )?
+                        .map(std::sync::Arc::new)
+                    }
+                    _ => None,
+                };
                 let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
                 let default_method =
                     if is_graphql || protocol == SpecKind::Llm || sse.profile.is_some() {
@@ -647,6 +662,8 @@ impl CompiledStep {
                         llm_request,
                         #[cfg(feature = "llm")]
                         agentic,
+                        #[cfg(feature = "llm")]
+                        tool_handlers,
                     },
                 )
             }
@@ -712,6 +729,16 @@ impl CompiledStep {
     ) -> Option<&crate::protocols::llm_conversation::ConversationLimits> {
         match &self.kind {
             CompiledStepKind::Sse { agentic, .. } => agentic.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Compiled `sse.agentic_loop.tool_handlers` of this step, if any.
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn tool_handlers(&self) -> Option<&crate::engine::tool_dispatch::CompiledToolHandlers> {
+        match &self.kind {
+            CompiledStepKind::Sse { tool_handlers, .. } => tool_handlers.as_deref(),
             _ => None,
         }
     }

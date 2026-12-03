@@ -10,6 +10,8 @@ pub mod pacer;
 pub mod replay;
 pub mod retry;
 pub mod runner;
+#[cfg(feature = "llm")]
+pub mod tool_dispatch;
 
 pub use lifecycle::{
     AuthRefresher, CompiledCheck, CompiledExtractor, CompiledStep, CompiledStepKind,

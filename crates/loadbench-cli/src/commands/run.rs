@@ -866,6 +866,11 @@ fn assemble_run_report(
         })
         .collect();
 
+    let mut metrics = BTreeMap::new();
+    if let Some(agentic) = &summary.agentic {
+        metrics.extend(loadbench_report::agentic_report_metrics(agentic));
+    }
+
     loadbench_report::RunReport {
         schema_version: loadbench_report::SCHEMA_VERSION.to_string(),
         run_id: loadbench_report::generate_run_id(),
@@ -888,7 +893,7 @@ fn assemble_run_report(
             iterations_total: summary.completed_iterations + summary.interrupted_iterations,
             retries_total: summary.retries_total,
             http_req_duration_ms: stats,
-            metrics: BTreeMap::new(),
+            metrics,
         },
         thresholds,
         errors,
@@ -1008,6 +1013,7 @@ pub(crate) mod tests {
             teardown: Default::default(),
             errors: Vec::new(),
             dispatch_lag_p99_ms: 0.0,
+            agentic: None,
         }
     }
 

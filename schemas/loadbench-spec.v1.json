@@ -434,7 +434,59 @@
             { "type": "integer", "minimum": 1, "maximum": 65536 },
             { "$ref": "#/$defs/envPlaceholder" }
           ]
+        },
+        "tool_handlers": {
+          "type": "object",
+          "maxProperties": 128,
+          "propertyNames": { "pattern": "^([A-Za-z0-9_-]{1,64}|\\*)$" },
+          "additionalProperties": { "$ref": "#/$defs/toolHandler" }
         }
+      }
+    },
+    "toolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "maxProperties": 1,
+      "properties": {
+        "mock": { "$ref": "#/$defs/mockToolHandler" },
+        "http": { "$ref": "#/$defs/httpToolHandler" },
+        "grpc": { "$ref": "#/$defs/grpcToolHandler" },
+        "stdio": false
+      }
+    },
+    "mockToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "latency": { "type": "string", "minLength": 1 },
+        "result": true,
+        "is_error": { "$ref": "#/$defs/boolOrEnv" },
+        "seed": { "$ref": "#/$defs/intOrEnv" }
+      }
+    },
+    "httpToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        "url": { "type": "string", "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|\\$\\{)" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "json": true,
+        "timeout": { "$ref": "#/$defs/durationOrEnv" }
+      }
+    },
+    "grpcToolHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "method"],
+      "properties": {
+        "target": { "type": "string", "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|\\$\\{)" },
+        "method": { "type": "string", "minLength": 3 },
+        "metadata": { "type": "object", "additionalProperties": { "type": "string" } },
+        "json": true,
+        "timeout": { "$ref": "#/$defs/durationOrEnv" }
       }
     },
     "llmRequest": {

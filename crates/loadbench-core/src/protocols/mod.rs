@@ -179,6 +179,18 @@ pub struct PinnedDial {
     pub _in_flight_permit: Option<OwnedSemaphorePermit>,
 }
 
+/// Response of [`ProtocolConnector::request_capped`].
+#[cfg(feature = "protocols")]
+#[derive(Debug, Clone)]
+pub struct CappedResponse {
+    pub status: http::StatusCode,
+    pub headers: HeaderMap,
+    /// At most `max_bytes` of the body.
+    pub body: bytes::Bytes,
+    /// `true` when the body was longer than `max_bytes` and was cut off.
+    pub truncated: bool,
+}
+
 /// SSRF-pinned connector enforcing [`EffectivePolicy`] (`operator_policy ∩ spec`)
 /// for WebSocket and SSE dials.
 pub struct ProtocolConnector {
@@ -406,6 +418,101 @@ impl ProtocolConnector {
                 .await
                 .map_err(|e| ProtocolError::Http(e.to_string()))?;
             Ok((status, collected.to_bytes()))
+        };
+        tokio::time::timeout(limit, exchange)
+            .await
+            .map_err(|_| ProtocolError::Timeout {
+                phase: TimeoutPhase::Request,
+                elapsed: limit,
+            })?
+    }
+
+    /// Send one request over an SSRF-pinned connection (no redirects followed) and read at most
+    /// `max_bytes` of the response body; a longer body is cut off and reported as truncated
+    /// instead of failing. The whole exchange is bounded by `timeout` (default: the request
+    /// timeout). Used by live `agentic_loop` HTTP tool handlers (M6 #118).
+    #[cfg(feature = "protocols")]
+    pub async fn request_capped(
+        &self,
+        method: http::Method,
+        uri: &Uri,
+        mut headers: HeaderMap,
+        body: Option<bytes::Bytes>,
+        max_bytes: usize,
+        timeout: Option<Duration>,
+    ) -> Result<CappedResponse, ProtocolError> {
+        use http::header::HOST;
+        use http_body_util::{BodyExt as _, Full};
+        use hyper::client::conn::{http1, http2};
+
+        use crate::transport::pool::{TokioExecutor, TokioIo};
+
+        let http_err = |e: hyper::Error| ProtocolError::Http(e.to_string());
+        let limit = timeout.unwrap_or(self.timeouts.request);
+        let exchange = async {
+            let dial = self.dial_pinned(uri, ("http", "https"), 0, true).await?;
+            let path = uri
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str);
+            let host_header = uri.host().map(|h| match uri.port_u16() {
+                Some(port) => format!("{h}:{port}"),
+                None => h.to_owned(),
+            });
+            let request_uri = if dial.negotiated_h2 {
+                match (uri.scheme_str(), host_header.as_deref()) {
+                    (Some(scheme), Some(authority)) => format!("{scheme}://{authority}{path}"),
+                    _ => uri.to_string(),
+                }
+            } else {
+                if let Some(value) = host_header
+                    .as_deref()
+                    .and_then(|h| http::HeaderValue::from_str(h).ok())
+                {
+                    headers.insert(HOST, value);
+                }
+                path.to_string()
+            };
+            let mut request = http::Request::builder()
+                .method(method)
+                .uri(request_uri)
+                .body(Full::new(body.unwrap_or_default()))
+                .map_err(|e| ProtocolError::Http(e.to_string()))?;
+            *request.headers_mut() = headers;
+            let response = if dial.negotiated_h2 {
+                let (mut sender, conn) = http2::Builder::new(TokioExecutor)
+                    .handshake(TokioIo::new(dial.stream))
+                    .await
+                    .map_err(http_err)?;
+                tokio::spawn(conn);
+                sender.send_request(request).await.map_err(http_err)?
+            } else {
+                let (mut sender, conn) = http1::handshake(TokioIo::new(dial.stream))
+                    .await
+                    .map_err(http_err)?;
+                tokio::spawn(conn);
+                sender.send_request(request).await.map_err(http_err)?
+            };
+            let (parts, mut incoming) = response.into_parts();
+            let mut collected = bytes::BytesMut::new();
+            let mut truncated = false;
+            while let Some(frame) = incoming.frame().await {
+                let frame = frame.map_err(http_err)?;
+                if let Ok(data) = frame.into_data() {
+                    let room = max_bytes.saturating_sub(collected.len());
+                    if data.len() > room {
+                        collected.extend_from_slice(&data[..room]);
+                        truncated = true;
+                        break;
+                    }
+                    collected.extend_from_slice(&data);
+                }
+            }
+            Ok(CappedResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body: collected.freeze(),
+                truncated,
+            })
         };
         tokio::time::timeout(limit, exchange)
             .await

@@ -49,6 +49,7 @@ fn full_block_parses_and_validates_with_defaults() {
         .as_ref()
         .unwrap()
         .agentic_loop
+        .clone()
         .unwrap();
     assert_eq!(a.max_turns, 6);
     assert_eq!(a.max_context_tokens, 8000);
@@ -69,6 +70,7 @@ fn full_block_parses_and_validates_with_defaults() {
         .as_ref()
         .unwrap()
         .agentic_loop
+        .clone()
         .unwrap();
     assert_eq!(a.tool_calls_per_turn(), DEFAULT_MAX_TOOL_CALLS_PER_TURN);
     assert_eq!(DEFAULT_MAX_TOOL_CALLS_PER_TURN, 8);

@@ -396,9 +396,58 @@ All five accept `${ENV}` placeholders (coerced to integers).
 
 **Profiles.** Tool-call round-tripping is implemented for `openai_chat` and `anthropic_messages`; `agentic_loop` with any other profile fails validation with exit `3`. `sse.preset` / `sse.graphql` cannot be combined with it.
 
-**Tool results.** Until `tool_handlers` are available, every tool call is answered immediately with the deterministic placeholder `{"tool": "<name>", "status": "ok"}`. Tool-call ids missing from the stream are replaced by `call_<turn>_<index>`; Anthropic `tool_use.input` is the parsed argument object (`{}` when the arguments are not a JSON object).
+**Tool results.** Without `tool_handlers`, every tool call is answered immediately with the deterministic placeholder `{"tool": "<name>", "status": "ok"}`. Tool-call ids missing from the stream are replaced by `call_<turn>_<index>`; Anthropic `tool_use.input` is the parsed argument object (`{}` when the arguments are not a JSON object).
 
-**Metrics.** The step's latency sample covers the whole task (all turns and tool execution), its `ttfe` is the first turn's, and `checks` run against the last turn's response. One step request is counted per task; per-turn LLM calls are counted by the LLM telemetry.
+#### `tool_handlers` (mock, HTTP, gRPC)
+
+`agentic_loop.tool_handlers` maps a tool name (`^[A-Za-z0-9_-]{1,64}$`, or `"*"` for every tool without its own entry; at most 128 entries) to **exactly one** handler. A call for a tool with no handler (and no `"*"`) is answered with a tool error. Handler failures (bad arguments, missing template arguments, transport errors, timeouts, non-2xx HTTP statuses, non-OK gRPC statuses) never abort the task: the model receives a tool error result (`is_error: true` for Anthropic) with a short JSON message or the response body, and the run counts it in `tool_calls_failed`. Tool calls run one after another in the order the model emitted them.
+
+| Handler | Fields | Behaviour |
+|---|---|---|
+| `mock` | `latency` (optional, `think_time` syntax: `20ms`, `uniform(5ms, 50ms)`, `normal(20ms, 5ms)`, `exponential(20ms)`), `result` (any JSON; default `{"tool": "<name>", "status": "ok"}`), `is_error` (bool, default `false`), `seed` (u64, default `0`) | Sleeps for a latency drawn from a per-VU `StdRng` seeded with `seed` and the VU id (so each VU's sample sequence is reproducible), then returns `result` (strings verbatim, other JSON compact). No network I/O. |
+| `http` | `url` (required), `method` (`GET` \| `POST` default \| `PUT` \| `PATCH` \| `DELETE`), `headers` (static map), `json` (body template), `timeout` (default: `timeouts.request`, max `300s`) | Sends one request through the run's SSRF-pinned connector. Body: the `json` template if set, else the tool arguments object for `POST` / `PUT` / `PATCH`, none for `GET` / `DELETE` (`json` with `GET` is rejected). The response body (text, at most `max_tool_result_bytes`) is the result; a non-2xx status marks it as an error. |
+| `grpc` | `target` (required, origin only), `method` (required, `package.Service/Method`, must be unary), `metadata` (static map), `json` (request message template; default: the tool arguments object), `timeout` | Unary call through the same connector. Descriptors come from the **top-level `grpc` block** (`proto_files`, `descriptor_set` or `reflection: true` against the tool server) — that block is allowed on `kind: llm` specs exactly when a gRPC tool handler exists. The method must exist and be unary at startup when descriptors are local (exit `3` otherwise). The response message as JSON is the result; a non-OK status returns `{"error": <message>, "grpc_status": <code>}` as a tool error. |
+| `stdio` | — | **Always rejected** (schema and semantic validation): loadbench never spawns tool processes. MCP tool servers are reached over Streamable HTTP only. |
+
+**URL templates and SSRF.** `http.url` is a static `http(s)://host[:port]` origin followed by a path / query template. `{arg}` placeholders (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`) may appear **only in the path and query**; placeholders, user-info or `${…}` left in the origin, fragments (`#`) and `{{var}}` VU templates are rejected. Each placeholder takes the **top-level** tool argument of that name (strings verbatim, numbers / booleans as text, `null` as empty; objects / arrays, missing arguments or non-object arguments are tool errors and nothing is sent) and is encoded with `percent_encoding::NON_ALPHANUMERIC`, so `/`, `.`, `?`, `#`, `%` and spaces can never change the path, query or host. Before any load, every tool origin and gRPC `target` is checked against the run's `EffectivePolicy` SSRF policy (host allowlist plus IP-literal loopback / private / metadata CIDR rules, as for step `target` overrides), and every request is re-checked after DNS and pinned to the validated IP like any other dial. Tool requests also count against `max_rps` / `max_in_flight`. Rendered URLs and request bodies are capped at 64 KiB.
+
+**JSON templates** (`http.json`, `grpc.json`) are walked as JSON: a string that is exactly `"{arg}"` is replaced by the argument's JSON value (keeping its type), and `{arg}` inside a longer string is replaced by the scalar's text. The result is serialized by `serde_json`, so quotes, backslashes and control characters in arguments are always JSON-escaped. Other `{…}` text stays literal.
+
+**Caps.** `max_tool_calls_per_turn` (default `8`) bounds the calls executed per turn; argument text is capped at `max_tool_argument_bytes` before dispatch, and HTTP response bodies are read only up to `max_tool_result_bytes` (`<= 64 KiB`) — every result is truncated to that cap before it is appended to the conversation.
+
+`mock.seed`, `mock.is_error` and `http.timeout` / `grpc.timeout` accept `${ENV}` placeholders (coerced to integer, boolean and duration).
+
+```yaml
+          agentic_loop:
+            max_turns: 6
+            max_context_tokens: 16000
+            tool_handlers:
+              get_weather:
+                mock: { latency: "uniform(5ms, 40ms)", seed: 42, result: { temp_c: 21, sky: "clear" } }
+              search_docs:
+                http:
+                  method: "GET"
+                  url: "https://tools.staging.example.com/v1/search/{query}?limit={limit}"
+                  headers: { authorization: "Bearer ${TOOLS_API_KEY}" }
+                  timeout: "2s"
+              create_ticket:
+                http:
+                  url: "https://tools.staging.example.com/v1/tickets"
+                  json: { title: "{title}", priority: "{priority}", source: "agent {title}" }
+              lookup_user:
+                grpc: { target: "https://users.staging.example.com", method: "acme.users.v1.Users/Get", json: { id: "{user_id}" } }
+              "*":
+                mock: { result: { error: "unknown tool" }, is_error: true }
+```
+
+**Metrics.** The step's latency sample covers the whole task (all turns and tool execution), its `ttfe` is the first turn's, and `checks` run against the last turn's response. One step request is counted per task; per-turn LLM calls are counted by the LLM telemetry. Run reports (`RunReport.summary.metrics`) gain two entries whenever agent tasks ran:
+
+| Metric | Unit | Meaning |
+|---|---|---|
+| `agent_turns` | `turns` | Distribution (`min`/`mean`/`p50`/`p90`/`p95`/`p99`/`max`, exact) of LLM requests per finished agent task; `samples` = finished tasks. |
+| `agent_task_success_rate` | `ratio` | Tasks that ended with `finish_reason: stop` divided by finished tasks (the value is repeated in every stat field); `samples` = finished tasks. |
+
+The full aggregate (tasks by outcome, `turns_total`, tool calls executed / failed / dropped, truncations, context trims) is also available programmatically as `RunSummary.agentic`.
 
 ```yaml
       - name: "task"

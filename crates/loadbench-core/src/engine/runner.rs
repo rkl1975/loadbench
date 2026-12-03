@@ -417,6 +417,10 @@ pub struct RunSummary {
     pub feeder_exhausted_error: bool,
     pub teardown: TeardownSummary,
     pub errors: Vec<ErrorRecord>,
+    /// `agentic_loop` aggregate (`agent_turns`, `agent_task_success_rate`, tool-call counts);
+    /// `None` when the run started no agent task (always `None` without the `llm` feature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentic: Option<crate::metrics::AgenticSummary>,
 }
 
 /// Genuine histogram-derived latency statistics in milliseconds.
@@ -1224,6 +1228,49 @@ impl ScenarioRunner {
             move |cap: usize| if cap == 0 { 0 } else { (cap / targets).max(1) }
         };
 
+        // gRPC `agentic_loop` tool handlers reuse the spec-level `grpc` descriptor configuration
+        // (D9): load it once, check every tool method exists and is unary, or enable reflection.
+        #[cfg(feature = "llm")]
+        {
+            let tool_sets: Vec<&crate::engine::tool_dispatch::CompiledToolHandlers> =
+                compiled_scenarios
+                    .iter()
+                    .flat_map(|sc| &sc.steps)
+                    .filter_map(|st| st.compiled.tool_handlers())
+                    .filter(|h| h.has_grpc())
+                    .collect();
+            if !tool_sets.is_empty() {
+                let Some(grpc_cfg) = &spec.grpc else {
+                    return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                        instance_path: "/grpc".to_string(),
+                        message: "gRPC tool handlers require top-level 'grpc' configuration"
+                            .to_string(),
+                    }));
+                };
+                let pool = if let Some(preloaded) = options.grpc_descriptor_pool.as_ref() {
+                    Some(preloaded.clone())
+                } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
+                    let bytes = read_descriptor_set_file(desc_path).map_err(|e| {
+                        RunnerError::Config(ConfigError::SemanticValidation {
+                            instance_path: "/grpc/descriptor_set".to_string(),
+                            message: format!("failed to read descriptor_set '{desc_path}': {e}"),
+                        })
+                    })?;
+                    Some(load_descriptor_pool_from_bytes(&bytes)?)
+                } else if !grpc_cfg.proto_files.is_empty() {
+                    Some(load_descriptor_pool_from_proto_files(
+                        &grpc_cfg.proto_files,
+                        &grpc_cfg.include_paths,
+                    )?)
+                } else {
+                    None
+                };
+                for set in tool_sets {
+                    set.install_grpc_descriptors(pool.as_ref(), grpc_cfg.reflection)?;
+                }
+            }
+        }
+
         #[cfg(feature = "protocols")]
         let grpc = if crate::config::spec_requires_grpc(&spec) {
             let Some(grpc_cfg) = &spec.grpc else {
@@ -1536,6 +1583,19 @@ impl ScenarioRunner {
     #[must_use]
     pub fn agentic_totals(&self) -> crate::engine::agentic::AgenticRunTotals {
         self.runtime.agentic_stats.snapshot()
+    }
+
+    /// Report-ready `agentic_loop` summary (`None` without agent tasks or the `llm` feature).
+    #[must_use]
+    pub fn agentic_summary(&self) -> Option<crate::metrics::AgenticSummary> {
+        #[cfg(feature = "llm")]
+        {
+            self.runtime.agentic_stats.summary()
+        }
+        #[cfg(not(feature = "llm"))]
+        {
+            None
+        }
     }
 
     /// Read a live snapshot of counters and service latency percentiles.
@@ -3839,6 +3899,7 @@ impl ScenarioRunner {
             teardown: teardown_report.into(),
             errors: self.runtime.error_ring.snapshot(),
             dispatch_lag_p99_ms: dispatch_lag_p99_ms(&self.runtime.dispatch_lag_hist),
+            agentic: self.agentic_summary(),
         })
     }
 }
@@ -6798,14 +6859,26 @@ async fn run_sse_or_llm(
 ) -> Result<crate::protocols::SseStreamSummary, ProtocolError> {
     #[cfg(feature = "llm")]
     if let (Some(spec), Some(limits)) = (step.llm_spec(), step.agentic_limits()) {
-        // Multi-turn agent task: every turn still goes through `run_llm_call`.
+        // Multi-turn agent task: every turn still goes through `run_llm_call`. Tool calls go to
+        // the step's `tool_handlers` over the run's SSRF-pinned connector (or placeholders).
+        let dispatcher =
+            step.tool_handlers()
+                .map(|handlers| crate::engine::tool_dispatch::ToolDispatcher {
+                    handlers,
+                    connector: &rt.protocol_connector,
+                    vu_id,
+                });
+        let tools: &dyn crate::engine::agentic::ToolExecutor = match &dispatcher {
+            Some(d) => d,
+            None => &crate::engine::agentic::PlaceholderToolExecutor,
+        };
         let run = crate::engine::agentic::run_agentic_loop(
             rt.connector_for(step),
             cfg,
             vu_id,
             spec,
             limits,
-            &crate::engine::agentic::PlaceholderToolExecutor,
+            tools,
             &rt.llm_stats,
             &rt.agentic_stats,
         )

@@ -8,8 +8,11 @@
 # latency covers the whole task.
 #
 # Supported profiles: `openai_chat` and `anthropic_messages` (others exit 3 at validation).
-# Until `tool_handlers` land, tool calls are answered with a deterministic placeholder result
-# (`{"tool": "<name>", "status": "ok"}`).
+# Tool calls are dispatched to `tool_handlers`: `mock` (seeded latency + static JSON, no I/O),
+# live `http` (static origin; `{arg}` path/query placeholders are percent-encoded) or unary
+# `grpc` (descriptors from the top-level `grpc` block). `stdio` handlers are always rejected.
+# Tools without a handler (and no "*" entry) get a tool error. Run reports include
+# `agent_turns` and `agent_task_success_rate`.
 version: "1"
 kind: "llm"
 target: "https://llm.staging.example.com"
@@ -17,6 +20,7 @@ target: "https://llm.staging.example.com"
 safety:
   allow_hosts:
     - "llm.staging.example.com"
+    - "tools.staging.example.com"
   max_in_flight: 8
 
 feeders:
@@ -52,11 +56,34 @@ scenarios:
                   properties:
                     city: { type: "string" }
                   required: ["city"]
+              - name: "search_docs"
+                description: "Search the product documentation"
+                parameters:
+                  type: "object"
+                  properties:
+                    query: { type: "string" }
+                    limit: { type: "integer" }
+                  required: ["query"]
           agentic_loop:
             max_turns: 6                   # LLM requests per task (1..=256)
             max_context_tokens: 16000      # bound on each request's ceil(chars/4) prompt estimate
             max_tool_calls_per_turn: 8     # default 8 (1..=64); extra calls are dropped
             max_tool_result_bytes: 65536   # default/maximum 64 KiB
+            tool_handlers:
+              get_weather:                 # local mock: seeded per-VU latency, static result
+                mock:
+                  latency: "uniform(5ms, 40ms)"
+                  seed: 42
+                  result: { temp_c: 21, sky: "clear" }
+              search_docs:                 # live HTTP tool; origin is fixed, args are encoded
+                http:
+                  method: "GET"
+                  url: "https://tools.staging.example.com/v1/search/{query}?limit={limit}"
+                  timeout: "2s"
+              "*":                         # any other tool name
+                mock:
+                  result: { error: "unknown tool" }
+                  is_error: true
         checks:
           - status: 200
 

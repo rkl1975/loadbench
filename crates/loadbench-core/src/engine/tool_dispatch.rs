@@ -1,0 +1,701 @@
+//! `agentic_loop` tool dispatch (M6 #118, `llm` feature).
+//!
+//! [`CompiledToolHandlers`] is compiled once per step from `sse.agentic_loop.tool_handlers` and
+//! shared by every VU. For each agent task the runner wraps it in a [`ToolDispatcher`], the
+//! [`ToolExecutor`] the loop calls for every tool call the model requests:
+//!
+//! - **`mock`** — sleeps for a latency sampled from a per-VU `StdRng` seeded with
+//!   `seed` and the VU id (same `think_time` distribution syntax), then returns a static JSON
+//!   result. No network I/O.
+//! - **`http`** — renders the static-origin URL template (arguments percent-encoded with
+//!   `NON_ALPHANUMERIC`) and the optional JSON body template, then sends the request through the
+//!   run's SSRF-pinned [`ProtocolConnector`] (same `EffectivePolicy`, DNS pinning, `max_rps` and
+//!   `max_in_flight` as every other dial). The response body is read up to
+//!   `max_tool_result_bytes` (<= 64 KiB).
+//! - **`grpc`** — a unary call through [`DynamicGrpcClient`] over the same connector, with
+//!   descriptors from the spec-level `grpc` block (`proto_files` / `descriptor_set` /
+//!   `reflection`, maintainer decision D9).
+//!
+//! Failures never abort the task: they are returned to the model as tool errors
+//! (`is_error: true`) with a short JSON message, exactly like a real agent framework would.
+//! Nothing here ever spawns a process (`stdio` handlers are rejected at validation).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{ACCEPT, CONTENT_TYPE};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
+use prost_reflect::DescriptorPool;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use serde_json::{Map, Value, json};
+
+use super::agentic::{ToolExecutor, ToolFuture, ToolInvocation, ToolOutput};
+use super::runner::ThinkTime;
+use crate::config::tool_handlers::{
+    ToolJsonTemplate, ToolTemplateError, ToolUrlTemplate, parse_static_grpc_target,
+};
+use crate::config::{
+    AgenticLoopConfig, ConfigError, GrpcToolHandlerConfig, HttpToolHandlerConfig,
+    MAX_TOOL_PAYLOAD_BYTES, MockToolHandlerConfig, TOOL_HANDLER_WILDCARD, ToolHandlerConfig,
+    parse_duration,
+};
+use crate::protocols::{
+    DynamicGrpcClient, ProtocolConnector, ProtocolError, resolve_method_in_pool,
+};
+
+/// `splitmix64` finaliser used to derive per-VU seeds.
+const fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Seed of the latency `StdRng` of VU `vu_id` for a mock handler seeded with `seed`.
+#[must_use]
+pub const fn mock_vu_seed(seed: u64, vu_id: u64) -> u64 {
+    splitmix64(seed ^ splitmix64(vu_id.wrapping_add(1)))
+}
+
+fn error_output(message: impl std::fmt::Display) -> ToolOutput {
+    ToolOutput {
+        content: json!({ "error": message.to_string() }).to_string(),
+        is_error: true,
+    }
+}
+
+fn result_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Parse tool-call argument text (empty means `{}`); `None` when it is not a JSON object.
+fn parse_arguments(raw: &str) -> Result<Option<Map<String, Value>>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Some(Map::new()));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Ok(Some(map)),
+        Ok(_) => Ok(None),
+        Err(e) => Err(format!("tool arguments are not valid JSON: {e}")),
+    }
+}
+
+fn header_map(entries: &BTreeMap<String, String>, path: &str) -> Result<HeaderMap, ConfigError> {
+    let mut out = HeaderMap::with_capacity(entries.len());
+    for (k, v) in entries {
+        let name = HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes());
+        let value = HeaderValue::from_str(v);
+        match (name, value) {
+            (Ok(name), Ok(value)) => {
+                out.append(name, value);
+            }
+            _ => {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/{k}"),
+                    message: format!("invalid tool handler header '{k}'"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn timeout_of(raw: Option<&str>, path: &str) -> Result<Option<Duration>, ConfigError> {
+    raw.map(|r| parse_duration(r, path)).transpose()
+}
+
+#[derive(Debug)]
+struct MockHandler {
+    latency: Option<ThinkTime>,
+    content: String,
+    is_error: bool,
+    seed: u64,
+    /// One latency RNG per VU, so each VU's sample sequence is deterministic for a seed.
+    rngs: Mutex<HashMap<u64, StdRng>>,
+}
+
+impl MockHandler {
+    fn compile(name: &str, cfg: &MockToolHandlerConfig, path: &str) -> Result<Self, ConfigError> {
+        let latency = cfg
+            .latency
+            .as_deref()
+            .map(|raw| ThinkTime::parse(raw, &format!("{path}/latency")))
+            .transpose()?;
+        let content = cfg.result.as_ref().map_or_else(
+            || json!({ "tool": name, "status": "ok" }).to_string(),
+            result_text,
+        );
+        Ok(Self {
+            latency,
+            content,
+            is_error: cfg.is_error,
+            seed: cfg.seed.unwrap_or(0),
+            rngs: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Next latency sample of `vu_id`'s seeded `StdRng`.
+    fn sample_latency(&self, vu_id: u64) -> Duration {
+        let Some(latency) = &self.latency else {
+            return Duration::ZERO;
+        };
+        if let ThinkTime::Fixed(d) = latency {
+            return *d;
+        }
+        let mut rngs = self.rngs.lock().unwrap_or_else(|p| p.into_inner());
+        let rng = rngs
+            .entry(vu_id)
+            .or_insert_with(|| StdRng::seed_from_u64(mock_vu_seed(self.seed, vu_id)));
+        latency.sample(rng)
+    }
+
+    async fn call(&self, vu_id: u64) -> ToolOutput {
+        let delay = self.sample_latency(vu_id);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        ToolOutput {
+            content: self.content.clone(),
+            is_error: self.is_error,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum HttpBody {
+    None,
+    Arguments,
+    Template(ToolJsonTemplate),
+}
+
+#[derive(Debug)]
+struct HttpHandler {
+    method: Method,
+    url: ToolUrlTemplate,
+    headers: HeaderMap,
+    body: HttpBody,
+    timeout: Option<Duration>,
+}
+
+impl HttpHandler {
+    fn compile(cfg: &HttpToolHandlerConfig, path: &str) -> Result<Self, ConfigError> {
+        let invalid = |suffix: &str, message: String| ConfigError::SemanticValidation {
+            instance_path: format!("{path}{suffix}"),
+            message,
+        };
+        let method_str = cfg.method.as_deref().unwrap_or("POST");
+        let method = Method::from_bytes(method_str.as_bytes())
+            .map_err(|e| invalid("/method", e.to_string()))?;
+        let url = ToolUrlTemplate::compile(&cfg.url).map_err(|m| invalid("/url", m))?;
+        let body = match (&cfg.json, method_str) {
+            (Some(tmpl), _) => HttpBody::Template(ToolJsonTemplate::compile(tmpl)),
+            (None, "GET" | "DELETE") => HttpBody::None,
+            (None, _) => HttpBody::Arguments,
+        };
+        Ok(Self {
+            method,
+            url,
+            headers: header_map(&cfg.headers, &format!("{path}/headers"))?,
+            body,
+            timeout: timeout_of(cfg.timeout.as_deref(), &format!("{path}/timeout"))?,
+        })
+    }
+
+    async fn call(
+        &self,
+        connector: &ProtocolConnector,
+        arguments: &str,
+        max_result_bytes: usize,
+    ) -> ToolOutput {
+        let args = match parse_arguments(arguments) {
+            Ok(a) => a,
+            Err(e) => return error_output(e),
+        };
+        let url = match self.url.render(args.as_ref()) {
+            Ok(u) => u,
+            Err(e) => return error_output(e),
+        };
+        let uri: Uri = match url.parse() {
+            Ok(u) => u,
+            Err(e) => return error_output(format!("invalid tool URL: {e}")),
+        };
+        let body = match &self.body {
+            HttpBody::None => None,
+            HttpBody::Arguments => Some(match &args {
+                Some(map) => Value::Object(map.clone()),
+                None => match serde_json::from_str::<Value>(arguments) {
+                    Ok(v) => v,
+                    Err(e) => return error_output(e),
+                },
+            }),
+            HttpBody::Template(t) => match t.render(args.as_ref()) {
+                Ok(v) => Some(v),
+                Err(e) => return error_output(e),
+            },
+        };
+        let mut headers = self.headers.clone();
+        let body = match body {
+            Some(value) => {
+                let text = value.to_string();
+                if text.len() > MAX_TOOL_PAYLOAD_BYTES as usize {
+                    return error_output(ToolTemplateError::TooLarge {
+                        what: "request body",
+                        limit: MAX_TOOL_PAYLOAD_BYTES as usize,
+                    });
+                }
+                headers
+                    .entry(CONTENT_TYPE)
+                    .or_insert(HeaderValue::from_static("application/json"));
+                Some(Bytes::from(text))
+            }
+            None => None,
+        };
+        headers
+            .entry(ACCEPT)
+            .or_insert(HeaderValue::from_static("application/json"));
+        match connector
+            .request_capped(
+                self.method.clone(),
+                &uri,
+                headers,
+                body,
+                max_result_bytes,
+                self.timeout,
+            )
+            .await
+        {
+            Ok(resp) => ToolOutput {
+                content: String::from_utf8_lossy(&resp.body).into_owned(),
+                is_error: !resp.status.is_success(),
+            },
+            Err(e) => error_output(format!("http tool call failed: {e}")),
+        }
+    }
+}
+
+struct GrpcHandler {
+    target: Uri,
+    method: String,
+    metadata: HeaderMap,
+    json: Option<ToolJsonTemplate>,
+    timeout: Option<Duration>,
+    /// Descriptors from the spec-level `grpc` block (`proto_files` / `descriptor_set`).
+    pool: OnceLock<DescriptorPool>,
+    /// Discover descriptors from the tool server via reflection when no pool is installed.
+    reflection: AtomicBool,
+    client: tokio::sync::Mutex<Option<DynamicGrpcClient>>,
+}
+
+impl std::fmt::Debug for GrpcHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrpcHandler")
+            .field("target", &self.target)
+            .field("method", &self.method)
+            .field("timeout", &self.timeout)
+            .field("reflection", &self.reflection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GrpcHandler {
+    fn compile(cfg: &GrpcToolHandlerConfig, path: &str) -> Result<Self, ConfigError> {
+        let target = parse_static_grpc_target(&cfg.target).map_err(|message| {
+            ConfigError::SemanticValidation {
+                instance_path: format!("{path}/target"),
+                message,
+            }
+        })?;
+        Ok(Self {
+            target,
+            method: cfg.method.trim_start_matches('/').to_string(),
+            metadata: header_map(&cfg.metadata, &format!("{path}/metadata"))?,
+            json: cfg.json.as_ref().map(ToolJsonTemplate::compile),
+            timeout: timeout_of(cfg.timeout.as_deref(), &format!("{path}/timeout"))?,
+            pool: OnceLock::new(),
+            reflection: AtomicBool::new(false),
+            client: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    fn check_unary(pool: &DescriptorPool, method: &str) -> Result<(), ProtocolError> {
+        let desc = resolve_method_in_pool(pool, method)?;
+        if desc.is_client_streaming() || desc.is_server_streaming() {
+            return Err(ProtocolError::Proto(format!(
+                "gRPC tool method '{method}' must be unary"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn client(
+        &self,
+        connector: &Arc<ProtocolConnector>,
+        vu_id: u64,
+    ) -> Result<DynamicGrpcClient, ProtocolError> {
+        let mut guard = self.client.lock().await;
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = if let Some(pool) = self.pool.get() {
+            DynamicGrpcClient::connect(Arc::clone(connector), &self.target, pool.clone(), vu_id)
+                .await?
+        } else if self.reflection.load(Ordering::Relaxed) {
+            let client = DynamicGrpcClient::connect_with_reflection(
+                Arc::clone(connector),
+                &self.target,
+                &[],
+                vu_id,
+            )
+            .await?;
+            Self::check_unary(client.descriptor_pool(), &self.method)?;
+            client
+        } else {
+            return Err(ProtocolError::Proto(
+                "gRPC tool descriptors are not loaded (set grpc.proto_files, grpc.descriptor_set or grpc.reflection)".to_string(),
+            ));
+        };
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+
+    async fn call(
+        &self,
+        connector: &Arc<ProtocolConnector>,
+        vu_id: u64,
+        arguments: &str,
+        max_result_bytes: usize,
+    ) -> ToolOutput {
+        let args = match parse_arguments(arguments) {
+            Ok(a) => a,
+            Err(e) => return error_output(e),
+        };
+        let payload = match &self.json {
+            Some(t) => match t.render(args.as_ref()) {
+                Ok(v) => v,
+                Err(e) => return error_output(e),
+            },
+            None => match args {
+                Some(map) => Value::Object(map),
+                None => return error_output(ToolTemplateError::ArgumentsNotObject),
+            },
+        };
+        let limit = self.timeout.unwrap_or_else(|| connector.timeouts().request);
+        let call = async {
+            let client = self.client(connector, vu_id).await?;
+            client
+                .unary_json_outcome(&self.method, &payload, Some(&self.metadata))
+                .await
+        };
+        let outcome = match tokio::time::timeout(limit, call).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                // Reconnect on the next call (the channel may be broken).
+                *self.client.lock().await = None;
+                return error_output(format!("grpc tool call failed: {e}"));
+            }
+            Err(_) => {
+                return error_output(format!(
+                    "grpc tool call timed out after {}ms",
+                    limit.as_millis()
+                ));
+            }
+        };
+        if outcome.status_code != 0 {
+            return ToolOutput {
+                content: json!({
+                    "error": outcome.status_message,
+                    "grpc_status": outcome.status_code,
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
+        let mut content = outcome
+            .response_json
+            .map_or_else(|| "{}".to_string(), |v| v.to_string());
+        crate::protocols::llm_conversation::truncate_on_char_boundary(
+            &mut content,
+            max_result_bytes,
+        );
+        ToolOutput {
+            content,
+            is_error: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CompiledToolHandler {
+    Mock(MockHandler),
+    Http(HttpHandler),
+    Grpc(GrpcHandler),
+}
+
+/// Compiled `sse.agentic_loop.tool_handlers` of one step (shared by every VU).
+#[derive(Debug)]
+pub struct CompiledToolHandlers {
+    handlers: BTreeMap<String, CompiledToolHandler>,
+    max_result_bytes: usize,
+}
+
+impl CompiledToolHandlers {
+    /// Compile the handlers of a validated `agentic_loop` block; `None` when it has none (the
+    /// loop then answers with deterministic placeholders).
+    pub fn compile(cfg: &AgenticLoopConfig, base: &str) -> Result<Option<Self>, ConfigError> {
+        if cfg.tool_handlers.is_empty() {
+            return Ok(None);
+        }
+        let mut handlers = BTreeMap::new();
+        for (name, handler) in &cfg.tool_handlers {
+            let path = format!("{base}/tool_handlers/{name}");
+            handlers.insert(name.clone(), Self::compile_one(name, handler, &path)?);
+        }
+        Ok(Some(Self {
+            handlers,
+            max_result_bytes: cfg.tool_result_bytes() as usize,
+        }))
+    }
+
+    fn compile_one(
+        name: &str,
+        cfg: &ToolHandlerConfig,
+        path: &str,
+    ) -> Result<CompiledToolHandler, ConfigError> {
+        if cfg.stdio.is_some() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: format!("{path}/stdio"),
+                message: "stdio tool handlers are forbidden".to_string(),
+            });
+        }
+        match (&cfg.mock, &cfg.http, &cfg.grpc) {
+            (Some(m), None, None) => Ok(CompiledToolHandler::Mock(MockHandler::compile(
+                name,
+                m,
+                &format!("{path}/mock"),
+            )?)),
+            (None, Some(h), None) => Ok(CompiledToolHandler::Http(HttpHandler::compile(
+                h,
+                &format!("{path}/http"),
+            )?)),
+            (None, None, Some(g)) => Ok(CompiledToolHandler::Grpc(GrpcHandler::compile(
+                g,
+                &format!("{path}/grpc"),
+            )?)),
+            _ => Err(ConfigError::SemanticValidation {
+                instance_path: path.to_string(),
+                message: format!(
+                    "tool handler '{name}' must set exactly one of mock, http or grpc"
+                ),
+            }),
+        }
+    }
+
+    /// `true` when any handler is a gRPC tool.
+    #[must_use]
+    pub fn has_grpc(&self) -> bool {
+        self.handlers
+            .values()
+            .any(|h| matches!(h, CompiledToolHandler::Grpc(_)))
+    }
+
+    /// Install the spec-level gRPC descriptors (`pool`) and/or enable server reflection for every
+    /// gRPC tool, checking that each method exists and is unary when a pool is given.
+    pub fn install_grpc_descriptors(
+        &self,
+        pool: Option<&DescriptorPool>,
+        reflection: bool,
+    ) -> Result<(), ProtocolError> {
+        for handler in self.handlers.values() {
+            let CompiledToolHandler::Grpc(g) = handler else {
+                continue;
+            };
+            if let Some(pool) = pool {
+                GrpcHandler::check_unary(pool, &g.method)?;
+                let _ = g.pool.set(pool.clone());
+            }
+            g.reflection.store(reflection, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn handler_for(&self, name: &str) -> Option<&CompiledToolHandler> {
+        self.handlers
+            .get(name)
+            .or_else(|| self.handlers.get(TOOL_HANDLER_WILDCARD))
+    }
+
+    /// Effective result cap (`max_tool_result_bytes`).
+    #[must_use]
+    pub const fn max_result_bytes(&self) -> usize {
+        self.max_result_bytes
+    }
+}
+
+/// Per-task [`ToolExecutor`] routing every call to its configured handler.
+pub struct ToolDispatcher<'a> {
+    pub handlers: &'a CompiledToolHandlers,
+    /// The run's SSRF-pinned connector (`EffectivePolicy`).
+    pub connector: &'a Arc<ProtocolConnector>,
+    pub vu_id: u64,
+}
+
+impl ToolDispatcher<'_> {
+    async fn dispatch(&self, call: ToolInvocation<'_>) -> ToolOutput {
+        let Some(handler) = self.handlers.handler_for(call.name) else {
+            return error_output(format!("no tool_handlers entry for tool '{}'", call.name));
+        };
+        let cap = self.handlers.max_result_bytes;
+        match handler {
+            CompiledToolHandler::Mock(m) => m.call(self.vu_id).await,
+            CompiledToolHandler::Http(h) => h.call(self.connector, call.arguments, cap).await,
+            CompiledToolHandler::Grpc(g) => {
+                g.call(self.connector, self.vu_id, call.arguments, cap)
+                    .await
+            }
+        }
+    }
+}
+
+impl ToolExecutor for ToolDispatcher<'_> {
+    fn execute<'a>(&'a self, call: ToolInvocation<'a>) -> ToolFuture<'a> {
+        Box::pin(self.dispatch(call))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handlers(yaml_json: Value) -> CompiledToolHandlers {
+        let cfg: AgenticLoopConfig = serde_json::from_value(json!({
+            "max_turns": 2,
+            "max_context_tokens": 1000,
+            "max_tool_result_bytes": 32,
+            "tool_handlers": yaml_json,
+        }))
+        .unwrap();
+        CompiledToolHandlers::compile(&cfg, "/a").unwrap().unwrap()
+    }
+
+    #[test]
+    fn mock_latency_is_seeded_per_vu_and_deterministic() {
+        let spec = json!({ "lookup": { "mock": { "latency": "uniform(1ms, 500ms)", "seed": 7 } } });
+        let a = handlers(spec.clone());
+        let b = handlers(spec);
+        let CompiledToolHandler::Mock(ma) = a.handler_for("lookup").unwrap() else {
+            panic!("mock")
+        };
+        let CompiledToolHandler::Mock(mb) = b.handler_for("lookup").unwrap() else {
+            panic!("mock")
+        };
+        let seq =
+            |m: &MockHandler, vu: u64| (0..16).map(|_| m.sample_latency(vu)).collect::<Vec<_>>();
+        let a0 = seq(ma, 0);
+        assert_eq!(a0, seq(mb, 0), "same seed + VU => same sequence");
+        assert_ne!(a0, seq(ma, 1), "different VUs get independent streams");
+        assert!(
+            a0.iter()
+                .all(|d| *d >= Duration::from_millis(1) && *d <= Duration::from_millis(500))
+        );
+        // Matches an independently seeded StdRng.
+        let mut rng = StdRng::seed_from_u64(mock_vu_seed(7, 0));
+        let tt = ThinkTime::parse("uniform(1ms, 500ms)", "/x").unwrap();
+        let expected: Vec<_> = (0..16).map(|_| tt.sample(&mut rng)).collect();
+        assert_eq!(a0, expected);
+    }
+
+    #[tokio::test]
+    async fn mock_returns_static_result_after_latency() {
+        let h = handlers(json!({
+            "lookup": { "mock": { "latency": "25ms", "result": { "temp_c": 21 } } },
+            "*": { "mock": { "result": "fallback", "is_error": true } }
+        }));
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                crate::safety::SsrfPolicy::default(),
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let d = ToolDispatcher {
+            handlers: &h,
+            connector: &connector,
+            vu_id: 3,
+        };
+        let started = std::time::Instant::now();
+        let out = d
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c1",
+                name: "lookup",
+                arguments: "{}",
+            })
+            .await;
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert_eq!(out.content, r#"{"temp_c":21}"#);
+        assert!(!out.is_error);
+        let other = d
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c2",
+                name: "unknown_tool",
+                arguments: "{}",
+            })
+            .await;
+        assert_eq!(other.content, "fallback");
+        assert!(other.is_error);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_tool_and_bad_arguments_are_tool_errors() {
+        let h = handlers(json!({
+            "fetch": { "http": { "url": "http://tools.test/items/{id}", "method": "GET" } }
+        }));
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                crate::safety::SsrfPolicy::default(),
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let d = ToolDispatcher {
+            handlers: &h,
+            connector: &connector,
+            vu_id: 0,
+        };
+        let call = |name: &'static str, arguments: &'static str| ToolInvocation {
+            turn: 1,
+            call_id: "c",
+            name,
+            arguments,
+        };
+        let missing = d.execute(call("nope", "{}")).await;
+        assert!(missing.is_error);
+        assert!(
+            missing
+                .content
+                .contains("no tool_handlers entry for tool 'nope'")
+        );
+        let not_json = d.execute(call("fetch", "{bad")).await;
+        assert!(not_json.is_error && not_json.content.contains("not valid JSON"));
+        let no_arg = d.execute(call("fetch", r#"{"other":1}"#)).await;
+        assert!(no_arg.is_error && no_arg.content.contains("missing tool argument 'id'"));
+        let nested = d.execute(call("fetch", r#"{"id":{"x":1}}"#)).await;
+        assert!(nested.is_error && nested.content.contains("must be a string"));
+    }
+}

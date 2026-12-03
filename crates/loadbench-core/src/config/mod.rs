@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod env;
 pub mod lifecycle;
+pub mod tool_handlers;
 pub mod types;
 
 use std::collections::HashMap;
@@ -25,13 +26,15 @@ pub use types::{
     AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
     ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode,
-    GrpcSpecConfig, GrpcStepConfig, HooksConfig, LlmCustomPaths, LlmProfile, LlmRequestConfig,
-    LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE,
-    MAX_LLM_TOOLS, MAX_REPLAY_SPEED, MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_PAYLOAD_BYTES,
-    MIN_REPLAY_SPEED, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
+    GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig, HooksConfig, HttpToolHandlerConfig,
+    LlmCustomPaths, LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS,
+    MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED,
+    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED,
+    MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
     RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
     ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
-    TelemetryConfig, Timeouts, WsStepConfig, WsSubprotocol, parse_duration,
+    TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig,
+    WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -582,6 +585,18 @@ pub fn spec_has_grpc_steps(spec: &Spec) -> bool {
     scenario_steps(spec).any(|(_, step)| step.grpc.is_some())
 }
 
+/// Returns `true` if any scenario step's `sse.agentic_loop` has a gRPC tool handler (these reuse
+/// the spec-level `grpc` descriptor configuration).
+#[must_use]
+pub fn spec_has_grpc_tool_handlers(spec: &Spec) -> bool {
+    scenario_steps(spec).any(|(_, step)| {
+        step.sse
+            .as_ref()
+            .and_then(|s| s.agentic_loop.as_ref())
+            .is_some_and(|a| a.tool_handlers.values().any(|h| h.grpc.is_some()))
+    })
+}
+
 /// Returns `true` if any scenario step defines a `ws` block.
 #[must_use]
 pub fn spec_has_ws_steps(spec: &Spec) -> bool {
@@ -761,6 +776,20 @@ fn validate_step_targets_with_options(
                 allow_unresolved_placeholders,
                 true,
             )?;
+        }
+        // Live `agentic_loop` tool handlers: their origins are static YAML and must pass the
+        // same SSRF policy (host allowlist and IP-literal CIDR rules) before any load.
+        if let Some(agentic) = step.sse.as_ref().and_then(|s| s.agentic_loop.as_ref()) {
+            let base = format!("{pointer}/sse/agentic_loop");
+            for (field_path, raw_url) in tool_handlers::tool_handler_urls(agentic, &base) {
+                validate_url_against_policy(
+                    raw_url,
+                    &field_path,
+                    policy,
+                    allow_unresolved_placeholders,
+                    true,
+                )?;
+            }
         }
         if !policy.allow_hosts.is_empty() {
             for (field_path, raw_url) in step_full_url_fields(&pointer, step) {
@@ -1146,6 +1175,28 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
                 "agentic_loop",
                 "max_tool_argument_bytes" | "max_tool_result_bytes",
             ] => Some(Value::Number(MAX_TOOL_PAYLOAD_BYTES.into())),
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "seed"] => {
+                Some(Value::Number(0u64.into()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "mock",
+                "is_error",
+            ] => Some(Value::Bool(false)),
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "latency"] => {
+                Some(Value::String("0ms".to_string()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "http" | "grpc",
+                "timeout",
+            ] => Some(Value::String("1s".to_string())),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
             [
@@ -1275,14 +1326,19 @@ fn validate_spec_semantics_inner(
                     .to_string(),
             });
         }
-        (SpecKind::Mixed, Some(_)) if !spec_has_grpc_steps(spec) => {
+        (SpecKind::Mixed, Some(_))
+            if !spec_has_grpc_steps(spec) && !spec_has_grpc_tool_handlers(spec) =>
+        {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
                 message: "'grpc' block requires at least one grpc step when kind is 'mixed'"
                     .to_string(),
             });
         }
-        (SpecKind::Grpc | SpecKind::Mixed, Some(grpc_cfg)) => {
+        (kind, Some(grpc_cfg))
+            if matches!(kind, SpecKind::Grpc | SpecKind::Mixed)
+                || spec_has_grpc_tool_handlers(spec) =>
+        {
             for (idx, p) in grpc_cfg.proto_files.iter().enumerate() {
                 if p.trim().is_empty() {
                     return Err(ConfigError::SemanticValidation {
@@ -1321,7 +1377,7 @@ fn validate_spec_semantics_inner(
         (_, Some(_)) => {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
-                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed'".to_string(),
+                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed', or when an agentic_loop has gRPC tool_handlers".to_string(),
             });
         }
         (_, None) => {}
@@ -1505,6 +1561,35 @@ fn validate_spec_semantics_inner(
 
     validate_stream_feeder_references(spec)?;
     validate_prompt_dataset_references(spec)?;
+    validate_tool_handler_grpc_config(spec)?;
+    Ok(())
+}
+
+/// gRPC `tool_handlers` reuse the spec-level `grpc` descriptor configuration (maintainer
+/// decision D9), so that block must exist and name a descriptor source.
+fn validate_tool_handler_grpc_config(spec: &Spec) -> Result<(), ConfigError> {
+    for (path, step) in scenario_steps(spec) {
+        let Some(agentic) = step.sse.as_ref().and_then(|s| s.agentic_loop.as_ref()) else {
+            continue;
+        };
+        for (name, handler) in &agentic.tool_handlers {
+            if handler.grpc.is_none() {
+                continue;
+            }
+            let has_source = spec.grpc.as_ref().is_some_and(|g| {
+                g.reflection || g.descriptor_set.is_some() || !g.proto_files.is_empty()
+            });
+            if !has_source {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!(
+                        "{path}/sse/agentic_loop/tool_handlers/{}/grpc",
+                        escape_json_pointer(name)
+                    ),
+                    message: "gRPC tool handlers use the top-level 'grpc' block for descriptors: set grpc.proto_files, grpc.descriptor_set or grpc.reflection: true".to_string(),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1847,6 +1932,8 @@ mod llm_request_tests;
 mod llm_tests;
 #[cfg(test)]
 mod mixed_tests;
+#[cfg(test)]
+mod tool_handler_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

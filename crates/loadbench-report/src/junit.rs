@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use loadbench_core::safety::Redactor;
 
+use crate::compare::{CompareReport, HypothesisStatus};
 use crate::diff::DiffReport;
 use crate::json::RunReport;
 
@@ -195,6 +196,88 @@ pub fn diff_to_junit_xml(diff: &DiffReport, redactor: &Redactor) -> String {
     xml
 }
 
+/// Render a [`CompareReport`] as JUnit XML (one testcase per hypothesis; regressions are
+/// failures, inconclusive hypotheses are skipped), scrubbing all strings via `redactor`.
+#[must_use]
+pub fn compare_to_junit_xml(report: &CompareReport, redactor: &Redactor) -> String {
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let tests = report.results.len().max(1);
+    let failures = report
+        .results
+        .iter()
+        .filter(|r| r.status == HypothesisStatus::Regression)
+        .count();
+    let skipped = report
+        .results
+        .iter()
+        .filter(|r| r.status == HypothesisStatus::Inconclusive)
+        .count();
+    let _ = writeln!(
+        xml,
+        "<testsuites name=\"loadbench-compare\" tests=\"{tests}\" failures=\"{failures}\">"
+    );
+    let _ = writeln!(
+        xml,
+        "  <testsuite name=\"statistical_compare\" tests=\"{tests}\" failures=\"{failures}\" skipped=\"{skipped}\">"
+    );
+    for r in &report.results {
+        let name = scrub_xml(&format!("{} {}", r.metric, r.quantile), redactor);
+        let effect = r
+            .effect_pct
+            .map_or_else(|| "n/a".to_string(), |e| format!("{e:+.1}%"));
+        match r.status {
+            HypothesisStatus::Regression => {
+                let detail = scrub_xml(
+                    &format!(
+                        "regression: median {:.2} -> {:.2} ({effect}), Holm-adjusted p={:.4}",
+                        r.baseline_median.unwrap_or(f64::NAN),
+                        r.current_median.unwrap_or(f64::NAN),
+                        r.adjusted_p.unwrap_or(f64::NAN)
+                    ),
+                    redactor,
+                );
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"loadbench.compare\" name=\"{name}\">"
+                );
+                let _ = writeln!(
+                    xml,
+                    "      <failure message=\"{detail}\" type=\"StatisticalRegression\">{detail}</failure>"
+                );
+                xml.push_str("    </testcase>\n");
+            }
+            HypothesisStatus::Inconclusive => {
+                let reason = scrub_xml(
+                    &format!(
+                        "inconclusive: {}",
+                        r.reason.as_deref().unwrap_or("insufficient data")
+                    ),
+                    redactor,
+                );
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"loadbench.compare\" name=\"{name}\">"
+                );
+                let _ = writeln!(xml, "      <skipped message=\"{reason}\" />");
+                xml.push_str("    </testcase>\n");
+            }
+            HypothesisStatus::Pass | HypothesisStatus::Improvement => {
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"loadbench.compare\" name=\"{name}\" />"
+                );
+            }
+        }
+    }
+    if report.results.is_empty() {
+        xml.push_str("    <testcase classname=\"loadbench.compare\" name=\"no_hypotheses\" />\n");
+    }
+    xml.push_str("  </testsuite>\n");
+    xml.push_str("</testsuites>\n");
+    xml
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -241,6 +324,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         };
 
         let xml = report_to_junit_xml(&report, &redactor);
@@ -250,5 +334,59 @@ mod tests {
         assert!(xml.contains("[REDACTED]"));
         assert!(xml.contains("worker_cpu_pct=91.0%"));
         assert!(xml.contains("dropped_iterations=3"));
+    }
+
+    fn regression_report() -> crate::compare::CompareReport {
+        use crate::compare::*;
+        CompareReport {
+            verdict: CompareVerdict::Regression,
+            test: CompareTest::MannWhitney,
+            alpha: 0.05,
+            min_effect_pct: 5.0,
+            min_samples: 3,
+            mad_threshold: 3.5,
+            baseline_run_ids: vec!["b1".into()],
+            current_run_ids: vec!["c1".into()],
+            results: vec![
+                HypothesisResult {
+                    metric: "http_req_duration".into(),
+                    quantile: "p95".into(),
+                    status: HypothesisStatus::Regression,
+                    baseline_samples: 5,
+                    current_samples: 5,
+                    baseline_outliers_removed: 0,
+                    current_outliers_removed: 0,
+                    baseline_median: Some(100.0),
+                    current_median: Some(130.0),
+                    effect_pct: Some(30.0),
+                    raw_p: Some(0.008),
+                    adjusted_p: Some(0.008),
+                    reason: None,
+                },
+                HypothesisResult {
+                    metric: "http_req_duration".into(),
+                    quantile: "p99".into(),
+                    status: HypothesisStatus::Inconclusive,
+                    baseline_samples: 1,
+                    current_samples: 5,
+                    baseline_outliers_removed: 0,
+                    current_outliers_removed: 0,
+                    baseline_median: Some(1.0),
+                    current_median: Some(2.0),
+                    effect_pct: Some(100.0),
+                    raw_p: None,
+                    adjusted_p: None,
+                    reason: Some("not enough samples".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn junit_compare_marks_regression_failure_and_inconclusive_skipped() {
+        let xml = compare_to_junit_xml(&regression_report(), &Redactor::new());
+        assert!(xml.contains("failures=\"1\""));
+        assert!(xml.contains("<failure"));
+        assert!(xml.contains("<skipped message=\"inconclusive:"));
     }
 }

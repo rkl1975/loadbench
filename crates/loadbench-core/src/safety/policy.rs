@@ -93,6 +93,9 @@ pub struct OperatorCliOverrides {
     pub allow_hosts: Option<Vec<String>>,
     pub max_rps: Option<u64>,
     pub max_in_flight: Option<u64>,
+    /// Operator wall-clock ceiling (whole seconds) for long-running workflows such as
+    /// `find-limit` probe sequences and `run --repeat` (ADR-0013).
+    pub max_duration: Option<u64>,
     pub allow_loopback: Option<bool>,
     pub allow_loopback_ports: Option<Vec<u16>>,
     pub allow_private_cidrs: Option<bool>,
@@ -113,6 +116,10 @@ pub struct OperatorPolicy {
     pub max_in_flight: Option<u64>,
     #[serde(default)]
     pub max_hook_operations: Option<u64>,
+    /// Maximum total wall-clock duration in whole seconds for multi-run workflows
+    /// (`find-limit --max-total-duration`, `run --repeat`). `0` is rejected.
+    #[serde(default)]
+    pub max_duration: Option<u64>,
     #[serde(default)]
     pub cidrs: CidrPermissions,
 }
@@ -141,6 +148,11 @@ impl OperatorPolicy {
                 "max_hook_operations must be greater than 0".to_string(),
             ));
         }
+        if policy.max_duration == Some(0) {
+            return Err(SafetyPolicyError::Deserialize(
+                "max_duration must be greater than 0".to_string(),
+            ));
+        }
         if let Some(hosts) = &mut policy.allow_hosts {
             *hosts = normalize_host_list(hosts);
         }
@@ -164,6 +176,7 @@ impl OperatorPolicy {
             max_rps: cli.max_rps,
             max_in_flight: cli.max_in_flight,
             max_hook_operations: None,
+            max_duration: cli.max_duration.filter(|secs| *secs > 0),
             cidrs: CidrPermissions {
                 allow_loopback: cli.allow_loopback.unwrap_or(false),
                 allow_loopback_ports: cli
@@ -212,6 +225,7 @@ impl OperatorPolicy {
             max_rps: min_option(self.max_rps, cli.max_rps),
             max_in_flight: min_option(self.max_in_flight, cli.max_in_flight),
             max_hook_operations: self.max_hook_operations,
+            max_duration: min_option(self.max_duration, cli.max_duration.filter(|secs| *secs > 0)),
             cidrs: self.cidrs.intersect(&cli_cidrs),
         }
     }
@@ -230,6 +244,7 @@ impl OperatorPolicy {
             max_rps: min_option(self.max_rps, spec.max_rps),
             max_in_flight: min_option(self.max_in_flight, spec.max_in_flight),
             max_hook_operations: self.max_hook_operations,
+            max_duration: self.max_duration,
             cidrs: self.cidrs.clone(),
             abort_on: spec.abort_on.clone(),
         }
@@ -278,6 +293,8 @@ pub struct EffectivePolicy {
     pub max_rps: Option<u64>,
     pub max_in_flight: Option<u64>,
     pub max_hook_operations: Option<u64>,
+    /// Operator wall-clock ceiling in whole seconds (spec YAML cannot set or widen it).
+    pub max_duration: Option<u64>,
     pub cidrs: CidrPermissions,
     pub abort_on: Option<AbortOnConfig>,
 }
@@ -620,6 +637,7 @@ max_rps: 100
                 allow_metadata: false,
                 allow_proxy_env: false,
             },
+            max_duration: None,
         };
 
         let spec_safety = SafetyConfig {
@@ -691,6 +709,7 @@ cidrs:
             max_hook_operations: None,
             cidrs: CidrPermissions::default(),
             abort_on: None,
+            max_duration: None,
         };
 
         let limiter = effective.limiter();
@@ -766,6 +785,7 @@ cidrs:
                 allow_metadata: false,
                 allow_proxy_env: true,
             },
+            max_duration: None,
         };
         let tel_policy = ssrf_policy_for_telemetry(&op);
         assert_eq!(
@@ -806,6 +826,37 @@ cidrs:
         let cli = OperatorCliOverrides::default();
         let intersected_cli = op.intersect_cli(&cli);
         assert_eq!(intersected_cli.max_hook_operations, Some(2000));
+    }
+
+    #[test]
+    fn operator_policy_max_duration_parses_narrows_and_rejects_zero() {
+        let op = OperatorPolicy::from_yaml_str("max_duration: 600\n").expect("valid max_duration");
+        assert_eq!(op.max_duration, Some(600));
+        assert_eq!(
+            op.intersect(&SafetyConfig::default()).max_duration,
+            Some(600)
+        );
+
+        let err = OperatorPolicy::from_yaml_str("max_duration: 0\n")
+            .expect_err("max_duration: 0 must be rejected");
+        assert!(matches!(err, SafetyPolicyError::Deserialize(_)));
+
+        let err = OperatorPolicy::from_yaml_str("max_duration: \"5m\"\n")
+            .expect_err("max_duration accepts whole seconds only");
+        assert!(matches!(err, SafetyPolicyError::Deserialize(_)));
+
+        // CLI can narrow but never widen the policy-file ceiling.
+        let narrower = OperatorCliOverrides {
+            max_duration: Some(120),
+            ..OperatorCliOverrides::default()
+        };
+        assert_eq!(op.intersect_cli(&narrower).max_duration, Some(120));
+        let wider = OperatorCliOverrides {
+            max_duration: Some(3600),
+            ..OperatorCliOverrides::default()
+        };
+        assert_eq!(op.intersect_cli(&wider).max_duration, Some(600));
+        assert_eq!(OperatorPolicy::from_cli(&narrower).max_duration, Some(120));
     }
 
     #[test]

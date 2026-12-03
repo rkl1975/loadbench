@@ -415,6 +415,30 @@ impl RunHistoryStore {
             .collect()
     }
 
+    /// Deterministic baseline-window query: runs carrying `tag`, minus any `run_id` in
+    /// `exclude_run_ids`, truncated to the most recent `last_n`, returned oldest-first.
+    ///
+    /// Recency is the store's canonical `(timestamp, run_id)` order, so equal timestamps are
+    /// broken by `run_id` and the same store contents always yield the same window.
+    #[must_use]
+    pub fn baseline_window(
+        &self,
+        tag: &str,
+        last_n: usize,
+        exclude_run_ids: &[String],
+    ) -> Vec<RunIndexEntry> {
+        let tag = tag.trim();
+        let matching: Vec<&RunIndexEntry> = self
+            .index
+            .runs
+            .iter()
+            .filter(|r| r.tags.iter().any(|t| t == tag))
+            .filter(|r| !exclude_run_ids.iter().any(|x| x == &r.run_id))
+            .collect();
+        let skip = matching.len().saturating_sub(last_n);
+        matching.into_iter().skip(skip).cloned().collect()
+    }
+
     /// Load the full [`RunReport`] for `run_id` from disk, scrubbed through `redactor`.
     pub fn load_report(&self, run_id: &str, redactor: &Redactor) -> Result<RunReport, ReportError> {
         let entry = self
@@ -544,6 +568,7 @@ mod tests {
             errors: Vec::new(),
             series: Vec::new(),
             repeat_runs: Vec::new(),
+            capacity: None,
         }
     }
 
@@ -915,6 +940,49 @@ mod tests {
         assert!(cleaned.pinned_baseline_id().is_none());
         assert!(!cleaned.sync_dir(&redactor).unwrap());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baseline_window_is_deterministic_tagged_last_n_with_run_id_tiebreak() {
+        let dir = temp_store_dir("window");
+        let redactor = Redactor::new();
+        let mut store = RunHistoryStore::open(&dir, &redactor).unwrap();
+        let t = "https://api.example.com";
+        // Insert out of order; two runs share a timestamp so run_id breaks the tie.
+        for (id, ts, tag) in [
+            ("run-e", "2026-11-27T12:00:00Z", "main"),
+            ("run-b", "2026-11-27T10:00:00Z", "main"),
+            ("run-d", "2026-11-27T11:00:00Z", "main"),
+            ("run-c", "2026-11-27T11:00:00Z", "main"),
+            ("run-a", "2026-11-27T09:00:00Z", "main"),
+            ("run-x", "2026-11-27T13:00:00Z", "other"),
+        ] {
+            store
+                .upsert_run(&sample_report(id, ts, t, 100.0, 10.0), &redactor)
+                .unwrap();
+            store.tag_run(id, vec![tag.to_string()]).unwrap();
+        }
+
+        let ids = |w: Vec<RunIndexEntry>| w.into_iter().map(|e| e.run_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.baseline_window("main", 3, &[])),
+            vec!["run-c", "run-d", "run-e"]
+        );
+        assert_eq!(
+            ids(store.baseline_window("main", 3, &["run-e".to_string()])),
+            vec!["run-b", "run-c", "run-d"]
+        );
+        assert_eq!(store.baseline_window("main", 99, &[]).len(), 5);
+        assert!(store.baseline_window("missing", 3, &[]).is_empty());
+        assert!(store.baseline_window("main", 0, &[]).is_empty());
+
+        // Reopening from disk yields the identical window.
+        let reopened = RunHistoryStore::open(&dir, &redactor).unwrap();
+        assert_eq!(
+            ids(reopened.baseline_window("main", 3, &[])),
+            vec!["run-c", "run-d", "run-e"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

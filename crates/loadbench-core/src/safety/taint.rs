@@ -23,9 +23,34 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "x-api-key",
     "x-auth-token",
     "x-otlp-key",
+    "anthropic-api-key",
+    "x-goog-api-key",
+    "private-token",
+    "x-csrf-token",
+    "x-xsrf-token",
 ];
 
-const SENSITIVE_QUERY_PARAMS: &[&str] = &["key", "api_key", "token", "sig"];
+/// Header-name prefixes (lowercase) whose entire family carries cloud credentials or signed
+/// request metadata (`x-amz-security-token`, `x-amz-date`, `x-ms-...`).
+const SENSITIVE_HEADER_PREFIXES: &[&str] = &["x-amz-", "x-ms-"];
+
+const SENSITIVE_QUERY_PARAMS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "client_secret",
+    "password",
+    "sig",
+    "signature",
+    // AWS SigV4 presigned-URL parameters.
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+];
 
 const SENSITIVE_FIELD_SUBSTRINGS: &[&str] =
     &["token", "jwt", "secret", "password", "key", "cookie"];
@@ -34,6 +59,9 @@ const SENSITIVE_FIELD_SUBSTRINGS: &[&str] =
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&lower.as_str())
+        || SENSITIVE_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Returns `true` if `name` is a sensitive URL query parameter whose value must be scrubbed.
@@ -489,7 +517,7 @@ fn apply_variants(input: &str, global: &[String], ephemeral: &[String]) -> Strin
     result
 }
 
-/// Scrub sensitive URL query parameters (`key`, `api_key`, `token`, `sig`) in arbitrary text.
+/// Scrub sensitive URL query parameters (see [`is_sensitive_query_param`]) in arbitrary text.
 fn scrub_query_params_in_text(input: &str) -> String {
     if !input.contains('?') && !input.contains('&') {
         return input.to_string();
@@ -525,7 +553,7 @@ fn match_sensitive_query_param(input: &str, start: usize) -> Option<(usize, usiz
     if param_name.is_empty()
         || !param_name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         || !is_sensitive_query_param(param_name)
     {
         return None;
@@ -1094,5 +1122,39 @@ mod tests {
             guard.scrub_str("tok=bare_bearer_secret_99 basic=bare_basic_secret_88"),
             "tok=[REDACTED] basic=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn sensitive_header_names_cover_cloud_and_llm_families() {
+        for name in [
+            "Authorization",
+            "proxy-authorization",
+            "Cookie",
+            "set-cookie",
+            "X-Api-Key",
+            "x-auth-token",
+            "x-otlp-key",
+            "Anthropic-Api-Key",
+            "x-goog-api-key",
+            "x-amz-security-token",
+            "X-Amz-Date",
+            "x-amz-content-sha256",
+            "x-ms-blob-sas",
+            "X-MS-Client-Principal",
+        ] {
+            assert!(is_sensitive_header_name(name), "{name} must be sensitive");
+        }
+        for name in [
+            "content-type",
+            "accept",
+            "user-agent",
+            "x-request-id",
+            "x-amzn-trace",
+        ] {
+            assert!(
+                !is_sensitive_header_name(name),
+                "{name} must not be sensitive"
+            );
+        }
     }
 }

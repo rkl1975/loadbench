@@ -73,7 +73,7 @@ loadbench worker \
   --worker-id worker-1
 ```
 
-> **Declarative `--spec` Orchestration (`v0.4.0`):** Passing `--spec <PATH>` (alongside `--policy`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-non-loopback-metrics`, `--min-workers`, `--connections`, and `--tls-ca` on coordinator/workers) drives `CoordinatorLifecycleOrchestrator` directly from the CLI across all `SpecKind`s (`http`, `grpc`, `ws`, `sse`, `http3`, and from `v0.5.0` `mixed`), `hooks`, and `telemetry`.
+> **Declarative `--spec` Orchestration (`v0.4.0`):** Passing `--spec <PATH>` (alongside `--policy`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-non-loopback-metrics`, `--min-workers`, `--connections`, and `--tls-ca` on coordinator/workers) drives `CoordinatorLifecycleOrchestrator` directly from the CLI across all scenario `SpecKind`s (`http`, `grpc`, `ws`, `sse`, `http3`, and from `v0.5.0` `mixed`), `hooks`, and `telemetry`. `kind: replay` (`v0.7.0`) is **local-only** in M7: `coordinator --spec` rejects it with exit `3`, and cluster-wide `find-limit` is deferred past M8 (use `loadbench find-limit` / `loadbench replay` on a single node).
 
 ---
 

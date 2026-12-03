@@ -794,6 +794,7 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         allow_private_cidrs: None,
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let policy = if args.policy.is_some() {
@@ -949,6 +950,7 @@ mod tests {
             errors: Vec::new(),
             series: Vec::new(),
             repeat_runs: Vec::new(),
+            capacity: None,
         }
     }
 

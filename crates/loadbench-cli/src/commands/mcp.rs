@@ -56,6 +56,10 @@ pub struct McpArgs {
     /// Operator max_in_flight ceiling override.
     #[arg(long, value_name = "N")]
     pub max_in_flight: Option<u64>,
+    /// Operator max_duration ceiling in whole seconds for multi-run tools
+    /// (`find_limit` probe sequences, repeat runs). Must be greater than 0.
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_duration: Option<u64>,
     /// Allow setup and teardown blocks in MCP specs (disabled by default).
     #[arg(long)]
     pub allow_setup_teardown: bool,
@@ -94,6 +98,7 @@ pub(crate) fn build_operator_policy(args: &McpArgs) -> Result<OperatorPolicy, St
         },
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: args.max_duration,
     };
 
     Ok(if args.policy.is_some() {
@@ -260,6 +265,7 @@ mod tests {
             allow_private_cidrs: false,
             max_rps: None,
             max_in_flight: None,
+            max_duration: None,
             allow_setup_teardown: false,
             allow_rhai: false,
             allow_object_store: false,

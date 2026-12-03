@@ -1,7 +1,9 @@
 //! Workload execution engine: monotonic open-loop/closed-loop pacing, VU slot management, and bounded retry.
 
+pub mod find_limit;
 pub mod lifecycle;
 pub mod pacer;
+pub mod replay;
 pub mod retry;
 pub mod runner;
 

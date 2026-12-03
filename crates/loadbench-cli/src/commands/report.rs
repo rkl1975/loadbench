@@ -117,6 +117,7 @@ mod tests {
             }],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         };
 
         let json = report.to_json_string(&Redactor::new()).unwrap();

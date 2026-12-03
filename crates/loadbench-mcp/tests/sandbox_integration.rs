@@ -74,8 +74,9 @@ fn parse_tool_json(res: rmcp::model::CallToolResult) -> Value {
 }
 
 #[test]
-fn tools_list_exposes_all_seven_mcp_tools() {
+fn tools_list_exposes_all_nine_mcp_tools() {
     let tools = all_tools();
+    assert_eq!(tools.len(), 9, "expected exactly 9 MCP tools");
     let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     for expected in [
         "validate_spec",
@@ -85,6 +86,8 @@ fn tools_list_exposes_all_seven_mcp_tools() {
         "scale_load",
         "stop_test",
         "diff_baseline",
+        "find_limit",
+        "replay",
     ] {
         assert!(names.contains(expected), "missing tool: {expected}");
     }
@@ -500,6 +503,7 @@ fn write_baseline_report(path: &Path) {
         errors: vec![],
         series: vec![],
         repeat_runs: vec![],
+        capacity: None,
     };
     let json = serde_json::to_string_pretty(&report).unwrap();
     std::fs::write(path, json).unwrap();
@@ -521,6 +525,7 @@ async fn async_run_lifecycle_scale_load_clamping_stop_results_and_diff() {
             allow_loopback_ports: vec![addr.port()],
             ..Default::default()
         },
+        max_duration: None,
     };
 
     let sandbox = McpSandbox::new(McpSandboxConfig {
@@ -1385,6 +1390,7 @@ service OrderService {
                 allow_loopback_ports: vec![addr.port()],
                 ..Default::default()
             },
+            max_duration: None,
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
@@ -2030,6 +2036,7 @@ mod scripting_sandbox_tests {
                 allow_loopback_ports: vec![addr.port()],
                 ..Default::default()
             },
+            max_duration: None,
         };
         let sandbox = McpSandbox::with_env(
             McpSandboxConfig {
@@ -2572,6 +2579,7 @@ scenarios:
                 allow_loopback_ports: vec![target_addr.port(), collector_addr.port()],
                 ..Default::default()
             },
+            max_duration: None,
         };
         let collector_sandbox = McpSandbox::new(McpSandboxConfig {
             workspace_root: workspace.to_path_buf(),

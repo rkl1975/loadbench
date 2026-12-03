@@ -1,0 +1,24 @@
+# Timestamp-paced traffic replay (loadbench v0.7.0, ADR-0013).
+#
+#   loadbench replay --spec examples/replay.yaml
+#
+# Recorded URLs are rebased onto `target`; Authorization / Cookie / x-amz-* / x-ms-*
+# headers and sensitive query params are stripped; the POST in the trace is skipped
+# because allow_mutations is false.
+version: "1"
+kind: "replay"
+target: "https://staging.example.com"
+
+safety:
+  allow_hosts: ["staging.example.com"]
+  max_rps: 100
+  max_in_flight: 50
+
+replay:
+  # Trace paths resolve relative to the current working directory (run from repo root).
+  source: "./examples/traces/sample.har"
+  format: "auto"
+  speed: 2.0
+  allow_mutations: false
+  preserve_auth: false
+  replay_recorded_hosts: false

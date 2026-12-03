@@ -46,7 +46,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_in_flight: Option<u64>,
     /// Optional path to write the JSON run summary
-    #[arg(long)]
+    #[arg(long, visible_alias = "output")]
     pub output_json: Option<PathBuf>,
     /// Optional baseline run JSON path for inline regression diffing
     #[arg(long, value_name = "PATH")]
@@ -69,6 +69,23 @@ pub struct RunArgs {
     /// Allow telemetry.metrics_server.bind on non-loopback addresses
     #[arg(long)]
     pub allow_non_loopback_metrics: bool,
+    /// Run the scenario N times back to back and record every run in `repeat_runs`
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub repeat: u32,
+    /// Pause between repeats (e.g. "5s", "500ms")
+    #[arg(long, value_name = "DURATION", default_value = "0s")]
+    pub cooldown: String,
+    /// Persist the run report into this run-history directory
+    #[arg(long, value_name = "DIR")]
+    pub runs_dir: Option<PathBuf>,
+    /// Tag the persisted run (repeatable or comma-separated; requires --runs-dir)
+    #[arg(
+        long = "tag",
+        value_delimiter = ',',
+        value_name = "TAG",
+        requires = "runs_dir"
+    )]
+    pub tags: Vec<String>,
 }
 
 pub(crate) fn validate_metrics_server_bind(
@@ -211,6 +228,13 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
         eprintln!("error: failed to materialize typed spec");
         return ExitCode::from(3);
     };
+    if spec.kind == config::SpecKind::Replay {
+        eprintln!(
+            "error: kind 'replay' is local-only in this release; use `loadbench replay --spec {}` instead",
+            args.spec.display()
+        );
+        return ExitCode::from(3);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -256,6 +280,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         },
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -264,6 +289,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         OperatorPolicy::from_cli(&cli_overrides)
     };
     let effective = op_policy.intersect(&spec.safety);
+    let max_duration_secs = effective.max_duration;
 
     let ssrf_policy = build_ssrf_policy(&effective);
 
@@ -320,6 +346,14 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         }
     };
 
+    let cooldown = match config::parse_duration(&args.cooldown, "--cooldown") {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("error: invalid --cooldown '{}': {err}", args.cooldown);
+            return ExitCode::from(3);
+        }
+    };
+
     let redactor = Redactor::new();
     redactor.add_env_secrets(std::env::vars());
 
@@ -342,18 +376,19 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&op_policy))
         .with_allow_metrics_server(true);
 
-    let runner = match ScenarioRunner::new_with_options(
-        spec.clone(),
-        effective,
-        Some(ssrf_policy),
-        redactor.clone(),
-        transport_config,
-        dns,
-        DEFAULT_ERROR_RING_CAPACITY,
-        runner_options,
-    )
-    .await
-    {
+    let build_runner = || {
+        ScenarioRunner::new_with_options(
+            spec.clone(),
+            effective.clone(),
+            Some(ssrf_policy.clone()),
+            redactor.clone(),
+            transport_config.clone(),
+            Arc::clone(&dns),
+            DEFAULT_ERROR_RING_CAPACITY,
+            runner_options.clone(),
+        )
+    };
+    let runner = match build_runner().await {
         Ok(r) => r,
         Err(RunnerError::Config(ConfigError::UnsupportedFeature {
             feature,
@@ -403,54 +438,122 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         };
     }
 
-    let runner = Arc::new(runner);
-    let started_at = std::time::Instant::now();
-    let use_tui = should_use_tui(args.tui, args.no_tui);
-    let run_result = if use_tui {
-        #[cfg(feature = "tui")]
-        {
-            crate::tui::run_with_tui(Arc::clone(&runner), redactor.scrub_url(&spec.target))
-                .await
-                .map(|summary| {
-                    let service_latency = runner.service_latency_stats();
-                    let co_latency = runner.co_latency_stats();
-                    let scenario_stats = runner.scenario_stats();
-                    let (thresholds_passed, threshold_outcomes) =
-                        runner.evaluate_thresholds(&summary);
-                    DetailedRunSummary {
-                        summary,
-                        service_latency,
-                        co_latency,
-                        scenario_stats,
-                        thresholds_passed,
-                        threshold_outcomes,
-                    }
-                })
+    let repeat = args.repeat.max(1) as usize;
+    let use_tui = repeat == 1 && should_use_tui(args.tui, args.no_tui);
+    let loop_started = std::time::Instant::now();
+    let mut first_runner = Some(runner);
+    let mut runs: Vec<(DetailedRunSummary, f64)> = Vec::new();
+    let mut run_error: Option<RunOutcomeError> = None;
+    let mut stopped_by_max_duration = false;
+
+    for index in 0..repeat {
+        if index > 0 {
+            if repeat_ceiling_reached(loop_started, max_duration_secs) {
+                stopped_by_max_duration = true;
+                break;
+            }
+            if !cooldown.is_zero() {
+                if cooldown_exceeds_repeat_ceiling(loop_started, cooldown, max_duration_secs) {
+                    stopped_by_max_duration = true;
+                    break;
+                }
+                tokio::time::sleep(cooldown).await;
+                if repeat_ceiling_reached(loop_started, max_duration_secs) {
+                    stopped_by_max_duration = true;
+                    break;
+                }
+            }
         }
-        #[cfg(not(feature = "tui"))]
-        {
-            runner
-                .run_with_details(true)
-                .await
-                .map_err(RunOutcomeError::Runner)
+        let this_runner = match first_runner.take() {
+            Some(r) => r,
+            None => match build_runner().await {
+                Ok(r) => r,
+                Err(err) => {
+                    run_error = Some(RunOutcomeError::Runner(err));
+                    break;
+                }
+            },
+        };
+        let started_at = std::time::Instant::now();
+        let result = run_once(Arc::new(this_runner), &spec, &redactor, use_tui, args.tui).await;
+        let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        match result {
+            Ok(detailed) => {
+                let aborted = detailed.summary.aborted_by_circuit_breaker
+                    || detailed.summary.aborted_by_sigint;
+                runs.push((detailed, elapsed));
+                if aborted {
+                    break;
+                }
+            }
+            Err(err) => {
+                run_error = Some(err);
+                break;
+            }
         }
-    } else {
-        if args.tui && !cfg!(feature = "tui") {
-            eprintln!(
-                "warning: --tui requested but binary was built without the 'tui' feature; falling back to summary output"
-            );
+    }
+
+    if repeat > 1 && runs.len() < repeat {
+        eprintln!(
+            "warning: completed {} of {} requested repeat runs{}",
+            runs.len(),
+            repeat,
+            match max_duration_secs {
+                Some(secs)
+                    if stopped_by_max_duration
+                        || repeat_ceiling_reached(loop_started, max_duration_secs) =>
+                {
+                    format!(" (operator max_duration of {secs}s reached)")
+                }
+                _ => String::new(),
+            }
+        );
+    }
+
+    let mut late_error_code: Option<u8> = None;
+    let run_result: Result<Vec<(DetailedRunSummary, f64)>, RunOutcomeError> = match run_error {
+        Some(err) if runs.is_empty() => Err(err),
+        Some(err) => {
+            // Keep the completed runs; surface the failure without discarding them.
+            match err {
+                RunOutcomeError::Runner(e) => {
+                    late_error_code =
+                        Some(if exit_code_for_runner_error(&e) == ExitCode::from(3) {
+                            3
+                        } else {
+                            4
+                        });
+                    eprintln!("error: {}", redactor.scrub_str(&e.to_string()));
+                }
+                RunOutcomeError::Other(e) => {
+                    late_error_code = Some(4);
+                    eprintln!("error: {}", redactor.scrub_str(&e));
+                }
+            }
+            Ok(runs)
         }
-        runner
-            .run_with_details(true)
-            .await
-            .map_err(RunOutcomeError::Runner)
+        None => Ok(runs),
     };
-    let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
 
     match run_result {
-        Ok(detailed) => {
+        Ok(runs) => {
+            // The representative run (median p95) supplies the report summary.
+            let rep_idx = representative_run_index(&runs);
+            let (detailed, elapsed_secs) = {
+                let (d, e) = &runs[rep_idx];
+                (d.clone(), *e)
+            };
             let summary = &detailed.summary;
-            let report = build_run_report_with_details(&spec, &detailed, elapsed_secs);
+            let mut report = build_run_report_with_details(&spec, &detailed, elapsed_secs);
+            if repeat > 1 {
+                report.repeat_runs = build_repeat_run_samples(&spec, &runs);
+            }
+            let any_aborted = runs
+                .iter()
+                .any(|(d, _)| d.summary.aborted_by_circuit_breaker || d.summary.aborted_by_sigint);
+            let any_failed = runs
+                .iter()
+                .any(|(d, _)| d.summary.feeder_exhausted_error || !d.thresholds_passed);
 
             if let Some(out_path) = &args.output_json {
                 let json = match report.to_json_string(&redactor) {
@@ -466,6 +569,25 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 }
             }
 
+            if let Some(dir) = &args.runs_dir
+                && let Err(msg) = persist_to_history(dir, &report, &args.tags, &redactor)
+            {
+                eprintln!("error: {msg}");
+                return ExitCode::from(4);
+            }
+
+            if repeat > 1 {
+                for (i, (d, _)) in runs.iter().enumerate() {
+                    println!(
+                        "repeat {}/{}: reqs={} failed={} p95={:.2}ms",
+                        i + 1,
+                        repeat,
+                        d.summary.http_reqs_total,
+                        d.summary.http_req_failed,
+                        d.summary.p95_service_ms,
+                    );
+                }
+            }
             println!(
                 "reqs={} failed={} err_rate={:.2}% p50={:.2}ms p95={:.2}ms p99={:.2}ms",
                 summary.http_reqs_total,
@@ -498,12 +620,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 false
             };
 
-            if summary.aborted_by_circuit_breaker || summary.aborted_by_sigint {
+            if any_aborted {
                 ExitCode::from(2)
-            } else if summary.feeder_exhausted_error
-                || !detailed.thresholds_passed
-                || baseline_failed
-            {
+            } else if let Some(code) = late_error_code {
+                ExitCode::from(code)
+            } else if any_failed || baseline_failed {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
@@ -519,6 +640,117 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             ExitCode::from(4)
         }
     }
+}
+
+/// `true` once the elapsed repeat-loop time has reached the operator wall-clock ceiling.
+fn repeat_ceiling_reached(started: std::time::Instant, max_duration_secs: Option<u64>) -> bool {
+    max_duration_secs.is_some_and(|secs| started.elapsed() >= std::time::Duration::from_secs(secs))
+}
+
+/// `true` if sleeping `cooldown` would reach or exceed the operator wall-clock ceiling.
+fn cooldown_exceeds_repeat_ceiling(
+    started: std::time::Instant,
+    cooldown: std::time::Duration,
+    max_duration_secs: Option<u64>,
+) -> bool {
+    max_duration_secs.is_some_and(|secs| {
+        started.elapsed().saturating_add(cooldown) >= std::time::Duration::from_secs(secs)
+    })
+}
+
+fn build_repeat_run_samples(
+    spec: &Spec,
+    runs: &[(DetailedRunSummary, f64)],
+) -> Vec<loadbench_report::RepeatRunSample> {
+    runs.iter()
+        .enumerate()
+        .map(|(i, (d, _))| {
+            let run_summary = build_run_report_with_details(spec, d, 0.001).summary;
+            loadbench_report::RepeatRunSample {
+                run_index: i,
+                http_req_duration_ms: run_summary.http_req_duration_ms,
+                metrics: run_summary.metrics,
+                error_rate: Some(run_summary.error_rate),
+            }
+        })
+        .collect()
+}
+
+/// Index of the run with the median p95 (lower median for even counts), ties by position.
+fn representative_run_index(runs: &[(DetailedRunSummary, f64)]) -> usize {
+    let mut order: Vec<usize> = (0..runs.len()).collect();
+    order.sort_by(|&a, &b| {
+        runs[a]
+            .0
+            .service_latency
+            .p95_ms
+            .total_cmp(&runs[b].0.service_latency.p95_ms)
+            .then(a.cmp(&b))
+    });
+    order[(order.len() - 1) / 2]
+}
+
+/// Persist `report` into the run-history store at `dir`, applying `tags` when non-empty.
+fn persist_to_history(
+    dir: &std::path::Path,
+    report: &loadbench_report::RunReport,
+    tags: &[String],
+    redactor: &Redactor,
+) -> Result<(), String> {
+    let mut store = loadbench_report::RunHistoryStore::open(dir, redactor)
+        .map_err(|e| format!("failed to open runs dir '{}': {e}", dir.display()))?;
+    let entry = store
+        .upsert_run(report, redactor)
+        .map_err(|e| format!("failed to persist run to '{}': {e}", dir.display()))?;
+    if !tags.is_empty() {
+        store
+            .tag_run(&entry.run_id, tags.to_vec())
+            .map_err(|e| format!("failed to tag run '{}': {e}", entry.run_id))?;
+    }
+    eprintln!("persisted run {} to {}", entry.run_id, dir.display());
+    Ok(())
+}
+
+/// Execute one scenario run (TUI when requested and available).
+async fn run_once(
+    runner: Arc<ScenarioRunner>,
+    spec: &Spec,
+    redactor: &Redactor,
+    use_tui: bool,
+    tui_requested: bool,
+) -> Result<DetailedRunSummary, RunOutcomeError> {
+    #[cfg(not(feature = "tui"))]
+    let _ = (spec, redactor);
+    if use_tui {
+        #[cfg(feature = "tui")]
+        {
+            return crate::tui::run_with_tui(Arc::clone(&runner), redactor.scrub_url(&spec.target))
+                .await
+                .map(|summary| {
+                    let service_latency = runner.service_latency_stats();
+                    let co_latency = runner.co_latency_stats();
+                    let scenario_stats = runner.scenario_stats();
+                    let (thresholds_passed, threshold_outcomes) =
+                        runner.evaluate_thresholds(&summary);
+                    DetailedRunSummary {
+                        summary,
+                        service_latency,
+                        co_latency,
+                        scenario_stats,
+                        thresholds_passed,
+                        threshold_outcomes,
+                    }
+                });
+        }
+    } else if tui_requested && !cfg!(feature = "tui") {
+        eprintln!(
+            "warning: --tui requested but binary was built without the 'tui' feature; falling back to summary output"
+        );
+    }
+    runner
+        .run_with_details(true)
+        .await
+        .map_err(RunOutcomeError::Runner)
 }
 
 pub(crate) fn build_ssrf_policy(effective: &loadbench_core::safety::EffectivePolicy) -> SsrfPolicy {
@@ -572,13 +804,32 @@ pub(crate) fn build_run_report_with_details(
         p99: detailed.service_latency.p99_ms,
         max: detailed.service_latency.max_ms,
     };
-    assemble_run_report(
+    let mut report = assemble_run_report(
         spec,
         &detailed.summary,
         stats,
         &detailed.threshold_outcomes,
         elapsed_secs,
-    )
+    );
+    if detailed.co_latency.samples > 0 {
+        report.summary.metrics.insert(
+            "iteration_co_duration".to_string(),
+            loadbench_report::MetricSummary {
+                unit: "ms".to_string(),
+                stats: loadbench_report::LatencyStats {
+                    samples: detailed.co_latency.samples,
+                    min: detailed.co_latency.min_ms,
+                    mean: detailed.co_latency.mean_ms,
+                    p50: detailed.co_latency.p50_ms,
+                    p90: detailed.co_latency.p90_ms,
+                    p95: detailed.co_latency.p95_ms,
+                    p99: detailed.co_latency.p99_ms,
+                    max: detailed.co_latency.max_ms,
+                },
+            },
+        );
+    }
+    report
 }
 
 fn assemble_run_report(
@@ -627,6 +878,7 @@ fn assemble_run_report(
             dropped_iterations: summary.dropped_iterations,
             policy_throttled_total: summary.policy_throttled_total,
             histogram_overflow_count: 0,
+            dispatch_lag_p99_ms: summary.dispatch_lag_p99_ms,
         },
         summary: loadbench_report::RunSummary {
             http_reqs_total: summary.http_reqs_total,
@@ -642,6 +894,7 @@ fn assemble_run_report(
         errors,
         series: Vec::new(),
         repeat_runs: Vec::new(),
+        capacity: None,
     }
 }
 
@@ -754,6 +1007,7 @@ pub(crate) mod tests {
             feeder_exhausted_error: false,
             teardown: Default::default(),
             errors: Vec::new(),
+            dispatch_lag_p99_ms: 0.0,
         }
     }
 
@@ -953,6 +1207,10 @@ pub(crate) mod tests {
             no_tui: true,
             tls_ca: None,
             allow_non_loopback_metrics: false,
+            repeat: 1,
+            cooldown: "0s".to_string(),
+            runs_dir: None,
+            tags: Vec::new(),
         }
     }
 
@@ -1988,5 +2246,96 @@ pub(crate) mod tests {
             );
         }
         let _ = std::fs::remove_file(&hooked_path);
+    }
+
+    #[test]
+    fn repeat_ceiling_only_applies_when_configured() {
+        let now = std::time::Instant::now();
+        assert!(!repeat_ceiling_reached(now, None));
+        assert!(!repeat_ceiling_reached(now, Some(3600)));
+        assert!(repeat_ceiling_reached(now, Some(0)));
+        assert!(!cooldown_exceeds_repeat_ceiling(
+            now,
+            std::time::Duration::from_secs(10),
+            None
+        ));
+        assert!(cooldown_exceeds_repeat_ceiling(
+            now,
+            std::time::Duration::from_secs(10),
+            Some(1)
+        ));
+        assert!(!cooldown_exceeds_repeat_ceiling(
+            now,
+            std::time::Duration::from_millis(100),
+            Some(3600)
+        ));
+    }
+
+    #[test]
+    fn build_repeat_run_samples_preserves_run_summary_metrics_and_co_latency() {
+        let spec = minimal_spec(Vec::new());
+        let detailed = DetailedRunSummary {
+            summary: make_summary(10.0, 20.0, 30.0),
+            service_latency: loadbench_core::engine::LatencyStatsMs {
+                samples: 200,
+                min_ms: 1.0,
+                mean_ms: 10.0,
+                p50_ms: 10.0,
+                p90_ms: 18.0,
+                p95_ms: 20.0,
+                p99_ms: 30.0,
+                p999_ms: 35.0,
+                max_ms: 40.0,
+            },
+            co_latency: loadbench_core::engine::LatencyStatsMs {
+                samples: 200,
+                min_ms: 1.5,
+                mean_ms: 12.0,
+                p50_ms: 11.0,
+                p90_ms: 22.0,
+                p95_ms: 25.0,
+                p99_ms: 35.0,
+                p999_ms: 40.0,
+                max_ms: 45.0,
+            },
+            scenario_stats: std::collections::BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: Vec::new(),
+        };
+
+        let samples = build_repeat_run_samples(&spec, &[(detailed, 1.0)]);
+        assert_eq!(samples.len(), 1);
+        let co = samples[0]
+            .metrics
+            .get("iteration_co_duration")
+            .expect("iteration_co_duration preserved in RepeatRunSample.metrics");
+        assert_eq!(co.unit, "ms");
+        assert_eq!(co.stats.samples, 200);
+        assert!((co.stats.p95 - 25.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn run_args_accepts_output_alias_and_comma_delimited_tags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+
+        let cli = Cli::try_parse_from([
+            "run",
+            "spec.yaml",
+            "--output",
+            "out.json",
+            "--runs-dir",
+            "runs",
+            "--tag",
+            "a,b",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.output_json, Some(PathBuf::from("out.json")));
+        assert_eq!(cli.args.tags, vec!["a", "b"]);
     }
 }

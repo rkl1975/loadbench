@@ -24,10 +24,11 @@ pub use lifecycle::{
 pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
     ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
-    GrpcStepConfig, HooksConfig, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
-    RemoteWriteSpecConfig, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
-    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
-    WsStepConfig, WsSubprotocol, parse_duration,
+    GrpcStepConfig, HooksConfig, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, MetricsServerSpecConfig,
+    OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat,
+    RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset,
+    SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts, WsStepConfig,
+    WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -189,18 +190,32 @@ pub fn validate_str_with_env(
         let parsed: Spec = serde_json::from_value(resolved.value.clone())
             .map_err(|e| ConfigError::Deserialization(e.to_string()))?;
         validate_spec(&parsed)?;
+        if parsed.kind == SpecKind::Replay {
+            replay_config_from_value(&resolved.value)?;
+        }
         Some(parsed)
     } else if let Ok(parsed) = serde_json::from_value::<Spec>(resolved.value.clone()) {
         check_spec_features(&parsed)?;
         validate_spec_semantics_inner(&parsed, true)?;
+        if parsed.kind == SpecKind::Replay {
+            let mut normalized = resolved.value.clone();
+            normalize_unresolved_placeholders_for_semantics(&mut normalized);
+            replay_config_from_value(&normalized)?;
+        }
         Some(parsed)
     } else {
         check_value_features(&resolved.value)?;
         let mut normalized = resolved.value.clone();
         normalize_unresolved_placeholders_for_semantics(&mut normalized);
+        let normalized_for_replay = (normalized.get("kind").and_then(Value::as_str)
+            == Some("replay"))
+        .then(|| normalized.clone());
         let parsed: Spec = serde_json::from_value(normalized)
             .map_err(|e| ConfigError::Deserialization(e.to_string()))?;
         validate_spec_semantics_inner(&parsed, true)?;
+        if let Some(replay_doc) = normalized_for_replay.as_ref() {
+            replay_config_from_value(replay_doc)?;
+        }
         None
     };
 
@@ -339,7 +354,7 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         SpecKind::Grpc => Some(("grpc", "/kind".to_string())),
         SpecKind::Ws => Some(("ws", "/kind".to_string())),
         SpecKind::Sse => Some(("sse", "/kind".to_string())),
-        SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed => None,
+        SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed | SpecKind::Replay => None,
     };
     if proto_req.is_none() && spec.grpc.is_some() {
         proto_req = Some(("grpc", "/grpc".to_string()));
@@ -1061,6 +1076,11 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
         ["phases", _, "record_metrics"] => Some(Value::Bool(true)),
         ["scenarios", _, "weight"] => Some(Value::Number(1u64.into())),
         ["scenarios", _, "retry_on", "max_retries"] => Some(Value::Number(1u64.into())),
+        ["replay", "speed"] => Number::from_f64(1.0).map(Value::Number),
+        [
+            "replay",
+            "allow_mutations" | "preserve_auth" | "replay_recorded_hosts",
+        ] => Some(Value::Bool(false)),
         _ => None,
     }
 }
@@ -1082,6 +1102,32 @@ fn validate_spec_semantics_inner(
 ) -> Result<(), ConfigError> {
     if !(allow_unresolved_placeholders && spec.target.contains("${")) {
         validate_target_url(spec.kind, &spec.target, "/target")?;
+    }
+
+    if spec.kind == SpecKind::Replay {
+        if !spec.scenarios.is_empty() || !spec.phases.is_empty() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: if spec.scenarios.is_empty() {
+                    "/phases".to_string()
+                } else {
+                    "/scenarios".to_string()
+                },
+                message: "kind 'replay' takes a 'replay' block, not 'phases' or 'scenarios'"
+                    .to_string(),
+            });
+        }
+    } else if spec.phases.is_empty() || spec.scenarios.is_empty() {
+        return Err(ConfigError::SemanticValidation {
+            instance_path: if spec.phases.is_empty() {
+                "/phases".to_string()
+            } else {
+                "/scenarios".to_string()
+            },
+            message: format!(
+                "kind '{}' requires at least one entry in 'phases' and 'scenarios'",
+                spec_kind_name(spec.kind)
+            ),
+        });
     }
 
     if !(allow_unresolved_placeholders && spec.timeouts.connect.contains("${")) {
@@ -1451,6 +1497,21 @@ fn validate_mixed_step_target(
     Ok(())
 }
 
+/// Extract and validate the top-level `replay:` block of a validated spec document.
+///
+/// `Spec` deliberately carries no `replay` field (the block is read from the validated JSON
+/// document, `ValidatedSpec::document.value`, which already has `${ENV_VAR}` placeholders
+/// resolved). Returns `Ok(None)` when the block is absent.
+pub fn replay_config_from_value(document: &Value) -> Result<Option<ReplayConfig>, ConfigError> {
+    let Some(raw) = document.get("replay") else {
+        return Ok(None);
+    };
+    let cfg: ReplayConfig = serde_json::from_value(raw.clone())
+        .map_err(|e| ConfigError::Deserialization(format!("replay block: {e}")))?;
+    cfg.validate()?;
+    Ok(Some(cfg))
+}
+
 fn spec_kind_name(kind: SpecKind) -> &'static str {
     match kind {
         SpecKind::Http => "http",
@@ -1459,6 +1520,7 @@ fn spec_kind_name(kind: SpecKind) -> &'static str {
         SpecKind::Sse => "sse",
         SpecKind::Http3 => "http3",
         SpecKind::Mixed => "mixed",
+        SpecKind::Replay => "replay",
     }
 }
 
@@ -1479,14 +1541,18 @@ fn validate_target_url(
     }
     let scheme = parsed.scheme();
     let allowed = match kind {
-        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed => matches!(scheme, "http" | "https"),
+        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+            matches!(scheme, "http" | "https")
+        }
         SpecKind::Http3 => scheme == "https",
         SpecKind::Ws => matches!(scheme, "ws" | "wss"),
         SpecKind::Grpc => matches!(scheme, "http" | "https" | "grpc" | "grpcs"),
     };
     if !allowed {
         let expected = match kind {
-            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed => "'http' or 'https'",
+            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+                "'http' or 'https'"
+            }
             SpecKind::Http3 => "'https'",
             SpecKind::Ws => "'ws' or 'wss'",
             SpecKind::Grpc => "'http', 'https', 'grpc', or 'grpcs'",
@@ -3473,5 +3539,170 @@ scenarios:
         .expect("durationOrEnv + intOrEnv placeholders must pass");
         assert!(combined_res.has_unresolved_env);
         assert!(combined_res.spec.is_none());
+    }
+
+    #[test]
+    fn replay_env_coercion_and_secret_redaction_cover_h1_fields() {
+        let yaml = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+replay:
+  source: "${TRACE_SOURCE}"
+  format: "har"
+  speed: "${REPLAY_SPEED}"
+  allow_mutations: "${ALLOW_MUT}"
+  preserve_auth: "${PRESERVE_AUTH}"
+  replay_recorded_hosts: "${REPLAY_HOSTS}"
+"#;
+        let valid_env = HashMap::from([
+            ("TRACE_SOURCE".to_string(), "./trace.har".to_string()),
+            ("REPLAY_SPEED".to_string(), "2.5".to_string()),
+            ("ALLOW_MUT".to_string(), "true".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "true".to_string()),
+        ]);
+        let validated = validate_str_with_env(yaml, &valid_env, EnvOptions::default())
+            .expect("valid replay env vars must coerce and validate");
+        assert!(!validated.has_unresolved_env);
+        let replay = replay_config_from_value(&validated.document.value)
+            .expect("replay config parses")
+            .expect("replay block present");
+        assert_eq!(replay.source, "./trace.har");
+        assert!((replay.speed - 2.5).abs() < f64::EPSILON);
+        assert!(replay.allow_mutations);
+        assert!(!replay.preserve_auth);
+        assert!(replay.replay_recorded_hosts);
+
+        // Out-of-range coerced number fails post-coercion schema validation without echoing value.
+        let out_of_range_env = HashMap::from([
+            ("TRACE_SOURCE".to_string(), "./trace.har".to_string()),
+            ("REPLAY_SPEED".to_string(), "0.0005".to_string()),
+            ("ALLOW_MUT".to_string(), "false".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "false".to_string()),
+        ]);
+        let schema_err = validate_str_with_env(yaml, &out_of_range_env, EnvOptions::default())
+            .expect_err("speed below 0.001 must fail post-coercion schema validation");
+        assert!(matches!(schema_err, ConfigError::SchemaValidation(_)));
+        assert!(!format!("{schema_err}").contains("0.0005"));
+
+        // Invalid scalar coercion rejects without echoing secret env values.
+        let bad_bool_env = HashMap::from([
+            ("TRACE_SOURCE".to_string(), "./trace.har".to_string()),
+            ("REPLAY_SPEED".to_string(), "1.0".to_string()),
+            ("ALLOW_MUT".to_string(), "secret-bool-flag".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "false".to_string()),
+        ]);
+        let env_err = validate_str_with_env(yaml, &bad_bool_env, EnvOptions::default())
+            .expect_err("invalid boolean env var must fail coercion");
+        assert!(matches!(env_err, ConfigError::EnvResolution(_)));
+        assert!(!format!("{env_err:?}").contains("secret-bool-flag"));
+    }
+
+    #[test]
+    fn replay_validation_runs_across_all_validate_str_with_env_branches() {
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let allow_opts = EnvOptions {
+            allow_unresolved_env: true,
+        };
+
+        // Branch 1 (!has_unresolved): literal whitespace source fails SemanticValidation.
+        let branch1_bad = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+replay:
+  source: "   "
+"#;
+        let err = validate_str_with_env(branch1_bad, &empty_env, EnvOptions::default())
+            .expect_err("whitespace replay.source must fail in branch 1");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
+        ));
+
+        // Branch 1 (!has_unresolved): resolved whitespace env var fails SemanticValidation.
+        let branch1_env_ws = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+replay:
+  source: "${WS_SRC}"
+"#;
+        let ws_env = HashMap::from([("WS_SRC".to_string(), "   ".to_string())]);
+        let err = validate_str_with_env(branch1_env_ws, &ws_env, EnvOptions::default())
+            .expect_err("resolved whitespace replay.source must fail in branch 1");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
+        ));
+
+        // Branch 2 (has_unresolved, Spec deserializes): unresolved /replay/* placeholders succeed.
+        let branch2_ok = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+replay:
+  source: "${UNSET_SRC}"
+  speed: "${UNSET_SPEED}"
+  allow_mutations: "${UNSET_MUT}"
+  preserve_auth: "${UNSET_AUTH}"
+  replay_recorded_hosts: "${UNSET_HOSTS}"
+"#;
+        let ok2 = validate_str_with_env(branch2_ok, &empty_env, allow_opts)
+            .expect("unresolved /replay/* placeholders must pass with allow_unresolved_env");
+        assert!(ok2.has_unresolved_env);
+        assert!(ok2.spec.is_some());
+
+        // Branch 2 (has_unresolved, Spec deserializes): whitespace source alongside unresolved speed fails.
+        let branch2_bad = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+replay:
+  source: "   "
+  speed: "${UNSET_SPEED}"
+"#;
+        let err = validate_str_with_env(branch2_bad, &empty_env, allow_opts)
+            .expect_err("whitespace replay.source must fail in branch 2");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
+        ));
+
+        // Branch 3 (has_unresolved, Spec fails direct deserialization due to safety.max_rps placeholder):
+        let branch3_ok = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+safety:
+  max_rps: "${UNSET_RPS}"
+replay:
+  source: "${UNSET_SRC}"
+  speed: "${UNSET_SPEED}"
+"#;
+        let ok3 = validate_str_with_env(branch3_ok, &empty_env, allow_opts)
+            .expect("unresolved replay + safety.max_rps must pass in branch 3");
+        assert!(ok3.has_unresolved_env);
+        assert!(ok3.spec.is_none());
+
+        let branch3_bad = r#"
+version: "1"
+kind: "replay"
+target: "http://127.0.0.1:8080"
+safety:
+  max_rps: "${UNSET_RPS}"
+replay:
+  source: "   "
+  speed: "${UNSET_SPEED}"
+"#;
+        let err = validate_str_with_env(branch3_bad, &empty_env, allow_opts)
+            .expect_err("whitespace replay.source must fail in branch 3");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
+        ));
     }
 }

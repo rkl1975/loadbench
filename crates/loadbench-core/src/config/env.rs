@@ -403,6 +403,11 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
         ["phases", _, "record_metrics"] => ScalarCoercionKind::Boolean,
         ["scenarios", _, "weight"] => ScalarCoercionKind::Integer,
         ["scenarios", _, "retry_on", "max_retries"] => ScalarCoercionKind::Integer,
+        ["replay", "speed"] => ScalarCoercionKind::Number,
+        [
+            "replay",
+            "allow_mutations" | "preserve_auth" | "replay_recorded_hosts",
+        ] => ScalarCoercionKind::Boolean,
         _ => ScalarCoercionKind::StringOnly,
     }
 }
@@ -560,5 +565,96 @@ mod tests {
             .expect_err("non-duration timeout env must fail");
         let rendered2 = format!("{err2:?}");
         assert!(!rendered2.contains("invalid-secret-dur"));
+    }
+
+    #[test]
+    fn replay_pointers_resolve_expected_coercion_kinds_and_redact_invalid_secrets() {
+        assert_eq!(
+            coercion_kind_for_pointer("/replay/speed"),
+            ScalarCoercionKind::Number
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/replay/allow_mutations"),
+            ScalarCoercionKind::Boolean
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/replay/preserve_auth"),
+            ScalarCoercionKind::Boolean
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/replay/replay_recorded_hosts"),
+            ScalarCoercionKind::Boolean
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/replay/source"),
+            ScalarCoercionKind::StringOnly
+        );
+        assert_eq!(
+            coercion_kind_for_pointer("/replay/format"),
+            ScalarCoercionKind::StringOnly
+        );
+
+        let doc = serde_json::json!({
+            "replay": {
+                "source": "./trace.har",
+                "speed": "${REPLAY_SPEED}",
+                "allow_mutations": "${ALLOW_MUT}",
+                "preserve_auth": "${PRESERVE_AUTH}",
+                "replay_recorded_hosts": "${REPLAY_HOSTS}"
+            }
+        });
+        let spans = HashMap::new();
+
+        let valid = HashMap::from([
+            ("REPLAY_SPEED".to_string(), "2.5".to_string()),
+            ("ALLOW_MUT".to_string(), "true".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "true".to_string()),
+        ]);
+        let coerced = resolve_and_coerce(&doc, &spans, &valid, EnvOptions::default())
+            .expect("valid replay env scalars must coerce");
+        assert_eq!(coerced.value["replay"]["speed"], serde_json::json!(2.5));
+        assert_eq!(
+            coerced.value["replay"]["allow_mutations"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            coerced.value["replay"]["preserve_auth"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            coerced.value["replay"]["replay_recorded_hosts"],
+            serde_json::json!(true)
+        );
+
+        let bad_speed = HashMap::from([
+            ("REPLAY_SPEED".to_string(), "bad-speed-secret".to_string()),
+            ("ALLOW_MUT".to_string(), "false".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "false".to_string()),
+        ]);
+        let err = resolve_and_coerce(&doc, &spans, &bad_speed, EnvOptions::default())
+            .expect_err("non-numeric replay.speed env must fail");
+        assert!(!format!("{err:?}").contains("bad-speed-secret"));
+
+        let non_finite_speed = HashMap::from([
+            ("REPLAY_SPEED".to_string(), "NaN".to_string()),
+            ("ALLOW_MUT".to_string(), "false".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "false".to_string()),
+        ]);
+        assert!(
+            resolve_and_coerce(&doc, &spans, &non_finite_speed, EnvOptions::default()).is_err()
+        );
+
+        let bad_bool = HashMap::from([
+            ("REPLAY_SPEED".to_string(), "1.0".to_string()),
+            ("ALLOW_MUT".to_string(), "yes-bool-secret".to_string()),
+            ("PRESERVE_AUTH".to_string(), "false".to_string()),
+            ("REPLAY_HOSTS".to_string(), "false".to_string()),
+        ]);
+        let err2 = resolve_and_coerce(&doc, &spans, &bad_bool, EnvOptions::default())
+            .expect_err("non-boolean replay.allow_mutations env must fail");
+        assert!(!format!("{err2:?}").contains("yes-bool-secret"));
     }
 }

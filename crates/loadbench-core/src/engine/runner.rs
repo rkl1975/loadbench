@@ -409,6 +409,9 @@ pub struct RunSummary {
     pub p95_service_ms: f64,
     pub p99_service_ms: f64,
     pub p95_co_ms: f64,
+    /// p99 open-loop dispatch lag in milliseconds (`IterationClock::dispatch_lag`), `0.0`
+    /// for closed-loop executors.
+    pub dispatch_lag_p99_ms: f64,
     pub aborted_by_circuit_breaker: bool,
     pub aborted_by_sigint: bool,
     pub feeder_exhausted_error: bool,
@@ -863,6 +866,8 @@ struct RunnerRuntime {
     feeder_exhausted_error: AtomicBool,
     service_hist: Mutex<Histogram<u64>>,
     co_hist: Mutex<Histogram<u64>>,
+    /// Open-loop dispatch lag (`IterationClock::dispatch_lag`) per metric-recording iteration.
+    dispatch_lag_hist: Mutex<Histogram<u64>>,
     histogram_aggregator: Mutex<HistogramAggregator>,
     active_vus: AtomicU64,
     protocol_in_flight: AtomicU64,
@@ -1413,6 +1418,9 @@ impl ScenarioRunner {
             feeder_exhausted_error: AtomicBool::new(false),
             service_hist: Mutex::new(service_hist),
             co_hist: Mutex::new(co_hist),
+            dispatch_lag_hist: Mutex::new(
+                new_u64_aggregate().map_err(|e| RunnerError::Histogram(e.to_string()))?,
+            ),
             histogram_aggregator: Mutex::new(histogram_aggregator),
             active_vus: AtomicU64::new(0),
             protocol_in_flight: AtomicU64::new(0),
@@ -3803,6 +3811,7 @@ impl ScenarioRunner {
             feeder_exhausted_error: self.runtime.feeder_exhausted_error.load(Ordering::Relaxed),
             teardown: teardown_report.into(),
             errors: self.runtime.error_ring.snapshot(),
+            dispatch_lag_p99_ms: dispatch_lag_p99_ms(&self.runtime.dispatch_lag_hist),
         })
     }
 }
@@ -3817,6 +3826,7 @@ async fn execute_iteration(
         tokio::task::yield_now().await;
         return;
     }
+    record_dispatch_lag(&rt.dispatch_lag_hist, &iter_ctx, record_metrics);
     let _active_vu_guard = AtomicCounterGuard::enter(&rt.active_vus);
     let stamp = PhaseStamp {
         phase_id,
@@ -8190,6 +8200,29 @@ impl TelemetryRunHandle {
     }
 }
 
+/// Record an open-loop iteration's `IterationClock::dispatch_lag()`. Closed-loop iterations
+/// (`scheduled_at == None`) and non-recording (warmup) phases are skipped, so the p99 stays
+/// `0.0` for closed-loop executors.
+fn record_dispatch_lag(
+    hist: &Mutex<Histogram<u64>>,
+    iter_ctx: &crate::engine::pacer::IterationContext,
+    record_metrics: bool,
+) {
+    if record_metrics && iter_ctx.scheduled_at.is_some() {
+        record_latency(hist, iter_ctx.clock.dispatch_lag());
+    }
+}
+
+/// p99 of the dispatch-lag histogram in milliseconds (`0.0` when nothing was recorded).
+fn dispatch_lag_p99_ms(hist: &Mutex<Histogram<u64>>) -> f64 {
+    let h = hist.lock().unwrap_or_else(|p| p.into_inner());
+    if h.is_empty() {
+        0.0
+    } else {
+        h.value_at_quantile(0.99) as f64 / 1000.0
+    }
+}
+
 fn record_latency(hist: &Mutex<Histogram<u64>>, d: Duration) {
     let us = (d.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
     let mut guard = hist.lock().unwrap_or_else(|p| p.into_inner());
@@ -9297,6 +9330,113 @@ mod tests {
                 duration: Duration::from_secs(5),
             }
         );
+    }
+
+    #[test]
+    fn dispatch_lag_p99_aggregates_open_loop_iterations_only() {
+        use crate::engine::pacer::{IterationClock, IterationContext};
+
+        let ctx = |scheduled_lag_ms: Option<u64>| {
+            let iter_start = std::time::Instant::now();
+            let scheduled_at = scheduled_lag_ms.map(|ms| iter_start - Duration::from_millis(ms));
+            IterationContext {
+                vu_id: 0,
+                iter_index: 0,
+                scheduled_at,
+                iter_start,
+                clock: IterationClock::new(scheduled_at, iter_start),
+            }
+        };
+
+        let hist = Mutex::new(new_u64_aggregate().expect("hist"));
+        assert_eq!(dispatch_lag_p99_ms(&hist), 0.0);
+
+        // Closed-loop iterations (no schedule) never contribute: p99 stays 0.0.
+        for _ in 0..50 {
+            record_dispatch_lag(&hist, &ctx(None), true);
+        }
+        assert_eq!(dispatch_lag_p99_ms(&hist), 0.0);
+
+        // Non-recording (warm-up) phases are skipped as well.
+        record_dispatch_lag(&hist, &ctx(Some(500)), false);
+        assert_eq!(dispatch_lag_p99_ms(&hist), 0.0);
+
+        // 98 iterations at 1 ms lag + 2 at 80 ms: p99 lands on the slow tail.
+        for _ in 0..98 {
+            record_dispatch_lag(&hist, &ctx(Some(1)), true);
+        }
+        for _ in 0..2 {
+            record_dispatch_lag(&hist, &ctx(Some(80)), true);
+        }
+        let p99 = dispatch_lag_p99_ms(&hist);
+        assert!((79.0..=81.0).contains(&p99), "p99={p99}");
+    }
+
+    #[tokio::test]
+    async fn run_reports_dispatch_lag_for_open_loop_and_zero_for_closed_loop() {
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if sock
+                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for (executor, expect_lag) in [
+            (ExecutorKind::ConstantArrivalRate, true),
+            (ExecutorKind::ConstantVus, false),
+        ] {
+            let mut spec = base_runner_spec();
+            spec.target = format!("http://{addr}");
+            spec.phases[0].executor = executor;
+            spec.phases[0].rate = Some(20);
+            spec.phases[0].vus = Some(1);
+            spec.phases[0].duration = "300ms".to_string();
+            let mut op = OperatorPolicy::default();
+            op.cidrs.allow_loopback = true;
+            let effective = op.intersect(&spec.safety);
+            let runner = ScenarioRunner::new(
+                spec,
+                effective,
+                Some(SsrfPolicy {
+                    allow_loopback: Some(vec![]),
+                    ..SsrfPolicy::default()
+                }),
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+                16,
+            )
+            .await
+            .expect("runner");
+            let summary = runner.run(false).await.expect("run");
+            assert!(summary.completed_iterations > 0, "{executor:?}");
+            if expect_lag {
+                assert!(summary.dispatch_lag_p99_ms > 0.0, "{executor:?}");
+            } else {
+                assert_eq!(summary.dispatch_lag_p99_ms, 0.0, "{executor:?}");
+            }
+        }
     }
 
     #[test]

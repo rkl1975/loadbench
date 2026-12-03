@@ -20,12 +20,221 @@ use super::llm::estimate_tokens_from_chars;
 use crate::config::{LlmProfile, LlmToolConfig};
 
 /// One conversation turn rendered into a provider request.
+///
+/// `AssistantToolCalls` / `ToolResult` are the agentic-loop (#117) turns; they are rendered in
+/// each provider's native tool-calling shape by [`render_messages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmMessage {
     /// A user turn.
     User(String),
     /// A prior assistant (model) turn.
     Assistant(String),
+    /// An assistant turn that requested tool calls (optionally with leading text).
+    AssistantToolCalls {
+        text: String,
+        calls: Vec<LlmMessageToolCall>,
+    },
+    /// The result of one tool call, answered back to the model.
+    ToolResult {
+        call_id: String,
+        name: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// One tool call inside [`LlmMessage::AssistantToolCalls`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmMessageToolCall {
+    /// Provider call id (`call_…` / `toolu_…`), echoed back in the matching tool result.
+    pub id: String,
+    pub name: String,
+    /// JSON arguments text as streamed by the model.
+    pub arguments: String,
+}
+
+/// Name of the body field holding the conversation for `profile` (`messages`, `input` or
+/// `contents`).
+#[must_use]
+pub const fn messages_field(profile: LlmProfile) -> &'static str {
+    match profile {
+        LlmProfile::OpenaiChat | LlmProfile::CustomSse | LlmProfile::AnthropicMessages => {
+            "messages"
+        }
+        LlmProfile::OpenaiResponses => "input",
+        LlmProfile::GeminiSse => "contents",
+    }
+}
+
+/// Parse tool-call arguments into a JSON object for providers that take structured input
+/// (`anthropic_messages` `tool_use.input`, `gemini_sse` `functionCall.args`). Empty, invalid
+/// (e.g. truncated at the 64 KiB cap) or non-object arguments become `{}`.
+fn arguments_object(arguments: &str) -> Value {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => Value::Object(Map::new()),
+    }
+}
+
+/// Render `messages` as `profile`'s native conversation entries (the array stored under
+/// [`messages_field`]).
+///
+/// * `openai_chat` / `custom_sse`: assistant `tool_calls[{id, type: function, function: {name,
+///   arguments}}]`; each result is a `{role: tool, tool_call_id, content}` message.
+/// * `anthropic_messages`: assistant `content[]` with `text` + `tool_use{id, name, input}`
+///   blocks; consecutive results are grouped into **one** `user` message of `tool_result`
+///   blocks (the Messages API requires user/assistant alternation).
+/// * `openai_responses`: `function_call{call_id, name, arguments}` /
+///   `function_call_output{call_id, output}` items.
+/// * `gemini_sse`: `model` parts with `functionCall{name, args}`; consecutive results are
+///   grouped into one `user` content of `functionResponse` parts.
+#[must_use]
+pub fn render_messages(profile: LlmProfile, messages: &[LlmMessage]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    // Index in `out` of the grouped tool-result message being filled (anthropic / gemini).
+    let mut open_group: Option<usize> = None;
+    for m in messages {
+        if !matches!(m, LlmMessage::ToolResult { .. }) {
+            open_group = None;
+        }
+        match profile {
+            LlmProfile::OpenaiChat | LlmProfile::CustomSse => out.push(match m {
+                LlmMessage::User(t) => json!({ "role": "user", "content": t }),
+                LlmMessage::Assistant(t) => json!({ "role": "assistant", "content": t }),
+                LlmMessage::AssistantToolCalls { text, calls } => {
+                    let calls: Vec<Value> = calls
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "type": "function",
+                                "function": { "name": c.name, "arguments": c.arguments }
+                            })
+                        })
+                        .collect();
+                    let content = if text.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(text.clone())
+                    };
+                    json!({ "role": "assistant", "content": content, "tool_calls": calls })
+                }
+                LlmMessage::ToolResult {
+                    call_id, content, ..
+                } => json!({ "role": "tool", "tool_call_id": call_id, "content": content }),
+            }),
+            LlmProfile::OpenaiResponses => match m {
+                LlmMessage::User(t) => out.push(json!({ "role": "user", "content": t })),
+                LlmMessage::Assistant(t) => {
+                    out.push(json!({ "role": "assistant", "content": t }));
+                }
+                LlmMessage::AssistantToolCalls { text, calls } => {
+                    if !text.is_empty() {
+                        out.push(json!({ "role": "assistant", "content": text }));
+                    }
+                    out.extend(calls.iter().map(|c| {
+                        json!({
+                            "type": "function_call",
+                            "call_id": c.id,
+                            "name": c.name,
+                            "arguments": c.arguments
+                        })
+                    }));
+                }
+                LlmMessage::ToolResult {
+                    call_id, content, ..
+                } => out.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": content
+                })),
+            },
+            LlmProfile::AnthropicMessages => match m {
+                LlmMessage::User(t) => out.push(json!({ "role": "user", "content": t })),
+                LlmMessage::Assistant(t) => {
+                    out.push(json!({ "role": "assistant", "content": t }));
+                }
+                LlmMessage::AssistantToolCalls { text, calls } => {
+                    let mut blocks = Vec::with_capacity(calls.len() + 1);
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    blocks.extend(calls.iter().map(|c| {
+                        json!({
+                            "type": "tool_use",
+                            "id": c.id,
+                            "name": c.name,
+                            "input": arguments_object(&c.arguments)
+                        })
+                    }));
+                    out.push(json!({ "role": "assistant", "content": blocks }));
+                }
+                LlmMessage::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    let mut block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": content
+                    });
+                    if *is_error {
+                        block["is_error"] = Value::Bool(true);
+                    }
+                    push_grouped(&mut out, &mut open_group, "user", "content", block);
+                }
+            },
+            LlmProfile::GeminiSse => match m {
+                LlmMessage::User(t) => {
+                    out.push(json!({ "role": "user", "parts": [{ "text": t }] }));
+                }
+                LlmMessage::Assistant(t) => {
+                    out.push(json!({ "role": "model", "parts": [{ "text": t }] }));
+                }
+                LlmMessage::AssistantToolCalls { text, calls } => {
+                    let mut parts = Vec::with_capacity(calls.len() + 1);
+                    if !text.is_empty() {
+                        parts.push(json!({ "text": text }));
+                    }
+                    parts.extend(calls.iter().map(|c| {
+                        json!({ "functionCall": {
+                            "name": c.name,
+                            "args": arguments_object(&c.arguments)
+                        } })
+                    }));
+                    out.push(json!({ "role": "model", "parts": parts }));
+                }
+                LlmMessage::ToolResult { name, content, .. } => {
+                    let part = json!({ "functionResponse": {
+                        "name": name,
+                        "response": { "content": content }
+                    } });
+                    push_grouped(&mut out, &mut open_group, "user", "parts", part);
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Append `item` to the open grouped message (`role`, array field `key`), opening one if needed.
+fn push_grouped(
+    out: &mut Vec<Value>,
+    open_group: &mut Option<usize>,
+    role: &str,
+    key: &str,
+    item: Value,
+) {
+    if let Some(idx) = *open_group
+        && let Some(items) = out[idx].get_mut(key).and_then(Value::as_array_mut)
+    {
+        items.push(item);
+        return;
+    }
+    out.push(json!({ "role": role, key: [item] }));
+    *open_group = Some(out.len() - 1);
 }
 
 /// Provider-neutral inputs of one LLM request.
@@ -69,10 +278,7 @@ pub fn build_request_body(profile: LlmProfile, parts: &LlmRequestParts<'_>) -> V
             if let Some(system) = parts.system {
                 messages.push(json!({ "role": "system", "content": system }));
             }
-            messages.extend(parts.messages.iter().map(|m| match m {
-                LlmMessage::User(t) => json!({ "role": "user", "content": t }),
-                LlmMessage::Assistant(t) => json!({ "role": "assistant", "content": t }),
-            }));
+            messages.extend(render_messages(profile, parts.messages));
             body.insert("messages".into(), Value::Array(messages));
             body.insert("stream".into(), Value::Bool(true));
             let mut stream_options = body
@@ -106,15 +312,10 @@ pub fn build_request_body(profile: LlmProfile, parts: &LlmRequestParts<'_>) -> V
         LlmProfile::OpenaiResponses => {
             put_opt_str(&mut body, "model", parts.model);
             put_opt_str(&mut body, "instructions", parts.system);
-            let input = parts
-                .messages
-                .iter()
-                .map(|m| match m {
-                    LlmMessage::User(t) => json!({ "role": "user", "content": t }),
-                    LlmMessage::Assistant(t) => json!({ "role": "assistant", "content": t }),
-                })
-                .collect();
-            body.insert("input".into(), Value::Array(input));
+            body.insert(
+                "input".into(),
+                Value::Array(render_messages(profile, parts.messages)),
+            );
             body.insert("stream".into(), Value::Bool(true));
             put_opt(
                 &mut body,
@@ -141,15 +342,10 @@ pub fn build_request_body(profile: LlmProfile, parts: &LlmRequestParts<'_>) -> V
         LlmProfile::AnthropicMessages => {
             put_opt_str(&mut body, "model", parts.model);
             put_opt_str(&mut body, "system", parts.system);
-            let messages = parts
-                .messages
-                .iter()
-                .map(|m| match m {
-                    LlmMessage::User(t) => json!({ "role": "user", "content": t }),
-                    LlmMessage::Assistant(t) => json!({ "role": "assistant", "content": t }),
-                })
-                .collect();
-            body.insert("messages".into(), Value::Array(messages));
+            body.insert(
+                "messages".into(),
+                Value::Array(render_messages(profile, parts.messages)),
+            );
             body.insert("stream".into(), Value::Bool(true));
             put_opt(&mut body, "max_tokens", parts.max_tokens.map(Value::from));
             put_opt(&mut body, "temperature", temperature);
@@ -175,17 +371,10 @@ pub fn build_request_body(profile: LlmProfile, parts: &LlmRequestParts<'_>) -> V
                     json!({ "parts": [{ "text": system }] }),
                 );
             }
-            let contents = parts
-                .messages
-                .iter()
-                .map(|m| match m {
-                    LlmMessage::User(t) => json!({ "role": "user", "parts": [{ "text": t }] }),
-                    LlmMessage::Assistant(t) => {
-                        json!({ "role": "model", "parts": [{ "text": t }] })
-                    }
-                })
-                .collect();
-            body.insert("contents".into(), Value::Array(contents));
+            body.insert(
+                "contents".into(),
+                Value::Array(render_messages(profile, parts.messages)),
+            );
             let mut gen_cfg = body
                 .remove("generationConfig")
                 .and_then(|v| match v {
@@ -335,7 +524,10 @@ impl LlmRequestEstimate {
 }
 
 /// Characters of every string value under `v`, skipping `role` / `type` values.
-fn text_chars(v: &Value) -> u64 {
+///
+/// Additive over arrays, so the agentic loop's `ConversationState` can keep a running per-message
+/// total that always equals [`LlmRequestEstimate::from_value`] on the rendered body.
+pub(crate) fn text_chars(v: &Value) -> u64 {
     match v {
         Value::String(s) => s.chars().count() as u64,
         Value::Array(items) => items.iter().map(text_chars).sum(),
@@ -475,6 +667,100 @@ mod tests {
             body["tools"][0]["functionDeclarations"][0]["name"],
             "get_weather"
         );
+    }
+
+    fn tool_exchange() -> Vec<LlmMessage> {
+        vec![
+            LlmMessage::User("q".into()),
+            LlmMessage::AssistantToolCalls {
+                text: "Looking.".into(),
+                calls: vec![
+                    LlmMessageToolCall {
+                        id: "c1".into(),
+                        name: "get_weather".into(),
+                        arguments: r#"{"city":"Oslo"}"#.into(),
+                    },
+                    LlmMessageToolCall {
+                        id: "c2".into(),
+                        name: "get_time".into(),
+                        arguments: String::new(),
+                    },
+                ],
+            },
+            LlmMessage::ToolResult {
+                call_id: "c1".into(),
+                name: "get_weather".into(),
+                content: "sunny".into(),
+                is_error: false,
+            },
+            LlmMessage::ToolResult {
+                call_id: "c2".into(),
+                name: "get_time".into(),
+                content: "noon".into(),
+                is_error: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn tool_turns_render_natively_for_every_profile() {
+        let msgs = tool_exchange();
+        let chat = render_messages(LlmProfile::OpenaiChat, &msgs);
+        assert_eq!(chat.len(), 4);
+        assert_eq!(chat[1]["content"], "Looking.");
+        assert_eq!(chat[1]["tool_calls"][1]["function"]["name"], "get_time");
+        assert_eq!(chat[3]["role"], "tool");
+        assert_eq!(chat[3]["tool_call_id"], "c2");
+
+        let anthropic = render_messages(LlmProfile::AnthropicMessages, &msgs);
+        assert_eq!(anthropic.len(), 3);
+        assert_eq!(
+            anthropic[1]["content"][1]["input"],
+            json!({ "city": "Oslo" })
+        );
+        assert_eq!(anthropic[1]["content"][2]["input"], json!({}));
+        assert_eq!(anthropic[2]["content"].as_array().unwrap().len(), 2);
+
+        let responses = render_messages(LlmProfile::OpenaiResponses, &msgs);
+        let kinds: Vec<&str> = responses
+            .iter()
+            .map(|v| v["type"].as_str().unwrap_or("message"))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "message",
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output"
+            ]
+        );
+        assert_eq!(responses[5]["call_id"], "c2");
+
+        let gemini = render_messages(LlmProfile::GeminiSse, &msgs);
+        assert_eq!(gemini.len(), 3);
+        assert_eq!(gemini[1]["role"], "model");
+        assert_eq!(
+            gemini[1]["parts"][1]["functionCall"]["args"]["city"],
+            "Oslo"
+        );
+        assert_eq!(gemini[2]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            gemini[2]["parts"][1]["functionResponse"]["response"]["content"],
+            "noon"
+        );
+
+        // A user turn closes the open tool-result group.
+        let mut split = tool_exchange();
+        split.insert(3, LlmMessage::User("more".into()));
+        assert_eq!(
+            render_messages(LlmProfile::AnthropicMessages, &split).len(),
+            5
+        );
+        assert_eq!(messages_field(LlmProfile::GeminiSse), "contents");
+        assert_eq!(messages_field(LlmProfile::OpenaiResponses), "input");
     }
 
     #[test]

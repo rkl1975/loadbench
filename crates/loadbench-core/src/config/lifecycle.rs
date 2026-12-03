@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::ConfigError;
 use super::checks::{compile_jsonpath, validate_check};
 use super::types::{
-    ExtractSource, GraphQlRequestConfig, GrpcMode, GrpcStepConfig, HooksConfig, LlmProfile,
-    LlmRequestConfig, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_STREAM_FEEDER_MESSAGES,
-    RhaiScriptSource, SpecKind, SsePreset, SseStepConfig, StepConfig, WsStepConfig, parse_duration,
+    AgenticLoopConfig, ExtractSource, GraphQlRequestConfig, GrpcMode, GrpcStepConfig, HooksConfig,
+    LlmProfile, LlmRequestConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS,
+    MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_STREAM_FEEDER_MESSAGES, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_PAYLOAD_BYTES, RhaiScriptSource, SpecKind, SsePreset, SseStepConfig, StepConfig,
+    WsStepConfig, parse_duration,
 };
 
 /// Ordered list of HTTP steps executed once before load phases begin.
@@ -149,10 +151,107 @@ fn validate_llm_profile(
         ));
     }
     validate_custom_paths(effective, sse, &err)?;
-    match &sse.llm {
-        Some(request) => validate_llm_request(effective, sse, request, instance_path),
-        None => Ok(()),
+    if let Some(request) = &sse.llm {
+        validate_llm_request(effective, sse, request, instance_path)?;
     }
+    if let Some(agentic) = &sse.agentic_loop {
+        validate_agentic_loop(effective, sse, agentic, instance_path)?;
+    }
+    Ok(())
+}
+
+/// Validate `sse.agentic_loop` (M6 #117).
+///
+/// Per maintainer decision D7, multi-turn tool-call round-tripping is supported for the
+/// `openai_chat` and `anthropic_messages` profiles only; every other profile is rejected here
+/// (exit `3`).
+fn validate_agentic_loop(
+    effective: Option<LlmProfile>,
+    sse: &SseStepConfig,
+    cfg: &AgenticLoopConfig,
+    instance_path: &str,
+) -> Result<(), ConfigError> {
+    let base = format!("{instance_path}/agentic_loop");
+    let err = |suffix: &str, message: String| ConfigError::SemanticValidation {
+        instance_path: format!("{base}{suffix}"),
+        message,
+    };
+    match effective {
+        None => {
+            return Err(err(
+                "",
+                "sse.agentic_loop requires an LLM profile: set sse.profile or use kind 'llm'"
+                    .to_string(),
+            ));
+        }
+        Some(LlmProfile::OpenaiChat | LlmProfile::AnthropicMessages) => {}
+        Some(other) => {
+            return Err(err(
+                "",
+                format!(
+                    "sse.agentic_loop supports profiles 'openai_chat' and 'anthropic_messages' only (tool-call round-tripping for '{}' is not implemented)",
+                    other.as_str()
+                ),
+            ));
+        }
+    }
+    if sse.llm.is_none() && sse.json.is_none() && sse.body.is_none() {
+        return Err(err(
+            "",
+            "sse.agentic_loop needs a first request to seed the conversation: set sse.llm (recommended) or a JSON sse.json / sse.body with a 'messages' array".to_string(),
+        ));
+    }
+    for (field, set) in [
+        ("preset", sse.preset.is_some()),
+        ("graphql", sse.graphql.is_some()),
+    ] {
+        if set {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: format!("{instance_path}/{field}"),
+                message: format!("sse.{field} cannot be combined with sse.agentic_loop"),
+            });
+        }
+    }
+    if !(1..=MAX_AGENTIC_TURNS).contains(&cfg.max_turns) {
+        return Err(err(
+            "/max_turns",
+            format!("sse.agentic_loop.max_turns must be between 1 and {MAX_AGENTIC_TURNS}"),
+        ));
+    }
+    if !(1..=MAX_AGENTIC_CONTEXT_TOKENS).contains(&cfg.max_context_tokens) {
+        return Err(err(
+            "/max_context_tokens",
+            format!(
+                "sse.agentic_loop.max_context_tokens must be between 1 and {MAX_AGENTIC_CONTEXT_TOKENS}"
+            ),
+        ));
+    }
+    if let Some(n) = cfg.max_tool_calls_per_turn
+        && !(1..=MAX_TOOL_CALLS_PER_TURN).contains(&n)
+    {
+        return Err(err(
+            "/max_tool_calls_per_turn",
+            format!(
+                "sse.agentic_loop.max_tool_calls_per_turn must be between 1 and {MAX_TOOL_CALLS_PER_TURN}"
+            ),
+        ));
+    }
+    for (field, value) in [
+        ("max_tool_argument_bytes", cfg.max_tool_argument_bytes),
+        ("max_tool_result_bytes", cfg.max_tool_result_bytes),
+    ] {
+        if let Some(n) = value
+            && !(1..=MAX_TOOL_PAYLOAD_BYTES).contains(&n)
+        {
+            return Err(err(
+                &format!("/{field}"),
+                format!(
+                    "sse.agentic_loop.{field} must be between 1 and {MAX_TOOL_PAYLOAD_BYTES} (64 KiB)"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate the `sse.llm` request preset (prompt / dataset / sampling / tools).

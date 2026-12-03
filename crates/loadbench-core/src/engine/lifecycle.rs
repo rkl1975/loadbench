@@ -207,6 +207,9 @@ pub enum CompiledStepKind {
         /// `sse.llm` request preset; when `Some` it renders the body instead of `body_template`.
         #[cfg(feature = "llm")]
         llm_request: Option<Box<crate::feeders::llm_prompt::CompiledLlmPrompt>>,
+        /// `sse.agentic_loop` limits; when `Some` the step runs a multi-turn agent task.
+        #[cfg(feature = "llm")]
+        agentic: Option<crate::protocols::llm_conversation::ConversationLimits>,
     },
 }
 
@@ -544,6 +547,21 @@ impl CompiledStep {
                     }
                     _ => None,
                 };
+                #[cfg(feature = "llm")]
+                let agentic = match (&llm, &sse.agentic_loop) {
+                    (Some(_), Some(cfg)) => Some(
+                        crate::protocols::llm_conversation::ConversationLimits::from_config(cfg),
+                    ),
+                    (None, Some(_)) => {
+                        return Err(ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/sse/agentic_loop"),
+                            message: "sse.agentic_loop requires an LLM profile: set sse.profile or use kind 'llm'"
+                                .to_string(),
+                        }
+                        .into());
+                    }
+                    _ => None,
+                };
                 let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
                 let default_method =
                     if is_graphql || protocol == SpecKind::Llm || sse.profile.is_some() {
@@ -627,6 +645,8 @@ impl CompiledStep {
                         llm,
                         #[cfg(feature = "llm")]
                         llm_request,
+                        #[cfg(feature = "llm")]
+                        agentic,
                     },
                 )
             }
@@ -680,6 +700,18 @@ impl CompiledStep {
     pub fn llm_spec(&self) -> Option<&crate::protocols::llm::LlmStreamSpec> {
         match &self.kind {
             CompiledStepKind::Sse { llm, .. } => llm.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// `sse.agentic_loop` limits of this step, if it runs a multi-turn agent task.
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn agentic_limits(
+        &self,
+    ) -> Option<&crate::protocols::llm_conversation::ConversationLimits> {
+        match &self.kind {
+            CompiledStepKind::Sse { agentic, .. } => agentic.as_ref(),
             _ => None,
         }
     }

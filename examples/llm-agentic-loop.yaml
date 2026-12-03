@@ -1,0 +1,64 @@
+# Agentic multi-turn tool-calling benchmark with `sse.agentic_loop` (requires `--features llm`).
+#
+# Each VU iteration runs one agent task: the first request is rendered from `sse.llm`, then
+# loadbench keeps a bounded per-VU conversation, executes every tool call the model requests,
+# appends the results and sends the conversation again until the model answers with
+# `finish_reason: stop` (Anthropic `end_turn`) or `max_turns` requests were made. Every turn is
+# a full LLM call (TTFT/ITL/token telemetry and cost accounting apply per turn); the step's
+# latency covers the whole task.
+#
+# Supported profiles: `openai_chat` and `anthropic_messages` (others exit 3 at validation).
+# Until `tool_handlers` land, tool calls are answered with a deterministic placeholder result
+# (`{"tool": "<name>", "status": "ok"}`).
+version: "1"
+kind: "llm"
+target: "https://llm.staging.example.com"
+
+safety:
+  allow_hosts:
+    - "llm.staging.example.com"
+  max_in_flight: 8
+
+feeders:
+  tasks:
+    path: "./examples/llm-prompts.jsonl"
+    mode: "random"
+
+phases:
+  - name: "agents"
+    executor: "constant-vus"
+    vus: 2
+    duration: "30s"
+
+scenarios:
+  - name: "agent"
+    steps:
+      - name: "task"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          headers:
+            authorization: "Bearer ${LLM_API_KEY}"
+          llm:
+            model: "example-model"
+            system_prompt: "You are an agent. Use tools when they help."
+            prompt_dataset: "tasks"
+            max_tokens: 256
+            tools:
+              - name: "get_weather"
+                description: "Current weather for a city"
+                parameters:
+                  type: "object"
+                  properties:
+                    city: { type: "string" }
+                  required: ["city"]
+          agentic_loop:
+            max_turns: 6                   # LLM requests per task (1..=256)
+            max_context_tokens: 16000      # bound on each request's ceil(chars/4) prompt estimate
+            max_tool_calls_per_turn: 8     # default 8 (1..=64); extra calls are dropped
+            max_tool_result_bytes: 65536   # default/maximum 64 KiB
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_failed < 0.01"

@@ -26,7 +26,7 @@ replay: ...                           # Required for kind: "replay" (forbidden o
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 
-*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` / `sse.llm` require `--features llm`; disabled features fail fast with exit `3`.)*
+*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` / `sse.llm` / `sse.agentic_loop` require `--features llm`; disabled features fail fast with exit `3`.)*
 
 ---
 
@@ -371,6 +371,54 @@ scenarios:
 ```
 
 **Input-token fallback.** For every LLM request (preset-rendered or hand-written `sse.json`) loadbench derives a deterministic prompt estimate from the outgoing body: `ceil(chars / 4)` over the Unicode characters of the prompt-bearing fields (system text, message text, and the compact JSON of `tools`; `role` / `type` values are not counted). It is used whenever the server does not report `usage.prompt_tokens`, mirroring the output-token fallback above. The requested output cap and model are read from the same body. See [`examples/llm-prompt-dataset.yaml`](../examples/llm-prompt-dataset.yaml).
+
+
+### Agentic multi-turn loops (`sse.agentic_loop`)
+
+An LLM step with `sse.agentic_loop` runs one **agent task** per VU iteration instead of a single request. The first request is the step's normal body (rendered by `sse.llm`, or a JSON `sse.json` / `sse.body` containing a `messages` array). loadbench then keeps a bounded per-VU `ConversationState`:
+
+1. Send the conversation (every turn is a full LLM call through the same code path as a single request, so TTFT/ITL/token telemetry and cost accounting apply per turn).
+2. If the model answered with `finish_reason: stop` (Anthropic `end_turn`), the task **completed**.
+3. If it requested tool calls, execute at most `max_tool_calls_per_turn` of them, append the assistant turn and the tool results (OpenAI `tool_calls` + `role: tool` messages; Anthropic `tool_use` blocks + one `user` message of `tool_result` blocks), and send again — until `stop` or `max_turns` requests were made.
+4. A turn that ends without `stop` and without tool calls (e.g. `length`), a transport error, a non-2xx status, or a conversation that no longer fits `max_context_tokens` ends the task early.
+
+| Field | Default | Range | Meaning |
+|---|---|---|---|
+| `max_turns` | required | `1..=256` | LLM requests per agent task. |
+| `max_context_tokens` | required | `1..=10000000` | Upper bound on the deterministic `ceil(chars / 4)` prompt estimate of **every** request (same estimator as the input-token fallback above). |
+| `max_tool_calls_per_turn` | `8` | `1..=64` | Tool calls executed per assistant turn; extra calls are dropped (not executed and not echoed back). |
+| `max_tool_argument_bytes` | `65536` | `1..=65536` | Per-call argument text kept in the conversation (truncated on a UTF-8 boundary). |
+| `max_tool_result_bytes` | `65536` | `1..=65536` | Per-call tool result appended to the conversation (truncated on a UTF-8 boundary). |
+
+All five accept `${ENV}` placeholders (coerced to integers).
+
+**Context bounding is deterministic.** The system prompt, tools and first user message are pinned. Each assistant turn plus its tool results forms one exchange; when appending an exchange pushes the estimate above `max_context_tokens`, the **oldest** exchanges are dropped first (never the newest, never half an exchange, so every tool result still follows its tool call). If the pinned prefix plus the newest exchange still does not fit — or the very first request is already over budget — no further request is sent and the task ends as `context_exhausted`.
+
+**Profiles.** Tool-call round-tripping is implemented for `openai_chat` and `anthropic_messages`; `agentic_loop` with any other profile fails validation with exit `3`. `sse.preset` / `sse.graphql` cannot be combined with it.
+
+**Tool results.** Until `tool_handlers` are available, every tool call is answered immediately with the deterministic placeholder `{"tool": "<name>", "status": "ok"}`. Tool-call ids missing from the stream are replaced by `call_<turn>_<index>`; Anthropic `tool_use.input` is the parsed argument object (`{}` when the arguments are not a JSON object).
+
+**Metrics.** The step's latency sample covers the whole task (all turns and tool execution), its `ttfe` is the first turn's, and `checks` run against the last turn's response. One step request is counted per task; per-turn LLM calls are counted by the LLM telemetry.
+
+```yaml
+      - name: "task"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          llm:
+            model: "example-model"
+            system_prompt: "You are an agent. Use tools when they help."
+            prompt_dataset: "tasks"
+            max_tokens: 256
+            tools:
+              - name: "get_weather"
+                parameters: { type: "object", properties: { city: { type: "string" } } }
+          agentic_loop:
+            max_turns: 6
+            max_context_tokens: 16000
+```
+
+See [`examples/llm-agentic-loop.yaml`](../examples/llm-agentic-loop.yaml).
 
 ---
 

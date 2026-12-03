@@ -172,6 +172,67 @@ pub const MAX_LLM_TOOLS: usize = 128;
 /// Upper bound on `sse.llm.temperature`.
 pub const MAX_LLM_TEMPERATURE: f64 = 2.0;
 
+/// Default `sse.agentic_loop.max_tool_calls_per_turn`.
+pub const DEFAULT_MAX_TOOL_CALLS_PER_TURN: u32 = 8;
+/// Upper bound on `sse.agentic_loop.max_tool_calls_per_turn`.
+pub const MAX_TOOL_CALLS_PER_TURN: u32 = 64;
+/// Upper bound on `sse.agentic_loop.max_turns`.
+pub const MAX_AGENTIC_TURNS: u32 = 256;
+/// Upper bound on `sse.agentic_loop.max_context_tokens`.
+pub const MAX_AGENTIC_CONTEXT_TOKENS: u64 = 10_000_000;
+/// Hard cap (and default) for tool-call argument and tool-result bodies kept in the
+/// conversation: 64 KiB.
+pub const MAX_TOOL_PAYLOAD_BYTES: u32 = 64 * 1024;
+
+/// Native multi-turn tool-calling loop for an LLM step (`sse.agentic_loop`, M6 #117, `llm`
+/// feature).
+///
+/// Each VU keeps a bounded `ConversationState` seeded from the step's first rendered request.
+/// Every turn is one LLM request; assistant tool calls are executed, their results appended,
+/// and the conversation is sent again until the model finishes with `finish_reason: stop` or
+/// `max_turns` requests were made. The estimated prompt (`ceil(chars / 4)`) of every request is
+/// kept within `max_context_tokens` by dropping the oldest assistant/tool exchanges.
+/// Supported for the `openai_chat` and `anthropic_messages` profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgenticLoopConfig {
+    /// Maximum LLM requests (turns) per agent task, `1..=256`.
+    pub max_turns: u32,
+    /// Upper bound on the estimated prompt tokens of every request, `1..=10_000_000`.
+    pub max_context_tokens: u64,
+    /// Tool calls executed per assistant turn (extra calls are dropped), `1..=64`, default `8`.
+    #[serde(default)]
+    pub max_tool_calls_per_turn: Option<u32>,
+    /// Cap on each tool call's argument text kept in the conversation, `1..=65536` bytes.
+    #[serde(default)]
+    pub max_tool_argument_bytes: Option<u32>,
+    /// Cap on each tool result appended to the conversation, `1..=65536` bytes.
+    #[serde(default)]
+    pub max_tool_result_bytes: Option<u32>,
+}
+
+impl AgenticLoopConfig {
+    /// Effective `max_tool_calls_per_turn`.
+    #[must_use]
+    pub fn tool_calls_per_turn(&self) -> u32 {
+        self.max_tool_calls_per_turn
+            .unwrap_or(DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+    }
+
+    /// Effective `max_tool_argument_bytes`.
+    #[must_use]
+    pub fn tool_argument_bytes(&self) -> u32 {
+        self.max_tool_argument_bytes
+            .unwrap_or(MAX_TOOL_PAYLOAD_BYTES)
+    }
+
+    /// Effective `max_tool_result_bytes`.
+    #[must_use]
+    pub fn tool_result_bytes(&self) -> u32 {
+        self.max_tool_result_bytes.unwrap_or(MAX_TOOL_PAYLOAD_BYTES)
+    }
+}
+
 /// Provider request preset for an LLM step (`sse.llm`, M6 `llm` feature).
 ///
 /// Instead of a hand-written `sse.json` body, loadbench renders a valid request body for the
@@ -899,6 +960,10 @@ pub struct SseStepConfig {
     /// `json` / `body` / `preset`).
     #[serde(default)]
     pub llm: Option<LlmRequestConfig>,
+    /// Multi-turn tool-calling loop (requires the `llm` feature and an `openai_chat` or
+    /// `anthropic_messages` profile).
+    #[serde(default)]
+    pub agentic_loop: Option<AgenticLoopConfig>,
 }
 
 impl Default for SseStepConfig {
@@ -916,6 +981,7 @@ impl Default for SseStepConfig {
             profile: None,
             custom: None,
             llm: None,
+            agentic_loop: None,
         }
     }
 }

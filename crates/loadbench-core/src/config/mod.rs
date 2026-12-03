@@ -22,14 +22,16 @@ pub use lifecycle::{
     validate_step_for_kind,
 };
 pub use types::{
-    AbortOnConfig, BackoffStrategy, CheckConfig, DEFAULT_PROMPT_COLUMN, ExecutorKind,
-    ExtractConfig, ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode,
-    GraphQlRequestConfig, GrpcMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig, LlmCustomPaths,
-    LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS,
-    MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig,
-    PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource,
-    SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig,
-    StepProtocol, TelemetryConfig, Timeouts, WsStepConfig, WsSubprotocol, parse_duration,
+    AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
+    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode,
+    GrpcSpecConfig, GrpcStepConfig, HooksConfig, LlmCustomPaths, LlmProfile, LlmRequestConfig,
+    LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE,
+    MAX_LLM_TOOLS, MAX_REPLAY_SPEED, MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_PAYLOAD_BYTES,
+    MIN_REPLAY_SPEED, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
+    RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
+    ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
+    TelemetryConfig, Timeouts, WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -408,13 +410,15 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     } else if let Some((path, sse)) = all_spec_steps(spec).find_map(|(path, step)| {
         step.sse
             .as_ref()
-            .filter(|s| s.profile.is_some() || s.llm.is_some())
+            .filter(|s| s.profile.is_some() || s.llm.is_some() || s.agentic_loop.is_some())
             .map(|s| (path, s))
     }) {
         let field = if sse.profile.is_some() {
             "profile"
-        } else {
+        } else if sse.llm.is_some() {
             "llm"
+        } else {
+            "agentic_loop"
         };
         required.push(("llm", "llm", format!("{path}/sse/{field}")));
     }
@@ -830,7 +834,7 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
         let llm_field = |step: &Value| -> Option<&'static str> {
             let sse = step.get("sse")?;
-            ["profile", "llm"]
+            ["profile", "llm", "agentic_loop"]
                 .into_iter()
                 .find(|k| sse.get(*k).is_some_and(|p| !p.is_null()))
         };
@@ -1129,6 +1133,19 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
             ["sse", "collect_events"] => Some(Value::Bool(true)),
             ["sse", "llm", "max_tokens"] => Some(Value::Number(1u64.into())),
             ["sse", "llm", "temperature"] => Number::from_f64(0.0).map(Value::Number),
+            [
+                "sse",
+                "agentic_loop",
+                "max_turns" | "max_tool_calls_per_turn",
+            ] => Some(Value::Number(1u64.into())),
+            ["sse", "agentic_loop", "max_context_tokens"] => {
+                Some(Value::Number(MAX_AGENTIC_CONTEXT_TOKENS.into()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "max_tool_argument_bytes" | "max_tool_result_bytes",
+            ] => Some(Value::Number(MAX_TOOL_PAYLOAD_BYTES.into())),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
             [
@@ -1820,6 +1837,8 @@ fn marked_to_json(
     }
 }
 
+#[cfg(test)]
+mod agentic_loop_tests;
 #[cfg(test)]
 mod grpc_streaming_tests;
 #[cfg(test)]

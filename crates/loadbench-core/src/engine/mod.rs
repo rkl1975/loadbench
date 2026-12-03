@@ -1,5 +1,7 @@
 //! Workload execution engine: monotonic open-loop/closed-loop pacing, VU slot management, and bounded retry.
 
+#[cfg(feature = "llm")]
+pub mod agentic;
 pub mod find_limit;
 pub mod lifecycle;
 #[cfg(feature = "llm")]

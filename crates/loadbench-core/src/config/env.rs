@@ -370,6 +370,15 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
             ["sse", "llm", "max_tokens"] => return ScalarCoercionKind::Integer,
             ["sse", "llm", "temperature"] => return ScalarCoercionKind::Number,
             [
+                "sse",
+                "agentic_loop",
+                "max_turns"
+                | "max_context_tokens"
+                | "max_tool_calls_per_turn"
+                | "max_tool_argument_bytes"
+                | "max_tool_result_bytes",
+            ] => return ScalarCoercionKind::Integer,
+            [
                 "checks",
                 _,
                 "grpc_status" | "min_events" | "max_events" | "min_messages" | "max_messages",

@@ -875,6 +875,9 @@ struct RunnerRuntime {
     /// Aggregate of every LLM call outcome (see `engine::llm_exec`).
     #[cfg(feature = "llm")]
     llm_stats: crate::engine::llm_exec::LlmRunStats,
+    /// Aggregate of every `agentic_loop` task (see `engine::agentic`).
+    #[cfg(feature = "llm")]
+    agentic_stats: crate::engine::agentic::AgenticRunStats,
     #[cfg(feature = "telemetry")]
     allow_metrics_server: bool,
     #[cfg(feature = "telemetry")]
@@ -1433,6 +1436,8 @@ impl ScenarioRunner {
             telemetry_export_errors_total: AtomicU64::new(0),
             #[cfg(feature = "llm")]
             llm_stats: crate::engine::llm_exec::LlmRunStats::default(),
+            #[cfg(feature = "llm")]
+            agentic_stats: crate::engine::agentic::AgenticRunStats::default(),
             #[cfg(feature = "telemetry")]
             allow_metrics_server,
             #[cfg(feature = "telemetry")]
@@ -1524,6 +1529,13 @@ impl ScenarioRunner {
     #[must_use]
     pub fn llm_totals(&self) -> crate::engine::llm_exec::LlmRunTotals {
         self.runtime.llm_stats.snapshot()
+    }
+
+    /// Totals over every `agentic_loop` task run so far (requires the `llm` feature).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn agentic_totals(&self) -> crate::engine::agentic::AgenticRunTotals {
+        self.runtime.agentic_stats.snapshot()
     }
 
     /// Read a live snapshot of counters and service latency percentiles.
@@ -6775,6 +6787,8 @@ fn check_prompt_dataset_columns(
 
 /// Run one SSE step. Steps carrying an LLM profile go through the single LLM choke point
 /// ([`crate::engine::llm_exec::run_llm_call`]) and have their outcome folded into the run totals.
+/// Steps with `sse.agentic_loop` run a whole agent task ([`crate::engine::agentic`]); each of
+/// its turns goes through the same choke point and the step result covers the whole task.
 #[cfg(feature = "protocols")]
 async fn run_sse_or_llm(
     rt: &RunnerRuntime,
@@ -6782,6 +6796,22 @@ async fn run_sse_or_llm(
     cfg: &SseConfig,
     vu_id: u64,
 ) -> Result<crate::protocols::SseStreamSummary, ProtocolError> {
+    #[cfg(feature = "llm")]
+    if let (Some(spec), Some(limits)) = (step.llm_spec(), step.agentic_limits()) {
+        // Multi-turn agent task: every turn still goes through `run_llm_call`.
+        let run = crate::engine::agentic::run_agentic_loop(
+            rt.connector_for(step),
+            cfg,
+            vu_id,
+            spec,
+            limits,
+            &crate::engine::agentic::PlaceholderToolExecutor,
+            &rt.llm_stats,
+            &rt.agentic_stats,
+        )
+        .await;
+        return run.stream;
+    }
     #[cfg(feature = "llm")]
     if let Some(spec) = step.llm_spec() {
         let call = crate::engine::llm_exec::run_llm_call(

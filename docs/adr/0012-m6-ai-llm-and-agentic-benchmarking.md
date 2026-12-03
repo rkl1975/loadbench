@@ -1,6 +1,6 @@
 # ADR-0012: Add Feature-Gated AI / LLM Streaming Telemetry, Agentic Multi-Turn Loops, and Cost Guardrails (`v0.6.0`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0001`, `ADR-0003` (`TransportPool`), `ADR-0004` (`OperatorPolicy` / `Redactor`), `ADR-0005` (`McpSandbox`), `ADR-0008` (`SseFramer`), `ADR-0010` (`SpecKind` / `CompiledFeatures`)

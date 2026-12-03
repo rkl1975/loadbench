@@ -48,7 +48,7 @@
 | 4 | High | Cluster mixed-version / disabled-feature guardrail gaps | **Fixed (`7ab19c2`)** | Added upfront `check_policy_features`, `required_features_for_start_cmd`, fail-closed `try_broadcast_start_run*`, and slim-worker rejections in `grpc.rs` / `commands/cluster.rs`. |
 | 5 | Medium | `step_body` ignores `sse.llm.extra_body` (`#120` Partial -> Pass) | **Fixed (`7ab19c2`)** | Merged `sse.llm.extra_body` and profile-native keys in `safety/cost.rs` + hardened `gemini_sse` path-model resolution. |
 | 6 | Medium | Global clap usage exit-code remapping (`2 -> 3`) | **Accepted** | Maintainer approved keeping clap exit `3` (`main.rs:195-214`). |
-| 7 | Medium | Pre-handoff gate history & two justified assertion changes (`llm_runner_integration.rs:462-468`, `cluster_tests.rs:5302`) | **Accepted & Verified** | Maintainer accepted assertion changes; full `just verify` + `./scripts/bench.sh` run in Victory Audit. |
+| 7 | Medium | Pre-handoff gate history & two justified assertion changes (`llm_runner_integration.rs:526-532`, `cluster_tests.rs:5302`) | **Accepted & Verified** | Maintainer accepted assertion changes; full `just verify` + `./scripts/bench.sh` run in Victory Audit. |
 | 8 | Medium | Flagged `ADR-0012` deviations (`0.7.0`, `Proposed` until merge, D2, D4, D7, step-level `agentic_loop`, `ProtocolConnector`, `256 KiB` cap, strict operator cap) | **Accepted** | Maintainer approved D2/D4/D7 and scoped choices; `ADR-0012` transitions to `Accepted` at merge. |
 | 9 | Medium | Dead `render_messages` arms dropping `ToolResult::is_error` | **Fixed (`7ab19c2`)** | Removed unreachable `OpenaiResponses`/`GeminiSse` arms in `llm_request.rs` + updated tests. |
 | 10 | Medium | Missing CLI subprocess E2E tests | **Fixed (`7ab19c2`)** | Added 5 offline subprocess E2E tests in `m6_llm_e2e.rs` (`coordinator`, `find-limit`, `schedule`, `mcp --allow-external-llm`, `run --repeat`). |
@@ -60,11 +60,12 @@
 
 ## Verification Evidence
 
-- **Remediation Teamwork Verification (`7ab19c2`, 1,121 passed / 0 failed / 0 ignored across 10 commands):**
-  - `RUST_TEST_THREADS=1 just test-fast`: `546 passed, 0 failed, 0 ignored`
-  - `loadbench-core` M6 integration suites (7 binaries, `--all-features`): `64 passed, 0 failed, 0 ignored`
-  - `loadbench-cluster` (`--all-features` + `--no-default-features`): `39 + 42 passed, 0 failed`
-  - `loadbench-cli` `m6_llm_e2e` (`--all-features`, `--features llm`, `--no-default-features`) + `--bin loadbench`: `11 + 9 + 4 + 77 passed, 0 failed`
+- **Targeted M6 & Crate Verification (`7ab19c2` / HEAD, 1,141 passed / 0 failed / 0 ignored across 9 targeted test commands):**
+  - `RUST_TEST_THREADS=1 just test-fast` (`fmt`, `clippy --all-features`, `--workspace --lib --all-features`): `546 passed, 0 failed, 0 ignored` (`459` `loadbench-core` + `61` `loadbench-report` + `18` `loadbench-cluster` + `8` `loadbench-mcp`)
+  - `loadbench-core` M6 `llm_*` integration suites (8 binaries, `--all-features`): `58 passed, 0 failed, 0 ignored` (`6` `llm_agentic` + `11` `llm_cost` + `12` `llm_integration` + `2` `llm_m6_crosswire` + `6` `llm_mcp_tool` + `4` `llm_prompt` + `13` `llm_runner` + `4` `llm_tool_handlers`)
+  - `loadbench-cluster` (`--all-features` + `--no-default-features`): `61 + 46 passed, 0 failed, 0 ignored` (`18+33+6+4` and `19+20+3+4`)
+  - `loadbench-cli` `m6_llm_e2e` (`--all-features`, `--features llm`, `--no-default-features`) + `--bin loadbench --all-features`: `11 + 9 + 4 + 77 passed, 0 failed, 0 ignored`
   - `loadbench-core --lib --no-default-features`: `329 passed, 0 failed, 0 ignored`
-  - `cargo clippy -D warnings` (5 feature configs): `5/5 exit 0`
-- **Final Victory Audit (`just verify` + `./scripts/bench.sh`):** Executed in Stage 2 Step 3 over this committed state.
+- **Final Victory Audit (`7ab19c2` / `5b354df`, Stage 2 Step 3):**
+  - `RUST_TEST_THREADS=1 KEEP_CACHE=1 just verify` (exit `0`): `cargo fmt --check` pass; `cargo clippy --workspace --all-targets -- -D warnings` (`10/10` feature configs) pass; `cargo test --workspace` (`10` feature configs) `6,992 passed, 0 failed, 10 ignored` (`--all-features`: `1,071 passed, 0 failed, 1 ignored`; `--features llm`: `889 passed, 0 failed, 1 ignored`; single ignored test per config is `loopback_high_rps_stress_benchmark`); `cargo deny check` pass.
+  - `./scripts/bench.sh --keep-cache` (exit `0`): `loadbench-slim` `10,484,128` bytes (`10.00 MiB` vs `15.00 MiB` budget); `loadbench-full` `26,492,448` bytes (`25.27 MiB` vs `30.00 MiB` budget); `loopback_smoke_benchmark_reports_throughput_lag_and_rss` `1 passed, 0 failed, 1 ignored` (`0.41s`).

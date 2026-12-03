@@ -367,6 +367,40 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
             ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,
             ["sse", "max_events"] => return ScalarCoercionKind::Integer,
             ["sse", "collect_events"] => return ScalarCoercionKind::Boolean,
+            ["sse", "llm", "max_tokens"] => return ScalarCoercionKind::Integer,
+            ["sse", "llm", "temperature"] => return ScalarCoercionKind::Number,
+            [
+                "sse",
+                "agentic_loop",
+                "max_turns"
+                | "max_context_tokens"
+                | "max_tool_calls_per_turn"
+                | "max_tool_argument_bytes"
+                | "max_tool_result_bytes",
+            ] => return ScalarCoercionKind::Integer,
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "seed"] => {
+                return ScalarCoercionKind::Integer;
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "mock",
+                "is_error",
+            ] => {
+                return ScalarCoercionKind::Boolean;
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "http" | "grpc" | "mcp",
+                "timeout",
+            ] => {
+                return ScalarCoercionKind::Duration;
+            }
             [
                 "checks",
                 _,

@@ -381,6 +381,54 @@ fn default_ms_unit() -> String {
     "ms".to_string()
 }
 
+/// `summary.metrics` entries for a run's `agentic_loop` aggregate (M6 #118):
+///
+/// - `agent_turns` (unit `turns`): distribution of LLM requests per finished agent task;
+///   `samples` = finished tasks.
+/// - `agent_task_success_rate` (unit `ratio`): tasks that ended with `finish_reason == "stop"`
+///   divided by finished tasks, repeated in every stat field; `samples` = finished tasks.
+#[must_use]
+pub fn agentic_report_metrics(
+    agentic: &loadbench_core::metrics::AgenticSummary,
+) -> Vec<(String, MetricSummary)> {
+    let t = &agentic.turns_per_task;
+    let rate = agentic.task_success_rate();
+    vec![
+        (
+            loadbench_core::metrics::AGENT_TURNS_METRIC.to_string(),
+            MetricSummary {
+                unit: "turns".to_string(),
+                stats: LatencyStats {
+                    samples: t.samples,
+                    min: t.min,
+                    mean: t.mean,
+                    p50: t.p50,
+                    p90: t.p90,
+                    p95: t.p95,
+                    p99: t.p99,
+                    max: t.max,
+                },
+            },
+        ),
+        (
+            loadbench_core::metrics::AGENT_TASK_SUCCESS_RATE_METRIC.to_string(),
+            MetricSummary {
+                unit: "ratio".to_string(),
+                stats: LatencyStats {
+                    samples: agentic.tasks_finished,
+                    min: rate,
+                    mean: rate,
+                    p50: rate,
+                    p90: rate,
+                    p95: rate,
+                    p99: rate,
+                    max: rate,
+                },
+            },
+        ),
+    ]
+}
+
 /// Result of evaluating a spec threshold during a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThresholdOutcome {
@@ -524,6 +572,49 @@ impl RepeatRunSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agentic_metrics_are_named_and_scalar_rate_is_repeated() {
+        let agentic = loadbench_core::metrics::AgenticSummary {
+            tasks_started: 5,
+            tasks_finished: 4,
+            tasks_succeeded: 3,
+            turns_per_task: loadbench_core::metrics::AgentTurnStats::from_histogram(&[
+                0, 1, 2, 0, 1,
+            ]),
+            ..Default::default()
+        };
+        let metrics: BTreeMap<String, MetricSummary> =
+            agentic_report_metrics(&agentic).into_iter().collect();
+        let turns = &metrics["agent_turns"];
+        assert_eq!(turns.unit, "turns");
+        assert_eq!(turns.stats.samples, 4);
+        assert_eq!(turns.stats.min, 1.0);
+        assert_eq!(turns.stats.p50, 2.0);
+        assert_eq!(turns.stats.max, 4.0);
+        let rate = &metrics["agent_task_success_rate"];
+        assert_eq!(rate.unit, "ratio");
+        assert_eq!(rate.stats.samples, 4);
+        for v in [
+            rate.stats.min,
+            rate.stats.mean,
+            rate.stats.p50,
+            rate.stats.p95,
+            rate.stats.max,
+        ] {
+            assert!((v - 0.75).abs() < 1e-12);
+        }
+        // Survives a JSON round trip as ordinary summary.metrics entries.
+        let mut report = sample_report();
+        report.summary.metrics.extend(metrics);
+        let back: RunReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(
+            back.summary.metrics["agent_task_success_rate"].unit,
+            "ratio"
+        );
+        assert_eq!(back.summary.metrics["agent_turns"].stats.p50, 2.0);
+    }
 
     fn sample_report() -> RunReport {
         RunReport {

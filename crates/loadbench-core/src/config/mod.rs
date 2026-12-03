@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod env;
 pub mod lifecycle;
+pub mod tool_handlers;
 pub mod types;
 
 use std::collections::HashMap;
@@ -22,12 +23,17 @@ pub use lifecycle::{
     validate_step_for_kind,
 };
 pub use types::{
-    AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
-    ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
-    GrpcStepConfig, HooksConfig, LlmCustomPaths, LlmProfile, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED,
-    MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
-    ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
-    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
+    AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
+    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode,
+    GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig, HooksConfig, HttpToolHandlerConfig,
+    LlmCustomPaths, LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS,
+    MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED,
+    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED,
+    McpToolHandlerConfig, MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted,
+    OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig,
+    RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig,
+    StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig,
     WsStepConfig, WsSubprotocol, parse_duration,
 };
 
@@ -404,10 +410,20 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     // 1b. llm (`kind: llm` or any step with `sse.profile`); the feature implies `protocols`.
     if spec.kind == SpecKind::Llm {
         required.push(("llm", "llm", "/kind".to_string()));
-    } else if let Some((path, _)) = all_spec_steps(spec)
-        .find(|(_, step)| step.sse.as_ref().is_some_and(|s| s.profile.is_some()))
-    {
-        required.push(("llm", "llm", format!("{path}/sse/profile")));
+    } else if let Some((path, sse)) = all_spec_steps(spec).find_map(|(path, step)| {
+        step.sse
+            .as_ref()
+            .filter(|s| s.profile.is_some() || s.llm.is_some() || s.agentic_loop.is_some())
+            .map(|s| (path, s))
+    }) {
+        let field = if sse.profile.is_some() {
+            "profile"
+        } else if sse.llm.is_some() {
+            "llm"
+        } else {
+            "agentic_loop"
+        };
+        required.push(("llm", "llm", format!("{path}/sse/{field}")));
     }
 
     // 2. http3
@@ -567,6 +583,18 @@ fn scenario_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
 #[must_use]
 pub fn spec_has_grpc_steps(spec: &Spec) -> bool {
     scenario_steps(spec).any(|(_, step)| step.grpc.is_some())
+}
+
+/// Returns `true` if any scenario step's `sse.agentic_loop` has a gRPC tool handler (these reuse
+/// the spec-level `grpc` descriptor configuration).
+#[must_use]
+pub fn spec_has_grpc_tool_handlers(spec: &Spec) -> bool {
+    scenario_steps(spec).any(|(_, step)| {
+        step.sse
+            .as_ref()
+            .and_then(|s| s.agentic_loop.as_ref())
+            .is_some_and(|a| a.tool_handlers.values().any(|h| h.grpc.is_some()))
+    })
 }
 
 /// Returns `true` if any scenario step defines a `ws` block.
@@ -749,6 +777,20 @@ fn validate_step_targets_with_options(
                 true,
             )?;
         }
+        // Live `agentic_loop` tool handlers: their origins are static YAML and must pass the
+        // same SSRF policy (host allowlist and IP-literal CIDR rules) before any load.
+        if let Some(agentic) = step.sse.as_ref().and_then(|s| s.agentic_loop.as_ref()) {
+            let base = format!("{pointer}/sse/agentic_loop");
+            for (field_path, raw_url) in tool_handlers::tool_handler_urls(agentic, &base) {
+                validate_url_against_policy(
+                    raw_url,
+                    &field_path,
+                    policy,
+                    allow_unresolved_placeholders,
+                    true,
+                )?;
+            }
+        }
         if !policy.allow_hosts.is_empty() {
             for (field_path, raw_url) in step_full_url_fields(&pointer, step) {
                 validate_url_against_policy(
@@ -819,10 +861,11 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
                 path: "/kind".to_string(),
             });
         }
-        let has_profile = |step: &Value| {
-            step.get("sse")
-                .and_then(|s| s.get("profile"))
-                .is_some_and(|p| !p.is_null())
+        let llm_field = |step: &Value| -> Option<&'static str> {
+            let sse = step.get("sse")?;
+            ["profile", "llm", "agentic_loop"]
+                .into_iter()
+                .find(|k| sse.get(*k).is_some_and(|p| !p.is_null()))
         };
         let mut groups: Vec<(String, &Value)> = Vec::new();
         for key in ["setup", "teardown"] {
@@ -857,11 +900,11 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
             }
         }
         for (path, step) in groups {
-            if has_profile(step) {
+            if let Some(field) = llm_field(step) {
                 return Err(ConfigError::UnsupportedFeature {
                     feature: "llm",
                     capability: "llm",
-                    path: format!("{path}/sse/profile"),
+                    path: format!("{path}/sse/{field}"),
                 });
             }
         }
@@ -1117,6 +1160,43 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
             ["ws", "frames" | "max_events"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
+            ["sse", "llm", "max_tokens"] => Some(Value::Number(1u64.into())),
+            ["sse", "llm", "temperature"] => Number::from_f64(0.0).map(Value::Number),
+            [
+                "sse",
+                "agentic_loop",
+                "max_turns" | "max_tool_calls_per_turn",
+            ] => Some(Value::Number(1u64.into())),
+            ["sse", "agentic_loop", "max_context_tokens"] => {
+                Some(Value::Number(MAX_AGENTIC_CONTEXT_TOKENS.into()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "max_tool_argument_bytes" | "max_tool_result_bytes",
+            ] => Some(Value::Number(MAX_TOOL_PAYLOAD_BYTES.into())),
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "seed"] => {
+                Some(Value::Number(0u64.into()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "mock",
+                "is_error",
+            ] => Some(Value::Bool(false)),
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "latency"] => {
+                Some(Value::String("0ms".to_string()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "http" | "grpc" | "mcp",
+                "timeout",
+            ] => Some(Value::String("1s".to_string())),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
             [
@@ -1246,14 +1326,19 @@ fn validate_spec_semantics_inner(
                     .to_string(),
             });
         }
-        (SpecKind::Mixed, Some(_)) if !spec_has_grpc_steps(spec) => {
+        (SpecKind::Mixed, Some(_))
+            if !spec_has_grpc_steps(spec) && !spec_has_grpc_tool_handlers(spec) =>
+        {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
                 message: "'grpc' block requires at least one grpc step when kind is 'mixed'"
                     .to_string(),
             });
         }
-        (SpecKind::Grpc | SpecKind::Mixed, Some(grpc_cfg)) => {
+        (kind, Some(grpc_cfg))
+            if matches!(kind, SpecKind::Grpc | SpecKind::Mixed)
+                || spec_has_grpc_tool_handlers(spec) =>
+        {
             for (idx, p) in grpc_cfg.proto_files.iter().enumerate() {
                 if p.trim().is_empty() {
                     return Err(ConfigError::SemanticValidation {
@@ -1292,7 +1377,7 @@ fn validate_spec_semantics_inner(
         (_, Some(_)) => {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
-                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed'".to_string(),
+                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed', or when an agentic_loop has gRPC tool_handlers".to_string(),
             });
         }
         (_, None) => {}
@@ -1475,6 +1560,74 @@ fn validate_spec_semantics_inner(
     }
 
     validate_stream_feeder_references(spec)?;
+    validate_prompt_dataset_references(spec)?;
+    validate_tool_handler_grpc_config(spec)?;
+    Ok(())
+}
+
+/// gRPC `tool_handlers` reuse the spec-level `grpc` descriptor configuration (maintainer
+/// decision D9), so that block must exist and name a descriptor source.
+fn validate_tool_handler_grpc_config(spec: &Spec) -> Result<(), ConfigError> {
+    for (path, step) in scenario_steps(spec) {
+        let Some(agentic) = step.sse.as_ref().and_then(|s| s.agentic_loop.as_ref()) else {
+            continue;
+        };
+        for (name, handler) in &agentic.tool_handlers {
+            if handler.grpc.is_none() {
+                continue;
+            }
+            let has_source = spec.grpc.as_ref().is_some_and(|g| {
+                g.reflection || g.descriptor_set.is_some() || !g.proto_files.is_empty()
+            });
+            if !has_source {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!(
+                        "{path}/sse/agentic_loop/tool_handlers/{}/grpc",
+                        escape_json_pointer(name)
+                    ),
+                    message: "gRPC tool handlers use the top-level 'grpc' block for descriptors: set grpc.proto_files, grpc.descriptor_set or grpc.reflection: true".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `sse.llm.prompt_dataset` must name a `feeders:` entry that is drawn once per iteration
+/// (i.e. not a gRPC `stream_feeder`). SSE steps only exist in `scenarios`, so lifecycle steps
+/// (HTTP-only) never reach here.
+fn validate_prompt_dataset_references(spec: &Spec) -> Result<(), ConfigError> {
+    let dataset_of = |step: &StepConfig| {
+        step.sse
+            .as_ref()
+            .and_then(|s| s.llm.as_ref())
+            .and_then(|l| l.prompt_dataset.clone())
+    };
+    for (path, step) in scenario_steps(spec) {
+        let Some(name) = dataset_of(step) else {
+            continue;
+        };
+        let instance_path = format!("{path}/sse/llm/prompt_dataset");
+        if !spec.feeders.contains_key(&name) {
+            return Err(ConfigError::SemanticValidation {
+                instance_path,
+                message: format!(
+                    "sse.llm.prompt_dataset '{name}' does not name an entry in 'feeders'"
+                ),
+            });
+        }
+        let is_stream_feeder = scenario_steps(spec).any(|(_, st)| {
+            st.grpc.as_ref().and_then(|g| g.stream_feeder.as_deref()) == Some(name.as_str())
+        });
+        if is_stream_feeder {
+            return Err(ConfigError::SemanticValidation {
+                instance_path,
+                message: format!(
+                    "feeder '{name}' is a grpc.stream_feeder and cannot be a prompt_dataset"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1770,11 +1923,17 @@ fn marked_to_json(
 }
 
 #[cfg(test)]
+mod agentic_loop_tests;
+#[cfg(test)]
 mod grpc_streaming_tests;
+#[cfg(test)]
+mod llm_request_tests;
 #[cfg(test)]
 mod llm_tests;
 #[cfg(test)]
 mod mixed_tests;
+#[cfg(test)]
+mod tool_handler_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

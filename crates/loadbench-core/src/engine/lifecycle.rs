@@ -204,6 +204,16 @@ pub enum CompiledStepKind {
         /// LLM decoding recipe; `Some` for `kind: llm` steps and steps with `sse.profile`.
         #[cfg(feature = "llm")]
         llm: Option<crate::protocols::llm::LlmStreamSpec>,
+        /// `sse.llm` request preset; when `Some` it renders the body instead of `body_template`.
+        #[cfg(feature = "llm")]
+        llm_request: Option<Box<crate::feeders::llm_prompt::CompiledLlmPrompt>>,
+        /// `sse.agentic_loop` limits; when `Some` the step runs a multi-turn agent task.
+        #[cfg(feature = "llm")]
+        agentic: Option<crate::protocols::llm_conversation::ConversationLimits>,
+        /// Compiled `sse.agentic_loop.tool_handlers` (shared by every VU); `None` answers tool
+        /// calls with deterministic placeholders.
+        #[cfg(feature = "llm")]
+        tool_handlers: Option<std::sync::Arc<crate::engine::tool_dispatch::CompiledToolHandlers>>,
     },
 }
 
@@ -520,23 +530,87 @@ impl CompiledStep {
                                     instance_path: format!("{instance_path}/sse"),
                                     message: e.to_string(),
                                 })?;
-                        // Tool declarations in the static request body drive
-                        // `llm_tool_call_valid_rate` (#113, D10).
-                        let body_json = sse.json.clone().or_else(|| {
-                            sse.body
-                                .as_deref()
-                                .and_then(|b| serde_json::from_str(b).ok())
-                        });
-                        Some(
-                            match body_json.as_ref().and_then(
-                                crate::protocols::llm_tools::ToolSchemaSet::from_request_tools,
-                            ) {
-                                Some(tools) => spec.with_tools(tools),
-                                None => spec,
-                            },
-                        )
+                        // Tool declarations drive `llm_tool_call_valid_rate` (#113, D10): the
+                        // `sse.llm.tools[]` YAML (#116) when present, else the `tools` array of a
+                        // static JSON request body.
+                        let tools = match sse.llm.as_ref().filter(|l| !l.tools.is_empty()) {
+                            Some(req) => {
+                                let mut set = crate::protocols::llm_tools::ToolSchemaSet::new();
+                                for tool in &req.tools {
+                                    set.insert(&tool.name, &tool.parameters).map_err(|e| {
+                                        ConfigError::SemanticValidation {
+                                            instance_path: format!("{instance_path}/sse/llm/tools"),
+                                            message: e.to_string(),
+                                        }
+                                    })?;
+                                }
+                                Some(set)
+                            }
+                            None => sse
+                                .json
+                                .clone()
+                                .or_else(|| {
+                                    sse.body
+                                        .as_deref()
+                                        .and_then(|b| serde_json::from_str(b).ok())
+                                })
+                                .as_ref()
+                                .and_then(
+                                    crate::protocols::llm_tools::ToolSchemaSet::from_request_tools,
+                                ),
+                        };
+                        Some(match tools {
+                            Some(tools) => spec.with_tools(tools),
+                            None => spec,
+                        })
                     }
                     None => None,
+                };
+                #[cfg(feature = "llm")]
+                let llm_request = match (&llm, &sse.llm) {
+                    (Some(stream), Some(cfg)) => Some(Box::new(
+                        crate::feeders::llm_prompt::CompiledLlmPrompt::compile(stream.profile, cfg)
+                            .map_err(|e| LifecycleError::Template {
+                                field: format!("{instance_path}/sse/llm/{}", e.field),
+                                source: e.source,
+                            })?,
+                    )),
+                    (None, Some(_)) => {
+                        return Err(ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/sse/llm"),
+                            message:
+                                "sse.llm requires an LLM profile: set sse.profile or use kind 'llm'"
+                                    .to_string(),
+                        }
+                        .into());
+                    }
+                    _ => None,
+                };
+                #[cfg(feature = "llm")]
+                let agentic = match (&llm, &sse.agentic_loop) {
+                    (Some(_), Some(cfg)) => Some(
+                        crate::protocols::llm_conversation::ConversationLimits::from_config(cfg),
+                    ),
+                    (None, Some(_)) => {
+                        return Err(ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/sse/agentic_loop"),
+                            message: "sse.agentic_loop requires an LLM profile: set sse.profile or use kind 'llm'"
+                                .to_string(),
+                        }
+                        .into());
+                    }
+                    _ => None,
+                };
+                #[cfg(feature = "llm")]
+                let tool_handlers = match (&agentic, &sse.agentic_loop) {
+                    (Some(_), Some(cfg)) => {
+                        crate::engine::tool_dispatch::CompiledToolHandlers::compile(
+                            cfg,
+                            &format!("{instance_path}/sse/agentic_loop"),
+                        )?
+                        .map(std::sync::Arc::new)
+                    }
+                    _ => None,
                 };
                 let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
                 let default_method =
@@ -619,6 +693,12 @@ impl CompiledStep {
                         graphql: is_graphql,
                         #[cfg(feature = "llm")]
                         llm,
+                        #[cfg(feature = "llm")]
+                        llm_request,
+                        #[cfg(feature = "llm")]
+                        agentic,
+                        #[cfg(feature = "llm")]
+                        tool_handlers,
                     },
                 )
             }
@@ -672,6 +752,38 @@ impl CompiledStep {
     pub fn llm_spec(&self) -> Option<&crate::protocols::llm::LlmStreamSpec> {
         match &self.kind {
             CompiledStepKind::Sse { llm, .. } => llm.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// `sse.agentic_loop` limits of this step, if it runs a multi-turn agent task.
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn agentic_limits(
+        &self,
+    ) -> Option<&crate::protocols::llm_conversation::ConversationLimits> {
+        match &self.kind {
+            CompiledStepKind::Sse { agentic, .. } => agentic.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Compiled `sse.agentic_loop.tool_handlers` of this step, if any.
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn tool_handlers(&self) -> Option<&crate::engine::tool_dispatch::CompiledToolHandlers> {
+        match &self.kind {
+            CompiledStepKind::Sse { tool_handlers, .. } => tool_handlers.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// `sse.llm` request preset of this step, if any (renders a provider body per iteration).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn llm_request(&self) -> Option<&crate::feeders::llm_prompt::CompiledLlmPrompt> {
+        match &self.kind {
+            CompiledStepKind::Sse { llm_request, .. } => llm_request.as_deref(),
             _ => None,
         }
     }
@@ -944,6 +1056,28 @@ impl CompiledStep {
         })?;
 
         let mut headers = render_header_map(&self.label, compiled_headers, ctx)?;
+        #[cfg(feature = "llm")]
+        if let Some(preset) = self.llm_request() {
+            let rendered = preset
+                .render(ctx)
+                .map_err(|source| LifecycleError::Template {
+                    field: format!("{}/sse/llm", self.label),
+                    source,
+                })?;
+            if !headers.contains_key(http::header::CONTENT_TYPE) {
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            return Ok((
+                method.clone(),
+                uri,
+                headers,
+                Some(rendered.body_bytes()),
+                full_url,
+            ));
+        }
         let body = if let Some(body_tmpl) = body_template {
             let rendered_body =
                 body_tmpl

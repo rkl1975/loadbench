@@ -1136,6 +1136,7 @@ mod tests {
                 errors: Vec::new(),
                 dispatch_lag_p99_ms: 0.0,
                 llm: None,
+                agentic: None,
             },
             service_latency: loadbench_core::engine::LatencyStatsMs {
                 samples: 200,

@@ -1,5 +1,7 @@
 //! Workload execution engine: monotonic open-loop/closed-loop pacing, VU slot management, and bounded retry.
 
+#[cfg(feature = "llm")]
+pub mod agentic;
 pub mod find_limit;
 pub mod lifecycle;
 #[cfg(feature = "llm")]
@@ -8,6 +10,8 @@ pub mod pacer;
 pub mod replay;
 pub mod retry;
 pub mod runner;
+#[cfg(feature = "llm")]
+pub mod tool_dispatch;
 
 pub use lifecycle::{
     AuthRefresher, CompiledCheck, CompiledExtractor, CompiledStep, CompiledStepKind,

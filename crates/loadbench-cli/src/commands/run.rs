@@ -867,6 +867,14 @@ fn assemble_run_report(
         })
         .collect();
 
+    let mut metrics = std::collections::BTreeMap::new();
+    if let Some(llm) = &summary.llm {
+        metrics.extend(llm_report_metrics(llm));
+    }
+    if let Some(agentic) = &summary.agentic {
+        metrics.extend(loadbench_report::agentic_report_metrics(agentic));
+    }
+
     loadbench_report::RunReport {
         schema_version: loadbench_report::SCHEMA_VERSION.to_string(),
         run_id: loadbench_report::generate_run_id(),
@@ -889,11 +897,7 @@ fn assemble_run_report(
             iterations_total: summary.completed_iterations + summary.interrupted_iterations,
             retries_total: summary.retries_total,
             http_req_duration_ms: stats,
-            metrics: summary
-                .llm
-                .as_ref()
-                .map(llm_report_metrics)
-                .unwrap_or_default(),
+            metrics,
         },
         thresholds,
         errors,
@@ -1137,6 +1141,7 @@ pub(crate) mod tests {
             errors: Vec::new(),
             dispatch_lag_p99_ms: 0.0,
             llm: None,
+            agentic: None,
         }
     }
 

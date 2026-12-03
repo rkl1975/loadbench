@@ -26,7 +26,7 @@ replay: ...                           # Required for kind: "replay" (forbidden o
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 
-*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` require `--features llm`; disabled features fail fast with exit `3`.)*
+*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` / `sse.llm` / `sse.agentic_loop` require `--features llm`; disabled features fail fast with exit `3`.)*
 
 ---
 
@@ -340,6 +340,162 @@ Token counts use server `usage` where reported, else the deterministic `ceil(cha
 **Tool-call validation:** the `tools` array of the step's static `json:` (or JSON `body:`) request body is compiled with JSON Schema in any provider shape — OpenAI Chat `function.parameters`, OpenAI Responses `parameters`, Anthropic `input_schema`, Gemini `functionDeclarations[].parameters` / `parametersJsonSchema`. A call is valid when its arguments are complete (not truncated at 64 KiB), parse as JSON (empty means `{}`), and validate against the named tool's schema. Calls to undeclared tools are invalid. Tools declared without a usable schema (or a schema in a provider dialect the validator rejects, such as Gemini's upper-case `OBJECT`) and requests that declare no tools only require a JSON-object argument.
 
 All of these appear in `RunReport.summary.metrics` (see §7 and [`loadbench compare`](./cli-reference.md)), and `loadbench run` prints a one-line `llm:` summary. LLM steps add three per-step series to the label cardinality estimate: `<step>:llm_ttft`, `<step>:llm_itl`, `<step>:llm_tpot` (6 series per step instead of SSE's 3).
+
+### Prompt / corpus presets (`sse.llm`)
+
+Instead of hand-writing `sse.json`, an LLM step can declare an `sse.llm` block. loadbench then renders a valid provider request body on **every VU iteration**, so prompts drawn from a dataset are always correctly JSON-escaped (quotes, newlines and backslashes in a row cannot break the body, unlike a `{{var}}` placed inside `sse.json`).
+
+| Field | Type | Notes |
+|---|---|---|
+| `model` | string template | Required for `openai_chat`, `openai_responses`, `anthropic_messages`; rejected for `gemini_sse` (the model is part of `sse.path`, e.g. `/v1beta/models/<model>:streamGenerateContent?alt=sse`). |
+| `system_prompt` | string template | Optional. |
+| `prompt` | string template | User prompt. Exactly one of `prompt` / `prompt_dataset` is required. |
+| `prompt_dataset` | feeder name | Names a `feeders:` entry (CSV, JSONL or NDJSON, any `mode`). Each iteration's row supplies the prompt. Must not be a gRPC `stream_feeder`. |
+| `prompt_column` | string | Column of `prompt_dataset` holding the prompt (default `prompt`). CSV headers are checked before the run (exit `3`); JSONL / NDJSON rows missing it fail that iteration. |
+| `max_tokens` | integer `1..=4294967295` (or `${ENV}`) | Required for `anthropic_messages`. Sent as `max_tokens` (chat, Anthropic), `max_output_tokens` (Responses) or `generationConfig.maxOutputTokens` (Gemini). |
+| `temperature` | number `0.0..=2.0` (or `${ENV}`) | Optional. |
+| `tools[]` | `{ name, description?, parameters? }` | Up to 128 function tools. `name` matches `^[A-Za-z0-9_-]{1,64}$` and is unique; `parameters` is a JSON Schema object (`type: object`, default `{type: object, properties: {}}`) and must compile as a JSON Schema. |
+| `extra_body` | object | Extra top-level fields (e.g. `top_p`). Fields the preset renders are rejected; `stream_options` (`openai_chat`) and `generationConfig` (`gemini_sse`) are merged key by key. |
+
+`sse.llm` needs an LLM profile (`kind: llm` or `sse.profile`), cannot be combined with `sse.json`, `sse.body`, `sse.preset` or `sse.graphql`, and is not available for `custom_sse` (its wire format is unknown). The rendered bodies are:
+
+| `profile` | Body |
+|---|---|
+| `openai_chat` | `{model, messages: [system?, user], stream: true, stream_options: {include_usage: true}, max_tokens?, temperature?, tools?: [{type: function, function: {name, description, parameters}}]}` |
+| `openai_responses` | `{model, instructions?, input: [user], stream: true, max_output_tokens?, temperature?, tools?: [{type: function, name, description, parameters}]}` |
+| `anthropic_messages` | `{model, system?, messages: [user], stream: true, max_tokens, temperature?, tools?: [{name, description, input_schema}]}` |
+| `gemini_sse` | `{systemInstruction?: {parts: [{text}]}, contents: [{role: user, parts: [{text}]}], generationConfig?: {maxOutputTokens, temperature}, tools?: [{functionDeclarations: [...]}]}` |
+
+```yaml
+feeders:
+  prompts: { path: "./prompts.jsonl", mode: "random" }   # {"prompt": "..."} per line
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          headers: { authorization: "Bearer ${LLM_API_KEY}" }
+          llm:
+            model: "example-model"
+            system_prompt: "Answer in one sentence."
+            prompt_dataset: "prompts"
+            max_tokens: "${LLM_MAX_TOKENS}"
+            temperature: 0.2
+            tools:
+              - name: "get_weather"
+                description: "Current weather for a city"
+                parameters:
+                  type: "object"
+                  properties: { city: { type: "string" } }
+                  required: ["city"]
+```
+
+**Input-token fallback.** For every LLM request (preset-rendered or hand-written `sse.json`) loadbench derives a deterministic prompt estimate from the outgoing body: `ceil(chars / 4)` over the Unicode characters of the prompt-bearing fields (system text, message text, and the compact JSON of `tools`; `role` / `type` values are not counted). It is used whenever the server does not report `usage.prompt_tokens`, mirroring the output-token fallback above. The requested output cap and model are read from the same body. See [`examples/llm-prompt-dataset.yaml`](../examples/llm-prompt-dataset.yaml).
+
+
+### Agentic multi-turn loops (`sse.agentic_loop`)
+
+An LLM step with `sse.agentic_loop` runs one **agent task** per VU iteration instead of a single request. The first request is the step's normal body (rendered by `sse.llm`, or a JSON `sse.json` / `sse.body` containing a `messages` array). loadbench then keeps a bounded per-VU `ConversationState`:
+
+1. Send the conversation (every turn is a full LLM call through the same code path as a single request, so TTFT/ITL/token telemetry and cost accounting apply per turn).
+2. If the model answered with `finish_reason: stop` (Anthropic `end_turn`), the task **completed**.
+3. If it requested tool calls, execute at most `max_tool_calls_per_turn` of them, append the assistant turn and the tool results (OpenAI `tool_calls` + `role: tool` messages; Anthropic `tool_use` blocks + one `user` message of `tool_result` blocks), and send again — until `stop` or `max_turns` requests were made.
+4. A turn that ends without `stop` and without tool calls (e.g. `length`), a transport error, a non-2xx status, or a conversation that no longer fits `max_context_tokens` ends the task early.
+
+| Field | Default | Range | Meaning |
+|---|---|---|---|
+| `max_turns` | required | `1..=256` | LLM requests per agent task. |
+| `max_context_tokens` | required | `1..=10000000` | Upper bound on the deterministic `ceil(chars / 4)` prompt estimate of **every** request (same estimator as the input-token fallback above). |
+| `max_tool_calls_per_turn` | `8` | `1..=64` | Tool calls executed per assistant turn; extra calls are dropped (not executed and not echoed back). |
+| `max_tool_argument_bytes` | `65536` | `1..=65536` | Per-call argument text kept in the conversation (truncated on a UTF-8 boundary). |
+| `max_tool_result_bytes` | `65536` | `1..=65536` | Per-call tool result appended to the conversation (truncated on a UTF-8 boundary). |
+
+All five accept `${ENV}` placeholders (coerced to integers).
+
+**Context bounding is deterministic.** The system prompt, tools and first user message are pinned. Each assistant turn plus its tool results forms one exchange; when appending an exchange pushes the estimate above `max_context_tokens`, the **oldest** exchanges are dropped first (never the newest, never half an exchange, so every tool result still follows its tool call). If the pinned prefix plus the newest exchange still does not fit — or the very first request is already over budget — no further request is sent and the task ends as `context_exhausted`.
+
+**Profiles.** Tool-call round-tripping is implemented for `openai_chat` and `anthropic_messages`; `agentic_loop` with any other profile fails validation with exit `3`. `sse.preset` / `sse.graphql` cannot be combined with it.
+
+**Tool results.** Without `tool_handlers`, every tool call is answered immediately with the deterministic placeholder `{"tool": "<name>", "status": "ok"}`. Tool-call ids missing from the stream are replaced by `call_<turn>_<index>`; Anthropic `tool_use.input` is the parsed argument object (`{}` when the arguments are not a JSON object).
+
+#### `tool_handlers` (mock, HTTP, gRPC, MCP)
+
+`agentic_loop.tool_handlers` maps a tool name (`^[A-Za-z0-9_-]{1,64}$`, or `"*"` for every tool without its own entry; at most 128 entries) to **exactly one** handler. A call for a tool with no handler (and no `"*"`) is answered with a tool error. Handler failures (bad arguments, missing template arguments, transport errors, timeouts, non-2xx HTTP statuses, non-OK gRPC statuses, MCP JSON-RPC errors or `isError` results) never abort the task: the model receives a tool error result (`is_error: true` for Anthropic) with a short JSON message or the response body, and the run counts it in `tool_calls_failed`. Tool calls run one after another in the order the model emitted them.
+
+| Handler | Fields | Behaviour |
+|---|---|---|
+| `mock` | `latency` (optional, `think_time` syntax: `20ms`, `uniform(5ms, 50ms)`, `normal(20ms, 5ms)`, `exponential(20ms)`), `result` (any JSON; default `{"tool": "<name>", "status": "ok"}`), `is_error` (bool, default `false`), `seed` (u64, default `0`) | Sleeps for a latency drawn from a per-VU `StdRng` seeded with `seed` and the VU id (so each VU's sample sequence is reproducible), then returns `result` (strings verbatim, other JSON compact). No network I/O. |
+| `http` | `url` (required), `method` (`GET` \| `POST` default \| `PUT` \| `PATCH` \| `DELETE`), `headers` (static map), `json` (body template), `timeout` (default: `timeouts.request`, max `300s`) | Sends one request through the run's SSRF-pinned connector. Body: the `json` template if set, else the tool arguments object for `POST` / `PUT` / `PATCH`, none for `GET` / `DELETE` (`json` with `GET` is rejected). The response body (text, at most `max_tool_result_bytes`) is the result; a non-2xx status marks it as an error. |
+| `grpc` | `target` (required, origin only), `method` (required, `package.Service/Method`, must be unary), `metadata` (static map), `json` (request message template; default: the tool arguments object), `timeout` | Unary call through the same connector. Descriptors come from the **top-level `grpc` block** (`proto_files`, `descriptor_set` or `reflection: true` against the tool server) — that block is allowed on `kind: llm` specs exactly when a gRPC tool handler exists. The method must exist and be unary at startup when descriptors are local (exit `3` otherwise). The response message as JSON is the result; a non-OK status returns `{"error": <message>, "grpc_status": <code>}` as a tool error. |
+| `mcp` | `url` (required, static `http(s)://host[:port]/path` endpoint, no `{arg}` placeholders), `tool` (MCP tool name `^[A-Za-z0-9_.-]{1,128}$`; default: the name the model used, handy with `"*"`), `headers` (static map; `Accept`, `Content-Type`, `Mcp-Session-Id`, `MCP-Protocol-Version`, `Host`, `Content-Length`, `Connection`, `Transfer-Encoding` are rejected), `json` (`arguments` object template; default: the tool arguments object), `timeout` (per call, including a first `initialize`) | Pure-Rust MCP **Streamable HTTP** client (JSON-RPC 2.0, no `rmcp` client, no `stdio`) over the same SSRF-pinned connector. On first use it sends `initialize` (offering protocol `2025-06-18`) and `notifications/initialized`; the `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` are then sent with every `tools/call` and the session is shared by all VUs of the handler (a `404` re-initializes once). Responses may be `application/json` or `text/event-stream`: SSE events are read only until the response with the request's id arrives (progress notifications and server requests are skipped, the stream is then dropped). Raw response bodies are bounded at 256 KiB; `result.content[]` is flattened (text parts verbatim joined by newlines, other parts as compact JSON, `structuredContent` when `content` is empty) and cut to `max_tool_result_bytes` (`<= 64 KiB`) before it is appended to the conversation. `result.isError: true`, JSON-RPC errors, non-2xx statuses and other content types are tool errors. |
+| `stdio` | — | **Always rejected** (schema and semantic validation): loadbench never spawns tool processes. MCP tool servers are reached over Streamable HTTP only (`mcp` handler). |
+
+**URL templates and SSRF.** `http.url` is a static `http(s)://host[:port]` origin followed by a path / query template. `{arg}` placeholders (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`) may appear **only in the path and query**; placeholders, user-info or `${…}` left in the origin, fragments (`#`) and `{{var}}` VU templates are rejected. Each placeholder takes the **top-level** tool argument of that name (strings verbatim, numbers / booleans as text, `null` as empty; objects / arrays, missing arguments or non-object arguments are tool errors and nothing is sent) and is encoded with `percent_encoding::NON_ALPHANUMERIC`, so `/`, `.`, `?`, `#`, `%` and spaces can never change the path, query or host. Before any load, every tool origin, gRPC `target` and MCP `url` is checked against the run's `EffectivePolicy` SSRF policy (host allowlist plus IP-literal loopback / private / metadata CIDR rules, as for step `target` overrides), and every request is re-checked after DNS and pinned to the validated IP like any other dial. Tool requests also count against `max_rps` / `max_in_flight`. Rendered URLs and request bodies are capped at 64 KiB.
+
+**JSON templates** (`http.json`, `grpc.json`, `mcp.json`) are walked as JSON: a string that is exactly `"{arg}"` is replaced by the argument's JSON value (keeping its type), and `{arg}` inside a longer string is replaced by the scalar's text. The result is serialized by `serde_json`, so quotes, backslashes and control characters in arguments are always JSON-escaped. Other `{…}` text stays literal.
+
+**Caps.** `max_tool_calls_per_turn` (default `8`) bounds the calls executed per turn; argument text is capped at `max_tool_argument_bytes` before dispatch, and HTTP response bodies are read only up to `max_tool_result_bytes` (`<= 64 KiB`) — every result is truncated to that cap before it is appended to the conversation.
+
+`mock.seed`, `mock.is_error` and `http.timeout` / `grpc.timeout` / `mcp.timeout` accept `${ENV}` placeholders (coerced to integer, boolean and duration).
+
+```yaml
+          agentic_loop:
+            max_turns: 6
+            max_context_tokens: 16000
+            tool_handlers:
+              get_weather:
+                mock: { latency: "uniform(5ms, 40ms)", seed: 42, result: { temp_c: 21, sky: "clear" } }
+              search_docs:
+                http:
+                  method: "GET"
+                  url: "https://tools.staging.example.com/v1/search/{query}?limit={limit}"
+                  headers: { authorization: "Bearer ${TOOLS_API_KEY}" }
+                  timeout: "2s"
+              create_ticket:
+                http:
+                  url: "https://tools.staging.example.com/v1/tickets"
+                  json: { title: "{title}", priority: "{priority}", source: "agent {title}" }
+              lookup_user:
+                grpc: { target: "https://users.staging.example.com", method: "acme.users.v1.Users/Get", json: { id: "{user_id}" } }
+              lookup_ticket:
+                mcp:
+                  url: "https://mcp.staging.example.com/mcp"
+                  tool: "tickets.get"
+                  json: { ticket_id: "{id}" }
+                  headers: { authorization: "Bearer ${MCP_TOKEN}" }
+              "*":
+                mock: { result: { error: "unknown tool" }, is_error: true }
+```
+
+**Metrics.** The step's latency sample covers the whole task (all turns and tool execution), its `ttfe` is the first turn's, and `checks` run against the last turn's response. One step request is counted per task; per-turn LLM calls are counted by the LLM telemetry. Run reports (`RunReport.summary.metrics`) gain two entries whenever agent tasks ran:
+
+| Metric | Unit | Meaning |
+|---|---|---|
+| `agent_turns` | `turns` | Distribution (`min`/`mean`/`p50`/`p90`/`p95`/`p99`/`max`, exact) of LLM requests per finished agent task; `samples` = finished tasks. |
+| `agent_task_success_rate` | `ratio` | Tasks that ended with `finish_reason: stop` divided by finished tasks (the value is repeated in every stat field); `samples` = finished tasks. |
+
+The full aggregate (tasks by outcome, `turns_total`, tool calls executed / failed / dropped, truncations, context trims) is also available programmatically as `RunSummary.agentic`.
+
+```yaml
+      - name: "task"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          llm:
+            model: "example-model"
+            system_prompt: "You are an agent. Use tools when they help."
+            prompt_dataset: "tasks"
+            max_tokens: 256
+            tools:
+              - name: "get_weather"
+                parameters: { type: "object", properties: { city: { type: "string" } } }
+          agentic_loop:
+            max_turns: 6
+            max_context_tokens: 16000
+```
+
+See [`examples/llm-agentic-loop.yaml`](../examples/llm-agentic-loop.yaml).
 
 ---
 

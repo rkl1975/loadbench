@@ -489,6 +489,14 @@ impl McpHandler {
             },
         };
         let name = self.tool.as_deref().unwrap_or(called);
+        // A model-named tool (wildcard / no fixed `tool`) is forwarded to the MCP server only if
+        // it is a well-formed MCP tool name; never echo arbitrary model output as the method.
+        if self.tool.is_none() && !crate::config::tool_handlers::valid_mcp_tool_name(name) {
+            return error_output(format!(
+                "model-requested tool name is not a valid MCP tool name (^[A-Za-z0-9_.-]{{1,{}}}$)",
+                crate::config::tool_handlers::MAX_MCP_TOOL_NAME_LEN
+            ));
+        }
         match self
             .client
             .call_tool(connector, vu_id, name, payload, max_result_bytes)
@@ -778,5 +786,47 @@ mod tests {
         assert!(no_arg.is_error && no_arg.content.contains("missing tool argument 'id'"));
         let nested = d.execute(call("fetch", r#"{"id":{"x":1}}"#)).await;
         assert!(nested.is_error && nested.content.contains("must be a string"));
+    }
+
+    /// Review round 1, finding 9: a wildcard MCP handler never forwards a malformed
+    /// model-supplied tool name (nothing is dialed: the unroutable URL would otherwise fail).
+    #[tokio::test]
+    async fn wildcard_mcp_handler_rejects_invalid_model_tool_names() {
+        let h = handlers(json!({
+            "*": { "mcp": { "url": "http://192.0.2.1:9/mcp" } }
+        }));
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                crate::safety::SsrfPolicy::default(),
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let d = ToolDispatcher {
+            handlers: &h,
+            connector: &connector,
+            vu_id: 0,
+        };
+        let long = "a".repeat(crate::config::tool_handlers::MAX_MCP_TOOL_NAME_LEN + 1);
+        for bad in ["bad name", "../etc", long.as_str()] {
+            let out = d
+                .execute(ToolInvocation {
+                    turn: 1,
+                    call_id: "c",
+                    name: bad,
+                    arguments: "{}",
+                })
+                .await;
+            assert!(out.is_error, "{bad}");
+            assert!(
+                out.content.contains("not a valid MCP tool name"),
+                "{bad}: {}",
+                out.content
+            );
+        }
     }
 }

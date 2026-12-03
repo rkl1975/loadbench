@@ -346,3 +346,69 @@ fn shipped_llm_examples_pass_the_default_mcp_sandbox() {
             .unwrap_or_else(|e| panic!("{example}: {e}"));
     }
 }
+
+/// Review round 1, finding 5: with `--allow-external-llm --max-cost-usd` but no operator
+/// `pricing`, a caller spec pricing every model at `$0` must not be able to make the operator cap
+/// meaningless. The pre-flight cost plan (run by `ScenarioRunner` construction, exit `3`) fails
+/// closed until the operator prices the model.
+#[test]
+fn external_llm_under_operator_cap_requires_operator_pricing() {
+    let zero_priced = r#"version: "1"
+kind: "llm"
+target: "https://llm.example.com"
+pricing:
+  "*": { input_per_1m: 0, output_per_1m: 0 }
+safety:
+  allow_hosts: ["llm.example.com"]
+phases:
+  - { name: "p", executor: "constant-vus", vus: 1, duration: "1s" }
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          json: { model: "test-model", stream: true, max_tokens: 16 }
+"#;
+    let sb = sandbox(true, Some(CAP_NANO));
+    let validated = sb.validate_spec_yaml(zero_priced, false).unwrap();
+    let spec = validated.validated.spec.clone().unwrap();
+    let err = loadbench_core::safety::plan_llm_costs(&spec, &validated.effective_policy)
+        .expect_err("zero caller pricing cannot price calls against the operator cap");
+    assert!(
+        err.to_string()
+            .contains("operator policy has no `pricing` entry"),
+        "{err}"
+    );
+
+    // An operator price for the model floors the caller's `$0` rates.
+    let mut policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_loopback: Some(true),
+        max_estimated_cost_usd: Some(CAP_NANO),
+        ..Default::default()
+    });
+    policy.pricing.insert(
+        "test-model".into(),
+        loadbench_core::safety::ModelPricing {
+            input_per_1m: 3_000_000_000,
+            output_per_1m: 15_000_000_000,
+            cached_per_1m: None,
+            reasoning_per_1m: None,
+        },
+    );
+    let priced = McpSandbox::new(McpSandboxConfig {
+        operator_policy: policy,
+        allow_external_llm: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let validated = priced.validate_spec_yaml(zero_priced, false).unwrap();
+    let plan = loadbench_core::safety::plan_llm_costs(
+        &validated.validated.spec.unwrap(),
+        &validated.effective_policy,
+    )
+    .unwrap();
+    let rule = &plan[&(0, 0)];
+    assert_eq!(rule.pricing.input_per_1m, 3_000_000_000);
+    assert_eq!(rule.pricing.output_per_1m, 15_000_000_000);
+}

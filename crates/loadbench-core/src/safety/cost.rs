@@ -303,6 +303,28 @@ pub fn lookup_pricing<'a>(
         .or_else(|| table.get(WILDCARD_MODEL))
 }
 
+/// Field-wise maximum of two pricing-floor tables, preserving lookup semantics: for every model
+/// `m`, `lookup_pricing(&merged, m)` is the field-wise max of `lookup_pricing(a, m)` and
+/// `lookup_pricing(b, m)` (each falling back to its own `"*"` entry). Used to combine a cluster
+/// coordinator's operator pricing with a worker's local `--policy` pricing.
+#[must_use]
+pub fn merge_pricing_floors(a: &PricingTable, b: &PricingTable) -> PricingTable {
+    let mut merged = PricingTable::new();
+    for key in a.keys().chain(b.keys()) {
+        if merged.contains_key(key) {
+            continue;
+        }
+        let model = (key != WILDCARD_MODEL).then_some(key.as_str());
+        let value = match (lookup_pricing(a, model), lookup_pricing(b, model)) {
+            (Some(x), Some(y)) => x.at_least(y),
+            (Some(x), None) | (None, Some(x)) => *x,
+            (None, None) => continue,
+        };
+        merged.insert(key.clone(), value);
+    }
+    merged
+}
+
 /// Static, per-step cost recipe resolved by [`plan_llm_costs`] before the run starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmCostRule {
@@ -318,14 +340,20 @@ pub struct LlmCostRule {
 }
 
 impl LlmCostRule {
+    /// Output-token limit reserved for one rendered request body: its literal `max_tokens` (or
+    /// provider equivalent), else [`Self::fallback_max_tokens`].
+    #[must_use]
+    pub fn max_tokens_for(&self, body: Option<&[u8]>) -> u64 {
+        body.and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| request_max_tokens(&v))
+            .unwrap_or(self.fallback_max_tokens)
+    }
+
     /// Worst-case reservation for one rendered request body.
     #[must_use]
     pub fn reservation_nano(&self, prompt_est: u64, body: Option<&[u8]>) -> u64 {
-        let max_tokens = body
-            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-            .and_then(|v| request_max_tokens(&v))
-            .unwrap_or(self.fallback_max_tokens);
-        self.pricing.reservation_nano(prompt_est, max_tokens)
+        self.pricing
+            .reservation_nano(prompt_est, self.max_tokens_for(body))
     }
 }
 
@@ -377,8 +405,15 @@ pub fn request_model(body: Option<&Value>, path: &str) -> Option<String> {
 }
 
 /// `true` when `url`'s host is a loopback address or `localhost`.
+///
+/// Templated URLs (`{{...}}` / `${...}`) are never loopback (fail closed): `{` and `}` are legal
+/// in WHATWG domains, so `http://{{h}}.localhost` would otherwise parse as a `.localhost` host
+/// while rendering to an arbitrary external URL.
 #[must_use]
 pub fn is_loopback_url(url: &str) -> bool {
+    if is_templated(url) {
+        return false;
+    }
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
@@ -390,6 +425,20 @@ pub fn is_loopback_url(url: &str) -> bool {
         Some(url::Host::Ipv4(ip)) => canonicalize_ip(ip.into()).is_loopback(),
         Some(url::Host::Ipv6(ip)) => canonicalize_ip(ip.into()).is_loopback(),
         None => false,
+    }
+}
+
+/// URL an LLM step dials, mirroring the runtime `join_target_and_path`: an absolute `sse.path`
+/// (scheme matched case-insensitively, like `lifecycle::is_full_url`) wins over the step / spec
+/// `target`. A templated `sse.path` that does not start with `/` can render into an absolute URL,
+/// so it is returned as-is and is never loopback (fail closed).
+fn step_dial_url<'a>(spec: &'a Spec, step: &'a StepConfig, sse_path: &'a str) -> &'a str {
+    if crate::engine::lifecycle::is_full_url(sse_path)
+        || (is_templated(sse_path) && !sse_path.starts_with('/'))
+    {
+        sse_path
+    } else {
+        step.target.as_deref().unwrap_or(&spec.target)
     }
 }
 
@@ -456,12 +505,7 @@ pub fn llm_dial_targets(spec: &Spec) -> Vec<LlmDialTarget> {
         .filter(|(_, step)| is_llm_request_step(spec.kind, step))
         .filter_map(|(path, step)| {
             let sse = step.sse.as_ref()?;
-            let base = step.target.as_deref().unwrap_or(&spec.target);
-            let url = if sse.path.starts_with("http://") || sse.path.starts_with("https://") {
-                sse.path.as_str()
-            } else {
-                base
-            };
+            let url = step_dial_url(spec, step, &sse.path);
             let max_tokens_path = if sse.llm.is_some() {
                 format!("{path}/sse/llm/max_tokens")
             } else {
@@ -485,7 +529,10 @@ pub fn llm_dial_targets(spec: &Spec) -> Vec<LlmDialTarget> {
 /// * a non-loopback step's model has no pricing in spec `pricing`, operator-policy `pricing` or
 ///   the (empty) built-in table — unknown models fail closed;
 /// * a cost cap is active, the run is operator-managed (`--policy` or MCP sandbox), and a step
-///   omits a literal `max_tokens` (standalone CLI reserves [`DEFAULT_RESERVATION_MAX_TOKENS`]).
+///   omits a literal `max_tokens` (standalone CLI reserves [`DEFAULT_RESERVATION_MAX_TOKENS`]);
+/// * a cost cap is active, the run is operator-managed, and a non-loopback step's model (exact
+///   name, else `"*"`) has no operator-policy / built-in price: caller-supplied spec `pricing`
+///   alone can never price calls against an operator cap.
 ///
 /// When the run is operator-managed, spec pricing is floored field-wise at the operator /
 /// built-in rates so YAML can never under-price tokens against an operator cap.
@@ -504,12 +551,7 @@ pub fn plan_llm_costs(
                 continue;
             };
             let path = format!("/scenarios/{sc_idx}/steps/{st_idx}");
-            let base = step.target.as_deref().unwrap_or(&spec.target);
-            let dial_url = if sse.path.starts_with("http://") || sse.path.starts_with("https://") {
-                sse.path.as_str()
-            } else {
-                base
-            };
+            let dial_url = step_dial_url(spec, step, &sse.path);
             let loopback = is_loopback_url(dial_url);
             let body = step_body(step);
             let model = request_model(body.as_ref(), &sse.path);
@@ -553,6 +595,24 @@ pub fn plan_llm_costs(
                         .to_string(),
                 });
             }
+            // Review round 1: an operator cap is only as strong as its price floor. Under an
+            // operator policy / MCP sandbox the spec `pricing` is caller-controlled (a `"*"` entry
+            // at `0` would make every reservation and settlement `$0`), and a templated model
+            // never matches an exact operator entry. So every non-loopback step needs an operator
+            // (or built-in) price for its model, or a `"*"` operator entry.
+            if cap_active && effective.operator_managed && !loopback && floor.is_none() {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/sse"),
+                    message: format!(
+                        "max_estimated_cost_usd is enforced by an operator policy / MCP sandbox, \
+                         but the operator policy has no `pricing` entry for model '{}' (nor a \
+                         '*' entry) on non-loopback LLM target '{dial_url}': spec `pricing` \
+                         alone cannot price calls against an operator cap; add the model (or \
+                         '*') to the `--policy` file's `pricing`",
+                        model.as_deref().unwrap_or("<templated or unknown>")
+                    ),
+                });
+            }
             plan.insert(
                 (sc_idx, st_idx),
                 LlmCostRule {
@@ -583,6 +643,10 @@ pub struct CostReservation {
 pub struct BudgetExhausted {
     pub requested_nano_usd: u64,
     pub cap_nano_usd: u64,
+    /// `true` when settled spend plus this request still fits the cap and only other calls'
+    /// outstanding worst-case reservations block it. The breaker is **not** tripped: the caller
+    /// should wait for in-flight calls to settle and retry.
+    pub in_flight: bool,
 }
 
 /// Exact-integer `AtomicU64` nano-USD 3-phase cost ledger shared by every LLM call of a run
@@ -617,14 +681,21 @@ impl CostLedger {
         self.cap
     }
 
-    /// `true` once the budget is exhausted (a reservation was denied or settled spend reached the cap).
+    /// `true` once the budget is exhausted (settled spend alone cannot fit a requested
+    /// reservation, or settled spend reached the cap).
     #[must_use]
     pub fn is_tripped(&self) -> bool {
         self.tripped.load(Ordering::SeqCst)
     }
 
-    /// Phase 1: atomically reserve `nano_usd` before dialing. Fails (and trips the breaker) when
-    /// `committed + nano_usd` would exceed the cap or the breaker has already tripped.
+    /// Phase 1: atomically reserve `nano_usd` before dialing.
+    ///
+    /// Fails when `committed + nano_usd` (settled spend plus every outstanding reservation)
+    /// would exceed the cap or the breaker has already tripped. The breaker trips only when
+    /// **settled** spend alone cannot fit the request (`spent + nano_usd > cap`); a refusal caused
+    /// purely by other calls' in-flight worst-case reservations returns
+    /// [`BudgetExhausted::in_flight`] without tripping, so concurrent VUs back off instead of
+    /// stopping the run while real spend is still far below the cap.
     pub fn reserve(&self, nano_usd: u64) -> Result<CostReservation, BudgetExhausted> {
         let Some(cap) = self.cap else {
             add_saturating(&self.committed, nano_usd);
@@ -637,6 +708,7 @@ impl CostLedger {
             BudgetExhausted {
                 requested_nano_usd: nano_usd,
                 cap_nano_usd: cap,
+                in_flight: false,
             }
         };
         if self.is_tripped() {
@@ -649,7 +721,24 @@ impl CostLedger {
                 add_saturating(&self.reserved, nano_usd);
                 Ok(CostReservation { nano_usd })
             }
-            Err(_) => Err(deny()),
+            Err(_) => {
+                // `spent` only grows, so "settled spend cannot fit this request" is permanent.
+                // A stale (low) read merely yields one extra retry.
+                let fits_settled = self
+                    .spent
+                    .load(Ordering::SeqCst)
+                    .checked_add(nano_usd)
+                    .is_some_and(|n| n <= cap);
+                if fits_settled {
+                    Err(BudgetExhausted {
+                        requested_nano_usd: nano_usd,
+                        cap_nano_usd: cap,
+                        in_flight: true,
+                    })
+                } else {
+                    Err(deny())
+                }
+            }
         }
     }
 
@@ -673,6 +762,7 @@ impl CostLedger {
             BudgetExhausted {
                 requested_nano_usd: max_nano_usd,
                 cap_nano_usd: cap,
+                in_flight: false,
             }
         };
         if self.is_tripped() {
@@ -693,20 +783,21 @@ impl CostLedger {
     }
 
     /// Phases 2 and 3: replace `reservation` with the reconciled `actual_nano_usd` (refunding any
-    /// unused part). Returns `true` if this settlement tripped the breaker (spend reached the cap).
+    /// unused part). Returns `true` if this settlement tripped the breaker: **settled** spend
+    /// (not other calls' outstanding reservations) reached a non-zero cap. A `$0` settlement
+    /// never trips, so loopback calls keep running under a `Some(0)` cluster shard.
     pub fn settle(&self, reservation: CostReservation, actual_nano_usd: u64) -> bool {
         let held = reservation.nano_usd;
-        let after = cas_update(&self.committed, |c| {
+        let _ = cas_update(&self.committed, |c| {
             Some(c.saturating_sub(held).saturating_add(actual_nano_usd))
-        })
-        .map_or(0, |prev| {
-            prev.saturating_sub(held).saturating_add(actual_nano_usd)
         });
         let _ = cas_update(&self.reserved, |r| Some(r.saturating_sub(held)));
-        add_saturating(&self.spent, actual_nano_usd);
+        let spent_after = add_saturating(&self.spent, actual_nano_usd);
         self.calls_settled.fetch_add(1, Ordering::Relaxed);
         match self.cap {
-            Some(cap) if after >= cap => !self.tripped.swap(true, Ordering::SeqCst),
+            Some(cap) if spent_after > 0 && spent_after >= cap => {
+                !self.tripped.swap(true, Ordering::SeqCst)
+            }
             _ => false,
         }
     }
@@ -741,8 +832,9 @@ fn cas_update(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Result<u64, u64>
     }
 }
 
-fn add_saturating(a: &AtomicU64, v: u64) {
-    let _ = cas_update(a, |x| Some(x.saturating_add(v)));
+/// Saturating atomic add; returns the new value.
+fn add_saturating(a: &AtomicU64, v: u64) -> u64 {
+    cas_update(a, |x| Some(x.saturating_add(v))).map_or(0, |prev| prev.saturating_add(v))
 }
 
 /// Estimated LLM spend recorded in run summaries / `RunReport` (`summary.llm_cost`).
@@ -971,6 +1063,27 @@ mod tests {
     }
 
     #[test]
+    fn merged_pricing_floors_take_the_fieldwise_max_per_lookup() {
+        let mut local = PricingTable::new();
+        local.insert("m1".into(), price(1.0, 9.0));
+        local.insert("*".into(), price(0.5, 0.5));
+        let mut coord = PricingTable::new();
+        coord.insert("*".into(), price(4.0, 4.0));
+        coord.insert("m2".into(), price(2.0, 2.0));
+        let m = merge_pricing_floors(&local, &coord);
+        // m1: local exact (1, 9) vs coordinator wildcard (4, 4).
+        assert_eq!(lookup_pricing(&m, Some("m1")), Some(&price(4.0, 9.0)));
+        // m2: local wildcard (0.5, 0.5) vs coordinator exact (2, 2).
+        assert_eq!(lookup_pricing(&m, Some("m2")), Some(&price(2.0, 2.0)));
+        // Anything else: both wildcards.
+        assert_eq!(lookup_pricing(&m, Some("zz")), Some(&price(4.0, 4.0)));
+        assert_eq!(lookup_pricing(&m, None), Some(&price(4.0, 4.0)));
+        // Merging with an empty table is the identity.
+        assert_eq!(merge_pricing_floors(&coord, &PricingTable::new()), coord);
+        assert_eq!(merge_pricing_floors(&PricingTable::new(), &coord), coord);
+    }
+
+    #[test]
     fn request_helpers_extract_model_and_max_tokens() {
         let body = serde_json::json!({"model": "m-1", "max_tokens": 64});
         assert_eq!(request_model(Some(&body), "/v1/chat"), Some("m-1".into()));
@@ -1003,6 +1116,9 @@ mod tests {
         assert!(!is_loopback_url("https://llm.example.com"));
         assert!(!is_loopback_url("http://10.0.0.1"));
         assert!(!is_loopback_url("not a url"));
+        // `{`/`}` are legal WHATWG domain code points: templated hosts must fail closed.
+        assert!(!is_loopback_url("http://{{h}}.localhost:8000"));
+        assert!(!is_loopback_url("http://127.0.0.1:8000/${PATH}"));
     }
 
     #[cfg(feature = "llm")]
@@ -1030,6 +1146,14 @@ mod tests {
                 max_estimated_cost_usd: cap,
                 ..Default::default()
             }
+        }
+
+        /// Operator `"*"` entry at `$0`: satisfies the operator-pricing requirement without
+        /// raising any spec rate.
+        fn free_floor() -> PricingTable {
+            let mut t = PricingTable::new();
+            t.insert(WILDCARD_MODEL.into(), ModelPricing::FREE);
+            t
         }
 
         fn managed(cap: Option<u64>, pricing: PricingTable) -> EffectivePolicy {
@@ -1125,10 +1249,12 @@ mod tests {
             assert_eq!(rule.fallback_max_tokens, DEFAULT_RESERVATION_MAX_TOKENS);
             // No cap: nothing to reserve against, so no error even when operator-managed.
             assert!(plan_llm_costs(&s, &managed(None, PricingTable::new())).is_ok());
-            // Literal max_tokens satisfies the strict rule and becomes the fallback.
+            // Literal max_tokens satisfies the strict rule and becomes the fallback (an
+            // operator `"*"` price is required under an operator cap, see
+            // `operator_cap_requires_operator_pricing`).
             let s = spec("llm", "https://llm.example.com", PRICING, STEP_MAX);
-            let rule = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap()[&(0, 0)]
-                .clone();
+            let rule =
+                plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap()[&(0, 0)].clone();
             assert_eq!(rule.fallback_max_tokens, 64);
         }
 
@@ -1139,8 +1265,8 @@ mod tests {
             const PRESET: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          llm: { model: \"m1\", prompt: \"hi\", max_tokens: 48 }\n";
             const PRESET_NO_MAX: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          llm: { model: \"unpriced\", prompt: \"hi\" }\n";
             let s = spec("llm", "https://llm.example.com", PRICING, PRESET);
-            let rule = plan_llm_costs(&s, &managed(Some(1), PricingTable::new())).unwrap()[&(0, 0)]
-                .clone();
+            let rule =
+                plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap()[&(0, 0)].clone();
             assert_eq!(rule.model.as_deref(), Some("m1"));
             assert_eq!(rule.pricing.output_per_1m, 2_000_000_000);
             assert_eq!(rule.fallback_max_tokens, 48);
@@ -1193,6 +1319,113 @@ mod tests {
             assert_eq!(rule.pricing.input_per_1m, 1_000_000_000);
         }
 
+        /// Review round 1, finding 5: under an operator cap, caller-supplied zero spec pricing
+        /// must not make every reservation `$0`.
+        #[test]
+        fn operator_cap_requires_operator_pricing() {
+            let zero = "pricing:\n  \"*\": { input_per_1m: 0, output_per_1m: 0 }\n";
+            let s = spec("llm", "https://llm.example.com", zero, STEP_MAX);
+            let err = plan_llm_costs(&s, &managed(Some(10), PricingTable::new())).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::SemanticValidation { ref instance_path, ref message }
+                    if instance_path == "/scenarios/0/steps/0/sse" && message.contains("operator policy has no `pricing`")),
+                "{err:?}"
+            );
+            // An operator floor for the model prices it (and floors the zero spec rates).
+            let mut op = PricingTable::new();
+            op.insert(
+                "m1".into(),
+                ModelPricing {
+                    input_per_1m: 7,
+                    output_per_1m: 9,
+                    cached_per_1m: None,
+                    reasoning_per_1m: None,
+                },
+            );
+            let rule = plan_llm_costs(&s, &managed(Some(10), op)).unwrap()[&(0, 0)].clone();
+            assert_eq!(
+                (rule.pricing.input_per_1m, rule.pricing.output_per_1m),
+                (7, 9)
+            );
+            // Loopback targets stay `$0` and need no operator price.
+            let s = spec("llm", "http://127.0.0.1:11434", "", STEP_MAX);
+            assert!(plan_llm_costs(&s, &managed(Some(10), PricingTable::new())).is_ok());
+            // Without a cap there is nothing to protect; standalone CLI uses spec pricing as-is.
+            let s = spec("llm", "https://llm.example.com", zero, STEP_MAX);
+            assert!(plan_llm_costs(&s, &managed(None, PricingTable::new())).is_ok());
+            assert!(plan_llm_costs(&s, &standalone(Some(10))).is_ok());
+        }
+
+        /// Review round 1, finding 6: a templated model never matches an exact operator entry,
+        /// so it needs an operator `"*"` price under an operator cap.
+        #[test]
+        fn templated_model_needs_operator_wildcard_under_cap() {
+            const TPL: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          json: { model: \"{{m}}\", max_tokens: 8 }\n";
+            let zero = "pricing:\n  \"*\": { input_per_1m: 0, output_per_1m: 0 }\n";
+            let s = spec("llm", "https://llm.example.com", zero, TPL);
+            let mut exact_only = PricingTable::new();
+            exact_only.insert(
+                "m1".into(),
+                ModelPricing {
+                    input_per_1m: 5,
+                    output_per_1m: 5,
+                    cached_per_1m: None,
+                    reasoning_per_1m: None,
+                },
+            );
+            let err = plan_llm_costs(&s, &managed(Some(10), exact_only.clone())).unwrap_err();
+            assert!(err.to_string().contains("<templated or unknown>"), "{err}");
+            let mut with_wildcard = exact_only;
+            with_wildcard.insert(
+                WILDCARD_MODEL.into(),
+                ModelPricing {
+                    input_per_1m: 3,
+                    output_per_1m: 4,
+                    cached_per_1m: None,
+                    reasoning_per_1m: None,
+                },
+            );
+            let rule =
+                plan_llm_costs(&s, &managed(Some(10), with_wildcard)).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.model, None);
+            assert_eq!(
+                (rule.pricing.input_per_1m, rule.pricing.output_per_1m),
+                (3, 4)
+            );
+        }
+
+        /// Review round 1, finding 4: the static loopback classification must match the runtime
+        /// dial (`join_target_and_path` / case-insensitive `is_full_url`) and fail closed for
+        /// templated paths that can render into an absolute URL.
+        #[test]
+        fn loopback_classification_matches_runtime_dial() {
+            let upper = "      - sse:\n          path: \"HTTPS://api.example.com/v1/chat/completions\"\n          json: { model: \"m1\", max_tokens: 8 }\n";
+            let s = spec(
+                "llm",
+                "http://127.0.0.1:11434",
+                "safety:\n  allow_hosts: [\"api.example.com\", \"127.0.0.1\"]\n",
+                upper,
+            );
+            let t = llm_dial_targets(&s);
+            assert_eq!(t[0].url, "HTTPS://api.example.com/v1/chat/completions");
+            assert!(!t[0].loopback);
+            let err = plan_llm_costs(&s, &standalone(None)).unwrap_err();
+            assert!(err.to_string().contains("no pricing"), "{err}");
+
+            let templated = "      - sse:\n          path: \"{{u}}\"\n          json: { model: \"m1\", max_tokens: 8 }\n";
+            let s = spec("llm", "http://127.0.0.1:11434", "", templated);
+            let t = llm_dial_targets(&s);
+            assert_eq!(t[0].url, "{{u}}");
+            assert!(!t[0].loopback, "templated path fails closed");
+            assert!(plan_llm_costs(&s, &standalone(None)).is_err());
+
+            // A templated *relative* path cannot leave the (loopback) target.
+            let rel = "      - sse:\n          path: \"/v1/{{p}}\"\n          json: { model: \"m1\", max_tokens: 8 }\n";
+            let s = spec("llm", "http://127.0.0.1:11434", "", rel);
+            assert!(llm_dial_targets(&s)[0].loopback);
+            assert!(plan_llm_costs(&s, &standalone(None)).unwrap()[&(0, 0)].loopback);
+        }
+
         #[test]
         fn mixed_specs_plan_only_profile_steps() {
             let steps = "      - get: \"/health\"\n      - sse:\n          path: \"/events\"\n      - sse:\n          path: \"https://llm.example.com/v1/chat/completions\"\n          profile: \"openai_chat\"\n          json: { model: \"m1\", max_tokens: 8 }\n";
@@ -1215,20 +1448,86 @@ mod tests {
     fn ledger_reserves_settles_refunds_and_trips() {
         let ledger = CostLedger::new(Some(100));
         let r1 = ledger.reserve(60).unwrap();
-        // 60 held: another 60 would exceed the cap -> denied and tripped.
-        let denied = ledger.reserve(60).unwrap_err();
-        assert_eq!(denied.cap_nano_usd, 100);
-        assert!(ledger.is_tripped());
+        // 60 held: another 60 does not fit right now, but settled spend (0) + 60 still fits the
+        // cap, so it is refused as `in_flight` and the breaker is NOT tripped (review round 1).
+        let busy = ledger.reserve(60).unwrap_err();
+        assert_eq!(busy.cap_nano_usd, 100);
+        assert!(busy.in_flight);
+        assert!(!ledger.is_tripped());
         // Settling refunds the unused reservation.
         assert!(!ledger.settle(r1, 10));
         let s = ledger.snapshot();
         assert_eq!(s.estimated_cost_nano_usd, 10);
         assert_eq!(s.reserved_nano_usd, 0);
-        assert_eq!(s.reservations_denied, 1);
+        assert_eq!(s.reservations_denied, 0);
         assert_eq!(s.calls_settled, 1);
+        assert!(!s.budget_exhausted);
+        // Settled spend 10 + 95 > 100: the budget is truly exhausted -> denied and tripped.
+        let denied = ledger.reserve(95).unwrap_err();
+        assert_eq!(denied.cap_nano_usd, 100);
+        assert!(!denied.in_flight);
+        assert!(ledger.is_tripped());
+        let s = ledger.snapshot();
+        assert_eq!(s.reservations_denied, 1);
         assert!(s.budget_exhausted);
         // Once tripped, every further reservation is refused.
-        assert!(ledger.reserve(1).is_err());
+        let after = ledger.reserve(1).unwrap_err();
+        assert!(!after.in_flight);
+    }
+
+    /// Review round 1, finding 1: 20 VUs each reserving a worst case of $0.10 against a $1 cap
+    /// while real calls cost ~$0.005. The 11th concurrent reservation must not stop the run.
+    #[test]
+    fn in_flight_reservations_never_trip_the_breaker() {
+        let cap = NANO_USD_PER_USD;
+        let worst = NANO_USD_PER_USD / 10;
+        let actual = NANO_USD_PER_USD / 200;
+        let ledger = CostLedger::new(Some(cap));
+        let held: Vec<_> = (0..10).map(|_| ledger.reserve(worst).unwrap()).collect();
+        let busy = ledger.reserve(worst).unwrap_err();
+        assert!(
+            busy.in_flight,
+            "only in-flight reservations block the 11th VU"
+        );
+        assert!(!ledger.is_tripped());
+        assert_eq!(ledger.snapshot().reservations_denied, 0);
+        for r in held {
+            assert!(!ledger.settle(r, actual));
+        }
+        // Once the in-flight calls settle the 11th VU's retry succeeds.
+        let r = ledger.reserve(worst).unwrap();
+        assert!(!ledger.settle(r, actual));
+        let s = ledger.snapshot();
+        assert_eq!(s.estimated_cost_nano_usd, 11 * actual);
+        assert!(!s.budget_exhausted);
+    }
+
+    /// Review round 1, finding 3: the settle-time trip is driven by settled spend, not by other
+    /// calls' outstanding reservations, and a `$0` settlement never trips a `Some(0)` shard.
+    #[test]
+    fn settle_trips_on_settled_spend_only() {
+        let ledger = CostLedger::new(Some(100));
+        let other = ledger.reserve(90).unwrap();
+        let mine = ledger.reserve(10).unwrap();
+        // committed = 90 (other, outstanding) + 10 (mine, settled) = 100 = cap, but settled spend
+        // is only 10: no trip.
+        assert!(!ledger.settle(mine, 10));
+        assert!(!ledger.is_tripped());
+        // Settled spend reaching the cap trips (once).
+        assert!(ledger.settle(other, 90));
+        assert!(ledger.is_tripped());
+
+        // `Some(0)` cluster shard: loopback / `$0` calls still run and never trip the breaker.
+        let zero = CostLedger::new(Some(0));
+        for _ in 0..3 {
+            let r = zero.reserve(0).unwrap();
+            assert!(!zero.settle(r, 0));
+        }
+        assert!(!zero.is_tripped());
+        // A priced reservation is refused (and trips: settled spend 0 + 1 > 0).
+        let denied = zero.reserve(1).unwrap_err();
+        assert!(!denied.in_flight);
+        assert!(zero.is_tripped());
     }
 
     #[test]

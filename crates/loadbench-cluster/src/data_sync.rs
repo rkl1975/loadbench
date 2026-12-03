@@ -1168,6 +1168,72 @@ pub fn shard_cost_cap_nano(cap_nano_usd: Option<u64>, workers: usize) -> Option<
     Some(cap / w)
 }
 
+/// Coordinator-side LLM cost pre-flight (review round 1, #120 AC3 / #181).
+///
+/// Runs [`loadbench_core::safety::plan_llm_costs`] against the coordinator's effective policy
+/// before anything is dispatched, so an unpriced non-loopback model, a missing `max_tokens` under
+/// an operator-policy cap, or a model without an operator price under an operator cap fails the
+/// whole run with exit `3` instead of each worker silently using its own (weaker) local policy.
+/// Returns the operator-managed flag and operator pricing table to forward to workers in
+/// `StartRunCommand.llm_operator_managed` / `llm_operator_pricing`.
+pub fn coordinator_llm_preflight(
+    spec: &loadbench_core::config::Spec,
+    effective: &loadbench_core::safety::EffectivePolicy,
+) -> Result<(bool, Vec<pb::LlmModelPricing>), loadbench_core::config::ConfigError> {
+    loadbench_core::safety::plan_llm_costs(spec, effective)?;
+    Ok((
+        effective.operator_managed,
+        llm_pricing_to_proto(&effective.pricing),
+    ))
+}
+
+/// Operator pricing table as exact nano-USD protobuf entries (sorted by model).
+#[must_use]
+pub fn llm_pricing_to_proto(
+    table: &loadbench_core::safety::PricingTable,
+) -> Vec<pb::LlmModelPricing> {
+    table
+        .iter()
+        .map(|(model, p)| pb::LlmModelPricing {
+            model: model.clone(),
+            input_per_1m: p.input_per_1m,
+            output_per_1m: p.output_per_1m,
+            cached_per_1m: p.cached_per_1m,
+            reasoning_per_1m: p.reasoning_per_1m,
+        })
+        .collect()
+}
+
+/// Worker side of [`coordinator_llm_preflight`]: mark the worker's effective policy
+/// operator-managed when the coordinator's is, and merge the coordinator's operator pricing into
+/// the worker's local price floors (field-wise max per model lookup).
+pub fn apply_coordinator_llm_policy(
+    effective: &mut loadbench_core::safety::EffectivePolicy,
+    start: &pb::StartRunCommand,
+) {
+    effective.operator_managed |= start.llm_operator_managed;
+    if start.llm_operator_pricing.is_empty() {
+        return;
+    }
+    let coordinator: loadbench_core::safety::PricingTable = start
+        .llm_operator_pricing
+        .iter()
+        .map(|p| {
+            (
+                p.model.clone(),
+                loadbench_core::safety::ModelPricing {
+                    input_per_1m: p.input_per_1m,
+                    output_per_1m: p.output_per_1m,
+                    cached_per_1m: p.cached_per_1m,
+                    reasoning_per_1m: p.reasoning_per_1m,
+                },
+            )
+        })
+        .collect();
+    effective.pricing =
+        loadbench_core::safety::merge_pricing_floors(&effective.pricing, &coordinator);
+}
+
 /// Half-open row index range `[start_row, end_row)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowRange {

@@ -44,6 +44,8 @@ fn start_cmd(run_id: &str, cap: Option<u64>) -> StartRunCommand {
         proto_bundle: None,
         connections: None,
         max_estimated_cost_nano_usd: cap,
+        llm_operator_managed: false,
+        llm_operator_pricing: Vec::new(),
     }
 }
 
@@ -453,6 +455,8 @@ scenarios:
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: Some(CAP_NANO),
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -503,4 +507,116 @@ scenarios:
     }
     let _ = shutdown_tx.send(true);
     let _ = handle.await;
+}
+
+/// Review round 1 (#120 AC3 / #181): a coordinator `--policy` cost cap carries the D5 strict
+/// rules and operator pricing floors to every worker, and the coordinator runs the cost pre-flight
+/// itself (exit 3) before dispatch.
+#[cfg(feature = "llm")]
+#[test]
+fn coordinator_operator_policy_llm_rules_reach_workers() {
+    use loadbench_cluster::data_sync::{apply_coordinator_llm_policy, coordinator_llm_preflight};
+    use loadbench_core::config::{EnvOptions, ProcessEnv, Spec, validate_str_with_env};
+    use loadbench_core::safety::{
+        DEFAULT_RESERVATION_MAX_TOKENS, ModelPricing, OperatorCliOverrides, OperatorPolicy,
+        plan_llm_costs,
+    };
+
+    fn spec(pricing: &str, max_tokens: &str) -> Spec {
+        let yaml = format!(
+            r#"version: "1"
+kind: "llm"
+target: "https://llm.example.com"
+{pricing}phases:
+  - {{ name: "p", executor: "constant-vus", vus: 1, duration: "1s" }}
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          json: {{ model: "test-model", stream: true{max_tokens} }}
+"#
+        );
+        validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap()
+    }
+    const SPEC_PRICING: &str = "pricing:\n  test-model: { input_per_1m: 1, output_per_1m: 2 }\n";
+    let floor = ModelPricing {
+        input_per_1m: 5_000_000_000,
+        output_per_1m: 1_000_000_000,
+        cached_per_1m: None,
+        reasoning_per_1m: None,
+    };
+
+    // Coordinator: `--policy` with a cap and an operator price for the model.
+    let mut coordinator_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        max_estimated_cost_usd: Some(1_000_000_000),
+        ..Default::default()
+    });
+    coordinator_policy.operator_managed = true;
+    coordinator_policy
+        .pricing
+        .insert("test-model".to_string(), floor);
+
+    // (a) Missing max_tokens fails on the coordinator before dispatch.
+    let no_max = spec(SPEC_PRICING, "");
+    let err = coordinator_llm_preflight(&no_max, &coordinator_policy.intersect(&no_max.safety))
+        .unwrap_err();
+    assert!(err.to_string().contains("max_tokens"), "{err}");
+
+    let with_max = spec(SPEC_PRICING, ", max_tokens: 10");
+    let (managed, pricing) =
+        coordinator_llm_preflight(&with_max, &coordinator_policy.intersect(&with_max.safety))
+            .unwrap();
+    assert!(managed);
+    assert_eq!(pricing.len(), 1);
+    assert_eq!(pricing[0].model, "test-model");
+    assert_eq!(pricing[0].input_per_1m, 5_000_000_000);
+
+    // Worker without its own `--policy`.
+    let worker_policy = OperatorPolicy::from_cli(&OperatorCliOverrides::default());
+    let mut cmd = start_cmd("run-policy", Some(500_000_000));
+    cmd.llm_operator_managed = managed;
+    cmd.llm_operator_pricing = pricing;
+    let worker_effective = |s: &Spec| {
+        let mut eff = worker_policy.intersect(&s.safety);
+        eff.max_estimated_cost_usd = cmd.max_estimated_cost_nano_usd;
+        eff
+    };
+
+    // Before the fix a worker silently reserved the 4096 default instead of failing.
+    let rule = plan_llm_costs(&no_max, &worker_effective(&no_max)).unwrap()[&(0, 0)].clone();
+    assert_eq!(rule.fallback_max_tokens, DEFAULT_RESERVATION_MAX_TOKENS);
+    let mut eff = worker_effective(&no_max);
+    apply_coordinator_llm_policy(&mut eff, &cmd);
+    assert!(eff.operator_managed);
+    let err = plan_llm_costs(&no_max, &eff).unwrap_err();
+    assert!(err.to_string().contains("max_tokens"), "{err}");
+
+    // (b) The coordinator floor applies on the worker: spec input $1/1M is raised to $5/1M.
+    let mut eff = worker_effective(&with_max);
+    apply_coordinator_llm_policy(&mut eff, &cmd);
+    let rule = plan_llm_costs(&with_max, &eff).unwrap()[&(0, 0)].clone();
+    assert_eq!(rule.pricing.input_per_1m, 5_000_000_000);
+    assert_eq!(
+        rule.pricing.output_per_1m, 2_000_000_000,
+        "spec higher wins"
+    );
+
+    // (c) A model priced only by the coordinator policy no longer fails on every worker.
+    let unpriced = spec("", ", max_tokens: 10");
+    assert!(plan_llm_costs(&unpriced, &worker_effective(&unpriced)).is_err());
+    let mut eff = worker_effective(&unpriced);
+    apply_coordinator_llm_policy(&mut eff, &cmd);
+    let rule = plan_llm_costs(&unpriced, &eff).unwrap()[&(0, 0)].clone();
+    assert_eq!(rule.pricing, floor);
+
+    // Without a coordinator policy nothing changes on the worker.
+    let mut eff = worker_effective(&with_max);
+    apply_coordinator_llm_policy(&mut eff, &start_cmd("run-plain", None));
+    assert!(!eff.operator_managed);
+    assert!(eff.pricing.is_empty());
 }

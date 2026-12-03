@@ -192,10 +192,26 @@ fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>)
     commands::init_har::finalize_imported_yaml(&result.yaml, &result.required_env_vars, output)
 }
 
+/// Print a clap parse result and map it to loadbench's exit-code contract: `--help` /
+/// `--version` exit `0`; every invalid CLI argument (unknown flag, bad `--max-cost-usd` value,
+/// missing subcommand, ...) exits `3` ("configuration / input error"), never clap's default `2`,
+/// which loadbench reserves for "threshold breached / LLM cost cap reached".
+fn clap_error_exit(err: &clap::Error) -> ExitCode {
+    let _ = err.print();
+    if err.use_stderr() {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     loadbench_core::transport::install_rustls_ring_provider();
     let _ = (loadbench_core::CRATE_NAME, loadbench_report::CRATE_NAME);
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return clap_error_exit(&err),
+    };
     match cli.command {
         Commands::Run(args) => execute_run(&args),
         Commands::Schedule(args) => execute_schedule(&args),

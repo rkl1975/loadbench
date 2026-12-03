@@ -652,6 +652,8 @@ impl CoordinatorState {
                     proto_bundle: template.proto_bundle.clone(),
                     connections: slice.connections,
                     max_estimated_cost_nano_usd: worker_cost_cap,
+                    llm_operator_managed: template.llm_operator_managed,
+                    llm_operator_pricing: template.llm_operator_pricing.clone(),
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -2245,6 +2247,8 @@ async fn execute_worker_spec_run(
     let _ = &mut client;
 
     let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
+    // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors.
+    crate::data_sync::apply_coordinator_llm_policy(&mut effective, &start);
     // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget. `min` keeps
     // any tighter local worker `--policy` cap.
     if let Some(shard) = start.max_estimated_cost_nano_usd {

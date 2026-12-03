@@ -279,3 +279,42 @@ scenarios:
             .is_none()
     );
 }
+
+/// Review round 1, findings 2 and 8: a run that settles above its grant (server `usage` above the
+/// `char/4` prompt estimate) is charged in full to the session, so the session never re-grants
+/// money that was already spent.
+#[tokio::test]
+async fn run_overspend_is_charged_to_the_session_unclamped() {
+    let addr = spawn_llm_mock().await;
+    let yaml = llm_spec(addr);
+    let sandbox = sandbox_with_cap(SESSION_CAP_NANO);
+    let validated = sandbox.validate_spec_yaml(&yaml, false).unwrap();
+    let spec = validated.validated.spec.unwrap();
+
+    let mut eff = validated.effective_policy.clone();
+    let hold = sandbox
+        .reserve_llm_run_budget(&spec, &mut eff)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hold.granted_nano_usd(), SESSION_CAP_NANO);
+    // One call reserves 10_000 but the server reports usage worth 70_000 (> the 60_000 grant).
+    let r = hold.ledger().reserve(10_000).unwrap();
+    hold.ledger().settle(r, 70_000);
+    drop(hold);
+
+    let session = sandbox.session_cost_ledger().unwrap().snapshot();
+    assert_eq!(
+        session.estimated_cost_nano_usd, 70_000,
+        "not clamped to the grant"
+    );
+    assert_eq!(session.reserved_nano_usd, 0);
+    assert!(
+        session.budget_exhausted,
+        "real spend reached the session cap"
+    );
+    let mut eff2 = validated.effective_policy.clone();
+    assert!(matches!(
+        sandbox.reserve_llm_run_budget(&spec, &mut eff2),
+        Err(SandboxError::LlmBudgetExhausted { .. })
+    ));
+}

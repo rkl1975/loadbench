@@ -616,7 +616,8 @@ pub struct McpSandbox {
 /// The run gets its own [`CostLedger`] capped at the granted amount (attach it with
 /// `RunnerOptions::with_cost_ledger`). When the hold is dropped — after the run finishes, or
 /// immediately if the runner never starts — the session ledger is settled with the run's settled
-/// spend plus any still-outstanding reservations (conservative), refunding the rest.
+/// spend plus any still-outstanding reservations (conservative, never clamped to the grant, so an
+/// overspending run is charged in full), refunding the rest.
 #[derive(Debug)]
 pub struct McpRunBudget {
     session: Arc<CostLedger>,
@@ -642,10 +643,13 @@ impl Drop for McpRunBudget {
     fn drop(&mut self) {
         if let Some(reservation) = self.reservation.take() {
             let run = self.run_ledger.snapshot();
+            // Never clamp to the grant: a run can settle above its reservation (server `usage`
+            // above the `char/4` prompt estimate), and that money is spent. Charging the real
+            // amount keeps the session ledger honest so later invocations get less (and the
+            // session breaker trips) instead of re-granting budget that was already spent.
             let used = run
                 .estimated_cost_nano_usd
-                .saturating_add(run.reserved_nano_usd)
-                .min(reservation.nano_usd);
+                .saturating_add(run.reserved_nano_usd);
             self.session.settle(reservation, used);
         }
     }

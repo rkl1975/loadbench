@@ -77,7 +77,8 @@ pub struct McpArgs {
     /// Allow LLM specs (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) to target
     /// non-loopback hosts (disabled by default). Requires an operator cost cap (`--max-cost-usd`
     /// or a `--policy` `max_estimated_cost_usd`); every external LLM request must also set a
-    /// literal `max_tokens`.
+    /// literal `max_tokens`, and its model needs an operator price (`--policy` `pricing` entry
+    /// for the model, or `"*"`): the MCP caller's spec `pricing` alone is not trusted.
     #[arg(long)]
     pub allow_external_llm: bool,
 }

@@ -374,3 +374,41 @@ scenarios:
     assert!(metrics.get("agent_task_success_rate").is_some(), "{json}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review round 1, finding 11: an invalid `--max-cost-usd` (`NaN`, `Inf`, `<= 0`, garbage) is an
+/// invalid CLI argument and exits `3`, never clap's default `2`, which loadbench reserves for
+/// "threshold breached / LLM cost cap reached". `--help` / `--version` still exit `0`.
+#[test]
+fn invalid_max_cost_usd_exits_3_not_the_cost_cap_exit_2() {
+    let example = "examples/llm-chat.yaml";
+    for bad in ["nan", "inf", "-1", "0", "five"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+            .args(["run", "--no-tui", example])
+            .arg(format!("--max-cost-usd={bad}"))
+            .current_dir(repo_root())
+            .output()
+            .expect("run loadbench");
+        let text = format!(
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(3), "--max-cost-usd {bad}: {text}");
+        assert!(text.contains("--max-cost-usd"), "{bad}: {text}");
+    }
+    // Unknown flags are invalid CLI arguments too.
+    let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+        .args(["run", "--definitely-not-a-flag", example])
+        .current_dir(repo_root())
+        .output()
+        .expect("run loadbench");
+    assert_eq!(out.status.code(), Some(3));
+    for ok in [["--help"], ["--version"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+            .args(ok)
+            .output()
+            .expect("run loadbench");
+        assert_eq!(out.status.code(), Some(0), "{ok:?}");
+        assert!(!out.stdout.is_empty(), "{ok:?}");
+    }
+}

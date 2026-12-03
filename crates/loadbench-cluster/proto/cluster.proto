@@ -133,6 +133,21 @@ message StartRunCommand {
   // LLM cost cap in exact integer nano-USD (M6 #181). The coordinator sends the global
   // `max_estimated_cost_usd` cap in its template; each worker receives `floor(cap / W)`.
   optional uint64 max_estimated_cost_nano_usd = 13;
+  // `true` when the coordinator run is operator-managed (`loadbench coordinator --policy`):
+  // workers apply the D5 strict rules (literal `max_tokens` under a cap, operator price floors).
+  bool llm_operator_managed = 14;
+  // Coordinator operator-policy `pricing` (exact nano-USD per 1M tokens), merged into each
+  // worker's effective pricing floors.
+  repeated LlmModelPricing llm_operator_pricing = 15;
+}
+
+// One operator-policy pricing entry, exact integer nano-USD per 1M tokens (M6 #120/#181).
+message LlmModelPricing {
+  string model = 1;
+  uint64 input_per_1m = 2;
+  uint64 output_per_1m = 3;
+  optional uint64 cached_per_1m = 4;
+  optional uint64 reasoning_per_1m = 5;
 }
 
 message SecretEntry {

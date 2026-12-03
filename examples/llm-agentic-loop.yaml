@@ -73,7 +73,7 @@ scenarios:
                   properties:
                     query: { type: "string" }
                     limit: { type: "integer" }
-                  required: ["query"]
+                  required: ["query", "limit"]   # every {placeholder} in the handler URL must be required
               - name: "lookup_ticket"
                 description: "Fetch a support ticket"
                 parameters:

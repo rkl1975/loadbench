@@ -37,6 +37,9 @@ pub const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
 pub const MAX_RETAINED_ARRIVALS: usize = 65_536;
 /// Maximum distinct tool calls assembled per response.
 pub const MAX_TOOL_CALLS: usize = 128;
+/// Retained bytes per accumulated tool-call name. A longer (streamed) name is cut on a char
+/// boundary and the call is marked truncated, which makes it invalid.
+pub const MAX_TOOL_NAME_BYTES: usize = 256;
 
 /// Deterministic token estimate: `ceil(chars / 4)`.
 #[must_use]
@@ -117,7 +120,8 @@ pub struct LlmToolCall {
     pub name: String,
     /// Concatenated JSON arguments text (capped at [`MAX_TOOL_ARGUMENT_BYTES`]).
     pub arguments: String,
-    /// `true` when `arguments` was truncated at the cap.
+    /// `true` when `arguments` (or `name`, at [`MAX_TOOL_NAME_BYTES`]) was truncated at its cap;
+    /// such a call is never valid.
     pub arguments_truncated: bool,
 }
 
@@ -763,7 +767,13 @@ impl LlmAccumulator {
                     acc.id = Some(id);
                 }
                 if let Some(n) = d.name {
-                    acc.name.push_str(&n);
+                    let room = MAX_TOOL_NAME_BYTES.saturating_sub(acc.name.len());
+                    if n.len() > room {
+                        acc.truncated = true;
+                    }
+                    if room > 0 {
+                        acc.name.push_str(truncate_to_boundary(&n, room));
+                    }
                 }
                 let room = MAX_TOOL_ARGUMENT_BYTES.saturating_sub(acc.arguments.len());
                 if d.arguments.len() > room {
@@ -1590,6 +1600,49 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Review round 1, finding 9: streamed name deltas are capped like arguments.
+    #[test]
+    fn tool_name_is_capped_and_marks_the_call_invalid() {
+        let mut acc = LlmAccumulator::new();
+        let t = Instant::now();
+        for _ in 0..1_000 {
+            acc.apply(
+                LlmEvent::ToolCall(ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: Some("\u{00e9}abc".into()), // 5 bytes per delta
+                    arguments: String::new(),
+                }),
+                t,
+            );
+        }
+        let calls = acc.tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].name.len() <= MAX_TOOL_NAME_BYTES);
+        assert!(calls[0].name.len() > MAX_TOOL_NAME_BYTES - 5);
+        assert!(
+            calls[0].arguments_truncated,
+            "oversized name marks the call"
+        );
+        assert!(!crate::protocols::llm_tools::tool_call_is_valid(
+            None, &calls[0]
+        ));
+        // A normal name is untouched.
+        let mut ok = LlmAccumulator::new();
+        ok.apply(
+            LlmEvent::ToolCall(ToolCallDelta {
+                index: 0,
+                id: None,
+                name: Some("get_weather".into()),
+                arguments: "{}".into(),
+            }),
+            t,
+        );
+        let calls = ok.tool_calls();
+        assert_eq!(calls[0].name, "get_weather");
+        assert!(!calls[0].arguments_truncated);
     }
 
     #[test]

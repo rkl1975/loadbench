@@ -1116,3 +1116,27 @@ async fn runner_does_not_retry_429_without_429_in_retry_on() {
         assert_eq!(llm.ttft.samples + llm.e2e.samples, 0);
     }
 }
+
+/// Review round 1, finding 4: a step priced as loopback (`$0`, exempt from the MCP
+/// `allow_external_llm` guardrail) must never dial a non-loopback host, whatever the rendered
+/// URI (case-variant scheme, templated path, Rhai `before_request` rewrite) turns into.
+#[tokio::test]
+async fn loopback_priced_call_refuses_non_loopback_rendered_uri() {
+    let mut spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    spec.set_cost_rule(LlmCostRule {
+        model: Some("m".into()),
+        pricing: ModelPricing::FREE,
+        loopback: true,
+        fallback_max_tokens: 16,
+    });
+    let stats = LlmRunStats::default();
+    // Unroutable documentation address: the call must be refused before any dial.
+    let cfg = SseConfig::new("https://203.0.113.7/v1/chat/completions".parse().unwrap());
+    let call = run_llm_call(&live_connector(), &cfg, 0, &spec, &stats).await;
+    assert!(call.outcome.budget_refused);
+    let err = call.stream.unwrap_err().to_string();
+    assert!(err.contains("203.0.113.7"), "{err}");
+    assert!(err.contains("refusing to dial"), "{err}");
+    let t = stats.snapshot();
+    assert_eq!((t.calls, t.budget_refused), (0, 1));
+}

@@ -230,6 +230,8 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -499,6 +501,8 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 3);
@@ -1436,6 +1440,8 @@ scenarios:
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -1772,6 +1778,8 @@ scenarios:
                 proto_bundle: Some(pb_inline),
                 connections: Some(2),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -1904,6 +1912,8 @@ scenarios:
                 proto_bundle: Some(pb_streamed),
                 connections: Some(1),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2061,6 +2071,8 @@ scenarios:
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(2),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2414,6 +2426,8 @@ scenarios:
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(1),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2577,6 +2591,8 @@ scenarios:
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(1),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -2678,6 +2694,8 @@ scenarios:
                 proto_bundle: None,
                 connections,
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2922,6 +2940,8 @@ scenarios:
                     proto_bundle: Some(bundle.to_proto_bundle()),
                     connections: Some(0),
                     max_estimated_cost_nano_usd: None,
+                    llm_operator_managed: false,
+                    llm_operator_pricing: Vec::new(),
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -2994,6 +3014,8 @@ scenarios:
                     proto_bundle: None,
                     connections: Some(0),
                     max_estimated_cost_nano_usd: None,
+                    llm_operator_managed: false,
+                    llm_operator_pricing: Vec::new(),
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3141,6 +3163,8 @@ scenarios:
                 proto_bundle: Some(bundle.to_proto_bundle()),
                 connections: Some(2),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -3280,6 +3304,8 @@ scenarios:
                 proto_bundle: None,
                 connections: Some(1),
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -3537,6 +3563,8 @@ scenarios:
                 proto_bundle: None,
                 connections: None,
                 max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
             })
             .await;
 
@@ -3792,6 +3820,8 @@ scenarios:
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4222,6 +4252,8 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             proto_bundle: None,
             connections: Some(2),
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 3);
@@ -4591,6 +4623,8 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             proto_bundle: None,
             connections: Some(2),
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -4724,6 +4758,8 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             proto_bundle: None,
             connections: Some(2),
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4891,6 +4927,8 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -5107,6 +5145,8 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             proto_bundle: None,
             connections: None,
             max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);

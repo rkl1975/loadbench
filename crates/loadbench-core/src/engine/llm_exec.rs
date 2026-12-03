@@ -19,9 +19,18 @@
 //!    step's pre-flight fallback). A denied reservation sends nothing, marks the outcome
 //!    `budget_refused` and calls [`LlmOutcomeSink::budget_exhausted`] (graceful stop, exit `2`).
 //!    A call without a pre-flight [`LlmCostRule`] is refused whenever a cap is active.
-//! 2. **Reconcile** the server `usage` (falling back to `char/4`), refunding the unused
-//!    reservation; `$0` only on HTTP `429` or a failure before response headers.
+//!    A reservation refused only because other calls' in-flight worst-case reservations fill
+//!    the cap ([`BudgetExhausted::in_flight`](crate::safety::BudgetExhausted::in_flight)) does
+//!    not trip the breaker: the call backs off and retries until those calls settle.
+//! 2. **Reconcile** the server `usage`, refunding the unused reservation; `$0` only on HTTP `429`
+//!    or a failure before response headers. A completed 2xx stream that reports no
+//!    `completion_tokens` keeps its full output reservation (`max(char/4, max_tokens)` tokens at
+//!    `max(output, reasoning)`), because hidden reasoning tokens are billed but never streamed.
 //! 3. **Settle** aborted / timed-out / cancelled streams from the emitted `char/4` estimate.
+//!
+//! A step whose pre-flight rule classified it as loopback (`$0`, exempt from the MCP
+//! `allow_external_llm` guardrail) is refused before dialing if the rendered request URI (after
+//! templating and Rhai `before_request` hooks) points at a non-loopback host.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +43,7 @@ use crate::protocols::{
     ProtocolConnector, ProtocolError, SseConfig, SseStreamSummary, run_sse_stream_observed,
 };
 use crate::safety::cost::ChargedTokens;
-use crate::safety::{CostLedger, CostReservation, LlmCostRule};
+use crate::safety::{BudgetExhausted, CostLedger, CostReservation, LlmCostRule, is_loopback_url};
 
 /// Receives every [`LlmCallOutcome`] produced by [`run_llm_call`], exactly once per call.
 ///
@@ -82,9 +91,17 @@ impl LlmOutcomeSink for BudgetedSink<'_> {
 /// * `$0` for HTTP `429` and for failures before response headers, or without a cost rule.
 /// * Aborted / timed-out / cancelled streams: prompt (server value else `prompt_est`) plus
 ///   `max(char/4 of emitted text, reported completion)` output tokens at `max(output, reasoning)`.
-/// * Completed streams: server `usage`, with `prompt_est` / `char/4` fallbacks per field.
+/// * Completed 2xx streams without server `completion_tokens`: `max(char/4, max_tokens)` output
+///   tokens at `max(output, reasoning)` (the full output reservation), since hidden reasoning
+///   tokens are billed by the provider but never streamed.
+/// * Other completed streams: server `usage`, with `prompt_est` / `char/4` fallbacks per field.
 #[must_use]
-pub fn settle_cost_nano(rule: Option<&LlmCostRule>, o: &LlmCallOutcome, prompt_est: u64) -> u64 {
+pub fn settle_cost_nano(
+    rule: Option<&LlmCostRule>,
+    o: &LlmCallOutcome,
+    prompt_est: u64,
+    max_tokens: u64,
+) -> u64 {
     let Some(rule) = rule else {
         return 0;
     };
@@ -97,6 +114,10 @@ pub fn settle_cost_nano(rule: Option<&LlmCostRule>, o: &LlmCallOutcome, prompt_e
     if o.aborted || o.timed_out || o.cancelled {
         let out =
             estimate_tokens_from_chars(o.emitted_chars).max(usage.completion_tokens.unwrap_or(0));
+        return rule.pricing.aborted_cost_nano(prompt, cached, out);
+    }
+    if usage.completion_tokens.is_none() && o.status.is_some_and(|s| (200..300).contains(&s)) {
+        let out = o.estimated_output_tokens.max(max_tokens);
         return rule.pricing.aborted_cost_nano(prompt, cached, out);
     }
     rule.pricing.cost_nano(ChargedTokens {
@@ -129,6 +150,8 @@ struct HeldBudget<'a> {
     reservation: CostReservation,
     rule: Option<&'a LlmCostRule>,
     prompt_est: u64,
+    /// Output-token limit the reservation was sized with.
+    max_tokens: u64,
 }
 
 /// Settles the reservation and records the outcome exactly once — on completion, or on drop if
@@ -148,7 +171,7 @@ impl CancelGuard<'_> {
         let mut outcome = self.observer.outcome(self.profile, end);
         outcome.request = self.request.clone();
         if let Some(b) = self.budget.take() {
-            outcome.cost_nano_usd = settle_cost_nano(b.rule, &outcome, b.prompt_est);
+            outcome.cost_nano_usd = settle_cost_nano(b.rule, &outcome, b.prompt_est, b.max_tokens);
             if b.ledger.settle(b.reservation, outcome.cost_nano_usd) {
                 self.sink.budget_exhausted();
             }
@@ -162,6 +185,25 @@ impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _ = self.finish(StreamEnd::Cancelled);
+        }
+    }
+}
+
+/// Reserve `amount`, backing off while only other calls' in-flight reservations block it
+/// ([`BudgetExhausted::in_flight`]). Returns the first non-retryable refusal (breaker tripped).
+/// In-flight calls always settle (completion, timeout or cancellation), so the wait is bounded.
+async fn reserve_waiting_for_in_flight(
+    ledger: &CostLedger,
+    amount: u64,
+) -> Result<CostReservation, BudgetExhausted> {
+    let mut backoff = std::time::Duration::from_millis(2);
+    loop {
+        match ledger.reserve(amount) {
+            Err(e) if e.in_flight => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+            }
+            other => return other,
         }
     }
 }
@@ -190,24 +232,44 @@ pub async fn run_llm_call(
     spec: &LlmStreamSpec,
     sink: &dyn LlmOutcomeSink,
 ) -> LlmCall {
+    // A `$0` loopback rule must never price a call that (after templating / Rhai hooks) dials a
+    // non-loopback host: refuse before dialing (fail closed).
+    if let Some(rule) = spec.cost_rule()
+        && rule.loopback
+        && !is_loopback_url(&sse_cfg.uri.to_string())
+    {
+        let mut outcome = LlmCallOutcome::empty(spec.profile);
+        outcome.budget_refused = true;
+        sink.record(&outcome);
+        return LlmCall {
+            outcome,
+            stream: Err(ProtocolError::Http(format!(
+                "LLM step was priced as loopback ($0) but the rendered request targets \
+                 non-loopback host '{}'; refusing to dial",
+                sse_cfg.uri.host().unwrap_or("<none>")
+            ))),
+        };
+    }
     let budget = match sink.cost_ledger() {
         None => None,
         Some(ledger) => {
             let rule = spec.cost_rule();
             let body = sse_cfg.body.as_deref();
             let prompt_est = body.map_or(0, |b| estimate_tokens(&String::from_utf8_lossy(b)));
+            let max_tokens = rule.map_or(0, |r| r.max_tokens_for(body));
             // Unpriced calls are refused (fail closed) whenever a cap is active.
             let amount = match rule {
-                Some(r) => r.reservation_nano(prompt_est, body),
+                Some(r) => r.pricing.reservation_nano(prompt_est, max_tokens),
                 None if ledger.cap().is_some() => u64::MAX,
                 None => 0,
             };
-            match ledger.reserve(amount) {
+            match reserve_waiting_for_in_flight(ledger, amount).await {
                 Ok(reservation) => Some(HeldBudget {
                     ledger,
                     reservation,
                     rule,
                     prompt_est,
+                    max_tokens,
                 }),
                 Err(denied) => {
                     let mut outcome = LlmCallOutcome::empty(spec.profile);
@@ -492,29 +554,99 @@ mod tests {
         });
         // 6*1000 + 4*100 + 4*2000 + 2*5000
         assert_eq!(
-            settle_cost_nano(Some(&rule()), &o, 999),
+            settle_cost_nano(Some(&rule()), &o, 999, 16),
             6000 + 400 + 8000 + 10_000
         );
-        // No usage: prompt estimate + char/4 completion estimate.
+        // Server completion_tokens but no prompt_tokens: prompt estimate + reported completion.
         let mut o = with_headers(200);
         o.emitted_chars = 9;
         o.estimated_output_tokens = 3;
-        assert_eq!(settle_cost_nano(Some(&rule()), &o, 5), 5 * 1000 + 3 * 2000);
+        o.usage = Some(crate::protocols::llm::LlmUsage {
+            completion_tokens: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(
+            settle_cost_nano(Some(&rule()), &o, 5, 16),
+            5 * 1000 + 3 * 2000
+        );
         // Without a rule nothing is charged.
-        assert_eq!(settle_cost_nano(None, &o, 5), 0);
+        assert_eq!(settle_cost_nano(None, &o, 5, 16), 0);
+    }
+
+    /// Review round 1, finding 7: a completed stream that reports no `completion_tokens` (usage
+    /// disabled via `stream_options.include_usage: false`, raw bodies without usage) cannot
+    /// refund hidden reasoning tokens: it keeps the full output reservation.
+    #[test]
+    fn settle_without_server_completion_keeps_output_reservation() {
+        let mut o = with_headers(200);
+        o.emitted_chars = 9;
+        o.estimated_output_tokens = 3;
+        // max(3, 16) output tokens at max(output 2000, reasoning 5000).
+        assert_eq!(
+            settle_cost_nano(Some(&rule()), &o, 5, 16),
+            5 * 1000 + 16 * 5000
+        );
+        // Settled cost equals the reservation, so nothing is refunded.
+        assert_eq!(
+            settle_cost_nano(Some(&rule()), &o, 5, 16),
+            rule().pricing.reservation_nano(5, 16)
+        );
+        // Visible output above max_tokens is still charged in full.
+        o.estimated_output_tokens = 40;
+        assert_eq!(
+            settle_cost_nano(Some(&rule()), &o, 5, 16),
+            5 * 1000 + 40 * 5000
+        );
+        // Prompt-only usage blocks do not count as a completion report either.
+        o.estimated_output_tokens = 3;
+        o.usage = Some(crate::protocols::llm::LlmUsage {
+            prompt_tokens: Some(6),
+            ..Default::default()
+        });
+        assert_eq!(
+            settle_cost_nano(Some(&rule()), &o, 5, 16),
+            6 * 1000 + 16 * 5000
+        );
+    }
+
+    /// Review round 1, finding 1: a call blocked only by in-flight reservations waits for them
+    /// to settle instead of tripping the breaker.
+    #[tokio::test]
+    async fn reservation_waits_for_in_flight_calls_instead_of_tripping() {
+        let ledger = std::sync::Arc::new(CostLedger::new(Some(100)));
+        let held = ledger.reserve(80).unwrap();
+        let l2 = std::sync::Arc::clone(&ledger);
+        let waiter = tokio::spawn(async move { reserve_waiting_for_in_flight(&l2, 50).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "blocked by the in-flight 80");
+        assert!(!ledger.is_tripped());
+        ledger.settle(held, 10);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.nano_usd, 50);
+        assert!(!ledger.is_tripped());
+        // Settled 10 + 95 > 100: a true exhaustion returns immediately and trips.
+        let denied = reserve_waiting_for_in_flight(&ledger, 95)
+            .await
+            .unwrap_err();
+        assert!(!denied.in_flight);
+        assert!(ledger.is_tripped());
     }
 
     #[test]
     fn settle_is_free_only_for_429_and_pre_header_failures() {
         let mut o = with_headers(429);
         o.emitted_chars = 100;
-        assert_eq!(settle_cost_nano(Some(&rule()), &o, 50), 0);
+        assert_eq!(settle_cost_nano(Some(&rule()), &o, 50, 16), 0);
         let mut pre = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
         pre.timed_out = true;
-        assert_eq!(settle_cost_nano(Some(&rule()), &pre, 50), 0);
+        assert_eq!(settle_cost_nano(Some(&rule()), &pre, 50, 16), 0);
         // A 500 after headers still pays for the prompt.
         assert_eq!(
-            settle_cost_nano(Some(&rule()), &with_headers(500), 50),
+            settle_cost_nano(Some(&rule()), &with_headers(500), 50, 16),
             50 * 1000
         );
     }
@@ -529,13 +661,19 @@ mod tests {
                 _ => o.cancelled = true,
             }
             o.emitted_chars = 10; // ceil(10/4) = 3 tokens at max(output, reasoning) = 5000
-            assert_eq!(settle_cost_nano(Some(&rule()), &o, 7), 7 * 1000 + 3 * 5000);
+            assert_eq!(
+                settle_cost_nano(Some(&rule()), &o, 7, 16),
+                7 * 1000 + 3 * 5000
+            );
             // A larger reported partial completion wins over the estimate.
             o.usage = Some(crate::protocols::llm::LlmUsage {
                 completion_tokens: Some(5),
                 ..Default::default()
             });
-            assert_eq!(settle_cost_nano(Some(&rule()), &o, 7), 7 * 1000 + 5 * 5000);
+            assert_eq!(
+                settle_cost_nano(Some(&rule()), &o, 7, 16),
+                7 * 1000 + 5 * 5000
+            );
         }
     }
 
@@ -576,6 +714,7 @@ mod tests {
                 reservation,
                 rule: spec.cost_rule(),
                 prompt_est: 3,
+                max_tokens: 16,
             }),
             armed: true,
         });

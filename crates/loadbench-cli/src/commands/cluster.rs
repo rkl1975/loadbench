@@ -585,6 +585,16 @@ async fn execute_coordinator_with_spec(
         OperatorPolicy::from_cli(&cli_overrides)
     };
     let effective = op_policy.intersect(&spec.safety);
+    // LLM cost pre-flight on the coordinator (exit 3), forwarding operator management and
+    // operator pricing floors to every worker (#120 AC3 / #181, review round 1).
+    let (llm_operator_managed, llm_operator_pricing) =
+        match loadbench_cluster::data_sync::coordinator_llm_preflight(&spec, &effective) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        };
     let ssrf_policy = build_ssrf_policy_from_effective(&effective);
 
     let timeouts = match (
@@ -914,6 +924,8 @@ async fn execute_coordinator_with_spec(
             connections,
             // Global nano-USD LLM budget; `broadcast_start_run_scheduled` shards it per worker.
             max_estimated_cost_nano_usd: effective.max_estimated_cost_usd,
+            llm_operator_managed,
+            llm_operator_pricing,
         })
         .await;
 
@@ -1613,6 +1625,8 @@ scenarios:
                     proto_bundle: None,
                     connections: None,
                     max_estimated_cost_nano_usd: None,
+                    llm_operator_managed: false,
+                    llm_operator_pricing: Vec::new(),
                 })
                 .await;
 

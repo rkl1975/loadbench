@@ -56,7 +56,8 @@ In `loadbench mcp` mode:
 
 `loadbench mcp` only accepts LLM specs (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) whose requests dial a loopback model server (`127.0.0.1`, `::1`, `localhost`). The error names the step's JSON pointer and host.
 - Point the spec at a local server (vLLM, Ollama, llama.cpp) and start the server with `--allow-loopback`, or
-- have the operator restart it with `--allow-external-llm --max-cost-usd <USD>` (a `--policy` `max_estimated_cost_usd` also counts; a cap inside the spec does not), and set a literal `max_tokens` on every external LLM request. Templated targets such as `${LLM_BASE_URL}` count as external.
+- have the operator restart it with `--allow-external-llm --max-cost-usd <USD>` (a `--policy` `max_estimated_cost_usd` also counts; a cap inside the spec does not), and set a literal `max_tokens` on every external LLM request. Templated targets such as `${LLM_BASE_URL}`, and templated `sse.path` values that do not start with `/`, count as external.
+- Under that operator cap, `run_test` / `find_limit` also exit `3` with "the operator policy has no `pricing` entry for model ..." until the operator's `--policy` file prices the model (or `"*"`); the caller's spec `pricing` alone cannot price calls against the operator cap.
 - `loadbench mcp --allow-external-llm` without any operator cost cap exits `3` at start-up.
 
 ### LLM Run Exits `3`: "no pricing for model ... on non-loopback LLM target"

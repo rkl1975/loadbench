@@ -1316,6 +1316,27 @@ pub async fn spawn_dashboard_server(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>)> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr().unwrap_or(bind);
+    let mut state = state;
+    if bind.port() == 0 && addr.port() != 0 {
+        // Ephemeral port: the default Host/Origin allowlists were built for port 0.
+        let actual = SocketAddr::new(bind.ip(), addr.port());
+        let mut cfg = (*state.config).clone();
+        for h in DashboardConfig::default_hosts(actual) {
+            if !cfg.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                cfg.allowed_hosts.push(h);
+            }
+        }
+        for o in DashboardConfig::default_origins(actual) {
+            if !cfg
+                .allowed_origins
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&o))
+            {
+                cfg.allowed_origins.push(o);
+            }
+        }
+        state.config = Arc::new(cfg);
+    }
     let app = build_router(state);
     let handle = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -1500,6 +1521,206 @@ mod tests {
             ..UiArgs::default()
         };
         assert_eq!(execute_ui(&args), ExitCode::from(3));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_binds_are_canonicalized_before_loopback_check() {
+        let cfg_for = |bind: &str, token: Option<&str>| DashboardConfig {
+            bind: bind.parse().unwrap(),
+            runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
+            bearer_token: token.map(str::to_string),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            policy: OperatorPolicy::default(),
+        };
+        assert!(
+            cfg_for("[::ffff:127.0.0.1]:9090", None)
+                .validate_bind_and_auth()
+                .is_ok()
+        );
+        assert!(cfg_for("[::1]:9090", None).validate_bind_and_auth().is_ok());
+        assert!(
+            cfg_for("127.0.0.1:9090", None)
+                .validate_bind_and_auth()
+                .is_ok()
+        );
+        assert!(
+            cfg_for("[::ffff:10.0.0.1]:9090", None)
+                .validate_bind_and_auth()
+                .is_err()
+        );
+        assert!(
+            cfg_for("[::ffff:10.0.0.1]:9090", Some("  "))
+                .validate_bind_and_auth()
+                .is_err()
+        );
+        assert!(
+            cfg_for("[::ffff:10.0.0.1]:9090", Some("tok-dummy"))
+                .validate_bind_and_auth()
+                .is_ok()
+        );
+        assert!(cfg_for("[::]:9090", None).validate_bind_and_auth().is_err());
+        assert!(
+            cfg_for("0.0.0.0:9090", None)
+                .validate_bind_and_auth()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ui_mode_flags_are_gated() {
+        let tui_only = UiArgs {
+            tui: true,
+            ..UiArgs::default()
+        };
+        assert_eq!(execute_ui(&tui_only), ExitCode::from(3));
+        let attach_plain = UiArgs {
+            attach: Some("http://127.0.0.1:1".to_string()),
+            ..UiArgs::default()
+        };
+        // Without `cluster` the flag is unsupported; with it, plaintext is refused. Both exit 3.
+        assert_eq!(execute_ui(&attach_plain), ExitCode::from(3));
+        let attach_no_creds = UiArgs {
+            attach: Some("https://127.0.0.1:1".to_string()),
+            ..UiArgs::default()
+        };
+        assert_eq!(execute_ui(&attach_no_creds), ExitCode::from(3));
+    }
+
+    #[tokio::test]
+    async fn sse_cookie_from_session_authenticates_only_the_event_stream() {
+        let bind: SocketAddr = "0.0.0.0:9090".parse().unwrap();
+        let cfg = DashboardConfig {
+            bind,
+            runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
+            bearer_token: Some("tok-dummy-ui".to_string()),
+            allowed_hosts: DashboardConfig::default_hosts(bind),
+            allowed_origins: DashboardConfig::default_origins(bind),
+            policy: OperatorPolicy::default(),
+        };
+        let app = build_router(DashboardState::try_new(cfg).unwrap());
+        let get = |uri: &str, auth: Option<&str>, cookie: Option<&str>| {
+            let mut b = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:9090");
+            if let Some(a) = auth {
+                b = b.header(header::AUTHORIZATION, a);
+            }
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+
+        // Static shell is public (token travels in the URL fragment); APIs are not.
+        let index = app.clone().oneshot(get("/", None, None)).await.unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        let events = app
+            .clone()
+            .oneshot(get("/api/events", None, None))
+            .await
+            .unwrap();
+        assert_eq!(events.status(), StatusCode::UNAUTHORIZED);
+        let bad_cookie = app
+            .clone()
+            .oneshot(get("/api/events", None, Some("loadbench_sse=forged")))
+            .await
+            .unwrap();
+        assert_eq!(bad_cookie.status(), StatusCode::UNAUTHORIZED);
+
+        let session = app
+            .clone()
+            .oneshot(get("/api/session", Some("Bearer tok-dummy-ui"), None))
+            .await
+            .unwrap();
+        assert_eq!(session.status(), StatusCode::OK);
+        let set_cookie = session
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Path=/api/events"));
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(session.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["mode"], "local");
+        assert_eq!(body["controls"]["pause"], true);
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let sse_ok = app
+            .clone()
+            .oneshot(get(
+                "/api/events",
+                None,
+                Some(&format!("a=b; {cookie_pair}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sse_ok.status(), StatusCode::OK);
+        // The cookie never substitutes for the bearer token on other routes.
+        let runs_cookie = app
+            .oneshot(get("/api/runs", None, Some(&cookie_pair)))
+            .await
+            .unwrap();
+        assert_eq!(runs_cookie.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn local_pause_resume_require_csrf_and_an_active_run() {
+        let state = loopback_state(PathBuf::from("/tmp/nonexistent-runs-dir"), None);
+        let csrf = (*state.csrf_token).clone();
+        let live = state.clone();
+        let app = build_router(state);
+        let post = |uri: &str, csrf: Option<&str>| {
+            let mut b = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:9090")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(c) = csrf {
+                b = b.header("x-csrf-token", c);
+            }
+            b.body(Body::from("{}")).unwrap()
+        };
+        let no_csrf = app.clone().oneshot(post("/api/pause", None)).await.unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let idle = app
+            .clone()
+            .oneshot(post("/api/pause", Some(&csrf)))
+            .await
+            .unwrap();
+        assert_eq!(idle.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(idle.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "no_active_run");
+
+        live.publish_metrics(LiveMetricsEvent {
+            status: "running".to_string(),
+            ..LiveMetricsEvent::default()
+        })
+        .await;
+        let paused = app
+            .clone()
+            .oneshot(post("/api/pause", Some(&csrf)))
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(paused.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["action"], "PAUSE");
+        assert!(body["delivered_workers"].is_null());
+        assert_eq!(live.live_metrics.read().await.status, "paused");
+        assert!(live.live_metrics.read().await.paused);
+
+        let resumed = app.oneshot(post("/api/resume", Some(&csrf))).await.unwrap();
+        assert_eq!(resumed.status(), StatusCode::OK);
+        assert_eq!(live.live_metrics.read().await.status, "running");
+        assert!(!live.live_metrics.read().await.paused);
     }
 
     #[test]

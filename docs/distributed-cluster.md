@@ -197,7 +197,7 @@ kubectl get loadtests -w
 
 ### Security Posture
 
-- **Namespaced least-privilege RBAC** ([`rbac.yaml`](../deploy/operator/rbac.yaml)): a `Role`, never a `ClusterRole`; no wildcards; no CRD access; ConfigMaps read-only.
+- **Namespaced least-privilege RBAC** ([`rbac.yaml`](../deploy/operator/rbac.yaml)): a `Role`, never a `ClusterRole`; no wildcards; no CRD access; ConfigMaps read plus `create` only (for the immutable per-run `<name>-policy` ConfigMap that carries a narrowed `policyConfigMapRef` policy; it is owned by the `LoadTest` and garbage-collected with it).
 - **Immutable operator policy:** `--operator-policy-configmap` (an `immutable: true` ConfigMap, key `policy.yaml`, see [`policy-configmap.yaml`](../deploy/operator/policy-configmap.yaml)) is the ceiling for every `LoadTest`; `policyConfigMapRef` can only narrow it (min / AND). `workers * 1 rps` must fit `max_rps` and `workers <= max_in_flight`.
 - **Pod Security Standards `restricted`:** non-root UID `65532`, read-only root FS, all capabilities dropped, `seccompProfile: RuntimeDefault`, no ServiceAccount token mounted in coordinator/worker pods. The operator image is distroless static.
 - **`NetworkPolicy`** ([`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml)): default-deny, coordinator ingress on `50051`, DNS + `80`/`443` egress (cloud metadata `169.254.169.254/32` excluded), operator-to-API-server egress.

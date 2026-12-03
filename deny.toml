@@ -49,7 +49,7 @@ deny = [
     { name = "memmap2" },
     # TODO(kube upgrade): drop the wrapper once loadbench-operator moves to
     # kube >= 5.x, which replaced serde_yaml with serde-saphyr. kube-client 0.98
-    # uses serde_yaml only to parse kubeconfig files; loadbench code must still
+    # uses serde_yaml in its kubeconfig and auth code; loadbench code must still
     # never depend on it directly.
     { name = "serde_yaml", wrappers = ["kube-client"] },
     { name = "curl-sys" },

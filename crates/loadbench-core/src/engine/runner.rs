@@ -2134,8 +2134,8 @@ impl ScenarioRunner {
     }
 
     /// Override the arrival rate. Clamped to `EffectivePolicy.max_rps`.
-    /// NaN / infinite / `<= 0` values are rejected (`rejected = true`, no change).
-    /// `None` clears the override.
+    /// NaN / infinite / below [`MIN_RATE_OVERRIDE_RPS`](super::pacer::MIN_RATE_OVERRIDE_RPS)
+    /// values are rejected (`rejected = true`, no change). `None` clears the override.
     pub fn set_rate_override(&self, rps: Option<f64>) -> RateOverrideOutcome {
         let Some(requested) = rps else {
             self.runtime
@@ -2143,7 +2143,7 @@ impl ScenarioRunner {
                 .send_modify(|c| c.rate_override = None);
             return RateOverrideOutcome::default();
         };
-        if !requested.is_finite() || requested <= 0.0 {
+        if !requested.is_finite() || requested < super::pacer::MIN_RATE_OVERRIDE_RPS {
             return RateOverrideOutcome {
                 requested_rps: Some(requested),
                 applied_rps: None,

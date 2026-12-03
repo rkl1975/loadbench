@@ -3,9 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "llm")]
 use loadbench_cluster::data_sync::{SecretEntry, SecretSet};
 use loadbench_cluster::grpc::WorkerRuntimeState;
-use loadbench_cluster::worker_reset::{WorkerResetReport, WorkerRunState};
+use loadbench_cluster::worker_reset::WorkerResetReport;
+#[cfg(feature = "llm")]
+use loadbench_cluster::worker_reset::WorkerRunState;
 use loadbench_core::config::{Spec, validate_str};
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::safety::{CostLedger, OperatorCliOverrides, OperatorPolicy};
@@ -26,6 +29,19 @@ scenarios:
       - get: "/"
 "#;
 
+/// Attach `ledger` when the `llm` feature (which owns `with_cost_ledger`) is enabled.
+fn runner_options(ledger: Arc<CostLedger>) -> RunnerOptions {
+    #[cfg(feature = "llm")]
+    {
+        RunnerOptions::default().with_cost_ledger(ledger)
+    }
+    #[cfg(not(feature = "llm"))]
+    {
+        drop(ledger);
+        RunnerOptions::default()
+    }
+}
+
 async fn runner_with_ledger(state: &WorkerRuntimeState, ledger: Arc<CostLedger>) {
     let doc = validate_str(SPEC).unwrap();
     let spec: Spec = serde_json::from_value(doc.value).unwrap();
@@ -43,13 +59,15 @@ async fn runner_with_ledger(state: &WorkerRuntimeState, ledger: Arc<CostLedger>)
         TransportConfig::default(),
         dns,
         16,
-        RunnerOptions::default().with_cost_ledger(ledger),
+        runner_options(ledger),
     )
     .await
     .unwrap();
     *state.active_runner.lock().unwrap() = Some(Arc::new(runner));
 }
 
+// The ledger is only wired into the runner with the `llm` feature.
+#[cfg(feature = "llm")]
 #[tokio::test]
 async fn reset_after_exhausted_cost_cap_yields_fresh_state() {
     let state: Arc<WorkerRunState> = Arc::new(WorkerRuntimeState::new("w1"));

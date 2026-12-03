@@ -237,3 +237,89 @@ async fn release_by_non_owner_is_a_noop() {
     release_pool(&ctx, "ns1", "c1", "lt-other").await.unwrap();
     server.await.unwrap();
 }
+
+type Labels = std::collections::BTreeMap<String, String>;
+
+/// Every `matchLabels:` block in `deploy/k8s/networkpolicy.yaml`, in file order.
+fn network_policy_selectors() -> Vec<Labels> {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/k8s/networkpolicy.yaml"
+    ))
+    .unwrap();
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() != "matchLabels:" {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let mut block = Labels::new();
+        while let Some(next) = lines.peek() {
+            let ni = next.len() - next.trim_start().len();
+            if next.trim().is_empty() || ni <= indent || next.trim_start().starts_with('-') {
+                break;
+            }
+            let (k, v) = next.trim().split_once(':').unwrap();
+            block.insert(k.trim().to_string(), v.trim().to_string());
+            lines.next();
+        }
+        out.push(block);
+    }
+    out
+}
+
+fn selects(selector: &Labels, labels: &Labels) -> bool {
+    selector.iter().all(|(k, v)| labels.get(k) == Some(v))
+}
+
+#[tokio::test]
+async fn pool_pods_are_selected_by_network_policy() {
+    let (ctx, _h, _tx) = ctx();
+    let ltc: LoadTestCluster = serde_json::from_value(ltc_json(None, "1")).unwrap();
+    let dep = build_worker_deployment(&ltc, &ctx).unwrap();
+    let spec = dep.spec.unwrap();
+    let pod_labels = spec.template.metadata.unwrap().labels.unwrap();
+    // The selector is immutable: it keeps its original two labels, a subset of the template's.
+    let sel = spec.selector.match_labels.unwrap();
+    assert_eq!(sel.len(), 2, "selector must not change: {sel:?}");
+    assert!(selects(&sel, &pod_labels));
+
+    let selectors = network_policy_selectors();
+    // Default-deny (first policy) selects pool pods.
+    assert_eq!(selectors[0].len(), 1, "{:?}", selectors[0]);
+    assert!(selects(&selectors[0], &pod_labels), "{pod_labels:?}");
+    // The coordinator ingress rule's worker peer selects pool pods.
+    let worker_peer = selectors
+        .iter()
+        .find(|s| s.get("app.kubernetes.io/component").map(String::as_str) == Some("worker"))
+        .expect("worker peer selector in networkpolicy.yaml");
+    assert!(selects(worker_peer, &pod_labels), "{pod_labels:?}");
+    // Never mistaken for a coordinator or operator pod.
+    for s in &selectors {
+        if let Some(c) = s.get("app.kubernetes.io/component") {
+            assert_eq!(selects(s, &pod_labels), c == "worker", "{s:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pool_pods_mount_only_worker_tls_material() {
+    let (ctx, _h, _tx) = ctx();
+    let ltc: LoadTestCluster = serde_json::from_value(ltc_json(None, "1")).unwrap();
+    let dep = build_worker_deployment(&ltc, &ctx).unwrap();
+    let pod = dep.spec.unwrap().template.spec.unwrap();
+    let vols = pod.volumes.unwrap();
+    let secret_vols: Vec<_> = vols.iter().filter_map(|v| v.secret.as_ref()).collect();
+    assert_eq!(secret_vols.len(), 1);
+    let items = secret_vols[0]
+        .items
+        .as_ref()
+        .expect("pool Secret volume must project explicit items");
+    let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(keys, ["ca.crt", "worker.crt", "worker.key"]);
+    assert!(
+        keys.iter()
+            .all(|k| !k.starts_with("operator.") && !k.starts_with("coordinator."))
+    );
+}

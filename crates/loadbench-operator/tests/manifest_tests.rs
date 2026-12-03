@@ -128,12 +128,12 @@ fn crds_json_matches_generator() {
 #[test]
 fn crd_schema_has_bounds() {
     let v: serde_json::Value = serde_json::from_str(&crd_manifest_json()).unwrap();
-    let spec = &v["items"][0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]
-        ["spec"]["properties"]["workers"];
+    let spec = &v["items"][0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        ["properties"]["workers"];
     assert_eq!(spec["minimum"], 1.0);
     assert_eq!(spec["maximum"], 1000.0);
-    let pool = &v["items"][1]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]
-        ["spec"]["properties"]["poolSize"];
+    let pool = &v["items"][1]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        ["properties"]["poolSize"];
     assert_eq!(pool["minimum"], 1.0);
     assert_eq!(pool["maximum"], 1000.0);
 }

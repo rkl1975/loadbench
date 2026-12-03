@@ -520,3 +520,93 @@ scenarios:
     assert_eq!(back.recent_errors, snap.recent_errors);
     assert_eq!(back.breaker_margins, snap.breaker_margins);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_loop_resume_under_rate_override_has_no_burst() {
+    let hits = Arc::new(Hits::default());
+    let addr = start_mock_server(Arc::clone(&hits)).await;
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+timeouts:
+  graceful_stop: "200ms"
+phases:
+  - name: "vus"
+    executor: "constant-vus"
+    vus: 10
+    duration: "4s"
+scenarios:
+  - name: "s"
+    steps:
+      - name: "ok"
+        get: "/ok"
+"#
+    );
+    let runner = Arc::new(build_runner(&yaml, 8, None).await);
+    let run_handle = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.run(false).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!runner.set_rate_override(Some(1.0)).rejected);
+    // Let the 10 VUs reserve start slots ~1 s apart.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(runner.pause());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let before = hits_now(&hits);
+    assert!(runner.resume());
+    let burst = count_over(&hits, Duration::from_millis(100)).await;
+    assert!(
+        burst <= 2,
+        "at 1 rps at most ~1 VU may start right after resume (saw {burst}, before={before})"
+    );
+    runner.shutdown_signal().trigger_graceful_stop();
+    tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("run completes")
+        .expect("join")
+        .expect("run ok");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiny_rate_overrides_are_rejected_and_minimum_runs_without_panic() {
+    let hits = Arc::new(Hits::default());
+    let addr = start_mock_server(Arc::clone(&hits)).await;
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{addr}"
+timeouts:
+  graceful_stop: "200ms"
+phases:
+  - name: "vus"
+    executor: "constant-vus"
+    vus: 2
+    duration: "800ms"
+scenarios:
+  - name: "s"
+    steps:
+      - name: "ok"
+        get: "/ok"
+"#
+    );
+    let runner = Arc::new(build_runner(&yaml, 8, None).await);
+    for tiny in [1e-30, f64::MIN_POSITIVE, 1e-300, 0.000_5] {
+        let out = runner.set_rate_override(Some(tiny));
+        assert!(out.rejected, "{tiny} must be rejected");
+        assert_eq!(runner.pacer_control().rate_override, None);
+    }
+    let min = loadbench_core::engine::pacer::MIN_RATE_OVERRIDE_RPS;
+    let out = runner.set_rate_override(Some(min));
+    assert!(!out.rejected);
+    assert_eq!(out.applied_rps, Some(min));
+    // A run at the minimum override must not panic in slot arithmetic.
+    let summary = tokio::time::timeout(Duration::from_secs(10), runner.run(false))
+        .await
+        .expect("run completes")
+        .expect("run ok");
+    assert!(summary.completed_iterations <= 2);
+}

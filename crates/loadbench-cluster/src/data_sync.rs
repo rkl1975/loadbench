@@ -1419,9 +1419,20 @@ impl UniqueBatchLeaser {
         Some(lease)
     }
 
-    /// Acknowledge progress or completion for `lease_id` and renew its lease TTL.
+    /// Worker holding active lease `lease_id`, if any.
+    #[must_use]
+    pub fn lease_owner(&self, lease_id: u64) -> Option<&str> {
+        self.active_leases
+            .get(&lease_id)
+            .map(|l| l.worker_id.as_str())
+    }
+
+    /// Acknowledge progress or completion for `lease_id` held by `worker_id` and renew its
+    /// lease TTL. Returns `false` (and changes nothing) for an unknown lease or one leased to a
+    /// different worker, so one worker can never complete or extend another worker's batch.
     pub fn ack_progress(
         &mut self,
+        worker_id: &str,
         lease_id: u64,
         consumed_rows: u64,
         completed: bool,
@@ -1430,6 +1441,9 @@ impl UniqueBatchLeaser {
         let Some(lease) = self.active_leases.get_mut(&lease_id) else {
             return false;
         };
+        if lease.worker_id != worker_id {
+            return false;
+        }
         lease.started = true;
         let new_pos = lease
             .start_row
@@ -1751,7 +1765,7 @@ mod tests {
         assert_eq!((b2.start_row, b2.end_row), (5, 10));
 
         // Worker 1 starts batch 1 and consumes 3 rows [0, 3), then crashes before finishing.
-        assert!(leaser.ack_progress(b1.lease_id, 3, false, now));
+        assert!(leaser.ack_progress("w1", b1.lease_id, 3, false, now));
 
         // Lease expires at now + 5s.
         let later = now + Duration::from_secs(6);
@@ -1776,6 +1790,7 @@ mod tests {
                 w2_rows.push(r);
             }
             assert!(leaser.ack_progress(
+                "w2",
                 lease.lease_id,
                 lease.end_row - lease.start_row,
                 true,
@@ -1787,6 +1802,23 @@ mod tests {
             vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert!(leaser.is_exhausted());
+    }
+
+    #[test]
+    fn unique_leaser_rejects_ack_from_non_owner() {
+        let now = Instant::now();
+        let mut leaser = UniqueBatchLeaser::new("users", 10, 5, Duration::from_secs(5));
+        let b = leaser.lease_batch("w1", None, now).unwrap();
+        assert_eq!(leaser.lease_owner(b.lease_id), Some("w1"));
+        // w2 can neither complete nor extend w1's batch.
+        assert!(!leaser.ack_progress("w2", b.lease_id, 5, true, now));
+        assert_eq!(leaser.active_lease_count(), 1);
+        let report = leaser.expire_stale_leases(now + Duration::from_secs(6));
+        assert_eq!(report.expired_lease_ids, vec![b.lease_id]);
+        // The owner's ack works.
+        let b2 = leaser.lease_batch("w1", None, now).unwrap();
+        assert!(leaser.ack_progress("w1", b2.lease_id, 5, true, now));
+        assert_eq!(leaser.lease_owner(b2.lease_id), None);
     }
 
     #[test]

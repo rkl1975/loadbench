@@ -172,6 +172,54 @@ fn write_rejects_unsafe_reserved_and_duplicate_names() {
     }
 }
 
+#[test]
+fn write_rejects_reserved_and_duplicate_names_case_insensitively() {
+    // On case-insensitive filesystems (APFS default) these alias existing key files.
+    for (workers, operators) in [
+        (vec!["Coordinator"], vec![]),
+        (vec!["COORDINATOR"], vec![]),
+        (vec![], vec!["CA"]),
+        (vec!["Ca"], vec![]),
+        (vec!["dup"], vec!["DUP"]),
+        (vec!["Worker-1", "worker-1"], vec![]),
+    ] {
+        let dir = temp_dir("casename");
+        let w: Vec<String> = workers.iter().map(|s| s.to_string()).collect();
+        let o: Vec<String> = operators.iter().map(|s| s.to_string()).collect();
+        let res = write_cluster_certs_with_operators(&dir, &[], &w, &o);
+        assert!(res.is_err(), "{workers:?} / {operators:?} must be rejected");
+        assert!(!dir.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn written_private_keys_are_0600_and_existing_keys_are_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("keymode");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A pre-existing world-readable key file must not keep its wide mode.
+    let stale = dir.join("w1.key");
+    std::fs::write(&stale, "old").unwrap();
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let written = write_cluster_certs_with_operators(
+        &dir,
+        &["localhost".to_string()],
+        &["w1".to_string()],
+        &["op1".to_string()],
+    )
+    .unwrap();
+    let mode = |p: &PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let mut keys = vec![written.ca_key.clone(), written.coordinator_key.clone()];
+    keys.extend(written.worker_certs.iter().map(|(_, _, k)| k.clone()));
+    keys.extend(written.operator_certs.iter().map(|(_, _, k)| k.clone()));
+    for k in &keys {
+        assert_eq!(mode(k), 0o600, "{}", k.display());
+    }
+    assert_ne!(std::fs::read_to_string(&stale).unwrap(), "old");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- authz matrix
 
 #[test]

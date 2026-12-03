@@ -138,3 +138,158 @@ async fn reset_on_idle_state_is_a_noop_report() {
     // Idempotent.
     assert_eq!(state.reset().await, WorkerResetReport::default());
 }
+
+#[tokio::test]
+async fn stale_run_generation_cannot_touch_next_run_state() {
+    let state = Arc::new(WorkerRuntimeState::new("w-gen"));
+    // Build a runner, then detach it from the state to drive installs by hand.
+    runner_with_ledger(&state, Arc::new(CostLedger::new(None))).await;
+    let runner = state.active_runner.lock().unwrap().take().unwrap();
+
+    // Run 1 starts, then the session is reset (warm-pool reuse) while its task straggles.
+    let g1 = state.begin_run_generation();
+    assert!(state.install_runner(g1, Some(Arc::clone(&runner))));
+    state.reset().await;
+    assert!(!state.is_current_run(g1));
+
+    // Run 2 starts on the same state.
+    let g2 = state.begin_run_generation();
+    assert!(state.install_runner(g2, Some(Arc::clone(&runner))));
+
+    // The stale run-1 task finishing late must not clear run 2's runner or mark it complete,
+    // nor record its error.
+    assert!(!state.complete_run(g1));
+    assert!(!state.install_runner(g1, None));
+    state.record_run_error(g1, "stale".to_string());
+    assert!(state.active_runner.lock().unwrap().is_some());
+    assert!(!state.run_completed.load(Ordering::SeqCst));
+    assert!(state.run_error.lock().unwrap().is_none());
+
+    // The current run's own completion works.
+    assert!(state.complete_run(g2));
+    assert!(state.active_runner.lock().unwrap().is_none());
+    assert!(state.run_completed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn pending_pause_and_resume_are_serialized_with_runner_install() {
+    let state = Arc::new(WorkerRuntimeState::new("w-pause"));
+    runner_with_ledger(&state, Arc::new(CostLedger::new(None))).await;
+    let runner = state.active_runner.lock().unwrap().take().unwrap();
+    let g = state.begin_run_generation();
+
+    // Pause before the runner exists is applied at install.
+    state.set_paused(true);
+    assert!(state.install_runner(g, Some(Arc::clone(&runner))));
+    assert!(runner.is_paused());
+    // Resume after install reaches the runner and clears the request.
+    state.set_paused(false);
+    assert!(!runner.is_paused());
+    assert!(!state.pause_requested.load(Ordering::SeqCst));
+
+    // Resume racing ahead of install: a cleared request means the new runner is not paused.
+    let g2 = state.begin_run_generation();
+    state.set_paused(true);
+    state.set_paused(false);
+    assert!(state.install_runner(g2, Some(Arc::clone(&runner))));
+    assert!(!runner.is_paused());
+
+    // Concurrent pause/resume storms always end consistent with the last request.
+    for _ in 0..50 {
+        let g = state.begin_run_generation();
+        let s1 = Arc::clone(&state);
+        let t = std::thread::spawn(move || {
+            s1.set_paused(true);
+            s1.set_paused(false);
+        });
+        state.install_runner(g, Some(Arc::clone(&runner)));
+        t.join().unwrap();
+        assert!(!state.pause_requested.load(Ordering::SeqCst));
+        assert!(!runner.is_paused(), "resume lost to a late pending-pause");
+    }
+}
+
+#[test]
+fn warm_loop_error_classification() {
+    use loadbench_cluster::ClusterError;
+    use loadbench_cluster::worker_reset::is_recoverable_session_error;
+    use std::time::Duration;
+    for e in [
+        ClusterError::LeaseExpired(Duration::from_secs(15)),
+        ClusterError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+        ClusterError::RegistrationRejected("run already started".to_string()),
+        ClusterError::from(tonic::Status::unavailable("down")),
+        ClusterError::from(tonic::Status::already_exists("live session")),
+        ClusterError::from(tonic::Status::deadline_exceeded("slow")),
+    ] {
+        assert!(is_recoverable_session_error(&e), "{e}");
+    }
+    for e in [
+        ClusterError::from(tonic::Status::unauthenticated("bad token")),
+        ClusterError::from(tonic::Status::permission_denied("bad ou")),
+        ClusterError::InvalidToken("bad".to_string()),
+        ClusterError::CaPinMismatch {
+            expected: "a".to_string(),
+            actual: "b".to_string(),
+        },
+        ClusterError::PolicyViolation("http://x".to_string()),
+    ] {
+        assert!(!is_recoverable_session_error(&e), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn warm_loop_survives_connect_errors_until_shutdown() {
+    use loadbench_cluster::EndpointSecurityConfig;
+    use loadbench_cluster::grpc::{ConnectRetryConfig, WorkerSessionOptions};
+    use loadbench_cluster::worker_reset::run_warm_worker_loop;
+    use std::time::Duration;
+
+    // A port with nothing listening: every session fails to connect.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let retry = ConnectRetryConfig {
+        max_attempts: 1,
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(5),
+        max_elapsed: Duration::from_millis(200),
+        connect_timeout: Duration::from_millis(200),
+    };
+    let state = Arc::new(WorkerRuntimeState::new("w-warm"));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn(async move {
+        run_warm_worker_loop(
+            &sec,
+            "w-warm".to_string(),
+            loadbench_cluster::WorkerPolicyCeiling::default(),
+            state,
+            rx,
+            retry,
+            WorkerSessionOptions::default(),
+            Some(3),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !loop_task.is_finished(),
+        "a connect error must not end the warm loop"
+    );
+    tx.send(true).unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(10), loop_task)
+        .await
+        .expect("loop exits promptly on shutdown")
+        .unwrap();
+    assert_eq!(res.unwrap(), 0);
+}

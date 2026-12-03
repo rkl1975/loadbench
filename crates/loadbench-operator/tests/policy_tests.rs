@@ -19,7 +19,10 @@ fn configmap_json(data: &serde_json::Value) -> serde_json::Value {
 async fn run(
     reply: serde_json::Value,
     status: u16,
-) -> (Result<loadbench_core::safety::OperatorPolicy, OperatorError>, String) {
+) -> (
+    Result<loadbench_core::safety::OperatorPolicy, OperatorError>,
+    String,
+) {
     let (svc, mut handle) = mock::pair::<Request<Body>, Response<Body>>();
     let client = Client::new(svc, "default");
     let server = tokio::spawn(async move {

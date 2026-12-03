@@ -483,9 +483,16 @@ pub struct PacerControl {
     pub rate_override: Option<f64>,
 }
 
-/// Returns the override only when it is a finite, strictly positive rate.
+/// Smallest accepted arrival-rate override (requests per second). Lower values are rejected by
+/// `ScenarioRunner::set_rate_override`; the pacer additionally clamps up to it so inter-arrival
+/// gaps always fit in a [`Duration`].
+pub const MIN_RATE_OVERRIDE_RPS: f64 = 0.001;
+
+/// Returns the override only when it is a finite, strictly positive rate, clamped up to
+/// [`MIN_RATE_OVERRIDE_RPS`].
 fn sanitize_rate_override(rate: Option<f64>) -> Option<f64> {
     rate.filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| r.max(MIN_RATE_OVERRIDE_RPS))
 }
 
 /// One piece of the piecewise arrival-count function `C(s)` over schedule time `s`.
@@ -534,6 +541,9 @@ struct PhaseClock {
 enum OpenPlan {
     Paused,
     Due(Instant),
+    /// Arrival `k` falls past the phase end at the current rate, but the phase is still
+    /// running under a live rate override: wait for a control change or the phase end.
+    Idle(Instant),
     Done,
 }
 
@@ -632,7 +642,8 @@ impl PhaseClock {
     }
 
     fn real_of(&self, st: &ClockState, s: f64) -> Instant {
-        self.phase_start + Duration::from_secs_f64(s.max(0.0)) + st.paused_total
+        let offset = Duration::try_from_secs_f64(s.max(0.0)).unwrap_or(self.duration);
+        self.phase_start + offset.min(self.duration) + st.paused_total
     }
 
     /// Real-time phase end, or `None` while paused (the end keeps moving).
@@ -671,12 +682,15 @@ impl PhaseClock {
             match (control.paused, st.paused_since) {
                 (true, None) => {
                     st.paused_since = Some(now);
+                    // Closed-loop start slots reserved before the pause are void.
+                    st.next_slot = None;
                     changed = true;
                 }
                 (false, Some(since)) => {
                     let paused_for = now.saturating_duration_since(since);
                     st.paused_total = st.paused_total.saturating_add(paused_for);
                     st.paused_since = None;
+                    st.next_slot = None;
                     changed = true;
                 }
                 _ => {}
@@ -694,6 +708,12 @@ impl PhaseClock {
         }
         match self.arrival_sched_secs(&st, k) {
             Some(s) => OpenPlan::Due(self.real_of(&st, s)),
+            // Under a live override a low rate can push arrival `k` past the phase end; the
+            // operator may still raise the rate, so keep the shard alive until the phase ends.
+            None if st.rate_override.is_some() => match self.end_instant(&st) {
+                Some(end) if Instant::now() < end => OpenPlan::Idle(end),
+                _ => OpenPlan::Done,
+            },
             None => OpenPlan::Done,
         }
     }
@@ -713,9 +733,13 @@ impl PhaseClock {
             return ClosedGate::Go;
         };
         let slot = st.next_slot.map_or(now, |n| n.max(now));
-        st.next_slot = Some(slot + Duration::from_secs_f64(1.0 / rate));
+        // `rate >= MIN_RATE_OVERRIDE_RPS` keeps the gap finite; stay panic-free regardless.
+        let gap = Duration::try_from_secs_f64(1.0 / rate).unwrap_or(self.duration);
+        st.next_slot = Some(slot + gap);
         if slot > now {
-            ClosedGate::Wait(slot)
+            // Never sleep past the phase end: a slow override must not stretch the phase.
+            let end = self.end_instant(&st).unwrap_or(slot);
+            ClosedGate::Wait(slot.min(end))
         } else {
             ClosedGate::Go
         }
@@ -937,6 +961,18 @@ where
                 version_rx.borrow_and_update();
                 let t_k = match clock.plan_open(k) {
                     OpenPlan::Done => break,
+                    OpenPlan::Idle(end) => {
+                        just_slept = true;
+                        let deadline = tokio::time::Instant::from_std(end);
+                        tokio::select! {
+                            biased;
+                            () = wait_for_cancel(&mut force_cancel_rx) => break,
+                            () = wait_for_cancel(&mut dispatch_cancel_rx) => break,
+                            _ = version_rx.changed() => {}
+                            () = tokio::time::sleep_until(deadline) => {}
+                        }
+                        continue;
+                    }
                     OpenPlan::Paused => {
                         just_slept = true;
                         tokio::select! {
@@ -1294,13 +1330,20 @@ async fn run_vu_loop<F, Fut>(
     let (_stop_keepalive, default_stop) = watch::channel(false);
     let mut vu_stop = vu_stop.unwrap_or(default_stop);
     let mut version_rx = clock.version.subscribe();
+    let mut seen_version = *version_rx.borrow_and_update();
     let mut reserved = false;
 
     'outer: loop {
         if *dispatch_cancel.borrow() || *force_cancel.borrow() || *vu_stop.borrow() {
             break;
         }
-        version_rx.borrow_and_update();
+        // Any control change (pause / resume / rate) voids a reserved start slot: the slot
+        // must be re-taken against the new state, or every waiting VU would start at once.
+        let version = *version_rx.borrow_and_update();
+        if version != seen_version {
+            seen_version = version;
+            reserved = false;
+        }
         match clock.gate_closed(Instant::now(), reserved) {
             ClosedGate::Done => break,
             ClosedGate::Paused => {
@@ -2055,5 +2098,87 @@ mod tests {
             "dispatched {}",
             summary.dispatched_iterations
         );
+    }
+
+    #[test]
+    fn phase_clock_tiny_override_never_panics_and_keeps_open_loop_alive() {
+        let start = Instant::now();
+        let sched = ArrivalSchedule::Constant {
+            rate: 10.0,
+            duration: Duration::from_secs(10),
+        };
+        for tiny in [1e-30, 1e-300, f64::MIN_POSITIVE, 1e-9] {
+            let clock = PhaseClock::new(
+                start,
+                sched.duration(),
+                Some(sched),
+                PacerControl::default(),
+            );
+            clock.apply(
+                PacerControl {
+                    paused: false,
+                    rate_override: Some(tiny),
+                },
+                start,
+            );
+            // Clamped up to the minimum rate.
+            assert_eq!(clock.lock().rate_override, Some(MIN_RATE_OVERRIDE_RPS));
+            // Closed-loop slot arithmetic stays finite (previously panicked).
+            assert!(matches!(clock.gate_closed(start, false), ClosedGate::Go));
+            assert!(matches!(
+                clock.gate_closed(start, false),
+                ClosedGate::Wait(_)
+            ));
+            // Arrival 1 lies past the phase end at this rate: the shard idles (it can still
+            // be re-timed by a later rate change) instead of finishing for good.
+            assert!(matches!(clock.plan_open(1), OpenPlan::Idle(_)), "{tiny}");
+            clock.apply(
+                PacerControl {
+                    paused: false,
+                    rate_override: Some(100.0),
+                },
+                start + Duration::from_secs(1),
+            );
+            assert!(matches!(clock.plan_open(1), OpenPlan::Due(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn open_loop_resumes_after_tiny_override_is_raised_and_lasts_full_phase() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (_dispatch_tx, dispatch_rx) = watch::channel(false);
+        let (_force_tx, force_rx) = watch::channel(false);
+        let (control_tx, control_rx) = watch::channel(PacerControl::default());
+        let started = Instant::now();
+        let phase = tokio::spawn(run_phase_controlled(
+            PhaseSchedule::ConstantArrivalRate {
+                rate: 50.0,
+                duration: Duration::from_millis(1_200),
+                max_in_flight: 16,
+            },
+            PacerConfig::default(),
+            dispatch_rx,
+            force_rx,
+            control_rx,
+            recording_handler(Arc::clone(&log)),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        control_tx.send_modify(|c| c.rate_override = Some(0.01));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before_raise = log.lock().unwrap().len();
+        control_tx.send_modify(|c| c.rate_override = Some(100.0));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after_raise = log.lock().unwrap().len();
+        assert!(
+            after_raise - before_raise >= 15,
+            "dispatch must resume after raising the override ({before_raise} -> {after_raise})"
+        );
+        let summary = phase.await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(1_150),
+            "phase must last its full duration, ended after {:?}",
+            started.elapsed()
+        );
+        assert!(summary.dispatched_iterations > 0);
     }
 }

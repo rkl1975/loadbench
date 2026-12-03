@@ -4,7 +4,20 @@
   "title": "loadbench Specification v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "kind", "target", "phases", "scenarios"],
+  "required": ["version", "kind", "target"],
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "replay" } }, "required": ["kind"] },
+      "then": {
+        "required": ["replay"],
+        "not": { "anyOf": [{ "required": ["phases"] }, { "required": ["scenarios"] }] }
+      },
+      "else": {
+        "required": ["phases", "scenarios"],
+        "not": { "required": ["replay"] }
+      }
+    }
+  ],
   "properties": {
     "version": {
       "type": "string",
@@ -12,7 +25,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed"]
+      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed", "replay"]
     },
     "target": {
       "$ref": "#/$defs/stringOrEnv"
@@ -123,6 +136,29 @@
             "auth_token": { "$ref": "#/$defs/stringOrEnv" }
           }
         }
+      }
+    },
+    "replay": {
+      "type": "object",
+      "description": "Recorded-trace replay settings; required when kind is 'replay', rejected otherwise.",
+      "additionalProperties": false,
+      "required": ["source"],
+      "properties": {
+        "source": { "$ref": "#/$defs/stringOrEnv" },
+        "format": {
+          "type": "string",
+          "enum": ["auto", "har", "ndjson", "otlp"]
+        },
+        "speed": {
+          "description": "Time-scale factor for recorded inter-arrival offsets, between 0.001 and 1000 (default 1.0).",
+          "oneOf": [
+            { "type": "number", "minimum": 0.001, "maximum": 1000 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "allow_mutations": { "$ref": "#/$defs/boolOrEnv" },
+        "preserve_auth": { "$ref": "#/$defs/boolOrEnv" },
+        "replay_recorded_hosts": { "$ref": "#/$defs/boolOrEnv" }
       }
     },
     "hooks": {

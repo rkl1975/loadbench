@@ -111,6 +111,13 @@ pub fn execute_schedule(args: &ScheduleArgs) -> ExitCode {
         eprintln!("error: failed to materialize typed spec");
         return ExitCode::from(3);
     };
+    if spec.kind == config::SpecKind::Replay {
+        eprintln!(
+            "error: kind 'replay' is local-only in this release; use `loadbench replay --spec {}` instead",
+            args.spec.display()
+        );
+        return ExitCode::from(3);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -195,6 +202,7 @@ async fn schedule_async(
         },
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -1126,6 +1134,7 @@ mod tests {
                 feeder_exhausted_error: false,
                 teardown: Default::default(),
                 errors: Vec::new(),
+                dispatch_lag_p99_ms: 0.0,
             },
             service_latency: loadbench_core::engine::LatencyStatsMs {
                 samples: 200,

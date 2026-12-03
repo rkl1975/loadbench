@@ -72,6 +72,14 @@ pub enum SandboxError {
     SetupTeardownDisabled,
     #[error("telemetry.metrics_server is disabled in MCP mode unless explicitly allowlisted")]
     MetricsServerDisabled,
+    #[error(
+        "replay preserve_auth: true is rejected in MCP mode: recorded credentials are always stripped"
+    )]
+    ReplayPreserveAuthRejected,
+    #[error(
+        "replay replay_recorded_hosts: true is rejected in MCP mode: recorded URLs are always rebased onto the target"
+    )]
+    ReplayRecordedHostsRejected,
     #[error("telemetry collector URL rejected by MCP SSRF policy: {0}")]
     TelemetrySsrf(String),
     #[error(transparent)]
@@ -262,14 +270,14 @@ impl WorkspaceJail {
         Ok(())
     }
 
-    /// Verify that `raw_path` is a readable regular file inside the workspace jail whose
-    /// byte length does not exceed `max_bytes`.
-    pub fn validate_readable_capped(
+    /// Open a regular file inside the workspace jail via `cap-std` after verifying its byte
+    /// length does not exceed `max_bytes` (single open, zero TOCTOU re-open).
+    pub fn open_file_capped(
         &self,
         raw_path: &str,
         allow_object_store: bool,
         max_bytes: usize,
-    ) -> Result<(), SandboxError> {
+    ) -> Result<CapFile, SandboxError> {
         let file = self.open_file(raw_path, allow_object_store)?;
         let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
             path: raw_path.to_string(),
@@ -287,6 +295,18 @@ impl WorkspaceJail {
                 max_bytes,
             });
         }
+        Ok(file)
+    }
+
+    /// Verify that `raw_path` is a readable regular file inside the workspace jail whose
+    /// byte length does not exceed `max_bytes`.
+    pub fn validate_readable_capped(
+        &self,
+        raw_path: &str,
+        allow_object_store: bool,
+        max_bytes: usize,
+    ) -> Result<(), SandboxError> {
+        let _ = self.open_file_capped(raw_path, allow_object_store, max_bytes)?;
         Ok(())
     }
 
@@ -735,6 +755,39 @@ impl McpSandbox {
         }
     }
 
+    /// Jail a replay log path: it must be a workspace-relative regular file (no absolute paths,
+    /// `..` escapes, remote URIs or symlink escapes) no larger than the replay reader's input
+    /// cap. Returns the single `cap-std`-opened handle to hand to the replay engine.
+    pub fn jail_replay_source(&self, raw_path: &str) -> Result<std::fs::File, SandboxError> {
+        let max = usize::try_from(loadbench_core::importers::replay::DEFAULT_MAX_INPUT_BYTES)
+            .unwrap_or(usize::MAX);
+        // Hand the engine the single cap-std handle itself: the trace is never re-opened by path,
+        // so a symlink swapped in after validation cannot redirect the read outside the jail.
+        Ok(self.jail.open_file_capped(raw_path, false, max)?.into_std())
+    }
+
+    /// Reject the replay switches MCP never allows (`preserve_auth`, `replay_recorded_hosts`).
+    pub fn reject_replay_unsafe_switches(
+        preserve_auth: bool,
+        replay_recorded_hosts: bool,
+    ) -> Result<(), SandboxError> {
+        if preserve_auth {
+            return Err(SandboxError::ReplayPreserveAuthRejected);
+        }
+        if replay_recorded_hosts {
+            return Err(SandboxError::ReplayRecordedHostsRejected);
+        }
+        Ok(())
+    }
+
+    /// Effective operator policy for tools that carry no spec `safety` block (`replay`).
+    #[must_use]
+    pub fn operator_effective_policy(&self) -> EffectivePolicy {
+        self.config
+            .operator_policy
+            .intersect(&config::SafetyConfig::default())
+    }
+
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
     pub async fn open_jailed_feeders(
         &self,
@@ -913,6 +966,22 @@ impl McpSandbox {
                 .is_some_and(|arr| !arr.is_empty());
             if has_setup || has_teardown {
                 return Err(SandboxError::SetupTeardownDisabled);
+            }
+        }
+
+        if let Some(replay) = doc.get("replay").and_then(serde_json::Value::as_object) {
+            let flag = |key: &str| {
+                replay
+                    .get(key)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
+            Self::reject_replay_unsafe_switches(
+                flag("preserve_auth"),
+                flag("replay_recorded_hosts"),
+            )?;
+            if let Some(source) = replay.get("source").and_then(serde_json::Value::as_str) {
+                self.jail_replay_source(source)?;
             }
         }
 

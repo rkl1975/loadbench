@@ -9,12 +9,15 @@ pub const CRATE_NAME: &str = "loadbench-report";
 /// Current supported `RunReport` JSON schema version.
 pub const SCHEMA_VERSION: &str = "1.0";
 
+pub mod capacity;
+pub mod compare;
 pub mod diff;
 pub mod html;
 pub mod json;
 pub mod junit;
 pub mod markdown;
 pub mod ndjson;
+pub mod stats;
 pub mod store;
 
 pub use diff::{
@@ -24,9 +27,10 @@ pub use diff::{
 };
 pub use html::{render_html_report, render_html_report_with_baseline, write_html_report};
 pub use json::{
-    EnvironmentFingerprint, ErrorSample, GeneratorHealth, LatencyStats, MetricSummary,
-    RepeatRunSample, RunReport, RunSummary, ThresholdOutcome, TimeSeriesBucket,
-    current_utc_timestamp, format_unix_secs_iso8601, format_utc_timestamp, generate_run_id,
+    CapacityBottleneck, CapacityProbe, CapacityReport, CapacityStopReason, EnvironmentFingerprint,
+    ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RepeatRunSample, RunReport,
+    RunSummary, ThresholdOutcome, TimeSeriesBucket, current_utc_timestamp,
+    format_unix_secs_iso8601, format_utc_timestamp, generate_run_id,
 };
 pub use junit::{diff_to_junit_xml, report_to_junit_xml};
 pub use markdown::{render_diff_summary, render_run_summary};

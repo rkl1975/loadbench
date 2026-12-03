@@ -1,0 +1,35 @@
+# Capacity discovery target (loadbench v0.7.0, ADR-0013).
+#
+#   loadbench find-limit examples/find-limit.yaml \
+#     --policy examples/operator-policy.yaml \
+#     --start-rate 20 --max-rate 2000 --step-duration 15s --max-probes 15 \
+#     --max-total-duration 10m --output capacity.json
+#
+# find-limit replaces `phases` with its own warmup + constant-arrival-rate probes; the
+# `thresholds` below define what "sustainable" means for each probe.
+version: "1"
+kind: "http"
+target: "https://staging.example.com"
+
+safety:
+  max_in_flight: 200
+
+phases:
+  - name: "placeholder"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "15s"
+    max_in_flight: 200
+
+scenarios:
+  - name: "read_path"
+    weight: 100
+    steps:
+      - name: "list_items"
+        get: "/api/v1/items"
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_duration{quantile:p99} < 300ms"
+  - "http_req_failed < 0.01"

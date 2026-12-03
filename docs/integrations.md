@@ -17,8 +17,9 @@ Enabled with `--features mcp` ([`crates/loadbench-mcp/`](../crates/loadbench-mcp
 - **Explicit Environment Allowlist (`--env-allow`):** Empty by default (`AWS_*`, `GCP_*`, `AZURE_*` ambient credentials are completely inaccessible to MCP specs unless explicitly allowlisted).
 - **Capability Restrictions:** `setup`/`teardown`, `rhai` scripting hooks (`RHAI_FORBIDDEN_KEYS` checked pre-env-interpolation), remote `object_store` URIs, and `telemetry.metrics_server` (`allow_metrics_server: false`) are disabled by default. Telemetry collector endpoints validate against `--policy` / operator CIDRs (`ssrf_policy_for_telemetry`).
 - **Untrusted Body Framing & Clamping:** Captured target response snippets are wrapped in `<untrusted_response_body>` framing, and `scale_load` is clamped to `--policy` `max_rps`.
+- **Capacity & Replay Caps (`v0.7.0`):** `find_limit` clamps every probe to the operator `max_rps` and bounds the search by `max_probes` and `min(max_total_duration, --max-duration / policy max_duration)`. `replay` opens its trace through the `cap-std` jail and reads that same handle (never re-opened by path), checks the target and every replayed URL against the operator SSRF policy, clamps to operator `max_rps`, defaults `allow_mutations: false`, always strips credentials, and rejects `preserve_auth: true` and `replay_recorded_hosts: true`. `kind: replay` specs submitted to `validate_spec` get the same checks (`replay.source` jailed, both switches rejected); `run_test` and `find_limit` refuse them and point to the `replay` tool.
 
-### MCP Tool Reference (7 Tools)
+### MCP Tool Reference (9 Tools)
 
 | Tool | Description |
 | :--- | :--- |
@@ -29,6 +30,8 @@ Enabled with `--features mcp` ([`crates/loadbench-mcp/`](../crates/loadbench-mcp
 | `stop_test` | Gracefully (or hard, via `hard: true`) stop an active `run_id` |
 | `get_results` | Retrieve final `RunSummary` JSON + framed untrusted error records for a finished `run_id` |
 | `diff_baseline` | Compare a completed `run_id` against a jailed baseline `RunReport` |
+| `find_limit` | Run a bounded capacity search on an inline `spec_yaml` (`start_rate`, `max_rate`, `step_duration`, `warmup`, `cooldown`, `precision`, `max_probes`, `max_total_duration`; CLI defaults) and return `{ stop_reason, max_sustainable_rps, capacity, applied_limits }`. Synchronous: returns when the search ends |
+| `replay` | Replay a workspace-relative `log_path` (HAR / NDJSON / OTLP JSON, `format` default `auto`) against `target` at `speed` with optional `max_rps`; returns `ReplaySummary` counters plus `applied_limits`. `allow_mutations` defaults to `false`; `preserve_auth` and `replay_recorded_hosts` are always rejected |
 
 ---
 

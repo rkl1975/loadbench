@@ -568,6 +568,7 @@ mod tests {
             errors: vec![],
             series: vec![],
             repeat_runs: vec![],
+            capacity: None,
         }
     }
 
@@ -636,6 +637,7 @@ mod tests {
                     ..Default::default()
                 },
                 metrics: BTreeMap::new(),
+                error_rate: None,
             })
             .collect();
 
@@ -650,6 +652,7 @@ mod tests {
                     ..Default::default()
                 },
                 metrics: BTreeMap::new(),
+                error_rate: None,
             })
             .collect();
 

@@ -33,9 +33,14 @@ pub struct Spec {
     pub hooks: Option<HooksConfig>,
     #[serde(default)]
     pub feeders: BTreeMap<String, FeederConfig>,
+    /// Load phases; required (non-empty) for every kind except `replay`, where pacing is taken
+    /// from the recorded trace.
+    #[serde(default)]
     pub phases: Vec<PhaseConfig>,
     #[serde(default)]
     pub thresholds: Vec<String>,
+    /// Scenarios; required (non-empty) for every kind except `replay`.
+    #[serde(default)]
     pub scenarios: Vec<ScenarioConfig>,
 }
 
@@ -50,6 +55,82 @@ pub enum SpecKind {
     Http3,
     /// Heterogeneous journey whose steps each select their own protocol.
     Mixed,
+    /// Timestamp-paced replay of a recorded HAR / NDJSON / OTLP trace (`loadbench replay`).
+    ///
+    /// Local-only in M7: `loadbench run` and `loadbench coordinator` reject it.
+    Replay,
+}
+
+/// Recorded-trace source format for `kind: replay`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayFormat {
+    /// Detect from the first non-whitespace bytes and the file extension.
+    #[default]
+    Auto,
+    /// HAR 1.2 (`log.entries[]`).
+    Har,
+    /// Newline-delimited JSON access log (Nginx / Envoy JSON field names).
+    Ndjson,
+    /// OTLP/HTTP trace JSON (`resourceSpans`).
+    Otlp,
+}
+
+/// Slowest allowed replay speed (1000x slower than recorded).
+pub const MIN_REPLAY_SPEED: f64 = 0.001;
+/// Fastest allowed replay speed (1000x faster than recorded).
+pub const MAX_REPLAY_SPEED: f64 = 1000.0;
+
+/// Top-level `replay:` block, required when `kind: replay` and rejected for every other kind.
+///
+/// The target host comes from the spec's `target`; rate and in-flight clamps from `safety`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayConfig {
+    /// Path to the recorded trace file.
+    pub source: String,
+    /// Trace format; `auto` (default) detects it from the content.
+    #[serde(default)]
+    pub format: ReplayFormat,
+    /// Time-scale factor applied to recorded inter-arrival offsets (`0.001..=1000.0`, default `1.0`).
+    #[serde(default = "default_replay_speed")]
+    pub speed: f64,
+    /// Send `POST`/`PUT`/`PATCH`/`DELETE` entries (default `false`: they are skipped and counted).
+    #[serde(default)]
+    pub allow_mutations: bool,
+    /// Keep recorded credentials (sensitive headers and query params). Default `false` strips them.
+    #[serde(default)]
+    pub preserve_auth: bool,
+    /// Replay against recorded hosts instead of rebasing onto `target`; hosts must pass
+    /// `safety.allow_hosts` and the SSRF policy.
+    #[serde(default)]
+    pub replay_recorded_hosts: bool,
+}
+
+impl ReplayConfig {
+    /// Validate field ranges (`source` non-empty, `speed` finite and within
+    /// `MIN_REPLAY_SPEED..=MAX_REPLAY_SPEED`).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.source.trim().is_empty() {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/replay/source".to_string(),
+                message: "replay.source must not be empty".to_string(),
+            });
+        }
+        if !self.speed.is_finite() || !(MIN_REPLAY_SPEED..=MAX_REPLAY_SPEED).contains(&self.speed) {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: "/replay/speed".to_string(),
+                message: format!(
+                    "replay.speed must be a finite number between {MIN_REPLAY_SPEED} and {MAX_REPLAY_SPEED}"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn default_replay_speed() -> f64 {
+    1.0
 }
 
 /// HTTP transport selected by a step in a `kind: mixed` spec.
@@ -942,4 +1023,56 @@ pub fn parse_duration(raw: &str, instance_path: &str) -> Result<Duration, Config
             })?;
 
     Ok(Duration::from_millis(total_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay_cfg(source: &str, speed: f64) -> ReplayConfig {
+        ReplayConfig {
+            source: source.to_string(),
+            format: ReplayFormat::Auto,
+            speed,
+            allow_mutations: false,
+            preserve_auth: false,
+            replay_recorded_hosts: false,
+        }
+    }
+
+    #[test]
+    fn replay_config_validate_enforces_speed_bounds_and_non_empty_source() {
+        assert!(
+            replay_cfg("./trace.har", MIN_REPLAY_SPEED)
+                .validate()
+                .is_ok()
+        );
+        assert!(replay_cfg("./trace.har", 1.0).validate().is_ok());
+        assert!(
+            replay_cfg("./trace.har", MAX_REPLAY_SPEED)
+                .validate()
+                .is_ok()
+        );
+
+        for bad_speed in [0.0005, 1000.1, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = replay_cfg("./trace.har", bad_speed)
+                .validate()
+                .expect_err("out-of-range or non-finite replay.speed must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/speed"
+                ),
+                "unexpected error for {bad_speed}: {err:?}"
+            );
+        }
+
+        let err = replay_cfg("   ", 1.0)
+            .validate()
+            .expect_err("whitespace-only replay.source must fail");
+        assert!(matches!(
+            err,
+            ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
+        ));
+    }
 }

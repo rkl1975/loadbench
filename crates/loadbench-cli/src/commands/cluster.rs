@@ -387,6 +387,13 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             eprintln!("error: failed to materialize typed spec");
             return ExitCode::from(3);
         };
+        if spec.kind == config::SpecKind::Replay {
+            eprintln!(
+                "error: kind 'replay' is local-only in this release and cannot run on a coordinator; use `loadbench replay --spec {}` instead",
+                spec_path.display()
+            );
+            return ExitCode::from(3);
+        }
         if let Err(ConfigError::UnsupportedFeature {
             feature,
             capability,
@@ -562,6 +569,7 @@ async fn execute_coordinator_with_spec(
         allow_private_cidrs: args.allow_private_cidrs.then_some(true),
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -1011,6 +1019,7 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         allow_private_cidrs: args.allow_private_cidrs.then_some(true),
         allow_metadata: None,
         allow_proxy_env: None,
+        max_duration: None,
     };
 
     let policy_ceiling =

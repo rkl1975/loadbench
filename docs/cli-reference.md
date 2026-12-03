@@ -4,7 +4,7 @@
 Usage: loadbench <COMMAND>
 ```
 
-Every subcommand below is verified against `loadbench --help` (`v0.5.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
+Every subcommand below is verified against `loadbench --help` (`v0.7.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
 
 ---
 
@@ -16,6 +16,9 @@ Every subcommand below is verified against `loadbench --help` (`v0.5.0`, built w
 | `schedule` | *(core)* | Run a scenario on a 5-field UTC cron schedule with SSRF-pinned webhook alerts |
 | `validate` | *(core)* | Validate YAML 1.2 + embedded v1 JSON Schema and `${ENV}` resolution |
 | `diff` | *(core)* | Compare a saved `RunReport` JSON against a baseline (`markdown`, `json`, `junit`) |
+| `compare` | *(core)* | Statistically compare repeat runs against a baseline window (MAD trim, Mann-Whitney U / Welch, Holm-Bonferroni); exit `1` on significant regression |
+| `find-limit` | *(core)* | Discover max sustainable RPS and the latency knee with adaptive AIMD + binary-search probes |
+| `replay` | *(core)* | Replay recorded HAR 1.2 / NDJSON access-log / OTLP JSON traffic with its original inter-arrival timing (local-only) |
 | `init` | *(core)* | Scaffold `loadbench.yaml` from cURL, HAR 1.2, OpenAPI 3.x, Postman v2.1, GraphQL, `.proto`, Insomnia v4, or Bruno |
 | `report` | *(core)* | Render a zero-CDN offline single-file HTML report |
 | `index` | `object-store` | Generate a `.idx` byte-offset sidecar for local or remote datasets |
@@ -46,7 +49,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--allow-hosts <HOSTS>` | none | Comma-separated host allowlist ceiling |
 | `--max-rps <N>` | none | Operator RPS ceiling override |
 | `--max-in-flight <N>` | none | Operator concurrency ceiling override |
-| `--output-json <PATH>` | none | Write redacted versioned `RunReport` JSON (`schema_version: "1.0"`) |
+| `--output-json <PATH>` (alias `--output`) | none | Write redacted versioned `RunReport` JSON (`schema_version: "1.0"`) |
 | `--baseline <PATH>` | none | Baseline `RunReport` JSON for inline regression gating |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
 | `--diff-format <FMT>` | `markdown` | Baseline diff output format (`markdown`, `json`, `junit`) |
@@ -54,6 +57,10 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--no-tui` | `false` | Explicitly disable live TUI even on a TTY |
 | `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
 | `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
+| `--repeat <N>` | `1` | Run the scenario `N` times back to back; every run is recorded in `RunReport.repeat_runs` (input for `loadbench compare`). The report summary is taken from the median-p95 run; exit is `2` if any run aborted, else `1` if any run failed thresholds. Stops early (with a warning) once the operator `max_duration` is reached |
+| `--cooldown <DURATION>` | `0s` | Pause between repeats (e.g. `5s`, `500ms`) |
+| `--runs-dir <DIR>` | none | Persist the run report into a `RunHistoryStore` directory |
+| `--tag <TAG>` | none | Tag the persisted run (repeatable or comma-separated; requires `--runs-dir`) |
 
 ---
 
@@ -112,6 +119,109 @@ Usage: loadbench diff [OPTIONS] --baseline <PATH> <CURRENT>
 | `-t, --threshold <EXPR>` | none | Repeatable threshold expression (e.g. `baseline_diff{metric:http_req_duration,quantile:p95} < +15%`) |
 | `--min-samples <N>` | `100` | Minimum sample count guard |
 | `--format <FMT>` | `markdown` | `markdown`, `json`, or `junit` |
+
+---
+
+## `loadbench compare`
+
+Gate CI on a **statistically significant** regression across multiple runs instead of a single noisy pair. Samples come from each run's `repeat_runs` (see `run --repeat`), or from the run summary when a run has no repeats.
+
+```text
+Usage: loadbench compare [OPTIONS]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--runs-dir <DIR>` | none | Run-history directory holding runs persisted by `loadbench run --runs-dir` |
+| `--baseline-tag <TAG>` | none | Baseline window: runs carrying this tag (requires `--runs-dir`) |
+| `--last-n <N>` | `10` | Use only the most recent `N` baseline runs (deterministic `(timestamp, run_id)` order) |
+| `--baseline <PATH>` | none | Explicit baseline `RunReport` JSON (repeatable; combined with the tag window) |
+| `--current <PATH>` | none | Current `RunReport` JSON (repeatable) |
+| `--current-tag <TAG>` | none | Take the current sample from the most recent runs with this tag (requires `--runs-dir`; never overlaps the baseline window) |
+| `--current-last-n <N>` | `1` | Number of most recent `--current-tag` runs |
+| `--metric <NAME>` | `http_req_duration` | Metric to compare (repeatable): `http_req_duration`, `error_rate`, `iteration_co_duration` (populated on open-loop `run --repeat` runs), or any named latency metric present in `repeat_runs[].metrics` / `summary.metrics` |
+| `--quantile <Q>` | `p95` | Quantile to compare (repeatable): `min`, `mean`, `p50`, `p90`, `p95`, `p99`, `max` (or `value` when every `--metric` is `error_rate`) |
+| `--test <TEST>` | `mann-whitney` | `mann-whitney` (rank-based, robust to skew) or `welch` (unequal-variance t-test) |
+| `--alpha <ALPHA>` | `0.05` | Family-wise significance level, Holm-Bonferroni adjusted across every metric × quantile |
+| `--min-effect <PERCENT>` | `5` | Minimum relative change of the medians before a significant difference counts as a regression |
+| `--min-samples <N>` | `3` | Minimum samples per group after MAD trimming |
+| `--mad-threshold <Z>` | `3.5` | MAD outlier-trim robust z-score |
+| `--format <FMT>` | `markdown` | `markdown`, `json`, or `junit` |
+| `--output <PATH>` | stdout | Write the rendered report to a file |
+
+**Verdict & exit codes:** `1` when any hypothesis is a regression (Holm-adjusted `p < alpha` **and** effect `> --min-effect` in the worse direction; higher is worse for latency and `error_rate`). `0` with an `inconclusive` warning when a group has fewer than `--min-samples` samples or when, with Mann-Whitney, the smallest attainable p-value cannot beat `alpha / m` (for example 3 vs 3 runs). When both groups have zero spread (for example `error_rate` `[0,0,0]` vs `[0.5,0.5,0.5]`) the outcome is treated as certain (`p = 0` if the values differ, `p = 1` if equal). `error_rate` uses each repeat run's own error rate (v0.7.0+ reports; older reports contribute their summary value). Otherwise `0` (pass). Usage errors exit `3`; unreadable files exit `4`.
+
+```bash
+loadbench run loadbench.yaml --repeat 5 --cooldown 10s --runs-dir .loadbench/runs --tag pr-123
+loadbench compare --runs-dir .loadbench/runs --baseline-tag main --last-n 10 --current-tag pr-123 --current-last-n 1
+```
+
+---
+
+## `loadbench find-limit`
+
+Find the **max sustainable RPS** and the **knee of the latency curve** automatically, using local `ScenarioRunner` probes (cluster `find-limit` is deferred past M8). Each probe runs the spec's scenarios as a constant-arrival-rate step after an unmeasured warmup.
+
+```text
+Usage: loadbench find-limit [OPTIONS] [SPEC]
+```
+
+| Flag / Arg | Default | Description |
+| :--- | :--- | :--- |
+| `[SPEC]` | `loadbench.yaml` | Scenario YAML whose `thresholds` define "passing" |
+| `--start-rate <RPS>` | `10` | First probe rate |
+| `--max-rate <RPS>` | `1000` | Search ceiling (also clamped to the operator `max_rps`) |
+| `--step-duration <DUR>` | `10s` | Measured duration of each probe |
+| `--warmup <DUR>` | `2s` | Unmeasured warmup before each probe |
+| `--cooldown <DUR>` | `2s` | Pause between probes |
+| `--precision <F>` | `0.05` | Stop bisecting when `hi - lo <= precision × lo` |
+| `--max-probes <N>` | `20` | Hard cap on probe count |
+| `--max-total-duration <DUR>` | `10m` | Wall-clock budget (also capped by the operator `max_duration`) |
+| `--max-dropped-pct <PCT>` | `1` | Generator-health gate: a probe fails if more than this % of scheduled iterations were dropped |
+| `--max-dispatch-lag-ms <MS>` | `50` | Generator-health gate: a probe fails if p99 dispatch lag exceeds this |
+| `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--tls-ca`, `--allow-non-loopback-metrics` | as `run` | Safety policy (`operator_policy ∩ spec`) |
+| `--output <PATH>` (alias `--output-json`) | none | Write the `RunReport` JSON with embedded `capacity` |
+| `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` (`--tag` is repeatable or comma-separated; requires `--runs-dir`) |
+
+**Algorithm:** the ramp doubles the rate while p99 stays within 1.5× of the first passing probe's p99, then switches to additive 25% steps. After the first failing probe it bisects `[last_passing, first_failing]` with cooldown pauses. A probe **fails** if any spec threshold fails, or `dropped_iterations` exceeds `--max-dropped-pct`, or `dispatch_lag_p99_ms` exceeds `--max-dispatch-lag-ms`.
+
+**Cost safety:** every probe rate is clamped to `min(--max-rate, operator max_rps)`; at most `--max-probes` probes run; a probe starts only if it fits the remaining `min(--max-total-duration, operator max_duration)` budget.
+
+**Output:** `RunReport.capacity` holds `max_sustainable_rps`, `knee_rps` / `knee_p99_ms` (Kneedle maximum-curvature point; omitted when the p99 rise is ≤ 15% or there are fewer than 3 distinct rates), `bottleneck` (`target_slo`, `generator_saturation`, or `unknown`), `stop_reason` (`converged`, `max_probes`, `max_duration`, `policy_ceiling`, `search_ceiling`, `failed_at_start`, or `aborted`), and every probe.
+
+**Exit codes:** `0` capacity found, `1` no probe passed (`failed_at_start`, including targets blocked by SSRF policy), `2` abort, `3` config/usage (including a budget too small for one probe), `4` runtime.
+
+---
+
+## `loadbench replay`
+
+Replay recorded traffic with its original inter-arrival timing (`t_i - t_0`, scaled by `--speed`). Readers stream input (`BufReader` + `serde_json`, no `libpcap`) and work in constant memory. **Local-only in M7:** `loadbench coordinator --spec` rejects `kind: replay` with exit `3`.
+
+```text
+Usage: loadbench replay [OPTIONS] [LOG]
+```
+
+| Flag / Arg | Default | Description |
+| :--- | :--- | :--- |
+| `[LOG]` | none | Recorded log file (conflicts with `--spec`) |
+| `--spec <PATH>` | none | A `kind: replay` spec (see [YAML reference](./yaml-reference.md#6b-kind-replay)); CLI flags override it |
+| `--format <FMT>` | `auto` | `auto`, `har` (HAR 1.2), `ndjson` (Nginx / Envoy JSON access logs), `otlp` (OTLP/HTTP JSON traces) |
+| `--target <BASE_URL>` | none | Rebase every recorded URL onto this base (path and query kept, recorded host discarded) |
+| `--speed <F>` | `1.0` | Time-scale factor between `0.001` and `1000` (`2.0` replays twice as fast) |
+| `--allow-mutations` | `false` | Send mutating methods; by default only `GET`, `HEAD`, and `OPTIONS` are sent and all others are skipped and counted |
+| `--preserve-auth` | `false` | Keep credentials; by default every sensitive header (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `x-api-key`, `x-auth-token`, `x-otlp-key`, `anthropic-api-key`, `x-goog-api-key`, `private-token`, `x-csrf-token`, `x-xsrf-token`, all `x-amz-*`, all `x-ms-*`), sensitive query parameter (`access_token`, `api_key`, `X-Amz-Signature`, …), the `_method` override parameter, and URL userinfo is stripped. Method-override headers (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are always dropped |
+| `--replay-recorded-hosts` | `false` | Send to the recorded hosts instead of `--target` (requires an allow-hosts list; exits `3` without one) |
+| `--policy`, `--allow-loopback`, `--allow-private-cidrs`, `--allow-hosts`, `--max-rps`, `--max-in-flight`, `--tls-ca` | as `run` | Safety policy; every final URL is checked by `SsrfPolicy`, and requests over the `max_rps` ceiling are shed and counted |
+| `--output <PATH>` (alias `--output-json`) | none | Write the `RunReport` JSON |
+| `--runs-dir <DIR>` / `--tag <TAG>` | none | Persist into `RunHistoryStore` (`--tag` is repeatable or comma-separated; requires `--runs-dir`) |
+
+Replay counters are reported as `summary.metrics` entries with `unit: "count"`, for example `replay_events_read`, `replay_skipped_mutations`, `replay_stripped_headers`, `replay_stripped_query_params`, and `replay_ssrf_blocked`, plus a one-line stderr summary.
+
+**Exit codes:** `0` OK, `2` interrupted, `3` usage/config (including `kind: replay` passed to `loadbench run`, `find-limit`, `schedule`, or `coordinator --spec`), `4` runtime / unreadable log.
+
+```bash
+loadbench replay ./prod-sample.har --target https://staging.example.com --speed 2.0 --allow-hosts staging.example.com
+```
 
 ---
 
@@ -186,6 +296,7 @@ Usage: loadbench mcp [OPTIONS]
 | `--policy <PATH>` | none | Operator safety policy YAML |
 | `--env-allow <VAR>` | *(empty)* | Comma-separated env vars specs may access (ambient `AWS_*`/`GCP_*`/`AZURE_*` blocked by default) |
 | `--allow-loopback`, `--allow-private-cidrs`, `--max-rps`, `--max-in-flight` | restrictive defaults | Workload policy intersection bounds |
+| `--max-duration <SECS>` | none | Operator wall-clock ceiling in whole seconds for multi-run tools (`find_limit` budgets, `replay` duration); must be `> 0` and can only narrow a `--policy` `max_duration` |
 | `--allow-setup-teardown` | `false` | Explicit opt-in to run `setup`/`teardown` in MCP specs |
 | `--allow-rhai` | `false` | Explicit opt-in to allow `rhai` scripting hooks in MCP specs |
 | `--allow-object-store` | `false` | Explicit opt-in to allow remote `object_store` URIs in MCP specs |
@@ -258,4 +369,4 @@ Usage: loadbench ui [OPTIONS]
 | `LOADBENCH_UI_TOKEN` | `loadbench ui` | Bearer auth secret when `--bearer-token` is omitted |
 | `RUST_TEST_THREADS` | `cargo test` | Set to `1` locally to eliminate CPU contention on microsecond timer tests |
 
-**Exit Codes (`0–4`):** `0` Pass, `1` Threshold/Regression fail, `2` `abort_on` or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `protocols`/`http3`/`telemetry`/`scripting`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, and cluster feature-parity mismatches), `4` Internal/Cluster error.
+**Exit Codes (`0–4`):** `0` Pass (and `compare` `inconclusive`), `1` Threshold/Regression fail (including a significant `compare` regression and `find-limit` `failed_at_start`), `2` `abort_on` or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `protocols`/`http3`/`telemetry`/`scripting`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, and cluster feature-parity mismatches), `4` Internal/Cluster error.

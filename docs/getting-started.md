@@ -52,7 +52,7 @@ cargo build --release -p loadbench-cli --all-features
 
 | Feature Flag | Capabilities Enabled | CLI Commands Added |
 | :--- | :--- | :--- |
-| *(default slim)* | HTTP/1.1 & HTTP/2, YAML v1, feeders, importers, HTML/JSON/NDJSON/JUnit reports, diff, cron scheduler | `run`, `schedule`, `validate`, `diff`, `init`, `report` |
+| *(default slim)* | HTTP/1.1 & HTTP/2, YAML v1, feeders, importers, HTML/JSON/NDJSON/JUnit reports, diff, statistical comparison, capacity discovery, traffic replay, cron scheduler | `run`, `schedule`, `validate`, `diff`, `compare`, `find-limit`, `replay`, `init`, `report` |
 | `mcp` | Sandboxed Model Context Protocol server (`rmcp` + `axum` + `cap-std`) | `mcp` |
 | `cluster` | Distributed coordinator/worker (`tonic` mTLS, lossless `hdrhistogram` merging) | `certs`, `coordinator`, `worker` |
 | `object-store` | SSRF-pinned HTTP Range GET feeders & `.idx` hot-row cache | `index` |
@@ -153,6 +153,24 @@ loadbench diff \
 | `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
 | `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`), invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
 | `4` | Runtime / Cluster error — internal execution or distributed transport failure |
+
+---
+
+### Multi-Run Statistical Gates, Capacity Discovery & Replay (`v0.7.0`)
+
+```bash
+# Gate on a statistically significant regression across repeat runs, not one noisy pair
+loadbench run loadbench.yaml --repeat 5 --cooldown 10s --runs-dir .loadbench/runs --tag main
+loadbench compare --runs-dir .loadbench/runs --baseline-tag main --last-n 10 --current-tag pr-123
+
+# Find max sustainable RPS and the latency knee (bounded by max_rps, --max-probes, max_duration)
+loadbench find-limit examples/find-limit.yaml --policy examples/operator-policy.yaml --output capacity.json
+
+# Replay recorded traffic at 2x speed against staging (auth stripped, mutations skipped)
+loadbench replay --spec examples/replay.yaml
+```
+
+See the [CLI reference](./cli-reference.md#loadbench-compare) for every flag and exit code.
 
 ---
 

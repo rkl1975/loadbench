@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod env;
 pub mod lifecycle;
+pub mod tool_handlers;
 pub mod types;
 
 use std::collections::HashMap;
@@ -22,13 +23,18 @@ pub use lifecycle::{
     validate_step_for_kind,
 };
 pub use types::{
-    AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
-    ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
-    GrpcStepConfig, HooksConfig, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, MetricsServerSpecConfig,
-    OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat,
-    RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset,
-    SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts, WsStepConfig,
-    WsSubprotocol, parse_duration,
+    AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
+    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode,
+    GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig, HooksConfig, HttpToolHandlerConfig,
+    LlmCustomPaths, LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS,
+    MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED,
+    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED,
+    McpToolHandlerConfig, MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted,
+    OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig,
+    RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig,
+    StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig,
+    WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -311,6 +317,8 @@ pub struct CompiledFeatures {
     pub http3: bool,
     pub telemetry: bool,
     pub scripting: bool,
+    /// Built with the `llm` feature (LLM streaming telemetry, `kind: llm`, `sse.profile`).
+    pub llm: bool,
     /// Understands v0.5 spec fields; always `true` in this build. Cluster workers older than
     /// v0.5 report `false` and are refused for specs that need it.
     pub m5_spec: bool,
@@ -325,11 +333,12 @@ impl CompiledFeatures {
             http3: cfg!(feature = "http3"),
             telemetry: cfg!(feature = "telemetry"),
             scripting: cfg!(feature = "scripting"),
+            llm: cfg!(feature = "llm"),
             m5_spec: true,
         }
     }
 
-    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting"`) is enabled.
+    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm"`) is enabled.
     #[must_use]
     pub fn supports(&self, feature: &str) -> bool {
         match feature {
@@ -337,6 +346,7 @@ impl CompiledFeatures {
             "http3" => self.http3,
             "telemetry" => self.telemetry,
             "scripting" => self.scripting,
+            "llm" => self.llm,
             "m5-spec" => self.m5_spec,
             _ => false,
         }
@@ -354,6 +364,7 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         SpecKind::Grpc => Some(("grpc", "/kind".to_string())),
         SpecKind::Ws => Some(("ws", "/kind".to_string())),
         SpecKind::Sse => Some(("sse", "/kind".to_string())),
+        SpecKind::Llm => Some(("llm", "/kind".to_string())),
         SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed | SpecKind::Replay => None,
     };
     if proto_req.is_none() && spec.grpc.is_some() {
@@ -394,6 +405,34 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     }
     if let Some((capability, path)) = proto_req {
         required.push(("protocols", capability, path));
+    }
+
+    // 1b. llm (`kind: llm`, any step with `sse.profile`/`llm`/`agentic_loop`, or any
+    // spec-level LLM cost cap / pricing table); the feature implies `protocols`.
+    if spec.kind == SpecKind::Llm {
+        required.push(("llm", "llm", "/kind".to_string()));
+    } else if let Some((path, sse)) = all_spec_steps(spec).find_map(|(path, step)| {
+        step.sse
+            .as_ref()
+            .filter(|s| s.profile.is_some() || s.llm.is_some() || s.agentic_loop.is_some())
+            .map(|s| (path, s))
+    }) {
+        let field = if sse.profile.is_some() {
+            "profile"
+        } else if sse.llm.is_some() {
+            "llm"
+        } else {
+            "agentic_loop"
+        };
+        required.push(("llm", "llm", format!("{path}/sse/{field}")));
+    } else if spec.safety.max_estimated_cost_usd.is_some() {
+        required.push((
+            "llm",
+            "max_estimated_cost_usd",
+            "/safety/max_estimated_cost_usd".to_string(),
+        ));
+    } else if !spec.pricing.is_empty() {
+        required.push(("llm", "pricing", "/pricing".to_string()));
     }
 
     // 2. http3
@@ -555,6 +594,18 @@ pub fn spec_has_grpc_steps(spec: &Spec) -> bool {
     scenario_steps(spec).any(|(_, step)| step.grpc.is_some())
 }
 
+/// Returns `true` if any scenario step's `sse.agentic_loop` has a gRPC tool handler (these reuse
+/// the spec-level `grpc` descriptor configuration).
+#[must_use]
+pub fn spec_has_grpc_tool_handlers(spec: &Spec) -> bool {
+    scenario_steps(spec).any(|(_, step)| {
+        step.sse
+            .as_ref()
+            .and_then(|s| s.agentic_loop.as_ref())
+            .is_some_and(|a| a.tool_handlers.values().any(|h| h.grpc.is_some()))
+    })
+}
+
 /// Returns `true` if any scenario step defines a `ws` block.
 #[must_use]
 pub fn spec_has_ws_steps(spec: &Spec) -> bool {
@@ -610,7 +661,7 @@ pub fn scenario_targets(spec: &Spec) -> Vec<(String, String)> {
 }
 
 /// Iterate over `setup`, `teardown`, `auth`, and scenario steps with their JSON pointers.
-fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
+pub(crate) fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
     spec.setup
         .iter()
         .enumerate()
@@ -735,6 +786,20 @@ fn validate_step_targets_with_options(
                 true,
             )?;
         }
+        // Live `agentic_loop` tool handlers: their origins are static YAML and must pass the
+        // same SSRF policy (host allowlist and IP-literal CIDR rules) before any load.
+        if let Some(agentic) = step.sse.as_ref().and_then(|s| s.agentic_loop.as_ref()) {
+            let base = format!("{pointer}/sse/agentic_loop");
+            for (field_path, raw_url) in tool_handlers::tool_handler_urls(agentic, &base) {
+                validate_url_against_policy(
+                    raw_url,
+                    &field_path,
+                    policy,
+                    allow_unresolved_placeholders,
+                    true,
+                )?;
+            }
+        }
         if !policy.allow_hosts.is_empty() {
             for (field_path, raw_url) in step_full_url_fields(&pointer, step) {
                 validate_url_against_policy(
@@ -790,12 +855,153 @@ pub fn check_spec_features_against(
     Ok(())
 }
 
+/// Inspect an [`EffectivePolicy`](crate::safety::EffectivePolicy) and return the optional Cargo
+/// features required to enforce it (`("llm", capability, path)` when an active LLM cost cap
+/// or pricing floor is configured).
+#[must_use]
+pub fn required_policy_features(
+    effective: &crate::safety::EffectivePolicy,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut required = Vec::new();
+    if effective.max_estimated_cost_usd.is_some() {
+        required.push((
+            "llm",
+            "llm_cost_cap",
+            "/safety/max_estimated_cost_usd".to_string(),
+        ));
+    } else if !effective.pricing.is_empty() {
+        required.push(("llm", "llm_pricing", "/pricing".to_string()));
+    }
+    required
+}
+
+/// Verify that every optional capability required by
+/// [`EffectivePolicy`](crate::safety::EffectivePolicy) is compiled into this build.
+pub fn check_policy_features(
+    effective: &crate::safety::EffectivePolicy,
+) -> Result<(), ConfigError> {
+    check_policy_features_against(effective, CompiledFeatures::current())
+}
+
+/// [`check_policy_features`] against an explicit feature set (e.g. a slim build's).
+pub fn check_policy_features_against(
+    effective: &crate::safety::EffectivePolicy,
+    compiled: CompiledFeatures,
+) -> Result<(), ConfigError> {
+    for (feature, capability, path) in required_policy_features(effective) {
+        if !compiled.supports(feature) {
+            return Err(ConfigError::UnsupportedFeature {
+                feature,
+                capability,
+                path,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Combined optional Cargo features required to execute `spec` under `effective` (merging
+/// [`required_spec_features`] and [`required_policy_features`] without duplicate feature
+/// entries).
+#[must_use]
+pub fn required_run_features(
+    spec: &Spec,
+    effective: &crate::safety::EffectivePolicy,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut required = required_spec_features(spec);
+    for item in required_policy_features(effective) {
+        if !required.iter().any(|(feature, _, _)| *feature == item.0) {
+            required.push(item);
+        }
+    }
+    required
+}
+
 /// Verify that every optional capability used by a raw JSON spec [`Value`] is compiled into this
 /// build.
 ///
 /// Mirrors [`check_spec_features`] for documents that contain unresolved `${ENV_VAR}` placeholders
 /// in typed (`intOrEnv`/`numberOrEnv`/`boolOrEnv`) fields and cannot yet deserialize into [`Spec`].
 pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
+    // Checked before `protocols`: `llm` implies `protocols`, so naming `llm` is the actionable fix.
+    if !cfg!(feature = "llm") {
+        if value.get("kind").and_then(Value::as_str) == Some("llm") {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "llm",
+                path: "/kind".to_string(),
+            });
+        }
+        let llm_field = |step: &Value| -> Option<&'static str> {
+            let sse = step.get("sse")?;
+            ["profile", "llm", "agentic_loop"]
+                .into_iter()
+                .find(|k| sse.get(*k).is_some_and(|p| !p.is_null()))
+        };
+        let mut groups: Vec<(String, &Value)> = Vec::new();
+        for key in ["setup", "teardown"] {
+            for (idx, step) in value
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                groups.push((format!("/{key}/{idx}"), step));
+            }
+        }
+        if let Some(step) = value.get("auth").and_then(|a| a.get("step")) {
+            groups.push(("/auth/step".to_string(), step));
+        }
+        for (s_idx, scenario) in value
+            .get("scenarios")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for (st_idx, step) in scenario
+                .get("steps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                groups.push((format!("/scenarios/{s_idx}/steps/{st_idx}"), step));
+            }
+        }
+        for (path, step) in groups {
+            if let Some(field) = llm_field(step) {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "llm",
+                    capability: "llm",
+                    path: format!("{path}/sse/{field}"),
+                });
+            }
+        }
+        if value
+            .pointer("/safety/max_estimated_cost_usd")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "max_estimated_cost_usd",
+                path: "/safety/max_estimated_cost_usd".to_string(),
+            });
+        }
+        if value
+            .get("pricing")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "pricing",
+                path: "/pricing".to_string(),
+            });
+        }
+    }
+
     if !cfg!(feature = "protocols") {
         if let Some(kind) = value.get("kind").and_then(Value::as_str) {
             match kind {
@@ -1046,6 +1252,43 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
             ["ws", "frames" | "max_events"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
+            ["sse", "llm", "max_tokens"] => Some(Value::Number(1u64.into())),
+            ["sse", "llm", "temperature"] => Number::from_f64(0.0).map(Value::Number),
+            [
+                "sse",
+                "agentic_loop",
+                "max_turns" | "max_tool_calls_per_turn",
+            ] => Some(Value::Number(1u64.into())),
+            ["sse", "agentic_loop", "max_context_tokens"] => {
+                Some(Value::Number(MAX_AGENTIC_CONTEXT_TOKENS.into()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "max_tool_argument_bytes" | "max_tool_result_bytes",
+            ] => Some(Value::Number(MAX_TOOL_PAYLOAD_BYTES.into())),
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "seed"] => {
+                Some(Value::Number(0u64.into()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "mock",
+                "is_error",
+            ] => Some(Value::Bool(false)),
+            ["sse", "agentic_loop", "tool_handlers", _, "mock", "latency"] => {
+                Some(Value::String("0ms".to_string()))
+            }
+            [
+                "sse",
+                "agentic_loop",
+                "tool_handlers",
+                _,
+                "http" | "grpc" | "mcp",
+                "timeout",
+            ] => Some(Value::String("1s".to_string())),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
             [
@@ -1066,6 +1309,13 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
         ["safety", "max_rps" | "max_in_flight"] => Some(Value::Number(1u64.into())),
         ["safety", "abort_on", "error_rate"] => Number::from_f64(0.5).map(Value::Number),
         ["safety", "abort_on", "min_samples"] => Some(Value::Number(1u64.into())),
+        // M6 cost fields (review round 2): coerced to numbers by `env::coercion_kind_for_pointer`.
+        ["safety", "max_estimated_cost_usd"] => Number::from_f64(1.0).map(Value::Number),
+        [
+            "pricing",
+            _,
+            "input_per_1m" | "output_per_1m" | "cached_per_1m" | "reasoning_per_1m",
+        ] => Number::from_f64(0.0).map(Value::Number),
         ["grpc", "reflection"] => Some(Value::Bool(true)),
         ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
         [
@@ -1175,14 +1425,19 @@ fn validate_spec_semantics_inner(
                     .to_string(),
             });
         }
-        (SpecKind::Mixed, Some(_)) if !spec_has_grpc_steps(spec) => {
+        (SpecKind::Mixed, Some(_))
+            if !spec_has_grpc_steps(spec) && !spec_has_grpc_tool_handlers(spec) =>
+        {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
                 message: "'grpc' block requires at least one grpc step when kind is 'mixed'"
                     .to_string(),
             });
         }
-        (SpecKind::Grpc | SpecKind::Mixed, Some(grpc_cfg)) => {
+        (kind, Some(grpc_cfg))
+            if matches!(kind, SpecKind::Grpc | SpecKind::Mixed)
+                || spec_has_grpc_tool_handlers(spec) =>
+        {
             for (idx, p) in grpc_cfg.proto_files.iter().enumerate() {
                 if p.trim().is_empty() {
                     return Err(ConfigError::SemanticValidation {
@@ -1221,7 +1476,7 @@ fn validate_spec_semantics_inner(
         (_, Some(_)) => {
             return Err(ConfigError::SemanticValidation {
                 instance_path: "/grpc".to_string(),
-                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed'".to_string(),
+                message: "'grpc' block is only valid when kind is 'grpc' or 'mixed', or when an agentic_loop has gRPC tool_handlers".to_string(),
             });
         }
         (_, None) => {}
@@ -1404,6 +1659,74 @@ fn validate_spec_semantics_inner(
     }
 
     validate_stream_feeder_references(spec)?;
+    validate_prompt_dataset_references(spec)?;
+    validate_tool_handler_grpc_config(spec)?;
+    Ok(())
+}
+
+/// gRPC `tool_handlers` reuse the spec-level `grpc` descriptor configuration (maintainer
+/// decision D9), so that block must exist and name a descriptor source.
+fn validate_tool_handler_grpc_config(spec: &Spec) -> Result<(), ConfigError> {
+    for (path, step) in scenario_steps(spec) {
+        let Some(agentic) = step.sse.as_ref().and_then(|s| s.agentic_loop.as_ref()) else {
+            continue;
+        };
+        for (name, handler) in &agentic.tool_handlers {
+            if handler.grpc.is_none() {
+                continue;
+            }
+            let has_source = spec.grpc.as_ref().is_some_and(|g| {
+                g.reflection || g.descriptor_set.is_some() || !g.proto_files.is_empty()
+            });
+            if !has_source {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: format!(
+                        "{path}/sse/agentic_loop/tool_handlers/{}/grpc",
+                        escape_json_pointer(name)
+                    ),
+                    message: "gRPC tool handlers use the top-level 'grpc' block for descriptors: set grpc.proto_files, grpc.descriptor_set or grpc.reflection: true".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `sse.llm.prompt_dataset` must name a `feeders:` entry that is drawn once per iteration
+/// (i.e. not a gRPC `stream_feeder`). SSE steps only exist in `scenarios`, so lifecycle steps
+/// (HTTP-only) never reach here.
+fn validate_prompt_dataset_references(spec: &Spec) -> Result<(), ConfigError> {
+    let dataset_of = |step: &StepConfig| {
+        step.sse
+            .as_ref()
+            .and_then(|s| s.llm.as_ref())
+            .and_then(|l| l.prompt_dataset.clone())
+    };
+    for (path, step) in scenario_steps(spec) {
+        let Some(name) = dataset_of(step) else {
+            continue;
+        };
+        let instance_path = format!("{path}/sse/llm/prompt_dataset");
+        if !spec.feeders.contains_key(&name) {
+            return Err(ConfigError::SemanticValidation {
+                instance_path,
+                message: format!(
+                    "sse.llm.prompt_dataset '{name}' does not name an entry in 'feeders'"
+                ),
+            });
+        }
+        let is_stream_feeder = scenario_steps(spec).any(|(_, st)| {
+            st.grpc.as_ref().and_then(|g| g.stream_feeder.as_deref()) == Some(name.as_str())
+        });
+        if is_stream_feeder {
+            return Err(ConfigError::SemanticValidation {
+                instance_path,
+                message: format!(
+                    "feeder '{name}' is a grpc.stream_feeder and cannot be a prompt_dataset"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1521,6 +1844,7 @@ fn spec_kind_name(kind: SpecKind) -> &'static str {
         SpecKind::Http3 => "http3",
         SpecKind::Mixed => "mixed",
         SpecKind::Replay => "replay",
+        SpecKind::Llm => "llm",
     }
 }
 
@@ -1541,7 +1865,7 @@ fn validate_target_url(
     }
     let scheme = parsed.scheme();
     let allowed = match kind {
-        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+        SpecKind::Http | SpecKind::Sse | SpecKind::Llm | SpecKind::Mixed | SpecKind::Replay => {
             matches!(scheme, "http" | "https")
         }
         SpecKind::Http3 => scheme == "https",
@@ -1550,7 +1874,7 @@ fn validate_target_url(
     };
     if !allowed {
         let expected = match kind {
-            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+            SpecKind::Http | SpecKind::Sse | SpecKind::Llm | SpecKind::Mixed | SpecKind::Replay => {
                 "'http' or 'https'"
             }
             SpecKind::Http3 => "'https'",
@@ -1698,9 +2022,17 @@ fn marked_to_json(
 }
 
 #[cfg(test)]
+mod agentic_loop_tests;
+#[cfg(test)]
 mod grpc_streaming_tests;
 #[cfg(test)]
+mod llm_request_tests;
+#[cfg(test)]
+mod llm_tests;
+#[cfg(test)]
 mod mixed_tests;
+#[cfg(test)]
+mod tool_handler_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2946,6 +3278,66 @@ scenarios:
         validate_spec_semantics(&setup_hooks_ok).unwrap();
     }
 
+    /// Review round 2, finding 9: `${ENV}` in the M6 cost fields (`pricing.<model>.*_per_1m`,
+    /// `safety.max_estimated_cost_usd`) validates under `--allow-unresolved-env`, and still
+    /// resolves to numbers when the variables are set.
+    #[cfg(feature = "llm")]
+    #[test]
+    fn allow_unresolved_env_tolerates_placeholders_in_llm_cost_fields() {
+        let yaml = r#"
+version: "1"
+kind: "llm"
+target: "http://127.0.0.1:11434"
+safety:
+  max_estimated_cost_usd: "${COST}"
+pricing:
+  m:
+    input_per_1m: "${IN}"
+    output_per_1m: "${OUT}"
+    cached_per_1m: "${CACHED}"
+    reasoning_per_1m: "${REASONING}"
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s"
+    steps:
+      - sse:
+          path: "/v1/chat/completions"
+          json: { model: "m", max_tokens: 16 }
+"#;
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let ok = validate_str_with_env(
+            yaml,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("allow_unresolved_env must allow ${ENV} in LLM cost fields");
+        assert!(ok.has_unresolved_env);
+        // Strict mode still requires the variables.
+        assert!(validate_str_with_env(yaml, &empty_env, EnvOptions::default()).is_err());
+        // Resolved: typed numbers.
+        let env: HashMap<String, String> = [
+            ("COST", "1.5"),
+            ("IN", "2"),
+            ("OUT", "4"),
+            ("CACHED", "0.5"),
+            ("REASONING", "4"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let spec = validate_str_with_env(yaml, &env, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        assert!(spec.safety.max_estimated_cost_usd.is_some());
+    }
+
     #[test]
     fn allow_unresolved_env_tolerates_env_placeholders_in_target_and_still_rejects_bad_literals() {
         let empty_env: HashMap<String, String> = HashMap::new();
@@ -3704,5 +4096,126 @@ replay:
             err,
             ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
         ));
+    }
+
+    #[test]
+    fn required_features_flag_llm_for_spec_and_policy_cost_controls() {
+        let mut s = minimal_http_spec();
+        assert!(required_spec_features(&s).is_empty());
+
+        s.safety.max_estimated_cost_usd = Some(100_000);
+        let req = required_spec_features(&s);
+        assert_eq!(
+            req,
+            vec![(
+                "llm",
+                "max_estimated_cost_usd",
+                "/safety/max_estimated_cost_usd".to_string()
+            )]
+        );
+        let slim = CompiledFeatures {
+            protocols: true,
+            http3: true,
+            telemetry: true,
+            scripting: true,
+            llm: false,
+            m5_spec: true,
+        };
+        assert!(matches!(
+            check_spec_features_against(&s, slim),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "max_estimated_cost_usd",
+                ref path,
+            }) if path == "/safety/max_estimated_cost_usd"
+        ));
+
+        s.safety.max_estimated_cost_usd = None;
+        s.pricing.insert(
+            "gpt-4o-mini".to_string(),
+            crate::safety::ModelPricing {
+                input_per_1m: 150,
+                output_per_1m: 600,
+                cached_per_1m: None,
+                reasoning_per_1m: None,
+            },
+        );
+        assert_eq!(
+            required_spec_features(&s),
+            vec![("llm", "pricing", "/pricing".to_string())]
+        );
+
+        let val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "http://127.0.0.1:8080",
+            "safety": { "max_estimated_cost_usd": 0.5 },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        #[cfg(not(feature = "llm"))]
+        assert!(matches!(
+            check_value_features(&val),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "max_estimated_cost_usd",
+                ref path,
+            }) if path == "/safety/max_estimated_cost_usd"
+        ));
+        #[cfg(feature = "llm")]
+        assert!(check_value_features(&val).is_ok());
+
+        // Policy-level helpers: plain HTTP spec + active policy cap or pricing requires `llm`.
+        let plain = minimal_http_spec();
+        let cap_policy = crate::safety::EffectivePolicy {
+            max_estimated_cost_usd: Some(50_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            required_policy_features(&cap_policy),
+            vec![(
+                "llm",
+                "llm_cost_cap",
+                "/safety/max_estimated_cost_usd".to_string()
+            )]
+        );
+        assert!(matches!(
+            check_policy_features_against(&cap_policy, slim),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "llm_cost_cap",
+                ..
+            })
+        ));
+        let mut pricing_policy = crate::safety::EffectivePolicy::default();
+        pricing_policy.pricing.insert(
+            "*".to_string(),
+            crate::safety::ModelPricing {
+                input_per_1m: 100,
+                output_per_1m: 200,
+                cached_per_1m: None,
+                reasoning_per_1m: None,
+            },
+        );
+        assert_eq!(
+            required_policy_features(&pricing_policy),
+            vec![("llm", "llm_pricing", "/pricing".to_string())]
+        );
+        assert_eq!(
+            required_run_features(&plain, &cap_policy),
+            vec![(
+                "llm",
+                "llm_cost_cap",
+                "/safety/max_estimated_cost_usd".to_string()
+            )]
+        );
+        // No duplicate `"llm"` entry when both spec and policy require `llm`.
+        let mut llm_spec = minimal_http_spec();
+        llm_spec.kind = SpecKind::Llm;
+        let merged = required_run_features(&llm_spec, &cap_policy);
+        assert_eq!(
+            merged.iter().filter(|(f, _, _)| *f == "llm").count(),
+            1,
+            "{merged:?}"
+        );
     }
 }

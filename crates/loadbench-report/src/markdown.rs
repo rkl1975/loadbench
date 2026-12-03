@@ -282,6 +282,7 @@ mod tests {
                     ..Default::default()
                 },
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![],
             errors: vec![],

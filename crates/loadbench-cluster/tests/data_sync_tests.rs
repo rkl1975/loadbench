@@ -262,6 +262,9 @@ async fn coordinator_setup_auth_teardown_and_secret_set_propagate_to_workers() {
             spec_yaml: String::new(),
             proto_bundle: None,
             connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
         })
         .await;
 

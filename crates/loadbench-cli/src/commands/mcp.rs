@@ -69,6 +69,18 @@ pub struct McpArgs {
     /// Allow remote object_store URIs in MCP specs (disabled by default).
     #[arg(long)]
     pub allow_object_store: bool,
+    /// Session-wide LLM spend cap in USD (e.g. `5` or `0.25`), enforced as exact nano-USD across
+    /// every `run_test` / `find_limit` invocation of this server. Rejects NaN, Inf and values
+    /// `<= 0`; can only lower a `--policy` `max_estimated_cost_usd` cap.
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
+    /// Allow LLM specs (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) to target
+    /// non-loopback hosts (disabled by default). Requires an operator cost cap (`--max-cost-usd`
+    /// or a `--policy` `max_estimated_cost_usd`); every external LLM request must also set a
+    /// literal `max_tokens`, and its model needs an operator price (`--policy` `pricing` entry
+    /// for the model, or `"*"`): the MCP caller's spec `pricing` alone is not trusted.
+    #[arg(long)]
+    pub allow_external_llm: bool,
 }
 
 /// Build the operator SSRF/safety policy from [`McpArgs`].
@@ -82,23 +94,15 @@ pub(crate) fn build_operator_policy(args: &McpArgs) -> Result<OperatorPolicy, St
     // `--allow-hosts` on `loadbench mcp` configures allowed HTTP `Host` header values
     // for Streamable HTTP, NOT workload target SSRF `allow_hosts`.
     let cli_overrides = OperatorCliOverrides {
-        allow_hosts: None,
         max_rps: args.max_rps,
         max_in_flight: args.max_in_flight,
-        allow_loopback: if args.allow_loopback {
-            Some(true)
-        } else {
-            None
-        },
-        allow_loopback_ports: None,
-        allow_private_cidrs: if args.allow_private_cidrs {
-            Some(true)
-        } else {
-            None
-        },
-        allow_metadata: None,
-        allow_proxy_env: None,
+        allow_loopback: args.allow_loopback.then_some(true),
+        allow_private_cidrs: args.allow_private_cidrs.then_some(true),
         max_duration: args.max_duration,
+        // #181: exact nano-USD (validated by `parse_max_cost_usd`), min-intersected with
+        // `--policy` and enforced cumulatively across MCP tool invocations by `McpSandbox`.
+        max_estimated_cost_usd: args.max_cost_nano_usd,
+        ..Default::default()
     };
 
     Ok(if args.policy.is_some() {
@@ -106,6 +110,41 @@ pub(crate) fn build_operator_policy(args: &McpArgs) -> Result<OperatorPolicy, St
     } else {
         OperatorPolicy::from_cli(&cli_overrides)
     })
+}
+
+/// Build the [`McpSandboxConfig`] for `loadbench mcp` (unlisted capabilities keep their
+/// secure defaults, e.g. `allow_metrics_server: false`).
+pub(crate) fn build_sandbox_config(
+    args: &McpArgs,
+    operator_policy: OperatorPolicy,
+    env_allow: BTreeSet<String>,
+) -> McpSandboxConfig {
+    McpSandboxConfig {
+        workspace_root: args.workspace_root.clone(),
+        operator_policy,
+        env_allow,
+        allow_setup_teardown: args.allow_setup_teardown,
+        allow_rhai: args.allow_rhai,
+        allow_object_store: args.allow_object_store,
+        allow_external_llm: args.allow_external_llm,
+        ..Default::default()
+    }
+}
+
+/// `--allow-external-llm` is only meaningful with an operator cost cap: refuse to start
+/// (exit `3`) instead of serving a sandbox that would reject every external LLM spec.
+pub(crate) fn check_external_llm_args(
+    args: &McpArgs,
+    operator_policy: &OperatorPolicy,
+) -> Result<(), String> {
+    if args.allow_external_llm && operator_policy.max_estimated_cost_usd.is_none() {
+        return Err(
+            "--allow-external-llm requires an LLM cost cap: pass --max-cost-usd <USD> or a \
+             --policy file with max_estimated_cost_usd"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Build [`HttpAuthConfig`] for `loadbench mcp --http`, trimming and filtering empty entries.
@@ -156,6 +195,10 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    if let Err(err) = check_external_llm_args(args, &operator_policy) {
+        eprintln!("error: {err}");
+        return ExitCode::from(3);
+    }
 
     let env_allow: BTreeSet<String> = args
         .env_allow
@@ -164,15 +207,7 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let sandbox = match McpSandbox::new(McpSandboxConfig {
-        workspace_root: args.workspace_root.clone(),
-        operator_policy,
-        env_allow,
-        allow_setup_teardown: args.allow_setup_teardown,
-        allow_rhai: args.allow_rhai,
-        allow_object_store: args.allow_object_store,
-        allow_metrics_server: false,
-    }) {
+    let sandbox = match McpSandbox::new(build_sandbox_config(args, operator_policy, env_allow)) {
         Ok(sb) => sb,
         Err(err) => {
             eprintln!("error: {err}");
@@ -269,7 +304,121 @@ mod tests {
             allow_setup_teardown: false,
             allow_rhai: false,
             allow_object_store: false,
+            max_cost_nano_usd: None,
+            allow_external_llm: false,
         }
+    }
+
+    #[test]
+    fn allow_external_llm_flag_is_plumbed_and_requires_a_cost_cap() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: McpArgs,
+        }
+
+        let cli = Cli::try_parse_from(["mcp"]).unwrap();
+        assert!(!cli.args.allow_external_llm);
+        let policy = build_operator_policy(&cli.args).unwrap();
+        assert!(check_external_llm_args(&cli.args, &policy).is_ok());
+        let cfg = build_sandbox_config(&cli.args, policy, BTreeSet::new());
+        assert!(!cfg.allow_external_llm);
+
+        let cli = Cli::try_parse_from(["mcp", "--allow-external-llm"]).unwrap();
+        assert!(cli.args.allow_external_llm);
+        let policy = build_operator_policy(&cli.args).unwrap();
+        let err = check_external_llm_args(&cli.args, &policy).unwrap_err();
+        assert!(err.contains("--max-cost-usd"), "{err}");
+
+        let cli =
+            Cli::try_parse_from(["mcp", "--allow-external-llm", "--max-cost-usd", "2"]).unwrap();
+        let policy = build_operator_policy(&cli.args).unwrap();
+        assert!(check_external_llm_args(&cli.args, &policy).is_ok());
+        assert_eq!(policy.max_estimated_cost_usd, Some(2_000_000_000));
+        let cfg = build_sandbox_config(&cli.args, policy, BTreeSet::new());
+        assert!(cfg.allow_external_llm);
+        assert_eq!(
+            cfg.operator_policy.max_estimated_cost_usd,
+            Some(2_000_000_000)
+        );
+    }
+
+    #[test]
+    fn max_cost_usd_parses_to_exact_nano_usd_and_rejects_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: McpArgs,
+        }
+
+        let cli = Cli::try_parse_from(["mcp", "--max-cost-usd", "1.25"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(1_250_000_000));
+        let cli = Cli::try_parse_from(["mcp", "--max-cost-usd", "$0.000000001"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(1));
+        let cli = Cli::try_parse_from(["mcp"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, None);
+        for bad in ["0", "-0.5", "NaN", "inf", "-inf", "abc", "1e-12"] {
+            assert!(
+                Cli::try_parse_from(["mcp", "--max-cost-usd", bad]).is_err(),
+                "--max-cost-usd {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn max_cost_usd_feeds_operator_policy_and_sandbox_session_budget() {
+        let mut args = base_args();
+        args.max_cost_nano_usd = Some(2_000_000_000);
+        let op_policy = build_operator_policy(&args).expect("operator policy");
+        assert_eq!(op_policy.max_estimated_cost_usd, Some(2_000_000_000));
+
+        // A `--policy` cap is min-intersected: the CLI can only lower it.
+        let policy_path = std::env::temp_dir().join(format!(
+            "loadbench_mcp_cost_policy_test_{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&policy_path, "max_estimated_cost_usd: 1.5\n").unwrap();
+        let mut with_policy = base_args();
+        with_policy.policy = Some(policy_path.clone());
+        with_policy.max_cost_nano_usd = Some(3_000_000_000);
+        assert_eq!(
+            build_operator_policy(&with_policy)
+                .unwrap()
+                .max_estimated_cost_usd,
+            Some(1_500_000_000)
+        );
+        with_policy.max_cost_nano_usd = Some(500_000_000);
+        assert_eq!(
+            build_operator_policy(&with_policy)
+                .unwrap()
+                .max_estimated_cost_usd,
+            Some(500_000_000)
+        );
+        let _ = std::fs::remove_file(&policy_path);
+
+        let cfg = build_sandbox_config(&args, op_policy, BTreeSet::new());
+        assert!(!cfg.allow_metrics_server);
+        assert_eq!(
+            cfg.operator_policy.max_estimated_cost_usd,
+            Some(2_000_000_000)
+        );
+        let sandbox = McpSandbox::new(cfg).expect("sandbox");
+        let ledger = sandbox
+            .session_cost_ledger()
+            .expect("session-wide cost ledger");
+        assert_eq!(ledger.cap(), Some(2_000_000_000));
+
+        let no_cap = McpSandbox::new(build_sandbox_config(
+            &base_args(),
+            build_operator_policy(&base_args()).unwrap(),
+            BTreeSet::new(),
+        ))
+        .unwrap();
+        assert!(no_cap.session_cost_ledger().is_none());
     }
 
     #[test]

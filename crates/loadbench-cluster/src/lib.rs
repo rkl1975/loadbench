@@ -8,7 +8,7 @@ pub mod grpc;
 pub mod merge;
 
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::large_enum_variant)]
 pub mod pb {
     tonic::include_proto!("loadbench.cluster.v1");
 }

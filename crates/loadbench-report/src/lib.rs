@@ -29,8 +29,8 @@ pub use html::{render_html_report, render_html_report_with_baseline, write_html_
 pub use json::{
     CapacityBottleneck, CapacityProbe, CapacityReport, CapacityStopReason, EnvironmentFingerprint,
     ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RepeatRunSample, RunReport,
-    RunSummary, ThresholdOutcome, TimeSeriesBucket, current_utc_timestamp,
-    format_unix_secs_iso8601, format_utc_timestamp, generate_run_id,
+    RunSummary, ThresholdOutcome, TimeSeriesBucket, agentic_report_metrics, current_utc_timestamp,
+    format_unix_secs_iso8601, format_utc_timestamp, generate_run_id, llm_report_metrics,
 };
 pub use junit::{diff_to_junit_xml, report_to_junit_xml};
 pub use markdown::{render_diff_summary, render_run_summary};

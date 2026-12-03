@@ -35,6 +35,8 @@ message CompiledFeatures {
   bool http3 = 2;
   bool telemetry = 3;
   bool scripting = 4;
+  // Worker built with the `llm` Cargo feature (LLM streaming telemetry, M6).
+  bool llm = 5;
   // Worker understands v0.5 spec fields (kind: mixed, gRPC streaming, subscriptions, new checks).
   // Older workers leave it false and are refused for specs that use them.
   bool m5_spec = 15;
@@ -128,6 +130,24 @@ message StartRunCommand {
   string spec_yaml = 10;
   optional ProtoBundle proto_bundle = 11;
   optional uint64 connections = 12;
+  // LLM cost cap in exact integer nano-USD (M6 #181). The coordinator sends the global
+  // `max_estimated_cost_usd` cap in its template; each worker receives `floor(cap / W)`.
+  optional uint64 max_estimated_cost_nano_usd = 13;
+  // `true` when the coordinator run is operator-managed (`loadbench coordinator --policy`):
+  // workers apply the D5 strict rules (literal `max_tokens` under a cap, operator price floors).
+  bool llm_operator_managed = 14;
+  // Coordinator operator-policy `pricing` (exact nano-USD per 1M tokens), merged into each
+  // worker's effective pricing floors.
+  repeated LlmModelPricing llm_operator_pricing = 15;
+}
+
+// One operator-policy pricing entry, exact integer nano-USD per 1M tokens (M6 #120/#181).
+message LlmModelPricing {
+  string model = 1;
+  uint64 input_per_1m = 2;
+  uint64 output_per_1m = 3;
+  optional uint64 cached_per_1m = 4;
+  optional uint64 reasoning_per_1m = 5;
 }
 
 message SecretEntry {
@@ -183,6 +203,10 @@ message MetricsDeltaMsg {
   uint64 histogram_overflow_total = 15;
   uint64 interrupted_iterations_total = 16;
   bool is_final = 17;
+  // Settled LLM spend since the previous bucket, exact integer nano-USD (M6 #181).
+  uint64 llm_cost_nano_usd = 18;
+  // The worker's sharded LLM cost cap is exhausted (its cost circuit breaker tripped).
+  bool llm_budget_exhausted = 19;
 }
 
 message MetricsAck {

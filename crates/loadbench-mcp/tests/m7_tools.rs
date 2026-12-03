@@ -117,6 +117,7 @@ fn loopback_policy(
             ..Default::default()
         },
         max_duration,
+        ..Default::default()
     }
 }
 

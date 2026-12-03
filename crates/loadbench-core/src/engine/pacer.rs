@@ -437,6 +437,24 @@ where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    run_phase_two_stage(schedule, config, cancel.clone(), cancel, handler).await
+}
+
+/// Two-stage cancellation variant of [`run_phase`]:
+/// * `dispatch_cancel`: stops scheduling/starting new iterations once `true`, letting already
+///   in-flight iterations finish draining.
+/// * `force_cancel`: immediately cancels in-flight VU futures once `true`.
+pub(crate) async fn run_phase_two_stage<F, Fut>(
+    schedule: PhaseSchedule,
+    config: PacerConfig,
+    dispatch_cancel: watch::Receiver<bool>,
+    force_cancel: watch::Receiver<bool>,
+    handler: F,
+) -> PhaseSummary
+where
+    F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let phase_start = Instant::now();
     let handler = Arc::new(handler);
 
@@ -451,7 +469,8 @@ where
                 max_in_flight,
                 phase_start,
                 config,
-                cancel,
+                dispatch_cancel,
+                force_cancel,
                 handler,
             )
             .await
@@ -471,19 +490,50 @@ where
                 max_in_flight,
                 phase_start,
                 config,
-                cancel,
+                dispatch_cancel,
+                force_cancel,
                 handler,
             )
             .await
         }
         PhaseSchedule::ConstantVus { vus, duration } => {
-            run_constant_vus(vus, duration, phase_start, cancel, handler).await
+            run_constant_vus(
+                vus,
+                duration,
+                phase_start,
+                dispatch_cancel,
+                force_cancel,
+                handler,
+            )
+            .await
         }
         PhaseSchedule::RampingVus {
             start_vus,
             end_vus,
             duration,
-        } => run_ramping_vus(start_vus, end_vus, duration, phase_start, cancel, handler).await,
+        } => {
+            run_ramping_vus(
+                start_vus,
+                end_vus,
+                duration,
+                phase_start,
+                dispatch_cancel,
+                force_cancel,
+                handler,
+            )
+            .await
+        }
+    }
+}
+
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -492,7 +542,8 @@ async fn run_open_loop<F, Fut>(
     max_in_flight: usize,
     phase_start: Instant,
     config: PacerConfig,
-    cancel: watch::Receiver<bool>,
+    dispatch_cancel: watch::Receiver<bool>,
+    force_cancel: watch::Receiver<bool>,
     handler: Arc<F>,
 ) -> PhaseSummary
 where
@@ -515,7 +566,8 @@ where
         let dispatched = Arc::clone(&dispatched);
         let completed = Arc::clone(&completed);
         let interrupted = Arc::clone(&interrupted);
-        let mut cancel_rx = cancel.clone();
+        let mut dispatch_cancel_rx = dispatch_cancel.clone();
+        let mut force_cancel_rx = force_cancel.clone();
 
         shard_handles.spawn(async move {
             let mut in_flight_tasks = JoinSet::new();
@@ -524,7 +576,7 @@ where
             let mut catchup_count = 0usize;
 
             loop {
-                if *cancel_rx.borrow() {
+                if *dispatch_cancel_rx.borrow() || *force_cancel_rx.borrow() {
                     break;
                 }
                 let Some(offset) = schedule.arrival_offset(k) else {
@@ -538,15 +590,13 @@ where
                     let deadline = tokio::time::Instant::from_std(t_k);
                     tokio::select! {
                         biased;
-                        _ = cancel_rx.changed() => {
-                            if *cancel_rx.borrow() {
-                                break;
-                            }
+                        () = wait_for_cancel(&mut force_cancel_rx) => {
+                            break;
+                        }
+                        () = wait_for_cancel(&mut dispatch_cancel_rx) => {
+                            break;
                         }
                         () = tokio::time::sleep_until(deadline) => {}
-                    }
-                    if *cancel_rx.borrow() {
-                        break;
                     }
                 } else {
                     catchup_count += 1;
@@ -557,8 +607,16 @@ where
                     }
                 }
 
+                if *dispatch_cancel_rx.borrow() || *force_cancel_rx.borrow() {
+                    break;
+                }
+
                 // Reap any finished tasks before attempting slot acquisition.
-                while in_flight_tasks.try_join_next().is_some() {}
+                while let Some(res) = in_flight_tasks.try_join_next() {
+                    if res.is_err() {
+                        interrupted.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
 
                 let iter_start = Instant::now();
                 if let Some(slot) = pool.try_acquire() {
@@ -566,7 +624,6 @@ where
                     let vu_id = slot.vu_id();
                     let handler = Arc::clone(&handler);
                     let completed = Arc::clone(&completed);
-                    let interrupted = Arc::clone(&interrupted);
                     let ctx = IterationContext {
                         vu_id,
                         iter_index: k,
@@ -579,15 +636,42 @@ where
                         handler(ctx).await;
                         completed.fetch_add(1, Ordering::Relaxed);
                     });
-                    let _ = &interrupted;
                 }
 
                 k += stride;
             }
 
-            while let Some(res) = in_flight_tasks.join_next().await {
-                if res.is_err() {
-                    interrupted.fetch_add(1, Ordering::Relaxed);
+            loop {
+                if *force_cancel_rx.borrow() {
+                    in_flight_tasks.abort_all();
+                    while let Some(res) = in_flight_tasks.join_next().await {
+                        if res.is_err() {
+                            interrupted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancel(&mut force_cancel_rx) => {
+                        in_flight_tasks.abort_all();
+                        while let Some(res) = in_flight_tasks.join_next().await {
+                            if res.is_err() {
+                                interrupted.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        break;
+                    }
+                    next = in_flight_tasks.join_next() => {
+                        match next {
+                            Some(res) => {
+                                if res.is_err() {
+                                    interrupted.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
             }
         });
@@ -608,7 +692,8 @@ async fn run_constant_vus<F, Fut>(
     vus: usize,
     duration: Duration,
     phase_start: Instant,
-    cancel: watch::Receiver<bool>,
+    dispatch_cancel: watch::Receiver<bool>,
+    force_cancel: watch::Receiver<bool>,
     handler: Arc<F>,
 ) -> PhaseSummary
 where
@@ -627,13 +712,15 @@ where
         let dispatched = Arc::clone(&dispatched);
         let completed = Arc::clone(&completed);
         let iter_counter = Arc::clone(&iter_counter);
-        let cancel_rx = cancel.clone();
+        let dispatch_cancel_rx = dispatch_cancel.clone();
+        let force_cancel_rx = force_cancel.clone();
 
         handles.spawn(async move {
             run_vu_loop(
                 vu_id,
                 phase_end,
-                cancel_rx,
+                dispatch_cancel_rx,
+                force_cancel_rx,
                 dispatched,
                 completed,
                 iter_counter,
@@ -663,7 +750,8 @@ async fn run_ramping_vus<F, Fut>(
     end_vus: usize,
     duration: Duration,
     phase_start: Instant,
-    mut cancel: watch::Receiver<bool>,
+    mut dispatch_cancel: watch::Receiver<bool>,
+    mut force_cancel: watch::Receiver<bool>,
     handler: Arc<F>,
 ) -> PhaseSummary
 where
@@ -687,7 +775,8 @@ where
             &mut handles,
             vu_id,
             phase_end,
-            cancel.clone(),
+            dispatch_cancel.clone(),
+            force_cancel.clone(),
             stop_rx,
             Arc::clone(&dispatched),
             Arc::clone(&completed),
@@ -700,7 +789,7 @@ where
         let delta = end_vus - start_vus;
         let dur_secs = duration.as_secs_f64();
         for i in 0..delta {
-            if *cancel.borrow() || Instant::now() >= phase_end {
+            if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
                 break;
             }
             let offset = Duration::from_secs_f64(dur_secs * ((i as f64 + 0.5) / delta as f64));
@@ -708,15 +797,20 @@ where
             if target_time > Instant::now() {
                 tokio::select! {
                     biased;
-                    _ = cancel.changed() => {
-                        if *cancel.borrow() {
+                    _ = dispatch_cancel.changed() => {
+                        if *dispatch_cancel.borrow() {
+                            break;
+                        }
+                    }
+                    _ = force_cancel.changed() => {
+                        if *force_cancel.borrow() {
                             break;
                         }
                     }
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)) => {}
                 }
             }
-            if *cancel.borrow() || Instant::now() >= phase_end {
+            if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
                 break;
             }
             let vu_id = start_vus + i;
@@ -726,7 +820,8 @@ where
                 &mut handles,
                 vu_id,
                 phase_end,
-                cancel.clone(),
+                dispatch_cancel.clone(),
+                force_cancel.clone(),
                 stop_rx,
                 Arc::clone(&dispatched),
                 Arc::clone(&completed),
@@ -738,7 +833,7 @@ where
         let delta = start_vus - end_vus;
         let dur_secs = duration.as_secs_f64();
         for i in 0..delta {
-            if *cancel.borrow() || Instant::now() >= phase_end {
+            if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
                 break;
             }
             let offset = Duration::from_secs_f64(dur_secs * ((i as f64 + 0.5) / delta as f64));
@@ -746,8 +841,13 @@ where
             if target_time > Instant::now() {
                 tokio::select! {
                     biased;
-                    _ = cancel.changed() => {
-                        if *cancel.borrow() {
+                    _ = dispatch_cancel.changed() => {
+                        if *dispatch_cancel.borrow() {
+                            break;
+                        }
+                    }
+                    _ = force_cancel.changed() => {
+                        if *force_cancel.borrow() {
                             break;
                         }
                     }
@@ -780,7 +880,8 @@ fn spawn_ramping_vu<F, Fut>(
     handles: &mut JoinSet<()>,
     vu_id: usize,
     phase_end: Instant,
-    mut global_cancel: watch::Receiver<bool>,
+    dispatch_cancel: watch::Receiver<bool>,
+    mut force_cancel: watch::Receiver<bool>,
     mut vu_stop: watch::Receiver<bool>,
     dispatched: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
@@ -792,7 +893,11 @@ fn spawn_ramping_vu<F, Fut>(
 {
     handles.spawn(async move {
         loop {
-            if *global_cancel.borrow() || *vu_stop.borrow() || Instant::now() >= phase_end {
+            if *dispatch_cancel.borrow()
+                || *force_cancel.borrow()
+                || *vu_stop.borrow()
+                || Instant::now() >= phase_end
+            {
                 break;
             }
             let iter_start = Instant::now();
@@ -809,8 +914,8 @@ fn spawn_ramping_vu<F, Fut>(
             let deadline = tokio::time::Instant::from_std(phase_end);
             tokio::select! {
                 biased;
-                _ = global_cancel.changed() => {
-                    if *global_cancel.borrow() {
+                _ = force_cancel.changed() => {
+                    if *force_cancel.borrow() {
                         break;
                     }
                 }
@@ -830,10 +935,12 @@ fn spawn_ramping_vu<F, Fut>(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_vu_loop<F, Fut>(
     vu_id: usize,
     phase_end: Instant,
-    mut cancel_rx: watch::Receiver<bool>,
+    dispatch_cancel: watch::Receiver<bool>,
+    mut force_cancel: watch::Receiver<bool>,
     dispatched: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
     iter_counter: Arc<AtomicU64>,
@@ -843,7 +950,7 @@ async fn run_vu_loop<F, Fut>(
     Fut: Future<Output = ()> + Send + 'static,
 {
     loop {
-        if *cancel_rx.borrow() || Instant::now() >= phase_end {
+        if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
             break;
         }
         let iter_start = Instant::now();
@@ -860,8 +967,8 @@ async fn run_vu_loop<F, Fut>(
         let deadline = tokio::time::Instant::from_std(phase_end);
         tokio::select! {
             biased;
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+            _ = force_cancel.changed() => {
+                if *force_cancel.borrow() {
                     break;
                 }
             }
@@ -1168,5 +1275,65 @@ mod tests {
         .await;
         assert!(ramp_summary.completed_iterations >= 4);
         assert_eq!(ramp_summary.dropped_iterations, 0);
+    }
+
+    #[tokio::test]
+    async fn open_loop_two_stage_cancel_drains_on_dispatch_and_aborts_on_force() {
+        for schedule in [
+            PhaseSchedule::ConstantArrivalRate {
+                rate: 50.0,
+                duration: Duration::from_secs(5),
+                max_in_flight: 4,
+            },
+            PhaseSchedule::RampingArrivalRate {
+                start_rate: 50.0,
+                end_rate: 100.0,
+                duration: Duration::from_secs(5),
+                max_in_flight: 4,
+            },
+        ] {
+            let (dispatch_tx, dispatch_rx) = watch::channel(false);
+            let (force_tx, force_rx) = watch::channel(false);
+            let started = Arc::new(AtomicU64::new(0));
+            let started_ref = Arc::clone(&started);
+
+            let stopper = tokio::spawn(async move {
+                while started_ref.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let _ = dispatch_tx.send(true);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = force_tx.send(true);
+            });
+
+            let t0 = Instant::now();
+            let summary = run_phase_two_stage(
+                schedule,
+                PacerConfig::default(),
+                dispatch_rx,
+                force_rx,
+                move |_ctx| {
+                    let started = Arc::clone(&started);
+                    async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                },
+            )
+            .await;
+            stopper.await.unwrap();
+
+            assert!(
+                t0.elapsed() < Duration::from_millis(300),
+                "force_cancel must abort stalled open-loop tasks promptly (took {:?})",
+                t0.elapsed()
+            );
+            assert!(summary.dispatched_iterations >= 1);
+            assert_eq!(summary.completed_iterations, 0);
+            assert_eq!(
+                summary.interrupted_iterations,
+                summary.dispatched_iterations
+            );
+        }
     }
 }

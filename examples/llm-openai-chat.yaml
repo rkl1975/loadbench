@@ -1,0 +1,64 @@
+# OpenAI-compatible chat streaming against a LOCAL model server (requires `--features llm`).
+#
+# Works with any OpenAI-compatible `/v1/chat/completions` server on loopback: vLLM
+# (`vllm serve <model> --port 8000`), Ollama (port 11434), llama.cpp `llama-server`, TGI with the
+# OpenAI router, or a local gateway. Run it with:
+#
+#   loadbench run examples/llm-openai-chat.yaml --allow-loopback
+#
+# Loopback targets cost $0 unless you price them. The `pricing` block below is a *shadow price*:
+# it reports what the same token volume would cost on a hosted provider, and lets the
+# `max_estimated_cost_usd` cap stop the run (exit 2) like it would against a real API. The rates
+# are placeholders, not current provider prices.
+#
+# To target a hosted provider instead: change `target`, add it to `safety.allow_hosts`, add the
+# credential header (for example `authorization: "Bearer ${OPENAI_API_KEY}"`), and keep
+# `pricing`, `max_tokens` and the cost cap (an unpriced non-loopback model exits 3). Credential
+# headers (`authorization`, `x-api-key`, `openai-organization`, ...) are always redacted from
+# reports and error records, and are stripped on cross-origin redirects.
+version: "1"
+kind: "llm"
+target: "http://127.0.0.1:8000"
+
+pricing:
+  local-model:
+    input_per_1m: 0.5
+    output_per_1m: 1.5
+
+safety:
+  max_in_flight: 8
+  max_estimated_cost_usd: 1.0
+
+phases:
+  - name: "warmup"
+    executor: "constant-vus"
+    vus: 1
+    duration: "10s"
+    record_metrics: false
+  - name: "steady_chat"
+    executor: "constant-vus"
+    vus: 4
+    duration: "60s"
+
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          json:
+            model: "local-model"
+            max_tokens: 128            # bounds the per-call cost reservation
+            stream: true
+            stream_options: { include_usage: true }
+            messages:
+              - { role: "user", content: "Explain HTTP keep-alive in two sentences." }
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_failed < 0.01"
+  - "llm_ttft{quantile:p95} < 1s"
+  - "llm_itl{quantile:p95} < 100ms"
+  - "llm_tokens_per_sec{type:output} > 10"

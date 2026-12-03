@@ -31,6 +31,7 @@ protocols = ["loadbench-core/protocols", "loadbench-mcp?/protocols", "loadbench-
 http3 = ["loadbench-core/http3", "loadbench-mcp?/http3", "loadbench-cluster?/http3"]
 telemetry = ["loadbench-core/telemetry", "loadbench-mcp?/telemetry", "loadbench-cluster?/telemetry"]
 scripting = ["loadbench-core/scripting", "loadbench-mcp?/scripting", "loadbench-cluster?/scripting"]
+llm = ["protocols", "loadbench-core/llm", "loadbench-mcp?/llm", "loadbench-cluster?/llm"]
 
 [dependencies]
 axum = { version = "0.8", optional = true }

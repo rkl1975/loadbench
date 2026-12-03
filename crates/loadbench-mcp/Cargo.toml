@@ -13,6 +13,7 @@ protocols = ["loadbench-core/protocols"]
 http3 = ["loadbench-core/http3"]
 telemetry = ["loadbench-core/telemetry"]
 scripting = ["loadbench-core/scripting"]
+llm = ["protocols", "loadbench-core/llm"]
 
 [dependencies]
 axum = "0.8"

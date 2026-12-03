@@ -235,6 +235,8 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // `kind: replay` replays recorded HTTP traffic and never issues LLM requests.
+        max_estimated_cost_usd: None,
     };
     let op_policy = if args.policy.is_some() {
         base_policy.intersect_cli(&cli_overrides)
@@ -588,6 +590,7 @@ fn build_replay_report(
             dispatch_lag_p99_ms: summary.dispatch_lag_p99_ms,
         },
         summary: loadbench_report::RunSummary {
+            llm_cost: None,
             http_reqs_total: total,
             http_req_failed: failed,
             error_rate: if total == 0 {

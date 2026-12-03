@@ -1,15 +1,20 @@
 //! Per-run mTLS Secret generation and operator client credential loading.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
+use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use kube::api::PostParams;
 use kube::{Api, Client};
+use loadbench_cluster::certs::{generate_ca, generate_cluster_pki_in_memory, sha256_hex};
 
 use crate::error::{OperatorError, Result};
 use crate::naming::{
-    SECRET_KEY_CA_CRT, SECRET_KEY_CA_PIN, SECRET_KEY_JOIN_TOKEN, SECRET_KEY_OPERATOR_CRT,
-    SECRET_KEY_OPERATOR_KEY,
+    FIELD_MANAGER, SECRET_KEY_CA_CRT, SECRET_KEY_CA_PIN, SECRET_KEY_COORDINATOR_CRT,
+    SECRET_KEY_COORDINATOR_KEY, SECRET_KEY_JOIN_TOKEN, SECRET_KEY_OPERATOR_CRT,
+    SECRET_KEY_OPERATOR_KEY, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY,
 };
 
 /// Build the mTLS Secret (CA cert + pin, coordinator / worker-pool / operator certs and keys,
@@ -20,8 +25,45 @@ pub fn build_mtls_secret(
     owner: OwnerReference,
     sans: &[String],
 ) -> Result<Secret> {
-    let _ = (name, ns, owner, sans);
-    todo!("M8 B4: build_mtls_secret")
+    let pki =
+        generate_cluster_pki_in_memory(sans).map_err(|e| OperatorError::Cert(e.to_string()))?;
+    let join_token = generate_join_token()?;
+    let mut data: BTreeMap<String, ByteString> = BTreeMap::new();
+    let mut put = |key: &str, val: &str| {
+        data.insert(key.to_string(), ByteString(val.as_bytes().to_vec()));
+    };
+    put(SECRET_KEY_CA_CRT, &pki.ca.cert_pem);
+    put(SECRET_KEY_CA_PIN, &pki.ca.fingerprint_sha256);
+    put(SECRET_KEY_COORDINATOR_CRT, &pki.coordinator.cert_pem);
+    put(SECRET_KEY_COORDINATOR_KEY, &pki.coordinator.key_pem);
+    put(SECRET_KEY_WORKER_CRT, &pki.worker_pool.cert_pem);
+    put(SECRET_KEY_WORKER_KEY, &pki.worker_pool.key_pem);
+    put(SECRET_KEY_OPERATOR_CRT, &pki.operator.cert_pem);
+    put(SECRET_KEY_OPERATOR_KEY, &pki.operator.key_pem);
+    put(SECRET_KEY_JOIN_TOKEN, &join_token);
+    Ok(Secret {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(ns.to_string()),
+            owner_references: Some(vec![owner]),
+            labels: Some(BTreeMap::from([(
+                "app.kubernetes.io/managed-by".to_string(),
+                FIELD_MANAGER.to_string(),
+            )])),
+            ..Default::default()
+        },
+        type_: Some("Opaque".to_string()),
+        data: Some(data),
+        ..Default::default()
+    })
+}
+
+/// 256-bit join token (hex). Derived from the SHA-256 of a freshly generated private key, so the
+/// entropy comes from the CSPRNG behind `rcgen`/`ring` without adding a direct RNG dependency.
+fn generate_join_token() -> Result<String> {
+    let (ca, _cert, _key) =
+        generate_ca("loadbench-join-token").map_err(|e| OperatorError::Cert(e.to_string()))?;
+    Ok(sha256_hex(ca.key_pem.as_bytes()))
 }
 
 /// Create the mTLS Secret if it does not already exist (never rotates a live run's PKI).
@@ -32,8 +74,16 @@ pub async fn ensure_mtls_secret(
     owner: OwnerReference,
     sans: &[String],
 ) -> Result<()> {
-    let _ = (client, ns, name, owner, sans);
-    todo!("M8 B4: ensure_mtls_secret")
+    let api: Api<Secret> = Api::namespaced(client.clone(), ns);
+    if api.get_opt(name).await?.is_some() {
+        return Ok(());
+    }
+    let secret = build_mtls_secret(name, ns, owner, sans)?;
+    match api.create(&PostParams::default(), &secret).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Operator client credentials for calling the coordinator's control RPCs.
@@ -85,6 +135,17 @@ pub async fn load_operator_creds(
 mod tests {
     use super::*;
 
+    fn owner() -> OwnerReference {
+        OwnerReference {
+            api_version: "loadbench.dev/v1alpha1".to_string(),
+            kind: "LoadTest".to_string(),
+            name: "lt1".to_string(),
+            uid: "uid-1".to_string(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        }
+    }
+
     #[test]
     fn creds_debug_is_redacted() {
         let creds = OperatorClientCreds {
@@ -103,5 +164,50 @@ mod tests {
         ] {
             assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
         }
+    }
+
+    #[test]
+    fn mtls_secret_has_owner_and_no_ca_key() {
+        let sans = vec!["lt1-coordinator.ns.svc".to_string()];
+        let s = build_mtls_secret("lt1-mtls", "ns", owner(), &sans).unwrap();
+        assert_eq!(s.metadata.name.as_deref(), Some("lt1-mtls"));
+        assert_eq!(s.metadata.namespace.as_deref(), Some("ns"));
+        let refs = s.metadata.owner_references.unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].uid, "uid-1");
+        let data = s.data.unwrap();
+        let keys: Vec<&str> = data.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "ca.crt",
+                "ca.pin",
+                "coordinator.crt",
+                "coordinator.key",
+                "join-token",
+                "operator.crt",
+                "operator.key",
+                "worker.crt",
+                "worker.key"
+            ]
+        );
+        let ca = String::from_utf8(data["ca.crt"].0.clone()).unwrap();
+        assert!(ca.contains("BEGIN CERTIFICATE"));
+        // Only the three leaf keys are private keys; the CA key is never stored.
+        let private_keys = data
+            .values()
+            .filter(|v| String::from_utf8_lossy(&v.0).contains("PRIVATE KEY"))
+            .count();
+        assert_eq!(private_keys, 3);
+        assert_eq!(data["ca.pin"].0.len(), 64);
+        assert_eq!(data["join-token"].0.len(), 64);
+    }
+
+    #[test]
+    fn join_tokens_are_unique() {
+        assert_ne!(
+            generate_join_token().unwrap(),
+            generate_join_token().unwrap()
+        );
     }
 }

@@ -1,0 +1,362 @@
+//! Builder and reconcile tests for the `LoadTest` controller (mock API server, no cluster).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::{Request, Response};
+use kube::client::Body;
+use loadbench_core::safety::OperatorPolicy;
+use loadbench_operator::context::{Context, OperatorConfig};
+use loadbench_operator::crd::LoadTest;
+use loadbench_operator::reconcile_loadtest::{
+    FINALIZER, build_coordinator_job, build_coordinator_service, build_worker_job, reconcile,
+};
+use tokio::sync::watch;
+
+type Handle = tower_test::mock::Handle<Request<Body>, Response<Body>>;
+type Recorded = Arc<Mutex<Vec<(String, String, String)>>>;
+
+fn config() -> OperatorConfig {
+    OperatorConfig {
+        default_image: "ghcr.io/example/loadbench:test".to_string(),
+        policy_configmap: "loadbench-operator-policy".to_string(),
+        lease_name: "loadbench-operator".to_string(),
+        identity: "test".to_string(),
+        requeue_interval: Duration::from_secs(30),
+        job_ttl_seconds: 3600,
+        observe_interval: Duration::from_millis(500),
+    }
+}
+
+fn make_lt(extra: serde_json::Value) -> LoadTest {
+    let mut v = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": { "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 2 },
+        "spec": { "specConfigMapRef": { "name": "my-spec" }, "workers": 3 }
+    });
+    if let Some(obj) = extra.as_object() {
+        for (k, val) in obj {
+            if k == "metadata" {
+                for (mk, mv) in val.as_object().unwrap() {
+                    v["metadata"][mk] = mv.clone();
+                }
+            } else {
+                for (sk, sv) in val.as_object().unwrap() {
+                    v[k][sk] = sv.clone();
+                }
+            }
+        }
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+fn make_ctx(leader: bool) -> (Arc<Context>, Handle) {
+    let (svc, handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+    let client = kube::Client::new(svc, "ns");
+    let (tx, rx) = watch::channel(leader);
+    // Keep the sender alive for the whole test so `is_leader` stays readable.
+    std::mem::forget(tx);
+    let ctx = Context {
+        client,
+        namespace: "ns".to_string(),
+        operator_policy: Arc::new(OperatorPolicy::default()),
+        config: config(),
+        is_leader: rx,
+        status_tasks: tokio::sync::Mutex::new(HashMap::new()),
+    };
+    (Arc::new(ctx), handle)
+}
+
+/// Minimal fake API server: records every request and answers plausibly.
+fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
+    let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&recorded);
+    let lt_json = serde_json::to_vec(lt).unwrap();
+    tokio::spawn(async move {
+        while let Some((req, send)) = handle.next_request().await {
+            let method = req.method().to_string();
+            let path = req.uri().path().to_string();
+            let body = req.into_body().collect_bytes().await.unwrap().to_vec();
+            rec.lock().unwrap().push((
+                method.clone(),
+                path.clone(),
+                String::from_utf8_lossy(&body).into(),
+            ));
+            let (code, out) = match method.as_str() {
+                "GET" => (
+                    404,
+                    br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"nf"}"#.to_vec(),
+                ),
+                "POST" => (201, body),
+                "DELETE" => (
+                    200,
+                    br#"{"kind":"Status","apiVersion":"v1","status":"Success","code":200}"#
+                        .to_vec(),
+                ),
+                _ => (200, lt_json.clone()),
+            };
+            send.send_response(
+                Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(Body::from(out))
+                    .unwrap(),
+            );
+        }
+    });
+    recorded
+}
+
+fn has(rec: &Recorded, method: &str, path: &str) -> bool {
+    rec.lock()
+        .unwrap()
+        .iter()
+        .any(|(m, p, _)| m == method && p == path)
+}
+
+#[test]
+fn coordinator_job_args_env_labels_and_hardening() {
+    let (ctx, _h) = tokio_ctx();
+    let lt = make_lt(serde_json::json!({}));
+    let job = build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).unwrap();
+    assert_eq!(job.metadata.name.as_deref(), Some("lt1-coordinator"));
+    let owners = job.metadata.owner_references.as_ref().unwrap();
+    assert_eq!(owners[0].uid, "uid-1");
+    assert_eq!(owners[0].kind, "LoadTest");
+    let labels = job.metadata.labels.as_ref().unwrap();
+    assert_eq!(labels["loadbench.dev/loadtest"], "lt1");
+    assert_eq!(labels["loadbench.dev/role"], "coordinator");
+    let spec = job.spec.as_ref().unwrap();
+    assert_eq!(spec.ttl_seconds_after_finished, Some(3600));
+    let pod = spec.template.spec.as_ref().unwrap();
+    assert_eq!(pod.automount_service_account_token, Some(false));
+    assert_eq!(pod.restart_policy.as_deref(), Some("Never"));
+    let c = &pod.containers[0];
+    assert_eq!(c.image.as_deref(), Some("ghcr.io/example/loadbench:test"));
+    let sc = c.security_context.as_ref().unwrap();
+    assert_eq!(sc.allow_privilege_escalation, Some(false));
+    assert_eq!(sc.read_only_root_filesystem, Some(true));
+    let args = c.args.as_ref().unwrap();
+    assert_eq!(args[0], "coordinator");
+    for needle in [
+        "0.0.0.0:50051",
+        "/etc/loadbench/tls/coordinator.key",
+        "/etc/loadbench/spec/loadbench.yaml",
+        "/etc/loadbench/policy/policy.yaml",
+        "$(JOIN_TOKEN)",
+        "5s",
+    ] {
+        assert!(
+            args.iter().any(|a| a == needle),
+            "missing {needle}: {args:?}"
+        );
+    }
+    // The join token comes from the Secret, never inline.
+    let env = c.env.as_ref().unwrap();
+    let sel = env[0]
+        .value_from
+        .as_ref()
+        .unwrap()
+        .secret_key_ref
+        .as_ref()
+        .unwrap();
+    assert_eq!(sel.name, "lt1-mtls");
+    assert_eq!(sel.key, "join-token");
+    // Only coordinator material is projected into the pod.
+    let tls = pod
+        .volumes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|v| v.name == "tls-certs")
+        .unwrap();
+    let keys: Vec<&str> = tls
+        .secret
+        .as_ref()
+        .unwrap()
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|i| i.key.as_str())
+        .collect();
+    assert_eq!(keys, ["ca.crt", "coordinator.crt", "coordinator.key"]);
+}
+
+#[test]
+fn worker_job_parallelism_endpoint_and_policy_flags() {
+    let (ctx, _h) = tokio_ctx();
+    let lt = make_lt(serde_json::json!({ "spec": { "image": "example.invalid/lb:1" } }));
+    let policy = OperatorPolicy {
+        max_rps: Some(500),
+        ..Default::default()
+    };
+    let job = build_worker_job(&lt, &ctx, &policy).unwrap();
+    assert_eq!(job.metadata.name.as_deref(), Some("lt1-workers"));
+    let spec = job.spec.as_ref().unwrap();
+    assert_eq!(spec.parallelism, Some(3));
+    assert_eq!(spec.completions, Some(3));
+    let pod = spec.template.spec.as_ref().unwrap();
+    assert_eq!(pod.automount_service_account_token, Some(false));
+    let c = &pod.containers[0];
+    assert_eq!(c.image.as_deref(), Some("example.invalid/lb:1"));
+    let args = c.args.as_ref().unwrap();
+    assert!(
+        args.iter()
+            .any(|a| a == "https://lt1-coordinator.ns.svc:50051")
+    );
+    assert!(args.iter().any(|a| a == "$(CA_PIN_SHA256)"));
+    let pos = args.iter().position(|a| a == "--max-rps").unwrap();
+    assert_eq!(args[pos + 1], "500");
+    let env_names: Vec<&str> = c
+        .env
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(env_names, ["CA_PIN_SHA256", "JOIN_TOKEN"]);
+    assert_eq!(
+        job.metadata.labels.as_ref().unwrap()["loadbench.dev/role"],
+        "worker"
+    );
+}
+
+#[test]
+fn service_selects_coordinator_pods() {
+    let (ctx, _h) = tokio_ctx();
+    let lt = make_lt(serde_json::json!({}));
+    let svc = build_coordinator_service(&lt, &ctx, &OperatorPolicy::default()).unwrap();
+    assert_eq!(svc.metadata.name.as_deref(), Some("lt1-coordinator"));
+    assert_eq!(
+        svc.metadata.owner_references.as_ref().unwrap()[0].uid,
+        "uid-1"
+    );
+    let spec = svc.spec.unwrap();
+    let sel = spec.selector.unwrap();
+    assert_eq!(sel["loadbench.dev/loadtest"], "lt1");
+    assert_eq!(sel["loadbench.dev/role"], "coordinator");
+    assert_eq!(spec.ports.unwrap()[0].port, 50051);
+}
+
+#[test]
+fn invalid_worker_count_is_rejected() {
+    let (ctx, _h) = tokio_ctx();
+    let lt = make_lt(serde_json::json!({ "spec": { "workers": 0 } }));
+    assert!(build_worker_job(&lt, &ctx, &OperatorPolicy::default()).is_err());
+    let lt = make_lt(serde_json::json!({ "spec": { "workers": 1001 } }));
+    assert!(build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).is_err());
+}
+
+/// Builder tests need a `Context` (and thus a `Client`) but no runtime activity.
+fn tokio_ctx() -> (Arc<Context>, Handle) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    make_ctx(true)
+}
+
+#[tokio::test]
+async fn reconcile_creates_children_and_finalizer() {
+    let (ctx, handle) = make_ctx(true);
+    let lt = make_lt(serde_json::json!({}));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+
+    let reqs = rec.lock().unwrap().clone();
+    let fin = reqs
+        .iter()
+        .find(|(m, p, _)| {
+            m == "PATCH" && p == "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1"
+        })
+        .expect("finalizer patch");
+    assert!(fin.2.contains(FINALIZER));
+    assert!(has(&rec, "POST", "/api/v1/namespaces/ns/secrets"));
+    assert!(has(&rec, "POST", "/api/v1/namespaces/ns/services"));
+    let jobs: Vec<_> = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs")
+        .collect();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().any(|j| j.2.contains("lt1-coordinator")));
+    assert!(jobs.iter().any(|j| j.2.contains("lt1-workers")));
+    let secret = reqs
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p.ends_with("/secrets"))
+        .unwrap();
+    assert!(secret.2.contains("uid-1"), "secret carries owner ref");
+    assert!(!secret.2.contains("loadbench-cluster-ca-key"));
+    assert!(has(
+        &rec,
+        "PATCH",
+        "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1/status"
+    ));
+}
+
+#[tokio::test]
+async fn reconcile_with_cluster_ref_skips_worker_job() {
+    let (ctx, handle) = make_ctx(true);
+    let lt = make_lt(serde_json::json!({
+        "spec": { "clusterRef": "pool1" },
+        "metadata": { "finalizers": [FINALIZER] }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+    let reqs = rec.lock().unwrap().clone();
+    let jobs: Vec<_> = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.ends_with("/jobs"))
+        .collect();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].2.contains("lt1-coordinator"));
+}
+
+#[tokio::test]
+async fn reconcile_delete_cleans_children_and_drops_finalizer() {
+    let (ctx, handle) = make_ctx(true);
+    let lt = make_lt(serde_json::json!({
+        "metadata": {
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+            "finalizers": [FINALIZER]
+        }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+    assert!(has(
+        &rec,
+        "DELETE",
+        "/apis/batch/v1/namespaces/ns/jobs/lt1-workers"
+    ));
+    assert!(has(
+        &rec,
+        "DELETE",
+        "/apis/batch/v1/namespaces/ns/jobs/lt1-coordinator"
+    ));
+    assert!(has(
+        &rec,
+        "DELETE",
+        "/api/v1/namespaces/ns/services/lt1-coordinator"
+    ));
+    assert!(has(
+        &rec,
+        "DELETE",
+        "/api/v1/namespaces/ns/secrets/lt1-mtls"
+    ));
+    let reqs = rec.lock().unwrap().clone();
+    let patch = reqs.iter().find(|(m, _, _)| m == "PATCH").unwrap();
+    assert!(patch.2.contains(r#""finalizers":[]"#), "body: {}", patch.2);
+    assert!(!reqs.iter().any(|(m, _, _)| m == "POST"));
+}
+
+#[tokio::test]
+async fn reconcile_does_nothing_when_not_leader() {
+    let (ctx, handle) = make_ctx(false);
+    let lt = make_lt(serde_json::json!({}));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+    assert!(rec.lock().unwrap().is_empty());
+}

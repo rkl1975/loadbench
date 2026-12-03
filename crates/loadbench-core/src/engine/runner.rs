@@ -1367,6 +1367,9 @@ impl ScenarioRunner {
             .shared_vars
             .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
 
+        #[cfg(feature = "llm")]
+        check_prompt_dataset_columns(&spec, &feeders)?;
+
         let (stream_feeders, feeders): (Vec<_>, Vec<_>) =
             feeders.into_iter().partition(|(name, _)| {
                 spec.scenarios
@@ -6729,6 +6732,45 @@ enum GrpcAttemptError {
 enum WsAttemptError {
     Interrupted,
     Protocol(ProtocolError),
+}
+
+/// Fail before any load when an `sse.llm.prompt_dataset` feeder is missing, or is a CSV feeder
+/// whose header row lacks `prompt_column` (JSONL / NDJSON rows are checked per iteration).
+#[cfg(feature = "llm")]
+fn check_prompt_dataset_columns(
+    spec: &Spec,
+    feeders: &[(String, Arc<Feeder>)],
+) -> Result<(), RunnerError> {
+    for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+        for (st_idx, st) in sc.steps.iter().enumerate() {
+            let Some(req) = st.sse.as_ref().and_then(|s| s.llm.as_ref()) else {
+                continue;
+            };
+            let Some(dataset) = req.prompt_dataset.as_deref() else {
+                continue;
+            };
+            let path = format!("/scenarios/{sc_idx}/steps/{st_idx}/sse/llm");
+            let Some((_, feeder)) = feeders.iter().find(|(name, _)| name == dataset) else {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/prompt_dataset"),
+                    message: format!(
+                        "sse.llm.prompt_dataset '{dataset}' does not name an opened feeder"
+                    ),
+                }));
+            };
+            let column = req.prompt_column();
+            if !feeder.headers().is_empty() && !feeder.headers().iter().any(|h| h == column) {
+                return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                    instance_path: format!("{path}/prompt_column"),
+                    message: format!(
+                        "feeder '{dataset}' has no column '{column}' (columns: {})",
+                        feeder.headers().join(", ")
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run one SSE step. Steps carrying an LLM profile go through the single LLM choke point

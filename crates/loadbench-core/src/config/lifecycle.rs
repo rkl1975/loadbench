@@ -9,8 +9,8 @@ use super::ConfigError;
 use super::checks::{compile_jsonpath, validate_check};
 use super::types::{
     ExtractSource, GraphQlRequestConfig, GrpcMode, GrpcStepConfig, HooksConfig, LlmProfile,
-    MAX_STREAM_FEEDER_MESSAGES, RhaiScriptSource, SpecKind, SsePreset, SseStepConfig, StepConfig,
-    WsStepConfig, parse_duration,
+    LlmRequestConfig, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_STREAM_FEEDER_MESSAGES,
+    RhaiScriptSource, SpecKind, SsePreset, SseStepConfig, StepConfig, WsStepConfig, parse_duration,
 };
 
 /// Ordered list of HTTP steps executed once before load phases begin.
@@ -148,6 +148,224 @@ fn validate_llm_profile(
             "sse.preset is not valid when kind is 'llm'".to_string(),
         ));
     }
+    validate_custom_paths(effective, sse, &err)?;
+    match &sse.llm {
+        Some(request) => validate_llm_request(effective, sse, request, instance_path),
+        None => Ok(()),
+    }
+}
+
+/// Validate the `sse.llm` request preset (prompt / dataset / sampling / tools).
+///
+/// Feeder existence for `prompt_dataset` is a spec-level check
+/// (`config::validate_prompt_dataset_references`).
+fn validate_llm_request(
+    effective: Option<LlmProfile>,
+    sse: &SseStepConfig,
+    req: &LlmRequestConfig,
+    instance_path: &str,
+) -> Result<(), ConfigError> {
+    let base = format!("{instance_path}/llm");
+    let err = |suffix: &str, message: String| ConfigError::SemanticValidation {
+        instance_path: format!("{base}{suffix}"),
+        message,
+    };
+    let Some(profile) = effective else {
+        return Err(err(
+            "",
+            "sse.llm requires an LLM profile: set sse.profile or use kind 'llm'".to_string(),
+        ));
+    };
+    if profile == LlmProfile::CustomSse {
+        return Err(err(
+            "",
+            "sse.llm cannot render a request body for profile 'custom_sse' (unknown wire format); use sse.json or sse.body".to_string(),
+        ));
+    }
+    for (field, set) in [
+        ("json", sse.json.is_some()),
+        ("body", sse.body.is_some()),
+        ("preset", sse.preset.is_some()),
+        ("graphql", sse.graphql.is_some()),
+    ] {
+        if set {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: format!("{instance_path}/{field}"),
+                message: format!(
+                    "sse.{field} cannot be combined with sse.llm (the request body is rendered from sse.llm)"
+                ),
+            });
+        }
+    }
+
+    let blank = |v: &Option<String>| v.as_deref().is_some_and(|s| s.trim().is_empty());
+    match (&req.prompt, &req.prompt_dataset) {
+        (Some(_), Some(_)) => {
+            return Err(err(
+                "/prompt_dataset",
+                "sse.llm.prompt and sse.llm.prompt_dataset are mutually exclusive".to_string(),
+            ));
+        }
+        (None, None) => {
+            return Err(err(
+                "",
+                "sse.llm requires either 'prompt' (template) or 'prompt_dataset' (feeder name)"
+                    .to_string(),
+            ));
+        }
+        _ => {}
+    }
+    for (field, value) in [
+        ("prompt", &req.prompt),
+        ("prompt_dataset", &req.prompt_dataset),
+        ("prompt_column", &req.prompt_column),
+        ("system_prompt", &req.system_prompt),
+        ("model", &req.model),
+    ] {
+        if blank(value) {
+            return Err(err(
+                &format!("/{field}"),
+                format!("sse.llm.{field} must not be empty"),
+            ));
+        }
+    }
+    if req.prompt_column.is_some() && req.prompt_dataset.is_none() {
+        return Err(err(
+            "/prompt_column",
+            "sse.llm.prompt_column requires sse.llm.prompt_dataset".to_string(),
+        ));
+    }
+
+    match profile {
+        LlmProfile::GeminiSse if req.model.is_some() => {
+            return Err(err(
+                "/model",
+                "profile 'gemini_sse' takes the model in sse.path (e.g. /v1beta/models/<model>:streamGenerateContent?alt=sse), not sse.llm.model".to_string(),
+            ));
+        }
+        LlmProfile::OpenaiChat | LlmProfile::OpenaiResponses | LlmProfile::AnthropicMessages
+            if req.model.is_none() =>
+        {
+            return Err(err(
+                "/model",
+                format!("profile '{}' requires sse.llm.model", profile.as_str()),
+            ));
+        }
+        _ => {}
+    }
+
+    match req.max_tokens {
+        Some(0) => {
+            return Err(err(
+                "/max_tokens",
+                "sse.llm.max_tokens must be at least 1".to_string(),
+            ));
+        }
+        Some(n) if n > u64::from(u32::MAX) => {
+            return Err(err(
+                "/max_tokens",
+                format!("sse.llm.max_tokens must not exceed {}", u32::MAX),
+            ));
+        }
+        None if profile == LlmProfile::AnthropicMessages => {
+            return Err(err(
+                "/max_tokens",
+                "profile 'anthropic_messages' requires sse.llm.max_tokens (the Messages API rejects requests without it)".to_string(),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(t) = req.temperature
+        && !(t.is_finite() && (0.0..=MAX_LLM_TEMPERATURE).contains(&t))
+    {
+        return Err(err(
+            "/temperature",
+            format!("sse.llm.temperature must be between 0.0 and {MAX_LLM_TEMPERATURE}"),
+        ));
+    }
+
+    if req.tools.len() > MAX_LLM_TOOLS {
+        return Err(err(
+            "/tools",
+            format!("sse.llm.tools must not have more than {MAX_LLM_TOOLS} entries"),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, tool) in req.tools.iter().enumerate() {
+        let tool_err =
+            |suffix: &str, message: String| err(&format!("/tools/{idx}{suffix}"), message);
+        let valid_name = !tool.name.is_empty()
+            && tool.name.len() <= 64
+            && tool
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid_name {
+            return Err(tool_err(
+                "/name",
+                format!(
+                    "tool name '{}' must match ^[A-Za-z0-9_-]{{1,64}}$",
+                    tool.name
+                ),
+            ));
+        }
+        if !seen.insert(tool.name.as_str()) {
+            return Err(tool_err(
+                "/name",
+                format!("duplicate tool name '{}'", tool.name),
+            ));
+        }
+        let Some(params) = tool.parameters.as_object() else {
+            return Err(tool_err(
+                "/parameters",
+                "tool parameters must be a JSON Schema object".to_string(),
+            ));
+        };
+        if params
+            .get("type")
+            .is_some_and(|t| t.as_str() != Some("object"))
+        {
+            return Err(tool_err(
+                "/parameters/type",
+                "tool parameters schema must describe an object (type: object)".to_string(),
+            ));
+        }
+        jsonschema::validator_for(&tool.parameters).map_err(|e| {
+            tool_err(
+                "/parameters",
+                format!("tool parameters is not a valid JSON Schema: {e}"),
+            )
+        })?;
+    }
+
+    if let Some(extra) = &req.extra_body {
+        let reserved = profile.reserved_request_keys();
+        if let Some(key) = extra.keys().find(|k| reserved.contains(&k.as_str())) {
+            return Err(err(
+                &format!("/extra_body/{key}"),
+                format!(
+                    "sse.llm.extra_body may not set '{key}'; it is rendered from sse.llm for profile '{}'",
+                    profile.as_str()
+                ),
+            ));
+        }
+        for key in ["stream_options", "generationConfig"] {
+            if extra.get(key).is_some_and(|v| !v.is_object()) {
+                return Err(err(
+                    &format!("/extra_body/{key}"),
+                    format!("sse.llm.extra_body.{key} must be an object"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_custom_paths(
+    effective: Option<LlmProfile>,
+    sse: &SseStepConfig,
+    err: &dyn Fn(&str, String) -> ConfigError,
+) -> Result<(), ConfigError> {
     match (effective, &sse.custom) {
         (Some(LlmProfile::CustomSse), None) => Err(err(
             "/custom",

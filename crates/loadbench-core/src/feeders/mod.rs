@@ -6,6 +6,8 @@
 //! - Indexed modes (`per_vu`, `random`, `zipf`) build a startup `Vec<u64>` byte-offset index
 //!   using a buffered `std::fs::File` and serve rows via `pread` (`FileExt::read_at` on Unix).
 
+#[cfg(feature = "llm")]
+pub mod llm_prompt;
 #[cfg(feature = "object-store")]
 pub mod object_store;
 pub mod template;

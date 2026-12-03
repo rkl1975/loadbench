@@ -8,6 +8,8 @@ pub mod grpc;
 pub mod h3;
 #[cfg(feature = "llm")]
 pub mod llm;
+#[cfg(feature = "llm")]
+pub mod llm_request;
 #[cfg(feature = "protocols")]
 pub mod sse;
 #[cfg(feature = "protocols")]

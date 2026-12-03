@@ -26,7 +26,7 @@ replay: ...                           # Required for kind: "replay" (forbidden o
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 
-*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` require `--features llm`; disabled features fail fast with exit `3`.)*
+*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` / `sse.llm` require `--features llm`; disabled features fail fast with exit `3`.)*
 
 ---
 
@@ -319,6 +319,58 @@ scenarios:
 ```
 
 Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`) and its body is not decoded. Label cardinality is the same as SSE (`<step>`, `<step>:ttfe`, `<step>:inter_event`). Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
+
+### Prompt / corpus presets (`sse.llm`)
+
+Instead of hand-writing `sse.json`, an LLM step can declare an `sse.llm` block. loadbench then renders a valid provider request body on **every VU iteration**, so prompts drawn from a dataset are always correctly JSON-escaped (quotes, newlines and backslashes in a row cannot break the body, unlike a `{{var}}` placed inside `sse.json`).
+
+| Field | Type | Notes |
+|---|---|---|
+| `model` | string template | Required for `openai_chat`, `openai_responses`, `anthropic_messages`; rejected for `gemini_sse` (the model is part of `sse.path`, e.g. `/v1beta/models/<model>:streamGenerateContent?alt=sse`). |
+| `system_prompt` | string template | Optional. |
+| `prompt` | string template | User prompt. Exactly one of `prompt` / `prompt_dataset` is required. |
+| `prompt_dataset` | feeder name | Names a `feeders:` entry (CSV, JSONL or NDJSON, any `mode`). Each iteration's row supplies the prompt. Must not be a gRPC `stream_feeder`. |
+| `prompt_column` | string | Column of `prompt_dataset` holding the prompt (default `prompt`). CSV headers are checked before the run (exit `3`); JSONL / NDJSON rows missing it fail that iteration. |
+| `max_tokens` | integer `1..=4294967295` (or `${ENV}`) | Required for `anthropic_messages`. Sent as `max_tokens` (chat, Anthropic), `max_output_tokens` (Responses) or `generationConfig.maxOutputTokens` (Gemini). |
+| `temperature` | number `0.0..=2.0` (or `${ENV}`) | Optional. |
+| `tools[]` | `{ name, description?, parameters? }` | Up to 128 function tools. `name` matches `^[A-Za-z0-9_-]{1,64}$` and is unique; `parameters` is a JSON Schema object (`type: object`, default `{type: object, properties: {}}`) and must compile as a JSON Schema. |
+| `extra_body` | object | Extra top-level fields (e.g. `top_p`). Fields the preset renders are rejected; `stream_options` (`openai_chat`) and `generationConfig` (`gemini_sse`) are merged key by key. |
+
+`sse.llm` needs an LLM profile (`kind: llm` or `sse.profile`), cannot be combined with `sse.json`, `sse.body`, `sse.preset` or `sse.graphql`, and is not available for `custom_sse` (its wire format is unknown). The rendered bodies are:
+
+| `profile` | Body |
+|---|---|
+| `openai_chat` | `{model, messages: [system?, user], stream: true, stream_options: {include_usage: true}, max_tokens?, temperature?, tools?: [{type: function, function: {name, description, parameters}}]}` |
+| `openai_responses` | `{model, instructions?, input: [user], stream: true, max_output_tokens?, temperature?, tools?: [{type: function, name, description, parameters}]}` |
+| `anthropic_messages` | `{model, system?, messages: [user], stream: true, max_tokens, temperature?, tools?: [{name, description, input_schema}]}` |
+| `gemini_sse` | `{systemInstruction?: {parts: [{text}]}, contents: [{role: user, parts: [{text}]}], generationConfig?: {maxOutputTokens, temperature}, tools?: [{functionDeclarations: [...]}]}` |
+
+```yaml
+feeders:
+  prompts: { path: "./prompts.jsonl", mode: "random" }   # {"prompt": "..."} per line
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          headers: { authorization: "Bearer ${LLM_API_KEY}" }
+          llm:
+            model: "example-model"
+            system_prompt: "Answer in one sentence."
+            prompt_dataset: "prompts"
+            max_tokens: "${LLM_MAX_TOKENS}"
+            temperature: 0.2
+            tools:
+              - name: "get_weather"
+                description: "Current weather for a city"
+                parameters:
+                  type: "object"
+                  properties: { city: { type: "string" } }
+                  required: ["city"]
+```
+
+**Input-token fallback.** For every LLM request (preset-rendered or hand-written `sse.json`) loadbench derives a deterministic prompt estimate from the outgoing body: `ceil(chars / 4)` over the Unicode characters of the prompt-bearing fields (system text, message text, and the compact JSON of `tools`; `role` / `type` values are not counted). It is used whenever the server does not report `usage.prompt_tokens`, mirroring the output-token fallback above. The requested output cap and model are read from the same body. See [`examples/llm-prompt-dataset.yaml`](../examples/llm-prompt-dataset.yaml).
 
 ---
 

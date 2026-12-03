@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::protocols::llm::{LlmCallOutcome, LlmObserver, LlmStreamSpec, StreamEnd};
+use crate::protocols::llm_request::LlmRequestEstimate;
 use crate::protocols::{
     ProtocolConnector, ProtocolError, SseConfig, SseStreamSummary, run_sse_stream_observed,
 };
@@ -45,15 +46,23 @@ pub struct LlmCall {
 struct CancelGuard<'a> {
     observer: LlmObserver,
     profile: crate::config::LlmProfile,
+    request: LlmRequestEstimate,
     sink: &'a dyn LlmOutcomeSink,
     armed: bool,
+}
+
+impl CancelGuard<'_> {
+    fn outcome(&self, end: StreamEnd) -> LlmCallOutcome {
+        let mut outcome = self.observer.outcome(self.profile, end);
+        outcome.request = self.request.clone();
+        outcome
+    }
 }
 
 impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.sink
-                .record(&self.observer.outcome(self.profile, StreamEnd::Cancelled));
+            self.sink.record(&self.outcome(StreamEnd::Cancelled));
         }
     }
 }
@@ -70,6 +79,8 @@ impl Drop for CancelGuard<'_> {
 ///   `outcome.aborted`; both keep the partial `emitted_chars`/`usage` seen so far so the cost
 ///   ledger can settle the call.
 /// * HTTP 429 sets `outcome.rate_limited` (+ `retry_after`).
+/// * `outcome.request` ([`LlmRequestEstimate`]) is derived from `sse_cfg.body` before dialing:
+///   the `ceil(chars / 4)` prompt estimate, the requested `max_tokens` and the model.
 pub async fn run_llm_call(
     connector: &ProtocolConnector,
     sse_cfg: &SseConfig,
@@ -80,6 +91,11 @@ pub async fn run_llm_call(
     let mut guard = CancelGuard {
         observer: LlmObserver::new(spec),
         profile: spec.profile,
+        request: LlmRequestEstimate::from_body(
+            spec.profile,
+            sse_cfg.uri.path(),
+            sse_cfg.body.as_deref(),
+        ),
         sink,
         armed: true,
     };
@@ -90,7 +106,7 @@ pub async fn run_llm_call(
         Err(ProtocolError::Timeout { .. }) => StreamEnd::TimedOut,
         Err(_) => StreamEnd::Failed,
     };
-    let outcome = guard.observer.outcome(spec.profile, end);
+    let outcome = guard.outcome(end);
     sink.record(&outcome);
     LlmCall { outcome, stream }
 }
@@ -109,6 +125,9 @@ pub struct LlmRunStats {
     pub completion_tokens: AtomicU64,
     pub cached_tokens: AtomicU64,
     pub reasoning_tokens: AtomicU64,
+    /// Input tokens of answered calls (2xx/4xx/5xx headers, not 429): server `prompt_tokens`
+    /// where reported, else the request body's `char/4` estimate.
+    pub input_tokens: AtomicU64,
     /// Characters emitted by the model (content + reasoning + tool call text).
     pub emitted_chars: AtomicU64,
     /// Output tokens, server-reported where available else the char/4 estimate.
@@ -128,6 +147,7 @@ pub struct LlmRunTotals {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
+    pub input_tokens: u64,
     pub emitted_chars: u64,
     pub output_tokens: u64,
     pub tool_calls: u64,
@@ -165,6 +185,10 @@ impl LlmRunStats {
             self.reasoning_tokens
                 .fetch_add(u.reasoning_tokens.unwrap_or(0), Ordering::Relaxed);
         }
+        if o.headers_received && !o.rate_limited {
+            self.input_tokens
+                .fetch_add(o.prompt_tokens().0, Ordering::Relaxed);
+        }
         self.emitted_chars
             .fetch_add(o.emitted_chars, Ordering::Relaxed);
         self.output_tokens
@@ -187,6 +211,7 @@ impl LlmRunStats {
             completion_tokens: g(&self.completion_tokens),
             cached_tokens: g(&self.cached_tokens),
             reasoning_tokens: g(&self.reasoning_tokens),
+            input_tokens: g(&self.input_tokens),
             emitted_chars: g(&self.emitted_chars),
             output_tokens: g(&self.output_tokens),
             tool_calls: g(&self.tool_calls),
@@ -206,6 +231,7 @@ mod tests {
         drop(CancelGuard {
             observer: LlmObserver::new(&spec),
             profile: spec.profile,
+            request: LlmRequestEstimate::default(),
             sink: &stats,
             armed: true,
         });
@@ -214,6 +240,7 @@ mod tests {
         drop(CancelGuard {
             observer: LlmObserver::new(&spec),
             profile: spec.profile,
+            request: LlmRequestEstimate::default(),
             sink: &stats,
             armed: false,
         });
@@ -251,5 +278,53 @@ mod tests {
         );
         assert_eq!(t.emitted_chars, 9);
         NoopLlmSink.record(&o2);
+    }
+
+    #[test]
+    fn input_tokens_use_server_usage_else_request_estimate_for_answered_calls() {
+        let stats = LlmRunStats::default();
+        let request = LlmRequestEstimate::from_body(
+            LlmProfile::OpenaiChat,
+            "/v1/chat/completions",
+            Some(br#"{"messages":[{"role":"user","content":"abcdefghij"}]}"#),
+        );
+        assert_eq!(request.estimated_prompt_tokens, 3, "ceil(10 / 4)");
+
+        // Answered, no usage: estimate.
+        let mut est = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        est.headers_received = true;
+        est.status = Some(200);
+        est.request = request.clone();
+        assert_eq!(
+            est.prompt_tokens(),
+            (3, crate::protocols::llm::TokenSource::Estimated)
+        );
+        stats.record(&est);
+
+        // Answered with usage: server value wins.
+        let mut server = est.clone();
+        server.usage = Some(crate::protocols::llm::LlmUsage {
+            prompt_tokens: Some(40),
+            ..Default::default()
+        });
+        assert_eq!(
+            server.prompt_tokens(),
+            (40, crate::protocols::llm::TokenSource::Server)
+        );
+        stats.record(&server);
+
+        // 429 and never-answered calls consume no input.
+        let mut limited = est.clone();
+        limited.status = Some(429);
+        limited.rate_limited = true;
+        stats.record(&limited);
+        let mut unanswered = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        unanswered.request = request;
+        stats.record(&unanswered);
+
+        let t = stats.snapshot();
+        assert_eq!(t.calls, 4);
+        assert_eq!(t.input_tokens, 3 + 40);
+        assert_eq!(t.prompt_tokens, 40);
     }
 }

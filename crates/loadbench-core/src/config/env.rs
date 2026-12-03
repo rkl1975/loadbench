@@ -367,6 +367,8 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
             ["ws", "ping_interval" | "send_interval"] => return ScalarCoercionKind::Duration,
             ["sse", "max_events"] => return ScalarCoercionKind::Integer,
             ["sse", "collect_events"] => return ScalarCoercionKind::Boolean,
+            ["sse", "llm", "max_tokens"] => return ScalarCoercionKind::Integer,
+            ["sse", "llm", "temperature"] => return ScalarCoercionKind::Number,
             [
                 "checks",
                 _,

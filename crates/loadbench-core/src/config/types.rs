@@ -96,6 +96,50 @@ impl LlmProfile {
             Self::CustomSse => "custom_sse",
         }
     }
+
+    /// Top-level request-body keys rendered by the `sse.llm` preset for this profile; they may
+    /// not be supplied through `sse.llm.extra_body`. (`stream_options` for `openai_chat` and
+    /// `generationConfig` for `gemini_sse` are deliberately merge-able.)
+    #[must_use]
+    pub const fn reserved_request_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenaiChat => &[
+                "model",
+                "messages",
+                "stream",
+                "max_tokens",
+                "max_completion_tokens",
+                "temperature",
+                "tools",
+            ],
+            Self::OpenaiResponses => &[
+                "model",
+                "input",
+                "instructions",
+                "stream",
+                "max_output_tokens",
+                "temperature",
+                "tools",
+            ],
+            Self::AnthropicMessages => &[
+                "model",
+                "system",
+                "messages",
+                "stream",
+                "max_tokens",
+                "temperature",
+                "tools",
+            ],
+            Self::GeminiSse => &[
+                "contents",
+                "systemInstruction",
+                "system_instruction",
+                "generation_config",
+                "tools",
+            ],
+            Self::CustomSse => &[],
+        }
+    }
 }
 
 /// JSONPath selectors for `profile: custom_sse`, applied to each JSON `data:` payload.
@@ -119,6 +163,79 @@ pub struct LlmCustomPaths {
     pub cached_tokens: Option<String>,
     #[serde(default)]
     pub reasoning_tokens: Option<String>,
+}
+
+/// Default feeder column read by `sse.llm.prompt_dataset`.
+pub const DEFAULT_PROMPT_COLUMN: &str = "prompt";
+/// Upper bound on `sse.llm.tools[]` entries.
+pub const MAX_LLM_TOOLS: usize = 128;
+/// Upper bound on `sse.llm.temperature`.
+pub const MAX_LLM_TEMPERATURE: f64 = 2.0;
+
+/// Provider request preset for an LLM step (`sse.llm`, M6 `llm` feature).
+///
+/// Instead of a hand-written `sse.json` body, loadbench renders a valid request body for the
+/// step's [`LlmProfile`] on every VU iteration from these fields. `model`, `system_prompt` and
+/// `prompt` are `{{var}}` templates; `prompt_dataset` names a `feeders:` entry (CSV / JSONL /
+/// NDJSON) whose `prompt_column` supplies the user prompt for the iteration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmRequestConfig {
+    /// Model name sent in the body (`openai_*`, `anthropic_messages`). `gemini_sse` carries the
+    /// model in `sse.path` instead.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// System prompt template.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// User prompt template (exclusive with `prompt_dataset`).
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Name of a `feeders:` entry that supplies one user prompt per iteration.
+    #[serde(default)]
+    pub prompt_dataset: Option<String>,
+    /// Column of `prompt_dataset` holding the prompt (default `prompt`).
+    #[serde(default)]
+    pub prompt_column: Option<String>,
+    /// Maximum output tokens (provider field name chosen per profile).
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Sampling temperature, `0.0..=2.0`.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Function tools offered to the model; each `parameters` is a JSON Schema object.
+    #[serde(default)]
+    pub tools: Vec<LlmToolConfig>,
+    /// Extra top-level body fields (e.g. `top_p`), merged without overriding rendered fields.
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Map<String, Value>>,
+}
+
+impl LlmRequestConfig {
+    /// Effective `prompt_dataset` column.
+    #[must_use]
+    pub fn prompt_column(&self) -> &str {
+        self.prompt_column
+            .as_deref()
+            .unwrap_or(DEFAULT_PROMPT_COLUMN)
+    }
+}
+
+/// One function tool offered to the model (`sse.llm.tools[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmToolConfig {
+    /// Function name, `^[A-Za-z0-9_-]{1,64}$`, unique per step.
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// JSON Schema of the arguments object (default: an empty object schema).
+    #[serde(default = "default_tool_parameters")]
+    pub parameters: Value,
+}
+
+fn default_tool_parameters() -> Value {
+    serde_json::json!({ "type": "object", "properties": {} })
 }
 
 /// Recorded-trace source format for `kind: replay`.
@@ -778,6 +895,10 @@ pub struct SseStepConfig {
     /// JSONPath selectors, required when and only when `profile: custom_sse`.
     #[serde(default)]
     pub custom: Option<LlmCustomPaths>,
+    /// Provider request preset rendered per iteration (requires an LLM profile; exclusive with
+    /// `json` / `body` / `preset`).
+    #[serde(default)]
+    pub llm: Option<LlmRequestConfig>,
 }
 
 impl Default for SseStepConfig {
@@ -794,6 +915,7 @@ impl Default for SseStepConfig {
             graphql: None,
             profile: None,
             custom: None,
+            llm: None,
         }
     }
 }

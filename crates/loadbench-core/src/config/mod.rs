@@ -22,13 +22,14 @@ pub use lifecycle::{
     validate_step_for_kind,
 };
 pub use types::{
-    AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
-    ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
-    GrpcStepConfig, HooksConfig, LlmCustomPaths, LlmProfile, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED,
-    MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
-    ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
-    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
-    WsStepConfig, WsSubprotocol, parse_duration,
+    AbortOnConfig, BackoffStrategy, CheckConfig, DEFAULT_PROMPT_COLUMN, ExecutorKind,
+    ExtractConfig, ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode,
+    GraphQlRequestConfig, GrpcMode, GrpcSpecConfig, GrpcStepConfig, HooksConfig, LlmCustomPaths,
+    LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS,
+    MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig,
+    PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource,
+    SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig,
+    StepProtocol, TelemetryConfig, Timeouts, WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -404,10 +405,18 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     // 1b. llm (`kind: llm` or any step with `sse.profile`); the feature implies `protocols`.
     if spec.kind == SpecKind::Llm {
         required.push(("llm", "llm", "/kind".to_string()));
-    } else if let Some((path, _)) = all_spec_steps(spec)
-        .find(|(_, step)| step.sse.as_ref().is_some_and(|s| s.profile.is_some()))
-    {
-        required.push(("llm", "llm", format!("{path}/sse/profile")));
+    } else if let Some((path, sse)) = all_spec_steps(spec).find_map(|(path, step)| {
+        step.sse
+            .as_ref()
+            .filter(|s| s.profile.is_some() || s.llm.is_some())
+            .map(|s| (path, s))
+    }) {
+        let field = if sse.profile.is_some() {
+            "profile"
+        } else {
+            "llm"
+        };
+        required.push(("llm", "llm", format!("{path}/sse/{field}")));
     }
 
     // 2. http3
@@ -819,10 +828,11 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
                 path: "/kind".to_string(),
             });
         }
-        let has_profile = |step: &Value| {
-            step.get("sse")
-                .and_then(|s| s.get("profile"))
-                .is_some_and(|p| !p.is_null())
+        let llm_field = |step: &Value| -> Option<&'static str> {
+            let sse = step.get("sse")?;
+            ["profile", "llm"]
+                .into_iter()
+                .find(|k| sse.get(*k).is_some_and(|p| !p.is_null()))
         };
         let mut groups: Vec<(String, &Value)> = Vec::new();
         for key in ["setup", "teardown"] {
@@ -857,11 +867,11 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
             }
         }
         for (path, step) in groups {
-            if has_profile(step) {
+            if let Some(field) = llm_field(step) {
                 return Err(ConfigError::UnsupportedFeature {
                     feature: "llm",
                     capability: "llm",
-                    path: format!("{path}/sse/profile"),
+                    path: format!("{path}/sse/{field}"),
                 });
             }
         }
@@ -1117,6 +1127,8 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
             ["ws", "frames" | "max_events"] => Some(Value::Number(1u64.into())),
             ["sse", "max_events"] => Some(Value::Number(usize::MAX.into())),
             ["sse", "collect_events"] => Some(Value::Bool(true)),
+            ["sse", "llm", "max_tokens"] => Some(Value::Number(1u64.into())),
+            ["sse", "llm", "temperature"] => Number::from_f64(0.0).map(Value::Number),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),
             ["checks", _, "grpc_status"] => Some(Value::Number(0u64.into())),
             [
@@ -1475,6 +1487,45 @@ fn validate_spec_semantics_inner(
     }
 
     validate_stream_feeder_references(spec)?;
+    validate_prompt_dataset_references(spec)?;
+    Ok(())
+}
+
+/// `sse.llm.prompt_dataset` must name a `feeders:` entry that is drawn once per iteration
+/// (i.e. not a gRPC `stream_feeder`). SSE steps only exist in `scenarios`, so lifecycle steps
+/// (HTTP-only) never reach here.
+fn validate_prompt_dataset_references(spec: &Spec) -> Result<(), ConfigError> {
+    let dataset_of = |step: &StepConfig| {
+        step.sse
+            .as_ref()
+            .and_then(|s| s.llm.as_ref())
+            .and_then(|l| l.prompt_dataset.clone())
+    };
+    for (path, step) in scenario_steps(spec) {
+        let Some(name) = dataset_of(step) else {
+            continue;
+        };
+        let instance_path = format!("{path}/sse/llm/prompt_dataset");
+        if !spec.feeders.contains_key(&name) {
+            return Err(ConfigError::SemanticValidation {
+                instance_path,
+                message: format!(
+                    "sse.llm.prompt_dataset '{name}' does not name an entry in 'feeders'"
+                ),
+            });
+        }
+        let is_stream_feeder = scenario_steps(spec).any(|(_, st)| {
+            st.grpc.as_ref().and_then(|g| g.stream_feeder.as_deref()) == Some(name.as_str())
+        });
+        if is_stream_feeder {
+            return Err(ConfigError::SemanticValidation {
+                instance_path,
+                message: format!(
+                    "feeder '{name}' is a grpc.stream_feeder and cannot be a prompt_dataset"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1771,6 +1822,8 @@ fn marked_to_json(
 
 #[cfg(test)]
 mod grpc_streaming_tests;
+#[cfg(test)]
+mod llm_request_tests;
 #[cfg(test)]
 mod llm_tests;
 #[cfg(test)]

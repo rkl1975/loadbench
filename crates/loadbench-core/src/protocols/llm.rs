@@ -885,6 +885,9 @@ pub struct LlmCallOutcome {
     pub retry_after: Option<Duration>,
     pub events_decoded: u64,
     pub malformed_events: u64,
+    /// Request-side facts (prompt `char/4` estimate, requested `max_tokens`, model), set by the
+    /// LLM choke point from the outgoing body before dialing.
+    pub request: super::llm_request::LlmRequestEstimate,
 }
 
 impl LlmCallOutcome {
@@ -911,7 +914,18 @@ impl LlmCallOutcome {
             retry_after: None,
             events_decoded: 0,
             malformed_events: 0,
+            request: super::llm_request::LlmRequestEstimate::default(),
         }
+    }
+
+    /// Input tokens: server `usage.prompt_tokens` when reported, else the request body's
+    /// deterministic `ceil(prompt_chars / 4)` estimate.
+    #[must_use]
+    pub fn prompt_tokens(&self) -> (u64, TokenSource) {
+        self.usage.and_then(|u| u.prompt_tokens).map_or(
+            (self.request.estimated_prompt_tokens, TokenSource::Estimated),
+            |n| (n, TokenSource::Server),
+        )
     }
 
     /// Output tokens (server value else char/4 estimate) and where they came from.
@@ -987,6 +1001,7 @@ impl LlmObserver {
             retry_after: self.retry_after,
             events_decoded: self.acc.events_decoded(),
             malformed_events: self.acc.malformed_events(),
+            request: super::llm_request::LlmRequestEstimate::default(),
         }
     }
 }

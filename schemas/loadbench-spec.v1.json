@@ -395,7 +395,52 @@
           "type": "string",
           "enum": ["openai_chat", "openai_responses", "anthropic_messages", "gemini_sse", "custom_sse"]
         },
-        "custom": { "$ref": "#/$defs/llmCustomPaths" }
+        "custom": { "$ref": "#/$defs/llmCustomPaths" },
+        "llm": { "$ref": "#/$defs/llmRequest" }
+      }
+    },
+    "llmRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "system_prompt": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string", "minLength": 1 },
+        "prompt_dataset": { "type": "string", "minLength": 1 },
+        "prompt_column": { "type": "string", "minLength": 1 },
+        "max_tokens": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "temperature": {
+          "oneOf": [
+            { "type": "number", "minimum": 0, "maximum": 2 },
+            { "$ref": "#/$defs/envPlaceholder" }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "$ref": "#/$defs/llmTool" }
+        },
+        "extra_body": { "type": "object" }
+      },
+      "not": { "required": ["prompt", "prompt_dataset"] },
+      "anyOf": [
+        { "required": ["prompt"] },
+        { "required": ["prompt_dataset"] }
+      ]
+    },
+    "llmTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "description": { "type": "string" },
+        "parameters": { "type": "object" }
       }
     },
     "llmCustomPaths": {

@@ -1,0 +1,56 @@
+# LLM corpus benchmark with the `sse.llm` prompt preset (requires `--features llm`).
+#
+# Each VU iteration draws one row from `prompts` (CSV, JSONL or NDJSON) and loadbench renders a
+# valid provider request body for the step's profile; prompt text is JSON-escaped for you.
+# Swap `profile` for `openai_responses`, `anthropic_messages` (needs `max_tokens`) or
+# `gemini_sse` (drop `model`; put it in `sse.path`) without touching the preset.
+version: "1"
+kind: "llm"
+target: "https://llm.staging.example.com"
+
+safety:
+  allow_hosts:
+    - "llm.staging.example.com"
+  max_in_flight: 8
+
+feeders:
+  prompts:
+    path: "./examples/llm-prompts.jsonl"
+    mode: "random"
+
+phases:
+  - name: "corpus"
+    executor: "constant-vus"
+    vus: 2
+    duration: "30s"
+
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"
+          headers:
+            authorization: "Bearer ${LLM_API_KEY}"
+          llm:
+            model: "example-model"
+            system_prompt: "You are a concise assistant."
+            prompt_dataset: "prompts"      # feeder name; column defaults to `prompt`
+            max_tokens: 256
+            temperature: 0.2
+            tools:
+              - name: "get_weather"
+                description: "Current weather for a city"
+                parameters:
+                  type: "object"
+                  properties:
+                    city: { type: "string" }
+                  required: ["city"]
+            extra_body:
+              top_p: 0.9
+        checks:
+          - status: 200
+
+thresholds:
+  - "http_req_failed < 0.01"

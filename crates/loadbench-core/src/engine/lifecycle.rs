@@ -204,6 +204,9 @@ pub enum CompiledStepKind {
         /// LLM decoding recipe; `Some` for `kind: llm` steps and steps with `sse.profile`.
         #[cfg(feature = "llm")]
         llm: Option<crate::protocols::llm::LlmStreamSpec>,
+        /// `sse.llm` request preset; when `Some` it renders the body instead of `body_template`.
+        #[cfg(feature = "llm")]
+        llm_request: Option<Box<crate::feeders::llm_prompt::CompiledLlmPrompt>>,
     },
 }
 
@@ -521,6 +524,26 @@ impl CompiledStep {
                         ),
                         None => None,
                     };
+                #[cfg(feature = "llm")]
+                let llm_request = match (&llm, &sse.llm) {
+                    (Some(stream), Some(cfg)) => Some(Box::new(
+                        crate::feeders::llm_prompt::CompiledLlmPrompt::compile(stream.profile, cfg)
+                            .map_err(|e| LifecycleError::Template {
+                                field: format!("{instance_path}/sse/llm/{}", e.field),
+                                source: e.source,
+                            })?,
+                    )),
+                    (None, Some(_)) => {
+                        return Err(ConfigError::SemanticValidation {
+                            instance_path: format!("{instance_path}/sse/llm"),
+                            message:
+                                "sse.llm requires an LLM profile: set sse.profile or use kind 'llm'"
+                                    .to_string(),
+                        }
+                        .into());
+                    }
+                    _ => None,
+                };
                 let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
                 let default_method =
                     if is_graphql || protocol == SpecKind::Llm || sse.profile.is_some() {
@@ -602,6 +625,8 @@ impl CompiledStep {
                         graphql: is_graphql,
                         #[cfg(feature = "llm")]
                         llm,
+                        #[cfg(feature = "llm")]
+                        llm_request,
                     },
                 )
             }
@@ -655,6 +680,16 @@ impl CompiledStep {
     pub fn llm_spec(&self) -> Option<&crate::protocols::llm::LlmStreamSpec> {
         match &self.kind {
             CompiledStepKind::Sse { llm, .. } => llm.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// `sse.llm` request preset of this step, if any (renders a provider body per iteration).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn llm_request(&self) -> Option<&crate::feeders::llm_prompt::CompiledLlmPrompt> {
+        match &self.kind {
+            CompiledStepKind::Sse { llm_request, .. } => llm_request.as_deref(),
             _ => None,
         }
     }
@@ -927,6 +962,28 @@ impl CompiledStep {
         })?;
 
         let mut headers = render_header_map(&self.label, compiled_headers, ctx)?;
+        #[cfg(feature = "llm")]
+        if let Some(preset) = self.llm_request() {
+            let rendered = preset
+                .render(ctx)
+                .map_err(|source| LifecycleError::Template {
+                    field: format!("{}/sse/llm", self.label),
+                    source,
+                })?;
+            if !headers.contains_key(http::header::CONTENT_TYPE) {
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            return Ok((
+                method.clone(),
+                uri,
+                headers,
+                Some(rendered.body_bytes()),
+                full_url,
+            ));
+        }
         let body = if let Some(body_tmpl) = body_template {
             let rendered_body =
                 body_tmpl

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::{
-    Container, EnvVar, EnvVarSource, ObjectFieldSelector, PodSpec, PodTemplateSpec,
+    Container, EnvVar, EnvVarSource, KeyToPath, ObjectFieldSelector, PodSpec, PodTemplateSpec,
     ResourceRequirements, SecretKeySelector, SecretVolumeSource, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
@@ -29,6 +29,13 @@ use crate::naming::{
     cluster_coordinator_service, cluster_mtls_secret, cluster_pool_deployment, coordinator_dns,
 };
 use crate::podsec::harden_pod_spec;
+
+/// Standard `app.kubernetes.io/name` label (selected by `deploy/k8s/networkpolicy.yaml`).
+pub const LABEL_APP_NAME: &str = "app.kubernetes.io/name";
+/// Standard `app.kubernetes.io/component` label (`coordinator` / `worker` / `operator`).
+pub const LABEL_APP_COMPONENT: &str = "app.kubernetes.io/component";
+/// [`LABEL_APP_NAME`] value for every loadbench pod.
+pub const APP_NAME: &str = "loadbench";
 
 const MTLS_MOUNT: &str = "/etc/loadbench/mtls";
 const MAX_POOL_SIZE: u32 = 1000;
@@ -152,10 +159,17 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
         .image
         .clone()
         .unwrap_or_else(|| ctx.config.default_image.clone());
-    let labels: BTreeMap<String, String> = BTreeMap::from([
+    // The Deployment selector is immutable, so it keeps the original two labels; the pod
+    // template additionally carries the `app.kubernetes.io/*` labels that
+    // `deploy/k8s/networkpolicy.yaml` selects on (default-deny, IMDS egress block, and the
+    // coordinator ingress allow for `component: worker`).
+    let selector_labels: BTreeMap<String, String> = BTreeMap::from([
         (LABEL_CLUSTER.to_string(), name.clone()),
         (LABEL_ROLE.to_string(), ROLE_WORKER.to_string()),
     ]);
+    let mut labels = selector_labels.clone();
+    labels.insert(LABEL_APP_NAME.to_string(), APP_NAME.to_string());
+    labels.insert(LABEL_APP_COMPONENT.to_string(), ROLE_WORKER.to_string());
     let secret = pool_secret_name(&name);
     let dns = coordinator_dns(&pool_coordinator_service(&name), &ns);
     let mut env = vec![
@@ -227,7 +241,23 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
             secret: Some(SecretVolumeSource {
                 secret_name: Some(secret),
                 default_mode: Some(0o440),
-                ..Default::default()
+                // Only worker material: the pool Secret also holds the operator and
+                // coordinator keys, which must never reach a worker pod.
+                items: Some(
+                    [
+                        SECRET_KEY_CA_CRT,
+                        SECRET_KEY_WORKER_CRT,
+                        SECRET_KEY_WORKER_KEY,
+                    ]
+                    .iter()
+                    .map(|k| KeyToPath {
+                        key: (*k).to_string(),
+                        path: (*k).to_string(),
+                        mode: None,
+                    })
+                    .collect(),
+                ),
+                optional: Some(false),
             }),
             ..Default::default()
         }]),
@@ -245,7 +275,7 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
         spec: Some(DeploymentSpec {
             replicas: Some(i32::try_from(size).unwrap_or(i32::MAX)),
             selector: LabelSelector {
-                match_labels: Some(labels.clone()),
+                match_labels: Some(selector_labels),
                 ..Default::default()
             },
             template: PodTemplateSpec {

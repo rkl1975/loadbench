@@ -7,9 +7,9 @@ use futures_util::StreamExt;
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::Probe;
 use k8s_openapi::api::core::v1::{
-    ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource,
-    KeyToPath, PodSpec, PodTemplateSpec, Secret, SecretKeySelector, SecretVolumeSource, Service,
-    ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
+    ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource, EnvVar,
+    EnvVarSource, KeyToPath, PodSpec, PodTemplateSpec, Secret, SecretKeySelector,
+    SecretVolumeSource, Service, ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -30,7 +30,7 @@ use crate::naming::{
     loadtest_workers_job,
 };
 use crate::podsec::harden_pod_spec;
-use crate::policy::{effective_policy_for, validate_loadtest};
+use crate::policy::{effective_policy_for, load_operator_policy, validate_loadtest};
 use crate::secrets::ensure_mtls_secret;
 use crate::status::{ensure_status_sync, stop_status_sync};
 use crate::warm_pool::{claim_pool, pool_coordinator_service, pool_secret_name, release_pool};
@@ -177,11 +177,28 @@ fn mount(name: &str, path: &str, read_only: bool) -> VolumeMount {
     }
 }
 
-fn policy_volume(ctx: &Context) -> Volume {
+/// Name of the per-run policy ConfigMap generated when `policyConfigMapRef` narrows the
+/// operator policy.
+#[must_use]
+pub fn loadtest_policy_configmap(lt: &str) -> String {
+    format!("{lt}-policy")
+}
+
+/// Policy ConfigMap mounted into the run's pods: the generated per-run (narrowed) one when
+/// `policyConfigMapRef` is set, else the operator's.
+fn policy_configmap_name(lt: &LoadTest, ctx: &Context) -> String {
+    if lt.spec.policy_config_map_ref.is_some() {
+        loadtest_policy_configmap(&lt.name_any())
+    } else {
+        ctx.config.policy_configmap.clone()
+    }
+}
+
+fn policy_volume(lt: &LoadTest, ctx: &Context) -> Volume {
     Volume {
         name: "policy".to_string(),
         config_map: Some(ConfigMapVolumeSource {
-            name: ctx.config.policy_configmap.clone(),
+            name: policy_configmap_name(lt, ctx),
             optional: Some(false),
             ..Default::default()
         }),
@@ -247,8 +264,11 @@ fn job_meta_and_spec(
 }
 
 /// Build the coordinator Job for `lt`.
+///
+/// `policy` is the effective (possibly narrowed) policy; when it differs from the operator
+/// policy it reaches the pod through the per-run policy ConfigMap
+/// ([`build_policy_configmap`]) mounted at [`POLICY_MOUNT`].
 pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -> Result<Job> {
-    let _ = policy;
     check_spec(lt)?;
     let name = lt.name_any();
     let secret = mtls_secret_name(lt);
@@ -282,6 +302,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
     .iter()
     .map(|s| (*s).to_string())
     .collect();
+    let _ = policy;
     let container = Container {
         name: "coordinator".to_string(),
         image: Some(image(lt, ctx)),
@@ -337,7 +358,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
             }),
             ..Default::default()
         },
-        policy_volume(ctx),
+        policy_volume(lt, ctx),
         data_volume(),
     ];
     job_meta_and_spec(
@@ -411,7 +432,7 @@ pub fn build_worker_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -
                 SECRET_KEY_WORKER_KEY,
             ],
         ),
-        policy_volume(ctx),
+        policy_volume(lt, ctx),
         data_volume(),
     ];
     let workers = i32::try_from(lt.spec.workers)
@@ -454,6 +475,26 @@ pub fn build_coordinator_service(
             }]),
             ..Default::default()
         }),
+        ..Default::default()
+    })
+}
+
+/// Build the per-run policy ConfigMap holding the effective (narrowed) `policy`, owned by `lt`.
+pub fn build_policy_configmap(
+    lt: &LoadTest,
+    ctx: &Context,
+    policy: &OperatorPolicy,
+) -> Result<ConfigMap> {
+    // JSON is valid YAML 1.2, which `OperatorPolicy::from_yaml_str` parses.
+    let yaml = serde_json::to_string_pretty(policy)
+        .map_err(|e| OperatorError::Policy(format!("serialize effective policy: {e}")))?;
+    Ok(ConfigMap {
+        metadata: meta(lt, ctx, loadtest_policy_configmap(&lt.name_any()), "policy")?,
+        data: Some(BTreeMap::from([(
+            crate::policy::POLICY_CONFIGMAP_KEY.to_string(),
+            yaml,
+        )])),
+        immutable: Some(true),
         ..Default::default()
     })
 }
@@ -534,7 +575,24 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         set_finalizers(api, &name, &fin).await?;
     }
 
-    let policy = effective_policy_for(&ctx.operator_policy, None);
+    // `policyConfigMapRef` can only narrow the operator policy (strict intersection).
+    let narrowing = match &lt.spec.policy_config_map_ref {
+        Some(cm) => match load_operator_policy(&ctx.client, &ns, cm).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let status = LoadTestStatus {
+                    phase: LoadTestPhase::Failed,
+                    observed_generation: lt.metadata.generation,
+                    message: Some(format!("policyConfigMapRef: {e}")),
+                    ..lt.status.clone().unwrap_or_default()
+                };
+                patch_loadtest_status(api, &name, &status).await?;
+                return Ok(Action::await_change());
+            }
+        },
+        None => None,
+    };
+    let policy = effective_policy_for(&ctx.operator_policy, narrowing.as_ref());
     if let Err(e) = check_spec(lt).and_then(|()| validate_loadtest(lt, &policy)) {
         let status = LoadTestStatus {
             phase: LoadTestPhase::Failed,
@@ -573,6 +631,10 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         return Ok(requeue);
     }
 
+    if lt.spec.policy_config_map_ref.is_some() {
+        let cms: Api<ConfigMap> = Api::namespaced(ctx.client.clone(), &ns);
+        create_if_missing(&cms, &build_policy_configmap(lt, ctx, &policy)?).await?;
+    }
     let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), &ns);
     let jobs: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
     create_if_missing(&svcs, &build_coordinator_service(lt, ctx, &policy)?).await?;

@@ -53,6 +53,10 @@ fn make_lt(extra: serde_json::Value) -> LoadTest {
 }
 
 fn make_ctx(leader: bool) -> (Arc<Context>, Handle) {
+    make_ctx_with_policy(leader, OperatorPolicy::default())
+}
+
+fn make_ctx_with_policy(leader: bool, policy: OperatorPolicy) -> (Arc<Context>, Handle) {
     let (svc, handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
     let client = kube::Client::new(svc, "ns");
     let (tx, rx) = watch::channel(leader);
@@ -61,7 +65,7 @@ fn make_ctx(leader: bool) -> (Arc<Context>, Handle) {
     let ctx = Context {
         client,
         namespace: "ns".to_string(),
-        operator_policy: Arc::new(OperatorPolicy::default()),
+        operator_policy: Arc::new(policy),
         config: config(),
         is_leader: rx,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),
@@ -81,6 +85,13 @@ fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
         "spec": { "poolSize": 3 },
     }))
     .unwrap();
+    let narrow_cm_json = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "narrow-policy", "namespace": "ns" },
+        "data": { "policy.yaml": "max_rps: 100\nmax_in_flight: 999999\n" },
+    }))
+    .unwrap();
     tokio::spawn(async move {
         while let Some((req, send)) = handle.next_request().await {
             let method = req.method().to_string();
@@ -92,7 +103,10 @@ fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
                 String::from_utf8_lossy(&body).into(),
             ));
             let is_pool = path.contains("/loadtestclusters/");
+            let is_narrow_cm = path == "/api/v1/namespaces/ns/configmaps/narrow-policy";
             let (code, out) = match method.as_str() {
+                // `policyConfigMapRef` target (narrowing policy).
+                "GET" if is_narrow_cm => (200, narrow_cm_json.clone()),
                 // Pool claim (`warm_pool::claim_pool`): GET then optimistic status PATCH.
                 "GET" | "PATCH" if is_pool => (200, ltc_json.clone()),
                 "GET" => (
@@ -449,4 +463,112 @@ async fn reconcile_does_nothing_when_not_leader() {
     let rec = spawn_fake_api(handle, &lt);
     reconcile(Arc::new(lt), ctx).await.unwrap();
     assert!(rec.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn policy_config_map_ref_narrows_policy_for_coordinator_and_workers() {
+    let (ctx, handle) = make_ctx_with_policy(
+        true,
+        OperatorPolicy {
+            max_rps: Some(10_000),
+            max_in_flight: Some(64),
+            operator_managed: true,
+            ..Default::default()
+        },
+    );
+    let lt = make_lt(serde_json::json!({
+        "spec": { "policyConfigMapRef": "narrow-policy" },
+        "metadata": { "finalizers": [FINALIZER] }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+    let reqs = rec.lock().unwrap().clone();
+    assert!(has(
+        &rec,
+        "GET",
+        "/api/v1/namespaces/ns/configmaps/narrow-policy"
+    ));
+    // The generated per-run policy ConfigMap carries the intersection (never widened).
+    let cm = reqs
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p.ends_with("/configmaps"))
+        .expect("per-run policy ConfigMap");
+    let cm: serde_json::Value = serde_json::from_str(&cm.2).unwrap();
+    assert_eq!(cm["metadata"]["name"], "lt1-policy");
+    assert_eq!(cm["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+    let eff = OperatorPolicy::from_yaml_str(cm["data"]["policy.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(eff.max_rps, Some(100));
+    assert_eq!(eff.max_in_flight, Some(64));
+
+    let jobs: Vec<serde_json::Value> = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.ends_with("/jobs"))
+        .map(|(_, _, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(jobs.len(), 2);
+    for job in &jobs {
+        let pod = &job["spec"]["template"]["spec"];
+        let pol = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "policy")
+            .unwrap();
+        assert_eq!(
+            pol["configMap"]["name"], "lt1-policy",
+            "{}",
+            job["metadata"]["name"]
+        );
+    }
+    let worker = jobs
+        .iter()
+        .find(|j| j["metadata"]["name"] == "lt1-workers")
+        .unwrap();
+    let args: Vec<&str> = worker["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let pos = args.iter().position(|a| *a == "--max-rps").unwrap();
+    assert_eq!(args[pos + 1], "100");
+}
+
+#[tokio::test]
+async fn missing_policy_config_map_ref_fails_the_load_test() {
+    let (ctx, handle) = make_ctx(true);
+    let lt = make_lt(serde_json::json!({
+        "spec": { "policyConfigMapRef": "does-not-exist" },
+        "metadata": { "finalizers": [FINALIZER] }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+    let reqs = rec.lock().unwrap().clone();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/jobs"))
+    );
+    let st = reqs
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p.ends_with("/loadtests/lt1/status"))
+        .expect("status patch");
+    assert!(st.2.contains("Failed"), "{}", st.2);
+}
+
+#[test]
+fn pooled_coordinator_pods_match_network_policy_coordinator_selector() {
+    let (ctx, _h) = tokio_ctx();
+    let lt = make_lt(serde_json::json!({ "spec": { "clusterRef": "pool1" } }));
+    let job = build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).unwrap();
+    let labels = job.spec.unwrap().template.metadata.unwrap().labels.unwrap();
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/k8s/networkpolicy.yaml"
+    ))
+    .unwrap();
+    // `loadbench-coordinator-ingress` selects name=loadbench, component=coordinator.
+    assert!(text.contains("app.kubernetes.io/component: coordinator"));
+    assert_eq!(labels["app.kubernetes.io/name"], "loadbench");
+    assert_eq!(labels["app.kubernetes.io/component"], "coordinator");
 }

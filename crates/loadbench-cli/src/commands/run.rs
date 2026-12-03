@@ -557,6 +557,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             let mut report = build_run_report_with_details(&spec, &detailed, elapsed_secs);
             if repeat > 1 {
                 report.repeat_runs = build_repeat_run_samples(&spec, &runs);
+                // `CostLedger` is shared cumulatively across `--repeat` iterations, so surface the
+                // final iteration's snapshot (total settled spend and `budget_exhausted` state).
+                if let Some(final_cost) = runs.last().and_then(|(d, _)| d.summary.llm_cost.clone())
+                {
+                    report.summary.llm_cost = Some(final_cost);
+                }
             }
             let any_aborted = runs
                 .iter()

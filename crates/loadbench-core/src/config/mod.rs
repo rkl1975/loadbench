@@ -407,7 +407,8 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         required.push(("protocols", capability, path));
     }
 
-    // 1b. llm (`kind: llm` or any step with `sse.profile`); the feature implies `protocols`.
+    // 1b. llm (`kind: llm`, any step with `sse.profile`/`llm`/`agentic_loop`, or any
+    // spec-level LLM cost cap / pricing table); the feature implies `protocols`.
     if spec.kind == SpecKind::Llm {
         required.push(("llm", "llm", "/kind".to_string()));
     } else if let Some((path, sse)) = all_spec_steps(spec).find_map(|(path, step)| {
@@ -424,6 +425,14 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
             "agentic_loop"
         };
         required.push(("llm", "llm", format!("{path}/sse/{field}")));
+    } else if spec.safety.max_estimated_cost_usd.is_some() {
+        required.push((
+            "llm",
+            "max_estimated_cost_usd",
+            "/safety/max_estimated_cost_usd".to_string(),
+        ));
+    } else if !spec.pricing.is_empty() {
+        required.push(("llm", "pricing", "/pricing".to_string()));
     }
 
     // 2. http3
@@ -846,6 +855,68 @@ pub fn check_spec_features_against(
     Ok(())
 }
 
+/// Inspect an [`EffectivePolicy`](crate::safety::EffectivePolicy) and return the optional Cargo
+/// features required to enforce it (`("llm", capability, path)` when an active LLM cost cap
+/// or pricing floor is configured).
+#[must_use]
+pub fn required_policy_features(
+    effective: &crate::safety::EffectivePolicy,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut required = Vec::new();
+    if effective.max_estimated_cost_usd.is_some() {
+        required.push((
+            "llm",
+            "llm_cost_cap",
+            "/safety/max_estimated_cost_usd".to_string(),
+        ));
+    } else if !effective.pricing.is_empty() {
+        required.push(("llm", "llm_pricing", "/pricing".to_string()));
+    }
+    required
+}
+
+/// Verify that every optional capability required by
+/// [`EffectivePolicy`](crate::safety::EffectivePolicy) is compiled into this build.
+pub fn check_policy_features(
+    effective: &crate::safety::EffectivePolicy,
+) -> Result<(), ConfigError> {
+    check_policy_features_against(effective, CompiledFeatures::current())
+}
+
+/// [`check_policy_features`] against an explicit feature set (e.g. a slim build's).
+pub fn check_policy_features_against(
+    effective: &crate::safety::EffectivePolicy,
+    compiled: CompiledFeatures,
+) -> Result<(), ConfigError> {
+    for (feature, capability, path) in required_policy_features(effective) {
+        if !compiled.supports(feature) {
+            return Err(ConfigError::UnsupportedFeature {
+                feature,
+                capability,
+                path,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Combined optional Cargo features required to execute `spec` under `effective` (merging
+/// [`required_spec_features`] and [`required_policy_features`] without duplicate feature
+/// entries).
+#[must_use]
+pub fn required_run_features(
+    spec: &Spec,
+    effective: &crate::safety::EffectivePolicy,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut required = required_spec_features(spec);
+    for item in required_policy_features(effective) {
+        if !required.iter().any(|(feature, _, _)| *feature == item.0) {
+            required.push(item);
+        }
+    }
+    required
+}
+
 /// Verify that every optional capability used by a raw JSON spec [`Value`] is compiled into this
 /// build.
 ///
@@ -907,6 +978,27 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
                     path: format!("{path}/sse/{field}"),
                 });
             }
+        }
+        if value
+            .pointer("/safety/max_estimated_cost_usd")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "max_estimated_cost_usd",
+                path: "/safety/max_estimated_cost_usd".to_string(),
+            });
+        }
+        if value
+            .get("pricing")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "pricing",
+                path: "/pricing".to_string(),
+            });
         }
     }
 
@@ -4004,5 +4096,126 @@ replay:
             err,
             ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
         ));
+    }
+
+    #[test]
+    fn required_features_flag_llm_for_spec_and_policy_cost_controls() {
+        let mut s = minimal_http_spec();
+        assert!(required_spec_features(&s).is_empty());
+
+        s.safety.max_estimated_cost_usd = Some(100_000);
+        let req = required_spec_features(&s);
+        assert_eq!(
+            req,
+            vec![(
+                "llm",
+                "max_estimated_cost_usd",
+                "/safety/max_estimated_cost_usd".to_string()
+            )]
+        );
+        let slim = CompiledFeatures {
+            protocols: true,
+            http3: true,
+            telemetry: true,
+            scripting: true,
+            llm: false,
+            m5_spec: true,
+        };
+        assert!(matches!(
+            check_spec_features_against(&s, slim),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "max_estimated_cost_usd",
+                ref path,
+            }) if path == "/safety/max_estimated_cost_usd"
+        ));
+
+        s.safety.max_estimated_cost_usd = None;
+        s.pricing.insert(
+            "gpt-4o-mini".to_string(),
+            crate::safety::ModelPricing {
+                input_per_1m: 150,
+                output_per_1m: 600,
+                cached_per_1m: None,
+                reasoning_per_1m: None,
+            },
+        );
+        assert_eq!(
+            required_spec_features(&s),
+            vec![("llm", "pricing", "/pricing".to_string())]
+        );
+
+        let val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "http://127.0.0.1:8080",
+            "safety": { "max_estimated_cost_usd": 0.5 },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        #[cfg(not(feature = "llm"))]
+        assert!(matches!(
+            check_value_features(&val),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "max_estimated_cost_usd",
+                ref path,
+            }) if path == "/safety/max_estimated_cost_usd"
+        ));
+        #[cfg(feature = "llm")]
+        assert!(check_value_features(&val).is_ok());
+
+        // Policy-level helpers: plain HTTP spec + active policy cap or pricing requires `llm`.
+        let plain = minimal_http_spec();
+        let cap_policy = crate::safety::EffectivePolicy {
+            max_estimated_cost_usd: Some(50_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            required_policy_features(&cap_policy),
+            vec![(
+                "llm",
+                "llm_cost_cap",
+                "/safety/max_estimated_cost_usd".to_string()
+            )]
+        );
+        assert!(matches!(
+            check_policy_features_against(&cap_policy, slim),
+            Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "llm_cost_cap",
+                ..
+            })
+        ));
+        let mut pricing_policy = crate::safety::EffectivePolicy::default();
+        pricing_policy.pricing.insert(
+            "*".to_string(),
+            crate::safety::ModelPricing {
+                input_per_1m: 100,
+                output_per_1m: 200,
+                cached_per_1m: None,
+                reasoning_per_1m: None,
+            },
+        );
+        assert_eq!(
+            required_policy_features(&pricing_policy),
+            vec![("llm", "llm_pricing", "/pricing".to_string())]
+        );
+        assert_eq!(
+            required_run_features(&plain, &cap_policy),
+            vec![(
+                "llm",
+                "llm_cost_cap",
+                "/safety/max_estimated_cost_usd".to_string()
+            )]
+        );
+        // No duplicate `"llm"` entry when both spec and policy require `llm`.
+        let mut llm_spec = minimal_http_spec();
+        llm_spec.kind = SpecKind::Llm;
+        let merged = required_run_features(&llm_spec, &cap_policy);
+        assert_eq!(
+            merged.iter().filter(|(f, _, _)| *f == "llm").count(),
+            1,
+            "{merged:?}"
+        );
     }
 }

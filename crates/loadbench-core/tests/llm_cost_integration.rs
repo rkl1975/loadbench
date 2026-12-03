@@ -536,3 +536,459 @@ async fn operator_policy_cap_requires_literal_max_tokens() {
     runner.run_smoke().await.unwrap();
     assert_eq!(runner.llm_cost().unwrap().calls_settled, 1);
 }
+
+/// Regression tests for High #2b (graceful stop drains already-reserved in-flight LLM streams
+/// while blocking new reservations/waits) and High #3 (`LlmRequestEstimate::from_body` prompt
+/// estimate avoids over-reserving on structured/tool-heavy JSON payloads).
+async fn spawn_slow_and_no_usage_server(
+    slow_delay: Duration,
+    fast_usage_prompt: u64,
+    fast_usage_completion: u64,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let total_requests = Arc::new(AtomicU64::new(0));
+    let completed_streams = Arc::new(AtomicU64::new(0));
+    let req_counter = Arc::clone(&total_requests);
+    let done_counter = Arc::clone(&completed_streams);
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let req_counter = Arc::clone(&req_counter);
+            let done_counter = Arc::clone(&done_counter);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let req_counter = Arc::clone(&req_counter);
+                    let done_counter = Arc::clone(&done_counter);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        let req_idx = req_counter.fetch_add(1, Ordering::SeqCst);
+                        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+                        tokio::spawn(async move {
+                            let send = |b: String| Ok(Frame::data(Bytes::from(b)));
+                            if path == "/no-usage" {
+                                for f in &OPENAI_FRAMES[..3] {
+                                    let _ = tx.send(send(format!("data: {f}\n\n"))).await;
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                let _ = tx.send(send("data: [DONE]\n\n".to_string())).await;
+                                done_counter.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            if path == "/slow-first" && req_idx == 0 {
+                                let _ = tx
+                                    .send(send(format!("data: {}\n\n", OPENAI_FRAMES[0])))
+                                    .await;
+                                tokio::time::sleep(slow_delay).await;
+                                for f in &OPENAI_FRAMES[1..] {
+                                    let _ = tx.send(send(format!("data: {f}\n\n"))).await;
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                done_counter.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            if path == "/slow-always" {
+                                let _ = tx
+                                    .send(send(format!("data: {}\n\n", OPENAI_FRAMES[0])))
+                                    .await;
+                                tokio::time::sleep(slow_delay).await;
+                                for f in &OPENAI_FRAMES[1..] {
+                                    let _ = tx.send(send(format!("data: {f}\n\n"))).await;
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                done_counter.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            for f in &OPENAI_FRAMES[..3] {
+                                let _ = tx.send(send(format!("data: {f}\n\n"))).await;
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            let usage = serde_json::json!({
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": fast_usage_prompt,
+                                    "completion_tokens": fast_usage_completion
+                                }
+                            });
+                            let _ = tx.send(send(format!("data: {usage}\n\n"))).await;
+                            let _ = tx.send(send("data: [DONE]\n\n".to_string())).await;
+                            done_counter.fetch_add(1, Ordering::SeqCst);
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(BodyExt::boxed(StreamBody::new(
+                                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TestHyperIo(tcp), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, total_requests, completed_streams)
+}
+
+#[tokio::test]
+async fn cost_cap_trip_drains_in_flight_llm_stream_cleanly() {
+    use std::sync::atomic::Ordering;
+
+    // Request 0 takes 120ms mid-stream (`17_000` nano-USD).
+    // Request 1 finishes in ~8ms and reports 15 prompt + 20 completion = `55_000` nano-USD,
+    // which immediately hits the `55_000` cap and triggers `trigger_graceful_stop()` while
+    // Request 0 is still streaming!
+    let (addr, total_requests, completed_streams) =
+        spawn_slow_and_no_usage_server(Duration::from_millis(120), 15, 20).await;
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "llm"
+target: "http://{addr}"
+timeouts:
+  graceful_stop: "2s"
+pricing:
+  test-model:
+    input_per_1m: 1
+    output_per_1m: 2
+phases:
+  - name: "steady"
+    executor: "constant-vus"
+    vus: 2
+    duration: "20s"
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/slow-first"
+          json:
+            model: "test-model"
+            max_tokens: 10
+            stream: true
+            messages:
+              - role: "user"
+                content: "hi"
+"#
+    );
+    let spec = parse(&yaml);
+    let runner = runner_with(
+        spec,
+        loopback_policy(Some(55_000)),
+        Duration::from_secs(5),
+        RunnerOptions::default(),
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let summary = runner.run(false).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "graceful stop must end the 20s phase promptly (took {:?})",
+        started.elapsed()
+    );
+    assert!(summary.aborted_by_circuit_breaker);
+    let totals = runner.llm_totals();
+    assert_eq!(
+        totals.cancelled, 0,
+        "in-flight stream must drain cleanly: {totals:?}"
+    );
+    assert_eq!(totals.aborted, 0, "{totals:?}");
+    let completed = completed_streams.load(Ordering::SeqCst);
+    assert_eq!(completed, 2, "both reserved calls completed: {totals:?}");
+    assert_eq!(total_requests.load(Ordering::SeqCst), 2);
+    let cost = summary.llm_cost.expect("llm_cost");
+    assert_eq!(cost.calls_settled, completed);
+    assert_eq!(cost.reserved_nano_usd, 0);
+    assert_eq!(cost.estimated_cost_nano_usd, 55_000 + CALL_COST_NANO);
+    assert_eq!(summary.http_req_failed, 0);
+}
+
+#[tokio::test]
+async fn graceful_stop_blocks_in_flight_waiter_while_draining_active_stream() {
+    use std::sync::atomic::Ordering;
+
+    // Cap 25_000 fits exactly ONE reservation (1*1000 + 10*2000 = 21_000), so VU 0 reserves
+    // and streams `/slow-always` (120ms), while VU 1 blocks in `reserve_waiting_for_in_flight`.
+    // Calling `trigger_graceful_stop()` at ~25ms must drain VU 0 cleanly without allowing VU 1
+    // to dial once VU 0 settles.
+    let (addr, total_requests, completed_streams) =
+        spawn_slow_and_no_usage_server(Duration::from_millis(120), 11, 3).await;
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "llm"
+target: "http://{addr}"
+timeouts:
+  graceful_stop: "2s"
+pricing:
+  test-model:
+    input_per_1m: 1
+    output_per_1m: 2
+phases:
+  - name: "steady"
+    executor: "constant-vus"
+    vus: 2
+    duration: "20s"
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/slow-always"
+          json:
+            model: "test-model"
+            max_tokens: 10
+            stream: true
+            messages:
+              - role: "user"
+                content: "hi"
+"#
+    );
+    let runner = Arc::new(
+        runner_with(
+            parse(&yaml),
+            loopback_policy(Some(25_000)),
+            Duration::from_secs(5),
+            RunnerOptions::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let r_sig = Arc::clone(&runner);
+    let reqs_ref = Arc::clone(&total_requests);
+    let done_ref = Arc::clone(&completed_streams);
+    let stopper = tokio::spawn(async move {
+        while reqs_ref.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(done_ref.load(Ordering::SeqCst), 0);
+        r_sig.shutdown_signal().trigger_graceful_stop();
+    });
+
+    let started = Instant::now();
+    let summary = runner.run(false).await.unwrap();
+    stopper.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(total_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(completed_streams.load(Ordering::SeqCst), 1);
+    let cost = summary.llm_cost.expect("llm_cost");
+    assert_eq!(cost.calls_settled, 1);
+    assert_eq!(cost.reserved_nano_usd, 0);
+    assert_eq!(cost.estimated_cost_nano_usd, CALL_COST_NANO);
+    assert_eq!(runner.llm_totals().aborted, 0);
+    assert_eq!(summary.http_req_failed, 0);
+}
+
+#[tokio::test]
+async fn structured_tool_heavy_payload_does_not_over_reserve_prompt_tokens() {
+    use loadbench_core::config::LlmProfile;
+    use loadbench_core::engine::llm_exec::{BudgetedSink, NoopLlmSink, run_llm_call};
+    use loadbench_core::protocols::llm::LlmStreamSpec;
+    use loadbench_core::protocols::{ProtocolConnector, SseConfig};
+    use loadbench_core::safety::{LlmCostRule, ModelPricing};
+
+    let (addr, _reqs, _done) =
+        spawn_slow_and_no_usage_server(Duration::from_millis(1), 11, 3).await;
+
+    // 2-char user prompt ("hi" -> 1 token) surrounded by >4,000 bytes of non-prompt JSON
+    // metadata, response_format schema, and extra configuration fields.
+    let padding = "x".repeat(4_096);
+    let body = serde_json::json!({
+        "model": "test-model",
+        "max_tokens": 10,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "messages": [{ "role": "user", "content": "hi" }],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_out",
+                "schema": {
+                    "type": "object",
+                    "description": padding,
+                    "properties": { "answer": { "type": "string" } }
+                }
+            }
+        },
+        "metadata": { "trace": "abc", "tag": "regression" }
+    });
+    let body_bytes = bytes::Bytes::from(serde_json::to_vec(&body).unwrap());
+    assert!(body_bytes.len() > 4_000);
+
+    let rule = LlmCostRule {
+        model: Some("test-model".into()),
+        pricing: ModelPricing {
+            input_per_1m: 1_000_000_000,
+            output_per_1m: 2_000_000_000,
+            cached_per_1m: None,
+            reasoning_per_1m: None,
+        },
+        loopback: true,
+        fallback_max_tokens: 10,
+    };
+    let mut spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    spec.set_cost_rule(rule);
+
+    let ssrf = SsrfPolicy {
+        allow_loopback: Some(vec![addr.port()]),
+        ..Default::default()
+    };
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let connector = ProtocolConnector::with_ssrf_policy(
+        dns,
+        ssrf,
+        TransportTimeouts::default(),
+        &Default::default(),
+    )
+    .unwrap();
+
+    // Tight cap: 1 prompt token (1_000) + 10 max_tokens (20_000) = 21_000 nano-USD.
+    // Raw-JSON char/4 would exceed 1_000_000 nano-USD and fail immediately.
+    for path in ["/v1/chat/completions", "/no-usage"] {
+        let ledger = CostLedger::new(Some(21_000));
+        let sink = BudgetedSink {
+            inner: &NoopLlmSink,
+            ledger: &ledger,
+            on_exhausted: &|| {},
+        };
+        let sse_cfg = SseConfig {
+            uri: format!("http://{addr}{path}").parse().unwrap(),
+            method: http::Method::POST,
+            headers: http::HeaderMap::new(),
+            body: Some(body_bytes.clone()),
+            max_events: None,
+            collect_events: false,
+            graphql: false,
+            scenario: "chat".into(),
+            step: "ask".into(),
+        };
+        let call = run_llm_call(&connector, &sse_cfg, 0, &spec, &sink).await;
+        assert!(call.stream.is_ok(), "{path}: {:?}", call.stream);
+        assert!(!call.outcome.budget_refused, "{path}");
+        assert_eq!(call.outcome.request.estimated_prompt_tokens, 1, "{path}");
+        if path == "/no-usage" {
+            // Completed 2xx stream without usage settles prompt_est (1) + max_tokens (10) = 21_000.
+            assert_eq!(call.outcome.cost_nano_usd, 21_000);
+        } else {
+            assert_eq!(call.outcome.cost_nano_usd, CALL_COST_NANO);
+        }
+        assert_eq!(ledger.snapshot().reserved_nano_usd, 0);
+    }
+}
+
+#[tokio::test]
+async fn open_loop_hard_stop_cancels_retry_after_sleep_promptly() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicU64::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let hits_srv = Arc::clone(&hits_srv);
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header("retry-after", "2")
+                                .body(Full::new(Bytes::from_static(b"busy")).boxed())
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TestHyperIo(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "llm"
+target: "http://{addr}"
+timeouts:
+  graceful_stop: "50ms"
+pricing:
+  test-model:
+    input_per_1m: 1
+    output_per_1m: 2
+phases:
+  - name: "arrival"
+    executor: "constant-arrival-rate"
+    rate: 10
+    duration: "5s"
+    max_in_flight: 2
+scenarios:
+  - name: "retry_503"
+    retry_on:
+      statuses: [503]
+      max_retries: 3
+      backoff: "fixed"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          json:
+            model: "test-model"
+            max_tokens: 10
+            stream: true
+            messages:
+              - role: "user"
+                content: "hi"
+"#
+    );
+
+    let runner = Arc::new(
+        runner_with(
+            parse(&yaml),
+            loopback_policy(None),
+            Duration::from_secs(5),
+            RunnerOptions::default(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    let r_sig = Arc::clone(&runner);
+    let hits_ref = Arc::clone(&hits);
+    let stopper = tokio::spawn(async move {
+        while hits_ref.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        r_sig.shutdown_signal().trigger_hard_stop();
+    });
+
+    let started = Instant::now();
+    let _summary = runner.run(false).await.unwrap();
+    stopper.await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "open-loop Retry-After sleep must abort promptly on hard stop (took {elapsed:?}, expected <300ms)"
+    );
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+}

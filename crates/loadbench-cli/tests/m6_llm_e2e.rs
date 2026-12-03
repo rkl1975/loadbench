@@ -412,3 +412,610 @@ fn invalid_max_cost_usd_exits_3_not_the_cost_cap_exit_2() {
         assert!(!out.stdout.is_empty(), "{ok:?}");
     }
 }
+
+#[cfg(feature = "llm")]
+struct TempTestDir(PathBuf);
+
+#[cfg(feature = "llm")]
+impl TempTestDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(feature = "llm")]
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(feature = "llm")]
+fn write_loopback_llm_spec(path: &std::path::Path, addr: std::net::SocketAddr, phase_yaml: &str) {
+    std::fs::write(
+        path,
+        format!(
+            r#"version: "1"
+kind: "llm"
+target: "http://{addr}"
+pricing:
+  test-model: {{ input_per_1m: 1, output_per_1m: 2 }}
+phases:
+  - {phase_yaml}
+scenarios:
+  - name: "chat"
+    steps:
+      - sse:
+          path: "/v1/chat/completions"
+          json: {{ model: "test-model", max_tokens: 10, stream: true }}
+"#
+        ),
+    )
+    .expect("write loopback llm spec");
+}
+
+#[cfg(all(feature = "llm", feature = "cluster"))]
+#[test]
+fn coordinator_max_cost_usd_subprocess_e2e() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let llm_addr = spawn_blocking_llm_server();
+    let dir = TempTestDir::new("lb_m6_coord_cost_e2e");
+    let coord_dir = dir.path().join("coord");
+    let w1_dir = dir.path().join("w1");
+    let w2_dir = dir.path().join("w2");
+    std::fs::create_dir_all(&coord_dir).unwrap();
+    std::fs::create_dir_all(&w1_dir).unwrap();
+    std::fs::create_dir_all(&w2_dir).unwrap();
+
+    let spec = coord_dir.join("llm-coord.yaml");
+    write_loopback_llm_spec(
+        &spec,
+        llm_addr,
+        r#"{ name: "steady", executor: "constant-vus", vus: 2, duration: "20s" }"#,
+    );
+
+    let bin = env!("CARGO_BIN_EXE_loadbench");
+    let mut coord_child = Command::new(bin)
+        .current_dir(&coord_dir)
+        .args([
+            "coordinator",
+            "--allow-insecure-http",
+            "--allow-loopback",
+            "--listen",
+            "127.0.0.1:0",
+            "--min-workers",
+            "2",
+            "--heartbeat-interval",
+            "200ms",
+            "--max-cost-usd",
+            "0.0001",
+            "--spec",
+        ])
+        .arg(&spec)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn coordinator");
+
+    let coord_stdout = coord_child.stdout.take().expect("coord stdout");
+    let mut reader = BufReader::new(coord_stdout);
+    let mut listen_addr = None;
+    let listen_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < listen_deadline {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(rest) = line.trim().strip_prefix("coordinator listening on ") {
+                    listen_addr = Some(rest.trim().to_string());
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(coord_addr) = listen_addr else {
+        let _ = coord_child.kill();
+        let out = coord_child.wait_with_output().unwrap();
+        panic!(
+            "coordinator did not print listening addr; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let connect_url = format!("http://{coord_addr}");
+    let mut w1_child = Command::new(bin)
+        .current_dir(&w1_dir)
+        .args([
+            "worker",
+            "--allow-insecure-http",
+            "--allow-loopback",
+            "--connect",
+            &connect_url,
+            "--worker-id",
+            "w1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker w1");
+    let mut w2_child = Command::new(bin)
+        .current_dir(&w2_dir)
+        .args([
+            "worker",
+            "--allow-insecure-http",
+            "--allow-loopback",
+            "--connect",
+            &connect_url,
+            "--worker-id",
+            "w2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker w2");
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
+    let mut coord_status = None;
+    let mut w1_status = None;
+    let mut w2_status = None;
+    while Instant::now() < deadline {
+        if coord_status.is_none() {
+            coord_status = coord_child.try_wait().unwrap();
+        }
+        if w1_status.is_none() {
+            w1_status = w1_child.try_wait().unwrap();
+        }
+        if w2_status.is_none() {
+            w2_status = w2_child.try_wait().unwrap();
+        }
+        if coord_status.is_some() && w1_status.is_some() && w2_status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    if coord_status.is_none() {
+        let _ = coord_child.kill();
+    }
+    if w1_status.is_none() {
+        let _ = w1_child.kill();
+    }
+    if w2_status.is_none() {
+        let _ = w2_child.kill();
+    }
+    let coord_out = coord_child.wait_with_output().unwrap();
+    let w1_out = w1_child.wait_with_output().unwrap();
+    let w2_out = w2_child.wait_with_output().unwrap();
+
+    let coord_stderr = String::from_utf8_lossy(&coord_out.stderr);
+    assert_eq!(
+        coord_status.map(|s| s.code()),
+        Some(Some(2)),
+        "coordinator must exit 2 on cost breach; stderr={coord_stderr}"
+    );
+    assert!(
+        coord_stderr.contains("LLM cost circuit breaker tripped"),
+        "expected cost breaker message on stderr: {coord_stderr}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "cost breaker should stop 20s phase early"
+    );
+    assert_eq!(
+        w1_status.map(|s| s.code()),
+        Some(Some(0)),
+        "w1 stderr={}",
+        String::from_utf8_lossy(&w1_out.stderr)
+    );
+    assert_eq!(
+        w2_status.map(|s| s.code()),
+        Some(Some(0)),
+        "w2 stderr={}",
+        String::from_utf8_lossy(&w2_out.stderr)
+    );
+}
+
+#[cfg(feature = "llm")]
+#[test]
+fn find_limit_max_cost_usd_stops_with_exit_2() {
+    let addr = spawn_blocking_llm_server();
+    let dir = TempTestDir::new("lb_m6_find_limit_cost_e2e");
+    let spec = dir.path().join("find-limit-cost.yaml");
+    let report = dir.path().join("find-limit-report.json");
+    write_loopback_llm_spec(
+        &spec,
+        addr,
+        r#"{ name: "p", executor: "constant-vus", vus: 1, duration: "2s" }"#,
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+        .args([
+            "find-limit",
+            "--allow-loopback",
+            "--start-rate",
+            "20",
+            "--max-rate",
+            "100",
+            "--step-duration",
+            "2s",
+            "--warmup",
+            "0s",
+            "--cooldown",
+            "0s",
+            "--max-probes",
+            "5",
+            "--max-cost-usd",
+            "0.00005",
+            "--output",
+        ])
+        .arg(&report)
+        .arg(&spec)
+        .output()
+        .expect("run find-limit");
+    let text = format!(
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(2), "{text}");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).expect("report")).expect("json");
+    assert_eq!(json["capacity"]["stop_reason"], "aborted", "{json}");
+    let cost = &json["summary"]["llm_cost"];
+    assert_eq!(cost["budget_exhausted"], true, "{json}");
+    assert_eq!(cost["max_estimated_cost_nano_usd"], 50_000, "{json}");
+    let spent = cost["estimated_cost_nano_usd"].as_u64().expect("spent");
+    assert!(
+        spent > 0 && spent <= 50_000 && spent.is_multiple_of(17_000),
+        "{json}"
+    );
+}
+
+#[cfg(feature = "llm")]
+#[test]
+fn schedule_once_max_cost_usd_stops_with_exit_2_and_alerts() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let llm_addr = spawn_blocking_llm_server();
+    let dir = TempTestDir::new("lb_m6_schedule_cost_e2e");
+    let spec = dir.path().join("schedule-cost.yaml");
+    write_loopback_llm_spec(
+        &spec,
+        llm_addr,
+        r#"{ name: "steady", executor: "constant-vus", vus: 1, duration: "20s" }"#,
+    );
+
+    let wh_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind webhook");
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let payloads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let payloads_srv = Arc::clone(&payloads);
+    std::thread::spawn(move || {
+        for stream in wh_listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            payloads_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).to_string());
+            let mut stream = stream;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = stream.flush();
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+        .args([
+            "schedule",
+            "--once",
+            "--allow-loopback",
+            "--max-cost-usd",
+            "0.00005",
+            "--webhook",
+            &format!("http://{wh_addr}/alert"),
+        ])
+        .arg(&spec)
+        .output()
+        .expect("run schedule");
+    let text = format!(
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "cost breaker should stop 20s phase early: {text}"
+    );
+    let received = payloads.lock().unwrap();
+    assert!(
+        !received.is_empty(),
+        "expected webhook alert payload on circuit breaker trip"
+    );
+    assert!(
+        received[0].contains("circuit breaker tripped"),
+        "unexpected webhook payload: {}",
+        received[0]
+    );
+}
+
+#[cfg(all(feature = "llm", feature = "mcp"))]
+struct McpStdioHarness {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines_rx: std::sync::mpsc::Receiver<String>,
+    next_id: u64,
+}
+
+#[cfg(all(feature = "llm", feature = "mcp"))]
+impl McpStdioHarness {
+    fn spawn(args: &[&str]) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+            .arg("mcp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn loadbench mcp");
+        let stdin = child.stdin.take().expect("mcp stdin");
+        let stdout = child.stdout.take().expect("mcp stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if !line.trim().is_empty() && tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut harness = Self {
+            child,
+            stdin,
+            lines_rx: rx,
+            next_id: 1,
+        };
+        harness.initialize();
+        harness
+    }
+
+    fn send_json(&mut self, msg: &serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{msg}").expect("write mcp stdin");
+        self.stdin.flush().expect("flush mcp stdin");
+    }
+
+    fn recv_json(&mut self) -> serde_json::Value {
+        let line = self
+            .lines_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("mcp response timeout");
+        serde_json::from_str(&line).expect("parse mcp json-rpc response")
+    }
+
+    fn initialize(&mut self) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "m6-llm-e2e", "version": "0.6.0" }
+            }
+        }));
+        let resp = self.recv_json();
+        assert_eq!(resp["id"], id, "unexpected init response: {resp}");
+        self.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }));
+    }
+
+    fn validate_spec(&mut self, spec_yaml: &str) -> serde_json::Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_spec",
+                "arguments": { "spec_yaml": spec_yaml }
+            }
+        }));
+        let resp = self.recv_json();
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected JSON-RPC error: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("validate_spec tool text");
+        serde_json::from_str(text).expect("validate_spec JSON payload")
+    }
+}
+
+#[cfg(all(feature = "llm", feature = "mcp"))]
+impl Drop for McpStdioHarness {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(all(feature = "llm", feature = "mcp"))]
+#[test]
+fn mcp_allow_external_llm_subprocess_e2e() {
+    let dir = TempTestDir::new("lb_m6_mcp_external_llm_e2e");
+    let workspace_str = dir.path().to_string_lossy().to_string();
+
+    // (a) `--allow-external-llm` without `--max-cost-usd` or `--policy` cap exits 3.
+    let no_cap = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+        .args([
+            "mcp",
+            "--workspace-root",
+            &workspace_str,
+            "--allow-external-llm",
+        ])
+        .output()
+        .expect("run mcp without cap");
+    let no_cap_err = String::from_utf8_lossy(&no_cap.stderr);
+    assert_eq!(no_cap.status.code(), Some(3), "{no_cap_err}");
+    assert!(
+        no_cap_err.contains("--allow-external-llm") && no_cap_err.contains("--max-cost-usd"),
+        "{no_cap_err}"
+    );
+
+    let external_spec = |max_tokens: &str| {
+        format!(
+            r#"version: "1"
+kind: "llm"
+target: "https://llm.example.com"
+pricing:
+  test-model: {{ input_per_1m: 1, output_per_1m: 2 }}
+phases:
+  - {{ name: "p", executor: "constant-vus", vus: 1, duration: "1s" }}
+scenarios:
+  - name: "chat"
+    steps:
+      - sse:
+          path: "/v1/chat/completions"
+          json: {{ model: "test-model", stream: true{max_tokens} }}
+"#
+        )
+    };
+
+    // (b) Without `--allow-external-llm`, `validate_spec` rejects external LLM targets.
+    {
+        let mut mcp_default =
+            McpStdioHarness::spawn(&["--workspace-root", &workspace_str, "--allow-loopback"]);
+        let res = mcp_default.validate_spec(&external_spec(", max_tokens: 16"));
+        assert_eq!(res["valid"], false, "{res}");
+        assert!(
+            res.to_string().contains("allow_external_llm")
+                || res.to_string().contains("--allow-external-llm"),
+            "{res}"
+        );
+    }
+
+    // (c) With `--allow-external-llm --max-cost-usd 1.0 --policy`, strict `max_tokens` and
+    // operator pricing floors are enforced.
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "pricing:\n  test-model:\n    input_per_1m: 1\n    output_per_1m: 2\n",
+    )
+    .expect("write policy");
+    let policy_str = policy_path.to_string_lossy().to_string();
+    let mut mcp_ext = McpStdioHarness::spawn(&[
+        "--workspace-root",
+        &workspace_str,
+        "--allow-loopback",
+        "--allow-external-llm",
+        "--max-cost-usd",
+        "1.0",
+        "--policy",
+        &policy_str,
+    ]);
+    let missing_max = mcp_ext.validate_spec(&external_spec(""));
+    assert_eq!(missing_max["valid"], false, "{missing_max}");
+    assert!(
+        missing_max.to_string().contains("max_tokens"),
+        "{missing_max}"
+    );
+    let valid = mcp_ext.validate_spec(&external_spec(", max_tokens: 16"));
+    assert_eq!(valid["valid"], true, "{valid}");
+}
+
+#[cfg(feature = "llm")]
+#[test]
+fn run_repeat_shares_cumulative_cost_ledger_and_stops_early_with_exit_2() {
+    let addr = spawn_blocking_llm_server();
+    let dir = TempTestDir::new("lb_m6_repeat_cost_e2e");
+    let spec = dir.path().join("repeat-cost.yaml");
+    let report = dir.path().join("repeat-report.json");
+    write_loopback_llm_spec(
+        &spec,
+        addr,
+        r#"{ name: "steady", executor: "constant-arrival-rate", rate: 4, duration: "300ms" }"#,
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loadbench"))
+        .args([
+            "run",
+            "--no-tui",
+            "--allow-loopback",
+            "--repeat",
+            "5",
+            "--cooldown",
+            "0s",
+            "--max-cost-usd",
+            "0.00005",
+            "--output-json",
+        ])
+        .arg(&report)
+        .arg(&spec)
+        .output()
+        .expect("run loadbench --repeat");
+    let text = format!(
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(2), "{text}");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).expect("report")).expect("json");
+    let cost = &json["summary"]["llm_cost"];
+    assert_eq!(cost["budget_exhausted"], true, "{json}");
+    assert_eq!(cost["max_estimated_cost_nano_usd"], 50_000, "{json}");
+    let spent = cost["estimated_cost_nano_usd"].as_u64().expect("spent");
+    assert!(
+        spent > 0 && spent <= 50_000 && spent.is_multiple_of(17_000),
+        "{json}"
+    );
+    let repeat_runs = json["repeat_runs"].as_array().expect("repeat_runs array");
+    assert!(
+        !repeat_runs.is_empty() && repeat_runs.len() < 5,
+        "expected early stop before 5 repeat runs: {json}"
+    );
+}

@@ -1180,9 +1180,12 @@ pub fn coordinator_llm_preflight(
     spec: &loadbench_core::config::Spec,
     effective: &loadbench_core::safety::EffectivePolicy,
 ) -> Result<(bool, Vec<pb::LlmModelPricing>), loadbench_core::config::ConfigError> {
-    loadbench_core::safety::plan_llm_costs(spec, effective)?;
+    let plan = loadbench_core::safety::plan_llm_costs(spec, effective)?;
+    let llm_relevant = !plan.is_empty()
+        || effective.max_estimated_cost_usd.is_some()
+        || !effective.pricing.is_empty();
     Ok((
-        effective.operator_managed,
+        effective.operator_managed && llm_relevant,
         llm_pricing_to_proto(&effective.pricing),
     ))
 }

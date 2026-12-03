@@ -602,3 +602,113 @@ async fn first_request_over_context_budget_sends_nothing() {
     assert!(summary.http_req_failed >= 1, "{summary:?}");
     let _ = std::fs::remove_file(data);
 }
+
+#[tokio::test]
+async fn agentic_loop_skips_remaining_tools_when_stop_requested_mid_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use loadbench_core::engine::agentic::{
+        AgenticRunStats, AgenticTermination, ToolExecutor, ToolFuture, ToolInvocation, ToolOutput,
+        run_agentic_loop,
+    };
+    use loadbench_core::engine::llm_exec::LlmOutcomeSink;
+    use loadbench_core::protocols::llm::{LlmCallOutcome, LlmStreamSpec};
+    use loadbench_core::protocols::llm_conversation::ConversationLimits;
+    use loadbench_core::protocols::{ProtocolConnector, SseConfig};
+
+    let (addr, captured) = spawn_llm_server(Arc::new(|_: &Value| openai_tool_calls(1, 3, 0))).await;
+
+    struct StopOnFirstTool {
+        stop: Arc<AtomicBool>,
+        executed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ToolExecutor for StopOnFirstTool {
+        fn execute<'a>(&'a self, call: ToolInvocation<'a>) -> ToolFuture<'a> {
+            let name = call.name.to_string();
+            let id = call.call_id.to_string();
+            let stop = Arc::clone(&self.stop);
+            let executed = Arc::clone(&self.executed);
+            Box::pin(async move {
+                executed.lock().unwrap().push(id);
+                stop.store(true, Ordering::SeqCst);
+                ToolOutput {
+                    content: json!({ "tool": name, "status": "ok" }).to_string(),
+                    is_error: false,
+                }
+            })
+        }
+    }
+
+    struct StopWatchSink {
+        stop: Arc<AtomicBool>,
+    }
+
+    impl LlmOutcomeSink for StopWatchSink {
+        fn record(&self, _outcome: &LlmCallOutcome) {}
+        fn stop_requested(&self) -> bool {
+            self.stop.load(Ordering::SeqCst)
+        }
+    }
+
+    let ssrf = SsrfPolicy {
+        allow_loopback: Some(vec![addr.port()]),
+        ..Default::default()
+    };
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+    let connector = ProtocolConnector::with_ssrf_policy(
+        dns,
+        ssrf,
+        TransportTimeouts::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    let sse_cfg = SseConfig {
+        uri: format!("http://{addr}/v1/chat/completions")
+            .parse()
+            .unwrap(),
+        method: http::Method::POST,
+        headers: http::HeaderMap::new(),
+        body: Some(Bytes::from(
+            json!({
+                "model": "test-model",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string(),
+        )),
+        max_events: None,
+        collect_events: false,
+        graphql: false,
+        scenario: "agent".into(),
+        step: "task".into(),
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let tools = StopOnFirstTool {
+        stop: Arc::clone(&stop),
+        executed: Arc::clone(&executed),
+    };
+    let sink = StopWatchSink { stop };
+    let stats = AgenticRunStats::default();
+    let limits = ConversationLimits {
+        max_turns: 4,
+        max_context_tokens: 10_000,
+        max_tool_calls_per_turn: 8,
+        max_tool_argument_bytes: 64 * 1024,
+        max_tool_result_bytes: 64 * 1024,
+    };
+
+    let run = run_agentic_loop(
+        &connector, &sse_cfg, 0, &spec, &limits, &tools, &sink, &stats,
+    )
+    .await;
+
+    assert_eq!(run.termination, AgenticTermination::Cancelled);
+    assert_eq!(run.turns, 1);
+    assert_eq!(run.tool_calls_executed, 1);
+    assert_eq!(*executed.lock().unwrap(), vec!["call_t1_0".to_string()]);
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}

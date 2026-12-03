@@ -15,9 +15,11 @@
 //! 3-phase nano-USD protocol here, so no caller can bypass it:
 //!
 //! 1. **Reserve** `prompt_est * input + max_tokens * max(output, reasoning)` *before dialing*
-//!    (`prompt_est` = `char/4` of the rendered body, `max_tokens` from the rendered body or the
-//!    step's pre-flight fallback). A denied reservation sends nothing, marks the outcome
-//!    `budget_refused` and calls [`LlmOutcomeSink::budget_exhausted`] (graceful stop, exit `2`).
+//!    (`prompt_est` = prompt-field `char/4` estimate from [`LlmRequestEstimate::from_body`],
+//!    falling back to whole-body `char/4` when no prompt-bearing fields are recognized;
+//!    `max_tokens` from the rendered body or the step's pre-flight fallback). A denied reservation
+//!    sends nothing, marks the outcome `budget_refused` and calls [`LlmOutcomeSink::budget_exhausted`]
+//!    (graceful stop, exit `2`).
 //!    A call without a pre-flight [`LlmCostRule`] is refused whenever a cap is active.
 //!    A reservation refused only because other calls' in-flight worst-case reservations fill
 //!    the cap ([`BudgetExhausted::in_flight`](crate::safety::BudgetExhausted::in_flight)) does
@@ -64,6 +66,16 @@ pub trait LlmOutcomeSink: Send + Sync {
     /// Called when the cost ledger trips (reservation denied, or settled spend reached the cap).
     /// The runner triggers a graceful stop here (exit `2`).
     fn budget_exhausted(&self) {}
+
+    /// Returns `true` once a graceful or hard stop has been requested for the run.
+    fn stop_requested(&self) -> bool {
+        false
+    }
+
+    /// Optional shutdown stage watch (`>= 1` means graceful stop requested).
+    fn stop_watch(&self) -> Option<tokio::sync::watch::Receiver<u8>> {
+        None
+    }
 }
 
 /// Wraps a sink with a [`CostLedger`] and a trip callback (the runner's graceful stop).
@@ -85,6 +97,14 @@ impl LlmOutcomeSink for BudgetedSink<'_> {
     fn budget_exhausted(&self) {
         (self.on_exhausted)();
         self.inner.budget_exhausted();
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.inner.stop_requested()
+    }
+
+    fn stop_watch(&self) -> Option<tokio::sync::watch::Receiver<u8>> {
+        self.inner.stop_watch()
     }
 }
 
@@ -191,21 +211,70 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
+fn whole_body_estimate_tokens(body: &[u8]) -> u64 {
+    std::str::from_utf8(body).map_or_else(
+        |_| estimate_tokens_from_chars(body.len() as u64),
+        estimate_tokens,
+    )
+}
+
+enum ReserveError {
+    Budget(BudgetExhausted),
+    Stopped,
+}
+
+async fn wait_for_stop_watch(rx: &mut tokio::sync::watch::Receiver<u8>) {
+    while *rx.borrow() == 0 {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Reserve `amount`, backing off while only other calls' in-flight reservations block it
-/// ([`BudgetExhausted::in_flight`]). Returns the first non-retryable refusal (breaker tripped).
-/// In-flight calls always settle (completion, timeout or cancellation), so the wait is bounded.
+/// ([`BudgetExhausted::in_flight`]). Returns the first non-retryable refusal (breaker tripped)
+/// or [`ReserveError::Stopped`] if graceful stop is requested while waiting.
 async fn reserve_waiting_for_in_flight(
     ledger: &CostLedger,
     amount: u64,
-) -> Result<CostReservation, BudgetExhausted> {
+    sink: &dyn LlmOutcomeSink,
+) -> Result<CostReservation, ReserveError> {
     let mut backoff = std::time::Duration::from_millis(2);
+    let mut stop_rx = sink.stop_watch();
     loop {
+        if sink.stop_requested() {
+            if ledger.is_tripped() {
+                return ledger.reserve(amount).map_err(ReserveError::Budget);
+            }
+            return Err(ReserveError::Stopped);
+        }
         match ledger.reserve(amount) {
+            Ok(r) => return Ok(r),
             Err(e) if e.in_flight => {
-                tokio::time::sleep(backoff).await;
+                if sink.stop_requested() {
+                    if ledger.is_tripped() {
+                        return ledger.reserve(amount).map_err(ReserveError::Budget);
+                    }
+                    return Err(ReserveError::Stopped);
+                }
+                match stop_rx.as_mut() {
+                    Some(rx) => {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_stop_watch(rx) => {
+                                if ledger.is_tripped() {
+                                    return ledger.reserve(amount).map_err(ReserveError::Budget);
+                                }
+                                return Err(ReserveError::Stopped);
+                            }
+                            () = tokio::time::sleep(backoff) => {}
+                        }
+                    }
+                    None => tokio::time::sleep(backoff).await,
+                }
                 backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
             }
-            other => return other,
+            Err(e) => return Err(ReserveError::Budget(e)),
         }
     }
 }
@@ -254,12 +323,31 @@ pub async fn run_llm_call(
             ))),
         };
     }
+    let body = sse_cfg.body.as_deref();
+    let request = LlmRequestEstimate::from_body(spec.profile, sse_cfg.uri.path(), body);
     let budget = match sink.cost_ledger() {
-        None => None,
+        None => {
+            if sink.stop_requested() {
+                let mut outcome = LlmCallOutcome::empty(spec.profile);
+                outcome.request = request;
+                outcome.cancelled = true;
+                sink.record(&outcome);
+                return LlmCall {
+                    outcome,
+                    stream: Err(ProtocolError::Http(
+                        "LLM call skipped: graceful stop requested".into(),
+                    )),
+                };
+            }
+            None
+        }
         Some(ledger) => {
             let rule = spec.cost_rule();
-            let body = sse_cfg.body.as_deref();
-            let prompt_est = body.map_or(0, |b| estimate_tokens(&String::from_utf8_lossy(b)));
+            let prompt_est = if request.estimated_prompt_tokens > 0 {
+                request.estimated_prompt_tokens
+            } else {
+                body.map_or(0, whole_body_estimate_tokens)
+            };
             let max_tokens = rule.map_or(0, |r| r.max_tokens_for(body));
             // Unpriced calls are refused (fail closed) whenever a cap is active.
             let amount = match rule {
@@ -267,7 +355,7 @@ pub async fn run_llm_call(
                 None if ledger.cap().is_some() => u64::MAX,
                 None => 0,
             };
-            match reserve_waiting_for_in_flight(ledger, amount).await {
+            match reserve_waiting_for_in_flight(ledger, amount, sink).await {
                 Ok(reservation) => Some(HeldBudget {
                     ledger,
                     reservation,
@@ -275,8 +363,9 @@ pub async fn run_llm_call(
                     prompt_est,
                     max_tokens,
                 }),
-                Err(denied) => {
+                Err(ReserveError::Budget(denied)) => {
                     let mut outcome = LlmCallOutcome::empty(spec.profile);
+                    outcome.request = request;
                     outcome.budget_refused = true;
                     sink.record(&outcome);
                     sink.budget_exhausted();
@@ -285,17 +374,25 @@ pub async fn run_llm_call(
                         stream: Err(ProtocolError::Http(denied.to_string())),
                     };
                 }
+                Err(ReserveError::Stopped) => {
+                    let mut outcome = LlmCallOutcome::empty(spec.profile);
+                    outcome.request = request;
+                    outcome.cancelled = true;
+                    sink.record(&outcome);
+                    return LlmCall {
+                        outcome,
+                        stream: Err(ProtocolError::Http(
+                            "LLM call skipped: graceful stop requested".into(),
+                        )),
+                    };
+                }
             }
         }
     };
     let mut guard = CancelGuard {
         observer: LlmObserver::new(spec),
         profile: spec.profile,
-        request: LlmRequestEstimate::from_body(
-            spec.profile,
-            sse_cfg.uri.path(),
-            sse_cfg.body.as_deref(),
-        ),
+        request,
         sink,
         budget,
         armed: true,
@@ -629,7 +726,8 @@ mod tests {
         let ledger = std::sync::Arc::new(CostLedger::new(Some(100)));
         let held = ledger.reserve(80).unwrap();
         let l2 = std::sync::Arc::clone(&ledger);
-        let waiter = tokio::spawn(async move { reserve_waiting_for_in_flight(&l2, 50).await });
+        let waiter =
+            tokio::spawn(async move { reserve_waiting_for_in_flight(&l2, 50, &NoopLlmSink).await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!waiter.is_finished(), "blocked by the in-flight 80");
         assert!(!ledger.is_tripped());
@@ -638,15 +736,51 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
+            .ok()
+            .expect("reservation succeeds after settlement");
         assert_eq!(got.nano_usd, 50);
         assert!(!ledger.is_tripped());
         // Settled 10 + 95 > 100: a true exhaustion returns immediately and trips.
-        let denied = reserve_waiting_for_in_flight(&ledger, 95)
-            .await
-            .unwrap_err();
+        let denied = match reserve_waiting_for_in_flight(&ledger, 95, &NoopLlmSink).await {
+            Err(ReserveError::Budget(e)) => e,
+            other => panic!("expected ReserveError::Budget, got {}", other.is_ok()),
+        };
         assert!(!denied.in_flight);
         assert!(ledger.is_tripped());
+    }
+
+    #[tokio::test]
+    async fn reservation_wait_aborts_when_graceful_stop_requested() {
+        struct StopSink(tokio::sync::watch::Sender<u8>);
+        impl LlmOutcomeSink for StopSink {
+            fn record(&self, _o: &LlmCallOutcome) {}
+            fn stop_requested(&self) -> bool {
+                *self.0.borrow() >= 1
+            }
+            fn stop_watch(&self) -> Option<tokio::sync::watch::Receiver<u8>> {
+                Some(self.0.subscribe())
+            }
+        }
+
+        let ledger = std::sync::Arc::new(CostLedger::new(Some(100)));
+        let held = ledger.reserve(80).unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(0u8);
+        let sink = std::sync::Arc::new(StopSink(tx.clone()));
+        let l2 = std::sync::Arc::clone(&ledger);
+        let s2 = std::sync::Arc::clone(&sink);
+        let waiter =
+            tokio::spawn(async move { reserve_waiting_for_in_flight(&l2, 50, s2.as_ref()).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        let _ = tx.send(1);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(res, Err(ReserveError::Stopped)));
+        assert!(!ledger.is_tripped());
+        ledger.settle(held, 10);
     }
 
     #[test]

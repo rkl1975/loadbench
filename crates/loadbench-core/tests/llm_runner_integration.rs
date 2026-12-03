@@ -102,6 +102,43 @@ const ANTHROPIC_FRAMES: &[(&str, &str)] = &[
     ),
 ];
 
+const RESPONSES_FRAMES: &[(&str, &str)] = &[
+    (
+        "response.created",
+        r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+    ),
+    (
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Hel"}"#,
+    ),
+    (
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"lo"}"#,
+    ),
+    (
+        "response.reasoning_summary_text.delta",
+        r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"think"}"#,
+    ),
+    (
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message"}],"usage":{"input_tokens":15,"output_tokens":8,"input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":2}}}}"#,
+    ),
+];
+
+const GEMINI_FRAMES: &[&str] = &[
+    r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"plan","thought":true}]},"index":0}]}"#,
+    r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"index":0}]}"#,
+    r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"index":0}]}"#,
+    r#"{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":14,"candidatesTokenCount":4,"cachedContentTokenCount":3,"thoughtsTokenCount":2}}"#,
+];
+
+const CUSTOM_FRAMES: &[&str] = &[
+    r#"{"meta":{"reason":"r1"}}"#,
+    r#"{"delta":{"txt":"A"}}"#,
+    r#"{"delta":{"txt":"BC"}}"#,
+    r#"{"done":"end_turn","usage":{"in":10,"out":5,"cached":2,"think":1}}"#,
+];
+
 async fn spawn_llm_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -135,6 +172,33 @@ async fn spawn_llm_server() -> SocketAddr {
                                                 format!("event: {name}\ndata: {data}\n\n")
                                                     .into_bytes(),
                                             ))
+                                            .await;
+                                        tokio::time::sleep(Duration::from_millis(3)).await;
+                                    }
+                                }
+                                "/responses" => {
+                                    for (name, data) in RESPONSES_FRAMES {
+                                        let _ = tx
+                                            .send(send(
+                                                format!("event: {name}\ndata: {data}\n\n")
+                                                    .into_bytes(),
+                                            ))
+                                            .await;
+                                        tokio::time::sleep(Duration::from_millis(3)).await;
+                                    }
+                                }
+                                "/v1beta/models/gemini-2.5-flash:streamGenerateContent" => {
+                                    for f in GEMINI_FRAMES {
+                                        let _ = tx
+                                            .send(send(format!("data: {f}\n\n").into_bytes()))
+                                            .await;
+                                        tokio::time::sleep(Duration::from_millis(3)).await;
+                                    }
+                                }
+                                "/custom" => {
+                                    for f in CUSTOM_FRAMES {
+                                        let _ = tx
+                                            .send(send(format!("data: {f}\n\n").into_bytes()))
                                             .await;
                                         tokio::time::sleep(Duration::from_millis(3)).await;
                                     }
@@ -582,4 +646,140 @@ async fn loopback_priced_agentic_step_rewritten_to_external_host_fails_tasks() {
     assert_eq!(agentic.tasks_succeeded, 0, "{agentic:?}");
     assert_eq!(agentic.tasks_finished, agentic.tasks_failed, "{agentic:?}");
     assert_eq!(agentic.turns_total, 0, "no turn was dialed: {agentic:?}");
+}
+
+#[tokio::test]
+async fn live_runner_decodes_openai_responses_stream() {
+    let addr = spawn_llm_server().await;
+    let yaml = spec_yaml(
+        "llm",
+        addr,
+        r#"      - name: "ask"
+        sse:
+          path: "/responses"
+          profile: "openai_responses"
+          llm:
+            model: "test-model"
+            prompt: "hi"
+            max_tokens: 16"#,
+    );
+    let smoke = smoke_runner(&yaml).await;
+    let t = smoke.llm_totals();
+    assert_eq!(t.calls, 1);
+    assert_eq!(t.prompt_tokens, 15);
+    assert_eq!(t.completion_tokens, 8);
+    assert_eq!(t.cached_tokens, 5);
+    assert_eq!(t.reasoning_tokens, 2);
+    assert_eq!(t.emitted_chars, "Hellothink".len() as u64);
+
+    let runner = build_runner(&yaml).await;
+    let detailed = runner.run_with_details(false).await.unwrap();
+    let llm = detailed.summary.llm.as_ref().expect("summary.llm");
+    assert!(llm.calls >= 1);
+    assert!(llm.ttft.samples >= 1);
+    assert!(llm.itl.samples >= 2);
+    assert!(llm.tpot.samples >= 1);
+    assert!(llm.finish_reasons.get("stop").copied().unwrap_or(0) >= 1);
+    let agg = runner.histogram_aggregator().lock().unwrap();
+    for suffix in ["llm_ttft", "llm_itl", "llm_tpot"] {
+        let step = format!("ask:{suffix}");
+        assert!(
+            agg.iter_by_key()
+                .any(|(k, h)| k.step == step && !h.is_empty()),
+            "missing aggregator series {step}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_runner_decodes_gemini_sse_stream() {
+    let addr = spawn_llm_server().await;
+    let yaml = spec_yaml(
+        "llm",
+        addr,
+        r#"      - name: "ask"
+        sse:
+          path: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+          profile: "gemini_sse"
+          llm:
+            prompt: "hi"
+            max_tokens: 16"#,
+    );
+    let smoke = smoke_runner(&yaml).await;
+    let t = smoke.llm_totals();
+    assert_eq!(t.calls, 1);
+    assert_eq!(t.prompt_tokens, 14);
+    assert_eq!(t.completion_tokens, 6);
+    assert_eq!(t.cached_tokens, 3);
+    assert_eq!(t.reasoning_tokens, 2);
+    assert_eq!(t.emitted_chars, "planHi!".len() as u64);
+
+    let runner = build_runner(&yaml).await;
+    let detailed = runner.run_with_details(false).await.unwrap();
+    let llm = detailed.summary.llm.as_ref().expect("summary.llm");
+    assert!(llm.calls >= 1);
+    assert!(llm.ttft.samples >= 1);
+    assert!(llm.itl.samples >= 2);
+    assert!(llm.tpot.samples >= 1);
+    assert!(llm.finish_reasons.get("stop").copied().unwrap_or(0) >= 1);
+    let agg = runner.histogram_aggregator().lock().unwrap();
+    for suffix in ["llm_ttft", "llm_itl", "llm_tpot"] {
+        let step = format!("ask:{suffix}");
+        assert!(
+            agg.iter_by_key()
+                .any(|(k, h)| k.step == step && !h.is_empty()),
+            "missing aggregator series {step}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_runner_decodes_custom_sse_stream() {
+    let addr = spawn_llm_server().await;
+    let yaml = spec_yaml(
+        "mixed",
+        addr,
+        r#"      - name: "ask"
+        sse:
+          method: "POST"
+          path: "/custom"
+          profile: "custom_sse"
+          custom:
+            content: "$.delta.txt"
+            reasoning: "$.meta.reason"
+            finish_reason: "$.done"
+            prompt_tokens: "$.usage.in"
+            completion_tokens: "$.usage.out"
+            cached_tokens: "$.usage.cached"
+            reasoning_tokens: "$.usage.think"
+          json:
+            model: "test-model"
+            stream: true"#,
+    );
+    let smoke = smoke_runner(&yaml).await;
+    let t = smoke.llm_totals();
+    assert_eq!(t.calls, 1);
+    assert_eq!(t.prompt_tokens, 10);
+    assert_eq!(t.completion_tokens, 5);
+    assert_eq!(t.cached_tokens, 2);
+    assert_eq!(t.reasoning_tokens, 1);
+    assert_eq!(t.emitted_chars, "r1ABC".len() as u64);
+
+    let runner = build_runner(&yaml).await;
+    let detailed = runner.run_with_details(false).await.unwrap();
+    let llm = detailed.summary.llm.as_ref().expect("summary.llm");
+    assert!(llm.calls >= 1);
+    assert!(llm.ttft.samples >= 1);
+    assert!(llm.itl.samples >= 2);
+    assert!(llm.tpot.samples >= 1);
+    assert!(llm.finish_reasons.get("stop").copied().unwrap_or(0) >= 1);
+    let agg = runner.histogram_aggregator().lock().unwrap();
+    for suffix in ["llm_ttft", "llm_itl", "llm_tpot"] {
+        let step = format!("ask:{suffix}");
+        assert!(
+            agg.iter_by_key()
+                .any(|(k, h)| k.step == step && !h.is_empty()),
+            "missing aggregator series {step}"
+        );
+    }
 }

@@ -93,6 +93,9 @@ pub enum AgenticTermination {
     /// The cost ledger (#120) refused the next turn before dialing (cost cap reached). Nothing
     /// was sent for that turn; like a cancelled task, it is not counted as finished.
     BudgetRefused,
+    /// Graceful or hard stop interrupted the task before starting the next turn or tool dispatch.
+    /// Like [`Self::BudgetRefused`], it is not counted as a finished/failed task.
+    Cancelled,
 }
 
 impl AgenticTermination {
@@ -106,6 +109,7 @@ impl AgenticTermination {
             Self::Ended { .. } => "ended",
             Self::Failed => "failed",
             Self::BudgetRefused => "budget_refused",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -254,8 +258,11 @@ impl AgenticRunStats {
     }
 
     fn finish(&self, run: &AgenticRun) {
-        if run.termination == AgenticTermination::BudgetRefused {
-            // Interrupted by the cost circuit breaker: not a finished task (like a cancellation).
+        if matches!(
+            run.termination,
+            AgenticTermination::BudgetRefused | AgenticTermination::Cancelled
+        ) {
+            // Interrupted by the cost circuit breaker or graceful stop: not a finished task.
             return;
         }
         let idx = (run.turns as usize).min(self.turns_per_task.len() - 1);
@@ -266,7 +273,7 @@ impl AgenticRunStats {
             AgenticTermination::ContextExhausted => &self.tasks_context_exhausted,
             AgenticTermination::Ended { .. } => &self.tasks_ended,
             AgenticTermination::Failed => &self.tasks_failed,
-            AgenticTermination::BudgetRefused => return,
+            AgenticTermination::BudgetRefused | AgenticTermination::Cancelled => return,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = &run.conversation {
@@ -379,12 +386,26 @@ async fn agentic_loop_inner(
     let mut timing = TaskTiming::default();
     let mut turn_cfg = sse_cfg.clone();
     for turn in 1..=limits.max_turns {
+        if sink.stop_requested() {
+            run.termination = AgenticTermination::Cancelled;
+            run.stream = Err(ProtocolError::Http(
+                "agentic turn skipped: graceful stop requested".into(),
+            ));
+            run.conversation = Some(state);
+            return run;
+        }
         if turn > 1 {
             turn_cfg.body = Some(state.request_body_bytes());
         }
         let call = run_llm_call(connector, &turn_cfg, vu_id, spec, sink).await;
         if call.outcome.budget_refused {
             run.termination = AgenticTermination::BudgetRefused;
+            run.stream = call.stream;
+            run.conversation = Some(state);
+            return run;
+        }
+        if call.outcome.cancelled && sink.stop_requested() {
+            run.termination = AgenticTermination::Cancelled;
             run.stream = call.stream;
             run.conversation = Some(state);
             return run;
@@ -441,6 +462,13 @@ async fn agentic_loop_inner(
             return run;
         }
 
+        if sink.stop_requested() {
+            run.termination = AgenticTermination::Cancelled;
+            run.stream = Ok(timing.finish(summary, started));
+            run.conversation = Some(state);
+            return run;
+        }
+
         let assistant = assistant_tool_turn(&outcome.content, &outcome.tool_calls, limits, turn);
         run.tool_calls_dropped += assistant.dropped_calls as u64;
         stats
@@ -451,6 +479,12 @@ async fn agentic_loop_inner(
             .fetch_add(assistant.truncated_arguments as u64, Ordering::Relaxed);
         let mut exchange = Vec::with_capacity(assistant.calls().len() + 1);
         for c in assistant.calls() {
+            if sink.stop_requested() {
+                run.termination = AgenticTermination::Cancelled;
+                run.stream = Ok(timing.finish(summary, started));
+                run.conversation = Some(state);
+                return run;
+            }
             let mut out = tools
                 .execute(ToolInvocation {
                     turn,

@@ -83,15 +83,15 @@ fn arguments_object(arguments: &str) -> Value {
 ///   arguments}}]`; each result is a `{role: tool, tool_call_id, content}` message.
 /// * `anthropic_messages`: assistant `content[]` with `text` + `tool_use{id, name, input}`
 ///   blocks; consecutive results are grouped into **one** `user` message of `tool_result`
-///   blocks (the Messages API requires user/assistant alternation).
-/// * `openai_responses`: `function_call{call_id, name, arguments}` /
-///   `function_call_output{call_id, output}` items.
-/// * `gemini_sse`: `model` parts with `functionCall{name, args}`; consecutive results are
-///   grouped into one `user` content of `functionResponse` parts.
+///   blocks (the Messages API requires user/assistant alternation) and preserve `is_error`.
+/// * `openai_responses` / `gemini_sse`: `User` and `Assistant` turns for initial request bodies;
+///   maintainer decision D7 restricts `agentic_loop` multi-turn tool round-tripping to
+///   `openai_chat` and `anthropic_messages`, so `AssistantToolCalls` / `ToolResult` are not
+///   rendered for these profiles.
 #[must_use]
 pub fn render_messages(profile: LlmProfile, messages: &[LlmMessage]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
-    // Index in `out` of the grouped tool-result message being filled (anthropic / gemini).
+    // Index in `out` of the grouped tool-result message being filled (anthropic).
     let mut open_group: Option<usize> = None;
     for m in messages {
         if !matches!(m, LlmMessage::ToolResult { .. }) {
@@ -128,26 +128,10 @@ pub fn render_messages(profile: LlmProfile, messages: &[LlmMessage]) -> Vec<Valu
                 LlmMessage::Assistant(t) => {
                     out.push(json!({ "role": "assistant", "content": t }));
                 }
-                LlmMessage::AssistantToolCalls { text, calls } => {
-                    if !text.is_empty() {
-                        out.push(json!({ "role": "assistant", "content": text }));
-                    }
-                    out.extend(calls.iter().map(|c| {
-                        json!({
-                            "type": "function_call",
-                            "call_id": c.id,
-                            "name": c.name,
-                            "arguments": c.arguments
-                        })
-                    }));
+                LlmMessage::AssistantToolCalls { .. } | LlmMessage::ToolResult { .. } => {
+                    // Unreachable in production: maintainer decision D7 restricts `agentic_loop`
+                    // multi-turn tool round-tripping to `openai_chat` and `anthropic_messages`.
                 }
-                LlmMessage::ToolResult {
-                    call_id, content, ..
-                } => out.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": content
-                })),
             },
             LlmProfile::AnthropicMessages => match m {
                 LlmMessage::User(t) => out.push(json!({ "role": "user", "content": t })),
@@ -193,25 +177,9 @@ pub fn render_messages(profile: LlmProfile, messages: &[LlmMessage]) -> Vec<Valu
                 LlmMessage::Assistant(t) => {
                     out.push(json!({ "role": "model", "parts": [{ "text": t }] }));
                 }
-                LlmMessage::AssistantToolCalls { text, calls } => {
-                    let mut parts = Vec::with_capacity(calls.len() + 1);
-                    if !text.is_empty() {
-                        parts.push(json!({ "text": text }));
-                    }
-                    parts.extend(calls.iter().map(|c| {
-                        json!({ "functionCall": {
-                            "name": c.name,
-                            "args": arguments_object(&c.arguments)
-                        } })
-                    }));
-                    out.push(json!({ "role": "model", "parts": parts }));
-                }
-                LlmMessage::ToolResult { name, content, .. } => {
-                    let part = json!({ "functionResponse": {
-                        "name": name,
-                        "response": { "content": content }
-                    } });
-                    push_grouped(&mut out, &mut open_group, "user", "parts", part);
+                LlmMessage::AssistantToolCalls { .. } | LlmMessage::ToolResult { .. } => {
+                    // Unreachable in production: maintainer decision D7 restricts `agentic_loop`
+                    // multi-turn tool round-tripping to `openai_chat` and `anthropic_messages`.
                 }
             },
         }
@@ -365,6 +333,9 @@ pub fn build_request_body(profile: LlmProfile, parts: &LlmRequestParts<'_>) -> V
             }
         }
         LlmProfile::GeminiSse => {
+            // Gemini routes the model via the `/models/<name>:` URL path segment and ignores body
+            // `model`, so strip any `extra_body.model` decoy.
+            body.remove("model");
             if let Some(system) = parts.system {
                 body.insert(
                     "systemInstruction".into(),
@@ -456,8 +427,10 @@ impl LlmRequestEstimate {
                 }
             },
         };
-        if est.model.is_none() && profile == LlmProfile::GeminiSse {
-            est.model = gemini_model_from_path(uri_path);
+        if profile == LlmProfile::GeminiSse
+            && let Some(model) = gemini_model_from_path(uri_path)
+        {
+            est.model = Some(model);
         }
         est
     }
@@ -542,8 +515,13 @@ pub(crate) fn text_chars(v: &Value) -> u64 {
 
 /// `/v1beta/models/gemini-x:streamGenerateContent` -> `gemini-x`.
 fn gemini_model_from_path(path: &str) -> Option<String> {
-    let rest = &path[path.find("/models/")? + "/models/".len()..];
-    let model = rest.split([':', '/', '?']).next()?;
+    let path = path.split('?').next().unwrap_or(path);
+    let rest = if let Some(idx) = path.find("/models/") {
+        &path[idx + "/models/".len()..]
+    } else {
+        path.strip_prefix("models/")?
+    };
+    let model = rest.split([':', '/']).next()?.trim();
     (!model.is_empty()).then(|| model.to_string())
 }
 
@@ -711,6 +689,7 @@ mod tests {
         assert_eq!(chat[1]["tool_calls"][1]["function"]["name"], "get_time");
         assert_eq!(chat[3]["role"], "tool");
         assert_eq!(chat[3]["tool_call_id"], "c2");
+        assert_eq!(chat[3]["content"], "noon");
 
         let anthropic = render_messages(LlmProfile::AnthropicMessages, &msgs);
         assert_eq!(anthropic.len(), 3);
@@ -720,36 +699,19 @@ mod tests {
         );
         assert_eq!(anthropic[1]["content"][2]["input"], json!({}));
         assert_eq!(anthropic[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(anthropic[2]["content"][0]["tool_use_id"], "c1");
+        assert!(anthropic[2]["content"][0].get("is_error").is_none());
+        assert_eq!(anthropic[2]["content"][1]["tool_use_id"], "c2");
+        assert_eq!(anthropic[2]["content"][1]["is_error"], true);
 
+        // Per D7 (`agentic_loop` restricted to `openai_chat` and `anthropic_messages`),
+        // `openai_responses` and `gemini_sse` render `User` / `Assistant` turns only.
         let responses = render_messages(LlmProfile::OpenaiResponses, &msgs);
-        let kinds: Vec<&str> = responses
-            .iter()
-            .map(|v| v["type"].as_str().unwrap_or("message"))
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                "message",
-                "message",
-                "function_call",
-                "function_call",
-                "function_call_output",
-                "function_call_output"
-            ]
-        );
-        assert_eq!(responses[5]["call_id"], "c2");
-
+        assert_eq!(responses, vec![json!({ "role": "user", "content": "q" })]);
         let gemini = render_messages(LlmProfile::GeminiSse, &msgs);
-        assert_eq!(gemini.len(), 3);
-        assert_eq!(gemini[1]["role"], "model");
         assert_eq!(
-            gemini[1]["parts"][1]["functionCall"]["args"]["city"],
-            "Oslo"
-        );
-        assert_eq!(gemini[2]["parts"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            gemini[2]["parts"][1]["functionResponse"]["response"]["content"],
-            "noon"
+            gemini,
+            vec![json!({ "role": "user", "parts": [{ "text": "q" }] })]
         );
 
         // A user turn closes the open tool-result group.
@@ -858,5 +820,35 @@ mod tests {
         let est = LlmRequestEstimate::from_body(LlmProfile::CustomSse, "/", Some(b"plain prompt"));
         assert_eq!(est.prompt_chars, 12);
         assert_eq!(est.estimated_prompt_tokens, 3);
+    }
+
+    #[test]
+    fn gemini_strips_extra_body_model_and_prefers_path_model() {
+        let msgs = [LlmMessage::User("hi".into())];
+        let mut extra = Map::new();
+        extra.insert("model".into(), json!("free-decoy"));
+        let p = LlmRequestParts {
+            model: Some("ignored"),
+            messages: &msgs,
+            extra_body: Some(&extra),
+            ..LlmRequestParts::default()
+        };
+        let body = build_request_body(LlmProfile::GeminiSse, &p);
+        assert!(body.get("model").is_none(), "{body}");
+
+        let est = LlmRequestEstimate::from_body(
+            LlmProfile::GeminiSse,
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            Some(br#"{"model":"free-decoy","contents":[]}"#),
+        );
+        assert_eq!(est.model.as_deref(), Some("gemini-2.5-pro"));
+
+        // Fallback when path lacks `/models/<name>:` preserves body model.
+        let fallback = LlmRequestEstimate::from_body(
+            LlmProfile::GeminiSse,
+            "/custom-gemini-proxy",
+            Some(br#"{"model":"gemini-fallback","contents":[]}"#),
+        );
+        assert_eq!(fallback.model.as_deref(), Some("gemini-fallback"));
     }
 }

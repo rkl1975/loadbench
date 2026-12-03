@@ -585,6 +585,17 @@ async fn execute_coordinator_with_spec(
         OperatorPolicy::from_cli(&cli_overrides)
     };
     let effective = op_policy.intersect(&spec.safety);
+    if let Err(err) = config::check_policy_features(&effective) {
+        match err {
+            ConfigError::UnsupportedFeature {
+                feature,
+                capability,
+                path,
+            } => print_unsupported_feature_error(feature, capability, &path),
+            other => eprintln!("error: {other}"),
+        }
+        return ExitCode::from(3);
+    }
     // LLM cost pre-flight on the coordinator (exit 3), forwarding operator management and
     // operator pricing floors to every worker (#120 AC3 / #181, review round 1).
     let (llm_operator_managed, llm_operator_pricing) =
@@ -761,7 +772,10 @@ async fn execute_coordinator_with_spec(
         return ExitCode::from(130);
     }
 
-    if let Err(err) = state.check_and_bind_feature_parity(&spec).await {
+    if let Err(err) = state
+        .check_and_bind_feature_parity_with_policy(&spec, &effective)
+        .await
+    {
         eprintln!("error: {err}");
         let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
         #[cfg(feature = "telemetry")]
@@ -857,7 +871,10 @@ async fn execute_coordinator_with_spec(
         return ExitCode::from(130);
     }
 
-    if let Err(err) = state.check_worker_feature_parity(&spec).await {
+    if let Err(err) = state
+        .check_worker_feature_parity_with_policy(&spec, &effective)
+        .await
+    {
         eprintln!("error: {err}");
         if let Some(auth) = auth_handle {
             auth.stop().await;
@@ -887,7 +904,10 @@ async fn execute_coordinator_with_spec(
             shutdown_coordinator_server(shutdown_tx, server_handle).await;
             return ExitCode::from(130);
         }
-        if let Err(err) = state.check_worker_feature_parity(&spec).await {
+        if let Err(err) = state
+            .check_worker_feature_parity_with_policy(&spec, &effective)
+            .await
+        {
             eprintln!("error: {err}");
             if let Some(auth) = auth_handle {
                 auth.stop().await;
@@ -908,8 +928,8 @@ async fn execute_coordinator_with_spec(
     let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
         derive_cluster_workload(&spec, &effective, args.connections);
 
-    let _ = state
-        .broadcast_start_run_scheduled(StartRunCommand {
+    if let Err(err) = state
+        .try_broadcast_start_run_scheduled(StartRunCommand {
             run_id: run_id.clone(),
             target_url: spec.target.clone(),
             rate_per_sec,
@@ -922,12 +942,28 @@ async fn execute_coordinator_with_spec(
             spec_yaml,
             proto_bundle: proto_bundle_proto,
             connections,
-            // Global nano-USD LLM budget; `broadcast_start_run_scheduled` shards it per worker.
+            // Global nano-USD LLM budget; `try_broadcast_start_run_scheduled` shards it per worker.
             max_estimated_cost_nano_usd: effective.max_estimated_cost_usd,
             llm_operator_managed,
             llm_operator_pricing,
         })
-        .await;
+        .await
+    {
+        eprintln!("error: {err}");
+        if let Some(auth) = auth_handle {
+            auth.stop().await;
+        }
+        let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
+        state
+            .wait_for_control_drain(Duration::from_millis(250))
+            .await;
+        #[cfg(feature = "telemetry")]
+        if let Some(h) = telemetry_handle {
+            h.finish(&state, timeouts.graceful_stop).await;
+        }
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
+        return exit_code_for_cluster_error(&err);
+    }
 
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(total_duration_ms)

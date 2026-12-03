@@ -212,7 +212,7 @@ pub struct WorkerStartAssignment {
 }
 
 /// Synchronized start schedule across all active workers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartSchedule {
     pub max_rtt: Duration,
     pub t_lead: Duration,

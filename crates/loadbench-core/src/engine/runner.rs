@@ -42,7 +42,7 @@ use crate::engine::lifecycle::{
     evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
     evaluate_compiled_ws_subscription_checks,
 };
-use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase};
+use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase_two_stage};
 use crate::engine::retry::{
     AttemptOutcome, BackoffStrategy as EngineBackoff, RetryPolicy, execute_with_retry,
 };
@@ -919,6 +919,20 @@ struct RunnerRuntime {
     has_hooks: bool,
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
+    graceful_stop: Duration,
+}
+
+impl RunnerRuntime {
+    fn has_llm_steps(&self) -> bool {
+        #[cfg(feature = "llm")]
+        {
+            self.has_llm_steps
+        }
+        #[cfg(not(feature = "llm"))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(feature = "protocols")]
@@ -1460,6 +1474,7 @@ impl ScenarioRunner {
 
         let max_grpc_connections = options.max_grpc_connections;
         let max_ws_connections = options.max_ws_connections;
+        let graceful_stop = spec.timeouts.graceful_stop_duration()?;
         let shared_vars = options
             .shared_vars
             .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
@@ -1544,6 +1559,7 @@ impl ScenarioRunner {
             has_hooks,
             max_grpc_connections,
             max_ws_connections,
+            graceful_stop,
         });
 
         Ok(Self {
@@ -3518,9 +3534,10 @@ impl ScenarioRunner {
                             step: st.compiled.label.clone(),
                         };
                         let mut sig_rx = self.runtime.shutdown_signal.subscribe();
+                        let is_llm_step = step_is_llm(&st.compiled);
                         let sse_res = tokio::select! {
                             biased;
-                            _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
+                            _ = wait_for_step_stop(&mut sig_rx, is_llm_step, self.runtime.graceful_stop) => Err(SseAttemptError::Interrupted),
                             res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0, None) => res,
                         };
 
@@ -3752,7 +3769,6 @@ impl ScenarioRunner {
         if let Some(auth) = auth_refresher {
             auth.stop().await;
         }
-        let graceful_stop = self.spec.timeouts.graceful_stop_duration()?;
         let _ = run_teardown(
             &self.spec.teardown,
             &self.runtime.target_base,
@@ -3760,7 +3776,7 @@ impl ScenarioRunner {
             self.runtime.ssrf_policy.as_ref(),
             &self.runtime.shared_vars,
             &self.runtime.redactor,
-            graceful_stop,
+            self.runtime.graceful_stop,
             &self.runtime.shutdown_signal,
         )
         .await;
@@ -3822,18 +3838,7 @@ impl ScenarioRunner {
             return Err(err);
         }
 
-        let graceful_stop = match self.spec.timeouts.graceful_stop_duration() {
-            Ok(d) => d,
-            Err(err) => {
-                if let Some(auth) = auth_refresher {
-                    auth.stop().await;
-                }
-                if let Some(h) = ctrl_c_handle {
-                    h.abort();
-                }
-                return Err(err.into());
-            }
-        };
+        let graceful_stop = self.runtime.graceful_stop;
 
         #[cfg(feature = "telemetry")]
         let telemetry_handle = match start_telemetry_run(&self.runtime).await {
@@ -3849,12 +3854,25 @@ impl ScenarioRunner {
             }
         };
 
-        let (pacer_cancel_tx, pacer_cancel_rx) = watch::channel(false);
+        let (dispatch_cancel_tx, dispatch_cancel_rx) = watch::channel(false);
+        let (force_cancel_tx, force_cancel_rx) = watch::channel(false);
         let mut sig_rx = self.runtime.shutdown_signal.subscribe();
+        let has_llm_steps = self.runtime.has_llm_steps();
+        let bridge_graceful_stop = graceful_stop;
         let cancel_bridge = tokio::spawn(async move {
             loop {
                 if *sig_rx.borrow() >= 1 {
-                    let _ = pacer_cancel_tx.send(true);
+                    let _ = dispatch_cancel_tx.send(true);
+                    if !has_llm_steps || *sig_rx.borrow() >= 2 {
+                        let _ = force_cancel_tx.send(true);
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_hard_stop(&mut sig_rx) => {}
+                            () = tokio::time::sleep(bridge_graceful_stop) => {}
+                        }
+                        let _ = force_cancel_tx.send(true);
+                    }
                     break;
                 }
                 if sig_rx.changed().await.is_err() {
@@ -3884,10 +3902,11 @@ impl ScenarioRunner {
             let phase_id = phase_idx as u32;
             let rt = Arc::clone(&self.runtime);
 
-            let summary = run_phase(
+            let summary = run_phase_two_stage(
                 schedule,
                 PacerConfig::default(),
-                pacer_cancel_rx.clone(),
+                dispatch_cancel_rx.clone(),
+                force_cancel_rx.clone(),
                 move |iter_ctx| {
                     let rt = Arc::clone(&rt);
                     async move {
@@ -6413,6 +6432,7 @@ async fn execute_iteration(
                 let req_body_bytes = req_body.as_deref();
 
                 let attempt_start = Instant::now();
+                let is_llm_step = step_is_llm(&step.compiled);
                 let retry_res = execute_with_retry(scenario.retry_policy.as_ref(), |_attempt| {
                     let rt = Arc::clone(&rt);
                     let sse_cfg = SseConfig {
@@ -6427,18 +6447,29 @@ async fn execute_iteration(
                         step: step.compiled.label.clone(),
                     };
                     async move {
+                        if rt.shutdown_signal.stage() >= 1 {
+                            return (
+                                Err(SseAttemptError::Interrupted),
+                                AttemptOutcome {
+                                    status: None,
+                                    retry_after: None,
+                                    transport_error: false,
+                                },
+                            );
+                        }
                         let _in_flight_guard = AtomicCounterGuard::enter(&rt.protocol_in_flight);
                         let mut sig_rx = rt.shutdown_signal.subscribe();
                         let r = tokio::select! {
                             biased;
-                            _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
+                            _ = wait_for_step_stop(&mut sig_rx, is_llm_step, rt.graceful_stop) => Err(SseAttemptError::Interrupted),
                             res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64, Some(stamp)) => res,
                         };
+                        let stop_requested = rt.shutdown_signal.stage() >= 1;
                         let outcome = match &r {
                             Ok(summary) => AttemptOutcome {
                                 status: Some(summary.status.as_u16()),
                                 retry_after: parse_retry_after(&summary.response_headers),
-                                transport_error: false,
+                                transport_error: stop_requested && !summary.status.is_success(),
                             },
                             Err(SseAttemptError::Protocol(_)) => AttemptOutcome {
                                 status: None,
@@ -6984,8 +7015,12 @@ async fn run_sse_or_llm(
                 &rt.agentic_stats,
             )
             .await;
-            // A turn refused by the cost ledger sent nothing: treat it like a stop.
-            if run.termination == crate::engine::agentic::AgenticTermination::BudgetRefused {
+            // A turn refused by the cost ledger or stopped by graceful stop sent nothing: treat it like a stop.
+            if matches!(
+                run.termination,
+                crate::engine::agentic::AgenticTermination::BudgetRefused
+                    | crate::engine::agentic::AgenticTermination::Cancelled
+            ) {
                 return Err(SseAttemptError::Interrupted);
             }
             return run.stream.map_err(SseAttemptError::Protocol);
@@ -6993,8 +7028,10 @@ async fn run_sse_or_llm(
         let call =
             crate::engine::llm_exec::run_llm_call(rt.connector_for(step), cfg, vu_id, spec, &sink)
                 .await;
-        // A call refused by the cost ledger sent nothing: treat it like a stop, not a failure.
-        if call.outcome.budget_refused {
+        // A call refused by the cost ledger or skipped due to graceful stop sent nothing: treat it like a stop, not a failure.
+        if call.outcome.budget_refused
+            || (call.outcome.cancelled && rt.shutdown_signal.stage() >= 1)
+        {
             return Err(SseAttemptError::Interrupted);
         }
         return call.stream.map_err(SseAttemptError::Protocol);
@@ -7037,6 +7074,14 @@ impl crate::engine::llm_exec::LlmOutcomeSink for RunnerLlmSink<'_> {
 
     fn budget_exhausted(&self) {
         (self.on_exhausted)();
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.rt.shutdown_signal.stage() >= 1
+    }
+
+    fn stop_watch(&self) -> Option<watch::Receiver<u8>> {
+        Some(self.rt.shutdown_signal.subscribe())
     }
 }
 
@@ -8123,13 +8168,51 @@ async fn wait_for_stop(rx: &mut watch::Receiver<u8>) {
     }
 }
 
-#[cfg(feature = "telemetry")]
 async fn wait_for_hard_stop(rx: &mut watch::Receiver<u8>) {
     while *rx.borrow() < 2 {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
     }
+}
+
+#[cfg(feature = "llm")]
+async fn wait_for_llm_stop(rx: &mut watch::Receiver<u8>, graceful_stop: Duration) {
+    wait_for_stop(rx).await;
+    if *rx.borrow() >= 2 {
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_hard_stop(rx) => {}
+        () = tokio::time::sleep(graceful_stop) => {}
+    }
+}
+
+#[cfg(feature = "protocols")]
+fn step_is_llm(step: &CompiledStep) -> bool {
+    #[cfg(feature = "llm")]
+    {
+        step.llm_spec().is_some()
+    }
+    #[cfg(not(feature = "llm"))]
+    {
+        let _ = step;
+        false
+    }
+}
+
+#[cfg(feature = "protocols")]
+async fn wait_for_step_stop(rx: &mut watch::Receiver<u8>, is_llm: bool, graceful_stop: Duration) {
+    if is_llm {
+        #[cfg(feature = "llm")]
+        {
+            wait_for_llm_stop(rx, graceful_stop).await;
+            return;
+        }
+    }
+    let _ = graceful_stop;
+    wait_for_stop(rx).await;
 }
 
 struct AtomicCounterGuard<'a>(&'a AtomicU64);

@@ -79,17 +79,17 @@ fn cost_delta(
     }
 }
 
-/// Register `ids` as fake workers and subscribe each to its `ControlStream`.
-async fn fake_workers(
+/// Register `ids` as fake workers with explicit `CompiledFeatures` and subscribe each to `ControlStream`.
+async fn fake_workers_with_features(
     sec: &EndpointSecurityConfig,
-    ids: &[&str],
+    workers: &[(&str, PbCompiledFeatures)],
 ) -> (
     ClusterServiceClient<tonic::transport::Channel>,
     Vec<Streaming<ControlCommand>>,
 ) {
     let (mut client, _) = connect_coordinator_client(sec).await.unwrap();
     let mut streams = Vec::new();
-    for id in ids {
+    for (id, features) in workers {
         client
             .register_worker(RegisterWorkerRequest {
                 worker_id: (*id).to_string(),
@@ -97,7 +97,7 @@ async fn fake_workers(
                 max_rps_cap: 0,
                 max_in_flight_cap: 0,
                 client_time_unix_ms: 1,
-                features: Some(PbCompiledFeatures::default()),
+                features: Some(*features),
             })
             .await
             .unwrap();
@@ -113,6 +113,23 @@ async fn fake_workers(
         );
     }
     (client, streams)
+}
+
+/// Register `ids` as valid M6 fake workers (`llm: true, m5_spec: true`) and subscribe each to `ControlStream`.
+async fn fake_workers(
+    sec: &EndpointSecurityConfig,
+    ids: &[&str],
+) -> (
+    ClusterServiceClient<tonic::transport::Channel>,
+    Vec<Streaming<ControlCommand>>,
+) {
+    let features = PbCompiledFeatures {
+        llm: true,
+        m5_spec: true,
+        ..Default::default()
+    };
+    let workers: Vec<(&str, PbCompiledFeatures)> = ids.iter().map(|id| (*id, features)).collect();
+    fake_workers_with_features(sec, &workers).await
 }
 
 /// Next control command matching `pick`, skipping pings / secret-set updates.
@@ -152,59 +169,82 @@ async fn start_run_shards_cap_floor_per_worker_and_global_breach_broadcasts_stop
     let sec = plaintext_sec(addr);
     let (mut client, mut streams) = fake_workers(&sec, &["w-a", "w-b", "w-c"]).await;
 
-    // Global cap 1_000 nano-USD over W = 3 workers -> floor(1_000 / 3) = 333 each.
-    let delivered = state
-        .broadcast_start_run(start_cmd(run_id, Some(1_000)))
-        .await;
-    assert_eq!(delivered, 3);
-    assert_eq!(state.llm_cost_cap_nano_usd(), Some(1_000));
-    let mut shard_sum = 0u64;
-    for stream in &mut streams {
-        let start = next_matching(stream, |p| match p {
-            control_command::Payload::StartRun(s) => Some(s),
-            _ => None,
-        })
-        .await;
-        assert_eq!(start.max_estimated_cost_nano_usd, Some(333));
-        shard_sum += start.max_estimated_cost_nano_usd.unwrap();
-    }
-    assert!(shard_sum <= 1_000, "shards never exceed the global cap");
+    if cfg!(feature = "llm") {
+        // Global cap 1_000 nano-USD over W = 3 workers -> floor(1_000 / 3) = 333 each.
+        let delivered = state
+            .broadcast_start_run(start_cmd(run_id, Some(1_000)))
+            .await;
+        assert_eq!(delivered, 3);
+        assert_eq!(state.llm_cost_cap_nano_usd(), Some(1_000));
+        let mut shard_sum = 0u64;
+        for stream in &mut streams {
+            let start = next_matching(stream, |p| match p {
+                control_command::Payload::StartRun(s) => Some(s),
+                _ => None,
+            })
+            .await;
+            assert_eq!(start.max_estimated_cost_nano_usd, Some(333));
+            shard_sum += start.max_estimated_cost_nano_usd.unwrap();
+        }
+        assert!(shard_sum <= 1_000, "shards never exceed the global cap");
 
-    // Spend below the cap; a duplicate (worker, bucket_seq) packet is not double counted.
-    client
-        .stream_metrics(tokio_stream::iter(vec![
-            cost_delta("w-a", run_id, 1, 300, false),
-            cost_delta("w-a", run_id, 1, 300, false),
-            cost_delta("w-b", run_id, 1, 333, false),
-        ]))
-        .await
-        .unwrap();
-    assert_eq!(state.total_llm_cost_nano_usd(), 633);
-    assert!(!state.is_stopped());
-    assert!(!state.llm_budget_exhausted());
+        // Spend below the cap; a duplicate (worker, bucket_seq) packet is not double counted.
+        client
+            .stream_metrics(tokio_stream::iter(vec![
+                cost_delta("w-a", run_id, 1, 300, false),
+                cost_delta("w-a", run_id, 1, 300, false),
+                cost_delta("w-b", run_id, 1, 333, false),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(state.total_llm_cost_nano_usd(), 633);
+        assert!(!state.is_stopped());
+        assert!(!state.llm_budget_exhausted());
 
-    // Cluster-wide cumulative spend reaches the cap -> StopCommand to every worker.
-    client
-        .stream_metrics(tokio_stream::iter(vec![cost_delta(
-            "w-c", run_id, 1, 367, false,
-        )]))
-        .await
-        .unwrap();
-    assert_eq!(state.total_llm_cost_nano_usd(), 1_000);
-    assert!(state.llm_budget_exhausted());
-    assert!(state.is_stopped(), "global breach stops the run (exit 2)");
-    for stream in &mut streams {
-        let stop = next_matching(stream, |p| match p {
-            control_command::Payload::Stop(s) => Some(s),
-            _ => None,
-        })
-        .await;
-        assert_eq!(stop.run_id, run_id);
-        assert!(
-            stop.reason.contains("LLM cost cap reached") && stop.reason.contains("1000 nano-USD"),
-            "unexpected stop reason: {}",
-            stop.reason
+        // Cluster-wide cumulative spend reaches the cap -> StopCommand to every worker.
+        client
+            .stream_metrics(tokio_stream::iter(vec![cost_delta(
+                "w-c", run_id, 1, 367, false,
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(state.total_llm_cost_nano_usd(), 1_000);
+        assert!(state.llm_budget_exhausted());
+        assert!(state.is_stopped(), "global breach stops the run (exit 2)");
+        for stream in &mut streams {
+            let stop = next_matching(stream, |p| match p {
+                control_command::Payload::Stop(s) => Some(s),
+                _ => None,
+            })
+            .await;
+            assert_eq!(stop.run_id, run_id);
+            assert!(
+                stop.reason.contains("LLM cost cap reached")
+                    && stop.reason.contains("1000 nano-USD"),
+                "unexpected stop reason: {}",
+                stop.reason
+            );
+        }
+    } else {
+        // Slim coordinator without `llm` feature must fail closed before mutating state or sending.
+        let err = state
+            .try_broadcast_start_run(start_cmd(run_id, Some(1_000)))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            loadbench_cluster::ClusterError::Config(
+                loadbench_core::config::ConfigError::UnsupportedFeature { feature: "llm", .. }
+            )
+        ));
+        assert_eq!(
+            state
+                .broadcast_start_run(start_cmd(run_id, Some(1_000)))
+                .await,
+            0
         );
+        assert!(!state.is_run_dispatched());
+        assert_eq!(state.llm_cost_cap_nano_usd(), None);
     }
 
     drop((client, streams));
@@ -214,52 +254,54 @@ async fn start_run_shards_cap_floor_per_worker_and_global_breach_broadcasts_stop
 
 #[tokio::test]
 async fn worker_shard_exhaustion_stops_cluster_and_no_cap_never_stops() {
-    // A worker reporting its floor(cap / W) shard as exhausted stops the whole run.
-    let run_id = "run-cost-exhausted";
-    let state = Arc::new(CoordinatorState::new(run_id, Duration::from_secs(5), None));
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (addr, handle) = spawn_coordinator_server(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::clone(&state),
-        None,
-        shutdown_rx,
-    )
-    .await
-    .unwrap();
-    let (mut client, mut streams) = fake_workers(&plaintext_sec(addr), &["w-a", "w-b"]).await;
-    assert_eq!(
-        state.broadcast_start_run(start_cmd(run_id, Some(7))).await,
-        2
-    );
-    for stream in &mut streams {
-        let start = next_matching(stream, |p| match p {
-            control_command::Payload::StartRun(s) => Some(s),
+    if cfg!(feature = "llm") {
+        // A worker reporting its floor(cap / W) shard as exhausted stops the whole run.
+        let run_id = "run-cost-exhausted";
+        let state = Arc::new(CoordinatorState::new(run_id, Duration::from_secs(5), None));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (addr, handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&state),
+            None,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+        let (mut client, mut streams) = fake_workers(&plaintext_sec(addr), &["w-a", "w-b"]).await;
+        assert_eq!(
+            state.broadcast_start_run(start_cmd(run_id, Some(7))).await,
+            2
+        );
+        for stream in &mut streams {
+            let start = next_matching(stream, |p| match p {
+                control_command::Payload::StartRun(s) => Some(s),
+                _ => None,
+            })
+            .await;
+            assert_eq!(start.max_estimated_cost_nano_usd, Some(3));
+        }
+        client
+            .stream_metrics(tokio_stream::iter(vec![cost_delta(
+                "w-a", run_id, 1, 3, true,
+            )]))
+            .await
+            .unwrap();
+        assert!(state.llm_budget_exhausted());
+        assert!(state.is_stopped());
+        let stop = next_matching(&mut streams[1], |p| match p {
+            control_command::Payload::Stop(s) => Some(s),
             _ => None,
         })
         .await;
-        assert_eq!(start.max_estimated_cost_nano_usd, Some(3));
+        assert!(
+            stop.reason.contains("worker 'w-a' exhausted"),
+            "{}",
+            stop.reason
+        );
+        drop((client, streams));
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
     }
-    client
-        .stream_metrics(tokio_stream::iter(vec![cost_delta(
-            "w-a", run_id, 1, 3, true,
-        )]))
-        .await
-        .unwrap();
-    assert!(state.llm_budget_exhausted());
-    assert!(state.is_stopped());
-    let stop = next_matching(&mut streams[1], |p| match p {
-        control_command::Payload::Stop(s) => Some(s),
-        _ => None,
-    })
-    .await;
-    assert!(
-        stop.reason.contains("worker 'w-a' exhausted"),
-        "{}",
-        stop.reason
-    );
-    drop((client, streams));
-    let _ = shutdown_tx.send(true);
-    let _ = handle.await;
 
     // Without a cap: no shard is sent and spend is only tracked.
     let run_id = "run-cost-uncapped";
@@ -717,6 +759,306 @@ scenarios:
             "spec higher wins"
         );
     }
+
+    drop((client, streams));
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+}
+
+#[cfg(feature = "llm")]
+#[tokio::test]
+async fn cost_cap_rejects_worker_without_llm_capability_at_dispatch_and_bind() {
+    use loadbench_cluster::ClusterError;
+    use loadbench_cluster::pb::LlmModelPricing;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+    use loadbench_core::safety::{EffectivePolicy, ModelPricing};
+
+    let plain_spec = validate_str_with_env(
+        r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+phases:
+  - { name: "p", executor: "constant-vus", vus: 1, duration: "1s" }
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/"
+"#,
+        &ProcessEnv,
+        EnvOptions::default(),
+    )
+    .unwrap()
+    .spec
+    .unwrap();
+    let plain_spec_json = serde_json::to_string(&plain_spec).unwrap();
+
+    // 1. Mixed-version cluster: w-full (llm=true) + w-no-llm (llm=false, m5_spec=true).
+    let run_id = "run-mixed-version-parity";
+    let state = Arc::new(CoordinatorState::new(run_id, Duration::from_secs(5), None));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let sec = plaintext_sec(addr);
+    let full_feat = PbCompiledFeatures {
+        llm: true,
+        m5_spec: true,
+        ..Default::default()
+    };
+    let slim_feat = PbCompiledFeatures {
+        llm: false,
+        m5_spec: true,
+        ..Default::default()
+    };
+    let (mut client, mut streams) =
+        fake_workers_with_features(&sec, &[("w-full", full_feat), ("w-no-llm", slim_feat)]).await;
+
+    // 1a. Cost cap, operator-managed, and operator pricing must all fail closed at dispatch.
+    let pricing_entry = LlmModelPricing {
+        model: "test-model".to_string(),
+        input_per_1m: 1_000,
+        output_per_1m: 2_000,
+        cached_per_1m: None,
+        reasoning_per_1m: None,
+    };
+    let cases = [
+        {
+            let mut c = start_cmd(run_id, Some(1_000));
+            c.spec_yaml = plain_spec_json.clone();
+            c
+        },
+        {
+            let mut c = start_cmd(run_id, None);
+            c.spec_yaml = plain_spec_json.clone();
+            c.llm_operator_managed = true;
+            c
+        },
+        {
+            let mut c = start_cmd(run_id, None);
+            c.spec_yaml = plain_spec_json.clone();
+            c.llm_operator_pricing = vec![pricing_entry];
+            c
+        },
+    ];
+    for cmd in cases {
+        let err = state
+            .try_broadcast_start_run(cmd.clone())
+            .await
+            .expect_err("mixed-version dispatch must fail closed");
+        assert!(
+            matches!(
+                err,
+                ClusterError::FeatureParityMismatch {
+                    ref worker_id,
+                    ref feature,
+                    ..
+                } if worker_id == "w-no-llm" && feature == "llm"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(state.broadcast_start_run(cmd).await, 0);
+        assert!(!state.is_run_dispatched());
+        assert_eq!(state.llm_cost_cap_nano_usd(), None);
+    }
+    for stream in &mut streams {
+        let res = tokio::time::timeout(Duration::from_millis(80), stream.message()).await;
+        assert!(res.is_err(), "no StartRunCommand may reach any worker");
+    }
+
+    // 2. Policy-aware bind rejects w-no-llm on plain HTTP spec under active cost cap.
+    let cap_policy = EffectivePolicy {
+        max_estimated_cost_usd: Some(1_000),
+        ..Default::default()
+    };
+    let err = state
+        .check_and_bind_feature_parity_with_policy(&plain_spec, &cap_policy)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClusterError::FeatureParityMismatch {
+            ref worker_id,
+            ref feature,
+            ..
+        } if worker_id == "w-no-llm" && feature == "llm"
+    ));
+
+    // Also test pricing-only policy parity.
+    let mut pricing_policy = EffectivePolicy::default();
+    pricing_policy.pricing.insert(
+        "test-model".to_string(),
+        ModelPricing {
+            input_per_1m: 1_000,
+            output_per_1m: 2_000,
+            cached_per_1m: None,
+            reasoning_per_1m: None,
+        },
+    );
+    let err = state
+        .check_worker_feature_parity_with_policy(&plain_spec, &pricing_policy)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClusterError::FeatureParityMismatch {
+            ref worker_id,
+            ref feature,
+            ..
+        } if worker_id == "w-no-llm" && feature == "llm"
+    ));
+
+    // 3. Disconnect w-no-llm, bind policy parity with only w-full, then reject late-joining w-no-llm.
+    streams.pop();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let _ = state.prune_prerun_dropped_workers().await;
+            if state.worker_count().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("w-no-llm pruned after control stream drop");
+    state
+        .check_and_bind_feature_parity_with_policy(&plain_spec, &cap_policy)
+        .await
+        .unwrap();
+
+    let reg_late = client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-late-slim".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 2,
+            features: Some(slim_feat),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reg_late.accepted);
+    assert!(reg_late.reason.contains("llm"), "{}", reg_late.reason);
+
+    let err_ctrl = client
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-late-slim".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_ctrl.code(), tonic::Code::FailedPrecondition);
+
+    drop((client, streams));
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+
+    // 4. Even when bound requirements are empty (plain HTTP + default policy), unregistered workers
+    // cannot open ControlStream directly.
+    let state2 = Arc::new(CoordinatorState::new(
+        "run-empty-bind",
+        Duration::from_secs(5),
+        None,
+    ));
+    state2
+        .check_and_bind_feature_parity(&plain_spec)
+        .await
+        .unwrap();
+    let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let (addr2, handle2) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state2),
+        None,
+        shutdown_rx2,
+    )
+    .await
+    .unwrap();
+    let (mut client2, _) = connect_coordinator_client(&plaintext_sec(addr2))
+        .await
+        .unwrap();
+    let err_unreg = client2
+        .control_stream(ControlSubscribeRequest {
+            worker_id: "w-unregistered".to_string(),
+            join_token: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_unreg.code(), tonic::Code::FailedPrecondition);
+    assert!(err_unreg.message().contains("must register"));
+
+    let _ = shutdown_tx2.send(true);
+    let _ = handle2.await;
+}
+
+#[cfg(not(feature = "llm"))]
+#[tokio::test]
+async fn slim_coordinator_rejects_cost_capped_and_operator_llm_start_run() {
+    use loadbench_cluster::ClusterError;
+    use loadbench_cluster::pb::LlmModelPricing;
+    use loadbench_core::config::ConfigError;
+
+    let run_id = "run-slim-coord-reject";
+    let state = Arc::new(CoordinatorState::new(run_id, Duration::from_secs(5), None));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let (client, mut streams) = fake_workers(&plaintext_sec(addr), &["w-a"]).await;
+
+    for cmd in [
+        start_cmd(run_id, Some(1_000)),
+        {
+            let mut c = start_cmd(run_id, None);
+            c.llm_operator_managed = true;
+            c
+        },
+        {
+            let mut c = start_cmd(run_id, None);
+            c.llm_operator_pricing = vec![LlmModelPricing {
+                model: "test-model".to_string(),
+                input_per_1m: 1_000,
+                output_per_1m: 2_000,
+                cached_per_1m: None,
+                reasoning_per_1m: None,
+            }];
+            c
+        },
+    ] {
+        let err = state
+            .try_broadcast_start_run(cmd.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ClusterError::Config(ConfigError::UnsupportedFeature { feature: "llm", .. })
+        ));
+        let err_sched = state
+            .try_broadcast_start_run_scheduled(cmd.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_sched,
+            ClusterError::Config(ConfigError::UnsupportedFeature { feature: "llm", .. })
+        ));
+        assert_eq!(state.broadcast_start_run(cmd).await, 0);
+        assert!(!state.is_run_dispatched());
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), streams[0].message())
+            .await
+            .is_err()
+    );
 
     drop((client, streams));
     let _ = shutdown_tx.send(true);

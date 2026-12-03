@@ -102,7 +102,7 @@ Usage: loadbench validate [OPTIONS] [SPEC]
 
 - `[SPEC]` defaults to `loadbench.yaml`.
 - `--allow-unresolved-env` permits `${ENV_VAR}` placeholders to remain unset during offline CI schema checks.
-- Also checks Cargo feature availability (`check_spec_features` / `check_value_features` for `protocols`, `http3`, `telemetry`, and `scripting`) and validates Rhai hooks (`validate_spec_rhai_hooks`: `.rhai` path readability/size, AST compilation, and `jump_to` target step names), exiting `3` on disabled features or invalid hooks.
+- Also checks Cargo feature availability (`check_spec_features` / `check_value_features` for `protocols`, `http3`, `telemetry`, `scripting`, and `llm`) and validates Rhai hooks (`validate_spec_rhai_hooks`: `.rhai` path readability/size, AST compilation, and `jump_to` target step names), exiting `3` on disabled features or invalid hooks.
 
 ---
 

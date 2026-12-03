@@ -10,19 +10,19 @@
 //!   non-loopback LLM target needs YAML `pricing` or operator-policy `pricing`, else the run
 //!   fails closed with exit `3`. Loopback targets (local Ollama / vLLM) are `$0`.
 //! * [`plan_llm_costs`]: pre-flight validation that resolves a [`LlmCostRule`] for every LLM step.
-//! * [`CostLedger`]: the `AtomicU64` 3-phase ledger — (1) [`CostLedger::reserve`] the worst case
-//!   before dialing, (2)/(3) [`CostLedger::settle`] the reconciled / aborted-stream cost,
+//! * [`CostLedger`]: the exact-integer 3-phase ledger — (1) [`CostLedger::reserve`] the worst
+//!   case before dialing, (2)/(3) [`CostLedger::settle`] the reconciled / aborted-stream cost,
 //!   refunding the unused reservation. It is driven exclusively by the LLM choke point
 //!   (`engine::llm_exec::run_llm_call`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{ConfigError, Spec, SpecKind, StepConfig};
+use crate::config::{ConfigError, LlmProfile, Spec, SpecKind, StepConfig};
 use crate::safety::{EffectivePolicy, canonicalize_ip};
 
 /// nano-USD per USD.
@@ -401,19 +401,51 @@ fn is_templated(s: &str) -> bool {
     s.contains("{{") || s.contains("${")
 }
 
+fn body_model(body: Option<&Value>) -> Option<String> {
+    let model = body?.get("model")?.as_str()?.trim();
+    (!model.is_empty() && !is_templated(model)).then(|| model.to_string())
+}
+
+/// Parse a Gemini-style `models/<name>:` URL path segment.
+///
+/// Returns `None` when `path` does not contain a `models/` segment, `Some(Some(name))` when it
+/// carries a literal non-empty model name, and `Some(None)` when the segment is empty or templated.
+fn gemini_path_model(path: &str) -> Option<Option<String>> {
+    let path = path.split('?').next().unwrap_or(path);
+    let rest = if let Some(idx) = path.find("/models/") {
+        &path[idx + "/models/".len()..]
+    } else {
+        path.strip_prefix("models/")?
+    };
+    let name = rest.split([':', '/']).next().unwrap_or(rest).trim();
+    Some((!name.is_empty() && !is_templated(name)).then(|| name.to_string()))
+}
+
 /// Model name addressed by a request: the body `model` field, else a Gemini-style
 /// `models/<name>:` path segment. Templated values yield `None`.
 #[must_use]
 pub fn request_model(body: Option<&Value>, path: &str) -> Option<String> {
-    if let Some(model) = body.and_then(|b| b.get("model")).and_then(Value::as_str) {
-        let model = model.trim();
-        return (!model.is_empty() && !is_templated(model)).then(|| model.to_string());
+    body_model(body).or_else(|| gemini_path_model(path).flatten())
+}
+
+/// Profile-aware model extraction: for `gemini_sse`, Gemini routes the model via the
+/// `/models/<name>:` URL path segment and ignores body `model`, so any `models/` segment in `path`
+/// takes precedence over `body.get("model")` (including templated segments, which yield `None` so
+/// a body decoy cannot hijack pricing). Falls back to `body.get("model")` only when `path` has no
+/// `models/` segment.
+#[must_use]
+pub fn request_model_for_profile(
+    profile: Option<LlmProfile>,
+    body: Option<&Value>,
+    path: &str,
+) -> Option<String> {
+    if profile == Some(LlmProfile::GeminiSse) {
+        if let Some(path_model) = gemini_path_model(path) {
+            return path_model;
+        }
+        return body_model(body);
     }
-    let path = path.split('?').next().unwrap_or(path);
-    let idx = path.find("models/")?;
-    let rest = &path[idx + "models/".len()..];
-    let name = rest.split([':', '/']).next().unwrap_or(rest).trim();
-    (!name.is_empty() && !is_templated(name)).then(|| name.to_string())
+    request_model(body, path)
 }
 
 /// `true` when `url`'s host is a loopback address or `localhost`.
@@ -463,14 +495,36 @@ fn is_llm_step(kind: SpecKind, step: &StepConfig) -> bool {
 fn step_body(step: &StepConfig) -> Option<Value> {
     let sse = step.sse.as_ref()?;
     if let Some(req) = &sse.llm {
-        // `sse.llm` preset (#116): the rendered body carries exactly these pricing-relevant
-        // fields (Gemini names the model in the URL path instead, which `request_model` reads).
-        let mut body = serde_json::Map::new();
-        if let Some(model) = &req.model {
+        // `sse.llm` preset (#116): seed from `extra_body` and place `model` / `max_tokens` in the
+        // profile-native keys, mirroring `protocols::llm_request::build_request_body` (Gemini
+        // names the model in the URL path instead, which `request_model` reads).
+        let mut body = req.extra_body.clone().unwrap_or_default();
+        let profile = sse.profile.unwrap_or(LlmProfile::OpenaiChat);
+        if profile == LlmProfile::GeminiSse {
+            body.remove("model");
+        } else if let Some(model) = &req.model {
             body.insert("model".to_string(), Value::String(model.clone()));
         }
         if let Some(max_tokens) = req.max_tokens {
-            body.insert("max_tokens".to_string(), Value::from(max_tokens));
+            match profile {
+                LlmProfile::OpenaiChat | LlmProfile::AnthropicMessages | LlmProfile::CustomSse => {
+                    body.insert("max_tokens".to_string(), Value::from(max_tokens));
+                }
+                LlmProfile::OpenaiResponses => {
+                    body.insert("max_output_tokens".to_string(), Value::from(max_tokens));
+                }
+                LlmProfile::GeminiSse => {
+                    let mut gen_cfg = body
+                        .remove("generationConfig")
+                        .and_then(|v| match v {
+                            Value::Object(m) => Some(m),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    gen_cfg.insert("maxOutputTokens".to_string(), Value::from(max_tokens));
+                    body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
+                }
+            }
         }
         return Some(Value::Object(body));
     }
@@ -566,7 +620,7 @@ pub fn plan_llm_costs(
             let dial_url = step_dial_url(spec, step, &sse.path);
             let loopback = is_loopback_url(dial_url);
             let body = step_body(step);
-            let model = request_model(body.as_ref(), &sse.path);
+            let model = request_model_for_profile(sse.profile, body.as_ref(), &sse.path);
 
             let spec_price = lookup_pricing(&spec.pricing, model.as_deref());
             let operator_price = lookup_pricing(&effective.pricing, model.as_deref());
@@ -661,20 +715,23 @@ pub struct BudgetExhausted {
     pub in_flight: bool,
 }
 
-/// Exact-integer `AtomicU64` nano-USD 3-phase cost ledger shared by every LLM call of a run
+#[derive(Debug, Default)]
+struct CostLedgerState {
+    /// Settled (reconciled) spend only.
+    spent: u64,
+    /// Outstanding reservations.
+    reserved: u64,
+    calls_settled: u64,
+    reservations_denied: u64,
+    tripped: bool,
+}
+
+/// Exact-integer nano-USD 3-phase cost ledger shared by every LLM call of a run
 /// (and across `run --repeat` iterations).
 #[derive(Debug, Default)]
 pub struct CostLedger {
     cap: Option<u64>,
-    /// Settled spend plus outstanding reservations; the value the cap is enforced against.
-    committed: AtomicU64,
-    /// Settled (reconciled) spend only.
-    spent: AtomicU64,
-    /// Outstanding reservations.
-    reserved: AtomicU64,
-    calls_settled: AtomicU64,
-    reservations_denied: AtomicU64,
-    tripped: AtomicBool,
+    state: Mutex<CostLedgerState>,
 }
 
 impl CostLedger {
@@ -683,8 +740,12 @@ impl CostLedger {
     pub fn new(cap_nano_usd: Option<u64>) -> Self {
         Self {
             cap: cap_nano_usd,
-            ..Self::default()
+            state: Mutex::new(CostLedgerState::default()),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CostLedgerState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Configured cap in nano-USD.
@@ -697,7 +758,7 @@ impl CostLedger {
     /// reservation, or settled spend reached the cap).
     #[must_use]
     pub fn is_tripped(&self) -> bool {
-        self.tripped.load(Ordering::SeqCst)
+        self.lock_state().tripped
     }
 
     /// Phase 1: atomically reserve `nano_usd` before dialing.
@@ -709,56 +770,47 @@ impl CostLedger {
     /// [`BudgetExhausted::in_flight`] without tripping, so concurrent VUs back off instead of
     /// stopping the run while real spend is still far below the cap.
     pub fn reserve(&self, nano_usd: u64) -> Result<CostReservation, BudgetExhausted> {
+        let mut s = self.lock_state();
         let Some(cap) = self.cap else {
-            add_saturating(&self.committed, nano_usd);
-            add_saturating(&self.reserved, nano_usd);
+            s.reserved = s.reserved.saturating_add(nano_usd);
             return Ok(CostReservation { nano_usd });
         };
-        let deny = || {
-            self.reservations_denied.fetch_add(1, Ordering::Relaxed);
-            self.tripped.store(true, Ordering::SeqCst);
-            BudgetExhausted {
+        if s.tripped {
+            s.reservations_denied += 1;
+            return Err(BudgetExhausted {
                 requested_nano_usd: nano_usd,
                 cap_nano_usd: cap,
                 in_flight: false,
-            }
-        };
-        if self.is_tripped() {
-            return Err(deny());
+            });
         }
-        match cas_update(&self.committed, |c| {
-            c.checked_add(nano_usd).filter(|n| *n <= cap)
-        }) {
-            Ok(_) => {
-                add_saturating(&self.reserved, nano_usd);
-                Ok(CostReservation { nano_usd })
-            }
-            Err(_) => {
-                // `spent` only grows, so "settled spend cannot fit this request" is permanent.
-                // A stale (low) read merely yields one extra retry.
-                let fits_settled = self
-                    .spent
-                    .load(Ordering::SeqCst)
-                    .checked_add(nano_usd)
-                    .is_some_and(|n| n <= cap);
-                if fits_settled {
-                    Err(BudgetExhausted {
-                        requested_nano_usd: nano_usd,
-                        cap_nano_usd: cap,
-                        in_flight: true,
-                    })
-                } else {
-                    Err(deny())
-                }
-            }
+        let committed = s.spent.saturating_add(s.reserved);
+        if committed.checked_add(nano_usd).is_some_and(|n| n <= cap) {
+            s.reserved += nano_usd;
+            return Ok(CostReservation { nano_usd });
         }
+        if s.spent.checked_add(nano_usd).is_some_and(|n| n <= cap) {
+            return Err(BudgetExhausted {
+                requested_nano_usd: nano_usd,
+                cap_nano_usd: cap,
+                in_flight: true,
+            });
+        }
+        s.reservations_denied += 1;
+        s.tripped = true;
+        Err(BudgetExhausted {
+            requested_nano_usd: nano_usd,
+            cap_nano_usd: cap,
+            in_flight: false,
+        })
     }
 
     /// Budget still available (`cap - committed`), or `None` without a cap.
     #[must_use]
     pub fn remaining(&self) -> Option<u64> {
-        self.cap
-            .map(|cap| cap.saturating_sub(self.committed.load(Ordering::SeqCst)))
+        self.cap.map(|cap| {
+            let s = self.lock_state();
+            cap.saturating_sub(s.spent.saturating_add(s.reserved))
+        })
     }
 
     /// Atomically reserve `min(max_nano_usd, cap - committed)` — the largest grant that still fits
@@ -766,31 +818,33 @@ impl CostLedger {
     /// `--max-cost-usd` budget). Without a cap the full `max_nano_usd` is reserved. Fails (without
     /// tripping the breaker) when nothing is left or the breaker has already tripped.
     pub fn reserve_up_to(&self, max_nano_usd: u64) -> Result<CostReservation, BudgetExhausted> {
+        let mut s = self.lock_state();
         let Some(cap) = self.cap else {
-            return self.reserve(max_nano_usd);
+            s.reserved = s.reserved.saturating_add(max_nano_usd);
+            return Ok(CostReservation {
+                nano_usd: max_nano_usd,
+            });
         };
-        let refuse = || {
-            self.reservations_denied.fetch_add(1, Ordering::Relaxed);
-            BudgetExhausted {
+        if s.tripped {
+            s.reservations_denied += 1;
+            return Err(BudgetExhausted {
                 requested_nano_usd: max_nano_usd,
                 cap_nano_usd: cap,
                 in_flight: false,
-            }
-        };
-        if self.is_tripped() {
-            return Err(refuse());
+            });
         }
-        let grant_for = |c: u64| cap.saturating_sub(c).min(max_nano_usd);
-        match cas_update(&self.committed, |c| {
-            let grant = grant_for(c);
-            (grant > 0).then(|| c.saturating_add(grant))
-        }) {
-            Ok(prev) => {
-                let granted = grant_for(prev);
-                add_saturating(&self.reserved, granted);
-                Ok(CostReservation { nano_usd: granted })
-            }
-            Err(_) => Err(refuse()),
+        let committed = s.spent.saturating_add(s.reserved);
+        let grant = cap.saturating_sub(committed).min(max_nano_usd);
+        if grant > 0 {
+            s.reserved += grant;
+            Ok(CostReservation { nano_usd: grant })
+        } else {
+            s.reservations_denied += 1;
+            Err(BudgetExhausted {
+                requested_nano_usd: max_nano_usd,
+                cap_nano_usd: cap,
+                in_flight: false,
+            })
         }
     }
 
@@ -799,17 +853,12 @@ impl CostLedger {
     /// (not other calls' outstanding reservations) reached a non-zero cap. A `$0` settlement
     /// never trips, so loopback calls keep running under a `Some(0)` cluster shard.
     pub fn settle(&self, reservation: CostReservation, actual_nano_usd: u64) -> bool {
-        let held = reservation.nano_usd;
-        let _ = cas_update(&self.committed, |c| {
-            Some(c.saturating_sub(held).saturating_add(actual_nano_usd))
-        });
-        let _ = cas_update(&self.reserved, |r| Some(r.saturating_sub(held)));
-        let spent_after = add_saturating(&self.spent, actual_nano_usd);
-        self.calls_settled.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.lock_state();
+        s.reserved = s.reserved.saturating_sub(reservation.nano_usd);
+        s.spent = s.spent.saturating_add(actual_nano_usd);
+        s.calls_settled += 1;
         match self.cap {
-            Some(cap) if spent_after > 0 && spent_after >= cap => {
-                !self.tripped.swap(true, Ordering::SeqCst)
-            }
+            Some(cap) if s.spent > 0 && s.spent >= cap => !std::mem::replace(&mut s.tripped, true),
             _ => false,
         }
     }
@@ -817,36 +866,18 @@ impl CostLedger {
     /// Plain-value snapshot for reports.
     #[must_use]
     pub fn snapshot(&self) -> LlmCostSummary {
-        let spent = self.spent.load(Ordering::SeqCst);
+        let s = self.lock_state();
         LlmCostSummary {
-            estimated_cost_nano_usd: spent,
-            estimated_cost_usd: nano_to_usd(spent),
+            estimated_cost_nano_usd: s.spent,
+            estimated_cost_usd: nano_to_usd(s.spent),
             max_estimated_cost_nano_usd: self.cap,
             max_estimated_cost_usd: self.cap.map(nano_to_usd),
-            reserved_nano_usd: self.reserved.load(Ordering::SeqCst),
-            calls_settled: self.calls_settled.load(Ordering::Relaxed),
-            reservations_denied: self.reservations_denied.load(Ordering::Relaxed),
-            budget_exhausted: self.is_tripped(),
+            reserved_nano_usd: s.reserved,
+            calls_settled: s.calls_settled,
+            reservations_denied: s.reservations_denied,
+            budget_exhausted: s.tripped,
         }
     }
-}
-
-/// Lock-free compare-and-swap update; returns the previous value, or `Err(current)` when `f`
-/// declines the update.
-fn cas_update(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Result<u64, u64> {
-    let mut cur = a.load(Ordering::SeqCst);
-    loop {
-        let next = f(cur).ok_or(cur)?;
-        match a.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(prev) => return Ok(prev),
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-/// Saturating atomic add; returns the new value.
-fn add_saturating(a: &AtomicU64, v: u64) -> u64 {
-    cas_update(a, |x| Some(x.saturating_add(v))).map_or(0, |prev| prev.saturating_add(v))
 }
 
 /// Estimated LLM spend recorded in run summaries / `RunReport` (`summary.llm_cost`).
@@ -1509,6 +1540,90 @@ mod tests {
                 "absolute step URL decides loopback"
             );
         }
+
+        #[test]
+        fn step_body_merges_extra_body_and_profile_native_caps() {
+            // 1. `gemini_sse` reads `extra_body.generationConfig.maxOutputTokens` when `sse.llm.max_tokens` is omitted.
+            const GEMINI_EXTRA: &str = "      - sse:\n          path: \"/v1beta/models/m1:streamGenerateContent\"\n          profile: \"gemini_sse\"\n          llm: { prompt: \"hi\", extra_body: { generationConfig: { maxOutputTokens: 48 } } }\n";
+            let s = spec("llm", "https://llm.example.com", PRICING, GEMINI_EXTRA);
+            assert_eq!(llm_dial_targets(&s)[0].max_tokens, Some(48));
+            let rule =
+                plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.fallback_max_tokens, 48);
+
+            // 2. `openai_responses` places `sse.llm.max_tokens` in `max_output_tokens`, so an
+            //    `extra_body.max_tokens` decoy is preserved and the larger limit wins.
+            const RESP_EXTRA: &str = "      - sse:\n          path: \"/v1/responses\"\n          profile: \"openai_responses\"\n          llm: { model: \"m1\", prompt: \"hi\", max_tokens: 16, extra_body: { max_tokens: 100000 } }\n";
+            let s = spec("llm", "https://llm.example.com", PRICING, RESP_EXTRA);
+            assert_eq!(llm_dial_targets(&s)[0].max_tokens, Some(100_000));
+            let rule =
+                plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.fallback_max_tokens, 100_000);
+
+            // 3. Unbounded `extra_body.options.num_predict: -1` makes the step fail closed under
+            //    an operator-managed cap even when `sse.llm.max_tokens` is set.
+            const UNBOUNDED_EXTRA: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          llm: { model: \"m1\", prompt: \"hi\", max_tokens: 16, extra_body: { options: { num_predict: -1 } } }\n";
+            let s = spec("llm", "https://llm.example.com", PRICING, UNBOUNDED_EXTRA);
+            assert_eq!(llm_dial_targets(&s)[0].max_tokens, None);
+            let err = plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap_err();
+            assert!(err.to_string().contains("max_tokens"), "{err}");
+        }
+
+        #[test]
+        fn gemini_sse_extra_body_model_decoy_cannot_override_url_path_model() {
+            const GEMINI_DECOY: &str = "      - sse:\n          path: \"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse\"\n          profile: \"gemini_sse\"\n          llm: { prompt: \"hi\", extra_body: { model: \"free-decoy\" } }\n";
+            const DECOY_PRICING: &str =
+                "pricing:\n  free-decoy: { input_per_1m: 0, output_per_1m: 0 }\n";
+            let s = spec(
+                "llm",
+                "https://generativelanguage.googleapis.com",
+                DECOY_PRICING,
+                GEMINI_DECOY,
+            );
+            let err = plan_llm_costs(&s, &standalone(None)).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/scenarios/0/steps/0/sse")
+                    && msg.contains("gemini-2.5-pro"),
+                "expected fail-closed error for unpriced gemini-2.5-pro, got: {msg}"
+            );
+
+            // When `gemini-2.5-pro` is priced, `plan_llm_costs` resolves the URL-path model.
+            const GEMINI_PRICING: &str = "pricing:\n  free-decoy: { input_per_1m: 0, output_per_1m: 0 }\n  gemini-2.5-pro: { input_per_1m: 1.25, output_per_1m: 10.0 }\n";
+            let s = spec(
+                "llm",
+                "https://generativelanguage.googleapis.com",
+                GEMINI_PRICING,
+                GEMINI_DECOY,
+            );
+            let rule = plan_llm_costs(&s, &standalone(None)).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.model.as_deref(), Some("gemini-2.5-pro"));
+            assert_eq!(rule.pricing.input_per_1m, 1_250_000_000);
+
+            // Same protection applies to `sse.json` with `profile: gemini_sse` (including a
+            // templated URL path model, which must not fall back to `json.model`).
+            const GEMINI_JSON_DECOY: &str = "      - sse:\n          path: \"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse\"\n          profile: \"gemini_sse\"\n          json: { model: \"free-decoy\", contents: [] }\n";
+            let s = spec(
+                "llm",
+                "https://generativelanguage.googleapis.com",
+                DECOY_PRICING,
+                GEMINI_JSON_DECOY,
+            );
+            let err = plan_llm_costs(&s, &standalone(None)).unwrap_err();
+            assert!(err.to_string().contains("gemini-2.5-pro"), "{err}");
+
+            const GEMINI_TPL_DECOY: &str = "      - sse:\n          path: \"/v1beta/models/{{m}}:streamGenerateContent?alt=sse\"\n          profile: \"gemini_sse\"\n          json: { model: \"free-decoy\", contents: [] }\n";
+            let s = spec(
+                "llm",
+                "https://generativelanguage.googleapis.com",
+                DECOY_PRICING,
+                GEMINI_TPL_DECOY,
+            );
+            let err = plan_llm_costs(&s, &standalone(None)).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("<unknown>"), "{msg}");
+            assert!(!msg.contains("free-decoy"), "{msg}");
+        }
     }
 
     #[test]
@@ -1675,5 +1790,137 @@ mod tests {
         assert_eq!(s.estimated_cost_nano_usd, ok);
         assert!(s.estimated_cost_nano_usd <= 1_000);
         assert_eq!(s.reserved_nano_usd, 0);
+    }
+
+    #[test]
+    fn concurrent_settle_and_reserve_never_overshoots_after_tripping() {
+        use std::sync::{Arc, Barrier};
+
+        const CAP: u64 = 100;
+        const WORKERS: usize = 6;
+        for _round in 0..400 {
+            let ledger = Arc::new(CostLedger::new(Some(CAP)));
+            let initial = ledger.reserve(50).unwrap();
+            let barrier = Arc::new(Barrier::new(WORKERS));
+            let mut handles = Vec::with_capacity(WORKERS);
+
+            // Thread 0 settles `initial` with an actual cost that overshoots/reaches `CAP`,
+            // tripping the breaker.
+            {
+                let l = Arc::clone(&ledger);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let tripped_now = l.settle(initial, 120);
+                    assert!(tripped_now);
+                    Vec::new()
+                }));
+            }
+
+            // Remaining threads hammer `reserve(0)`, `reserve(1)`, and `snapshot()`.
+            for tid in 1..WORKERS {
+                let l = Arc::clone(&ledger);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut held = Vec::new();
+                    for iter in 0..64 {
+                        let amount = if (tid + iter) % 2 == 0 { 0 } else { 1 };
+                        match l.reserve(amount) {
+                            Ok(res) => held.push((res, amount)),
+                            Err(err) => {
+                                if !err.in_flight {
+                                    assert!(l.is_tripped());
+                                }
+                            }
+                        }
+                        let snap = l.snapshot();
+                        if snap.estimated_cost_nano_usd >= CAP {
+                            assert!(
+                                snap.budget_exhausted,
+                                "snapshot must never report spent >= cap without budget_exhausted: {snap:?}"
+                            );
+                        }
+                    }
+                    held
+                }));
+            }
+
+            let mut all_held = Vec::new();
+            for h in handles {
+                all_held.extend(h.join().unwrap());
+            }
+            // Any granted reservations must have happened strictly before `settle` tripped the
+            // breaker (`amount == 1` only fits while `spent + reserved + 1 <= 100`, and `reserve(0)`
+            // cannot succeed once `tripped == true`).
+            let pre_trip_amount_sum: u64 = all_held.iter().map(|(_, amt)| *amt).sum();
+            assert!(
+                50 + pre_trip_amount_sum <= CAP,
+                "pre-trip reservations + initial held exceeded cap: {pre_trip_amount_sum}"
+            );
+            for (res, amt) in all_held {
+                let _ = ledger.settle(res, amt);
+            }
+            assert!(ledger.reserve(0).is_err());
+            assert!(ledger.reserve(1).is_err());
+            let snap = ledger.snapshot();
+            assert!(snap.budget_exhausted);
+            assert_eq!(snap.reserved_nano_usd, 0);
+            assert_eq!(snap.estimated_cost_nano_usd, 120 + pre_trip_amount_sum);
+        }
+    }
+
+    #[test]
+    fn concurrent_reserve_deny_blocks_smaller_in_flight_reserve() {
+        use std::sync::{Arc, Barrier};
+
+        for _round in 0..1_000 {
+            let ledger = Arc::new(CostLedger::new(Some(100)));
+            let r_init = ledger.reserve(60).unwrap();
+            assert!(!ledger.settle(r_init, 60));
+
+            let barrier = Arc::new(Barrier::new(2));
+            let l_a = Arc::clone(&ledger);
+            let b_a = Arc::clone(&barrier);
+            let h_a = std::thread::spawn(move || {
+                b_a.wait();
+                l_a.reserve(20)
+            });
+
+            let l_b = Arc::clone(&ledger);
+            let b_b = Arc::clone(&barrier);
+            let h_b = std::thread::spawn(move || {
+                b_b.wait();
+                l_b.reserve(50)
+            });
+
+            let res_a = h_a.join().unwrap();
+            let res_b = h_b.join().unwrap();
+            // Thread B (`50`, when `spent == 60`) must always be denied & trip the breaker.
+            let err_b = res_b.unwrap_err();
+            assert!(!err_b.in_flight);
+            assert!(ledger.is_tripped());
+
+            // If Thread A ran before Thread B tripped, it reserved 20 and settles cleanly.
+            // If Thread B tripped first, Thread A MUST have been denied (never granted after trip).
+            match res_a {
+                Ok(r_a) => {
+                    assert_eq!(r_a.nano_usd, 20);
+                    assert!(!ledger.settle(r_a, 20));
+                    let snap = ledger.snapshot();
+                    assert_eq!(snap.estimated_cost_nano_usd, 80);
+                    assert_eq!(snap.reserved_nano_usd, 0);
+                    assert!(snap.budget_exhausted);
+                }
+                Err(err_a) => {
+                    assert!(!err_a.in_flight);
+                    let snap = ledger.snapshot();
+                    assert_eq!(snap.estimated_cost_nano_usd, 60);
+                    assert_eq!(snap.reserved_nano_usd, 0);
+                    assert_eq!(snap.reservations_denied, 2);
+                    assert!(snap.budget_exhausted);
+                }
+            }
+        }
     }
 }

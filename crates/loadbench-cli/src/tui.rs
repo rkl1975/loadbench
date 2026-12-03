@@ -1211,6 +1211,16 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// After the TUI returned, give a still-running run the usual OS Ctrl+C listener (graceful,
+/// then hard stop): `run(false)` installs none because the TUI normally owns Ctrl+C, so a TUI
+/// that failed to start / draw (or closed early) would otherwise leave the run unstoppable.
+fn install_ctrl_c_fallback(
+    signal: &Arc<loadbench_core::engine::ShutdownSignal>,
+    run_finished: bool,
+) -> Option<tokio::task::JoinHandle<()>> {
+    (!run_finished).then(|| signal.spawn_ctrl_c_listener())
+}
+
 /// Execute `runner` while rendering the live `ratatui` dashboard.
 ///
 /// Falls back to non-TUI execution if stdout/stderr is not an interactive TTY.
@@ -1235,10 +1245,16 @@ pub async fn run_with_tui(
         res
     });
 
-    // Terminal setup failures are non-fatal: the run proceeds without a UI.
+    // Terminal setup / draw failures are non-fatal: the run proceeds without a UI.
     let _ = run_controlled_tui(controller, finished_rx).await;
+    let ctrl_c_fallback =
+        install_ctrl_c_fallback(runner.shutdown_signal(), run_handle.is_finished());
 
-    match run_handle.await {
+    let joined = run_handle.await;
+    if let Some(listener) = ctrl_c_fallback {
+        listener.abort();
+    }
+    match joined {
         Ok(inner) => inner.map_err(crate::commands::run::RunOutcomeError::Runner),
         Err(join_err) => Err(crate::commands::run::RunOutcomeError::Other(
             join_err.to_string(),
@@ -1490,6 +1506,29 @@ mod tests {
         assert!(!s.quit);
         assert_eq!(s.handle_key(ch('q')), Some(ControlAction::ForceStop));
         assert!(s.quit);
+    }
+
+    #[test]
+    fn ctrl_c_fallback_is_installed_only_while_the_run_is_still_going() {
+        use loadbench_core::transport::ShutdownController;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let signal = loadbench_core::engine::ShutdownSignal::new(
+                ShutdownController::new(),
+                ShutdownController::new(),
+            );
+            // TUI failed (or closed) while the run continues: a SIGINT listener is installed.
+            let listener = install_ctrl_c_fallback(&signal, false).expect("listener installed");
+            tokio::task::yield_now().await;
+            assert!(!listener.is_finished(), "listener waits for Ctrl+C");
+            listener.abort();
+            // Run already finished: nothing to install.
+            assert!(install_ctrl_c_fallback(&signal, true).is_none());
+            assert_eq!(signal.stage(), 0);
+        });
     }
 
     #[test]

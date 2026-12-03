@@ -39,6 +39,7 @@ verify:
     cargo clippy --workspace --all-targets --features scripting -- -D warnings
     cargo clippy --workspace --all-targets --features mcp -- -D warnings
     cargo clippy --workspace --all-targets --features cluster -- -D warnings
+    cargo clippy --workspace --all-targets --features llm -- -D warnings
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     rm -f "${bin_path}"
     cargo test --workspace --no-default-features
@@ -56,6 +57,8 @@ verify:
     cargo test --workspace --features mcp
     rm -f "${bin_path}"
     cargo test --workspace --features cluster
+    rm -f "${bin_path}"
+    cargo test --workspace --features llm
     rm -f "${bin_path}"
     cargo test --workspace --all-features
     cargo deny check

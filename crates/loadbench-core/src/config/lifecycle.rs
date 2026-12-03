@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::ConfigError;
 use super::checks::{compile_jsonpath, validate_check};
 use super::types::{
-    ExtractSource, GraphQlRequestConfig, GrpcMode, GrpcStepConfig, HooksConfig,
+    ExtractSource, GraphQlRequestConfig, GrpcMode, GrpcStepConfig, HooksConfig, LlmProfile,
     MAX_STREAM_FEEDER_MESSAGES, RhaiScriptSource, SpecKind, SsePreset, SseStepConfig, StepConfig,
     WsStepConfig, parse_duration,
 };
@@ -126,6 +126,60 @@ fn validate_rhai_source(src: &RhaiScriptSource, instance_path: &str) -> Result<(
             message: "rhai script source 'path' cannot be empty".to_string(),
         }),
         _ => Ok(()),
+    }
+}
+
+/// Validate `sse.profile` / `sse.custom` (LLM decoding options) for an SSE-shaped step.
+fn validate_llm_profile(
+    kind: SpecKind,
+    sse: &SseStepConfig,
+    instance_path: &str,
+) -> Result<(), ConfigError> {
+    let err = |suffix: &str, message: String| ConfigError::SemanticValidation {
+        instance_path: format!("{instance_path}{suffix}"),
+        message,
+    };
+    let effective = sse
+        .profile
+        .or((kind == SpecKind::Llm).then_some(LlmProfile::OpenaiChat));
+    if kind == SpecKind::Llm && sse.preset.is_some() {
+        return Err(err(
+            "/preset",
+            "sse.preset is not valid when kind is 'llm'".to_string(),
+        ));
+    }
+    match (effective, &sse.custom) {
+        (Some(LlmProfile::CustomSse), None) => Err(err(
+            "/custom",
+            "sse.profile 'custom_sse' requires an 'sse.custom' block of JSONPath selectors"
+                .to_string(),
+        )),
+        (Some(LlmProfile::CustomSse), Some(paths)) => {
+            for (field, path) in [
+                ("content", &paths.content),
+                ("reasoning", &paths.reasoning),
+                ("finish_reason", &paths.finish_reason),
+                ("prompt_tokens", &paths.prompt_tokens),
+                ("completion_tokens", &paths.completion_tokens),
+                ("cached_tokens", &paths.cached_tokens),
+                ("reasoning_tokens", &paths.reasoning_tokens),
+            ] {
+                if let Some(p) = path {
+                    serde_json_path::JsonPath::parse(p).map_err(|e| {
+                        err(
+                            &format!("/custom/{field}"),
+                            format!("invalid JSONPath '{p}': {e}"),
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        }
+        (_, Some(_)) => Err(err(
+            "/custom",
+            "sse.custom is only valid with sse.profile 'custom_sse'".to_string(),
+        )),
+        (_, None) => Ok(()),
     }
 }
 
@@ -441,11 +495,14 @@ fn validate_resolved_step(
                 }
             }
         }
-        SpecKind::Sse => {
+        SpecKind::Sse | SpecKind::Llm => {
+            let kind_name = if kind == SpecKind::Llm { "llm" } else { "sse" };
             if http_count > 0 {
                 return Err(ConfigError::SemanticValidation {
                     instance_path: instance_path.to_string(),
-                    message: "HTTP method keys (get/post/put/patch/delete/head) are not valid when kind is 'sse'; use 'sse' block".to_string(),
+                    message: format!(
+                        "HTTP method keys (get/post/put/patch/delete/head) are not valid when kind is '{kind_name}'; use 'sse' block"
+                    ),
                 });
             }
             if step.grpc.is_some() {
@@ -463,7 +520,7 @@ fn validate_resolved_step(
             reject_http_payload_fields_on_non_http(
                 step,
                 instance_path,
-                "sse",
+                kind_name,
                 "sse.json' or 'sse.body",
                 "sse.headers",
             )?;
@@ -471,9 +528,10 @@ fn validate_resolved_step(
             let Some(sse) = &step.sse else {
                 return Err(ConfigError::SemanticValidation {
                     instance_path: instance_path.to_string(),
-                    message: "step must define 'sse' block when kind is 'sse'".to_string(),
+                    message: format!("step must define 'sse' block when kind is '{kind_name}'"),
                 });
             };
+            validate_llm_profile(kind, sse, &format!("{instance_path}/sse"))?;
 
             if sse.path.trim().is_empty() {
                 return Err(ConfigError::SemanticValidation {
@@ -484,6 +542,7 @@ fn validate_resolved_step(
             validate_graphql_sse(sse, &format!("{instance_path}/sse"))?;
             let method = sse.method.as_deref().unwrap_or(match sse.preset {
                 Some(SsePreset::GraphQlSse) => "POST",
+                None if kind == SpecKind::Llm || sse.profile.is_some() => "POST",
                 None => "GET",
             });
             if !matches!(method, "GET" | "POST") {

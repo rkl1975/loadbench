@@ -23,6 +23,7 @@ protocols = [
     "dep:tonic-reflection",
     "dep:tower-service",
 ]
+llm = ["protocols"]
 telemetry = ["dep:prost", "dep:snap", "hyper/server"]
 scripting = ["dep:rhai"]
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]

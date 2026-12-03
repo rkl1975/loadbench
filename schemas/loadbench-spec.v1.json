@@ -25,7 +25,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed", "replay"]
+      "enum": ["http", "grpc", "ws", "sse", "http3", "mixed", "replay", "llm"]
     },
     "target": {
       "$ref": "#/$defs/stringOrEnv"
@@ -390,7 +390,25 @@
         "max_events": { "$ref": "#/$defs/intOrEnv" },
         "collect_events": { "$ref": "#/$defs/boolOrEnv" },
         "preset": { "type": "string", "enum": ["graphql-sse"] },
-        "graphql": { "$ref": "#/$defs/graphqlRequest" }
+        "graphql": { "$ref": "#/$defs/graphqlRequest" },
+        "profile": {
+          "type": "string",
+          "enum": ["openai_chat", "openai_responses", "anthropic_messages", "gemini_sse", "custom_sse"]
+        },
+        "custom": { "$ref": "#/$defs/llmCustomPaths" }
+      }
+    },
+    "llmCustomPaths": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "content": { "type": "string", "minLength": 1 },
+        "reasoning": { "type": "string", "minLength": 1 },
+        "finish_reason": { "type": "string", "minLength": 1 },
+        "prompt_tokens": { "type": "string", "minLength": 1 },
+        "completion_tokens": { "type": "string", "minLength": 1 },
+        "cached_tokens": { "type": "string", "minLength": 1 },
+        "reasoning_tokens": { "type": "string", "minLength": 1 }
       }
     },
     "step": {

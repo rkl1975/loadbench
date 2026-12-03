@@ -8,7 +8,7 @@
 
 ```yaml
 version: "1"                          # Required: must be "1"
-kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed" | "replay"
+kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed" | "replay" | "llm"
 target: "https://staging.example.com" # Required: base URL or ${ENV_VAR} (ws:// or wss:// for kind: ws; https:// for kind: http3)
 
 timeouts: ...                         # Optional connect/tls/request/graceful_stop durations
@@ -26,7 +26,7 @@ replay: ...                           # Required for kind: "replay" (forbidden o
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 
-*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`; disabled features fail fast with exit `3`.)*
+*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` require `--features llm`; disabled features fail fast with exit `3`.)*
 
 ---
 
@@ -264,6 +264,61 @@ replay:
 ```
 
 See [`examples/replay.yaml`](../examples/replay.yaml).
+
+---
+
+## 6c. `kind: llm` and `sse.profile` (`--features llm`)
+
+LLM streaming endpoints are benchmarked with ordinary `sse:` steps plus a provider wire format, `sse.profile`. Two entry points share one execution path:
+
+- **`kind: "llm"`**: every step must be an `sse:` block. `profile` defaults to `openai_chat`, `method` defaults to `POST`, and `sse.preset` is rejected.
+- **`sse.profile` on any SSE step**, including SSE steps inside `kind: "mixed"` (and `kind: "sse"`). Steps without `profile` stay plain SSE.
+
+| `profile` | Wire format |
+|---|---|
+| `openai_chat` | OpenAI-compatible `chat/completions` chunks (also vLLM, Ollama, Azure OpenAI, most gateways); `reasoning_content` / `reasoning` deltas are read as reasoning |
+| `openai_responses` | OpenAI `responses` typed events (`response.output_text.delta`, `response.function_call_arguments.delta`, `response.completed`, ...) |
+| `anthropic_messages` | Anthropic `messages` events (`message_start`, `content_block_delta` text/thinking/`input_json_delta`, `message_delta`) |
+| `gemini_sse` | Gemini `streamGenerateContent?alt=sse` (`candidates[].content.parts[]`, `thought: true` parts, `functionCall`, `usageMetadata`) |
+| `custom_sse` | Any JSON `data:` payload, decoded with the JSONPath selectors in `sse.custom` (required for this profile, rejected for every other) |
+
+Each response yields content and reasoning deltas, assembled tool calls, a `finish_reason` normalised to `stop | length | tool_calls | content_filter` (unknown values pass through lower-cased), and `usage` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`). When the server sends no `usage` (aborted streams, servers without `stream_options.include_usage`), output tokens fall back to a deterministic `ceil(chars / 4)` estimate over the emitted content, reasoning and tool-call text. No tokenizer library is used.
+
+```yaml
+version: "1"
+kind: "llm"
+target: "https://llm.staging.example.com"
+phases:
+  - { name: "steady", executor: "constant-vus", vus: 2, duration: "30s" }
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          profile: "openai_chat"          # optional under kind: llm
+          headers: { authorization: "Bearer ${LLM_API_KEY}" }
+          json:
+            model: "example-model"
+            stream: true
+            stream_options: { include_usage: true }
+            messages: [{ role: "user", content: "Hello" }]
+      - name: "custom"
+        sse:
+          path: "/generate_stream"
+          profile: "custom_sse"
+          json: { prompt: "hello" }
+          custom:                         # every selector is optional (RFC 9535 JSONPath)
+            content: "$.token.text"
+            reasoning: "$.thought"
+            finish_reason: "$.details.finish_reason"
+            prompt_tokens: "$.details.prompt_tokens"
+            completion_tokens: "$.details.generated_tokens"
+            cached_tokens: "$.details.cached_tokens"
+            reasoning_tokens: "$.details.reasoning_tokens"
+```
+
+Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`) and its body is not decoded. Label cardinality is the same as SSE (`<step>`, `<step>:ttfe`, `<step>:inter_event`). Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
 
 ---
 

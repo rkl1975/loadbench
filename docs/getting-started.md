@@ -46,7 +46,7 @@ Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ system librarie
 # Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)
 cargo build --release -p loadbench-cli
 
-# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting)
+# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting, llm)
 cargo build --release -p loadbench-cli --all-features
 ```
 
@@ -60,6 +60,7 @@ cargo build --release -p loadbench-cli --all-features
 | `http3` | HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`) | `kind: http3` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
 | `telemetry` | Prometheus `/metrics` & Remote Write, OTLP/HTTP protobuf | `telemetry:` block in `loadbench.yaml` (`run`, `schedule`, `coordinator --spec`, `--allow-non-loopback-metrics`) |
 | `scripting` | Sandboxed `rhai` (`sync`) `before_request` / `after_response` hooks | `hooks:` block in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
+| `llm` | LLM streaming decoders (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_sse`, `custom_sse`) with server `usage` + `ceil(chars/4)` token fallback; implies `protocols` | `kind: llm` and `sse.profile` steps (`validate`, `run`, `coordinator --spec`) |
 | `tui` | Live `ratatui` terminal UI (`--tui`, auto-disabled on non-TTY) | `run --tui` |
 | `dashboard` | Embedded `axum` + `rust-embed` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |
 
@@ -151,7 +152,7 @@ loadbench diff \
 | `0` | Pass — run completed and all thresholds / baseline diffs passed |
 | `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
 | `2` | Aborted — `abort_on` circuit breaker tripped or two-stage `SIGINT` received (takes precedence over `1`) |
-| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`), invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
+| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`protocols`/`http3`/`telemetry`/`scripting`/`llm`), invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, SSRF/policy rejection, or invalid CLI arguments |
 | `4` | Runtime / Cluster error — internal execution or distributed transport failure |
 
 ---

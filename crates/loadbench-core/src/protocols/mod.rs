@@ -6,6 +6,8 @@
 pub mod grpc;
 #[cfg(feature = "http3")]
 pub mod h3;
+#[cfg(feature = "llm")]
+pub mod llm;
 #[cfg(feature = "protocols")]
 pub mod sse;
 #[cfg(feature = "protocols")]
@@ -59,8 +61,8 @@ pub use h3::{
 };
 #[cfg(feature = "protocols")]
 pub use sse::{
-    MAX_RETAINED_SSE_BYTES, MAX_RETAINED_SSE_EVENTS, SseConfig, SseEvent, SseFramer,
-    SseStreamSummary, run_sse_stream,
+    MAX_RETAINED_SSE_BYTES, MAX_RETAINED_SSE_EVENTS, SseConfig, SseEvent, SseFramer, SseObserver,
+    SseStreamSummary, run_sse_stream, run_sse_stream_observed,
 };
 #[cfg(feature = "protocols")]
 pub use ws::{

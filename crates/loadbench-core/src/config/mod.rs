@@ -24,11 +24,11 @@ pub use lifecycle::{
 pub use types::{
     AbortOnConfig, BackoffStrategy, CheckConfig, ExecutorKind, ExtractConfig, ExtractFailurePolicy,
     ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode, GrpcSpecConfig,
-    GrpcStepConfig, HooksConfig, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, MetricsServerSpecConfig,
-    OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat,
-    RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset,
-    SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts, WsStepConfig,
-    WsSubprotocol, parse_duration,
+    GrpcStepConfig, HooksConfig, LlmCustomPaths, LlmProfile, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED,
+    MetricsServerSpecConfig, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
+    ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
+    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TelemetryConfig, Timeouts,
+    WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -311,6 +311,8 @@ pub struct CompiledFeatures {
     pub http3: bool,
     pub telemetry: bool,
     pub scripting: bool,
+    /// Built with the `llm` feature (LLM streaming telemetry, `kind: llm`, `sse.profile`).
+    pub llm: bool,
     /// Understands v0.5 spec fields; always `true` in this build. Cluster workers older than
     /// v0.5 report `false` and are refused for specs that need it.
     pub m5_spec: bool,
@@ -325,11 +327,12 @@ impl CompiledFeatures {
             http3: cfg!(feature = "http3"),
             telemetry: cfg!(feature = "telemetry"),
             scripting: cfg!(feature = "scripting"),
+            llm: cfg!(feature = "llm"),
             m5_spec: true,
         }
     }
 
-    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting"`) is enabled.
+    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm"`) is enabled.
     #[must_use]
     pub fn supports(&self, feature: &str) -> bool {
         match feature {
@@ -337,6 +340,7 @@ impl CompiledFeatures {
             "http3" => self.http3,
             "telemetry" => self.telemetry,
             "scripting" => self.scripting,
+            "llm" => self.llm,
             "m5-spec" => self.m5_spec,
             _ => false,
         }
@@ -354,6 +358,7 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         SpecKind::Grpc => Some(("grpc", "/kind".to_string())),
         SpecKind::Ws => Some(("ws", "/kind".to_string())),
         SpecKind::Sse => Some(("sse", "/kind".to_string())),
+        SpecKind::Llm => Some(("llm", "/kind".to_string())),
         SpecKind::Http | SpecKind::Http3 | SpecKind::Mixed | SpecKind::Replay => None,
     };
     if proto_req.is_none() && spec.grpc.is_some() {
@@ -394,6 +399,15 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     }
     if let Some((capability, path)) = proto_req {
         required.push(("protocols", capability, path));
+    }
+
+    // 1b. llm (`kind: llm` or any step with `sse.profile`); the feature implies `protocols`.
+    if spec.kind == SpecKind::Llm {
+        required.push(("llm", "llm", "/kind".to_string()));
+    } else if let Some((path, _)) = all_spec_steps(spec)
+        .find(|(_, step)| step.sse.as_ref().is_some_and(|s| s.profile.is_some()))
+    {
+        required.push(("llm", "llm", format!("{path}/sse/profile")));
     }
 
     // 2. http3
@@ -796,6 +810,63 @@ pub fn check_spec_features_against(
 /// Mirrors [`check_spec_features`] for documents that contain unresolved `${ENV_VAR}` placeholders
 /// in typed (`intOrEnv`/`numberOrEnv`/`boolOrEnv`) fields and cannot yet deserialize into [`Spec`].
 pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
+    // Checked before `protocols`: `llm` implies `protocols`, so naming `llm` is the actionable fix.
+    if !cfg!(feature = "llm") {
+        if value.get("kind").and_then(Value::as_str) == Some("llm") {
+            return Err(ConfigError::UnsupportedFeature {
+                feature: "llm",
+                capability: "llm",
+                path: "/kind".to_string(),
+            });
+        }
+        let has_profile = |step: &Value| {
+            step.get("sse")
+                .and_then(|s| s.get("profile"))
+                .is_some_and(|p| !p.is_null())
+        };
+        let mut groups: Vec<(String, &Value)> = Vec::new();
+        for key in ["setup", "teardown"] {
+            for (idx, step) in value
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                groups.push((format!("/{key}/{idx}"), step));
+            }
+        }
+        if let Some(step) = value.get("auth").and_then(|a| a.get("step")) {
+            groups.push(("/auth/step".to_string(), step));
+        }
+        for (s_idx, scenario) in value
+            .get("scenarios")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for (st_idx, step) in scenario
+                .get("steps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                groups.push((format!("/scenarios/{s_idx}/steps/{st_idx}"), step));
+            }
+        }
+        for (path, step) in groups {
+            if has_profile(step) {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "llm",
+                    capability: "llm",
+                    path: format!("{path}/sse/profile"),
+                });
+            }
+        }
+    }
+
     if !cfg!(feature = "protocols") {
         if let Some(kind) = value.get("kind").and_then(Value::as_str) {
             match kind {
@@ -1521,6 +1592,7 @@ fn spec_kind_name(kind: SpecKind) -> &'static str {
         SpecKind::Http3 => "http3",
         SpecKind::Mixed => "mixed",
         SpecKind::Replay => "replay",
+        SpecKind::Llm => "llm",
     }
 }
 
@@ -1541,7 +1613,7 @@ fn validate_target_url(
     }
     let scheme = parsed.scheme();
     let allowed = match kind {
-        SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+        SpecKind::Http | SpecKind::Sse | SpecKind::Llm | SpecKind::Mixed | SpecKind::Replay => {
             matches!(scheme, "http" | "https")
         }
         SpecKind::Http3 => scheme == "https",
@@ -1550,7 +1622,7 @@ fn validate_target_url(
     };
     if !allowed {
         let expected = match kind {
-            SpecKind::Http | SpecKind::Sse | SpecKind::Mixed | SpecKind::Replay => {
+            SpecKind::Http | SpecKind::Sse | SpecKind::Llm | SpecKind::Mixed | SpecKind::Replay => {
                 "'http' or 'https'"
             }
             SpecKind::Http3 => "'https'",
@@ -1699,6 +1771,8 @@ fn marked_to_json(
 
 #[cfg(test)]
 mod grpc_streaming_tests;
+#[cfg(test)]
+mod llm_tests;
 #[cfg(test)]
 mod mixed_tests;
 #[cfg(test)]

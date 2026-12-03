@@ -1233,6 +1233,10 @@ pub(crate) mod tests {
                 "version: \"1\"\nkind: \"sse\"\ntarget: \"https://sse.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/events\"\n",
             ),
             (
+                "llm",
+                "version: \"1\"\nkind: \"llm\"\ntarget: \"https://llm.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - sse:\n          path: \"/v1/chat/completions\"\n          json:\n            model: \"test-model\"\n            stream: true\n",
+            ),
+            (
                 "http3",
                 "version: \"1\"\nkind: \"http3\"\ntarget: \"https://quic.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/healthz\"\n",
             ),
@@ -1257,6 +1261,7 @@ pub(crate) mod tests {
                 // In both slim builds (UnsupportedFeature) and pre-Phase-2 protocol builds (guard),
                 // non-ready specs fail cleanly with ExitCode::from(3).
                 if matches!(label, "grpc" | "ws" | "sse") && !cfg!(feature = "protocols")
+                    || label == "llm" && !cfg!(feature = "llm")
                     || label == "http3" && !cfg!(feature = "http3")
                     || label == "telemetry" && !cfg!(feature = "telemetry")
                     || label == "hooks" && !cfg!(feature = "scripting")

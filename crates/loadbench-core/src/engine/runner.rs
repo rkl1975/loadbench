@@ -872,6 +872,9 @@ struct RunnerRuntime {
     active_vus: AtomicU64,
     protocol_in_flight: AtomicU64,
     telemetry_export_errors_total: AtomicU64,
+    /// Aggregate of every LLM call outcome (see `engine::llm_exec`).
+    #[cfg(feature = "llm")]
+    llm_stats: crate::engine::llm_exec::LlmRunStats,
     #[cfg(feature = "telemetry")]
     allow_metrics_server: bool,
     #[cfg(feature = "telemetry")]
@@ -1425,6 +1428,8 @@ impl ScenarioRunner {
             active_vus: AtomicU64::new(0),
             protocol_in_flight: AtomicU64::new(0),
             telemetry_export_errors_total: AtomicU64::new(0),
+            #[cfg(feature = "llm")]
+            llm_stats: crate::engine::llm_exec::LlmRunStats::default(),
             #[cfg(feature = "telemetry")]
             allow_metrics_server,
             #[cfg(feature = "telemetry")]
@@ -1509,6 +1514,13 @@ impl ScenarioRunner {
         self.runtime
             .limiter
             .store(Arc::new(MaxRpsLimiter::new(max_rps)));
+    }
+
+    /// Totals over every LLM call made so far (requires the `llm` feature).
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn llm_totals(&self) -> crate::engine::llm_exec::LlmRunTotals {
+        self.runtime.llm_stats.snapshot()
     }
 
     /// Read a live snapshot of counters and service latency percentiles.
@@ -3346,7 +3358,7 @@ impl ScenarioRunner {
                         let sse_res = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(self.runtime.connector_for(&st.compiled), &sse_cfg, 0) => {
+                            res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -6250,7 +6262,7 @@ async fn execute_iteration(
                         body: req_body.clone(),
                         max_events: *max_events,
                         collect_events: *collect_events,
-                graphql: *graphql,
+                        graphql: *graphql,
                         scenario: scenario.name.clone(),
                         step: step.compiled.label.clone(),
                     };
@@ -6260,7 +6272,7 @@ async fn execute_iteration(
                         let r = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_stream(rt.connector_for(&step.compiled), &sse_cfg, vu_id as u64) => {
+                            res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -6717,6 +6729,30 @@ enum GrpcAttemptError {
 enum WsAttemptError {
     Interrupted,
     Protocol(ProtocolError),
+}
+
+/// Run one SSE step. Steps carrying an LLM profile go through the single LLM choke point
+/// ([`crate::engine::llm_exec::run_llm_call`]) and have their outcome folded into the run totals.
+#[cfg(feature = "protocols")]
+async fn run_sse_or_llm(
+    rt: &RunnerRuntime,
+    step: &CompiledStep,
+    cfg: &SseConfig,
+    vu_id: u64,
+) -> Result<crate::protocols::SseStreamSummary, ProtocolError> {
+    #[cfg(feature = "llm")]
+    if let Some(spec) = step.llm_spec() {
+        let call = crate::engine::llm_exec::run_llm_call(
+            rt.connector_for(step),
+            cfg,
+            vu_id,
+            spec,
+            &rt.llm_stats,
+        )
+        .await;
+        return call.stream;
+    }
+    run_sse_stream(rt.connector_for(step), cfg, vu_id).await
 }
 
 #[cfg(feature = "protocols")]

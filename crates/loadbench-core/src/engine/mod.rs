@@ -2,6 +2,8 @@
 
 pub mod find_limit;
 pub mod lifecycle;
+#[cfg(feature = "llm")]
+pub mod llm_exec;
 pub mod pacer;
 pub mod replay;
 pub mod retry;

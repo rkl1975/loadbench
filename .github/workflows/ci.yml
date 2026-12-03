@@ -74,7 +74,7 @@ jobs:
 
       - name: Check individual feature gates (clippy)
         run: |
-          for feat in protocols http3 telemetry scripting mcp cluster; do
+          for feat in protocols http3 telemetry scripting mcp cluster llm; do
             echo "::group::clippy --features ${feat}"
             cargo clippy --workspace --all-targets --features "${feat}" -- -D warnings
             echo "::endgroup::"

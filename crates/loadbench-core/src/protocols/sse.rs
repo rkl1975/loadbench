@@ -313,6 +313,21 @@ pub struct SseStreamSummary {
     pub events: Vec<SseEvent>,
 }
 
+/// Callbacks invoked inline by [`run_sse_stream_observed`] while a stream is read.
+///
+/// Unlike [`SseStreamSummary::events`] (bounded by `collect_events` retention caps), an observer
+/// sees **every** event with its exact `poll_frame()` arrival instant, and keeps whatever it
+/// collected even if the stream later fails or times out.
+pub trait SseObserver {
+    /// Response headers arrived. `request_start` is the origin used for `ttfe`.
+    fn on_headers(&mut self, _status: StatusCode, _headers: &HeaderMap, _request_start: Instant) {}
+    /// One complete SSE event was framed (GraphQL `complete` sentinels are not delivered).
+    fn on_event(&mut self, _event: &SseEvent) {}
+}
+
+struct NoopObserver;
+impl SseObserver for NoopObserver {}
+
 /// Dial `config.uri` through `connector` (SSRF-pinned, `EffectivePolicy`-enforced),
 /// send the HTTP request with `Accept-Encoding: identity`, and frame SSE events at
 /// `poll_frame()` arrival.
@@ -320,6 +335,16 @@ pub async fn run_sse_stream(
     connector: &ProtocolConnector,
     config: &SseConfig,
     vu_id: u64,
+) -> Result<SseStreamSummary, ProtocolError> {
+    run_sse_stream_observed(connector, config, vu_id, &mut NoopObserver).await
+}
+
+/// [`run_sse_stream`] that also feeds `observer` (used by the LLM execution choke point).
+pub async fn run_sse_stream_observed(
+    connector: &ProtocolConnector,
+    config: &SseConfig,
+    vu_id: u64,
+    observer: &mut (dyn SseObserver + Send),
 ) -> Result<SseStreamSummary, ProtocolError> {
     let dial = connector
         .dial_pinned(&config.uri, ("http", "https"), vu_id, true)
@@ -411,6 +436,7 @@ pub async fn run_sse_stream(
     let (parts, mut incoming) = resp.into_parts();
     let status = parts.status;
     let response_headers = parts.headers;
+    observer.on_headers(status, &response_headers, request_start);
 
     let mut framer = SseFramer::new();
     let mut ttfe_shard = LatencyShard::new()?;
@@ -477,6 +503,7 @@ pub async fn run_sse_stream(
                             if config.is_graphql_complete(&ev) {
                                 return Ok(());
                             }
+                            observer.on_event(&ev);
                             record_sse_event(
                                 &ev,
                                 request_start,
@@ -507,6 +534,7 @@ pub async fn run_sse_stream(
                         .finish(arrival)
                         .filter(|ev| !config.is_graphql_complete(ev))
                     {
+                        observer.on_event(&ev);
                         record_sse_event(
                             &ev,
                             request_start,

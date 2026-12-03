@@ -35,6 +35,8 @@ message CompiledFeatures {
   bool http3 = 2;
   bool telemetry = 3;
   bool scripting = 4;
+  // Worker built with the `llm` Cargo feature (LLM streaming telemetry, M6).
+  bool llm = 5;
   // Worker understands v0.5 spec fields (kind: mixed, gRPC streaming, subscriptions, new checks).
   // Older workers leave it false and are refused for specs that use them.
   bool m5_spec = 15;

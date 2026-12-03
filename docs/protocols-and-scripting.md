@@ -2,7 +2,7 @@
 
 Beyond core **HTTP/1.1 & HTTP/2**, `loadbench` provides zero-C-dependency **HTTP/3 (QUIC)**, **Dynamic gRPC**, **WebSockets**, **General SSE**, and **sandboxed `rhai` scripting**. Every protocol connector routes all DNS resolution, IP canonicalization, CIDR filtering, and `max_rps` throttling through `loadbench-core`'s immutable safety pipeline.
 
-> **v0.4.0–v0.5.0 Declarative Wiring:** All protocols (`kind: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed"`, gRPC streaming, and GraphQL subscriptions) and sandboxed Rhai `hooks:` (`before_request` / `after_response`) are wired directly into `loadbench.yaml`, `ScenarioRunner`, `loadbench validate`, `loadbench run` (including `--dry-run`, `--smoke`, `--tls-ca`), `loadbench schedule`, and `loadbench coordinator --spec`. Each capability remains feature-gated (`protocols`, `http3`, `telemetry`, `scripting`) so slim default builds reject disabled features with exit code `3` (`ConfigError::UnsupportedFeature`). See [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md), [ADR-0011](./adr/0011-m5-mixed-protocol-journeys-and-grpc-streaming.md), and [`examples/`](../examples/).
+> **v0.4.0–v0.5.0 Declarative Wiring:** All protocols (`kind: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed"`, plus M6 `kind: "llm"` / `sse.profile` behind `--features llm`, gRPC streaming, and GraphQL subscriptions) and sandboxed Rhai `hooks:` (`before_request` / `after_response`) are wired directly into `loadbench.yaml`, `ScenarioRunner`, `loadbench validate`, `loadbench run` (including `--dry-run`, `--smoke`, `--tls-ca`), `loadbench schedule`, and `loadbench coordinator --spec`. Each capability remains feature-gated (`protocols`, `http3`, `telemetry`, `scripting`) so slim default builds reject disabled features with exit code `3` (`ConfigError::UnsupportedFeature`). See [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md), [ADR-0011](./adr/0011-m5-mixed-protocol-journeys-and-grpc-streaming.md), and [`examples/`](../examples/).
 
 ---
 
@@ -73,6 +73,10 @@ Implemented in [`crates/loadbench-core/src/protocols/sse.rs`](../crates/loadbenc
 - Sends `Accept-Encoding: identity` so intermediates do not buffer or chunk-compress event streams.
 - Timestamps events **at `poll_frame()` arrival** (avoiding post-stream aggregation distortion).
 - Captures total stream duration (`<step>`), **TTFE (Time To First Event)** (`<step>:ttfe`), **inter-event latency** (`<step>:inter_event`, `3x` `protocol_series_multiplier`), **event throughput (events/sec)**, and **stream completion counts** (`SseStreamSummary`, `SseFramer`; `--smoke` prints event count + TTFE).
+
+### 5a. LLM Streaming Profiles (`--features llm`)
+
+Implemented in [`crates/loadbench-core/src/protocols/llm.rs`](../crates/loadbench-core/src/protocols/llm.rs) on top of the SSE client above. `kind: "llm"` specs and SSE steps with `sse.profile` (`openai_chat | openai_responses | anthropic_messages | gemini_sse | custom_sse`) decode every `data:` payload into content / reasoning / tool-call deltas, `finish_reason`, and `usage` (including cached and reasoning tokens), and timestamp each token-bearing event with its `poll_frame()` arrival `Instant`. Output tokens come from server `usage`, else a deterministic `ceil(chars / 4)` estimate (no `tiktoken-rs` / `bpe-openai` / C tokenizers). Every LLM request goes through one function, `engine::llm_exec::run_llm_call`, which returns an `LlmCallOutcome`. The `llm` feature implies `protocols`. See [YAML Reference §6c](./yaml-reference.md#6c-kind-llm-and-sseprofile---features-llm) and [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
 
 ---
 

@@ -201,6 +201,9 @@ pub enum CompiledStepKind {
         collect_events: bool,
         #[cfg_attr(not(feature = "protocols"), allow(dead_code))]
         graphql: bool,
+        /// LLM decoding recipe; `Some` for `kind: llm` steps and steps with `sse.profile`.
+        #[cfg(feature = "llm")]
+        llm: Option<crate::protocols::llm::LlmStreamSpec>,
     },
 }
 
@@ -489,19 +492,43 @@ impl CompiledStep {
                     },
                 )
             }
-            SpecKind::Sse => {
+            SpecKind::Sse | SpecKind::Llm => {
                 let Some(sse) = &step.sse else {
                     return Err(ConfigError::SemanticValidation {
                         instance_path: instance_path.to_string(),
-                        message: "step must define 'sse' block when kind is 'sse'".to_string(),
+                        message: format!(
+                            "step must define 'sse' block when kind is '{}'",
+                            if protocol == SpecKind::Llm {
+                                "llm"
+                            } else {
+                                "sse"
+                            }
+                        ),
                     }
                     .into());
                 };
+                #[cfg(feature = "llm")]
+                let llm =
+                    match sse.profile.or((protocol == SpecKind::Llm)
+                        .then_some(crate::config::LlmProfile::OpenaiChat))
+                    {
+                        Some(profile) => Some(
+                            crate::protocols::llm::LlmStreamSpec::new(profile, sse.custom.as_ref())
+                                .map_err(|e| ConfigError::SemanticValidation {
+                                    instance_path: format!("{instance_path}/sse"),
+                                    message: e.to_string(),
+                                })?,
+                        ),
+                        None => None,
+                    };
                 let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
-                let method_str =
-                    sse.method
-                        .as_deref()
-                        .unwrap_or(if is_graphql { "POST" } else { "GET" });
+                let default_method =
+                    if is_graphql || protocol == SpecKind::Llm || sse.profile.is_some() {
+                        "POST"
+                    } else {
+                        "GET"
+                    };
+                let method_str = sse.method.as_deref().unwrap_or(default_method);
                 let graphql_json = sse
                     .graphql
                     .as_ref()
@@ -573,6 +600,8 @@ impl CompiledStep {
                         max_events: sse.max_events,
                         collect_events: sse.collect_events,
                         graphql: is_graphql,
+                        #[cfg(feature = "llm")]
+                        llm,
                     },
                 )
             }
@@ -618,6 +647,16 @@ impl CompiledStep {
     #[must_use]
     pub fn target_base<'a>(&'a self, default_target: &'a str) -> &'a str {
         self.target.as_deref().unwrap_or(default_target)
+    }
+
+    /// LLM decoding recipe of this step, if it is an LLM request.
+    #[cfg(feature = "llm")]
+    #[must_use]
+    pub fn llm_spec(&self) -> Option<&crate::protocols::llm::LlmStreamSpec> {
+        match &self.kind {
+            CompiledStepKind::Sse { llm, .. } => llm.as_ref(),
+            _ => None,
+        }
     }
 
     /// Canonical method tag for traces and error records (`"GET"`, `"GRPC"`, `"WS"`, etc.).

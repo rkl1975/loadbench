@@ -59,6 +59,66 @@ pub enum SpecKind {
     ///
     /// Local-only in M7: `loadbench run` and `loadbench coordinator` reject it.
     Replay,
+    /// LLM streaming workload (M6, `llm` feature): every step is an SSE request decoded with a
+    /// provider [`LlmProfile`] (default `openai_chat`).
+    Llm,
+}
+
+/// Provider wire format used to decode an LLM streaming (SSE) response.
+///
+/// Set per step with `sse.profile` (works under `kind: mixed`); `kind: llm` steps default to
+/// [`LlmProfile::OpenaiChat`] when `profile` is omitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProfile {
+    /// OpenAI-compatible `chat/completions` (also vLLM, Ollama, Azure, most gateways).
+    #[default]
+    OpenaiChat,
+    /// OpenAI `responses` API typed events.
+    OpenaiResponses,
+    /// Anthropic `messages` typed events.
+    AnthropicMessages,
+    /// Google Gemini `streamGenerateContent?alt=sse`.
+    GeminiSse,
+    /// Provider-neutral JSON `data:` payloads decoded with user-supplied JSONPaths (`sse.custom`).
+    CustomSse,
+}
+
+impl LlmProfile {
+    /// Stable snake_case name (matches the YAML value).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiChat => "openai_chat",
+            Self::OpenaiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::GeminiSse => "gemini_sse",
+            Self::CustomSse => "custom_sse",
+        }
+    }
+}
+
+/// JSONPath selectors for `profile: custom_sse`, applied to each JSON `data:` payload.
+///
+/// Every path is optional; unset fields are simply never extracted. Paths use RFC 9535 syntax
+/// (`$.choices[0].delta.content`). Token-count paths must select a JSON number.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmCustomPaths {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub prompt_tokens: Option<String>,
+    #[serde(default)]
+    pub completion_tokens: Option<String>,
+    #[serde(default)]
+    pub cached_tokens: Option<String>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<String>,
 }
 
 /// Recorded-trace source format for `kind: replay`.
@@ -712,6 +772,12 @@ pub struct SseStepConfig {
     /// GraphQL operation sent by `preset: graphql-sse`.
     #[serde(default)]
     pub graphql: Option<GraphQlRequestConfig>,
+    /// LLM provider wire format (requires the `llm` feature). Required for `custom_sse`.
+    #[serde(default)]
+    pub profile: Option<LlmProfile>,
+    /// JSONPath selectors, required when and only when `profile: custom_sse`.
+    #[serde(default)]
+    pub custom: Option<LlmCustomPaths>,
 }
 
 impl Default for SseStepConfig {
@@ -726,6 +792,8 @@ impl Default for SseStepConfig {
             collect_events: default_true(),
             preset: None,
             graphql: None,
+            profile: None,
+            custom: None,
         }
     }
 }

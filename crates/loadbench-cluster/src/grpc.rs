@@ -898,6 +898,7 @@ impl ClusterService for CoordinatorService {
                 http3: f.http3,
                 telemetry: f.telemetry,
                 scripting: f.scripting,
+                llm: f.llm,
                 m5_spec: f.m5_spec,
             })
             .unwrap_or_default();
@@ -1725,6 +1726,7 @@ pub async fn run_worker_session_with_options(
             http3: compiled.http3,
             telemetry: compiled.telemetry,
             scripting: compiled.scripting,
+            llm: compiled.llm,
             m5_spec: compiled.m5_spec,
         }),
     });

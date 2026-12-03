@@ -355,6 +355,28 @@ pub struct MetricSummary {
     pub stats: LatencyStats,
 }
 
+impl MetricSummary {
+    /// A single-valued metric (a rate, ratio or count): every stat field (`min` ..= `max`) is
+    /// `value`, so quantile lookups in `compare` / `baseline_diff` resolve to it. `samples` is the
+    /// number of observations the value was derived from.
+    #[must_use]
+    pub fn scalar(unit: &str, samples: u64, value: f64) -> Self {
+        Self {
+            unit: unit.to_string(),
+            stats: LatencyStats {
+                samples,
+                min: value,
+                mean: value,
+                p50: value,
+                p90: value,
+                p95: value,
+                p99: value,
+                max: value,
+            },
+        }
+    }
+}
+
 fn default_ms_unit() -> String {
     "ms".to_string()
 }

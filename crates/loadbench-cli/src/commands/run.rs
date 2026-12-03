@@ -597,6 +597,9 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 summary.p95_service_ms,
                 summary.p99_service_ms,
             );
+            if let Some(llm) = &summary.llm {
+                println!("{}", format_llm_summary_line(llm));
+            }
 
             let baseline_failed = if let Some(baseline_path) = &args.baseline {
                 match evaluate_baseline_diff(
@@ -839,8 +842,6 @@ fn assemble_run_report(
     threshold_outcomes: &[loadbench_core::engine::RunThresholdOutcome],
     elapsed_secs: f64,
 ) -> loadbench_report::RunReport {
-    use std::collections::BTreeMap;
-
     let mut env = loadbench_report::EnvironmentFingerprint::capture();
     env.target_host = Some(spec.target.clone());
 
@@ -888,7 +889,11 @@ fn assemble_run_report(
             iterations_total: summary.completed_iterations + summary.interrupted_iterations,
             retries_total: summary.retries_total,
             http_req_duration_ms: stats,
-            metrics: BTreeMap::new(),
+            metrics: summary
+                .llm
+                .as_ref()
+                .map(llm_report_metrics)
+                .unwrap_or_default(),
         },
         thresholds,
         errors,
@@ -896,6 +901,129 @@ fn assemble_run_report(
         repeat_runs: Vec::new(),
         capacity: None,
     }
+}
+
+/// One-line console summary of the run's LLM telemetry (#113).
+pub(crate) fn format_llm_summary_line(
+    llm: &loadbench_core::metrics::LlmTelemetrySummary,
+) -> String {
+    let finish = llm
+        .finish_reasons
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let valid = llm
+        .tool_call_valid_rate()
+        .map_or_else(|| "-".to_string(), |r| format!("{:.2}%", r * 100.0));
+    format!(
+        "llm: requests={} ttft_p95={:.2}ms itl_p95={:.2}ms tpot_p95={:.2}ms \
+         tok/s(in={:.1} out={:.1} cached={:.1}) rate_limited={} tool_call_valid={} finish={{{}}}",
+        llm.calls,
+        llm.ttft.p95_ms,
+        llm.itl.p95_ms,
+        llm.tpot.p95_ms,
+        llm.input_tokens_per_sec,
+        llm.output_tokens_per_sec,
+        llm.cached_tokens_per_sec,
+        llm.rate_limited,
+        valid,
+        finish,
+    )
+}
+
+/// Render the run's LLM telemetry (#113) into `RunReport.summary.metrics` entries.
+///
+/// Names match the threshold keys so `loadbench compare --metric llm_ttft` and
+/// `baseline_diff{metric:llm_ttft,...}` work unchanged:
+///
+/// * `llm_ttft`, `llm_itl`, `llm_tpot`, `llm_e2e` (`ms`, full distributions; omitted when empty)
+/// * `llm_tokens_per_sec` (= output), `llm_{input,output,cached}_tokens_per_sec` (`tok/s`)
+/// * `llm_{input,output,cached,reasoning}_tokens` (`tokens`, run totals)
+/// * `llm_tool_call_valid_rate` (`ratio`, omitted when no tool calls were made)
+/// * `llm_requests`, `llm_rate_limited`, `llm_timed_out`, `llm_aborted`,
+///   `llm_finish_reason:<reason>` (`count`)
+///
+/// Single-valued entries carry the value in every stat field (see `MetricSummary::scalar`);
+/// their `samples` is the number of LLM requests (tool calls for the valid rate).
+pub(crate) fn llm_report_metrics(
+    llm: &loadbench_core::metrics::LlmTelemetrySummary,
+) -> std::collections::BTreeMap<String, loadbench_report::MetricSummary> {
+    use loadbench_report::{LatencyStats, MetricSummary};
+
+    let mut out = std::collections::BTreeMap::new();
+    for (name, s) in [
+        ("llm_ttft", &llm.ttft),
+        ("llm_itl", &llm.itl),
+        ("llm_tpot", &llm.tpot),
+        ("llm_e2e", &llm.e2e),
+    ] {
+        if s.samples == 0 {
+            continue;
+        }
+        out.insert(
+            name.to_string(),
+            MetricSummary {
+                unit: "ms".to_string(),
+                stats: LatencyStats {
+                    samples: s.samples,
+                    min: s.min_ms,
+                    mean: s.mean_ms,
+                    p50: s.p50_ms,
+                    p90: s.p90_ms,
+                    p95: s.p95_ms,
+                    p99: s.p99_ms,
+                    max: s.max_ms,
+                },
+            },
+        );
+    }
+    let calls = llm.calls;
+    for (name, unit, value) in [
+        ("llm_tokens_per_sec", "tok/s", llm.output_tokens_per_sec),
+        (
+            "llm_output_tokens_per_sec",
+            "tok/s",
+            llm.output_tokens_per_sec,
+        ),
+        (
+            "llm_input_tokens_per_sec",
+            "tok/s",
+            llm.input_tokens_per_sec,
+        ),
+        (
+            "llm_cached_tokens_per_sec",
+            "tok/s",
+            llm.cached_tokens_per_sec,
+        ),
+        ("llm_input_tokens", "tokens", llm.input_tokens as f64),
+        ("llm_output_tokens", "tokens", llm.output_tokens as f64),
+        ("llm_cached_tokens", "tokens", llm.cached_tokens as f64),
+        (
+            "llm_reasoning_tokens",
+            "tokens",
+            llm.reasoning_tokens as f64,
+        ),
+        ("llm_requests", "count", calls as f64),
+        ("llm_rate_limited", "count", llm.rate_limited as f64),
+        ("llm_timed_out", "count", llm.timed_out as f64),
+        ("llm_aborted", "count", llm.aborted as f64),
+    ] {
+        out.insert(name.to_string(), MetricSummary::scalar(unit, calls, value));
+    }
+    if let Some(rate) = llm.tool_call_valid_rate() {
+        out.insert(
+            "llm_tool_call_valid_rate".to_string(),
+            MetricSummary::scalar("ratio", llm.tool_calls_total, rate),
+        );
+    }
+    for (reason, count) in &llm.finish_reasons {
+        out.insert(
+            format!("llm_finish_reason:{reason}"),
+            MetricSummary::scalar("count", calls, *count as f64),
+        );
+    }
+    out
 }
 
 pub(crate) fn evaluate_baseline_diff(
@@ -1008,6 +1136,7 @@ pub(crate) mod tests {
             teardown: Default::default(),
             errors: Vec::new(),
             dispatch_lag_p99_ms: 0.0,
+            llm: None,
         }
     }
 
@@ -2317,6 +2446,99 @@ pub(crate) mod tests {
         assert_eq!(co.unit, "ms");
         assert_eq!(co.stats.samples, 200);
         assert!((co.stats.p95 - 25.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn assemble_run_report_populates_llm_metrics_and_evaluates_llm_thresholds() {
+        let stats = |v: f64| loadbench_core::engine::LatencyStatsMs {
+            samples: 4,
+            min_ms: v,
+            mean_ms: v,
+            p50_ms: v,
+            p90_ms: v,
+            p95_ms: v,
+            p99_ms: v,
+            p999_ms: v,
+            max_ms: v,
+        };
+        let mut llm = loadbench_core::metrics::LlmTelemetrySummary {
+            calls: 4,
+            rate_limited: 1,
+            input_tokens: 400,
+            output_tokens: 80,
+            ttft: stats(120.0),
+            itl: stats(15.0),
+            tpot: stats(18.0),
+            e2e: stats(900.0),
+            output_tokens_per_sec: 40.0,
+            input_tokens_per_sec: 200.0,
+            tool_calls_total: 2,
+            tool_calls_valid: 1,
+            ..Default::default()
+        };
+        llm.finish_reasons.insert("stop".into(), 2);
+        llm.finish_reasons.insert("tool_calls".into(), 1);
+        let mut summary = make_summary(10.0, 20.0, 30.0);
+        summary.llm = Some(llm.clone());
+        let spec = minimal_spec(vec![
+            "llm_ttft{quantile:p95} < 200ms".into(),
+            "llm_tpot < 10ms".into(),
+            "llm_tokens_per_sec > 30".into(),
+            "llm_tool_call_valid_rate >= 0.5".into(),
+            "llm_rate_limited == 0".into(),
+        ]);
+        let report = build_run_report(&spec, &summary, 2.0);
+        let m = &report.summary.metrics;
+        assert_eq!(m["llm_ttft"].unit, "ms");
+        assert!((m["llm_ttft"].stats.p95 - 120.0).abs() < f64::EPSILON);
+        assert_eq!(m["llm_ttft"].stats.samples, 4);
+        assert!((m["llm_tpot"].stats.p50 - 18.0).abs() < f64::EPSILON);
+        assert!((m["llm_itl"].stats.p99 - 15.0).abs() < f64::EPSILON);
+        assert_eq!(m["llm_tokens_per_sec"].unit, "tok/s");
+        assert!((m["llm_tokens_per_sec"].stats.p95 - 40.0).abs() < f64::EPSILON);
+        assert!((m["llm_input_tokens_per_sec"].stats.mean - 200.0).abs() < f64::EPSILON);
+        assert!((m["llm_tool_call_valid_rate"].stats.p50 - 0.5).abs() < f64::EPSILON);
+        assert!((m["llm_rate_limited"].stats.max - 1.0).abs() < f64::EPSILON);
+        assert!((m["llm_finish_reason:stop"].stats.p50 - 2.0).abs() < f64::EPSILON);
+        assert!((m["llm_output_tokens"].stats.p50 - 80.0).abs() < f64::EPSILON);
+        // Compare / baseline_diff read the same entries.
+        assert_eq!(
+            report
+                .metric_stats("llm_ttft")
+                .and_then(|s| s.quantile("p95")),
+            Some(120.0)
+        );
+        let passed: Vec<bool> = report.thresholds.iter().map(|t| t.passed).collect();
+        assert_eq!(passed, vec![true, false, true, true, false]);
+        assert_eq!(report.thresholds[0].actual.as_deref(), Some("120.000ms"));
+
+        // Empty distributions are omitted; no tool calls means no valid-rate entry.
+        let empty = llm_report_metrics(&loadbench_core::metrics::LlmTelemetrySummary {
+            calls: 1,
+            ..Default::default()
+        });
+        assert!(!empty.contains_key("llm_ttft"));
+        assert!(!empty.contains_key("llm_tool_call_valid_rate"));
+        assert!(empty.contains_key("llm_requests"));
+        let line = format_llm_summary_line(&llm);
+        assert!(
+            line.contains("ttft_p95=120.00ms") && line.contains("finish={stop:2,tool_calls:1}")
+        );
+
+        // Without LLM telemetry the report carries no llm_* metrics and llm thresholds fail closed.
+        let report = build_run_report(&spec, &make_summary(10.0, 20.0, 30.0), 2.0);
+        assert!(
+            report
+                .summary
+                .metrics
+                .keys()
+                .all(|k| !k.starts_with("llm_"))
+        );
+        assert!(!report.thresholds[0].passed);
+        assert!(
+            report.thresholds[4].passed,
+            "llm_rate_limited is 0 with no LLM calls"
+        );
     }
 
     #[test]

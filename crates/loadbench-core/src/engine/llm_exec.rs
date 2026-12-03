@@ -83,6 +83,9 @@ pub async fn run_llm_call(
         sink,
         armed: true,
     };
+    if let Some(body) = &sse_cfg.body {
+        guard.observer.set_request_body(body);
+    }
     let stream = run_sse_stream_observed(connector, sse_cfg, vu_id, &mut guard.observer).await;
     guard.armed = false;
     let end = match &stream {
@@ -95,9 +98,24 @@ pub async fn run_llm_call(
     LlmCall { outcome, stream }
 }
 
+/// Sink adapter that records counters for every call but latency distributions only when the
+/// dispatching phase records metrics (warmup phases set `record_metrics: false`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhasedLlmSink<'a> {
+    pub stats: &'a LlmRunStats,
+    pub record_distributions: bool,
+}
+
+impl LlmOutcomeSink for PhasedLlmSink<'_> {
+    fn record(&self, outcome: &LlmCallOutcome) {
+        self.stats.record_phased(outcome, self.record_distributions);
+    }
+}
+
 /// Run-wide LLM counters, updated once per [`LlmCallOutcome`] (including retried attempts).
 ///
-/// This is the foundation aggregate; #113 adds latency histograms and #120 the cost ledger.
+/// #113 adds the latency histograms / `finish_reason` / tool-call validity in
+/// [`LlmTelemetry`](crate::metrics::LlmTelemetry); #120 adds the cost ledger.
 #[derive(Debug, Default)]
 pub struct LlmRunStats {
     pub calls: AtomicU64,
@@ -114,6 +132,11 @@ pub struct LlmRunStats {
     /// Output tokens, server-reported where available else the char/4 estimate.
     pub output_tokens: AtomicU64,
     pub tool_calls: AtomicU64,
+    /// Input tokens, server-reported where available else the request-body char/4 estimate.
+    /// `429`s and pre-header failures add nothing ([`LlmCallOutcome::is_unbilled`]).
+    pub input_tokens: AtomicU64,
+    /// TTFT/ITL/TPOT/e2e histograms, `finish_reason` counts, tool-call validity, activity window.
+    pub telemetry: crate::metrics::LlmTelemetry,
 }
 
 /// Plain-value snapshot of [`LlmRunStats`].
@@ -140,8 +163,15 @@ impl LlmOutcomeSink for LlmRunStats {
 }
 
 impl LlmRunStats {
-    /// Fold one outcome into the run totals.
+    /// Fold one outcome into the run totals (including latency distributions).
     pub fn record(&self, o: &LlmCallOutcome) {
+        self.record_phased(o, true);
+    }
+
+    /// Fold one outcome into the run totals. Latency histograms (TTFT/ITL/TPOT/e2e) are only
+    /// updated when `record_distributions` is set and the response was a 2xx; counters, token
+    /// totals, `finish_reason`s, tool-call validity and the activity window always are.
+    pub fn record_phased(&self, o: &LlmCallOutcome, record_distributions: bool) {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if o.rate_limited {
             self.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -171,6 +201,45 @@ impl LlmRunStats {
             .fetch_add(o.output_tokens().0, Ordering::Relaxed);
         self.tool_calls
             .fetch_add(o.tool_calls.len() as u64, Ordering::Relaxed);
+        self.input_tokens
+            .fetch_add(o.billable_input_tokens(), Ordering::Relaxed);
+
+        let tel = &self.telemetry;
+        if record_distributions && o.status.is_some_and(|s| (200..300).contains(&s)) {
+            tel.record_timings(&o.timings());
+        }
+        if let Some(reason) = &o.finish_reason {
+            tel.record_finish_reason(reason);
+        }
+        if !o.tool_calls.is_empty() {
+            tel.record_tool_calls(o.tool_calls.len() as u64, o.tool_calls_valid);
+        }
+        if let Some(start) = o.request_start {
+            let end = o
+                .response_end
+                .or_else(|| o.arrivals.last().map(|a| a.at))
+                .unwrap_or(start);
+            tel.extend_window(start, end);
+        }
+    }
+
+    /// Run-level telemetry summary (counters + distributions + tokens/sec).
+    #[must_use]
+    pub fn summary(&self) -> crate::metrics::LlmTelemetrySummary {
+        let t = self.snapshot();
+        self.telemetry
+            .summarize(crate::metrics::LlmTelemetrySummary {
+                calls: t.calls,
+                rate_limited: t.rate_limited,
+                timed_out: t.timed_out,
+                aborted: t.aborted,
+                cancelled: t.cancelled,
+                input_tokens: self.input_tokens.load(Ordering::Relaxed),
+                output_tokens: t.output_tokens,
+                cached_tokens: t.cached_tokens,
+                reasoning_tokens: t.reasoning_tokens,
+                ..Default::default()
+            })
     }
 
     /// Current totals.
@@ -251,5 +320,107 @@ mod tests {
         );
         assert_eq!(t.emitted_chars, 9);
         NoopLlmSink.record(&o2);
+    }
+
+    #[test]
+    fn phased_sink_skips_distributions_but_keeps_counters_and_summary() {
+        use std::time::{Duration, Instant};
+
+        use crate::protocols::llm::{TokenArrival, TokenEventKind};
+
+        let stats = LlmRunStats::default();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut o = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        o.status = Some(200);
+        o.headers_received = true;
+        o.request_start = Some(t0);
+        o.response_end = Some(t0 + ms(1000));
+        o.arrivals = [100, 120, 140]
+            .iter()
+            .map(|m| TokenArrival {
+                at: t0 + ms(*m),
+                kind: TokenEventKind::Content,
+            })
+            .collect();
+        o.usage = Some(crate::protocols::llm::LlmUsage {
+            prompt_tokens: Some(50),
+            completion_tokens: Some(10),
+            cached_tokens: Some(20),
+            reasoning_tokens: None,
+        });
+        o.finish_reason = Some("stop".into());
+
+        // Warmup: counters only.
+        PhasedLlmSink {
+            stats: &stats,
+            record_distributions: false,
+        }
+        .record(&o);
+        let s = stats.summary();
+        assert_eq!(s.calls, 1);
+        assert_eq!(s.ttft.samples, 0);
+        assert_eq!(s.finish_reasons.get("stop"), Some(&1));
+
+        // Measured phase: distributions too.
+        PhasedLlmSink {
+            stats: &stats,
+            record_distributions: true,
+        }
+        .record(&o);
+        // A 429 never contributes latency samples.
+        let mut limited = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        limited.status = Some(429);
+        limited.rate_limited = true;
+        limited.request_start = Some(t0);
+        stats.record(&limited);
+
+        let s = stats.summary();
+        assert_eq!((s.calls, s.rate_limited), (3, 1));
+        assert_eq!(s.ttft.samples, 1);
+        assert!((s.ttft.p50_ms - 100.0).abs() < 0.5);
+        assert_eq!(s.itl.samples, 2);
+        // (1000 - 100) / (10 - 1) = 100 ms
+        assert!((s.tpot.p50_ms - 100.0).abs() < 0.5);
+        assert!((s.e2e.p50_ms - 1000.0).abs() < 1.0);
+        assert_eq!(
+            (s.input_tokens, s.output_tokens, s.cached_tokens),
+            (100, 20, 40)
+        );
+        assert!((s.window_secs - 1.0).abs() < 1e-9);
+        assert!((s.output_tokens_per_sec - 20.0).abs() < 1e-9);
+        assert!((s.input_tokens_per_sec - 100.0).abs() < 1e-9);
+        assert!((s.cached_tokens_per_sec - 40.0).abs() < 1e-9);
+        assert_eq!(s.finish_reasons.get("stop"), Some(&2));
+    }
+
+    #[test]
+    fn rate_limited_and_pre_header_calls_add_no_input_tokens() {
+        let stats = LlmRunStats::default();
+        // A 429 whose request body would estimate to 25 input tokens: charged $0 (D6).
+        let mut limited = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        limited.status = Some(429);
+        limited.headers_received = true;
+        limited.rate_limited = true;
+        limited.estimated_input_tokens = 25;
+        assert!(limited.is_unbilled());
+        assert_eq!(limited.billable_input_tokens(), 0);
+        stats.record(&limited);
+        // Pre-header failure (connect refused, request timeout before headers): $0 too.
+        let mut pre_header = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        pre_header.estimated_input_tokens = 25;
+        assert!(pre_header.is_unbilled());
+        stats.record(&pre_header);
+        // A 2xx without server usage falls back to the request-body estimate.
+        let mut ok = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        ok.status = Some(200);
+        ok.headers_received = true;
+        ok.estimated_input_tokens = 25;
+        assert!(!ok.is_unbilled());
+        assert_eq!(ok.billable_input_tokens(), 25);
+        stats.record(&ok);
+        let s = stats.summary();
+        assert_eq!((s.calls, s.rate_limited, s.input_tokens), (3, 1, 25));
+        assert_eq!(s.output_tokens, 0);
     }
 }

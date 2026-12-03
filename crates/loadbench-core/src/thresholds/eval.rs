@@ -22,6 +22,18 @@ pub enum ThresholdMetric {
     DroppedIterations,
     PolicyThrottledTotal,
     BaselineDiff,
+    /// LLM time to first token (`quantile` tag, default `p95`).
+    LlmTtft,
+    /// LLM inter-token latency (`quantile` tag, default `p95`).
+    LlmItl,
+    /// LLM time per output token (`quantile` tag, default `p95`).
+    LlmTpot,
+    /// LLM token throughput in tokens/sec (`type` tag: `output` (default), `input`, `cached`).
+    LlmTokensPerSec,
+    /// Fraction of tool calls whose arguments validated against the declared JSON Schemas.
+    LlmToolCallValidRate,
+    /// Count of HTTP 429 responses to LLM requests (decision D6).
+    LlmRateLimited,
 }
 
 impl ThresholdMetric {
@@ -35,6 +47,12 @@ impl ThresholdMetric {
             "dropped_iterations" => Ok(Self::DroppedIterations),
             "policy_throttled_total" => Ok(Self::PolicyThrottledTotal),
             "baseline_diff" => Ok(Self::BaselineDiff),
+            "llm_ttft" => Ok(Self::LlmTtft),
+            "llm_itl" => Ok(Self::LlmItl),
+            "llm_tpot" => Ok(Self::LlmTpot),
+            "llm_tokens_per_sec" => Ok(Self::LlmTokensPerSec),
+            "llm_tool_call_valid_rate" => Ok(Self::LlmToolCallValidRate),
+            "llm_rate_limited" => Ok(Self::LlmRateLimited),
             other => Err(ThresholdParseError::UnknownMetric(other.to_string())),
         }
     }
@@ -50,6 +68,12 @@ impl ThresholdMetric {
             Self::DroppedIterations => "dropped_iterations",
             Self::PolicyThrottledTotal => "policy_throttled_total",
             Self::BaselineDiff => "baseline_diff",
+            Self::LlmTtft => "llm_ttft",
+            Self::LlmItl => "llm_itl",
+            Self::LlmTpot => "llm_tpot",
+            Self::LlmTokensPerSec => "llm_tokens_per_sec",
+            Self::LlmToolCallValidRate => "llm_tool_call_valid_rate",
+            Self::LlmRateLimited => "llm_rate_limited",
         }
     }
 
@@ -58,7 +82,26 @@ impl ThresholdMetric {
     pub const fn is_duration(self) -> bool {
         matches!(
             self,
-            Self::HttpReqDuration | Self::HttpReqServiceDuration | Self::IterationCoDuration
+            Self::HttpReqDuration
+                | Self::HttpReqServiceDuration
+                | Self::IterationCoDuration
+                | Self::LlmTtft
+                | Self::LlmItl
+                | Self::LlmTpot
+        )
+    }
+
+    /// Whether this is one of the LLM telemetry metrics (`llm_*`, #113).
+    #[must_use]
+    pub const fn is_llm(self) -> bool {
+        matches!(
+            self,
+            Self::LlmTtft
+                | Self::LlmItl
+                | Self::LlmTpot
+                | Self::LlmTokensPerSec
+                | Self::LlmToolCallValidRate
+                | Self::LlmRateLimited
         )
     }
 }
@@ -375,6 +418,8 @@ pub struct MetricsSnapshot {
     pub http_req_failed_total: u64,
     pub dropped_iterations: u64,
     pub policy_throttled_total: u64,
+    /// LLM telemetry (`llm_*` metrics); `None` when the run made no LLM calls.
+    pub llm: Option<crate::metrics::LlmTelemetrySummary>,
     /// Optional baseline snapshot used when evaluating `baseline_diff{...}`.
     pub baseline: Option<Box<MetricsSnapshot>>,
 }
@@ -413,6 +458,8 @@ pub enum ThresholdEvalError {
     MissingBaseline(String),
     #[error("baseline_diff threshold '{0}' requires a 'metric' tag")]
     MissingBaselineMetricTag(String),
+    #[error("{0}")]
+    Llm(String),
 }
 
 /// Evaluation outcome for a single threshold expression.
@@ -520,6 +567,179 @@ fn evaluate_single_threshold(
             })
         }
         ThresholdMetric::BaselineDiff => evaluate_baseline_diff(expr, snapshot),
+        ThresholdMetric::LlmTtft
+        | ThresholdMetric::LlmItl
+        | ThresholdMetric::LlmTpot
+        | ThresholdMetric::LlmTokensPerSec
+        | ThresholdMetric::LlmToolCallValidRate
+        | ThresholdMetric::LlmRateLimited => {
+            let r = evaluate_llm_threshold(expr, snapshot.llm.as_ref())
+                .map_err(ThresholdEvalError::Llm)?;
+            Ok(ThresholdResult {
+                expr: expr.raw.clone(),
+                actual: r.actual,
+                passed: r.passed,
+            })
+        }
+    }
+}
+
+/// Result of evaluating one `llm_*` threshold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmThresholdEval {
+    /// Measured value: microseconds for `llm_ttft`/`llm_itl`/`llm_tpot`, tokens/sec for
+    /// `llm_tokens_per_sec`, a `0.0..=1.0` ratio (or percent when the RHS is `%`) for
+    /// `llm_tool_call_valid_rate`, a count for `llm_rate_limited`.
+    pub actual: f64,
+    /// Human-readable measured value for reports (e.g. `412.000ms`, `85.20tok/s`).
+    pub display: String,
+    pub passed: bool,
+}
+
+fn check_llm_tags(expr: &ThresholdExpr, allowed: &[&str]) -> Result<(), String> {
+    match expr.tags.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(key) => Err(format!(
+            "unsupported tag '{key}' for {} in '{}'",
+            expr.metric, expr.raw
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Measured value of an `llm_*` metric in its native unit (microseconds, tokens/sec, ratio,
+/// count), honouring the `quantile` / `type` tags. Used by thresholds and `baseline_diff`.
+pub fn llm_metric_value(
+    expr: &ThresholdExpr,
+    metric: ThresholdMetric,
+    llm: Option<&crate::metrics::LlmTelemetrySummary>,
+) -> Result<f64, String> {
+    let missing = || {
+        format!(
+            "no LLM telemetry recorded for {metric} in '{}' (the run made no LLM calls)",
+            expr.raw
+        )
+    };
+    match metric {
+        ThresholdMetric::LlmTtft | ThresholdMetric::LlmItl | ThresholdMetric::LlmTpot => {
+            let llm = llm.ok_or_else(missing)?;
+            let stats = match metric {
+                ThresholdMetric::LlmTtft => &llm.ttft,
+                ThresholdMetric::LlmItl => &llm.itl,
+                _ => &llm.tpot,
+            };
+            if stats.samples == 0 {
+                return Err(format!(
+                    "no {metric} samples recorded for '{}'{}",
+                    expr.raw,
+                    if metric == ThresholdMetric::LlmTpot {
+                        " (TPOT needs completed streams with more than one output token)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let quantile = expr
+                .tags
+                .get("quantile")
+                .map(String::as_str)
+                .unwrap_or("p95");
+            stats
+                .quantile_ms(quantile)
+                .map(|ms| ms * 1000.0)
+                .ok_or_else(|| format!("unsupported quantile '{quantile}' in '{}'", expr.raw))
+        }
+        ThresholdMetric::LlmTokensPerSec => {
+            let llm = llm.ok_or_else(missing)?;
+            let kind = expr
+                .tags
+                .get("type")
+                .map(String::as_str)
+                .unwrap_or("output");
+            llm.tokens_per_sec(kind).ok_or_else(|| {
+                format!(
+                    "unsupported type '{kind}' in '{}' (expected output, input or cached)",
+                    expr.raw
+                )
+            })
+        }
+        ThresholdMetric::LlmToolCallValidRate => {
+            let llm = llm.ok_or_else(missing)?;
+            llm.tool_call_valid_rate()
+                .ok_or_else(|| format!("no tool calls recorded for '{}'", expr.raw))
+        }
+        ThresholdMetric::LlmRateLimited => Ok(llm.map_or(0, |l| l.rate_limited) as f64),
+        _ => Err(format!("'{}' is not an llm_* metric", expr.raw)),
+    }
+}
+
+/// Evaluate an `llm_*` threshold expression (`llm_ttft`, `llm_itl`, `llm_tpot`,
+/// `llm_tokens_per_sec`, `llm_tool_call_valid_rate`, `llm_rate_limited`) against the run's LLM
+/// telemetry. Fails closed (returns `Err`) on unknown tags, incompatible units, or when the
+/// metric has no samples.
+pub fn evaluate_llm_threshold(
+    expr: &ThresholdExpr,
+    llm: Option<&crate::metrics::LlmTelemetrySummary>,
+) -> Result<LlmThresholdEval, String> {
+    let incompatible = |unit: &str| {
+        format!(
+            "incompatible {unit} unit for {} in '{}'",
+            expr.metric, expr.raw
+        )
+    };
+    match expr.metric {
+        ThresholdMetric::LlmTtft | ThresholdMetric::LlmItl | ThresholdMetric::LlmTpot => {
+            check_llm_tags(expr, &["quantile"])?;
+            let target_us = match expr.value {
+                ThresholdValue::DurationMicros(us) => us,
+                ThresholdValue::Number(ms) => ms * 1_000.0,
+                ThresholdValue::Percent(_) => return Err(incompatible("percentage")),
+            };
+            let actual = llm_metric_value(expr, expr.metric, llm)?;
+            Ok(LlmThresholdEval {
+                actual,
+                display: format!("{:.3}ms", actual / 1000.0),
+                passed: expr.op.evaluate(actual, target_us),
+            })
+        }
+        ThresholdMetric::LlmTokensPerSec => {
+            check_llm_tags(expr, &["type"])?;
+            let ThresholdValue::Number(target) = expr.value else {
+                return Err(incompatible("non-numeric"));
+            };
+            let actual = llm_metric_value(expr, expr.metric, llm)?;
+            Ok(LlmThresholdEval {
+                actual,
+                display: format!("{actual:.2}tok/s"),
+                passed: expr.op.evaluate(actual, target),
+            })
+        }
+        ThresholdMetric::LlmToolCallValidRate => {
+            check_llm_tags(expr, &[])?;
+            let ratio = llm_metric_value(expr, expr.metric, llm)?;
+            let (actual, target, display) = match expr.value {
+                ThresholdValue::Number(n) => (ratio, n, format!("{ratio:.6}")),
+                ThresholdValue::Percent(p) => (ratio * 100.0, p, format!("{:.4}%", ratio * 100.0)),
+                ThresholdValue::DurationMicros(_) => return Err(incompatible("duration")),
+            };
+            Ok(LlmThresholdEval {
+                actual,
+                display,
+                passed: expr.op.evaluate(actual, target),
+            })
+        }
+        ThresholdMetric::LlmRateLimited => {
+            check_llm_tags(expr, &[])?;
+            let ThresholdValue::Number(target) = expr.value else {
+                return Err(incompatible("non-numeric"));
+            };
+            let actual = llm_metric_value(expr, expr.metric, llm)?;
+            Ok(LlmThresholdEval {
+                actual,
+                display: format!("{actual}"),
+                passed: expr.op.evaluate(actual, target),
+            })
+        }
+        _ => Err(format!("'{}' is not an llm_* metric", expr.raw)),
     }
 }
 
@@ -595,6 +815,12 @@ fn evaluate_baseline_diff(
         ThresholdMetric::BaselineDiff => {
             return Err(ThresholdEvalError::IncompatibleUnit(expr.raw.clone()));
         }
+        llm_metric => (
+            llm_metric_value(expr, llm_metric, snapshot.llm.as_ref())
+                .map_err(ThresholdEvalError::Llm)?,
+            llm_metric_value(expr, llm_metric, baseline.llm.as_ref())
+                .map_err(ThresholdEvalError::Llm)?,
+        ),
     };
 
     let pct_diff = if base_val == 0.0 {
@@ -761,6 +987,7 @@ mod tests {
             http_req_failed_total: 5, // 0.005 < 0.01
             dropped_iterations: 0,
             policy_throttled_total: 2,
+            llm: None,
             baseline: Some(Box::new(baseline)),
         };
 
@@ -855,5 +1082,137 @@ mod tests {
         let report = evaluate_thresholds(&[expr], &current).unwrap();
         assert!(!report.passed);
         assert_eq!(report.exit_code(false, false), ExitCode::ThresholdFail);
+    }
+
+    fn llm_summary() -> crate::metrics::LlmTelemetrySummary {
+        let ms = |v: f64| crate::engine::LatencyStatsMs {
+            samples: 10,
+            min_ms: v / 2.0,
+            mean_ms: v,
+            p50_ms: v,
+            p90_ms: v,
+            p95_ms: v * 1.5,
+            p99_ms: v * 2.0,
+            p999_ms: v * 2.0,
+            max_ms: v * 2.0,
+        };
+        crate::metrics::LlmTelemetrySummary {
+            calls: 10,
+            rate_limited: 1,
+            ttft: ms(200.0),
+            itl: ms(20.0),
+            tpot: ms(25.0),
+            output_tokens_per_sec: 120.0,
+            input_tokens_per_sec: 400.0,
+            cached_tokens_per_sec: 50.0,
+            tool_calls_total: 4,
+            tool_calls_valid: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn llm_thresholds_parse_and_evaluate_against_telemetry() {
+        let snapshot = MetricsSnapshot {
+            llm: Some(llm_summary()),
+            ..Default::default()
+        };
+        let cases = [
+            ("llm_ttft < 400ms", true, 300_000.0),
+            ("llm_ttft{quantile:p50} < 150ms", false, 200_000.0),
+            ("llm_itl{quantile:p99} <= 40", true, 40_000.0),
+            ("llm_tpot{quantile:mean} < 30ms", true, 25_000.0),
+            ("llm_tokens_per_sec > 100", true, 120.0),
+            ("llm_tokens_per_sec{type:input} >= 500", false, 400.0),
+            ("llm_tokens_per_sec{type:cached} > 10", true, 50.0),
+            ("llm_tool_call_valid_rate >= 0.75", true, 0.75),
+            ("llm_tool_call_valid_rate > 90%", false, 75.0),
+            ("llm_rate_limited == 0", false, 1.0),
+        ];
+        for (raw, passed, actual) in cases {
+            let expr = ThresholdExpr::parse(raw).unwrap();
+            assert!(expr.metric.is_llm(), "{raw}");
+            let report = evaluate_thresholds(&[expr], &snapshot).unwrap();
+            assert_eq!(report.passed, passed, "{raw}");
+            assert!(
+                (report.results[0].actual - actual).abs() < 1e-6,
+                "{raw}: {}",
+                report.results[0].actual
+            );
+        }
+        assert!(ThresholdMetric::LlmTpot.is_duration());
+        assert!(!ThresholdMetric::LlmTokensPerSec.is_duration());
+        assert_eq!(
+            ThresholdMetric::parse("llm_tool_call_valid_rate")
+                .unwrap()
+                .as_str(),
+            "llm_tool_call_valid_rate"
+        );
+    }
+
+    #[test]
+    fn llm_thresholds_fail_closed_on_missing_data_tags_and_units() {
+        let empty = MetricsSnapshot::default();
+        for raw in [
+            "llm_ttft < 1s",
+            "llm_tokens_per_sec > 1",
+            "llm_tool_call_valid_rate > 0.9",
+        ] {
+            let expr = ThresholdExpr::parse(raw).unwrap();
+            assert!(
+                matches!(
+                    evaluate_thresholds(&[expr], &empty),
+                    Err(ThresholdEvalError::Llm(_))
+                ),
+                "{raw}"
+            );
+        }
+        // A counter with no LLM calls is simply zero.
+        let expr = ThresholdExpr::parse("llm_rate_limited == 0").unwrap();
+        assert!(evaluate_thresholds(&[expr], &empty).unwrap().passed);
+
+        let mut no_tpot = llm_summary();
+        no_tpot.tpot = crate::engine::LatencyStatsMs::default();
+        no_tpot.tool_calls_total = 0;
+        no_tpot.tool_calls_valid = 0;
+        let snap = MetricsSnapshot {
+            llm: Some(no_tpot),
+            ..Default::default()
+        };
+        for raw in [
+            "llm_tpot < 1s",
+            "llm_tool_call_valid_rate > 0.9",
+            "llm_ttft{scenario:x} < 1s",
+            "llm_ttft{quantile:p42} < 1s",
+            "llm_ttft < 5%",
+            "llm_tokens_per_sec{type:weird} > 1",
+            "llm_tokens_per_sec > 10ms",
+            "llm_rate_limited{type:x} == 0",
+        ] {
+            let expr = ThresholdExpr::parse(raw).unwrap();
+            let err = evaluate_llm_threshold(&expr, snap.llm.as_ref()).unwrap_err();
+            assert!(!err.is_empty(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn baseline_diff_supports_llm_metrics() {
+        let mut base = llm_summary();
+        base.ttft.p95_ms = 100.0;
+        let mut curr = llm_summary();
+        curr.ttft.p95_ms = 130.0;
+        let current = MetricsSnapshot {
+            llm: Some(curr),
+            baseline: Some(Box::new(MetricsSnapshot {
+                llm: Some(base),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let expr =
+            ThresholdExpr::parse("baseline_diff{metric:llm_ttft,quantile:p95} < +15%").unwrap();
+        let report = evaluate_thresholds(&[expr], &current).unwrap();
+        assert!(!report.passed);
+        assert!((report.results[0].actual - 30.0).abs() < 1e-6);
     }
 }

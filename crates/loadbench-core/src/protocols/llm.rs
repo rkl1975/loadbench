@@ -177,6 +177,8 @@ impl CompiledCustomPaths {
 pub struct LlmStreamSpec {
     pub profile: LlmProfile,
     custom: Option<std::sync::Arc<CompiledCustomPaths>>,
+    /// Declared tool schemas used to validate assembled tool-call arguments (#113, D10).
+    tools: Option<std::sync::Arc<super::llm_tools::ToolSchemaSet>>,
 }
 
 impl LlmStreamSpec {
@@ -192,7 +194,25 @@ impl LlmStreamSpec {
             }
             _ => None,
         };
-        Ok(Self { profile, custom })
+        Ok(Self {
+            profile,
+            custom,
+            tools: None,
+        })
+    }
+
+    /// Attach the declared tool schemas every tool call of this step is validated against
+    /// (feeds `llm_tool_call_valid_rate`). An empty set is treated as "no tools declared".
+    #[must_use]
+    pub fn with_tools(mut self, tools: super::llm_tools::ToolSchemaSet) -> Self {
+        self.tools = (!tools.is_empty()).then(|| std::sync::Arc::new(tools));
+        self
+    }
+
+    /// Declared tool schemas, if any.
+    #[must_use]
+    pub fn tools(&self) -> Option<&super::llm_tools::ToolSchemaSet> {
+        self.tools.as_deref()
     }
 
     /// Fresh decoder for one response stream.
@@ -860,6 +880,9 @@ pub struct LlmCallOutcome {
     /// Instant response headers arrived is not tracked; `request_start` is the instant the
     /// request was handed to the transport after the dial (same origin as the SSE `ttfe`).
     pub request_start: Option<Instant>,
+    /// Instant the response stream ended cleanly (right after the final `poll_frame()`);
+    /// `None` when the stream failed, timed out or was cancelled.
+    pub response_end: Option<Instant>,
     /// Arrival instants of content/reasoning/tool-call events (input to TTFT/ITL/TPOT).
     pub arrivals: Vec<TokenArrival>,
     pub arrivals_dropped: u64,
@@ -869,8 +892,13 @@ pub struct LlmCallOutcome {
     pub emitted_chars: u64,
     /// `ceil(emitted_chars / 4)`: the deterministic output-token fallback.
     pub estimated_output_tokens: u64,
+    /// `ceil(request_body_chars / 4)`: the deterministic input-token fallback.
+    pub estimated_input_tokens: u64,
     pub finish_reason: Option<String>,
     pub tool_calls: Vec<LlmToolCall>,
+    /// How many of `tool_calls` passed argument validation against the spec's declared tool
+    /// schemas (or, with none declared, parsed as a JSON object). See `protocols::llm_tools`.
+    pub tool_calls_valid: u64,
     /// Bounded assistant text (for conversation history).
     pub content: String,
     /// Stream failed after headers arrived (transport error / cancelled mid-stream).
@@ -896,13 +924,16 @@ impl LlmCallOutcome {
             status: None,
             headers_received: false,
             request_start: None,
+            response_end: None,
             arrivals: Vec::new(),
             arrivals_dropped: 0,
             usage: None,
             emitted_chars: 0,
             estimated_output_tokens: 0,
+            estimated_input_tokens: 0,
             finish_reason: None,
             tool_calls: Vec::new(),
+            tool_calls_valid: 0,
             content: String::new(),
             aborted: false,
             timed_out: false,
@@ -923,11 +954,77 @@ impl LlmCallOutcome {
         )
     }
 
-    /// Time from `request_start` to the first token-bearing event.
+    /// Input tokens (server `prompt_tokens` else the request-body char/4 estimate).
+    #[must_use]
+    pub fn input_tokens(&self) -> (u64, TokenSource) {
+        self.usage
+            .and_then(|u| u.prompt_tokens)
+            .map_or((self.estimated_input_tokens, TokenSource::Estimated), |n| {
+                (n, TokenSource::Server)
+            })
+    }
+
+    /// `true` when this call is charged `$0` and contributes no billable tokens: an HTTP `429`
+    /// (decision D6) or a failure before response headers arrived (the server never accepted
+    /// the request). Telemetry token totals and the cost ledger (#120) both key off this.
+    #[must_use]
+    pub fn is_unbilled(&self) -> bool {
+        self.rate_limited || !self.headers_received
+    }
+
+    /// Input tokens that count towards token totals / cost: [`Self::input_tokens`], or `0` when
+    /// [`Self::is_unbilled`].
+    #[must_use]
+    pub fn billable_input_tokens(&self) -> u64 {
+        if self.is_unbilled() {
+            0
+        } else {
+            self.input_tokens().0
+        }
+    }
+
+    /// Time to first token: `request_start` to the first non-empty **content or reasoning**
+    /// delta (tool-call deltas do not count; decoders never emit empty deltas).
     #[must_use]
     pub fn ttft(&self) -> Option<Duration> {
         let start = self.request_start?;
-        self.arrivals.first().map(|a| a.at.duration_since(start))
+        self.arrivals
+            .iter()
+            .find(|a| matches!(a.kind, TokenEventKind::Content | TokenEventKind::Reasoning))
+            .map(|a| a.at.saturating_duration_since(start))
+    }
+
+    /// End-to-end latency: `request_start` to the clean end of the response stream.
+    #[must_use]
+    pub fn e2e(&self) -> Option<Duration> {
+        Some(
+            self.response_end?
+                .saturating_duration_since(self.request_start?),
+        )
+    }
+
+    /// TTFT, ITL, TPOT and e2e for this call, all derived from `poll_frame()` arrival instants.
+    ///
+    /// * ITL: gaps between consecutive token-bearing arrivals (content, reasoning, tool call).
+    /// * TPOT: `(e2e - ttft) / (output_tokens - 1)`, only for cleanly completed streams with a
+    ///   TTFT and `output_tokens > 1` (`None` otherwise).
+    #[must_use]
+    pub fn timings(&self) -> crate::metrics::LlmCallTimings {
+        let ttft = self.ttft();
+        let e2e = self.e2e();
+        let at: Vec<Instant> = self.arrivals.iter().map(|a| a.at).collect();
+        let tpot = match (e2e, ttft) {
+            (Some(e2e), Some(ttft)) => {
+                crate::metrics::llm::time_per_output_token(e2e, ttft, self.output_tokens().0)
+            }
+            _ => None,
+        };
+        crate::metrics::LlmCallTimings {
+            ttft,
+            itl: crate::metrics::llm::inter_token_latencies(&at),
+            tpot,
+            e2e,
+        }
     }
 }
 
@@ -938,7 +1035,10 @@ pub struct LlmObserver {
     scratch: Vec<LlmEvent>,
     status: Option<StatusCode>,
     request_start: Option<Instant>,
+    response_end: Option<Instant>,
     retry_after: Option<Duration>,
+    tools: Option<std::sync::Arc<super::llm_tools::ToolSchemaSet>>,
+    estimated_input_tokens: u64,
 }
 
 impl LlmObserver {
@@ -950,8 +1050,20 @@ impl LlmObserver {
             scratch: Vec::new(),
             status: None,
             request_start: None,
+            response_end: None,
             retry_after: None,
+            tools: spec.tools.clone(),
+            estimated_input_tokens: 0,
         }
+    }
+
+    /// Set the char/4 input-token estimate of the request body (used when the server reports
+    /// no `prompt_tokens`).
+    pub fn set_request_body(&mut self, body: &[u8]) {
+        self.estimated_input_tokens = std::str::from_utf8(body).map_or_else(
+            |_| estimate_tokens_from_chars(body.len() as u64),
+            estimate_tokens,
+        );
     }
 
     /// Build the outcome once the stream ended.
@@ -967,18 +1079,28 @@ impl LlmObserver {
         let status = self.status.map(|s| s.as_u16());
         let usage = (!self.acc.usage().is_empty()).then(|| *self.acc.usage());
         let emitted = self.acc.emitted_chars();
+        let tool_calls = self.acc.tool_calls();
+        let tool_calls_valid = tool_calls
+            .iter()
+            .filter(|c| super::llm_tools::tool_call_is_valid(self.tools.as_deref(), c))
+            .count() as u64;
         LlmCallOutcome {
             profile,
             status,
             headers_received,
             request_start: self.request_start,
+            response_end: matches!(end, StreamEnd::Completed)
+                .then_some(self.response_end)
+                .flatten(),
             arrivals: self.acc.arrivals().to_vec(),
             arrivals_dropped: self.acc.arrivals_dropped(),
             usage,
             emitted_chars: emitted,
             estimated_output_tokens: estimate_tokens_from_chars(emitted),
+            estimated_input_tokens: self.estimated_input_tokens,
             finish_reason: self.acc.finish_reason().map(str::to_string),
-            tool_calls: self.acc.tool_calls(),
+            tool_calls,
+            tool_calls_valid,
             content: self.acc.content().to_string(),
             aborted: matches!(end, StreamEnd::Failed | StreamEnd::Cancelled) && headers_received,
             timed_out: matches!(end, StreamEnd::TimedOut),
@@ -1035,6 +1157,10 @@ impl SseObserver for LlmObserver {
             Err(_) => false,
         };
         self.acc.note_event(ok);
+    }
+
+    fn on_stream_end(&mut self, at: Instant) {
+        self.response_end = Some(at);
     }
 }
 
@@ -1503,5 +1629,113 @@ mod tests {
         obs.on_headers(StatusCode::OK, &HeaderMap::new(), Instant::now());
         let out = obs.into_outcome(LlmProfile::OpenaiChat, StreamEnd::Cancelled);
         assert!(out.cancelled && out.aborted && !out.timed_out);
+    }
+
+    fn ev(data: &'static [u8], at: Instant) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: bytes::Bytes::from_static(data),
+            id: None,
+            retry_ms: None,
+            arrival: at,
+        }
+    }
+
+    #[test]
+    fn outcome_timings_ttft_itl_tpot_from_arrivals() {
+        let spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+        let mut obs = LlmObserver::new(&spec);
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        obs.on_headers(StatusCode::OK, &HeaderMap::new(), t0);
+        // A tool-call delta first: it is a token arrival (ITL) but not the TTFT event.
+        obs.on_event(&ev(
+            br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f","arguments":"{}"}}]}}]}"#,
+            t0 + ms(30),
+        ));
+        obs.on_event(&ev(
+            br#"{"choices":[{"delta":{"content":"ab"}}]}"#,
+            t0 + ms(50),
+        ));
+        obs.on_event(&ev(
+            br#"{"choices":[{"delta":{"content":"cd"}}]}"#,
+            t0 + ms(70),
+        ));
+        obs.on_event(&ev(
+            br#"{"choices":[{"delta":{"content":"ef"},"finish_reason":"stop"}]}"#,
+            t0 + ms(100),
+        ));
+        obs.on_event(&ev(
+            br#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":6}}"#,
+            t0 + ms(105),
+        ));
+        obs.on_stream_end(t0 + ms(110));
+        let out = obs.outcome(LlmProfile::OpenaiChat, StreamEnd::Completed);
+        let t = out.timings();
+        assert_eq!(t.ttft, Some(ms(50)));
+        assert_eq!(t.itl, vec![ms(20), ms(20), ms(30)]);
+        assert_eq!(t.e2e, Some(ms(110)));
+        // (110 - 50) / (6 - 1) = 12 ms
+        assert_eq!(t.tpot, Some(ms(12)));
+        assert_eq!(out.input_tokens(), (7, TokenSource::Server));
+        assert_eq!((out.tool_calls.len(), out.tool_calls_valid), (1, 1));
+
+        // The same stream ending in failure has no e2e and therefore no TPOT.
+        let failed = obs.outcome(LlmProfile::OpenaiChat, StreamEnd::Failed);
+        assert_eq!(failed.response_end, None);
+        assert_eq!(failed.timings().tpot, None);
+        assert_eq!(failed.timings().ttft, Some(ms(50)));
+    }
+
+    #[test]
+    fn tpot_is_omitted_for_single_output_token_and_input_estimate_falls_back() {
+        let spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+        let mut obs = LlmObserver::new(&spec);
+        obs.set_request_body(br#"{"model":"m"}"#); // 13 chars -> ceil(13/4) = 4
+        let t0 = Instant::now();
+        obs.on_headers(StatusCode::OK, &HeaderMap::new(), t0);
+        obs.on_event(&ev(
+            br#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            t0 + Duration::from_millis(5),
+        ));
+        obs.on_stream_end(t0 + Duration::from_millis(9));
+        let out = obs.outcome(LlmProfile::OpenaiChat, StreamEnd::Completed);
+        assert_eq!(out.output_tokens(), (1, TokenSource::Estimated));
+        let t = out.timings();
+        assert_eq!(t.tpot, None, "output_tokens <= 1 has no TPOT");
+        assert_eq!(t.e2e, Some(Duration::from_millis(9)));
+        assert!(t.itl.is_empty());
+        assert_eq!(out.input_tokens(), (4, TokenSource::Estimated));
+    }
+
+    #[test]
+    fn tool_calls_are_validated_against_spec_tool_schemas() {
+        let tools =
+            super::super::llm_tools::ToolSchemaSet::from_request_tools(&serde_json::json!({
+                "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {
+                    "type": "object", "required": ["city"],
+                    "properties": {"city": {"type": "string"}}}}}]
+            }))
+            .unwrap();
+        let spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None)
+            .unwrap()
+            .with_tools(tools);
+        assert!(spec.tools().is_some());
+        let mut obs = LlmObserver::new(&spec);
+        let t0 = Instant::now();
+        obs.on_headers(StatusCode::OK, &HeaderMap::new(), t0);
+        obs.on_event(&ev(
+            br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}},{"index":1,"id":"b","function":{"name":"get_weather","arguments":"{\"town\":1}"}}]}}]}"#,
+            t0,
+        ));
+        let out = obs.outcome(LlmProfile::OpenaiChat, StreamEnd::Completed);
+        assert_eq!((out.tool_calls.len(), out.tool_calls_valid), (2, 1));
+        assert!(
+            LlmStreamSpec::new(LlmProfile::OpenaiChat, None)
+                .unwrap()
+                .with_tools(super::super::llm_tools::ToolSchemaSet::new())
+                .tools()
+                .is_none()
+        );
     }
 }

@@ -318,7 +318,28 @@ scenarios:
             reasoning_tokens: "$.details.reasoning_tokens"
 ```
 
-Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`) and its body is not decoded. Label cardinality is the same as SSE (`<step>`, `<step>:ttfe`, `<step>:inter_event`). Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
+Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`, counted in `llm_rate_limited`), its body is not decoded, and it is charged `$0`: it adds no input or output tokens (neither does a request that failed before response headers arrived). LLM steps are **not** retried implicitly: a `429` is retried only when the scenario's `retry_on.statuses` lists `429`, honouring integer-second `Retry-After` capped at `2s` (see §6 `retry_on`); every attempt is a separate LLM call in the telemetry. Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
+
+#### LLM telemetry
+
+Every LLM step (`kind: llm`, or any step with `sse.profile`) records, from the `poll_frame()` arrival `Instant` of each framed SSE event:
+
+| Metric | Definition |
+| :--- | :--- |
+| `llm_ttft` | Request start to the first non-empty **content or reasoning** delta (tool-call deltas do not count) |
+| `llm_itl` | Gap between consecutive token-bearing deltas (content, reasoning or tool call); deltas framed from one network read give `0` gaps |
+| `llm_tpot` | `(e2e - ttft) / (output_tokens - 1)`, recorded only for cleanly completed streams with `output_tokens > 1` (omitted otherwise) |
+| `llm_e2e` | Request start to the clean end of the response stream |
+| `llm_{input,output,cached}_tokens_per_sec` | Run token totals divided by the LLM activity window (first LLM request start to last LLM response end) |
+| `llm_finish_reason:<reason>` | Normalised `finish_reason` counts (`stop`, `length`, `tool_calls`, `content_filter`, ...; at most 16 distinct labels, the rest fold into `other`) |
+| `llm_tool_call_valid_rate` | Share of assembled tool calls whose arguments validate against the request's `tools` JSON Schemas |
+| `llm_rate_limited` | HTTP `429` responses |
+
+Token counts use server `usage` where reported, else the deterministic `ceil(chars / 4)` estimate (output: emitted content + reasoning + tool-call text; input: the request body; `429`s and pre-header failures count `0`). Latency histograms are recorded only for `2xx` responses in phases that record metrics (not warmup); counters, token totals, `finish_reason`s and tool-call validity count every call.
+
+**Tool-call validation:** the `tools` array of the step's static `json:` (or JSON `body:`) request body is compiled with JSON Schema in any provider shape — OpenAI Chat `function.parameters`, OpenAI Responses `parameters`, Anthropic `input_schema`, Gemini `functionDeclarations[].parameters` / `parametersJsonSchema`. A call is valid when its arguments are complete (not truncated at 64 KiB), parse as JSON (empty means `{}`), and validate against the named tool's schema. Calls to undeclared tools are invalid. Tools declared without a usable schema (or a schema in a provider dialect the validator rejects, such as Gemini's upper-case `OBJECT`) and requests that declare no tools only require a JSON-object argument.
+
+All of these appear in `RunReport.summary.metrics` (see §7 and [`loadbench compare`](./cli-reference.md)), and `loadbench run` prints a one-line `llm:` summary. LLM steps add three per-step series to the label cardinality estimate: `<step>:llm_ttft`, `<step>:llm_itl`, `<step>:llm_tpot` (6 series per step instead of SSE's 3).
 
 ---
 
@@ -335,9 +356,19 @@ Grammar: `<metric>{<tag_filter>} <op> <value>` (operators `<`, `<=`, `>`, `>=`, 
 | `dropped_iterations` | `dropped_iterations == 0` | Scheduled open-loop arrivals dropped because VUs were saturated |
 | `policy_throttled_total` | `policy_throttled_total == 0` | Requests shed by `safety.max_rps` / `--policy` |
 | `baseline_diff` | `baseline_diff{metric:http_req_duration,quantile:p95} < +15%` | Percentage delta against `--baseline` (`min_samples: 100` by default) |
+| `llm_ttft` | `llm_ttft{quantile:p95} < 500ms` | LLM time to first token (`--features llm`, §6c) |
+| `llm_itl` | `llm_itl{quantile:p99} < 80ms` | LLM inter-token latency |
+| `llm_tpot` | `llm_tpot{quantile:p50} < 40ms` | LLM time per output token |
+| `llm_tokens_per_sec` | `llm_tokens_per_sec{type:output} > 50` | LLM token throughput (tokens/sec) |
+| `llm_tool_call_valid_rate` | `llm_tool_call_valid_rate >= 0.99` | Share of tool calls with schema-valid arguments (ratio or `%`) |
+| `llm_rate_limited` | `llm_rate_limited == 0` | LLM `429` responses |
 
 Supported tag filters per metric:
 - `http_req_duration`, `http_req_service_duration`, `iteration_co_duration`: `quantile` (default `p95`) and `scenario:<name>` (for example `http_req_duration{scenario:checkout,quantile:p95} < 300ms`; `step:<name>` is not supported).
 - `http_req_failed`: `scenario:<name>`.
 - `baseline_diff`: `metric:<name>` and `quantile:<name>`.
 - `dropped_iterations`, `policy_throttled_total`: no tags allowed.
+- `llm_ttft`, `llm_itl`, `llm_tpot`: `quantile` (default `p95`); the value is a duration (a bare number means milliseconds).
+- `llm_tokens_per_sec`: `type:output` (default), `type:input` or `type:cached`; the value is a plain number.
+- `llm_tool_call_valid_rate`, `llm_rate_limited`: no tags allowed.
+- The `llm_*` thresholds fail closed when the metric has no samples (for example a run with no LLM calls, no completed multi-token stream for `llm_tpot`, or no tool calls for `llm_tool_call_valid_rate`); `llm_rate_limited` is `0` when no LLM calls were made. `baseline_diff{metric:llm_ttft,quantile:p95} < +15%` also works.

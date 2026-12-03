@@ -19,7 +19,8 @@ use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor};
+use loadbench_core::engine::{BreakerMargin, ErrorTailEntry, StepLatencySnapshot};
+use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, canonicalize_ip};
 use loadbench_report::{ReportError, RunHistoryStore, RunReport, TrendPoint, TrendQuery};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -29,9 +30,17 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower::{Layer, Service};
 
+#[cfg(feature = "cluster")]
+pub mod attach;
+
 #[derive(RustEmbed)]
 #[folder = "src/ui/assets/"]
 struct UiAssets;
+
+/// HttpOnly session cookie that authenticates `GET /api/events` for browsers
+/// (`EventSource` cannot send an `Authorization` header). Issued by `GET /api/session`
+/// only after the bearer check passed; never accepted on any other route.
+pub const SSE_COOKIE_NAME: &str = "loadbench_sse";
 
 /// CLI arguments for `loadbench ui`.
 #[derive(Debug, Clone, clap::Args)]
@@ -61,6 +70,51 @@ pub struct UiArgs {
     /// Operator max_in_flight ceiling override.
     #[arg(long, value_name = "N")]
     pub max_in_flight: Option<u64>,
+    /// Attach to a running cluster coordinator over mTLS (e.g. https://127.0.0.1:50051);
+    /// requires the `cluster` feature plus --ca, --cert, --key (operator cert), and --ca-pin.
+    #[arg(long, value_name = "ENDPOINT")]
+    pub attach: Option<String>,
+    /// CA certificate PEM path used to verify the coordinator (with --attach).
+    #[arg(long, value_name = "PATH", requires = "attach")]
+    pub ca: Option<PathBuf>,
+    /// Operator client certificate PEM path (`OU=loadbench-operator`, with --attach).
+    #[arg(long, value_name = "PATH", requires = "attach")]
+    pub cert: Option<PathBuf>,
+    /// Operator client private key PEM path (with --attach).
+    #[arg(long, value_name = "PATH", requires = "attach")]
+    pub key: Option<PathBuf>,
+    /// Mandatory SHA-256 pin of the coordinator CA certificate (with --attach).
+    #[arg(long, value_name = "SHA256", requires = "attach")]
+    pub ca_pin: Option<String>,
+    /// Run identifier to observe (defaults to the coordinator's active run).
+    #[arg(long, value_name = "ID", requires = "attach")]
+    pub run_id: Option<String>,
+    /// Interactive terminal console for the attached cluster (requires the `tui`
+    /// feature and --attach).
+    #[arg(long)]
+    pub tui: bool,
+}
+
+impl Default for UiArgs {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([127, 0, 0, 1], 9090)),
+            runs_dir: None,
+            bearer_token: None,
+            allow_hosts: Vec::new(),
+            allow_origins: Vec::new(),
+            policy: None,
+            max_rps: None,
+            max_in_flight: None,
+            attach: None,
+            ca: None,
+            cert: None,
+            key: None,
+            ca_pin: None,
+            run_id: None,
+            tui: false,
+        }
+    }
 }
 
 /// Snapshot of a worker's health for the SSE live dashboard stream.
@@ -70,6 +124,12 @@ pub struct WorkerHealthSnapshot {
     pub state: String,
     pub rps: f64,
     pub last_heartbeat_ms: u64,
+    #[serde(default)]
+    pub active_vus: u64,
+    #[serde(default)]
+    pub sent_requests: u64,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 /// Live run metrics event emitted over `GET /api/events` (SSE).
@@ -86,6 +146,22 @@ pub struct LiveMetricsEvent {
     pub error_rate: f64,
     pub active_workers: usize,
     pub workers: Vec<WorkerHealthSnapshot>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub http_reqs_total: u64,
+    #[serde(default)]
+    pub http_req_failed: u64,
+    #[serde(default)]
+    pub steps: Vec<StepLatencySnapshot>,
+    #[serde(default)]
+    pub recent_errors: Vec<ErrorTailEntry>,
+    #[serde(default)]
+    pub breaker_margins: Vec<BreakerMargin>,
+    #[serde(default)]
+    pub policy_max_rps: Option<u64>,
 }
 
 impl Default for LiveMetricsEvent {
@@ -102,6 +178,14 @@ impl Default for LiveMetricsEvent {
             error_rate: 0.0,
             active_workers: 0,
             workers: Vec::new(),
+            paused: false,
+            elapsed_ms: 0,
+            http_reqs_total: 0,
+            http_req_failed: 0,
+            steps: Vec::new(),
+            recent_errors: Vec::new(),
+            breaker_margins: Vec::new(),
+            policy_max_rps: None,
         }
     }
 }
@@ -115,10 +199,8 @@ pub enum DashboardControlCommand {
     },
     Stop,
     /// M8 #136: `POST /api/pause`.
-    #[allow(dead_code)] // M8 stub: emitted by B11's /api/pause handler.
     Pause,
     /// M8 #136: `POST /api/resume`.
-    #[allow(dead_code)] // M8 stub: emitted by B11's /api/resume handler.
     Resume,
 }
 
@@ -200,8 +282,11 @@ impl DashboardConfig {
     }
 
     /// Validate that non-loopback bindings have a non-empty bearer token configured.
+    ///
+    /// The bind IP is canonicalized first so an IPv4-mapped IPv6 address
+    /// (`::ffff:10.0.0.1`) cannot bypass the check; `::ffff:127.0.0.1` stays loopback.
     pub fn validate_bind_and_auth(&self) -> Result<(), String> {
-        if !self.bind.ip().is_loopback() {
+        if !canonicalize_ip(self.bind.ip()).is_loopback() {
             let has_token = self
                 .bearer_token
                 .as_deref()
@@ -217,16 +302,56 @@ impl DashboardConfig {
     }
 }
 
+/// Which process hosts the dashboard (reported as `mode` by `GET /api/session`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))] // cluster modes need `cluster`
+pub enum DashboardMode {
+    /// Standalone `loadbench ui`.
+    #[default]
+    Local,
+    /// Embedded in `loadbench coordinator --ui-bind`.
+    Coordinator,
+    /// `loadbench ui --attach` bridging a remote coordinator over mTLS.
+    Attach,
+}
+
+impl DashboardMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Coordinator => "coordinator",
+            Self::Attach => "attach",
+        }
+    }
+}
+
+/// Where dashboard control POSTs (`/api/scale|pause|resume|stop`) are routed.
+#[derive(Clone, Default)]
+pub enum ControlBackend {
+    /// Standalone `loadbench ui`: commands are only broadcast on `control_tx`.
+    #[default]
+    Local,
+    /// Coordinator state (`--ui-bind`) or remote `ClusterService` RPCs (`--attach`).
+    #[cfg(feature = "cluster")]
+    Cluster(attach::ClusterControl),
+}
+
 /// Shared state for the dashboard router.
 #[derive(Clone)]
 pub struct DashboardState {
     pub config: Arc<DashboardConfig>,
     pub csrf_token: Arc<String>,
+    /// Random value of the HttpOnly [`SSE_COOKIE_NAME`] cookie accepted on `/api/events`.
+    pub sse_ticket: Arc<String>,
     pub live_metrics: Arc<RwLock<LiveMetricsEvent>>,
     pub events_tx: broadcast::Sender<LiveMetricsEvent>,
     pub control_tx: broadcast::Sender<DashboardControlCommand>,
     pub redactor: Arc<Redactor>,
     pub store: Arc<RwLock<RunHistoryStore>>,
+    pub mode: DashboardMode,
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+    pub backend: ControlBackend,
 }
 
 impl DashboardState {
@@ -236,17 +361,48 @@ impl DashboardState {
         let (events_tx, _) = broadcast::channel(256);
         let (control_tx, _) = broadcast::channel(64);
         let csrf_token = uuid::Uuid::new_v4().to_string();
+        let sse_ticket = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
         let redactor = Arc::new(Redactor::new());
         let store = RunHistoryStore::open(&config.runs_dir, &redactor)?;
         Ok(Self {
             config: Arc::new(config),
             csrf_token: Arc::new(csrf_token),
+            sse_ticket: Arc::new(sse_ticket),
             live_metrics: Arc::new(RwLock::new(LiveMetricsEvent::default())),
             events_tx,
             control_tx,
             redactor,
             store: Arc::new(RwLock::new(store)),
+            mode: DashboardMode::Local,
+            backend: ControlBackend::Local,
         })
+    }
+
+    /// Route control POSTs to `backend` and report `mode` from `/api/session`.
+    #[must_use]
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+    pub fn with_backend(mut self, mode: DashboardMode, backend: ControlBackend) -> Self {
+        self.mode = mode;
+        self.backend = backend;
+        self
+    }
+
+    /// Effective `max_rps` ceiling: the cluster's operator policy when attached to one,
+    /// else the dashboard's own `--policy` / `--max-rps`.
+    async fn policy_max_rps(&self) -> Option<u64> {
+        #[cfg(feature = "cluster")]
+        if let ControlBackend::Cluster(ctrl) = &self.backend {
+            return ctrl.policy_max_rps();
+        }
+        self.live_metrics
+            .read()
+            .await
+            .policy_max_rps
+            .or(self.config.policy.max_rps)
     }
 
     /// Update the live metrics snapshot and broadcast it to connected SSE subscribers.
@@ -261,6 +417,7 @@ struct SecurityConfig {
     bearer_token: Option<String>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
+    sse_ticket: String,
 }
 
 impl SecurityConfig {
@@ -287,6 +444,31 @@ impl SecurityConfig {
         };
         constant_time_eq(expected, provided)
     }
+
+    /// `true` when a `Cookie` header carries the [`SSE_COOKIE_NAME`] ticket.
+    fn sse_cookie_matches(&self, headers: &HeaderMap) -> bool {
+        if self.sse_ticket.is_empty() {
+            return false;
+        }
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|pair| {
+                pair.trim()
+                    .strip_prefix(SSE_COOKIE_NAME)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+            .any(|value| constant_time_eq(value.trim(), &self.sse_ticket))
+    }
+}
+
+/// Static, secret-free UI shell (`GET /`, `GET /assets/*`). Served without the bearer
+/// token because a browser navigation cannot attach an `Authorization` header (the token
+/// is handed to the page via the URL fragment, which never reaches the server).
+fn is_public_asset_request(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET && (path == "/" || path.starts_with("/assets/"))
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -371,13 +553,19 @@ where
                 .bearer_token
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty());
-            if has_bearer {
+            if has_bearer && !is_public_asset_request(req.method(), req.uri().path()) {
                 let auth_ok = req
                     .headers()
                     .get(header::AUTHORIZATION)
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|a| security.bearer_matches(a));
-                if !auth_ok {
+                // EventSource cannot send headers: the SSE stream alone also accepts the
+                // HttpOnly SameSite=Strict cookie minted by an authenticated /api/session.
+                let sse_cookie_ok = !auth_ok
+                    && req.method() == axum::http::Method::GET
+                    && req.uri().path() == "/api/events"
+                    && security.sse_cookie_matches(req.headers());
+                if !auth_ok && !sse_cookie_ok {
                     return Ok(json_error_response(
                         StatusCode::UNAUTHORIZED,
                         "unauthorized",
@@ -420,6 +608,7 @@ pub fn build_router(state: DashboardState) -> Router {
         bearer_token: state.config.bearer_token.clone(),
         allowed_hosts: state.config.allowed_hosts.clone(),
         allowed_origins: state.config.allowed_origins.clone(),
+        sse_ticket: (*state.sse_ticket).clone(),
     });
 
     Router::new()
@@ -433,6 +622,8 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/api/history", get(get_history))
         .route("/api/trends", get(get_trends))
         .route("/api/scale", post(post_scale))
+        .route("/api/pause", post(post_pause))
+        .route("/api/resume", post(post_resume))
         .route("/api/stop", post(post_stop))
         .layer(DashboardAuthLayer { security })
         .with_state(state)
@@ -472,18 +663,49 @@ fn serve_embedded_path(path: &str) -> Response<Body> {
 }
 
 #[derive(Serialize)]
+struct SessionControls {
+    scale: bool,
+    pause: bool,
+    stop: bool,
+}
+
+#[derive(Serialize)]
 struct SessionResponse {
     csrf_token: String,
     policy_max_rps: Option<u64>,
     policy_max_in_flight: Option<u64>,
+    mode: &'static str,
+    run_id: Option<String>,
+    controls: SessionControls,
 }
 
-async fn get_session(State(state): State<DashboardState>) -> Json<SessionResponse> {
-    Json(SessionResponse {
+async fn get_session(State(state): State<DashboardState>) -> Response<Body> {
+    let policy_max_rps = state.policy_max_rps().await;
+    let run_id = state.live_metrics.read().await.run_id.clone();
+    let mut res = Json(SessionResponse {
         csrf_token: (*state.csrf_token).clone(),
-        policy_max_rps: state.config.policy.max_rps,
+        policy_max_rps,
         policy_max_in_flight: state.config.policy.max_in_flight,
+        mode: state.mode.as_str(),
+        run_id,
+        controls: SessionControls {
+            scale: true,
+            pause: true,
+            stop: true,
+        },
     })
+    .into_response();
+    // Reaching this handler means Host/Origin (and bearer, when configured) passed.
+    let cookie = format!(
+        "{SSE_COOKIE_NAME}={}; Path=/api/events; HttpOnly; SameSite=Strict",
+        state.sse_ticket
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 async fn sse_events(
@@ -714,6 +936,160 @@ struct ScaleResponse {
     applied_rps: u64,
     clamped: bool,
     policy_max_rps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_workers: Option<u32>,
+}
+
+/// Failure of a dashboard control action routed to a cluster backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// No dispatched (or a stopping) run: HTTP 409 `no_active_run`.
+    NoActiveRun(String),
+    /// Invalid request value: HTTP 400 `invalid_request`.
+    InvalidRequest(String),
+    /// Remote `ClusterService` RPC or transport failure: HTTP 502 `upstream_error`.
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+    Upstream(String),
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoActiveRun(m) | Self::InvalidRequest(m) | Self::Upstream(m) => f.write_str(m),
+        }
+    }
+}
+
+fn control_error_response(err: &ControlError) -> Response<Body> {
+    match err {
+        ControlError::NoActiveRun(msg) => {
+            json_error_response(StatusCode::CONFLICT, "no_active_run", msg, false)
+        }
+        ControlError::InvalidRequest(msg) => {
+            json_error_response(StatusCode::BAD_REQUEST, "invalid_request", msg, false)
+        }
+        ControlError::Upstream(msg) => {
+            json_error_response(StatusCode::BAD_GATEWAY, "upstream_error", msg, false)
+        }
+    }
+}
+
+/// Optional JSON body of `POST /api/pause` / `POST /api/stop` (`{"reason"?: string}`).
+#[derive(Deserialize, Default)]
+struct ReasonRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn parse_reason(body: &[u8]) -> Result<Option<String>, ControlError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice::<ReasonRequest>(body)
+        .map(|r| {
+            r.reason
+                .map(|s| s.chars().take(256).collect::<String>())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map_err(|e| ControlError::InvalidRequest(format!("invalid JSON body: {e}")))
+}
+
+#[derive(Serialize)]
+struct ControlActionResponse {
+    status: &'static str,
+    action: &'static str,
+    delivered_workers: Option<u32>,
+}
+
+/// Local-mode statuses in which there is no run to pause/resume.
+fn is_inactive_status(status: &str) -> bool {
+    matches!(status, "idle" | "stopped" | "finished" | "aborted")
+}
+
+async fn post_pause(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    if !is_valid_csrf(&headers, &state.csrf_token) {
+        return csrf_forbidden_response();
+    }
+    let reason = match parse_reason(&body) {
+        Ok(r) => r,
+        Err(err) => return control_error_response(&err),
+    };
+    #[cfg(feature = "cluster")]
+    if let ControlBackend::Cluster(ctrl) = &state.backend {
+        return match ctrl
+            .pause(reason.as_deref().unwrap_or("dashboard pause"))
+            .await
+        {
+            Ok(delivered) => {
+                let _ = state.control_tx.send(DashboardControlCommand::Pause);
+                Json(ControlActionResponse {
+                    status: "ok",
+                    action: "PAUSE",
+                    delivered_workers: Some(delivered),
+                })
+                .into_response()
+            }
+            Err(err) => control_error_response(&err),
+        };
+    }
+    let _ = reason;
+    let mut current = state.live_metrics.read().await.clone();
+    if is_inactive_status(&current.status) {
+        return control_error_response(&ControlError::NoActiveRun(
+            "no active run to pause".to_string(),
+        ));
+    }
+    current.status = "paused".to_string();
+    current.paused = true;
+    state.publish_metrics(current).await;
+    let _ = state.control_tx.send(DashboardControlCommand::Pause);
+    Json(ControlActionResponse {
+        status: "ok",
+        action: "PAUSE",
+        delivered_workers: None,
+    })
+    .into_response()
+}
+
+async fn post_resume(State(state): State<DashboardState>, headers: HeaderMap) -> Response<Body> {
+    if !is_valid_csrf(&headers, &state.csrf_token) {
+        return csrf_forbidden_response();
+    }
+    #[cfg(feature = "cluster")]
+    if let ControlBackend::Cluster(ctrl) = &state.backend {
+        return match ctrl.resume().await {
+            Ok(delivered) => {
+                let _ = state.control_tx.send(DashboardControlCommand::Resume);
+                Json(ControlActionResponse {
+                    status: "ok",
+                    action: "RESUME",
+                    delivered_workers: Some(delivered),
+                })
+                .into_response()
+            }
+            Err(err) => control_error_response(&err),
+        };
+    }
+    let mut current = state.live_metrics.read().await.clone();
+    if is_inactive_status(&current.status) {
+        return control_error_response(&ControlError::NoActiveRun(
+            "no active run to resume".to_string(),
+        ));
+    }
+    current.status = "running".to_string();
+    current.paused = false;
+    state.publish_metrics(current).await;
+    let _ = state.control_tx.send(DashboardControlCommand::Resume);
+    Json(ControlActionResponse {
+        status: "ok",
+        action: "RESUME",
+        delivered_workers: None,
+    })
+    .into_response()
 }
 
 async fn post_scale(
@@ -725,6 +1101,32 @@ async fn post_scale(
         return csrf_forbidden_response();
     }
     let requested = req.rate_per_sec;
+    #[cfg(feature = "cluster")]
+    if let ControlBackend::Cluster(ctrl) = &state.backend {
+        if requested == 0 {
+            return control_error_response(&ControlError::InvalidRequest(
+                "rate_per_sec must be greater than 0 (use /api/pause or /api/stop)".to_string(),
+            ));
+        }
+        return match ctrl.scale(requested).await {
+            Ok(out) => {
+                let _ = state.control_tx.send(DashboardControlCommand::ScaleRate {
+                    rate_per_sec: out.applied,
+                });
+                Json(ScaleResponse {
+                    status: "ok",
+                    action: "SCALE_RATE",
+                    requested_rps: requested,
+                    applied_rps: out.applied,
+                    clamped: out.clamped,
+                    policy_max_rps: ctrl.policy_max_rps(),
+                    delivered_workers: Some(out.delivered_workers),
+                })
+                .into_response()
+            }
+            Err(err) => control_error_response(&err),
+        };
+    }
     let applied = match state.config.policy.max_rps {
         Some(max_rps) => requested.min(max_rps),
         None => requested,
@@ -748,6 +1150,7 @@ async fn post_scale(
         applied_rps: applied,
         clamped,
         policy_max_rps: state.config.policy.max_rps,
+        delivered_workers: None,
     })
     .into_response()
 }
@@ -756,12 +1159,41 @@ async fn post_scale(
 struct StopResponse {
     status: &'static str,
     action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_workers: Option<u32>,
 }
 
-async fn post_stop(State(state): State<DashboardState>, headers: HeaderMap) -> Response<Body> {
+async fn post_stop(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
     if !is_valid_csrf(&headers, &state.csrf_token) {
         return csrf_forbidden_response();
     }
+    let reason = match parse_reason(&body) {
+        Ok(r) => r,
+        Err(err) => return control_error_response(&err),
+    };
+    #[cfg(feature = "cluster")]
+    if let ControlBackend::Cluster(ctrl) = &state.backend {
+        return match ctrl
+            .stop(reason.as_deref().unwrap_or("dashboard stop"))
+            .await
+        {
+            Ok(delivered) => {
+                let _ = state.control_tx.send(DashboardControlCommand::Stop);
+                Json(StopResponse {
+                    status: "ok",
+                    action: "STOP",
+                    delivered_workers: Some(delivered),
+                })
+                .into_response()
+            }
+            Err(err) => control_error_response(&err),
+        };
+    }
+    let _ = reason;
 
     let mut current = state.live_metrics.read().await.clone();
     current.status = "stopped".to_string();
@@ -772,6 +1204,7 @@ async fn post_stop(State(state): State<DashboardState>, headers: HeaderMap) -> R
     Json(StopResponse {
         status: "ok",
         action: "STOP",
+        delivered_workers: None,
     })
     .into_response()
 }
@@ -812,14 +1245,32 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         OperatorPolicy::from_cli(&cli_overrides)
     };
 
-    let bearer_token = args
-        .bearer_token
-        .clone()
+    build_dashboard_config(
+        args.bind,
+        args.runs_dir.clone(),
+        args.bearer_token.clone(),
+        &args.allow_hosts,
+        &args.allow_origins,
+        policy,
+    )
+}
+
+/// Build and validate a [`DashboardConfig`] (shared by `loadbench ui` and
+/// `loadbench coordinator --ui-bind`). `bearer_token` falls back to `LOADBENCH_UI_TOKEN`.
+pub fn build_dashboard_config(
+    bind: SocketAddr,
+    runs_dir: Option<PathBuf>,
+    bearer_token: Option<String>,
+    extra_hosts: &[String],
+    extra_origins: &[String],
+    policy: OperatorPolicy,
+) -> Result<DashboardConfig, String> {
+    let bearer_token = bearer_token
         .or_else(|| std::env::var("LOADBENCH_UI_TOKEN").ok())
         .filter(|t| !t.trim().is_empty());
 
-    let mut allowed_hosts = DashboardConfig::default_hosts(args.bind);
-    for h in &args.allow_hosts {
+    let mut allowed_hosts = DashboardConfig::default_hosts(bind);
+    for h in extra_hosts {
         let trimmed = h.trim();
         if !trimmed.is_empty()
             && !allowed_hosts
@@ -830,8 +1281,8 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         }
     }
 
-    let mut allowed_origins = DashboardConfig::default_origins(args.bind);
-    for o in &args.allow_origins {
+    let mut allowed_origins = DashboardConfig::default_origins(bind);
+    for o in extra_origins {
         let trimmed = o.trim();
         if !trimmed.is_empty()
             && !allowed_origins
@@ -842,10 +1293,10 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         }
     }
 
-    let runs_dir = args.runs_dir.clone().unwrap_or_else(default_runs_dir);
+    let runs_dir = runs_dir.unwrap_or_else(default_runs_dir);
 
     let cfg = DashboardConfig {
-        bind: args.bind,
+        bind,
         runs_dir,
         bearer_token,
         allowed_hosts,
@@ -856,8 +1307,82 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
     Ok(cfg)
 }
 
+/// Bind `bind` and serve the dashboard for `state` until `shutdown` flips to `true`
+/// (or its sender is dropped). Returns the actual bound address.
+pub async fn spawn_dashboard_server(
+    state: DashboardState,
+    bind: SocketAddr,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let addr = listener.local_addr().unwrap_or(bind);
+    let mut state = state;
+    if bind.port() == 0 && addr.port() != 0 {
+        // Ephemeral port: the default Host/Origin allowlists were built for port 0.
+        let actual = SocketAddr::new(bind.ip(), addr.port());
+        let mut cfg = (*state.config).clone();
+        for h in DashboardConfig::default_hosts(actual) {
+            if !cfg.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                cfg.allowed_hosts.push(h);
+            }
+        }
+        for o in DashboardConfig::default_origins(actual) {
+            if !cfg
+                .allowed_origins
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&o))
+            {
+                cfg.allowed_origins.push(o);
+            }
+        }
+        state.config = Arc::new(cfg);
+    }
+    let app = build_router(state);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*shutdown.borrow_and_update() {
+                    if shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+    Ok((addr, handle))
+}
+
+/// Exit-3 feature gate checks for `ui --attach` / `ui --tui`.
+fn check_ui_mode_flags(args: &UiArgs) -> Result<(), String> {
+    if args.tui && args.attach.is_none() {
+        return Err(
+            "--tui requires --attach <endpoint> (use `loadbench run --tui` for a local run)"
+                .to_string(),
+        );
+    }
+    if args.tui && !cfg!(feature = "tui") {
+        return Err(
+            "--tui requires a loadbench build with the 'tui' feature (rebuild with --features tui)"
+                .to_string(),
+        );
+    }
+    if args.attach.is_some() && !cfg!(feature = "cluster") {
+        return Err("--attach requires a loadbench build with the 'cluster' feature (rebuild with --features cluster,dashboard)".to_string());
+    }
+    Ok(())
+}
+
 /// Execute `loadbench ui`.
 pub fn execute_ui(args: &UiArgs) -> ExitCode {
+    if let Err(msg) = check_ui_mode_flags(args) {
+        eprintln!("error: {msg}");
+        return ExitCode::from(3);
+    }
+    #[cfg(feature = "cluster")]
+    if let Some(endpoint) = &args.attach {
+        return attach::execute_ui_attach(args, endpoint);
+    }
+
     let config = match config_from_args(args) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -890,29 +1415,31 @@ pub fn execute_ui(args: &UiArgs) -> ExitCode {
         }
     };
 
-    let app = build_router(state);
-
     rt.block_on(async move {
-        let listener = match tokio::net::TcpListener::bind(bind_addr).await {
-            Ok(l) => l,
-            Err(err) => {
-                eprintln!("error: failed to bind {bind_addr}: {err}");
-                return ExitCode::from(4);
-            }
-        };
-        let actual_addr = listener.local_addr().unwrap_or(bind_addr);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (actual_addr, handle) =
+            match spawn_dashboard_server(state, bind_addr, shutdown_rx).await {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("error: failed to bind {bind_addr}: {err}");
+                    return ExitCode::from(4);
+                }
+            };
         eprintln!("loadbench dashboard listening on http://{actual_addr}");
 
-        if let Err(err) = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-        {
-            eprintln!("error: dashboard server exited with error: {err}");
-            return ExitCode::from(4);
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+        match handle.await {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(err)) => {
+                eprintln!("error: dashboard server exited with error: {err}");
+                ExitCode::from(4)
+            }
+            Err(err) => {
+                eprintln!("error: dashboard server task failed: {err}");
+                ExitCode::from(4)
+            }
         }
-        ExitCode::SUCCESS
     })
 }
 
@@ -991,8 +1518,209 @@ mod tests {
             policy: None,
             max_rps: None,
             max_in_flight: None,
+            ..UiArgs::default()
         };
         assert_eq!(execute_ui(&args), ExitCode::from(3));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_binds_are_canonicalized_before_loopback_check() {
+        let cfg_for = |bind: &str, token: Option<&str>| DashboardConfig {
+            bind: bind.parse().unwrap(),
+            runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
+            bearer_token: token.map(str::to_string),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            policy: OperatorPolicy::default(),
+        };
+        assert!(
+            cfg_for("[::ffff:127.0.0.1]:9090", None)
+                .validate_bind_and_auth()
+                .is_ok()
+        );
+        assert!(cfg_for("[::1]:9090", None).validate_bind_and_auth().is_ok());
+        assert!(
+            cfg_for("127.0.0.1:9090", None)
+                .validate_bind_and_auth()
+                .is_ok()
+        );
+        assert!(
+            cfg_for("[::ffff:10.0.0.1]:9090", None)
+                .validate_bind_and_auth()
+                .is_err()
+        );
+        assert!(
+            cfg_for("[::ffff:10.0.0.1]:9090", Some("  "))
+                .validate_bind_and_auth()
+                .is_err()
+        );
+        assert!(
+            cfg_for("[::ffff:10.0.0.1]:9090", Some("tok-dummy"))
+                .validate_bind_and_auth()
+                .is_ok()
+        );
+        assert!(cfg_for("[::]:9090", None).validate_bind_and_auth().is_err());
+        assert!(
+            cfg_for("0.0.0.0:9090", None)
+                .validate_bind_and_auth()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ui_mode_flags_are_gated() {
+        let tui_only = UiArgs {
+            tui: true,
+            ..UiArgs::default()
+        };
+        assert_eq!(execute_ui(&tui_only), ExitCode::from(3));
+        let attach_plain = UiArgs {
+            attach: Some("http://127.0.0.1:1".to_string()),
+            ..UiArgs::default()
+        };
+        // Without `cluster` the flag is unsupported; with it, plaintext is refused. Both exit 3.
+        assert_eq!(execute_ui(&attach_plain), ExitCode::from(3));
+        let attach_no_creds = UiArgs {
+            attach: Some("https://127.0.0.1:1".to_string()),
+            ..UiArgs::default()
+        };
+        assert_eq!(execute_ui(&attach_no_creds), ExitCode::from(3));
+    }
+
+    #[tokio::test]
+    async fn sse_cookie_from_session_authenticates_only_the_event_stream() {
+        let bind: SocketAddr = "0.0.0.0:9090".parse().unwrap();
+        let cfg = DashboardConfig {
+            bind,
+            runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
+            bearer_token: Some("tok-dummy-ui".to_string()),
+            allowed_hosts: DashboardConfig::default_hosts(bind),
+            allowed_origins: DashboardConfig::default_origins(bind),
+            policy: OperatorPolicy::default(),
+        };
+        let app = build_router(DashboardState::try_new(cfg).unwrap());
+        let get = |uri: &str, auth: Option<&str>, cookie: Option<&str>| {
+            let mut b = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:9090");
+            if let Some(a) = auth {
+                b = b.header(header::AUTHORIZATION, a);
+            }
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+
+        // Static shell is public (token travels in the URL fragment); APIs are not.
+        let index = app.clone().oneshot(get("/", None, None)).await.unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        let events = app
+            .clone()
+            .oneshot(get("/api/events", None, None))
+            .await
+            .unwrap();
+        assert_eq!(events.status(), StatusCode::UNAUTHORIZED);
+        let bad_cookie = app
+            .clone()
+            .oneshot(get("/api/events", None, Some("loadbench_sse=forged")))
+            .await
+            .unwrap();
+        assert_eq!(bad_cookie.status(), StatusCode::UNAUTHORIZED);
+
+        let session = app
+            .clone()
+            .oneshot(get("/api/session", Some("Bearer tok-dummy-ui"), None))
+            .await
+            .unwrap();
+        assert_eq!(session.status(), StatusCode::OK);
+        let set_cookie = session
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Path=/api/events"));
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(session.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["mode"], "local");
+        assert_eq!(body["controls"]["pause"], true);
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let sse_ok = app
+            .clone()
+            .oneshot(get(
+                "/api/events",
+                None,
+                Some(&format!("a=b; {cookie_pair}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sse_ok.status(), StatusCode::OK);
+        // The cookie never substitutes for the bearer token on other routes.
+        let runs_cookie = app
+            .oneshot(get("/api/runs", None, Some(&cookie_pair)))
+            .await
+            .unwrap();
+        assert_eq!(runs_cookie.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn local_pause_resume_require_csrf_and_an_active_run() {
+        let state = loopback_state(PathBuf::from("/tmp/nonexistent-runs-dir"), None);
+        let csrf = (*state.csrf_token).clone();
+        let live = state.clone();
+        let app = build_router(state);
+        let post = |uri: &str, csrf: Option<&str>| {
+            let mut b = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:9090")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(c) = csrf {
+                b = b.header("x-csrf-token", c);
+            }
+            b.body(Body::from("{}")).unwrap()
+        };
+        let no_csrf = app.clone().oneshot(post("/api/pause", None)).await.unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let idle = app
+            .clone()
+            .oneshot(post("/api/pause", Some(&csrf)))
+            .await
+            .unwrap();
+        assert_eq!(idle.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(idle.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "no_active_run");
+
+        live.publish_metrics(LiveMetricsEvent {
+            status: "running".to_string(),
+            ..LiveMetricsEvent::default()
+        })
+        .await;
+        let paused = app
+            .clone()
+            .oneshot(post("/api/pause", Some(&csrf)))
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(paused.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["action"], "PAUSE");
+        assert!(body["delivered_workers"].is_null());
+        assert_eq!(live.live_metrics.read().await.status, "paused");
+        assert!(live.live_metrics.read().await.paused);
+
+        let resumed = app.oneshot(post("/api/resume", Some(&csrf))).await.unwrap();
+        assert_eq!(resumed.status(), StatusCode::OK);
+        assert_eq!(live.live_metrics.read().await.status, "running");
+        assert!(!live.live_metrics.read().await.paused);
     }
 
     #[test]
@@ -1006,6 +1734,7 @@ mod tests {
             policy: None,
             max_rps: None,
             max_in_flight: None,
+            ..UiArgs::default()
         };
         assert!(config_from_args(&args).is_ok());
     }
@@ -1317,7 +2046,11 @@ mod tests {
                     state: "active".to_string(),
                     rps: 166.7,
                     last_heartbeat_ms: 12,
+                    active_vus: 3,
+                    sent_requests: 9,
+                    finished: false,
                 }],
+                ..LiveMetricsEvent::default()
             })
             .await;
 
@@ -1539,6 +2272,7 @@ mod tests {
             policy: None,
             max_rps: None,
             max_in_flight: None,
+            ..UiArgs::default()
         };
 
         // 1. Corrupt history-index.json

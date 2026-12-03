@@ -442,6 +442,315 @@ impl TuiController for LocalRunnerController {
     }
 }
 
+#[cfg(all(feature = "cluster", feature = "dashboard"))]
+pub use cluster_controller::ClusterTuiController;
+#[cfg(feature = "cluster")]
+pub use cluster_controller::spawn_coordinator_tui_controller;
+
+/// Cluster [`TuiController`] for `coordinator --tui` and `ui --tui --attach` (M8 #143).
+#[cfg(feature = "cluster")]
+mod cluster_controller {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use loadbench_cluster::grpc::CoordinatorState;
+    use loadbench_cluster::observe::live_event_to_snapshot;
+    use loadbench_cluster::pb;
+    use loadbench_core::engine::LiveMetricsSnapshot;
+    use tokio::sync::{mpsc, watch};
+
+    use super::{ControlAction, ControlOutcome, TuiController, TuiWorkerRow};
+
+    const COORDINATOR_TUI_POLL: Duration = Duration::from_millis(250);
+
+    /// Clamp `requested` to an optional policy ceiling. Returns `(applied, clamped)`.
+    #[must_use]
+    pub fn clamp_to_policy(requested: u64, max_rps: Option<u64>) -> (u64, bool) {
+        match max_rps {
+            Some(cap) if requested > cap => (cap, true),
+            _ => (requested, false),
+        }
+    }
+
+    /// Snapshots come from the latest [`pb::ClusterLiveEvent`]; [`TuiController::apply`]
+    /// never blocks: actions are queued to an mpsc task that talks to the coordinator
+    /// (in-process state or remote RPCs). The returned outcome reports the clamp the
+    /// coordinator will apply (`policy_max_rps` from the latest event).
+    pub struct ClusterTuiController {
+        label: String,
+        latest: watch::Receiver<pb::ClusterLiveEvent>,
+        actions: mpsc::UnboundedSender<ControlAction>,
+    }
+
+    impl ClusterTuiController {
+        #[must_use]
+        pub fn new(
+            label: impl Into<String>,
+            latest: watch::Receiver<pb::ClusterLiveEvent>,
+            actions: mpsc::UnboundedSender<ControlAction>,
+        ) -> Self {
+            Self {
+                label: label.into(),
+                latest,
+                actions,
+            }
+        }
+    }
+
+    impl TuiController for ClusterTuiController {
+        fn label(&self) -> String {
+            self.label.clone()
+        }
+
+        fn snapshot(&self) -> LiveMetricsSnapshot {
+            live_event_to_snapshot(&self.latest.borrow())
+        }
+
+        fn workers(&self) -> Vec<TuiWorkerRow> {
+            let ev = self.latest.borrow();
+            ev.workers
+                .iter()
+                .map(|w| TuiWorkerRow {
+                    worker_id: w.worker_id.clone(),
+                    state: w.state.clone(),
+                    rps: w.rate_per_sec as f64,
+                    active_vus: w.active_vus,
+                    last_heartbeat_ms: if w.last_heartbeat_unix_ms == 0 {
+                        0
+                    } else {
+                        ev.timestamp_unix_ms
+                            .saturating_sub(w.last_heartbeat_unix_ms)
+                    },
+                })
+                .collect()
+        }
+
+        fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String> {
+            let outcome = match action {
+                ControlAction::SetRate { rps } => {
+                    if !rps.is_finite() || rps <= 0.0 {
+                        return Err(format!("invalid rate: {rps}"));
+                    }
+                    let requested = rps.round().max(1.0) as u64;
+                    let (applied, clamped) =
+                        clamp_to_policy(requested, self.latest.borrow().policy_max_rps);
+                    ControlOutcome {
+                        applied_rps: Some(applied as f64),
+                        clamped,
+                        message: String::new(),
+                    }
+                }
+                _ => ControlOutcome::default(),
+            };
+            self.actions
+                .send(action)
+                .map_err(|_| "cluster control channel closed".to_string())?;
+            Ok(outcome)
+        }
+    }
+
+    /// Apply a TUI action to an in-process coordinator. Returns the delivered-worker count.
+    pub async fn apply_coordinator_action(
+        state: &CoordinatorState,
+        action: ControlAction,
+    ) -> Result<u32, String> {
+        let run_id = state.run_id.as_str();
+        let require_active = |what: &str| -> Result<(), String> {
+            if state.is_stopped() {
+                Err("run is stopping".to_string())
+            } else if !state.is_run_dispatched() {
+                Err(format!("no active run to {what}"))
+            } else {
+                Ok(())
+            }
+        };
+        match action {
+            ControlAction::SetRate { rps } => {
+                if !rps.is_finite() || rps <= 0.0 {
+                    return Err(format!("invalid rate: {rps}"));
+                }
+                require_active("scale")?;
+                let (applied, _) = state.clamp_rate(rps.round().max(1.0) as u64);
+                Ok(state.broadcast_scale_rate(run_id, applied).await)
+            }
+            ControlAction::Pause => {
+                require_active("pause")?;
+                Ok(state.broadcast_pause(run_id, "operator pause (tui)").await)
+            }
+            ControlAction::Resume => {
+                require_active("resume")?;
+                Ok(state.broadcast_resume(run_id).await)
+            }
+            ControlAction::Stop => Ok(state.broadcast_stop(run_id, "operator stop (tui)").await),
+            ControlAction::ForceStop => Ok(state
+                .broadcast_stop(run_id, "operator force stop (tui)")
+                .await),
+        }
+    }
+
+    /// `coordinator --tui`: poll `CoordinatorState::live_event` and execute queued actions.
+    /// The task ends when the controller is dropped.
+    #[must_use]
+    pub fn spawn_coordinator_tui_controller(
+        state: Arc<CoordinatorState>,
+        label: impl Into<String>,
+    ) -> (Arc<ClusterTuiController>, tokio::task::JoinHandle<()>) {
+        let (latest_tx, latest_rx) = watch::channel(pb::ClusterLiveEvent::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(COORDINATOR_TUI_POLL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if latest_tx.send(state.live_event().await).is_err() {
+                            break;
+                        }
+                    }
+                    action = rx.recv() => match action {
+                        Some(action) => {
+                            let _ = apply_coordinator_action(&state, action).await;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
+        (
+            Arc::new(ClusterTuiController::new(label, latest_rx, tx)),
+            handle,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn event(policy_max_rps: Option<u64>) -> pb::ClusterLiveEvent {
+            pb::ClusterLiveEvent {
+                run_id: "r1".to_string(),
+                timestamp_unix_ms: 5_000,
+                status: "running".to_string(),
+                http_reqs_total: 77,
+                target_rate_per_sec: 40,
+                policy_max_rps,
+                paused: true,
+                workers: vec![pb::WorkerLiveStatus {
+                    worker_id: "w1".to_string(),
+                    state: "paused".to_string(),
+                    active_vus: 4,
+                    last_heartbeat_unix_ms: 4_900,
+                    rate_per_sec: 40,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn cluster_controller_snapshot_workers_and_clamped_apply() {
+            let (_latest_tx, latest_rx) = watch::channel(event(Some(50)));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctl = ClusterTuiController::new("cluster test", latest_rx, tx);
+
+            let snap = ctl.snapshot();
+            assert_eq!(snap.http_reqs_total, 77);
+            assert!(snap.paused);
+            assert_eq!(snap.max_rps, Some(50));
+            assert_eq!(snap.target_rps, Some(40.0));
+
+            let rows = ctl.workers();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].worker_id, "w1");
+            assert_eq!(rows[0].active_vus, 4);
+            assert_eq!(rows[0].last_heartbeat_ms, 100);
+
+            let out = ctl.apply(ControlAction::SetRate { rps: 120.0 }).unwrap();
+            assert_eq!(out.applied_rps, Some(50.0));
+            assert!(out.clamped);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ControlAction::SetRate { rps: 120.0 }
+            );
+
+            let out = ctl.apply(ControlAction::SetRate { rps: 30.0 }).unwrap();
+            assert_eq!(out.applied_rps, Some(30.0));
+            assert!(!out.clamped);
+
+            assert!(ctl.apply(ControlAction::SetRate { rps: f64::NAN }).is_err());
+            assert!(ctl.apply(ControlAction::SetRate { rps: -1.0 }).is_err());
+
+            ctl.apply(ControlAction::Pause).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), ControlAction::SetRate { rps: 30.0 });
+            assert_eq!(rx.try_recv().unwrap(), ControlAction::Pause);
+
+            drop(rx);
+            assert!(ctl.apply(ControlAction::Resume).is_err());
+        }
+
+        #[tokio::test]
+        async fn coordinator_actions_require_dispatched_run_and_clamp() {
+            let state = Arc::new(
+                CoordinatorState::new("tui-run", Duration::from_secs(5), None)
+                    .with_operator_policy(loadbench_core::safety::OperatorPolicy {
+                        max_rps: Some(25),
+                        ..Default::default()
+                    }),
+            );
+            assert!(
+                apply_coordinator_action(&state, ControlAction::Pause)
+                    .await
+                    .unwrap_err()
+                    .contains("no active run")
+            );
+            assert!(
+                apply_coordinator_action(&state, ControlAction::SetRate { rps: 10.0 })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.clamp_rate(100), (25, true));
+            assert_eq!(
+                apply_coordinator_action(&state, ControlAction::Stop).await,
+                Ok(0)
+            );
+            assert!(state.is_stopped());
+        }
+
+        #[tokio::test]
+        async fn spawned_coordinator_controller_publishes_live_events() {
+            let state = Arc::new(CoordinatorState::new(
+                "tui-live",
+                Duration::from_secs(5),
+                None,
+            ));
+            let (ctl, handle) = spawn_coordinator_tui_controller(Arc::clone(&state), "coord");
+            let mut seen = false;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if ctl.latest.borrow().run_id == "tui-live" {
+                    seen = true;
+                    break;
+                }
+            }
+            assert!(seen, "controller never received a live event");
+            assert_eq!(ctl.label(), "coord");
+            ctl.apply(ControlAction::ForceStop).unwrap();
+            for _ in 0..40 {
+                if state.is_stopped() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(state.is_stopped());
+            drop(ctl);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("controller task ends when the controller is dropped")
+                .unwrap();
+        }
+    }
+}
+
 /// Interactive controlled TUI loop until `finished` flips to `true` or the user quits.
 pub async fn run_controlled_tui(
     controller: Arc<dyn TuiController>,

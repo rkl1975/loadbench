@@ -13,6 +13,7 @@ spec:
         app.kubernetes.io/name: loadbench
         app.kubernetes.io/component: coordinator
     spec:
+      automountServiceAccountToken: false
       restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true
@@ -63,6 +64,12 @@ spec:
               memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
+            privileged: false
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
             readOnlyRootFilesystem: true
             capabilities:
               drop:

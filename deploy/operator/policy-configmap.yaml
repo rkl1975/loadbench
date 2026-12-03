@@ -1,0 +1,22 @@
+# Immutable operator policy. Read via --operator-policy-configmap; a LoadTest's
+# policyConfigMapRef can only narrow it, never widen it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadbench-operator-policy
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: operator
+immutable: true
+data:
+  policy.yaml: |
+    allow_hosts:
+      - target.example.com
+    max_rps: 10000
+    max_in_flight: 2000
+    max_duration: 3600
+    cidrs:
+      allow_loopback: false
+      allow_private_cidrs: false
+      allow_metadata: false
+      allow_proxy_env: false

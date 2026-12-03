@@ -1,0 +1,61 @@
+# Namespaced least-privilege RBAC for loadbench-operator. Never a ClusterRole / cluster-admin.
+# CRDs are installed by a cluster admin (deploy/operator/crds.json); the operator cannot
+# create or modify CustomResourceDefinitions.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: loadbench-operator
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: loadbench-operator
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["loadbench.dev"]
+    resources: ["loadtests", "loadtestclusters"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["loadbench.dev"]
+    resources: ["loadtests/status", "loadtestclusters/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["loadbench.dev"]
+    resources: ["loadtests/finalizers", "loadtestclusters/finalizers"]
+    verbs: ["update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: loadbench-operator
+  labels:
+    app.kubernetes.io/name: loadbench
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: loadbench-operator
+subjects:
+  - kind: ServiceAccount
+    name: loadbench-operator

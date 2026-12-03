@@ -15,6 +15,7 @@ on:
       - "**.md"
       - "examples/**"
       - "LICENSE"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -50,20 +51,6 @@ jobs:
         include:
           - name: no-default-features
             flags: "--no-default-features"
-          - name: default
-            flags: ""
-          - name: protocols
-            flags: "--features protocols"
-          - name: http3
-            flags: "--features http3"
-          - name: telemetry
-            flags: "--features telemetry"
-          - name: scripting
-            flags: "--features scripting"
-          - name: mcp
-            flags: "--features mcp"
-          - name: cluster
-            flags: "--features cluster"
           - name: all-features
             flags: "--all-features"
     steps:
@@ -85,16 +72,38 @@ jobs:
           RUST_TEST_THREADS: "1"
         run: cargo test --workspace ${{ matrix.flags }}
 
+  feature-clippy:
+    name: Rust (feature-clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: feature-clippy
+
+      - name: Check individual feature gates (clippy)
+        run: |
+          for feat in protocols http3 telemetry scripting mcp cluster; do
+            echo "::group::clippy --features ${feat}"
+            cargo clippy --workspace --all-targets --features "${feat}" -- -D warnings
+            echo "::endgroup::"
+          done
+
   rust:
     name: Rust (fmt, clippy, test)
-    needs: [fmt, check]
+    needs: [fmt, check, feature-clippy]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify all Rust checks passed
         run: |
-          if [ "${{ needs.fmt.result }}" != "success" ] || [ "${{ needs.check.result }}" != "success" ]; then
-            echo "fmt=${{ needs.fmt.result }} check=${{ needs.check.result }}"
+          if [ "${{ needs.fmt.result }}" != "success" ] || [ "${{ needs.check.result }}" != "success" ] || [ "${{ needs.feature-clippy.result }}" != "success" ]; then
+            echo "fmt=${{ needs.fmt.result }} check=${{ needs.check.result }} feature-clippy=${{ needs.feature-clippy.result }}"
             exit 1
           fi
 

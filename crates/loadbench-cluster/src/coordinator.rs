@@ -279,6 +279,7 @@ pub struct CoordinatorClusterPlanner {
     current_slices: HashMap<String, WorkerSlice>,
     rtt_probes: HashMap<String, WorkerRttProbes>,
     global_abort_on: Option<AbortOnEvaluator>,
+    abort_on_limit: Option<f64>,
     aborted: bool,
     abort_reason: Option<String>,
 }
@@ -294,6 +295,7 @@ impl CoordinatorClusterPlanner {
             current_slices: HashMap::new(),
             rtt_probes: HashMap::new(),
             global_abort_on: None,
+            abort_on_limit: None,
             aborted: false,
             abort_reason: None,
         }
@@ -307,7 +309,23 @@ impl CoordinatorClusterPlanner {
     /// Configure global `abort_on` from [`AbortOnConfig`].
     pub fn set_abort_on_config(&mut self, cfg: &AbortOnConfig) -> Result<(), ConfigError> {
         self.global_abort_on = Some(AbortOnEvaluator::from_config(cfg)?);
+        self.abort_on_limit = Some(cfg.error_rate);
         Ok(())
+    }
+
+    /// Record the `abort_on` error-rate threshold (for live breaker-margin reporting only).
+    pub fn set_abort_on_limit(&mut self, error_rate: f64) {
+        self.abort_on_limit = Some(error_rate);
+    }
+
+    /// Live `abort_on` circuit-breaker margin at `now`: `(error_rate, limit, tripped)`.
+    ///
+    /// `None` when no evaluator or threshold is configured.
+    pub fn abort_on_margin(&mut self, now: Instant) -> Option<(f64, f64, bool)> {
+        let limit = self.abort_on_limit?;
+        let eval = self.global_abort_on.as_mut()?;
+        let d = eval.evaluate(now);
+        Some((d.error_rate, limit, d.tripped))
     }
 
     /// Update the global workload definition.

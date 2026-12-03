@@ -32,6 +32,11 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::authz::{
+    PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential, mint_session_token,
+    peer_auth_from_request, require_operator, require_worker, session_token_from_metadata,
+    verify_session_token,
+};
 use crate::coordinator::{
     ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop, StartSchedule, WorkerDropAction,
     WorkerSlice,
@@ -54,7 +59,7 @@ use crate::pb::{
     MetricsDeltaMsg, ObserveClusterRequest, PauseRequest, PauseRunCommand, ProtoBundleChunk,
     ProtoBundleRequest, RegisterWorkerRequest, RegisterWorkerResponse, ResumeRequest,
     ResumeRunCommand, ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand,
-    StopRequest, control_command,
+    StopRequest, WorkerLiveStatus, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -118,6 +123,8 @@ pub struct CoordinatorState {
     operator_policy: OperatorPolicy,
     /// `true` while the run is paused via `Pause` (M8 #135).
     paused: AtomicBool,
+    /// Pooled-worker session bindings keyed by `worker_id` (M8 #135).
+    session_bindings: std::sync::Mutex<HashMap<String, SessionBinding>>,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -180,6 +187,7 @@ impl CoordinatorState {
             llm_budget_exhausted: AtomicBool::new(false),
             operator_policy: OperatorPolicy::default(),
             paused: AtomicBool::new(false),
+            session_bindings: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
         }
@@ -189,6 +197,14 @@ impl CoordinatorState {
     #[must_use]
     pub fn with_operator_policy(mut self, policy: OperatorPolicy) -> Self {
         self.operator_policy = policy;
+        self
+    }
+
+    /// Builder: record the global `abort_on` error-rate threshold so live events can report
+    /// the circuit-breaker margin (the evaluator itself does not expose its threshold).
+    #[must_use]
+    pub fn with_abort_on_limit(mut self, error_rate: f64) -> Self {
+        self.planner.get_mut().set_abort_on_limit(error_rate);
         self
     }
 
@@ -235,23 +251,113 @@ impl CoordinatorState {
 
     /// Build an aggregated live event for `ObserveCluster`.
     ///
-    /// M8 stub: B3 fills elapsed/rps/latency quantiles, workers, steps, and breaker margins.
+    /// Locks are taken one at a time (never nested) so observers cannot deadlock the
+    /// registration / metrics paths.
     pub async fn live_event(&self) -> ClusterLiveEvent {
+        let now = Instant::now();
         let total = self.total_http_reqs();
         let failed = self.total_http_failed();
         let paused = self.is_paused();
-        let status = if self.stopped.load(Ordering::SeqCst) {
+        let stopped = self.stopped.load(Ordering::SeqCst);
+        let dispatched = self.run_dispatched.load(Ordering::SeqCst);
+
+        let worker_rows: Vec<(String, RegisteredWorker)> = {
+            let guard = self.workers.read().await;
+            let mut rows: Vec<_> = guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        let (target_rate, abort_margin, planner_aborted, worker_rates) = {
+            let mut planner = self.planner.lock().await;
+            let rates: HashMap<String, u64> = worker_rows
+                .iter()
+                .filter_map(|(id, _)| planner.slice_for(id).map(|s| (id.clone(), s.rate_per_sec)))
+                .collect();
+            (
+                planner.workload().rate_per_sec,
+                planner.abort_on_margin(now),
+                planner.is_aborted(),
+                rates,
+            )
+        };
+        let all_finished = self.all_workers_finished().await;
+        let merger = self.merger.lock().await;
+        let (p50, p95, p99, max) = merger.latency_quantiles_ms();
+        let steps = merger.step_latencies();
+        let rps = merger.recent_rps(now);
+        let elapsed_ms = merger.max_elapsed_ms();
+        let active_vus = merger.active_vus();
+        let in_flight = merger.in_flight_requests();
+        let workers: Vec<WorkerLiveStatus> = worker_rows
+            .iter()
+            .map(|(id, w)| {
+                let finished = merger.is_worker_finished(id);
+                let connected = w.control_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                let state = if finished {
+                    "finished"
+                } else if !connected {
+                    "disconnected"
+                } else if paused && dispatched {
+                    "paused"
+                } else if dispatched {
+                    "running"
+                } else {
+                    "ready"
+                };
+                let vus = merger
+                    .worker_gauge(id)
+                    .map_or(w.active_vus, |(vus, _)| vus);
+                WorkerLiveStatus {
+                    worker_id: id.clone(),
+                    state: state.to_string(),
+                    active_vus: vus,
+                    sent_requests: w.sent_requests,
+                    last_heartbeat_unix_ms: w.last_heartbeat_unix_ms,
+                    rate_per_sec: worker_rates.get(id).copied().unwrap_or(0),
+                    finished,
+                }
+            })
+            .collect();
+        drop(merger);
+
+        let aborted = planner_aborted || self.llm_budget_exhausted.load(Ordering::SeqCst);
+        let status = if dispatched && all_finished {
+            if aborted { "aborted" } else { "finished" }
+        } else if stopped {
             "stopping"
-        } else if paused {
+        } else if paused && dispatched {
             "paused"
-        } else if self.run_dispatched.load(Ordering::SeqCst) {
+        } else if dispatched {
             "running"
         } else {
             "pending"
         };
+
+        let mut breaker_margins = Vec::new();
+        if let Some((current, limit, tripped)) = abort_margin {
+            breaker_margins.push(crate::pb::BreakerMargin {
+                name: "abort_on_error_rate".to_string(),
+                current,
+                limit,
+                margin: limit - current,
+                tripped,
+            });
+        }
+        if let Some(cap) = self.llm_cost_cap_nano_usd() {
+            let spent = self.total_llm_cost_nano_usd();
+            breaker_margins.push(crate::pb::BreakerMargin {
+                name: "llm_cost_nano_usd".to_string(),
+                current: spent as f64,
+                limit: cap as f64,
+                margin: cap as f64 - spent as f64,
+                tripped: self.llm_budget_exhausted.load(Ordering::SeqCst) || spent >= cap,
+            });
+        }
+
         ClusterLiveEvent {
             run_id: self.run_id.clone(),
             timestamp_unix_ms: unix_ms_now(),
+            elapsed_ms,
             status: status.to_string(),
             http_reqs_total: total,
             http_req_failed: failed,
@@ -260,7 +366,18 @@ impl CoordinatorState {
             } else {
                 failed as f64 / total as f64
             },
+            rps,
+            target_rate_per_sec: target_rate,
             policy_max_rps: self.operator_policy.max_rps,
+            p50_ms: p50,
+            p95_ms: p95,
+            p99_ms: p99,
+            max_ms: max,
+            active_vus,
+            in_flight_requests: in_flight,
+            workers,
+            steps,
+            breaker_margins,
             llm_cost_nano_usd: self.total_llm_cost_nano_usd(),
             llm_budget_exhausted: self.llm_budget_exhausted.load(Ordering::SeqCst),
             paused,
@@ -270,7 +387,6 @@ impl CoordinatorState {
                 .ok()
                 .and_then(|g| g.clone())
                 .unwrap_or_default(),
-            ..Default::default()
         }
     }
 
@@ -1167,10 +1283,10 @@ pub struct CoordinatorService {
     state: Arc<CoordinatorState>,
     /// `true` when served over mTLS; plaintext (`--allow-insecure-http`) peers are
     /// treated as `PeerAuth::Insecure` (M8 #135).
-    #[allow(dead_code)] // M8 stub: read by B3's authz-enforcing handlers.
     mtls_required: bool,
 }
 
+#[allow(clippy::result_large_err)]
 impl CoordinatorService {
     /// Plaintext-compatible service (`mtls_required = false`).
     #[must_use]
@@ -1191,6 +1307,61 @@ impl CoordinatorService {
     pub fn state(&self) -> &Arc<CoordinatorState> {
         &self.state
     }
+
+    fn peer_auth<T>(&self, request: &Request<T>) -> Result<PeerAuth, Status> {
+        peer_auth_from_request(request, self.mtls_required)
+    }
+
+    /// Control RPC gate (`ObserveCluster`, `ScaleRate`, `Pause`, `Resume`, `Stop`).
+    fn authorize_operator<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        require_operator(&self.peer_auth(request)?)
+    }
+
+    /// Worker RPC gate. Pool credentials must also present the session token minted at
+    /// registration (`registering = true` skips that check; the token is minted afterwards).
+    fn authorize_worker_parts(
+        &self,
+        auth: &PeerAuth,
+        token: Option<&str>,
+        worker_id: &str,
+        registering: bool,
+    ) -> Result<WorkerCredential, Status> {
+        let cred = require_worker(auth, worker_id)?;
+        if cred == WorkerCredential::Pool && !registering {
+            let PeerAuth::Mtls(peer) = auth else {
+                return Err(Status::permission_denied("pool credential requires mTLS"));
+            };
+            let binding = self
+                .state
+                .session_bindings
+                .lock()
+                .ok()
+                .and_then(|g| g.get(worker_id).cloned());
+            let (Some(binding), Some(presented)) = (binding, token) else {
+                return Err(Status::unauthenticated(
+                    "missing or unknown worker session token",
+                ));
+            };
+            if !verify_session_token(&binding, worker_id, peer, presented) {
+                return Err(Status::unauthenticated("invalid worker session token"));
+            }
+        }
+        Ok(cred)
+    }
+
+    fn authorize_worker<T>(
+        &self,
+        request: &Request<T>,
+        worker_id: &str,
+    ) -> Result<WorkerCredential, Status> {
+        let auth = self.peer_auth(request)?;
+        self.authorize_worker_parts(
+            &auth,
+            session_token_from_metadata(request.metadata()),
+            worker_id,
+            false,
+        )
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -1200,10 +1371,12 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<RegisterWorkerRequest>,
     ) -> Result<Response<RegisterWorkerResponse>, Status> {
+        let auth = self.peer_auth(&request)?;
         let req = request.into_inner();
         if req.worker_id.trim().is_empty() {
             return Err(Status::invalid_argument("worker_id must not be empty"));
         }
+        let credential = self.authorize_worker_parts(&auth, None, &req.worker_id, true)?;
         if !self.state.is_token_valid(&req.join_token) {
             return Err(Status::unauthenticated("invalid join token"));
         }
@@ -1273,6 +1446,18 @@ impl ClusterService for CoordinatorService {
         drop(workers);
         drop(bound);
 
+        let worker_session_token = match (credential, &auth) {
+            (WorkerCredential::Pool, PeerAuth::Mtls(peer)) => {
+                let (token, binding) = mint_session_token(&req.worker_id, peer)
+                    .map_err(|_| Status::internal("failed to mint worker session token"))?;
+                if let Ok(mut guard) = self.state.session_bindings.lock() {
+                    guard.insert(req.worker_id.clone(), binding);
+                }
+                token.as_str().to_string()
+            }
+            _ => String::new(),
+        };
+
         Ok(Response::new(RegisterWorkerResponse {
             accepted: true,
             reason: "ok".to_string(),
@@ -1280,7 +1465,7 @@ impl ClusterService for CoordinatorService {
             heartbeat_interval_ms: hb_ms,
             lease_timeout_ms: lease_ms,
             server_time_unix_ms: unix_ms_now(),
-            worker_session_token: String::new(),
+            worker_session_token,
         }))
     }
 
@@ -1288,7 +1473,10 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let req = request.into_inner();
+        self.authorize_worker_parts(&auth, token.as_deref(), &req.worker_id, false)?;
         let mut workers = self.state.workers.write().await;
         let Some(worker) = workers.get_mut(&req.worker_id) else {
             return Err(Status::not_found(format!(
@@ -1320,7 +1508,10 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ControlSubscribeRequest>,
     ) -> Result<Response<Self::ControlStreamStream>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let req = request.into_inner();
+        self.authorize_worker_parts(&auth, token.as_deref(), &req.worker_id, false)?;
         if !self.state.is_token_valid(&req.join_token) {
             return Err(Status::unauthenticated("invalid join token"));
         }
@@ -1376,10 +1567,13 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<Streaming<MetricsDeltaMsg>>,
     ) -> Result<Response<MetricsAck>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let mut stream = request.into_inner();
         let mut last_seq = 0u64;
 
         while let Some(msg) = stream.message().await? {
+            self.authorize_worker_parts(&auth, token.as_deref(), &msg.worker_id, false)?;
             last_seq = msg.bucket_seq;
             let outcome = {
                 let mut merger = self.state.merger.lock().await;
@@ -1432,24 +1626,32 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ScaleRateRequest>,
     ) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
         } else {
             req.run_id.as_str()
         };
-        let delivered = self
-            .state
-            .broadcast_scale_rate(run_id, req.new_rate_per_sec)
-            .await;
+        let (applied, clamped) = self.state.clamp_rate(req.new_rate_per_sec);
+        let delivered = self.state.broadcast_scale_rate(run_id, applied).await;
+        let message = if clamped {
+            format!(
+                "scaled rate to {applied} rps (requested {} clamped to policy max_rps)",
+                req.new_rate_per_sec
+            )
+        } else {
+            format!("scaled rate to {applied} rps")
+        };
         Ok(Response::new(ControlAck {
             ok: true,
-            message: format!("scaled rate to {} rps", req.new_rate_per_sec),
+            message,
             delivered_workers: delivered,
         }))
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
@@ -1469,24 +1671,82 @@ impl ClusterService for CoordinatorService {
         }))
     }
 
-    async fn pause(&self, _request: Request<PauseRequest>) -> Result<Response<ControlAck>, Status> {
-        Err(Status::unimplemented("M8 B3: Pause"))
+    async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        if self.state.stopped.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("run is stopping"));
+        }
+        if !self.state.run_dispatched.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("no active run to pause"));
+        }
+        let delivered = self.state.broadcast_pause(&run_id, &req.reason).await;
+        Ok(Response::new(ControlAck {
+            ok: true,
+            message: "paused".to_string(),
+            delivered_workers: delivered,
+        }))
     }
 
     async fn resume(
         &self,
-        _request: Request<ResumeRequest>,
+        request: Request<ResumeRequest>,
     ) -> Result<Response<ControlAck>, Status> {
-        Err(Status::unimplemented("M8 B3: Resume"))
+        self.authorize_operator(&request)?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        if self.state.stopped.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("run is stopping"));
+        }
+        if !self.state.run_dispatched.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("no active run to resume"));
+        }
+        let delivered = self.state.broadcast_resume(&run_id).await;
+        Ok(Response::new(ControlAck {
+            ok: true,
+            message: "resumed".to_string(),
+            delivered_workers: delivered,
+        }))
     }
 
     type ObserveClusterStream = ReceiverStream<Result<ClusterLiveEvent, Status>>;
 
     async fn observe_cluster(
         &self,
-        _request: Request<ObserveClusterRequest>,
+        request: Request<ObserveClusterRequest>,
     ) -> Result<Response<Self::ObserveClusterStream>, Status> {
-        Err(Status::unimplemented("M8 B3: ObserveCluster"))
+        self.authorize_operator(&request)?;
+        let req = request.into_inner();
+        if !req.run_id.is_empty() && req.run_id != self.state.run_id {
+            return Err(Status::not_found(format!("unknown run '{}'", req.run_id)));
+        }
+        let interval_ms = match req.interval_ms {
+            0 => 500,
+            n => n.clamp(100, 5_000),
+        };
+        let state = Arc::clone(&self.state);
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(u64::from(interval_ms)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let event = state.live_event().await;
+                if tx.send(Ok(event)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, Status>>;
@@ -1495,6 +1755,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<FeederBundleRequest>,
     ) -> Result<Response<Self::StreamFeederBundleStream>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1529,6 +1790,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ProtoBundleRequest>,
     ) -> Result<Response<Self::StreamProtoBundleStream>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1561,6 +1823,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<LeaseUniqueBatchRequest>,
     ) -> Result<Response<LeaseUniqueBatchResponse>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let mut leasers = self.state.unique_leasers.lock().await;
         let Some(leaser) = leasers.get_mut(&req.feeder_name) else {
@@ -1598,6 +1861,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<AckUniqueBatchRequest>,
     ) -> Result<Response<AckUniqueBatchResponse>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let mut leasers = self.state.unique_leasers.lock().await;
         let Some(leaser) = leasers.get_mut(&req.feeder_name) else {
@@ -1685,6 +1949,10 @@ pub struct WorkerRuntimeState {
     pub run_error: std::sync::Mutex<Option<String>>,
     pub active_runner: std::sync::Mutex<Option<Arc<ScenarioRunner>>>,
     pub secret_store: WorkerSecretStore,
+    /// Pooled-credential session token returned by `RegisterWorker` (M8 #135).
+    pub session_token: std::sync::Mutex<Option<String>>,
+    /// `true` while the coordinator has paused the run; applied to a runner that starts late.
+    pub pause_requested: AtomicBool,
 }
 
 impl std::fmt::Debug for WorkerRuntimeState {
@@ -1749,7 +2017,15 @@ impl WorkerRuntimeState {
             run_error: std::sync::Mutex::new(None),
             active_runner: std::sync::Mutex::new(None),
             secret_store: WorkerSecretStore::default(),
+            session_token: std::sync::Mutex::new(None),
+            pause_requested: AtomicBool::new(false),
         }
+    }
+
+    /// Current pooled session token, if any.
+    #[must_use]
+    pub fn session_token(&self) -> Option<String> {
+        self.session_token.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_stopped(&self, reason: impl Into<String>, expired: bool) {
@@ -2085,15 +2361,24 @@ pub async fn run_worker_session_with_options(
         return Err(ClusterError::RegistrationRejected(reg_resp.reason));
     }
 
+    let session_token = (!reg_resp.worker_session_token.is_empty())
+        .then(|| reg_resp.worker_session_token.clone());
+    if let Ok(mut guard) = runtime_state.session_token.lock() {
+        guard.clone_from(&session_token);
+    }
+
     let hb_interval = Duration::from_millis(reg_resp.heartbeat_interval_ms.max(10));
     let lease = DeadManLease::new(hb_interval);
     let run_id = reg_resp.run_id;
 
     let mut control_stream = client
-        .control_stream(ControlSubscribeRequest {
-            worker_id: worker_id.clone(),
-            join_token: token,
-        })
+        .control_stream(with_session_token(
+            Request::new(ControlSubscribeRequest {
+                worker_id: worker_id.clone(),
+                join_token: token,
+            }),
+            session_token.as_deref(),
+        ))
         .await?
         .into_inner();
 
@@ -2107,6 +2392,7 @@ pub async fn run_worker_session_with_options(
     let hb_abort_tx = abort_tx.clone();
     let mut hb_abort_rx = abort_rx.clone();
     let hb_state = Arc::clone(&runtime_state);
+    let hb_session_token = session_token.clone();
     let hb_task = tokio::spawn(async move {
         let mut seq = 1u64;
         let mut ticker = tokio::time::interval(hb_interval);
@@ -2119,13 +2405,16 @@ pub async fn run_worker_session_with_options(
                         .ok()
                         .and_then(|g| g.as_ref().map(|r| (r.active_vus(), r.live_metrics().http_reqs_total)))
                         .unwrap_or((0, 0));
-                    let resp = hb_client.heartbeat(HeartbeatRequest {
-                        worker_id: hb_worker_id.clone(),
-                        run_id: hb_run_id.clone(),
-                        seq,
-                        active_vus,
-                        sent_requests,
-                    }).await;
+                    let resp = hb_client.heartbeat(with_session_token(
+                        Request::new(HeartbeatRequest {
+                            worker_id: hb_worker_id.clone(),
+                            run_id: hb_run_id.clone(),
+                            seq,
+                            active_vus,
+                            sent_requests,
+                        }),
+                        hb_session_token.as_deref(),
+                    )).await;
                     seq = seq.saturating_add(1);
                     match resp {
                         Ok(r) => {
@@ -2202,6 +2491,7 @@ pub async fn run_worker_session_with_options(
                     Ok(Some(cmd)) => {
                         match cmd.payload {
                             Some(control_command::Payload::StartRun(start)) => {
+                                runtime_state.pause_requested.store(false, Ordering::SeqCst);
                                 if !start.target_url.is_empty()
                                     && let Err(err) = policy_ceiling.check_target_url(&start.target_url)
                                 {
@@ -2280,11 +2570,22 @@ pub async fn run_worker_session_with_options(
                                     .secret_store
                                     .apply_secret_set(SecretSet::from_proto(&update));
                             }
-                            // M8 stub: B1/B3 wire pause/resume into the active runner.
-                            Some(
-                                control_command::Payload::PauseRun(_)
-                                | control_command::Payload::ResumeRun(_),
-                            ) => {}
+                            Some(control_command::Payload::PauseRun(_)) => {
+                                runtime_state.pause_requested.store(true, Ordering::SeqCst);
+                                if let Ok(guard) = runtime_state.active_runner.lock()
+                                    && let Some(runner) = guard.as_ref()
+                                {
+                                    runner.pause();
+                                }
+                            }
+                            Some(control_command::Payload::ResumeRun(_)) => {
+                                runtime_state.pause_requested.store(false, Ordering::SeqCst);
+                                if let Ok(guard) = runtime_state.active_runner.lock()
+                                    && let Some(runner) = guard.as_ref()
+                                {
+                                    runner.resume();
+                                }
+                            }
                             Some(control_command::Payload::Ping(_)) | None => {}
                         }
                     }
@@ -2325,6 +2626,16 @@ pub async fn run_worker_session_with_options(
     let _ = hb_task.await;
     let _ = watchdog_task.await;
     result
+}
+
+/// Attach the pooled-worker session token (if any) to an outgoing request.
+fn with_session_token<T>(mut req: Request<T>, token: Option<&str>) -> Request<T> {
+    if let Some(t) = token
+        && let Ok(v) = MetadataValue::try_from(t)
+    {
+        req.metadata_mut().insert(SESSION_TOKEN_METADATA, v);
+    }
+    req
 }
 
 fn trigger_active_runner_stop(runtime_state: &WorkerRuntimeState) {
@@ -2513,7 +2824,14 @@ async fn execute_worker_spec_run(
     #[cfg(feature = "protocols")]
     let preloaded_descriptor_pool = if let Some(bundle) = &start.proto_bundle {
         let bytes = if bundle.streamed {
-            fetch_verified_proto_bundle(&mut client, &worker_id, &start.run_id, bundle).await?
+            fetch_verified_proto_bundle_with_session(
+                &mut client,
+                &worker_id,
+                &start.run_id,
+                bundle,
+                runtime_state.session_token().as_deref(),
+            )
+            .await?
         } else {
             verify_inline_proto_bundle(bundle)?
         };
@@ -2603,6 +2921,9 @@ async fn execute_worker_spec_run(
     if let Ok(mut guard) = runtime_state.active_runner.lock() {
         *guard = Some(Arc::clone(&runner));
     }
+    if runtime_state.pause_requested.load(Ordering::SeqCst) {
+        runner.pause();
+    }
 
     if *abort_rx.borrow() {
         runner.shutdown_signal().trigger_graceful_stop();
@@ -2632,9 +2953,13 @@ async fn execute_worker_spec_run(
     let run_started = Instant::now();
     let (metrics_tx, metrics_rx) = mpsc::channel::<MetricsDeltaMsg>(64);
     let mut stream_client = client.clone();
+    let stream_token = runtime_state.session_token();
     let stream_handle = tokio::spawn(async move {
         stream_client
-            .stream_metrics(ReceiverStream::new(metrics_rx))
+            .stream_metrics(with_session_token(
+                Request::new(ReceiverStream::new(metrics_rx)),
+                stream_token.as_deref(),
+            ))
             .await
     });
 
@@ -2782,12 +3107,26 @@ pub async fn fetch_proto_bundle(
     run_id: &str,
     bundle_id: &str,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_proto_bundle_with_session(client, worker_id, run_id, bundle_id, None).await
+}
+
+/// Like [`fetch_proto_bundle`], presenting a pooled-worker `session_token` (M8 #135).
+pub async fn fetch_proto_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    bundle_id: &str,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     let mut stream = client
-        .stream_proto_bundle(ProtoBundleRequest {
-            worker_id: worker_id.to_string(),
-            run_id: run_id.to_string(),
-            bundle_id: bundle_id.to_string(),
-        })
+        .stream_proto_bundle(with_session_token(
+            Request::new(ProtoBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                bundle_id: bundle_id.to_string(),
+            }),
+            session_token,
+        ))
         .await?
         .into_inner();
 
@@ -2814,6 +3153,17 @@ pub async fn fetch_verified_proto_bundle(
     run_id: &str,
     expected: &crate::pb::ProtoBundle,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_verified_proto_bundle_with_session(client, worker_id, run_id, expected, None).await
+}
+
+/// Like [`fetch_verified_proto_bundle`], presenting a pooled-worker `session_token` (M8 #135).
+pub async fn fetch_verified_proto_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    expected: &crate::pb::ProtoBundle,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     if expected.bundle_sha256.trim().is_empty() {
         return Err(ClusterError::DataSync(DataSyncError::InvalidConfig(
             "ProtoBundle must include a non-empty bundle_sha256".to_string(),
@@ -2826,11 +3176,14 @@ pub async fn fetch_verified_proto_bundle(
     )?;
 
     let mut stream = client
-        .stream_proto_bundle(ProtoBundleRequest {
-            worker_id: worker_id.to_string(),
-            run_id: run_id.to_string(),
-            bundle_id: expected.bundle_id.clone(),
-        })
+        .stream_proto_bundle(with_session_token(
+            Request::new(ProtoBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                bundle_id: expected.bundle_id.clone(),
+            }),
+            session_token,
+        ))
         .await?
         .into_inner();
 
@@ -3274,12 +3627,26 @@ pub async fn fetch_feeder_bundle(
     run_id: &str,
     feeder_name: &str,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_feeder_bundle_with_session(client, worker_id, run_id, feeder_name, None).await
+}
+
+/// Like [`fetch_feeder_bundle`], presenting a pooled-worker `session_token` (M8 #135).
+pub async fn fetch_feeder_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    feeder_name: &str,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     let mut stream = client
-        .stream_feeder_bundle(FeederBundleRequest {
-            worker_id: worker_id.to_string(),
-            run_id: run_id.to_string(),
-            feeder_name: feeder_name.to_string(),
-        })
+        .stream_feeder_bundle(with_session_token(
+            Request::new(FeederBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                feeder_name: feeder_name.to_string(),
+            }),
+            session_token,
+        ))
         .await?
         .into_inner();
 

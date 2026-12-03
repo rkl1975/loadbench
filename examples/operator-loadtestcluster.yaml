@@ -1,0 +1,31 @@
+# LoadTestCluster custom resource (loadbench.dev/v1alpha1): a warm pool of long-lived workers
+# (Deployment `<name>-pool`) that LoadTests attach to via spec.clusterRef, avoiding per-run
+# worker pod start-up. Pool workers authenticate with the shared pool client certificate
+# (CN=loadbench-worker-pool, OU=loadbench-worker) plus a per-session token, and reset all
+# per-run state (runner, secrets, cookies, cost ledger) between runs. One LoadTest owns the
+# pool at a time (phase Busy); others stay Pending until it is released.
+apiVersion: loadbench.dev/v1alpha1
+kind: LoadTestCluster
+metadata:
+  name: shared-pool
+spec:
+  poolSize: 4                    # 1..=1000 warm workers
+  maxRunsPerWorker: 50           # optional; worker exits (LOADBENCH_MAX_RUNS) and is replaced after N runs
+  # image: ghcr.io/example/loadbench:0.8.0
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+---
+apiVersion: loadbench.dev/v1alpha1
+kind: LoadTest
+metadata:
+  name: checkout-on-pool
+spec:
+  specConfigMapRef:
+    name: checkout-spec
+  workers: 4                     # keep this within poolSize
+  clusterRef: shared-pool

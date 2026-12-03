@@ -173,6 +173,22 @@ loadbench replay --spec examples/replay.yaml
 
 See the [CLI reference](./cli-reference.md#loadbench-compare) for every flag and exit code.
 
+### Live Control: TUI, Cluster Dashboard & Kubernetes Operator (`v0.8.0`)
+
+```bash
+# Interactive TUI: + / - change the rate by 10%, p pauses, x stops, q quits
+loadbench run loadbench.yaml --tui
+
+# Cluster with an operator client cert for live control (regenerate any v0.7 certs: they are rejected)
+loadbench certs --out-dir ./certs --workers worker-1,worker-2 --operators alice
+loadbench ui --attach https://127.0.0.1:50051 --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key
+
+# Kubernetes: declarative runs via the operator
+kubectl apply -f deploy/operator/crds.json && kubectl apply -f examples/operator-loadtest.yaml
+```
+
+See [Integrations](./integrations.md#3-live-terminal-ui---tui) and [Distributed Cluster](./distributed-cluster.md#6-kubernetes-operator-loadbench-operator).
+
 ### LLM & Agentic Benchmarks (`--features llm`)
 
 ```bash

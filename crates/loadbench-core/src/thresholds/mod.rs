@@ -6,9 +6,10 @@ pub mod eval;
 use std::fmt;
 
 pub use eval::{
-    AbortOnDecision, AbortOnEvaluator, MetricSeries, MetricsSnapshot, ThresholdEvalError,
-    ThresholdExpr, ThresholdMetric, ThresholdOp, ThresholdParseError, ThresholdReport,
-    ThresholdResult, ThresholdValue, evaluate_thresholds,
+    AbortOnDecision, AbortOnEvaluator, LlmThresholdEval, MetricSeries, MetricsSnapshot,
+    ThresholdEvalError, ThresholdExpr, ThresholdMetric, ThresholdOp, ThresholdParseError,
+    ThresholdReport, ThresholdResult, ThresholdValue, evaluate_llm_threshold, evaluate_thresholds,
+    llm_metric_value,
 };
 
 /// Deterministic process exit codes for `loadbench` (§3.5).

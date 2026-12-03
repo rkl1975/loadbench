@@ -417,6 +417,10 @@ pub struct RunSummary {
     pub feeder_exhausted_error: bool,
     pub teardown: TeardownSummary,
     pub errors: Vec<ErrorRecord>,
+    /// LLM streaming telemetry (#113); `None` when the run made no LLM calls or the build lacks
+    /// the `llm` feature.
+    #[serde(default)]
+    pub llm: Option<crate::metrics::LlmTelemetrySummary>,
 }
 
 /// Genuine histogram-derived latency statistics in milliseconds.
@@ -1514,6 +1518,19 @@ impl ScenarioRunner {
         self.runtime
             .limiter
             .store(Arc::new(MaxRpsLimiter::new(max_rps)));
+    }
+
+    /// LLM telemetry summary (TTFT/ITL/TPOT, tokens/sec, `finish_reason`s, tool-call validity),
+    /// or `None` when no LLM call was made (always `None` without the `llm` feature).
+    #[must_use]
+    pub fn llm_summary(&self) -> Option<crate::metrics::LlmTelemetrySummary> {
+        #[cfg(feature = "llm")]
+        {
+            let s = self.runtime.llm_stats.summary();
+            (s.calls > 0).then_some(s)
+        }
+        #[cfg(not(feature = "llm"))]
+        None
     }
 
     /// Totals over every LLM call made so far (requires the `llm` feature).
@@ -3358,7 +3375,7 @@ impl ScenarioRunner {
                         let sse_res = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0) => {
+                            res = run_sse_or_llm(&self.runtime, &st.compiled, &sse_cfg, 0, None) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -3824,6 +3841,7 @@ impl ScenarioRunner {
             teardown: teardown_report.into(),
             errors: self.runtime.error_ring.snapshot(),
             dispatch_lag_p99_ms: dispatch_lag_p99_ms(&self.runtime.dispatch_lag_hist),
+            llm: self.llm_summary(),
         })
     }
 }
@@ -6272,7 +6290,7 @@ async fn execute_iteration(
                         let r = tokio::select! {
                             biased;
                             _ = wait_for_stop(&mut sig_rx) => Err(SseAttemptError::Interrupted),
-                            res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64) => {
+                            res = run_sse_or_llm(&rt, &step.compiled, &sse_cfg, vu_id as u64, Some(stamp)) => {
                                 res.map_err(SseAttemptError::Protocol)
                             }
                         };
@@ -6733,26 +6751,65 @@ enum WsAttemptError {
 
 /// Run one SSE step. Steps carrying an LLM profile go through the single LLM choke point
 /// ([`crate::engine::llm_exec::run_llm_call`]) and have their outcome folded into the run totals.
+///
+/// `stamp` is the dispatch-time phase stamp (`None` for smoke runs). LLM latency distributions
+/// are only recorded when the phase records metrics; with a stamp, the per-step
+/// `<step>:llm_ttft`, `<step>:llm_itl` and `<step>:llm_tpot` series are also recorded into the
+/// run's [`HistogramAggregator`].
 #[cfg(feature = "protocols")]
 async fn run_sse_or_llm(
     rt: &RunnerRuntime,
     step: &CompiledStep,
     cfg: &SseConfig,
     vu_id: u64,
+    stamp: Option<PhaseStamp>,
 ) -> Result<crate::protocols::SseStreamSummary, ProtocolError> {
     #[cfg(feature = "llm")]
     if let Some(spec) = step.llm_spec() {
-        let call = crate::engine::llm_exec::run_llm_call(
-            rt.connector_for(step),
-            cfg,
-            vu_id,
-            spec,
-            &rt.llm_stats,
-        )
-        .await;
+        let record_distributions = stamp.is_none_or(|s| s.record_metrics);
+        let sink = crate::engine::llm_exec::PhasedLlmSink {
+            stats: &rt.llm_stats,
+            record_distributions,
+        };
+        let call =
+            crate::engine::llm_exec::run_llm_call(rt.connector_for(step), cfg, vu_id, spec, &sink)
+                .await;
+        if let Some(stamp) = stamp.filter(|s| s.record_metrics) {
+            record_llm_step_series(rt, stamp, cfg, &call.outcome);
+        }
         return call.stream;
     }
+    #[cfg(not(feature = "llm"))]
+    let _ = stamp;
     run_sse_stream(rt.connector_for(step), cfg, vu_id).await
+}
+
+/// Record one LLM call's TTFT/ITL/TPOT into the per-step aggregator series (2xx only).
+#[cfg(feature = "llm")]
+fn record_llm_step_series(
+    rt: &RunnerRuntime,
+    stamp: PhaseStamp,
+    cfg: &SseConfig,
+    outcome: &crate::protocols::llm::LlmCallOutcome,
+) {
+    let Some(status) = outcome.status.filter(|s| (200..300).contains(s)) else {
+        return;
+    };
+    let timings = outcome.timings();
+    let key = |suffix: &str| MetricKey {
+        scenario: cfg.scenario.clone(),
+        step: format!("{}:{suffix}", cfg.step),
+        status_class: StatusClass::from_status(Some(status)),
+        phase_id: None,
+    };
+    let [ttft_s, itl_s, tpot_s] = crate::metrics::LLM_STEP_SERIES;
+    if let Some(ttft) = timings.ttft {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key(ttft_s), ttft);
+    }
+    record_agg_samples(&rt.histogram_aggregator, stamp, &key(itl_s), &timings.itl);
+    if let Some(tpot) = timings.tpot {
+        record_agg_sample(&rt.histogram_aggregator, stamp, key(tpot_s), tpot);
+    }
 }
 
 #[cfg(feature = "protocols")]
@@ -7768,7 +7825,7 @@ fn record_step_error_with_count(
     );
 }
 
-fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
+pub(crate) fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
     if hist.is_empty() {
         return LatencyStatsMs::default();
     }
@@ -9148,6 +9205,22 @@ fn evaluate_parsed_run_threshold(
             actual: None,
             message: None,
         },
+        ThresholdMetric::LlmTtft
+        | ThresholdMetric::LlmItl
+        | ThresholdMetric::LlmTpot
+        | ThresholdMetric::LlmTokensPerSec
+        | ThresholdMetric::LlmToolCallValidRate
+        | ThresholdMetric::LlmRateLimited => {
+            match crate::thresholds::evaluate_llm_threshold(expr, summary.llm.as_ref()) {
+                Ok(r) => RunThresholdOutcome {
+                    expression: expr.raw.clone(),
+                    passed: r.passed,
+                    actual: Some(r.display),
+                    message: None,
+                },
+                Err(msg) => fail(msg, None),
+            }
+        }
     }
 }
 

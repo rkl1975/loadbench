@@ -52,3 +52,8 @@ scenarios:
 
 thresholds:
   - "http_req_failed < 0.01"
+  # LLM telemetry gates (see docs/yaml-reference.md §6c / §7).
+  - "llm_ttft{quantile:p95} < 2s"
+  - "llm_tpot{quantile:p50} < 100ms"
+  - "llm_tokens_per_sec{type:output} > 5"
+  - "llm_rate_limited == 0"

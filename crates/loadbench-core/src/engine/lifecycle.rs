@@ -508,19 +508,36 @@ impl CompiledStep {
                     .into());
                 };
                 #[cfg(feature = "llm")]
-                let llm =
-                    match sse.profile.or((protocol == SpecKind::Llm)
+                let llm = match sse
+                    .profile
+                    .or((protocol == SpecKind::Llm)
                         .then_some(crate::config::LlmProfile::OpenaiChat))
-                    {
-                        Some(profile) => Some(
+                {
+                    Some(profile) => {
+                        let spec =
                             crate::protocols::llm::LlmStreamSpec::new(profile, sse.custom.as_ref())
                                 .map_err(|e| ConfigError::SemanticValidation {
                                     instance_path: format!("{instance_path}/sse"),
                                     message: e.to_string(),
-                                })?,
-                        ),
-                        None => None,
-                    };
+                                })?;
+                        // Tool declarations in the static request body drive
+                        // `llm_tool_call_valid_rate` (#113, D10).
+                        let body_json = sse.json.clone().or_else(|| {
+                            sse.body
+                                .as_deref()
+                                .and_then(|b| serde_json::from_str(b).ok())
+                        });
+                        Some(
+                            match body_json.as_ref().and_then(
+                                crate::protocols::llm_tools::ToolSchemaSet::from_request_tools,
+                            ) {
+                                Some(tools) => spec.with_tools(tools),
+                                None => spec,
+                            },
+                        )
+                    }
+                    None => None,
+                };
                 let is_graphql = sse.preset == Some(SsePreset::GraphQlSse);
                 let default_method =
                     if is_graphql || protocol == SpecKind::Llm || sse.profile.is_some() {

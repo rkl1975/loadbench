@@ -80,6 +80,13 @@ const OPENAI_FRAMES: &[&str] = &[
     "[DONE]",
 ];
 
+const TOOL_FRAMES: &[&str] = &[
+    r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}"#,
+    r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Oslo\"}"}}]}}]}"#,
+    r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"get_weather","arguments":"{\"town\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+    "[DONE]",
+];
+
 const ANTHROPIC_FRAMES: &[(&str, &str)] = &[
     (
         "message_start",
@@ -132,6 +139,14 @@ async fn spawn_llm_server() -> SocketAddr {
                                         tokio::time::sleep(Duration::from_millis(3)).await;
                                     }
                                 }
+                                "/tools" => {
+                                    for f in TOOL_FRAMES {
+                                        let _ = tx
+                                            .send(send(format!("data: {f}\n\n").into_bytes()))
+                                            .await;
+                                        tokio::time::sleep(Duration::from_millis(3)).await;
+                                    }
+                                }
                                 "/truncated" => {
                                     // Headers + one token, then the server drops the stream.
                                     let _ = tx
@@ -170,7 +185,7 @@ async fn spawn_llm_server() -> SocketAddr {
     addr
 }
 
-async fn run_yaml(yaml: &str) -> LlmRunTotals {
+async fn build_runner(yaml: &str) -> ScenarioRunner {
     let spec = validate_str_with_env(yaml, &ProcessEnv, EnvOptions::default())
         .unwrap()
         .spec
@@ -195,9 +210,20 @@ async fn run_yaml(yaml: &str) -> LlmRunTotals {
         ..Default::default()
     };
     let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
-    let runner = ScenarioRunner::new(spec, eff, Some(ssrf), Redactor::new(), transport, dns, 16)
+    ScenarioRunner::new(spec, eff, Some(ssrf), Redactor::new(), transport, dns, 16)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn smoke_runner(yaml: &str) -> ScenarioRunner {
+    let runner = build_runner(yaml).await;
+    let smoke = runner.run_smoke().await.unwrap();
+    assert!(smoke.steps.iter().all(|s| s.status.is_some()), "{smoke:?}");
+    runner
+}
+
+async fn run_yaml(yaml: &str) -> LlmRunTotals {
+    let runner = build_runner(yaml).await;
     let smoke = runner.run_smoke().await.unwrap();
     assert!(smoke.steps.iter().all(|s| s.status.is_some()), "{smoke:?}");
     runner.llm_totals()
@@ -306,4 +332,153 @@ async fn stream_without_usage_falls_back_to_char_estimate() {
     assert_eq!(t.completion_tokens, 0);
     assert_eq!(t.emitted_chars, 3);
     assert_eq!(t.output_tokens, 1, "ceil(3 / 4) fallback");
+}
+
+#[tokio::test]
+async fn telemetry_records_ttft_itl_tpot_tokens_and_finish_reasons() {
+    let addr = spawn_llm_server().await;
+    let yaml = spec_yaml(
+        "llm",
+        addr,
+        r#"      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          json:
+            model: "test-model"
+            stream: true"#,
+    );
+    let runner = smoke_runner(&yaml).await;
+    let s = runner.llm_summary().expect("llm telemetry");
+    assert_eq!(s.calls, 1);
+    // Three content deltas, ~3 ms apart on loopback: TTFT + two ITL gaps.
+    assert_eq!(s.ttft.samples, 1);
+    assert_eq!(s.itl.samples, 2);
+    assert!(s.itl.p50_ms >= 1.0, "itl {:?}", s.itl);
+    // completion_tokens = 3 > 1, the stream completed cleanly: one TPOT sample.
+    assert_eq!(s.tpot.samples, 1);
+    assert_eq!(s.e2e.samples, 1);
+    assert!(s.e2e.max_ms >= s.ttft.min_ms);
+    assert_eq!(
+        (s.input_tokens, s.output_tokens, s.cached_tokens),
+        (11, 3, 4)
+    );
+    assert!(s.window_secs > 0.0);
+    assert!(s.output_tokens_per_sec > 0.0 && s.input_tokens_per_sec > s.output_tokens_per_sec);
+    assert_eq!(s.finish_reasons.get("stop"), Some(&1));
+    assert_eq!(s.tool_call_valid_rate(), None);
+}
+
+#[tokio::test]
+async fn tool_call_arguments_are_validated_against_request_tool_schemas() {
+    let addr = spawn_llm_server().await;
+    let yaml = spec_yaml(
+        "llm",
+        addr,
+        r#"      - name: "tools"
+        sse:
+          path: "/tools"
+          json:
+            model: "test-model"
+            stream: true
+            tools:
+              - type: "function"
+                function:
+                  name: "get_weather"
+                  parameters:
+                    type: "object"
+                    required: ["city"]
+                    properties:
+                      city: { type: "string" }"#,
+    );
+    let runner = smoke_runner(&yaml).await;
+    let s = runner.llm_summary().expect("llm telemetry");
+    assert_eq!((s.tool_calls_total, s.tool_calls_valid), (2, 1));
+    assert_eq!(s.tool_call_valid_rate(), Some(0.5));
+    assert_eq!(s.finish_reasons.get("tool_calls"), Some(&1));
+    // Tool-call-only stream: no content/reasoning delta, so no TTFT and no TPOT.
+    assert_eq!(s.ttft.samples, 0);
+    assert_eq!(s.tpot.samples, 0);
+    assert_eq!(s.itl.samples, 2);
+}
+
+#[tokio::test]
+async fn rate_limited_calls_are_counted_without_latency_samples() {
+    let addr = spawn_llm_server().await;
+    let yaml = spec_yaml(
+        "llm",
+        addr,
+        r#"      - name: "ask"
+        sse:
+          path: "/rate-limited"
+          json:
+            model: "test-model""#,
+    );
+    let runner = smoke_runner(&yaml).await;
+    let s = runner.llm_summary().expect("llm telemetry");
+    assert_eq!((s.calls, s.rate_limited), (1, 1));
+    assert_eq!(
+        s.ttft.samples + s.itl.samples + s.tpot.samples + s.e2e.samples,
+        0
+    );
+}
+
+#[tokio::test]
+async fn full_run_populates_summary_step_series_and_llm_thresholds() {
+    let addr = spawn_llm_server().await;
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "llm"
+target: "http://{addr}"
+thresholds:
+  - "llm_ttft{{quantile:p95}} < 5s"
+  - "llm_itl{{quantile:p99}} < 5s"
+  - "llm_tpot < 5s"
+  - "llm_tokens_per_sec > 0"
+  - "llm_rate_limited == 0"
+  - "llm_ttft < 1us"
+  - "llm_tool_call_valid_rate > 0.9"
+phases:
+  - name: "steady"
+    executor: "constant-vus"
+    vus: 1
+    duration: "150ms"
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          json:
+            model: "test-model"
+            stream: true
+"#
+    );
+    let runner = build_runner(&yaml).await;
+    let detailed = runner.run_with_details(false).await.unwrap();
+    let llm = detailed.summary.llm.as_ref().expect("summary.llm");
+    assert!(llm.calls >= 1);
+    assert!(llm.ttft.samples >= 1 && llm.tpot.samples >= 1);
+    assert_eq!(llm.finish_reasons.get("stop"), Some(&llm.calls));
+    let outcomes: Vec<(String, bool)> = detailed
+        .threshold_outcomes
+        .iter()
+        .map(|o| (o.expression.clone(), o.passed))
+        .collect();
+    assert_eq!(
+        outcomes.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        vec![true, true, true, true, true, false, false],
+        "{outcomes:?}"
+    );
+    assert!(!detailed.thresholds_passed);
+    // Per-step series in the HistogramAggregator.
+    let agg = runner.histogram_aggregator().lock().unwrap();
+    for suffix in ["llm_ttft", "llm_itl", "llm_tpot"] {
+        let step = format!("ask:{suffix}");
+        assert!(
+            agg.iter_by_key()
+                .any(|(k, h)| k.step == step && !h.is_empty()),
+            "missing aggregator series {step}"
+        );
+    }
 }

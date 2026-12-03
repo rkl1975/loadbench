@@ -209,10 +209,32 @@ fn value_feature_check_flags_llm_kind_and_profile_without_the_feature() {
 }
 
 #[test]
-fn llm_cardinality_matches_sse_series() {
-    use crate::metrics::protocol_series_multiplier;
+fn llm_cardinality_adds_telemetry_series_to_sse_series() {
+    use crate::metrics::{
+        LLM_STEP_SERIES, STATUS_CLASS_COUNT, protocol_series_multiplier,
+        validate_spec_json_cardinality,
+    };
+    // `kind: llm` steps record the SSE series plus `<step>:llm_{ttft,itl,tpot}` (#113).
     assert_eq!(
         protocol_series_multiplier(SpecKind::Llm),
-        protocol_series_multiplier(SpecKind::Sse)
+        protocol_series_multiplier(SpecKind::Sse) + LLM_STEP_SERIES.len()
     );
+    assert_eq!(protocol_series_multiplier(SpecKind::Llm), 6);
+    // Under `kind: mixed` only the `sse.profile` step carries the LLM series:
+    // profiled sse 6 + plain sse 3 + http 1 = 10 series steps.
+    let spec = serde_json::json!({
+        "kind": "mixed",
+        "phases": [{ "name": "p" }],
+        "scenarios": [{ "name": "s", "steps": [
+            { "sse": { "path": "/v1/chat", "profile": "openai_chat" } },
+            { "sse": { "path": "/events" } },
+            { "get": "/healthz" },
+        ]}],
+    });
+    let expected = 10 * STATUS_CLASS_COUNT;
+    assert_eq!(
+        validate_spec_json_cardinality(&spec, false, expected),
+        Ok(expected)
+    );
+    assert!(validate_spec_json_cardinality(&spec, false, expected - 1).is_err());
 }

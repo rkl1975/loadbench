@@ -139,7 +139,7 @@ Usage: loadbench compare [OPTIONS]
 | `--current <PATH>` | none | Current `RunReport` JSON (repeatable) |
 | `--current-tag <TAG>` | none | Take the current sample from the most recent runs with this tag (requires `--runs-dir`; never overlaps the baseline window) |
 | `--current-last-n <N>` | `1` | Number of most recent `--current-tag` runs |
-| `--metric <NAME>` | `http_req_duration` | Metric to compare (repeatable): `http_req_duration`, `error_rate`, `iteration_co_duration` (populated on open-loop `run --repeat` runs), or any named latency metric present in `repeat_runs[].metrics` / `summary.metrics` |
+| `--metric <NAME>` | `http_req_duration` | Metric to compare (repeatable): `http_req_duration`, `error_rate`, `iteration_co_duration` (populated on open-loop `run --repeat` runs), or any named latency metric present in `repeat_runs[].metrics` / `summary.metrics` (for LLM runs: `llm_ttft`, `llm_itl`, `llm_tpot`, `llm_e2e`, `llm_tokens_per_sec`, `llm_tool_call_valid_rate`, ...; see [YAML Reference §6c](./yaml-reference.md#llm-telemetry)) |
 | `--quantile <Q>` | `p95` | Quantile to compare (repeatable): `min`, `mean`, `p50`, `p90`, `p95`, `p99`, `max` (or `value` when every `--metric` is `error_rate`) |
 | `--test <TEST>` | `mann-whitney` | `mann-whitney` (rank-based, robust to skew) or `welch` (unequal-variance t-test) |
 | `--alpha <ALPHA>` | `0.05` | Family-wise significance level, Holm-Bonferroni adjusted across every metric × quantile |

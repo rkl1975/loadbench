@@ -323,6 +323,10 @@ pub trait SseObserver {
     fn on_headers(&mut self, _status: StatusCode, _headers: &HeaderMap, _request_start: Instant) {}
     /// One complete SSE event was framed (GraphQL `complete` sentinels are not delivered).
     fn on_event(&mut self, _event: &SseEvent) {}
+    /// The response stream ended cleanly (end of body, `max_events` reached, or a GraphQL
+    /// `complete`). `at` is taken immediately after the final `poll_frame()`. Not called when the
+    /// stream fails or times out.
+    fn on_stream_end(&mut self, _at: Instant) {}
 }
 
 struct NoopObserver;
@@ -565,6 +569,7 @@ pub async fn run_sse_stream_observed(
             });
         }
     }
+    observer.on_stream_end(Instant::now());
     let completed_cleanly = true;
     let raw_error_body =
         (!status.is_success() && !error_body_buf.is_empty()).then(|| error_body_buf.freeze());

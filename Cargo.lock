@@ -2214,7 +2214,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "loadbench-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "loadbench-cluster"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "futures-util",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "loadbench-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "loadbench-mcp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "loadbench-operator"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "loadbench-report"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "loadbench-core",
  "rand 0.9.5",

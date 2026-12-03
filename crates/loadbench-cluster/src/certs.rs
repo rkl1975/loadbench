@@ -14,7 +14,9 @@ use crate::ClusterError;
 use crate::authz::{OU_COORDINATOR, OU_OPERATOR, OU_WORKER, WORKER_POOL_CN};
 
 /// Generated Certificate Authority bundle (PEM certificate, PEM private key, SHA-256 fingerprint).
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written and never prints PEM material (`ZeroizeOnDrop` lands in M9).
+#[derive(Clone)]
 pub struct CaBundle {
     pub cert_pem: String,
     pub key_pem: String,
@@ -22,14 +24,19 @@ pub struct CaBundle {
 }
 
 /// Generated leaf certificate and private key in PEM format.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written and never prints PEM material.
+#[derive(Clone)]
 pub struct CertKeyPair {
     pub cert_pem: String,
     pub key_pem: String,
 }
 
 /// Paths written by [`write_cluster_certs`].
-#[derive(Debug, Clone)]
+///
+/// Holds only paths and the public CA fingerprint; `Debug` is hand-written so that adding
+/// secret-bearing fields later cannot leak them by accident.
+#[derive(Clone)]
 pub struct WrittenClusterCerts {
     pub out_dir: PathBuf,
     pub ca_cert: PathBuf,
@@ -41,6 +48,45 @@ pub struct WrittenClusterCerts {
     /// Operator client certs (`OU=loadbench-operator`) written by
     /// [`write_cluster_certs_with_operators`].
     pub operator_certs: Vec<(String, PathBuf, PathBuf)>,
+}
+
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for CaBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaBundle")
+            .field("cert_pem", &REDACTED)
+            .field("key_pem", &REDACTED)
+            .field("fingerprint_sha256", &self.fingerprint_sha256)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CertKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertKeyPair")
+            .field("cert_pem", &REDACTED)
+            .field("key_pem", &REDACTED)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for WrittenClusterCerts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn names(v: &[(String, PathBuf, PathBuf)]) -> Vec<&str> {
+            v.iter().map(|(n, _, _)| n.as_str()).collect()
+        }
+        f.debug_struct("WrittenClusterCerts")
+            .field("out_dir", &self.out_dir)
+            .field("ca_cert", &self.ca_cert)
+            .field("ca_key", &self.ca_key)
+            .field("ca_fingerprint_sha256", &self.ca_fingerprint_sha256)
+            .field("coordinator_cert", &self.coordinator_cert)
+            .field("coordinator_key", &self.coordinator_key)
+            .field("worker_certs", &names(&self.worker_certs))
+            .field("operator_certs", &names(&self.operator_certs))
+            .finish()
+    }
 }
 
 /// In-memory cluster PKI for the Kubernetes operator (the CA private key is never returned).
@@ -56,10 +102,10 @@ impl std::fmt::Debug for ClusterPki {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClusterPki")
             .field("ca_fingerprint_sha256", &self.ca.fingerprint_sha256)
-            .field("ca", &"<redacted>")
-            .field("coordinator", &"<redacted>")
-            .field("worker_pool", &"<redacted>")
-            .field("operator", &"<redacted>")
+            .field("ca", &REDACTED)
+            .field("coordinator", &REDACTED)
+            .field("worker_pool", &REDACTED)
+            .field("operator", &REDACTED)
             .finish()
     }
 }
@@ -298,6 +344,10 @@ pub fn write_cluster_certs_with_operators(
     worker_names: &[String],
     operator_names: &[String],
 ) -> Result<WrittenClusterCerts, ClusterError> {
+    let worker_names = sanitize_cert_names(worker_names);
+    let operator_names = sanitize_cert_names(operator_names);
+    validate_cert_names(&worker_names, &operator_names)?;
+
     fs::create_dir_all(out_dir)?;
 
     let (ca_bundle, ca_cert, ca_key) = generate_ca("loadbench-cluster-ca")?;
@@ -316,7 +366,8 @@ pub fn write_cluster_certs_with_operators(
         &dns_sans,
         &ip_sans,
         true,
-        true,
+        // Coordinator is a server only (ADR-0014 Driver 1): no ClientAuth EKU.
+        false,
     )?;
     let coord_cert_path = out_dir.join("coordinator.crt");
     let coord_key_path = out_dir.join("coordinator.key");
@@ -324,11 +375,8 @@ pub fn write_cluster_certs_with_operators(
     write_pem_file(&coord_key_path, &coord_pair.key_pem, true)?;
 
     let mut worker_certs = Vec::with_capacity(worker_names.len());
-    for worker in worker_names {
-        let name = worker.trim();
-        if name.is_empty() {
-            continue;
-        }
+    for name in &worker_names {
+        let name = name.as_str();
         let pair = generate_leaf_cert_with_ou(
             &ca_cert,
             &ca_key,
@@ -347,11 +395,8 @@ pub fn write_cluster_certs_with_operators(
     }
 
     let mut operator_certs = Vec::with_capacity(operator_names.len());
-    for operator in operator_names {
-        let name = operator.trim();
-        if name.is_empty() {
-            continue;
-        }
+    for name in &operator_names {
+        let name = name.as_str();
         let pair = generate_leaf_cert_with_ou(
             &ca_cert,
             &ca_key,
@@ -379,6 +424,44 @@ pub fn write_cluster_certs_with_operators(
         worker_certs,
         operator_certs,
     })
+}
+
+/// Trim names and drop empty entries.
+fn sanitize_cert_names(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// Names become `<name>.crt` / `<name>.key` in `out_dir` and the leaf `CN`, so reject path
+/// traversal, collisions with the CA / coordinator files, and duplicates (which would silently
+/// overwrite another identity's key).
+fn validate_cert_names(workers: &[String], operators: &[String]) -> Result<(), ClusterError> {
+    let mut seen = std::collections::HashSet::new();
+    for name in workers.iter().chain(operators) {
+        let bad_char = name
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')));
+        if bad_char || name.starts_with('.') {
+            return Err(ClusterError::CertGen(format!(
+                "invalid certificate name '{name}': use ASCII letters, digits, '-', '_' or '.' \
+                 (not starting with '.')"
+            )));
+        }
+        if name == "ca" || name == "coordinator" {
+            return Err(ClusterError::CertGen(format!(
+                "certificate name '{name}' is reserved"
+            )));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(ClusterError::CertGen(format!(
+                "duplicate certificate name '{name}' across --workers / --operators"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn write_pem_file(path: &Path, content: &str, is_private_key: bool) -> Result<(), ClusterError> {

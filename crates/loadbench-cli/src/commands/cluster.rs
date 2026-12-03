@@ -460,18 +460,33 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         ));
     }
 
+    // M8 #135: live `ScaleRate` is clamped to the operator policy even without a spec.
+    let standalone_policy = match &args.policy {
+        Some(path) => match OperatorPolicy::from_file(path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        },
+        None => OperatorPolicy::default(),
+    };
+
     rt.block_on(async move {
         let run_id = args
             .run_id
             .clone()
             .unwrap_or_else(loadbench_cluster::new_id);
-        let state = Arc::new(CoordinatorState::with_options(
-            run_id,
-            hb_interval,
-            token_secret,
-            on_worker_drop,
-            None,
-        ));
+        let state = Arc::new(
+            CoordinatorState::with_options(
+                run_id,
+                hb_interval,
+                token_secret,
+                on_worker_drop,
+                None,
+            )
+            .with_operator_policy(standalone_policy),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let (bound_addr, handle) =
@@ -716,13 +731,18 @@ async fn execute_coordinator_with_spec(
         None => None,
     };
 
-    let state = Arc::new(CoordinatorState::with_options(
+    let mut coordinator_state = CoordinatorState::with_options(
         run_id.clone(),
         hb_interval,
         token_secret,
         on_worker_drop,
         abort_on_eval,
-    ));
+    )
+    .with_operator_policy(op_policy.clone());
+    if let Some(cfg) = &spec.safety.abort_on {
+        coordinator_state = coordinator_state.with_abort_on_limit(cfg.error_rate);
+    }
+    let state = Arc::new(coordinator_state);
     if !worker_env_secrets.is_empty() {
         state.set_env_taint_secrets(worker_env_secrets).await;
     }

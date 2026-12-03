@@ -109,10 +109,11 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
     loadbench_core::transport::install_rustls_ring_provider();
 
     let dir = temp_certs_dir("mtls_control");
-    let written = write_cluster_certs(
+    let written = loadbench_cluster::certs::write_cluster_certs_with_operators(
         &dir,
         &["localhost".to_string(), "127.0.0.1".to_string()],
         &["worker-1".to_string()],
+        &["operator-1".to_string()],
     )
     .expect("write_cluster_certs");
 
@@ -121,6 +122,8 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
     let coord_key = std::fs::read(&written.coordinator_key).unwrap();
     let worker_cert = std::fs::read(&written.worker_certs[0].1).unwrap();
     let worker_key = std::fs::read(&written.worker_certs[0].2).unwrap();
+    let operator_cert = std::fs::read(&written.operator_certs[0].1).unwrap();
+    let operator_key = std::fs::read(&written.operator_certs[0].2).unwrap();
 
     let state = Arc::new(CoordinatorState::new(
         "run-test-1",
@@ -253,7 +256,13 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
     );
 
     // Exercise separate ScaleRate and Stop control RPCs over mTLS.
-    let (mut ctrl_client, _) = connect_coordinator_client(&good_worker_sec)
+    // Control RPCs require an operator certificate (OU=loadbench-operator, M8 #135).
+    let operator_sec = EndpointSecurityConfig {
+        client_cert_pem: Some(operator_cert),
+        client_key_pem: Some(operator_key),
+        ..good_worker_sec.clone()
+    };
+    let (mut ctrl_client, _) = connect_coordinator_client(&operator_sec)
         .await
         .expect("connect control client");
     let scale_ack = ctrl_client

@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
 use hdrhistogram::serialization::{
@@ -13,7 +14,14 @@ use loadbench_core::metrics::histogram::{HistogramAggregator, HistogramError, ne
 use loadbench_core::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use thiserror::Error;
 
-use crate::pb::{MetricsDeltaMsg, SeriesMetricsDelta};
+use crate::pb::{MetricsDeltaMsg, SeriesMetricsDelta, StepLatency};
+
+/// Sliding window over which [`ClusterMetricsMerger::recent_rps`] measures throughput.
+pub const LIVE_RPS_WINDOW: Duration = Duration::from_secs(5);
+
+fn us_to_ms(us: u64) -> f64 {
+    us as f64 / 1000.0
+}
 
 /// Default capacity of the worker-side unacked `MetricsDeltaMsg` ring buffer.
 pub const DEFAULT_UNACKED_BUFFER_CAPACITY: usize = 256;
@@ -89,6 +97,8 @@ pub struct ClusterMetricsMerger {
     duplicate_bucket_count: u64,
     worker_gauges: HashMap<String, (u64, u64)>,
     finished_workers: HashSet<String>,
+    max_elapsed_ms: u64,
+    rate_samples: VecDeque<(Instant, u64)>,
 }
 
 impl ClusterMetricsMerger {
@@ -110,6 +120,8 @@ impl ClusterMetricsMerger {
             duplicate_bucket_count: 0,
             worker_gauges: HashMap::new(),
             finished_workers: HashSet::new(),
+            max_elapsed_ms: 0,
+            rate_samples: VecDeque::new(),
         })
     }
 
@@ -200,6 +212,12 @@ impl ClusterMetricsMerger {
         );
 
         self.seen_buckets.insert(key);
+        let now = Instant::now();
+        if self.rate_samples.is_empty() {
+            // Baseline so the first bucket contributes to the live rate.
+            self.rate_samples.push_back((now, self.total_http_reqs));
+        }
+        self.max_elapsed_ms = self.max_elapsed_ms.max(msg.elapsed_ms);
         self.total_http_reqs = self.total_http_reqs.saturating_add(msg.http_reqs);
         self.total_http_req_failed = self
             .total_http_req_failed
@@ -217,6 +235,15 @@ impl ClusterMetricsMerger {
         self.total_bytes_in = self.total_bytes_in.saturating_add(msg.bytes_in);
         self.total_bytes_out = self.total_bytes_out.saturating_add(msg.bytes_out);
         self.merged_bucket_count = self.merged_bucket_count.saturating_add(1);
+        self.rate_samples.push_back((now, self.total_http_reqs));
+        while self.rate_samples.len() > 2
+            && self
+                .rate_samples
+                .get(1)
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) > LIVE_RPS_WINDOW)
+        {
+            self.rate_samples.pop_front();
+        }
 
         if msg.is_final {
             self.worker_gauges.remove(&msg.worker_id);
@@ -229,6 +256,100 @@ impl ClusterMetricsMerger {
         }
 
         Ok(MergeOutcome::Merged)
+    }
+
+    /// Largest `elapsed_ms` reported by any worker bucket (live run elapsed time).
+    #[must_use]
+    pub const fn max_elapsed_ms(&self) -> u64 {
+        self.max_elapsed_ms
+    }
+
+    /// Requests per second over the trailing [`LIVE_RPS_WINDOW`] ending at `now`.
+    ///
+    /// Decays to `0.0` once workers stop reporting (for example while paused).
+    #[must_use]
+    pub fn recent_rps(&self, now: Instant) -> f64 {
+        let Some(&(_, newest_total)) = self.rate_samples.back() else {
+            return 0.0;
+        };
+        // Oldest sample still inside the window (or the newest older-than-window one).
+        let base = self
+            .rate_samples
+            .iter()
+            .rev()
+            .find(|(t, _)| now.saturating_duration_since(*t) >= LIVE_RPS_WINDOW)
+            .or_else(|| self.rate_samples.front());
+        let Some(&(t0, c0)) = base else {
+            return 0.0;
+        };
+        let span = now.saturating_duration_since(t0).as_secs_f64();
+        if span <= 0.0 {
+            return 0.0;
+        }
+        newest_total.saturating_sub(c0) as f64 / span
+    }
+
+    /// Run-total latency quantiles in milliseconds: `(p50, p95, p99, max)`.
+    #[must_use]
+    pub fn latency_quantiles_ms(&self) -> (f64, f64, f64, f64) {
+        let h = &self.run_total_histogram;
+        if h.is_empty() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        (
+            us_to_ms(h.value_at_quantile(0.50)),
+            us_to_ms(h.value_at_quantile(0.95)),
+            us_to_ms(h.value_at_quantile(0.99)),
+            us_to_ms(h.max()),
+        )
+    }
+
+    /// Per-`(scenario, step)` latency quantiles merged across status classes, sorted by key.
+    ///
+    /// `errors` counts samples in the `4xx`, `5xx`, and transport-error status classes.
+    #[must_use]
+    pub fn step_latencies(&self) -> Vec<StepLatency> {
+        use std::collections::BTreeMap;
+        let mut by_step: BTreeMap<(String, String), (Histogram<u64>, u64)> = BTreeMap::new();
+        for (key, hist) in self.histogram_aggregator.iter_by_key() {
+            let entry = match by_step.entry((key.scenario.clone(), key.step.clone())) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let Ok(h) = new_u64_aggregate() else { continue };
+                    v.insert((h, 0))
+                }
+            };
+            if entry.0.add(hist).is_err() {
+                continue;
+            }
+            if matches!(
+                key.status_class,
+                StatusClass::ClientError4xx
+                    | StatusClass::ServerError5xx
+                    | StatusClass::TransportError
+            ) {
+                entry.1 = entry.1.saturating_add(hist.len());
+            }
+        }
+        by_step
+            .into_iter()
+            .map(|((scenario, step), (h, errors))| StepLatency {
+                scenario,
+                step,
+                count: h.len(),
+                errors,
+                p50_ms: us_to_ms(h.value_at_quantile(0.50)),
+                p95_ms: us_to_ms(h.value_at_quantile(0.95)),
+                p99_ms: us_to_ms(h.value_at_quantile(0.99)),
+                max_ms: us_to_ms(h.max()),
+            })
+            .collect()
+    }
+
+    /// Latest `(active_vus, in_flight_requests)` gauge reported by `worker_id`.
+    #[must_use]
+    pub fn worker_gauge(&self, worker_id: &str) -> Option<(u64, u64)> {
+        self.worker_gauges.get(worker_id).copied()
     }
 
     /// Clear live gauges for a dropped/disconnected worker.

@@ -1,0 +1,823 @@
+//! M8 #135 control-plane tests: `Pause` / `Resume` / `ObserveCluster`, policy-clamped
+//! `ScaleRate`, worker pause/resume handling, and authz enforcement on a plaintext server
+//! (every peer is `PeerAuth::Insecure`). mTLS identity tests live at the bottom and
+//! depend on the `authz`/`certs` bodies (B2).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use loadbench_cluster::grpc::{
+    CoordinatorService, CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState,
+    connect_coordinator_client, run_worker_session, spawn_coordinator_server,
+};
+use loadbench_cluster::observe::{live_event_to_snapshot, observe_cluster};
+use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
+use loadbench_cluster::pb::{
+    ControlSubscribeRequest, PauseRequest, RegisterWorkerRequest, ResumeRequest, ScaleRateRequest,
+    StartRunCommand, StopRequest, control_command,
+};
+use loadbench_cluster::{EndpointSecurityConfig, WorkerPolicyCeiling};
+use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};
+use tokio::sync::watch;
+use tonic::Code;
+use tonic::transport::Channel;
+
+fn plaintext_security(addr: std::net::SocketAddr) -> EndpointSecurityConfig {
+    EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    }
+}
+
+struct Harness {
+    state: Arc<CoordinatorState>,
+    addr: std::net::SocketAddr,
+    shutdown: watch::Sender<bool>,
+}
+
+async fn start_coordinator(state: CoordinatorState) -> Harness {
+    loadbench_core::transport::install_rustls_ring_provider();
+    let state = Arc::new(state);
+    let (shutdown, rx) = watch::channel(false);
+    let (addr, _handle) =
+        spawn_coordinator_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&state), None, rx)
+            .await
+            .unwrap();
+    Harness {
+        state,
+        addr,
+        shutdown,
+    }
+}
+
+async fn client(h: &Harness) -> ClusterServiceClient<Channel> {
+    connect_coordinator_client(&plaintext_security(h.addr))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn register_and_subscribe(
+    c: &mut ClusterServiceClient<Channel>,
+    worker_id: &str,
+) -> tonic::Streaming<loadbench_cluster::pb::ControlCommand> {
+    let reg = c
+        .register_worker(RegisterWorkerRequest {
+            worker_id: worker_id.to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+    assert!(
+        reg.worker_session_token.is_empty(),
+        "plaintext registration must not mint a session token"
+    );
+    c.control_stream(ControlSubscribeRequest {
+        worker_id: worker_id.to_string(),
+        join_token: String::new(),
+    })
+    .await
+    .unwrap()
+    .into_inner()
+}
+
+async fn next_command(
+    stream: &mut tonic::Streaming<loadbench_cluster::pb::ControlCommand>,
+) -> control_command::Payload {
+    tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("control command timeout")
+        .expect("control stream error")
+        .expect("control stream closed")
+        .payload
+        .expect("payload")
+}
+
+fn start_cmd(run_id: &str) -> StartRunCommand {
+    StartRunCommand {
+        run_id: run_id.to_string(),
+        target_url: "http://127.0.0.1:1".to_string(),
+        rate_per_sec: 10,
+        vus: 1,
+        max_in_flight: 1,
+        max_rps: 0,
+        duration_ms: 1000,
+        start_at_unix_ms: 0,
+        global_vu_offset: 0,
+        spec_yaml: String::new(),
+        proto_bundle: None,
+        connections: None,
+        max_estimated_cost_nano_usd: None,
+        llm_operator_managed: false,
+        llm_operator_pricing: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn scale_rate_is_clamped_server_side_to_operator_policy_max_rps() {
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        max_rps: Some(100),
+        ..Default::default()
+    });
+    let state = CoordinatorState::new("run-clamp", Duration::from_millis(100), None)
+        .with_operator_policy(policy);
+    assert_eq!(state.clamp_rate(1_000), (100, true));
+    assert_eq!(state.clamp_rate(50), (50, false));
+
+    let h = start_coordinator(state).await;
+    let mut c = client(&h).await;
+    let mut stream = register_and_subscribe(&mut c, "w-clamp").await;
+
+    let ack = c
+        .scale_rate(ScaleRateRequest {
+            run_id: String::new(),
+            new_rate_per_sec: 1_000,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ack.ok);
+    assert_eq!(ack.delivered_workers, 1);
+    assert!(
+        ack.message.contains("100") && ack.message.contains("clamped"),
+        "ack must report the clamp: {}",
+        ack.message
+    );
+    match next_command(&mut stream).await {
+        control_command::Payload::ScaleRate(cmd) => assert_eq!(cmd.new_rate_per_sec, 100),
+        other => panic!("expected ScaleRate, got {other:?}"),
+    }
+
+    // Below the cap passes through untouched.
+    c.scale_rate(ScaleRateRequest {
+        run_id: String::new(),
+        new_rate_per_sec: 40,
+    })
+    .await
+    .unwrap();
+    match next_command(&mut stream).await {
+        control_command::Payload::ScaleRate(cmd) => assert_eq!(cmd.new_rate_per_sec, 40),
+        other => panic!("expected ScaleRate, got {other:?}"),
+    }
+    let _ = h.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn pause_resume_require_active_run_then_reach_workers_and_flip_live_status() {
+    let h = start_coordinator(CoordinatorState::new(
+        "run-pause",
+        Duration::from_millis(100),
+        None,
+    ))
+    .await;
+    let mut c = client(&h).await;
+    let mut stream = register_and_subscribe(&mut c, "w-pause").await;
+
+    let err = c
+        .pause(PauseRequest {
+            run_id: String::new(),
+            reason: "too early".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    let err = c
+        .resume(ResumeRequest {
+            run_id: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert_eq!(h.state.live_event().await.status, "pending");
+
+    let delivered = h.state.broadcast_start_run(start_cmd("run-pause")).await;
+    assert_eq!(delivered, 1);
+    assert!(matches!(
+        next_command(&mut stream).await,
+        control_command::Payload::StartRun(_)
+    ));
+    assert_eq!(h.state.live_event().await.status, "running");
+
+    let ack = c
+        .pause(PauseRequest {
+            run_id: String::new(),
+            reason: "maintenance".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ack.ok);
+    assert_eq!(ack.delivered_workers, 1);
+    match next_command(&mut stream).await {
+        control_command::Payload::PauseRun(p) => {
+            assert_eq!(p.run_id, "run-pause");
+            assert_eq!(p.reason, "maintenance");
+        }
+        other => panic!("expected PauseRun, got {other:?}"),
+    }
+    assert!(h.state.is_paused());
+    let ev = h.state.live_event().await;
+    assert!(ev.paused);
+    assert_eq!(ev.status, "paused");
+    assert_eq!(ev.workers.len(), 1);
+    assert_eq!(ev.workers[0].state, "paused");
+
+    let ack = c
+        .resume(ResumeRequest {
+            run_id: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ack.delivered_workers, 1);
+    assert!(matches!(
+        next_command(&mut stream).await,
+        control_command::Payload::ResumeRun(_)
+    ));
+    assert!(!h.state.is_paused());
+    assert_eq!(h.state.live_event().await.status, "running");
+
+    // After Stop, further Pause/Resume are rejected.
+    c.stop(StopRequest {
+        run_id: String::new(),
+        reason: "done".to_string(),
+    })
+    .await
+    .unwrap();
+    let err = c
+        .pause(PauseRequest {
+            run_id: String::new(),
+            reason: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(h.state.live_event().await.status, "stopping");
+    let _ = h.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn observe_cluster_streams_live_events_at_clamped_interval() {
+    let policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        max_rps: Some(77),
+        ..Default::default()
+    });
+    let h = start_coordinator(
+        CoordinatorState::new("run-observe", Duration::from_millis(100), None)
+            .with_operator_policy(policy),
+    )
+    .await;
+    let mut c = client(&h).await;
+    let _stream = register_and_subscribe(&mut c, "w-observe").await;
+
+    // interval_ms = 1 is clamped up to 100ms.
+    let mut obs = observe_cluster(&mut c, "", Duration::from_millis(1))
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), obs.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let t0 = Instant::now();
+    let second = tokio::time::timeout(Duration::from_secs(2), obs.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        t0.elapsed() >= Duration::from_millis(80),
+        "interval below 100ms must be clamped, got {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(first.run_id, "run-observe");
+    assert_eq!(first.status, "pending");
+    assert_eq!(first.policy_max_rps, Some(77));
+    assert_eq!(second.workers.len(), 1);
+    assert_eq!(second.workers[0].worker_id, "w-observe");
+
+    let snap = live_event_to_snapshot(&second);
+    assert_eq!(snap.max_rps, Some(77));
+    assert!(!snap.paused);
+
+    // Unknown run ids are rejected.
+    let err = observe_cluster(&mut c, "some-other-run", Duration::from_millis(100))
+        .await
+        .expect_err("unknown run must be rejected");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("unknown run"),
+        "{err}"
+    );
+    let _ = h.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn live_event_reports_merged_metrics_steps_rps_and_breaker_margins() {
+    use loadbench_cluster::merge::encode_histogram_v2_deflate;
+    use loadbench_core::metrics::histogram::new_u64_aggregate as new_u64_aggregate_for_tests;
+    use loadbench_core::thresholds::AbortOnEvaluator;
+    use loadbench_cluster::pb::{MetricsDeltaMsg, SeriesMetricsDelta};
+
+    let h = start_coordinator(
+        CoordinatorState::with_options(
+            "run-live",
+            Duration::from_millis(100),
+            None,
+            loadbench_cluster::coordinator::OnWorkerDrop::Abort,
+            Some(AbortOnEvaluator::new(0.9, Duration::from_secs(30), 100)),
+        )
+        .with_abort_on_limit(0.9),
+    )
+    .await;
+    let mut c = client(&h).await;
+    let _stream = register_and_subscribe(&mut c, "w-live").await;
+
+    let mut ok_hist = new_u64_aggregate_for_tests().unwrap();
+    ok_hist.record(10_000).unwrap(); // 10ms
+    ok_hist.record(20_000).unwrap();
+    let mut err_hist = new_u64_aggregate_for_tests().unwrap();
+    err_hist.record(50_000).unwrap();
+    let flat = {
+        let mut f = new_u64_aggregate_for_tests().unwrap();
+        f.add(&ok_hist).unwrap();
+        f.add(&err_hist).unwrap();
+        f
+    };
+    let delta = |seq: u64, is_final: bool| MetricsDeltaMsg {
+        worker_id: "w-live".to_string(),
+        run_id: "run-live".to_string(),
+        bucket_seq: seq,
+        elapsed_ms: 1_500 * seq,
+        http_reqs: 3,
+        http_req_failed: 1,
+        hdr_histogram_v2_deflate: encode_histogram_v2_deflate(&flat).unwrap(),
+        series_deltas: vec![
+            SeriesMetricsDelta {
+                scenario: "s1".to_string(),
+                step: "hit".to_string(),
+                status_class: "2xx".to_string(),
+                hdr_histogram_v2_deflate: encode_histogram_v2_deflate(&ok_hist).unwrap(),
+                overflow_count: 0,
+            },
+            SeriesMetricsDelta {
+                scenario: "s1".to_string(),
+                step: "hit".to_string(),
+                status_class: "5xx".to_string(),
+                hdr_histogram_v2_deflate: encode_histogram_v2_deflate(&err_hist).unwrap(),
+                overflow_count: 0,
+            },
+        ],
+        active_vus: 4,
+        in_flight_requests: 2,
+        is_final,
+        ..Default::default()
+    };
+    c.stream_metrics(tokio_stream::iter(vec![delta(1, false), delta(2, false)]))
+        .await
+        .unwrap();
+
+    let ev = h.state.live_event().await;
+    assert_eq!(ev.http_reqs_total, 6);
+    assert_eq!(ev.http_req_failed, 2);
+    assert!((ev.error_rate - 2.0 / 6.0).abs() < 1e-9);
+    assert_eq!(ev.elapsed_ms, 3_000);
+    assert_eq!(ev.active_vus, 4);
+    assert_eq!(ev.in_flight_requests, 2);
+    assert!(ev.p50_ms > 0.0 && ev.p99_ms >= ev.p50_ms && ev.max_ms >= 49.0);
+    assert!(ev.rps > 0.0, "recent rps must be positive after merges");
+    assert_eq!(ev.steps.len(), 1);
+    let step = &ev.steps[0];
+    assert_eq!((step.scenario.as_str(), step.step.as_str()), ("s1", "hit"));
+    assert_eq!(step.count, 6);
+    assert_eq!(step.errors, 2);
+    assert_eq!(ev.workers.len(), 1);
+    assert_eq!(ev.workers[0].active_vus, 4);
+    let margin = ev
+        .breaker_margins
+        .iter()
+        .find(|b| b.name == "abort_on_error_rate")
+        .expect("abort_on margin reported");
+    assert!((margin.limit - 0.9).abs() < 1e-9);
+    assert!((margin.current - 2.0 / 6.0).abs() < 1e-9);
+    assert!((margin.margin - (0.9 - 2.0 / 6.0)).abs() < 1e-9);
+    assert!(!margin.tripped);
+    let _ = h.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn worker_session_applies_pause_and_resume_to_active_runner() {
+    use loadbench_cluster::data_sync::prepare_worker_spec;
+    use loadbench_core::config::{EnvOptions, validate_str_with_env};
+
+    let yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "30s"
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "hit"
+        get: "/"
+"#;
+    let validated = validate_str_with_env(
+        yaml,
+        &std::collections::BTreeMap::<String, String>::new(),
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap();
+    let worker_spec = prepare_worker_spec(&validated.spec.unwrap()).unwrap();
+
+    let h = start_coordinator(CoordinatorState::new(
+        "run-worker-pause",
+        Duration::from_millis(100),
+        None,
+    ))
+    .await;
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w_state = Arc::new(WorkerRuntimeState::new("w-pr"));
+    let (w_tx, w_rx) = watch::channel(false);
+    let sec = plaintext_security(h.addr);
+    let w_handle = tokio::spawn({
+        let w_state = Arc::clone(&w_state);
+        async move { run_worker_session(&sec, "w-pr".to_string(), ceiling, w_state, w_rx).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.state.connected_control_count().await < 1 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut cmd = start_cmd("run-worker-pause");
+    cmd.spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+    cmd.target_url = worker_spec.target.clone();
+    cmd.duration_ms = 30_000;
+    h.state.broadcast_start_run(cmd).await;
+
+    let runner_paused = |w: &Arc<WorkerRuntimeState>| {
+        w.active_runner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.is_paused())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runner_paused(&w_state).is_none() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("worker runner started");
+    assert_eq!(runner_paused(&w_state), Some(false));
+
+    let mut c = client(&h).await;
+    c.pause(PauseRequest {
+        run_id: String::new(),
+        reason: "test".to_string(),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while runner_paused(&w_state) != Some(true) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("worker runner paused");
+
+    c.resume(ResumeRequest {
+        run_id: String::new(),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while runner_paused(&w_state) != Some(false) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("worker runner resumed");
+
+    c.stop(StopRequest {
+        run_id: String::new(),
+        reason: "done".to_string(),
+    })
+    .await
+    .unwrap();
+    let _ = w_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), w_handle).await;
+    let _ = h.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn plaintext_service_treats_peers_as_insecure_and_allows_all_rpc_classes() {
+    // `CoordinatorService::new` == `with_mtls(_, false)`: control and worker RPCs both work
+    // without certificates (opt-in `--allow-insecure-http` local development only).
+    let state = Arc::new(CoordinatorState::new(
+        "run-insecure",
+        Duration::from_millis(100),
+        None,
+    ));
+    let _svc_new = CoordinatorService::new(Arc::clone(&state));
+    let _svc_plain = CoordinatorService::with_mtls(Arc::clone(&state), false);
+
+    let h = start_coordinator(CoordinatorState::new(
+        "run-insecure",
+        Duration::from_millis(100),
+        None,
+    ))
+    .await;
+    let mut c = client(&h).await;
+    let _stream = register_and_subscribe(&mut c, "any-worker-name").await;
+    c.scale_rate(ScaleRateRequest {
+        run_id: String::new(),
+        new_rate_per_sec: 5,
+    })
+    .await
+    .unwrap();
+    let _ = h.shutdown.send(true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// mTLS identity tests. These need B2's `parse_peer_identity` / `mint_session_token` /
+// `verify_session_token` bodies and OU-stamped certs (`write_cluster_certs_with_operators`).
+// ---------------------------------------------------------------------------------------------
+
+struct MtlsHarness {
+    harness: Harness,
+    ca: Vec<u8>,
+    worker_cert: Vec<u8>,
+    worker_key: Vec<u8>,
+    operator_cert: Vec<u8>,
+    operator_key: Vec<u8>,
+    dir: std::path::PathBuf,
+}
+
+async fn mtls_harness(worker_names: &[&str], state: CoordinatorState) -> MtlsHarness {
+    use loadbench_cluster::certs::write_cluster_certs_with_operators;
+    let dir = std::env::temp_dir().join(format!("loadbench_cp_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let names: Vec<String> = worker_names.iter().map(|s| (*s).to_string()).collect();
+    let written = write_cluster_certs_with_operators(
+        &dir,
+        &["127.0.0.1".to_string(), "localhost".to_string()],
+        &names,
+        &["op1".to_string()],
+    )
+    .unwrap();
+    let ca = std::fs::read(&written.ca_cert).unwrap();
+    let (_, wc, wk) = &written.worker_certs[0];
+    let (_, oc, ok) = &written.operator_certs[0];
+    let (worker_cert, worker_key) = (std::fs::read(wc).unwrap(), std::fs::read(wk).unwrap());
+    let (operator_cert, operator_key) = (std::fs::read(oc).unwrap(), std::fs::read(ok).unwrap());
+    loadbench_core::transport::install_rustls_ring_provider();
+    let state = Arc::new(state);
+    let (shutdown, rx) = watch::channel(false);
+    let (addr, _h) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        Some(CoordinatorTlsConfig {
+            ca_cert_pem: ca.clone(),
+            server_cert_pem: std::fs::read(&written.coordinator_cert).unwrap(),
+            server_key_pem: std::fs::read(&written.coordinator_key).unwrap(),
+        }),
+        rx,
+    )
+    .await
+    .unwrap();
+    MtlsHarness {
+        harness: Harness {
+            state,
+            addr,
+            shutdown,
+        },
+        ca,
+        worker_cert,
+        worker_key,
+        operator_cert,
+        operator_key,
+        dir,
+    }
+}
+
+impl MtlsHarness {
+    async fn connect(&self, cert: &[u8], key: &[u8]) -> ClusterServiceClient<Channel> {
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("https://127.0.0.1:{}", self.harness.addr.port()),
+            token: None,
+            allow_insecure_http: false,
+            ca_cert_pem: Some(self.ca.clone()),
+            client_cert_pem: Some(cert.to_vec()),
+            client_key_pem: Some(key.to_vec()),
+            ca_pin_sha256: None,
+        };
+        connect_coordinator_client(&sec).await.unwrap().0
+    }
+}
+
+impl Drop for MtlsHarness {
+    fn drop(&mut self) {
+        let _ = self.harness.shutdown.send(true);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn mtls_operator_ou_gates_control_rpcs_and_worker_ou_gates_worker_rpcs() {
+    let m = mtls_harness(
+        &["w-ou"],
+        CoordinatorState::new("run-ou", Duration::from_millis(100), None),
+    )
+    .await;
+
+    // Worker cert: worker RPCs ok, every control RPC permission_denied.
+    let mut w = m.connect(&m.worker_cert, &m.worker_key).await;
+    let _s = register_and_subscribe(&mut w, "w-ou").await;
+    let denied = [
+        w.scale_rate(ScaleRateRequest {
+            run_id: String::new(),
+            new_rate_per_sec: 1,
+        })
+        .await
+        .unwrap_err(),
+        w.stop(StopRequest {
+            run_id: String::new(),
+            reason: String::new(),
+        })
+        .await
+        .unwrap_err(),
+        w.pause(PauseRequest {
+            run_id: String::new(),
+            reason: String::new(),
+        })
+        .await
+        .unwrap_err(),
+        w.resume(ResumeRequest {
+            run_id: String::new(),
+        })
+        .await
+        .unwrap_err(),
+        w.observe_cluster(loadbench_cluster::pb::ObserveClusterRequest {
+            run_id: String::new(),
+            interval_ms: 0,
+        })
+        .await
+        .unwrap_err(),
+    ];
+    for e in denied {
+        assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+    }
+
+    // Operator cert: control RPCs ok, worker RPCs permission_denied.
+    let mut op = m.connect(&m.operator_cert, &m.operator_key).await;
+    op.scale_rate(ScaleRateRequest {
+        run_id: String::new(),
+        new_rate_per_sec: 1,
+    })
+    .await
+    .unwrap();
+    let mut obs = observe_cluster(&mut op, "", Duration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(obs.message().await.unwrap().is_some());
+    let err = op
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-ou".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+}
+
+#[tokio::test]
+async fn mtls_per_worker_cert_cn_must_match_worker_id() {
+    let m = mtls_harness(
+        &["w-cn"],
+        CoordinatorState::new("run-cn", Duration::from_millis(100), None),
+    )
+    .await;
+    let mut w = m.connect(&m.worker_cert, &m.worker_key).await;
+    let err = w
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "someone-else".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    let reg = w
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-cn".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+    assert!(
+        reg.worker_session_token.is_empty(),
+        "per-worker certs get no session token"
+    );
+}
+
+#[tokio::test]
+async fn mtls_pool_cert_requires_session_token_on_later_worker_rpcs() {
+    use loadbench_cluster::authz::{SESSION_TOKEN_METADATA, WORKER_POOL_CN};
+    let m = mtls_harness(
+        &[WORKER_POOL_CN],
+        CoordinatorState::new("run-pool", Duration::from_millis(100), None),
+    )
+    .await;
+    let mut w = m.connect(&m.worker_cert, &m.worker_key).await;
+    let reg = w
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "pool-pod-1".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+    assert_eq!(reg.worker_session_token.len(), 64, "32 random bytes, hex");
+
+    let hb = |seq: u64| loadbench_cluster::pb::HeartbeatRequest {
+        worker_id: "pool-pod-1".to_string(),
+        run_id: String::new(),
+        seq,
+        active_vus: 0,
+        sent_requests: 0,
+    };
+    let err = w.heartbeat(hb(1)).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated, "{err:?}");
+
+    let mut bad = tonic::Request::new(hb(2));
+    bad.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        "00".repeat(32).parse().unwrap(),
+    );
+    assert_eq!(
+        w.heartbeat(bad).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+
+    let mut good = tonic::Request::new(hb(3));
+    good.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        reg.worker_session_token.parse().unwrap(),
+    );
+    assert!(w.heartbeat(good).await.is_ok());
+
+    // The token is bound to its worker_id: another pod name cannot reuse it.
+    let mut other = tonic::Request::new(loadbench_cluster::pb::HeartbeatRequest {
+        worker_id: "pool-pod-2".to_string(),
+        ..hb(4)
+    });
+    other.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        reg.worker_session_token.parse().unwrap(),
+    );
+    assert!(w.heartbeat(other).await.is_err());
+}

@@ -28,6 +28,13 @@ pub const MAX_RETAINED_SSE_EVENTS: usize = 1_024;
 /// Maximum retained SSE payload bytes per [`SseStreamSummary`] when `collect_events` is enabled.
 pub const MAX_RETAINED_SSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default cap on one SSE event: a buffered partial line plus the event's accumulated `data:`
+/// parts (review round 2). A server that streams a larger event (or never terminates one) makes
+/// [`SseFramer::overflowed`] true and the stream fails instead of growing memory per VU. Plain
+/// SSE steps keep a generous cap (equal to [`MAX_RETAINED_SSE_BYTES`]); LLM streams use the
+/// tighter [`SseObserver::max_event_bytes`] of their observer.
+pub const MAX_SSE_EVENT_BYTES: usize = MAX_RETAINED_SSE_BYTES;
+
 /// A single parsed Server-Sent Event with its exact `poll_frame()` arrival timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
@@ -43,7 +50,7 @@ pub struct SseEvent {
 /// Scans `bytes::Bytes` chunks using `Bytes::slice` without allocating per-line `String`s
 /// when fields fit within a single chunk. Only boundary-crossing partial lines/events are
 /// buffered in `BytesMut`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseFramer {
     buf: BytesMut,
     /// Number of leading bytes in `buf` already scanned for line terminators.
@@ -54,6 +61,18 @@ pub struct SseFramer {
     current_retry_ms: Option<u64>,
     has_fields: bool,
     last_event_id: Option<Bytes>,
+    /// Bytes of `current_data_parts` (plus separators) of the event being assembled.
+    current_data_bytes: usize,
+    /// Cap on one event (partial line + data parts); see [`MAX_SSE_EVENT_BYTES`].
+    max_event_bytes: usize,
+    /// Set once an event exceeded `max_event_bytes`; no further events are produced.
+    overflowed: bool,
+}
+
+impl Default for SseFramer {
+    fn default() -> Self {
+        Self::with_max_event_bytes(MAX_SSE_EVENT_BYTES)
+    }
 }
 
 impl SseFramer {
@@ -61,6 +80,60 @@ impl SseFramer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a framer whose events (partial line + accumulated `data:` parts) are capped at
+    /// `max_event_bytes`.
+    #[must_use]
+    pub fn with_max_event_bytes(max_event_bytes: usize) -> Self {
+        Self {
+            buf: BytesMut::new(),
+            scan_offset: 0,
+            current_event: None,
+            current_data_parts: Vec::new(),
+            current_id: None,
+            current_retry_ms: None,
+            has_fields: false,
+            last_event_id: None,
+            current_data_bytes: 0,
+            max_event_bytes,
+            overflowed: false,
+        }
+    }
+
+    /// `true` once an event (or an unterminated line) exceeded the framer's event size cap.
+    /// The caller must fail the stream; the framer discards its buffered state and produces no
+    /// further events.
+    #[must_use]
+    pub const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// The event size cap of this framer.
+    #[must_use]
+    pub const fn max_event_bytes(&self) -> usize {
+        self.max_event_bytes
+    }
+
+    /// Check the pending (partial line + data parts) size; on overflow drop all buffered state.
+    fn check_overflow(&mut self) -> bool {
+        if !self.overflowed
+            && self.buf.len().saturating_add(self.current_data_bytes) > self.max_event_bytes
+        {
+            self.trip_overflow();
+        }
+        self.overflowed
+    }
+
+    fn trip_overflow(&mut self) {
+        self.overflowed = true;
+        self.buf = BytesMut::new();
+        self.scan_offset = 0;
+        self.current_data_parts = Vec::new();
+        self.current_data_bytes = 0;
+        self.current_event = None;
+        self.current_id = None;
+        self.has_fields = false;
     }
 
     /// Return the most recent `id:` value observed across events.
@@ -73,7 +146,7 @@ impl SseFramer {
     /// and return all complete [`SseEvent`]s parsed from it.
     pub fn push_chunk(&mut self, chunk: Bytes, arrival: Instant) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.overflowed {
             return events;
         }
 
@@ -85,15 +158,24 @@ impl SseFramer {
                 if let Some(ev) = self.process_line(line, arrival) {
                     events.push(ev);
                 }
+                if self.check_overflow() {
+                    return events;
+                }
                 pos = next_pos;
             }
             if pos < chunk.len() {
+                if chunk.len() - pos > self.max_event_bytes {
+                    // Never buffer an oversized partial line.
+                    self.trip_overflow();
+                    return events;
+                }
                 self.buf.extend_from_slice(&chunk[pos..]);
                 self.scan_offset = if chunk.last() == Some(&b'\r') {
                     self.buf.len() - 1
                 } else {
                     self.buf.len()
                 };
+                self.check_overflow();
             }
             return events;
         }
@@ -110,6 +192,9 @@ impl SseFramer {
                     if let Some(ev) = self.process_line(line, arrival) {
                         events.push(ev);
                     }
+                    if self.check_overflow() {
+                        return events;
+                    }
                 }
                 Err(next_scan) => {
                     self.scan_offset = next_scan;
@@ -117,12 +202,16 @@ impl SseFramer {
                 }
             }
         }
+        self.check_overflow();
 
         events
     }
 
     /// Flush any trailing buffered line at EOF and dispatch a pending event if present.
     pub fn finish(&mut self, arrival: Instant) -> Option<SseEvent> {
+        if self.overflowed {
+            return None;
+        }
         if !self.buf.is_empty() {
             self.scan_offset = 0;
             let rem = self.buf.split().freeze();
@@ -160,6 +249,10 @@ impl SseFramer {
                 self.has_fields = true;
             }
             b"data" => {
+                self.current_data_bytes = self
+                    .current_data_bytes
+                    .saturating_add(value.len())
+                    .saturating_add(usize::from(!self.current_data_parts.is_empty()));
                 self.current_data_parts.push(value);
                 self.has_fields = true;
             }
@@ -215,6 +308,7 @@ impl SseFramer {
         let id = self.current_id.take();
         let retry_ms = self.current_retry_ms.take();
         self.has_fields = false;
+        self.current_data_bytes = 0;
 
         Some(SseEvent {
             event,
@@ -327,6 +421,11 @@ pub trait SseObserver {
     /// `complete`). `at` is taken immediately after the final `poll_frame()`. Not called when the
     /// stream fails or times out.
     fn on_stream_end(&mut self, _at: Instant) {}
+    /// Cap on one framed SSE event for this stream (see [`MAX_SSE_EVENT_BYTES`]); exceeding it
+    /// fails the stream with [`ProtocolError::Sse`].
+    fn max_event_bytes(&self) -> usize {
+        MAX_SSE_EVENT_BYTES
+    }
 }
 
 struct NoopObserver;
@@ -442,7 +541,7 @@ pub async fn run_sse_stream_observed(
     let response_headers = parts.headers;
     observer.on_headers(status, &response_headers, request_start);
 
-    let mut framer = SseFramer::new();
+    let mut framer = SseFramer::with_max_event_bytes(observer.max_event_bytes());
     let mut ttfe_shard = LatencyShard::new()?;
     let mut inter_event_shard = LatencyShard::new()?;
     let mut ttfe_u64 = new_u64_aggregate()?;
@@ -503,6 +602,7 @@ pub async fn run_sse_stream_observed(
                             error_body_buf.extend_from_slice(&data[..take]);
                         }
                         let parsed = framer.push_chunk(data, arrival);
+                        let overflowed = framer.overflowed();
                         for ev in parsed {
                             if config.is_graphql_complete(&ev) {
                                 return Ok(());
@@ -527,6 +627,12 @@ pub async fn run_sse_stream_observed(
                             {
                                 return Ok::<(), ProtocolError>(());
                             }
+                        }
+                        if overflowed {
+                            return Err(ProtocolError::Sse(format!(
+                                "SSE event exceeds {} bytes (unterminated or oversized event)",
+                                framer.max_event_bytes()
+                            )));
                         }
                     }
                 }
@@ -683,6 +789,56 @@ mod tests {
         assert_eq!(evs2[0].data, Bytes::from_static(b"second"));
         assert_eq!(evs2[1].data, Bytes::from_static(b"third"));
         assert!(framer.finish(t0).is_none());
+    }
+
+    /// Review round 2, finding 7: an oversized `data:` line, an event with many `data:` lines
+    /// and no terminator, and an unterminated partial line all trip the event size cap.
+    #[test]
+    fn framer_caps_oversized_and_unterminated_events() {
+        let t0 = Instant::now();
+        // Many small data lines, never dispatched.
+        let mut f = SseFramer::with_max_event_bytes(64);
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            seen.extend(f.push_chunk(Bytes::from_static(b"data: 0123456789\n"), t0));
+        }
+        assert!(seen.is_empty());
+        assert!(f.overflowed());
+        assert!(f.finish(t0).is_none());
+        assert!(f.push_chunk(Bytes::from_static(b"\n"), t0).is_empty());
+
+        // One long line split over chunks (boundary path).
+        let mut f = SseFramer::with_max_event_bytes(64);
+        f.push_chunk(Bytes::from_static(b"data: "), t0);
+        for _ in 0..10 {
+            f.push_chunk(Bytes::from_static(b"0123456789"), t0);
+        }
+        assert!(f.overflowed());
+
+        // One oversized partial line in a single chunk (fast path).
+        let mut f = SseFramer::with_max_event_bytes(64);
+        f.push_chunk(Bytes::from(vec![b'x'; 65]), t0);
+        assert!(f.overflowed());
+
+        // A complete oversized event in one chunk.
+        let mut f = SseFramer::with_max_event_bytes(64);
+        let mut big = b"data: ".to_vec();
+        big.extend(std::iter::repeat_n(b'y', 100));
+        big.extend_from_slice(b"\n\n");
+        assert!(f.push_chunk(Bytes::from(big), t0).is_empty());
+        assert!(f.overflowed());
+
+        // Events within the cap pass, and the counter resets per event.
+        let mut f = SseFramer::with_max_event_bytes(64);
+        let mut n = 0;
+        for _ in 0..50 {
+            n += f
+                .push_chunk(Bytes::from_static(b"data: 0123456789\ndata: ab\n\n"), t0)
+                .len();
+        }
+        assert_eq!(n, 50);
+        assert!(!f.overflowed());
+        assert_eq!(SseFramer::new().max_event_bytes(), MAX_SSE_EVENT_BYTES);
     }
 
     #[test]

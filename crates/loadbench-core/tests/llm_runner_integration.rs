@@ -459,7 +459,13 @@ scenarios:
     let llm = detailed.summary.llm.as_ref().expect("summary.llm");
     assert!(llm.calls >= 1);
     assert!(llm.ttft.samples >= 1 && llm.tpot.samples >= 1);
-    assert_eq!(llm.finish_reasons.get("stop"), Some(&llm.calls));
+    // Review round 2, finding 10: every call finished with `stop`, except a call that the
+    // 150 ms phase end cancelled mid-stream (it may have no finish_reason). So each call
+    // without `stop` must be accounted as cancelled.
+    let stop = llm.finish_reasons.get("stop").copied().unwrap_or(0);
+    assert!(stop >= 1 && stop <= llm.calls, "{llm:?}");
+    assert!(llm.calls - stop <= llm.cancelled, "{llm:?}");
+    assert_eq!(llm.finish_reasons.len(), 1, "{:?}", llm.finish_reasons);
     let outcomes: Vec<(String, bool)> = detailed
         .threshold_outcomes
         .iter()
@@ -481,4 +487,99 @@ scenarios:
             "missing aggregator series {step}"
         );
     }
+}
+
+/// Review round 2, finding 1: a loopback-priced LLM step whose Rhai `before_request` hook
+/// rewrites the request to a non-loopback host must be counted as a failed request
+/// (transport error, `http_req_failed`, error ring), never as a silent cost-cap refusal.
+#[cfg(feature = "scripting")]
+async fn run_rewritten_to_external(
+    agentic: bool,
+) -> (ScenarioRunner, loadbench_core::engine::RunSummary) {
+    let addr = spawn_llm_server().await;
+    let agentic_yaml = if agentic {
+        r#"
+            tools:
+              - name: "get_weather"
+          agentic_loop:
+            max_turns: 2
+            max_context_tokens: 100000"#
+    } else {
+        ""
+    };
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "llm"
+target: "http://{addr}"
+phases:
+  - name: "steady"
+    executor: "constant-vus"
+    vus: 1
+    duration: "100ms"
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        think_time: "5ms"
+        hooks:
+          before_request:
+            script: |
+              req.path = "http://203.0.113.7/v1/chat/completions";
+              "continue"
+        sse:
+          path: "/v1/chat/completions"
+          llm:
+            model: "test-model"
+            prompt: "hi"
+            max_tokens: 16{agentic_yaml}
+"#
+    );
+    let runner = build_runner(&yaml).await;
+    let summary = runner.run(false).await.unwrap();
+    (runner, summary)
+}
+
+#[cfg(feature = "scripting")]
+fn assert_policy_refusal_is_a_failed_request(
+    runner: &ScenarioRunner,
+    summary: &loadbench_core::engine::RunSummary,
+) {
+    let t = runner.llm_totals();
+    assert_eq!(t.calls, 0, "nothing was dialed: {t:?}");
+    assert_eq!(t.budget_refused, 0, "not a cost-cap refusal: {t:?}");
+    assert!(t.policy_refused >= 1, "{t:?}");
+    assert!(summary.http_reqs_total >= 1, "{summary:?}");
+    assert_eq!(
+        summary.http_req_failed, summary.http_reqs_total,
+        "{summary:?}"
+    );
+    assert!(
+        summary
+            .errors
+            .iter()
+            .any(|e| e.error.contains("refusing to dial") && e.error.contains("203.0.113.7")),
+        "{:?}",
+        summary.errors
+    );
+    assert!(!summary.aborted_by_circuit_breaker);
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn loopback_priced_step_rewritten_to_external_host_fails_requests() {
+    let (runner, summary) = run_rewritten_to_external(false).await;
+    assert_policy_refusal_is_a_failed_request(&runner, &summary);
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn loopback_priced_agentic_step_rewritten_to_external_host_fails_tasks() {
+    let (runner, summary) = run_rewritten_to_external(true).await;
+    assert_policy_refusal_is_a_failed_request(&runner, &summary);
+    let agentic = summary.agentic.clone().expect("RunSummary.agentic");
+    assert!(agentic.tasks_failed >= 1, "{agentic:?}");
+    assert_eq!(agentic.tasks_succeeded, 0, "{agentic:?}");
+    assert_eq!(agentic.tasks_finished, agentic.tasks_failed, "{agentic:?}");
+    assert_eq!(agentic.turns_total, 0, "no turn was dialed: {agentic:?}");
 }

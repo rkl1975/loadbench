@@ -40,6 +40,13 @@ pub const MAX_TOOL_CALLS: usize = 128;
 /// Retained bytes per accumulated tool-call name. A longer (streamed) name is cut on a char
 /// boundary and the call is marked truncated, which makes it invalid.
 pub const MAX_TOOL_NAME_BYTES: usize = 256;
+/// Cap on one framed SSE event of an LLM stream (review round 2): provider deltas are small, so
+/// a larger (or never-terminated) event fails the call (aborted, settled from `char/4`) instead
+/// of growing memory per VU.
+pub const MAX_LLM_SSE_EVENT_BYTES: usize = 1024 * 1024;
+/// Retained bytes of a tool-call `id` (review round 2). A longer id is cut on a char boundary
+/// and the call is marked truncated (invalid).
+pub const MAX_TOOL_CALL_ID_BYTES: usize = 256;
 
 /// Deterministic token estimate: `ceil(chars / 4)`.
 #[must_use]
@@ -764,7 +771,10 @@ impl LlmAccumulator {
                 }
                 let acc = self.tool_calls.entry(d.index).or_default();
                 if let Some(id) = d.id {
-                    acc.id = Some(id);
+                    if id.len() > MAX_TOOL_CALL_ID_BYTES {
+                        acc.truncated = true;
+                    }
+                    acc.id = Some(truncate_to_boundary(&id, MAX_TOOL_CALL_ID_BYTES).to_string());
                 }
                 if let Some(n) = d.name {
                     let room = MAX_TOOL_NAME_BYTES.saturating_sub(acc.name.len());
@@ -945,6 +955,10 @@ pub struct LlmCallOutcome {
     pub cost_nano_usd: u64,
     /// The cost ledger refused the call before dialing (cap reached); nothing was sent.
     pub budget_refused: bool,
+    /// A safety policy refused the call before dialing (a step priced as loopback whose rendered
+    /// URI targets a non-loopback host); nothing was sent. Unlike `budget_refused` this is a
+    /// failed request (transport-error class), not a cost-cap stop.
+    pub policy_refused: bool,
 }
 
 impl LlmCallOutcome {
@@ -977,6 +991,7 @@ impl LlmCallOutcome {
             request: super::llm_request::LlmRequestEstimate::default(),
             cost_nano_usd: 0,
             budget_refused: false,
+            policy_refused: false,
         }
     }
 
@@ -1159,6 +1174,7 @@ impl LlmObserver {
             request: super::llm_request::LlmRequestEstimate::default(),
             cost_nano_usd: 0,
             budget_refused: false,
+            policy_refused: false,
         }
     }
 }
@@ -1177,6 +1193,10 @@ pub enum StreamEnd {
 }
 
 impl SseObserver for LlmObserver {
+    fn max_event_bytes(&self) -> usize {
+        MAX_LLM_SSE_EVENT_BYTES
+    }
+
     fn on_headers(&mut self, status: StatusCode, headers: &HeaderMap, request_start: Instant) {
         self.status = Some(status);
         self.request_start = Some(request_start);
@@ -1600,6 +1620,38 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Review round 2, finding 7: the server-controlled tool-call `id` is capped too.
+    #[test]
+    fn tool_call_id_is_capped_and_marks_the_call_invalid() {
+        let mut acc = LlmAccumulator::new();
+        acc.apply(
+            LlmEvent::ToolCall(ToolCallDelta {
+                index: 0,
+                id: Some("\u{00e9}".repeat(MAX_TOOL_CALL_ID_BYTES)),
+                name: Some("get_weather".into()),
+                arguments: "{}".into(),
+            }),
+            Instant::now(),
+        );
+        let calls = acc.tool_calls();
+        let id = calls[0].id.as_deref().unwrap();
+        assert!(id.len() <= MAX_TOOL_CALL_ID_BYTES && id.len() > MAX_TOOL_CALL_ID_BYTES - 2);
+        assert!(calls[0].arguments_truncated);
+        let mut ok = LlmAccumulator::new();
+        ok.apply(
+            LlmEvent::ToolCall(ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("get_weather".into()),
+                arguments: "{}".into(),
+            }),
+            Instant::now(),
+        );
+        let calls = ok.tool_calls();
+        assert_eq!(calls[0].id.as_deref(), Some("call_1"));
+        assert!(!calls[0].arguments_truncated);
     }
 
     /// Review round 1, finding 9: streamed name deltas are capped like arguments.

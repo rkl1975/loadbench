@@ -30,7 +30,9 @@
 //!
 //! A step whose pre-flight rule classified it as loopback (`$0`, exempt from the MCP
 //! `allow_external_llm` guardrail) is refused before dialing if the rendered request URI (after
-//! templating and Rhai `before_request` hooks) points at a non-loopback host.
+//! templating and Rhai `before_request` hooks) points at a non-loopback host. That refusal sets
+//! `outcome.policy_refused` (not `budget_refused`) and returns a stream error, so callers count
+//! it as a failed request rather than a cost-cap stop.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -238,8 +240,10 @@ pub async fn run_llm_call(
         && rule.loopback
         && !is_loopback_url(&sse_cfg.uri.to_string())
     {
+        // Not a cost-cap refusal: callers must count this as a failed request (transport-error
+        // class, `http_req_failed`, error ring), never as a graceful budget stop.
         let mut outcome = LlmCallOutcome::empty(spec.profile);
-        outcome.budget_refused = true;
+        outcome.policy_refused = true;
         sink.record(&outcome);
         return LlmCall {
             outcome,
@@ -350,6 +354,9 @@ pub struct LlmRunStats {
     pub telemetry: crate::metrics::LlmTelemetry,
     /// Calls refused by the cost ledger before dialing (not counted in `calls`).
     pub budget_refused: AtomicU64,
+    /// Calls refused by a safety policy before dialing (loopback-priced step rendered to a
+    /// non-loopback host; not counted in `calls`).
+    pub policy_refused: AtomicU64,
     /// Settled estimated cost, exact nano-USD.
     pub cost_nano_usd: AtomicU64,
 }
@@ -371,6 +378,7 @@ pub struct LlmRunTotals {
     pub output_tokens: u64,
     pub tool_calls: u64,
     pub budget_refused: u64,
+    pub policy_refused: u64,
     pub cost_nano_usd: u64,
 }
 
@@ -392,6 +400,10 @@ impl LlmRunStats {
     pub fn record_phased(&self, o: &LlmCallOutcome, record_distributions: bool) {
         if o.budget_refused {
             self.budget_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if o.policy_refused {
+            self.policy_refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -485,6 +497,7 @@ impl LlmRunStats {
             output_tokens: g(&self.output_tokens),
             tool_calls: g(&self.tool_calls),
             budget_refused: g(&self.budget_refused),
+            policy_refused: g(&self.policy_refused),
             cost_nano_usd: g(&self.cost_nano_usd),
         }
     }

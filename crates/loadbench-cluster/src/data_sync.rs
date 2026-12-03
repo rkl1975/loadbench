@@ -1234,6 +1234,24 @@ pub fn apply_coordinator_llm_policy(
         loadbench_core::safety::merge_pricing_floors(&effective.pricing, &coordinator);
 }
 
+/// Worker-side LLM policy for one received `StartRunCommand` shard: the coordinator `--policy`
+/// rules ([`apply_coordinator_llm_policy`]) plus this worker's `floor(cap / W)` nano-USD shard of
+/// the global LLM budget (`min` keeps any tighter local worker `--policy` cap). Called by the
+/// worker before building its runner (review round 2: extracted so the wire path is testable).
+pub fn apply_worker_llm_policy(
+    effective: &mut loadbench_core::safety::EffectivePolicy,
+    start: &pb::StartRunCommand,
+) {
+    apply_coordinator_llm_policy(effective, start);
+    if let Some(shard) = start.max_estimated_cost_nano_usd {
+        effective.max_estimated_cost_usd = Some(
+            effective
+                .max_estimated_cost_usd
+                .map_or(shard, |local| local.min(shard)),
+        );
+    }
+}
+
 /// Half-open row index range `[start_row, end_row)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowRange {

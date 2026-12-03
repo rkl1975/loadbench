@@ -265,6 +265,54 @@ fn unresolved_env_llm_target_fails_closed_in_document_mode() {
         .unwrap();
 }
 
+/// Review round 2, finding 5: the document-mode (`allow_unresolved_env`) guardrail classifies
+/// `sse.path` like the typed path: case-insensitive absolute schemes and templated non-'/'
+/// paths are the dial URL, so a loopback spec `target` cannot hide an external LLM.
+#[test]
+fn document_mode_classifies_case_variant_and_templated_sse_paths_as_external() {
+    let doc_mode_spec = |sse_path: &str| {
+        // The unresolved numeric `vus` placeholder makes the typed deserialization fail, so the
+        // sandbox falls back to `document_llm_dial_targets`.
+        format!(
+            r#"version: "1"
+kind: "llm"
+target: "http://127.0.0.1:9"
+pricing:
+  test-model: {{ input_per_1m: 1, output_per_1m: 2 }}
+phases:
+  - {{ name: "p", executor: "constant-vus", vus: "${{LB_M6_REVIEW2_UNSET_VUS}}", duration: "1s" }}
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "{sse_path}"
+          json: {{ model: "test-model", max_tokens: 16, stream: true }}
+"#
+        )
+    };
+    for sse_path in [
+        "HTTPS://api.example.com/v1/chat",
+        "Http://api.example.com/v1/chat",
+        "{{base}}/v1/chat",
+        "${LB_M6_REVIEW2_UNSET_BASE}/v1/chat",
+    ] {
+        let (path, msg) = semantic(
+            sandbox(false, None)
+                .validate_spec_yaml(&doc_mode_spec(sse_path), true)
+                .unwrap_err(),
+        );
+        assert_eq!(path, "/scenarios/0/steps/0", "{sse_path}");
+        assert!(msg.contains("--allow-external-llm"), "{sse_path}: {msg}");
+    }
+    // A relative (or templated '/'-rooted) path still dials the loopback spec target.
+    for sse_path in ["/v1/chat", "/{{route}}/chat"] {
+        sandbox(false, None)
+            .validate_spec_yaml(&doc_mode_spec(sse_path), true)
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn run_test_and_validate_spec_tools_surface_the_rejection() {
     let sb = sandbox(false, None);

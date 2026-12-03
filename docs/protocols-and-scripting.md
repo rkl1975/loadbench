@@ -72,6 +72,7 @@ Implemented in [`crates/loadbench-core/src/protocols/sse.rs`](../crates/loadbenc
 - **GraphQL over SSE (`sse.preset: "graphql-sse"`):** POSTs the `graphql:` operation and ends at `event: complete`, which is not counted as an event (see [`examples/graphql-sse.yaml`](../examples/graphql-sse.yaml)).
 - Sends `Accept-Encoding: identity` so intermediates do not buffer or chunk-compress event streams.
 - Timestamps events **at `poll_frame()` arrival** (avoiding post-stream aggregation distortion).
+- Bounds memory per stream: one event (buffered partial line plus accumulated `data:` lines) is capped at 16 MiB (`MAX_SSE_EVENT_BYTES`; 1 MiB for LLM streams); a larger or never-terminated event fails the stream with a protocol error.
 - Captures total stream duration (`<step>`), **TTFE (Time To First Event)** (`<step>:ttfe`), **inter-event latency** (`<step>:inter_event`, `3x` `protocol_series_multiplier`), **event throughput (events/sec)**, and **stream completion counts** (`SseStreamSummary`, `SseFramer`; `--smoke` prints event count + TTFE).
 
 ### 5a. LLM Streaming Profiles (`--features llm`)

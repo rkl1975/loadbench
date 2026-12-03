@@ -620,3 +620,105 @@ scenarios:
     assert!(!eff.operator_managed);
     assert!(eff.pricing.is_empty());
 }
+
+/// Review round 2, finding 11: the coordinator copies `llm_operator_managed` /
+/// `llm_operator_pricing` into every worker's sharded `StartRunCommand` unchanged, and the
+/// worker-side policy built from the *received* shard enforces the strict `max_tokens` rule and
+/// the operator price floor.
+#[cfg(feature = "llm")]
+#[tokio::test]
+async fn start_run_shards_carry_coordinator_llm_policy_to_every_worker() {
+    use loadbench_cluster::data_sync::apply_worker_llm_policy;
+    use loadbench_cluster::pb::LlmModelPricing;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, Spec, validate_str_with_env};
+    use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, plan_llm_costs};
+
+    fn spec(max_tokens: &str) -> Spec {
+        let yaml = format!(
+            r#"version: "1"
+kind: "llm"
+target: "https://llm.example.com"
+pricing:
+  test-model: {{ input_per_1m: 1, output_per_1m: 2 }}
+phases:
+  - {{ name: "p", executor: "constant-vus", vus: 1, duration: "1s" }}
+scenarios:
+  - name: "chat"
+    steps:
+      - name: "ask"
+        sse:
+          path: "/v1/chat/completions"
+          json: {{ model: "test-model", stream: true{max_tokens} }}
+"#
+        );
+        validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap()
+    }
+
+    let run_id = "run-cost-policy-shard";
+    let state = Arc::new(CoordinatorState::new(run_id, Duration::from_secs(5), None));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        None,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let (client, mut streams) = fake_workers(&plaintext_sec(addr), &["w-a", "w-b"]).await;
+
+    let pricing = vec![LlmModelPricing {
+        model: "test-model".to_string(),
+        input_per_1m: 5_000_000_000,
+        output_per_1m: 1_000_000_000,
+        cached_per_1m: Some(7),
+        reasoning_per_1m: None,
+    }];
+    let mut template = start_cmd(run_id, Some(1_000_000_000));
+    template.llm_operator_managed = true;
+    template.llm_operator_pricing = pricing.clone();
+    assert_eq!(state.broadcast_start_run(template).await, 2);
+
+    let no_max = spec("");
+    let with_max = spec(", max_tokens: 10");
+    let worker_policy = OperatorPolicy::from_cli(&OperatorCliOverrides::default());
+    for stream in &mut streams {
+        let shard = next_matching(stream, |p| match p {
+            control_command::Payload::StartRun(s) => Some(s),
+            _ => None,
+        })
+        .await;
+        assert!(
+            shard.llm_operator_managed,
+            "operator flag reaches the worker"
+        );
+        assert_eq!(
+            shard.llm_operator_pricing, pricing,
+            "pricing reaches the worker"
+        );
+        assert_eq!(shard.max_estimated_cost_nano_usd, Some(500_000_000));
+
+        // Worker side, built from the received shard: strict max_tokens + operator floor.
+        let mut eff = worker_policy.intersect(&no_max.safety);
+        apply_worker_llm_policy(&mut eff, &shard);
+        assert!(eff.operator_managed);
+        assert_eq!(eff.max_estimated_cost_usd, Some(500_000_000));
+        let err = plan_llm_costs(&no_max, &eff).unwrap_err();
+        assert!(err.to_string().contains("max_tokens"), "{err}");
+        let mut eff = worker_policy.intersect(&with_max.safety);
+        apply_worker_llm_policy(&mut eff, &shard);
+        let rule = plan_llm_costs(&with_max, &eff).unwrap()[&(0, 0)].clone();
+        assert_eq!(rule.pricing.input_per_1m, 5_000_000_000, "operator floor");
+        assert_eq!(
+            rule.pricing.output_per_1m, 2_000_000_000,
+            "spec higher wins"
+        );
+    }
+
+    drop((client, streams));
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+}

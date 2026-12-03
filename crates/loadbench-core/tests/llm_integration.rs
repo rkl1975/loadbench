@@ -1133,10 +1133,31 @@ async fn loopback_priced_call_refuses_non_loopback_rendered_uri() {
     // Unroutable documentation address: the call must be refused before any dial.
     let cfg = SseConfig::new("https://203.0.113.7/v1/chat/completions".parse().unwrap());
     let call = run_llm_call(&live_connector(), &cfg, 0, &spec, &stats).await;
-    assert!(call.outcome.budget_refused);
+    // Review round 2, finding 1: a policy refusal, not a cost-cap refusal.
+    assert!(call.outcome.policy_refused);
+    assert!(!call.outcome.budget_refused);
     let err = call.stream.unwrap_err().to_string();
     assert!(err.contains("203.0.113.7"), "{err}");
     assert!(err.contains("refusing to dial"), "{err}");
     let t = stats.snapshot();
-    assert_eq!((t.calls, t.budget_refused), (0, 1));
+    assert_eq!((t.calls, t.budget_refused, t.policy_refused), (0, 0, 1));
+}
+
+/// Review round 2, finding 7: an LLM server that streams one oversized (> 1 MiB) `data:` line
+/// fails the call (aborted after headers) instead of buffering without bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_oversized_sse_event_aborts_the_llm_call() {
+    let huge = "x".repeat(loadbench_core::protocols::llm::MAX_LLM_SSE_EVENT_BYTES + 1024);
+    let mock = MockLlm::new([("/v1/chat/completions", Reply::Stream(vec![at(5, huge)]))]);
+    let addr = spawn_live_server(Arc::clone(&mock)).await;
+    let spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    let cfg = live_sse_cfg(addr, "/v1/chat/completions", &chat_body());
+    let stats = LlmRunStats::default();
+    let call = run_llm_call(&live_connector(), &cfg, 0, &spec, &stats).await;
+    let err = call.stream.unwrap_err().to_string();
+    assert!(err.contains("exceeds"), "{err}");
+    assert!(call.outcome.headers_received && call.outcome.aborted);
+    assert_eq!(call.outcome.events_decoded, 0);
+    let t = stats.snapshot();
+    assert_eq!((t.calls, t.aborted), (1, 1));
 }

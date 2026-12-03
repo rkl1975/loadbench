@@ -1663,7 +1663,16 @@ fn document_llm_dial_targets(doc: &serde_json::Value) -> Vec<LlmDialTarget> {
                 return None;
             }
             let sse_path = sse.get("path").and_then(Value::as_str).unwrap_or("");
-            let url = if sse_path.starts_with("http://") || sse_path.starts_with("https://") {
+            // Mirrors core `step_dial_url` (review round 2, finding 5): a case-insensitive
+            // absolute scheme, or a templated path that does not start with '/', is itself the
+            // dial URL (templated => never loopback, fail closed).
+            let is_absolute = ["http://", "https://"].iter().any(|prefix| {
+                sse_path
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            });
+            let is_templated = sse_path.contains("{{") || sse_path.contains("${");
+            let url = if is_absolute || (is_templated && !sse_path.starts_with('/')) {
                 sse_path
             } else {
                 step.get("target")

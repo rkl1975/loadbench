@@ -389,6 +389,13 @@ async fn agentic_loop_inner(
             run.conversation = Some(state);
             return run;
         }
+        if call.outcome.policy_refused {
+            // Refused by a safety policy before dialing (nothing sent): the task failed.
+            run.termination = AgenticTermination::Failed;
+            run.stream = call.stream;
+            run.conversation = Some(state);
+            return run;
+        }
         run.turns = turn;
         stats.turns.fetch_add(1, Ordering::Relaxed);
         let summary = match call.stream {

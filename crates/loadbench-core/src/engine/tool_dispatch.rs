@@ -73,6 +73,37 @@ fn error_output(message: impl std::fmt::Display) -> ToolOutput {
     }
 }
 
+/// `Err` when `payload` serializes to more than [`MAX_TOOL_PAYLOAD_BYTES`] (review round 2: the
+/// gRPC / MCP request payload gets the same cap as the HTTP body). Serialization stops as soon
+/// as the cap is crossed, so an oversized payload is never fully materialized as text.
+fn check_payload_size(payload: &Value) -> Result<(), ToolOutput> {
+    struct Counter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            if self.written > self.limit {
+                return Err(std::io::Error::other("tool payload too large"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let limit = MAX_TOOL_PAYLOAD_BYTES as usize;
+    let mut counter = Counter { written: 0, limit };
+    if serde_json::to_writer(&mut counter, payload).is_err() || counter.written > limit {
+        return Err(error_output(ToolTemplateError::TooLarge {
+            what: "request body",
+            limit,
+        }));
+    }
+    Ok(())
+}
+
 fn result_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -391,6 +422,9 @@ impl GrpcHandler {
                 None => return error_output(ToolTemplateError::ArgumentsNotObject),
             },
         };
+        if let Err(out) = check_payload_size(&payload) {
+            return out;
+        }
         let limit = self.timeout.unwrap_or_else(|| connector.timeouts().request);
         let call = async {
             let client = self.client(connector, vu_id).await?;
@@ -488,6 +522,9 @@ impl McpHandler {
                 None => return error_output(ToolTemplateError::ArgumentsNotObject),
             },
         };
+        if let Err(out) = check_payload_size(&payload) {
+            return out;
+        }
         let name = self.tool.as_deref().unwrap_or(called);
         // A model-named tool (wildcard / no fixed `tool`) is forwarded to the MCP server only if
         // it is a well-formed MCP tool name; never echo arbitrary model output as the method.
@@ -786,6 +823,57 @@ mod tests {
         assert!(no_arg.is_error && no_arg.content.contains("missing tool argument 'id'"));
         let nested = d.execute(call("fetch", r#"{"id":{"x":1}}"#)).await;
         assert!(nested.is_error && nested.content.contains("must be a string"));
+    }
+
+    /// Review round 2, finding 6: rendered gRPC and MCP tool payloads are capped at
+    /// `MAX_TOOL_PAYLOAD_BYTES` like the HTTP body; nothing is dialed (the unroutable targets
+    /// would otherwise fail differently, and the gRPC handler has no descriptors loaded).
+    #[tokio::test]
+    async fn grpc_and_mcp_tool_payloads_are_capped() {
+        let fanout = json!({ "a": "{q}", "b": "{q}", "c": "{q}", "d": "{q}" });
+        let h = handlers(json!({
+            "g": { "grpc": { "target": "http://192.0.2.1:9", "method": "pkg.Svc/M", "json": fanout } },
+            "m": { "mcp": { "url": "http://192.0.2.1:9/mcp", "tool": "t", "json": fanout } }
+        }));
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                crate::safety::SsrfPolicy::default(),
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let d = ToolDispatcher {
+            handlers: &h,
+            connector: &connector,
+            vu_id: 0,
+        };
+        // 20 KiB argument x 4 references = ~80 KiB rendered payload (> 64 KiB).
+        let arguments = json!({ "q": "x".repeat(20 * 1024) }).to_string();
+        for name in ["g", "m"] {
+            let out = d
+                .execute(ToolInvocation {
+                    turn: 1,
+                    call_id: "c",
+                    name,
+                    arguments: &arguments,
+                })
+                .await;
+            assert!(out.is_error, "{name}");
+            assert!(
+                out.content.contains(&MAX_TOOL_PAYLOAD_BYTES.to_string()),
+                "{name}: {}",
+                out.content
+            );
+        }
+        assert!(check_payload_size(&json!({ "q": "x".repeat(1024) })).is_ok());
+        assert!(
+            check_payload_size(&json!({ "q": "x".repeat(MAX_TOOL_PAYLOAD_BYTES as usize) }))
+                .is_err()
+        );
     }
 
     /// Review round 1, finding 9: a wildcard MCP handler never forwards a malformed

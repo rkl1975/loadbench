@@ -7929,6 +7929,23 @@ fn register_step_sensitive_headers(step: &crate::config::StepConfig, redactor: &
                 redactor.add_header_secret(v);
             }
         }
+        // Review round 2, finding 3: credentials of `agentic_loop` tool servers. A tool server
+        // that echoes its credential puts it into the tool result, the conversation, the next
+        // LLM request body and the error ring.
+        if let Some(agentic) = &sse.agentic_loop {
+            for handler in agentic.tool_handlers.values() {
+                let http = handler.http.iter().flat_map(|h| &h.headers);
+                let grpc = handler.grpc.iter().flat_map(|g| &g.metadata);
+                let mcp = handler.mcp.iter().flat_map(|m| &m.headers);
+                for (k, v) in http.chain(grpc).chain(mcp) {
+                    if (is_sensitive_header_name(k) || is_sensitive_field_name(k))
+                        && !v.contains("{{")
+                    {
+                        redactor.add_header_secret(v);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -10432,6 +10449,86 @@ mod tests {
                 "{secret}"
             );
         }
+        assert_eq!(redactor.scrub_str("application/json"), "application/json");
+    }
+
+    /// Review round 2, finding 3: `agentic_loop` tool-handler credentials (HTTP headers, gRPC
+    /// metadata, MCP headers) are tainted like step headers.
+    #[test]
+    fn register_step_sensitive_headers_taints_agentic_tool_handler_credentials() {
+        use crate::config::{
+            AgenticLoopConfig, GrpcToolHandlerConfig, HttpToolHandlerConfig, McpToolHandlerConfig,
+            SseStepConfig, StepConfig, ToolHandlerConfig,
+        };
+
+        let hdrs = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut handlers = std::collections::BTreeMap::new();
+        handlers.insert(
+            "http_tool".to_string(),
+            ToolHandlerConfig {
+                http: Some(HttpToolHandlerConfig {
+                    headers: hdrs(&[
+                        ("Authorization", "Bearer test-tool-secret-http"),
+                        ("X-Dynamic-Key", "{{rows.k}}"),
+                        ("Accept", "application/json"),
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        handlers.insert(
+            "grpc_tool".to_string(),
+            ToolHandlerConfig {
+                grpc: Some(GrpcToolHandlerConfig {
+                    metadata: hdrs(&[("x-api-key", "test-tool-secret-grpc")]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        handlers.insert(
+            "mcp_tool".to_string(),
+            ToolHandlerConfig {
+                mcp: Some(McpToolHandlerConfig {
+                    headers: hdrs(&[("authorization", "Bearer test-tool-secret-mcp")]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let step = StepConfig {
+            sse: Some(SseStepConfig {
+                path: "/v1/chat/completions".to_string(),
+                agentic_loop: Some(AgenticLoopConfig {
+                    max_turns: 2,
+                    max_context_tokens: 1000,
+                    max_tool_calls_per_turn: None,
+                    max_tool_argument_bytes: None,
+                    max_tool_result_bytes: None,
+                    tool_handlers: handlers,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let redactor = Redactor::new();
+        register_step_sensitive_headers(&step, &redactor);
+        for secret in [
+            "test-tool-secret-http",
+            "test-tool-secret-grpc",
+            "test-tool-secret-mcp",
+        ] {
+            let scrubbed = redactor.scrub_str(&format!("401: bad credential Bearer {secret}"));
+            assert!(!scrubbed.contains(secret), "{scrubbed}");
+            assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+        }
+        assert_eq!(redactor.scrub_str("{{rows.k}}"), "{{rows.k}}");
         assert_eq!(redactor.scrub_str("application/json"), "application/json");
     }
 

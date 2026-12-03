@@ -437,6 +437,12 @@ async fn read_sse_response(
                 return Ok(result);
             }
         }
+        if framer.overflowed() {
+            return Err(McpClientError::ResponseTooLarge {
+                method,
+                limit: framer.max_event_bytes(),
+            });
+        }
     }
     if let Some(event) = framer.finish(Instant::now())
         && let Some(result) = sse_event_response(event.event.as_ref(), &event.data, id, method)?

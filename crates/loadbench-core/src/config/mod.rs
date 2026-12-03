@@ -1217,6 +1217,13 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
         ["safety", "max_rps" | "max_in_flight"] => Some(Value::Number(1u64.into())),
         ["safety", "abort_on", "error_rate"] => Number::from_f64(0.5).map(Value::Number),
         ["safety", "abort_on", "min_samples"] => Some(Value::Number(1u64.into())),
+        // M6 cost fields (review round 2): coerced to numbers by `env::coercion_kind_for_pointer`.
+        ["safety", "max_estimated_cost_usd"] => Number::from_f64(1.0).map(Value::Number),
+        [
+            "pricing",
+            _,
+            "input_per_1m" | "output_per_1m" | "cached_per_1m" | "reasoning_per_1m",
+        ] => Number::from_f64(0.0).map(Value::Number),
         ["grpc", "reflection"] => Some(Value::Bool(true)),
         ["hooks", "max_operations"] => Some(Value::Number(1u64.into())),
         [
@@ -3177,6 +3184,66 @@ scenarios:
             ..Default::default()
         }];
         validate_spec_semantics(&setup_hooks_ok).unwrap();
+    }
+
+    /// Review round 2, finding 9: `${ENV}` in the M6 cost fields (`pricing.<model>.*_per_1m`,
+    /// `safety.max_estimated_cost_usd`) validates under `--allow-unresolved-env`, and still
+    /// resolves to numbers when the variables are set.
+    #[cfg(feature = "llm")]
+    #[test]
+    fn allow_unresolved_env_tolerates_placeholders_in_llm_cost_fields() {
+        let yaml = r#"
+version: "1"
+kind: "llm"
+target: "http://127.0.0.1:11434"
+safety:
+  max_estimated_cost_usd: "${COST}"
+pricing:
+  m:
+    input_per_1m: "${IN}"
+    output_per_1m: "${OUT}"
+    cached_per_1m: "${CACHED}"
+    reasoning_per_1m: "${REASONING}"
+phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s"
+    steps:
+      - sse:
+          path: "/v1/chat/completions"
+          json: { model: "m", max_tokens: 16 }
+"#;
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let ok = validate_str_with_env(
+            yaml,
+            &empty_env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("allow_unresolved_env must allow ${ENV} in LLM cost fields");
+        assert!(ok.has_unresolved_env);
+        // Strict mode still requires the variables.
+        assert!(validate_str_with_env(yaml, &empty_env, EnvOptions::default()).is_err());
+        // Resolved: typed numbers.
+        let env: HashMap<String, String> = [
+            ("COST", "1.5"),
+            ("IN", "2"),
+            ("OUT", "4"),
+            ("CACHED", "0.5"),
+            ("REASONING", "4"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let spec = validate_str_with_env(yaml, &env, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        assert!(spec.safety.max_estimated_cost_usd.is_some());
     }
 
     #[test]

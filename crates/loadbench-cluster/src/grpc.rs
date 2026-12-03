@@ -2247,17 +2247,9 @@ async fn execute_worker_spec_run(
     let _ = &mut client;
 
     let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
-    // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors.
-    crate::data_sync::apply_coordinator_llm_policy(&mut effective, &start);
-    // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget. `min` keeps
-    // any tighter local worker `--policy` cap.
-    if let Some(shard) = start.max_estimated_cost_nano_usd {
-        effective.max_estimated_cost_usd = Some(
-            effective
-                .max_estimated_cost_usd
-                .map_or(shard, |local| local.min(shard)),
-        );
-    }
+    // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors, and
+    // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
+    crate::data_sync::apply_worker_llm_policy(&mut effective, &start);
     let ssrf_policy = ssrf_policy_from_effective_policy(&effective);
     let timeouts = TransportTimeouts {
         connect: worker_spec.timeouts.connect_duration()?,

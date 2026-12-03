@@ -378,11 +378,23 @@ fn as_token_count(v: &Value) -> Option<u64> {
 }
 
 /// Output-token limit (`max_tokens` and provider equivalents) of a request body, if literal.
+///
+/// Returns the **largest** limit over every present pointer: a server may ignore one field and
+/// honour another, so a small decoy limit next to a large real one must not shrink the
+/// worst-case reservation (review round 2). If any present pointer is not a non-negative
+/// integer (templated, negative "unlimited" sentinel, `null`, ...), the limit is treated as
+/// unbounded and `None` is returned (fail closed: exit `3` under an operator cap, else the
+/// [`DEFAULT_RESERVATION_MAX_TOKENS`] / spec fallback).
 #[must_use]
 pub fn request_max_tokens(body: &Value) -> Option<u64> {
-    MAX_TOKEN_POINTERS
-        .iter()
-        .find_map(|p| body.pointer(p).and_then(as_token_count))
+    let mut max = None;
+    for pointer in MAX_TOKEN_POINTERS {
+        if let Some(v) = body.pointer(pointer) {
+            let n = as_token_count(v)?;
+            max = Some(max.map_or(n, |m: u64| m.max(n)));
+        }
+    }
+    max
 }
 
 fn is_templated(s: &str) -> bool {
@@ -1107,6 +1119,41 @@ mod tests {
         );
     }
 
+    /// Review round 2, findings 2 and 8: a small decoy limit at a higher-priority pointer must
+    /// not shrink the reservation below the limit the server may actually honour.
+    #[test]
+    fn request_max_tokens_takes_the_largest_present_limit_and_fails_closed() {
+        let decoys = [
+            serde_json::json!({"model": "m", "max_completion_tokens": 1, "max_tokens": 100000}),
+            serde_json::json!({"max_tokens": 1, "options": {"num_predict": 100000}}),
+            serde_json::json!({"max_tokens": 1, "parameters": {"max_new_tokens": 100000}}),
+            serde_json::json!({"max_tokens": "1", "generationConfig": {"maxOutputTokens": 100000}}),
+        ];
+        for body in &decoys {
+            assert_eq!(request_max_tokens(body), Some(100_000), "{body}");
+        }
+        // Any unreadable / negative / templated pointer next to a decoy: unbounded (None).
+        for body in [
+            serde_json::json!({"max_tokens": 1, "options": {"num_predict": -1}}),
+            serde_json::json!({"max_tokens": 1, "max_new_tokens": "{{n}}"}),
+            serde_json::json!({"max_completion_tokens": 1, "max_tokens": null}),
+            serde_json::json!({"max_tokens": 1.5}),
+        ] {
+            assert_eq!(request_max_tokens(&body), None, "{body}");
+        }
+        // The runtime reservation follows the largest limit too.
+        let rule = LlmCostRule {
+            model: Some("m".into()),
+            pricing: ModelPricing::FREE,
+            loopback: false,
+            fallback_max_tokens: 7,
+        };
+        let body = br#"{"max_tokens": 1, "options": {"num_predict": 100000}}"#;
+        assert_eq!(rule.max_tokens_for(Some(body)), 100_000);
+        let body = br#"{"max_tokens": 1, "options": {"num_predict": -1}}"#;
+        assert_eq!(rule.max_tokens_for(Some(body)), 7, "unbounded -> fallback");
+    }
+
     #[test]
     fn loopback_detection() {
         assert!(is_loopback_url("http://127.0.0.1:11434"));
@@ -1256,6 +1303,26 @@ mod tests {
             let rule =
                 plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap()[&(0, 0)].clone();
             assert_eq!(rule.fallback_max_tokens, 64);
+        }
+
+        /// Review round 2, findings 2 and 8: a decoy `max_tokens: 1` next to a larger provider
+        /// field reserves the larger limit, and an unbounded (`-1`) field next to a decoy no
+        /// longer satisfies the operator-cap literal-`max_tokens` rule.
+        #[test]
+        fn decoy_max_tokens_cannot_shrink_the_plan() {
+            const DECOY: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          json: { model: \"m1\", max_tokens: 1, options: { num_predict: 100000 } }\n";
+            const UNBOUNDED: &str = "      - sse:\n          path: \"/v1/chat/completions\"\n          json: { model: \"m1\", max_tokens: 1, options: { num_predict: -1 } }\n";
+            let s = spec("llm", "https://llm.example.com", PRICING, DECOY);
+            let rule =
+                plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.fallback_max_tokens, 100_000);
+            assert_eq!(llm_dial_targets(&s)[0].max_tokens, Some(100_000));
+            let s = spec("llm", "https://llm.example.com", PRICING, UNBOUNDED);
+            let err = plan_llm_costs(&s, &managed(Some(1), free_floor())).unwrap_err();
+            assert!(err.to_string().contains("max_tokens"), "{err}");
+            assert_eq!(llm_dial_targets(&s)[0].max_tokens, None);
+            let rule = plan_llm_costs(&s, &standalone(Some(1))).unwrap()[&(0, 0)].clone();
+            assert_eq!(rule.fallback_max_tokens, DEFAULT_RESERVATION_MAX_TOKENS);
         }
 
         /// M6 integration: `sse.llm` presets (#116) are priced from `sse.llm.model` /

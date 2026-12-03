@@ -71,6 +71,12 @@ impl ArrivalSchedule {
     /// `t_k = (2 * k) / (r0 + sqrt(r0^2 + 2 * a * k))`.
     #[must_use]
     pub fn arrival_offset(&self, k: u64) -> Option<Duration> {
+        self.arrival_offset_f(k as f64)
+    }
+
+    /// Continuous-index variant of [`Self::arrival_offset`]: schedule offset at which the
+    /// cumulative arrival count reaches `kf` (`kf >= 0`).
+    fn arrival_offset_f(&self, kf: f64) -> Option<Duration> {
         let dur_secs = self.duration().as_secs_f64();
         if dur_secs <= 0.0 || !dur_secs.is_finite() {
             return None;
@@ -81,7 +87,7 @@ impl ArrivalSchedule {
                 if rate <= 0.0 || !rate.is_finite() {
                     return None;
                 }
-                (k as f64) / rate
+                kf / rate
             }
             Self::Ramping {
                 start_rate,
@@ -93,11 +99,10 @@ impl ArrivalSchedule {
                 if !r0.is_finite() || !r1.is_finite() || (r0 == 0.0 && r1 == 0.0) {
                     return None;
                 }
-                if k == 0 {
+                if kf <= 0.0 {
                     return Some(Duration::ZERO);
                 }
                 let total_arrivals = 0.5 * (r0 + r1) * dur_secs;
-                let kf = k as f64;
                 if kf >= total_arrivals {
                     return None;
                 }
@@ -118,6 +123,37 @@ impl ArrivalSchedule {
             return None;
         }
         Some(Duration::from_secs_f64(t_secs.max(0.0)))
+    }
+
+    /// Cumulative (continuous) number of arrivals the schedule produces by offset `s_secs`.
+    fn cumulative_arrivals(&self, s_secs: f64) -> f64 {
+        let dur_secs = self.duration().as_secs_f64();
+        if dur_secs <= 0.0 || !dur_secs.is_finite() || !s_secs.is_finite() {
+            return 0.0;
+        }
+        let s = s_secs.clamp(0.0, dur_secs);
+        match *self {
+            Self::Constant { rate, .. } => {
+                if rate.is_finite() && rate > 0.0 {
+                    rate * s
+                } else {
+                    0.0
+                }
+            }
+            Self::Ramping {
+                start_rate,
+                end_rate,
+                ..
+            } => {
+                let r0 = start_rate.max(0.0);
+                let r1 = end_rate.max(0.0);
+                if !r0.is_finite() || !r1.is_finite() {
+                    return 0.0;
+                }
+                let a = (r1 - r0) / dur_secs;
+                r0 * s + 0.5 * a * s * s
+            }
+        }
     }
 }
 
@@ -447,26 +483,371 @@ pub struct PacerControl {
     pub rate_override: Option<f64>,
 }
 
+/// Returns the override only when it is a finite, strictly positive rate.
+fn sanitize_rate_override(rate: Option<f64>) -> Option<f64> {
+    rate.filter(|r| r.is_finite() && *r > 0.0)
+}
+
+/// One piece of the piecewise arrival-count function `C(s)` over schedule time `s`.
+///
+/// * `rate_override = None`: `C(s) = c_start + N(s) - n_base` where `N` is the analytical
+///   cumulative arrival count of the configured [`ArrivalSchedule`].
+/// * `rate_override = Some(r)`: `C(s) = c_start + r * (s - s_start)`.
+///
+/// `C` is continuous across segments, so changing the rate never produces a catch-up burst or a
+/// dispatch gap: the arrival stream simply changes slope at the moment the override is applied.
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    s_start: f64,
+    c_start: f64,
+    n_base: f64,
+    rate_override: Option<f64>,
+}
+
+#[derive(Debug)]
+struct ClockState {
+    segments: Vec<Segment>,
+    paused_since: Option<Instant>,
+    paused_total: Duration,
+    rate_override: Option<f64>,
+    /// Closed-loop rate-override throttle: next free start slot.
+    next_slot: Option<Instant>,
+}
+
+/// Pause-aware, rate-override-aware mapping between real time and phase schedule time.
+///
+/// Schedule time `s` advances 1:1 with real time while running and is frozen while paused.
+/// Real time of schedule time `s` is `phase_start + s + paused_total`, i.e. resuming shifts
+/// `phase_start` and `phase_end` by the paused duration: arrivals that would have fallen inside
+/// the pause are not replayed as a catch-up burst, and dispatch lag (coordinated-omission
+/// correction) never includes the operator-requested pause.
+#[derive(Debug)]
+struct PhaseClock {
+    phase_start: Instant,
+    duration: Duration,
+    schedule: Option<ArrivalSchedule>,
+    state: Mutex<ClockState>,
+    version: watch::Sender<u64>,
+}
+
+/// What an open-loop shard should do next for arrival `k`.
+enum OpenPlan {
+    Paused,
+    Due(Instant),
+    Done,
+}
+
+/// What a closed-loop VU should do before starting its next iteration.
+enum ClosedGate {
+    Paused,
+    Wait(Instant),
+    Go,
+    Done,
+}
+
+impl PhaseClock {
+    fn new(
+        phase_start: Instant,
+        duration: Duration,
+        schedule: Option<ArrivalSchedule>,
+        initial: PacerControl,
+    ) -> Arc<Self> {
+        let clock = Arc::new(Self {
+            phase_start,
+            duration,
+            schedule,
+            state: Mutex::new(ClockState {
+                segments: vec![Segment {
+                    s_start: 0.0,
+                    c_start: 0.0,
+                    n_base: 0.0,
+                    rate_override: None,
+                }],
+                paused_since: None,
+                paused_total: Duration::ZERO,
+                rate_override: None,
+                next_slot: None,
+            }),
+            version: watch::Sender::new(0),
+        });
+        clock.apply(initial, phase_start);
+        clock
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ClockState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Schedule time (seconds, clamped to `[0, duration]`) at real time `now`.
+    fn sched_secs(&self, st: &ClockState, now: Instant) -> f64 {
+        let reference = st.paused_since.unwrap_or(now);
+        let s = reference
+            .saturating_duration_since(self.phase_start)
+            .saturating_sub(st.paused_total)
+            .as_secs_f64();
+        s.clamp(0.0, self.duration.as_secs_f64())
+    }
+
+    fn schedule_count(&self, s: f64) -> f64 {
+        self.schedule
+            .map_or(0.0, |sched| sched.cumulative_arrivals(s))
+    }
+
+    /// Continuous arrival count `C(s)`.
+    fn count_at(&self, st: &ClockState, s: f64) -> f64 {
+        let seg = st
+            .segments
+            .iter()
+            .rev()
+            .find(|seg| seg.s_start <= s)
+            .unwrap_or(&st.segments[0]);
+        match seg.rate_override {
+            Some(r) => seg.c_start + r * (s - seg.s_start).max(0.0),
+            None => seg.c_start + (self.schedule_count(s) - seg.n_base).max(0.0),
+        }
+    }
+
+    /// Schedule time at which arrival `k` is due (`C(s) = k`), or `None` past the phase.
+    fn arrival_sched_secs(&self, st: &ClockState, k: u64) -> Option<f64> {
+        let schedule = self.schedule?;
+        let kf = k as f64;
+        let seg = st
+            .segments
+            .iter()
+            .rev()
+            .find(|seg| seg.c_start <= kf)
+            .unwrap_or(&st.segments[0]);
+        let s = match seg.rate_override {
+            Some(r) => seg.s_start + (kf - seg.c_start) / r,
+            None => {
+                let n = seg.n_base + (kf - seg.c_start);
+                schedule.arrival_offset_f(n)?.as_secs_f64()
+            }
+        }
+        .max(seg.s_start);
+        if !s.is_finite() || s >= self.duration.as_secs_f64() {
+            return None;
+        }
+        Some(s)
+    }
+
+    fn real_of(&self, st: &ClockState, s: f64) -> Instant {
+        self.phase_start + Duration::from_secs_f64(s.max(0.0)) + st.paused_total
+    }
+
+    /// Real-time phase end, or `None` while paused (the end keeps moving).
+    fn end_instant(&self, st: &ClockState) -> Option<Instant> {
+        if st.paused_since.is_some() {
+            None
+        } else {
+            Some(self.phase_start + self.duration + st.paused_total)
+        }
+    }
+
+    fn current_end(&self) -> Option<Instant> {
+        self.end_instant(&self.lock())
+    }
+
+    /// Applies a new [`PacerControl`] value observed at `now`; bumps `version` on any change.
+    fn apply(&self, control: PacerControl, now: Instant) {
+        let mut changed = false;
+        {
+            let mut st = self.lock();
+            let new_override = sanitize_rate_override(control.rate_override);
+            if new_override != st.rate_override {
+                let s = self.sched_secs(&st, now);
+                let c = self.count_at(&st, s);
+                let n_base = self.schedule_count(s);
+                st.segments.push(Segment {
+                    s_start: s,
+                    c_start: c,
+                    n_base,
+                    rate_override: new_override,
+                });
+                st.rate_override = new_override;
+                st.next_slot = None;
+                changed = true;
+            }
+            match (control.paused, st.paused_since) {
+                (true, None) => {
+                    st.paused_since = Some(now);
+                    changed = true;
+                }
+                (false, Some(since)) => {
+                    let paused_for = now.saturating_duration_since(since);
+                    st.paused_total = st.paused_total.saturating_add(paused_for);
+                    st.paused_since = None;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            self.version.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    fn plan_open(&self, k: u64) -> OpenPlan {
+        let st = self.lock();
+        if st.paused_since.is_some() {
+            return OpenPlan::Paused;
+        }
+        match self.arrival_sched_secs(&st, k) {
+            Some(s) => OpenPlan::Due(self.real_of(&st, s)),
+            None => OpenPlan::Done,
+        }
+    }
+
+    fn gate_closed(&self, now: Instant, reserved: bool) -> ClosedGate {
+        let mut st = self.lock();
+        if st.paused_since.is_some() {
+            return ClosedGate::Paused;
+        }
+        if self.end_instant(&st).is_some_and(|end| now >= end) {
+            return ClosedGate::Done;
+        }
+        if reserved {
+            return ClosedGate::Go;
+        }
+        let Some(rate) = st.rate_override else {
+            return ClosedGate::Go;
+        };
+        let slot = st.next_slot.map_or(now, |n| n.max(now));
+        st.next_slot = Some(slot + Duration::from_secs_f64(1.0 / rate));
+        if slot > now {
+            ClosedGate::Wait(slot)
+        } else {
+            ClosedGate::Go
+        }
+    }
+
+    /// Real time of schedule offset `offset`, or `None` while paused.
+    fn real_of_offset(&self, offset: Duration) -> Option<Instant> {
+        let st = self.lock();
+        if st.paused_since.is_some() {
+            None
+        } else {
+            Some(self.real_of(&st, offset.as_secs_f64()))
+        }
+    }
+
+    fn finished(&self, now: Instant) -> bool {
+        self.current_end().is_some_and(|end| now >= end)
+    }
+}
+
+/// Spawns a task mirroring `control` into `clock` until aborted or the sender is dropped.
+fn spawn_control_task(
+    clock: Arc<PhaseClock>,
+    mut control: watch::Receiver<PacerControl>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while control.changed().await.is_ok() {
+            let value = *control.borrow_and_update();
+            clock.apply(value, Instant::now());
+        }
+    })
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Controlled variant of [`run_phase_two_stage`] honouring a live [`PacerControl`].
 ///
-/// `dispatch_cancel` always overrides `paused`. On resume, `phase_start`/`phase_end` shift by
-/// the paused duration so no catch-up burst occurs.
-// M8 stub: `control` is ignored until B1 lands the controlled pacer.
-#[allow(dead_code)]
+/// * `paused`: no new iteration is dispatched (open-loop arrivals and closed-loop VU starts);
+///   in-flight iterations keep running. On resume, `phase_start`/`phase_end` shift by the paused
+///   duration so no catch-up burst occurs and dispatch lag (CO correction) excludes the pause.
+/// * `rate_override`: open-loop phases switch to the given constant arrival rate (iterations/sec)
+///   with a continuous arrival count, so changes are applied without bursts or gaps; clearing it
+///   resumes the configured schedule from the current schedule time. Closed-loop phases treat it
+///   as a global iteration-start rate cap. Non-finite or `<= 0` overrides are ignored (callers
+///   clamp to `EffectivePolicy.max_rps`).
+/// * `dispatch_cancel` / `force_cancel` always win over `paused`, including while paused.
 pub(crate) async fn run_phase_controlled<F, Fut>(
     schedule: PhaseSchedule,
     config: PacerConfig,
     dispatch_cancel: watch::Receiver<bool>,
     force_cancel: watch::Receiver<bool>,
-    control: watch::Receiver<PacerControl>,
+    mut control: watch::Receiver<PacerControl>,
     handler: F,
 ) -> PhaseSummary
 where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    drop(control);
-    run_phase_two_stage(schedule, config, dispatch_cancel, force_cancel, handler).await
+    let phase_start = Instant::now();
+    let handler = Arc::new(handler);
+    let arrival = match schedule {
+        PhaseSchedule::ConstantArrivalRate { rate, duration, .. } => {
+            Some(ArrivalSchedule::Constant { rate, duration })
+        }
+        PhaseSchedule::RampingArrivalRate {
+            start_rate,
+            end_rate,
+            duration,
+            ..
+        } => Some(ArrivalSchedule::Ramping {
+            start_rate,
+            end_rate,
+            duration,
+        }),
+        PhaseSchedule::ConstantVus { .. } | PhaseSchedule::RampingVus { .. } => None,
+    };
+    let initial = *control.borrow_and_update();
+    let clock = PhaseClock::new(phase_start, schedule.duration(), arrival, initial);
+    let control_task = spawn_control_task(Arc::clone(&clock), control);
+
+    let summary = match schedule {
+        PhaseSchedule::ConstantArrivalRate { max_in_flight, .. }
+        | PhaseSchedule::RampingArrivalRate { max_in_flight, .. } => {
+            let arrival = arrival.unwrap_or(ArrivalSchedule::Constant {
+                rate: 0.0,
+                duration: Duration::ZERO,
+            });
+            run_open_loop(
+                arrival,
+                max_in_flight,
+                Arc::clone(&clock),
+                config,
+                dispatch_cancel,
+                force_cancel,
+                handler,
+            )
+            .await
+        }
+        PhaseSchedule::ConstantVus { vus, .. } => {
+            run_constant_vus(
+                vus,
+                Arc::clone(&clock),
+                dispatch_cancel,
+                force_cancel,
+                handler,
+            )
+            .await
+        }
+        PhaseSchedule::RampingVus {
+            start_vus,
+            end_vus,
+            duration,
+        } => {
+            run_ramping_vus(
+                start_vus,
+                end_vus,
+                duration,
+                Arc::clone(&clock),
+                dispatch_cancel,
+                force_cancel,
+                handler,
+            )
+            .await
+        }
+    };
+    control_task.abort();
+    summary
 }
 
 /// Two-stage cancellation variant of [`run_phase`]:
@@ -484,75 +865,16 @@ where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let phase_start = Instant::now();
-    let handler = Arc::new(handler);
-
-    match schedule {
-        PhaseSchedule::ConstantArrivalRate {
-            rate,
-            duration,
-            max_in_flight,
-        } => {
-            run_open_loop(
-                ArrivalSchedule::Constant { rate, duration },
-                max_in_flight,
-                phase_start,
-                config,
-                dispatch_cancel,
-                force_cancel,
-                handler,
-            )
-            .await
-        }
-        PhaseSchedule::RampingArrivalRate {
-            start_rate,
-            end_rate,
-            duration,
-            max_in_flight,
-        } => {
-            run_open_loop(
-                ArrivalSchedule::Ramping {
-                    start_rate,
-                    end_rate,
-                    duration,
-                },
-                max_in_flight,
-                phase_start,
-                config,
-                dispatch_cancel,
-                force_cancel,
-                handler,
-            )
-            .await
-        }
-        PhaseSchedule::ConstantVus { vus, duration } => {
-            run_constant_vus(
-                vus,
-                duration,
-                phase_start,
-                dispatch_cancel,
-                force_cancel,
-                handler,
-            )
-            .await
-        }
-        PhaseSchedule::RampingVus {
-            start_vus,
-            end_vus,
-            duration,
-        } => {
-            run_ramping_vus(
-                start_vus,
-                end_vus,
-                duration,
-                phase_start,
-                dispatch_cancel,
-                force_cancel,
-                handler,
-            )
-            .await
-        }
-    }
+    let (_control_tx, control_rx) = watch::channel(PacerControl::default());
+    run_phase_controlled(
+        schedule,
+        config,
+        dispatch_cancel,
+        force_cancel,
+        control_rx,
+        handler,
+    )
+    .await
 }
 
 async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
@@ -569,7 +891,7 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
 async fn run_open_loop<F, Fut>(
     schedule: ArrivalSchedule,
     max_in_flight: usize,
-    phase_start: Instant,
+    clock: Arc<PhaseClock>,
     config: PacerConfig,
     dispatch_cancel: watch::Receiver<bool>,
     force_cancel: watch::Receiver<bool>,
@@ -579,6 +901,7 @@ where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    let phase_start = clock.phase_start;
     let pool = VuSlotPool::new(max_in_flight);
     let shard_count = config
         .shard_override
@@ -597,36 +920,54 @@ where
         let interrupted = Arc::clone(&interrupted);
         let mut dispatch_cancel_rx = dispatch_cancel.clone();
         let mut force_cancel_rx = force_cancel.clone();
+        let clock = Arc::clone(&clock);
+        let mut version_rx = clock.version.subscribe();
 
         shard_handles.spawn(async move {
             let mut in_flight_tasks = JoinSet::new();
             let mut k = shard_id as u64;
             let stride = shard_count as u64;
             let mut catchup_count = 0usize;
+            let mut just_slept = false;
 
             loop {
                 if *dispatch_cancel_rx.borrow() || *force_cancel_rx.borrow() {
                     break;
                 }
-                let Some(offset) = schedule.arrival_offset(k) else {
-                    break;
+                version_rx.borrow_and_update();
+                let t_k = match clock.plan_open(k) {
+                    OpenPlan::Done => break,
+                    OpenPlan::Paused => {
+                        just_slept = true;
+                        tokio::select! {
+                            biased;
+                            () = wait_for_cancel(&mut force_cancel_rx) => break,
+                            () = wait_for_cancel(&mut dispatch_cancel_rx) => break,
+                            _ = version_rx.changed() => {}
+                        }
+                        continue;
+                    }
+                    OpenPlan::Due(t_k) => t_k,
                 };
-                let t_k = phase_start + offset;
                 let now = Instant::now();
 
                 if t_k > now {
-                    catchup_count = 0;
+                    just_slept = true;
                     let deadline = tokio::time::Instant::from_std(t_k);
                     tokio::select! {
                         biased;
-                        () = wait_for_cancel(&mut force_cancel_rx) => {
-                            break;
-                        }
-                        () = wait_for_cancel(&mut dispatch_cancel_rx) => {
-                            break;
-                        }
+                        () = wait_for_cancel(&mut force_cancel_rx) => break,
+                        () = wait_for_cancel(&mut dispatch_cancel_rx) => break,
+                        _ = version_rx.changed() => {}
                         () = tokio::time::sleep_until(deadline) => {}
                     }
+                    // Re-plan: the control may have paused or re-timed arrival `k`.
+                    continue;
+                }
+
+                if just_slept {
+                    catchup_count = 0;
+                    just_slept = false;
                 } else {
                     catchup_count += 1;
                     if config.catchup_yield_every > 0
@@ -717,10 +1058,27 @@ where
     }
 }
 
+/// Shared counters for closed-loop VU tasks.
+#[derive(Clone)]
+struct VuCounters {
+    dispatched: Arc<AtomicU64>,
+    completed: Arc<AtomicU64>,
+    iter_counter: Arc<AtomicU64>,
+}
+
+impl VuCounters {
+    fn new() -> Self {
+        Self {
+            dispatched: Arc::new(AtomicU64::new(0)),
+            completed: Arc::new(AtomicU64::new(0)),
+            iter_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
 async fn run_constant_vus<F, Fut>(
     vus: usize,
-    duration: Duration,
-    phase_start: Instant,
+    clock: Arc<PhaseClock>,
     dispatch_cancel: watch::Receiver<bool>,
     force_cancel: watch::Receiver<bool>,
     handler: Arc<F>,
@@ -729,34 +1087,21 @@ where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let phase_end = phase_start + duration;
-    let dispatched = Arc::new(AtomicU64::new(0));
-    let completed = Arc::new(AtomicU64::new(0));
+    let phase_start = clock.phase_start;
+    let counters = VuCounters::new();
     let interrupted = Arc::new(AtomicU64::new(0));
-    let iter_counter = Arc::new(AtomicU64::new(0));
 
     let mut handles = JoinSet::new();
     for vu_id in 0..vus {
-        let handler = Arc::clone(&handler);
-        let dispatched = Arc::clone(&dispatched);
-        let completed = Arc::clone(&completed);
-        let iter_counter = Arc::clone(&iter_counter);
-        let dispatch_cancel_rx = dispatch_cancel.clone();
-        let force_cancel_rx = force_cancel.clone();
-
-        handles.spawn(async move {
-            run_vu_loop(
-                vu_id,
-                phase_end,
-                dispatch_cancel_rx,
-                force_cancel_rx,
-                dispatched,
-                completed,
-                iter_counter,
-                handler,
-            )
-            .await;
-        });
+        handles.spawn(run_vu_loop(
+            vu_id,
+            Arc::clone(&clock),
+            dispatch_cancel.clone(),
+            force_cancel.clone(),
+            None,
+            counters.clone(),
+            Arc::clone(&handler),
+        ));
     }
 
     while let Some(res) = handles.join_next().await {
@@ -766,19 +1111,76 @@ where
     }
 
     PhaseSummary {
-        dispatched_iterations: dispatched.load(Ordering::Relaxed),
-        completed_iterations: completed.load(Ordering::Relaxed),
+        dispatched_iterations: counters.dispatched.load(Ordering::Relaxed),
+        completed_iterations: counters.completed.load(Ordering::Relaxed),
         dropped_iterations: 0,
         interrupted_iterations: interrupted.load(Ordering::Relaxed),
         elapsed: phase_start.elapsed(),
     }
 }
 
+/// Waits until the (pause-shifted) real time of ramp offset `offset`.
+///
+/// Returns `false` if cancelled or the phase finished while waiting.
+async fn wait_ramp_target(
+    clock: &PhaseClock,
+    offset: Duration,
+    dispatch_cancel: &mut watch::Receiver<bool>,
+    force_cancel: &mut watch::Receiver<bool>,
+    version_rx: &mut watch::Receiver<u64>,
+) -> bool {
+    loop {
+        if *dispatch_cancel.borrow() || *force_cancel.borrow() || clock.finished(Instant::now()) {
+            return false;
+        }
+        version_rx.borrow_and_update();
+        let target = clock.real_of_offset(offset);
+        if let Some(t) = target
+            && t <= Instant::now()
+        {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_cancel(dispatch_cancel) => return false,
+            () = wait_for_cancel(force_cancel) => return false,
+            _ = version_rx.changed() => {}
+            () = sleep_until_opt(target) => {}
+        }
+    }
+}
+
+fn spawn_ramping_vu<F, Fut>(
+    handles: &mut JoinSet<()>,
+    vu_id: usize,
+    clock: &Arc<PhaseClock>,
+    dispatch_cancel: &watch::Receiver<bool>,
+    force_cancel: &watch::Receiver<bool>,
+    counters: &VuCounters,
+    handler: &Arc<F>,
+) -> watch::Sender<bool>
+where
+    F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (stop_tx, stop_rx) = watch::channel(false);
+    handles.spawn(run_vu_loop(
+        vu_id,
+        Arc::clone(clock),
+        dispatch_cancel.clone(),
+        force_cancel.clone(),
+        Some(stop_rx),
+        counters.clone(),
+        Arc::clone(handler),
+    ));
+    stop_tx
+}
+
 async fn run_ramping_vus<F, Fut>(
     start_vus: usize,
     end_vus: usize,
     duration: Duration,
-    phase_start: Instant,
+    clock: Arc<PhaseClock>,
     mut dispatch_cancel: watch::Receiver<bool>,
     mut force_cancel: watch::Receiver<bool>,
     handler: Arc<F>,
@@ -787,101 +1189,68 @@ where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let phase_end = phase_start + duration;
-    let dispatched = Arc::new(AtomicU64::new(0));
-    let completed = Arc::clone(&Arc::new(AtomicU64::new(0)));
+    let phase_start = clock.phase_start;
+    let counters = VuCounters::new();
     let interrupted = Arc::new(AtomicU64::new(0));
-    let iter_counter = Arc::new(AtomicU64::new(0));
+    let mut version_rx = clock.version.subscribe();
 
     let mut handles = JoinSet::new();
     let mut vu_stop_txs: Vec<watch::Sender<bool>> = Vec::new();
 
     // Spawn initial VUs.
     for vu_id in 0..start_vus {
-        let (stop_tx, stop_rx) = watch::channel(false);
-        vu_stop_txs.push(stop_tx);
-        spawn_ramping_vu(
+        vu_stop_txs.push(spawn_ramping_vu(
             &mut handles,
             vu_id,
-            phase_end,
-            dispatch_cancel.clone(),
-            force_cancel.clone(),
-            stop_rx,
-            Arc::clone(&dispatched),
-            Arc::clone(&completed),
-            Arc::clone(&iter_counter),
-            Arc::clone(&handler),
-        );
+            &clock,
+            &dispatch_cancel,
+            &force_cancel,
+            &counters,
+            &handler,
+        ));
     }
 
     if end_vus > start_vus && !duration.is_zero() {
         let delta = end_vus - start_vus;
         let dur_secs = duration.as_secs_f64();
         for i in 0..delta {
-            if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
-                break;
-            }
             let offset = Duration::from_secs_f64(dur_secs * ((i as f64 + 0.5) / delta as f64));
-            let target_time = phase_start + offset;
-            if target_time > Instant::now() {
-                tokio::select! {
-                    biased;
-                    _ = dispatch_cancel.changed() => {
-                        if *dispatch_cancel.borrow() {
-                            break;
-                        }
-                    }
-                    _ = force_cancel.changed() => {
-                        if *force_cancel.borrow() {
-                            break;
-                        }
-                    }
-                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)) => {}
-                }
-            }
-            if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
+            if !wait_ramp_target(
+                &clock,
+                offset,
+                &mut dispatch_cancel,
+                &mut force_cancel,
+                &mut version_rx,
+            )
+            .await
+            {
                 break;
             }
-            let vu_id = start_vus + i;
-            let (stop_tx, stop_rx) = watch::channel(false);
-            vu_stop_txs.push(stop_tx);
-            spawn_ramping_vu(
+            vu_stop_txs.push(spawn_ramping_vu(
                 &mut handles,
-                vu_id,
-                phase_end,
-                dispatch_cancel.clone(),
-                force_cancel.clone(),
-                stop_rx,
-                Arc::clone(&dispatched),
-                Arc::clone(&completed),
-                Arc::clone(&iter_counter),
-                Arc::clone(&handler),
-            );
+                start_vus + i,
+                &clock,
+                &dispatch_cancel,
+                &force_cancel,
+                &counters,
+                &handler,
+            ));
         }
     } else if end_vus < start_vus && !duration.is_zero() {
         let delta = start_vus - end_vus;
         let dur_secs = duration.as_secs_f64();
         for i in 0..delta {
-            if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
-                break;
-            }
             let offset = Duration::from_secs_f64(dur_secs * ((i as f64 + 0.5) / delta as f64));
-            let target_time = phase_start + offset;
-            if target_time > Instant::now() {
-                tokio::select! {
-                    biased;
-                    _ = dispatch_cancel.changed() => {
-                        if *dispatch_cancel.borrow() {
-                            break;
-                        }
-                    }
-                    _ = force_cancel.changed() => {
-                        if *force_cancel.borrow() {
-                            break;
-                        }
-                    }
-                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)) => {}
-                }
+            if !wait_ramp_target(
+                &clock,
+                offset,
+                &mut dispatch_cancel,
+                &mut force_cancel,
+                &mut version_rx,
+            )
+            .await
+            {
+                break;
             }
             if let Some(stop_tx) = vu_stop_txs.pop() {
                 let _ = stop_tx.send(true);
@@ -894,97 +1263,75 @@ where
             interrupted.fetch_add(1, Ordering::Relaxed);
         }
     }
+    drop(vu_stop_txs);
 
     PhaseSummary {
-        dispatched_iterations: dispatched.load(Ordering::Relaxed),
-        completed_iterations: completed.load(Ordering::Relaxed),
+        dispatched_iterations: counters.dispatched.load(Ordering::Relaxed),
+        completed_iterations: counters.completed.load(Ordering::Relaxed),
         dropped_iterations: 0,
         interrupted_iterations: interrupted.load(Ordering::Relaxed),
         elapsed: phase_start.elapsed(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_ramping_vu<F, Fut>(
-    handles: &mut JoinSet<()>,
-    vu_id: usize,
-    phase_end: Instant,
-    dispatch_cancel: watch::Receiver<bool>,
-    mut force_cancel: watch::Receiver<bool>,
-    mut vu_stop: watch::Receiver<bool>,
-    dispatched: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    iter_counter: Arc<AtomicU64>,
-    handler: Arc<F>,
-) where
-    F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    handles.spawn(async move {
-        loop {
-            if *dispatch_cancel.borrow()
-                || *force_cancel.borrow()
-                || *vu_stop.borrow()
-                || Instant::now() >= phase_end
-            {
-                break;
-            }
-            let iter_start = Instant::now();
-            let iter_index = iter_counter.fetch_add(1, Ordering::Relaxed);
-            dispatched.fetch_add(1, Ordering::Relaxed);
-            let ctx = IterationContext {
-                vu_id,
-                iter_index,
-                scheduled_at: None,
-                iter_start,
-                clock: IterationClock::new(None, iter_start),
-            };
-            let fut = handler(ctx);
-            let deadline = tokio::time::Instant::from_std(phase_end);
-            tokio::select! {
-                biased;
-                _ = force_cancel.changed() => {
-                    if *force_cancel.borrow() {
-                        break;
-                    }
-                }
-                _ = vu_stop.changed() => {
-                    if *vu_stop.borrow() {
-                        break;
-                    }
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    break;
-                }
-                () = fut => {
-                    completed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Closed-loop VU loop: back-to-back iterations until the (pause-shifted) phase end.
+///
+/// While paused no new iteration starts; an in-flight iteration keeps running and its cut-off
+/// deadline is re-evaluated on every control change. `vu_stop` (ramp-down) ends this VU only.
 async fn run_vu_loop<F, Fut>(
     vu_id: usize,
-    phase_end: Instant,
-    dispatch_cancel: watch::Receiver<bool>,
+    clock: Arc<PhaseClock>,
+    mut dispatch_cancel: watch::Receiver<bool>,
     mut force_cancel: watch::Receiver<bool>,
-    dispatched: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    iter_counter: Arc<AtomicU64>,
+    vu_stop: Option<watch::Receiver<bool>>,
+    counters: VuCounters,
     handler: Arc<F>,
 ) where
     F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    loop {
-        if *dispatch_cancel.borrow() || *force_cancel.borrow() || Instant::now() >= phase_end {
+    // A never-firing stop channel for constant-VU phases keeps the select arms uniform.
+    let (_stop_keepalive, default_stop) = watch::channel(false);
+    let mut vu_stop = vu_stop.unwrap_or(default_stop);
+    let mut version_rx = clock.version.subscribe();
+    let mut reserved = false;
+
+    'outer: loop {
+        if *dispatch_cancel.borrow() || *force_cancel.borrow() || *vu_stop.borrow() {
             break;
         }
+        version_rx.borrow_and_update();
+        match clock.gate_closed(Instant::now(), reserved) {
+            ClosedGate::Done => break,
+            ClosedGate::Paused => {
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancel(&mut force_cancel) => break,
+                    () = wait_for_cancel(&mut dispatch_cancel) => break,
+                    () = wait_for_cancel(&mut vu_stop) => break,
+                    _ = version_rx.changed() => {}
+                }
+                continue;
+            }
+            ClosedGate::Wait(slot) => {
+                reserved = true;
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancel(&mut force_cancel) => break,
+                    () = wait_for_cancel(&mut dispatch_cancel) => break,
+                    () = wait_for_cancel(&mut vu_stop) => break,
+                    _ = version_rx.changed() => {}
+                    () = sleep_until_opt(Some(slot)) => {}
+                }
+                continue;
+            }
+            ClosedGate::Go => {}
+        }
+        reserved = false;
+
         let iter_start = Instant::now();
-        let iter_index = iter_counter.fetch_add(1, Ordering::Relaxed);
-        dispatched.fetch_add(1, Ordering::Relaxed);
+        let iter_index = counters.iter_counter.fetch_add(1, Ordering::Relaxed);
+        counters.dispatched.fetch_add(1, Ordering::Relaxed);
         let ctx = IterationContext {
             vu_id,
             iter_index,
@@ -993,19 +1340,20 @@ async fn run_vu_loop<F, Fut>(
             clock: IterationClock::new(None, iter_start),
         };
         let fut = handler(ctx);
-        let deadline = tokio::time::Instant::from_std(phase_end);
-        tokio::select! {
-            biased;
-            _ = force_cancel.changed() => {
-                if *force_cancel.borrow() {
+        tokio::pin!(fut);
+        loop {
+            version_rx.borrow_and_update();
+            let deadline = clock.current_end();
+            tokio::select! {
+                biased;
+                () = wait_for_cancel(&mut force_cancel) => break 'outer,
+                () = wait_for_cancel(&mut vu_stop) => break 'outer,
+                _ = version_rx.changed() => {}
+                () = sleep_until_opt(deadline) => break 'outer,
+                () = &mut fut => {
+                    counters.completed.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                break;
-            }
-            () = fut => {
-                completed.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1364,5 +1712,348 @@ mod tests {
                 summary.dispatched_iterations
             );
         }
+    }
+
+    fn approx(a: Instant, b: Instant) -> bool {
+        let d = if a > b { a - b } else { b - a };
+        d < Duration::from_micros(5)
+    }
+
+    #[test]
+    fn phase_clock_default_control_matches_analytical_offsets() {
+        let start = Instant::now();
+        for sched in [
+            ArrivalSchedule::Constant {
+                rate: 37.0,
+                duration: Duration::from_secs(10),
+            },
+            ArrivalSchedule::Ramping {
+                start_rate: 100.0,
+                end_rate: 1_000.0,
+                duration: Duration::from_secs(120),
+            },
+        ] {
+            let clock = PhaseClock::new(
+                start,
+                sched.duration(),
+                Some(sched),
+                PacerControl::default(),
+            );
+            for k in [0u64, 1, 2, 17, 300, 369, 370, 1_234, 54_999, 66_000] {
+                match (clock.plan_open(k), sched.arrival_offset(k)) {
+                    (OpenPlan::Due(t), Some(offset)) => assert_eq!(t, start + offset, "k={k}"),
+                    (OpenPlan::Done, None) => {}
+                    _ => panic!("k={k}: controlled plan diverges from analytical offset"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_clock_pause_resume_shifts_schedule_and_override_is_continuous() {
+        let start = Instant::now();
+        let sched = ArrivalSchedule::Constant {
+            rate: 10.0,
+            duration: Duration::from_secs(10),
+        };
+        let clock = PhaseClock::new(
+            start,
+            sched.duration(),
+            Some(sched),
+            PacerControl::default(),
+        );
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        // Pause at 1 s for 2 s: arrival k=20 (schedule 2 s) moves from 2 s to 4 s real time.
+        clock.apply(
+            PacerControl {
+                paused: true,
+                rate_override: None,
+            },
+            at(1_000),
+        );
+        assert!(matches!(clock.plan_open(20), OpenPlan::Paused));
+        assert!(
+            clock.current_end().is_none(),
+            "phase end is open while paused"
+        );
+        clock.apply(PacerControl::default(), at(3_000));
+        let OpenPlan::Due(t20) = clock.plan_open(20) else {
+            panic!("due")
+        };
+        assert!(approx(t20, at(4_000)));
+        // Arrivals before the pause are late, never pulled into a catch-up burst at resume:
+        // their real time is shifted by the full pause too (CO lag excludes the pause).
+        let OpenPlan::Due(t5) = clock.plan_open(5) else {
+            panic!("due")
+        };
+        assert!(approx(t5, at(2_500)));
+        assert_eq!(clock.current_end(), Some(at(12_000)));
+
+        // Override to 100 rps at real 5 s (schedule 3 s, C=30): k=40 due 0.1 s later.
+        clock.apply(
+            PacerControl {
+                paused: false,
+                rate_override: Some(100.0),
+            },
+            at(5_000),
+        );
+        let OpenPlan::Due(t40) = clock.plan_open(40) else {
+            panic!("due")
+        };
+        assert!(approx(t40, at(5_100)));
+        // Earlier arrivals keep their original slots (no gap, no double dispatch).
+        let OpenPlan::Due(t29) = clock.plan_open(29) else {
+            panic!("due")
+        };
+        assert!(approx(t29, at(4_900)));
+
+        // Clear at real 6 s (schedule 4 s, C=130): schedule resumes at 10 rps from there.
+        clock.apply(PacerControl::default(), at(6_000));
+        let OpenPlan::Due(t140) = clock.plan_open(140) else {
+            panic!("due")
+        };
+        assert!(approx(t140, at(7_000)));
+
+        // Past the (shifted) phase end there are no more arrivals.
+        assert!(matches!(clock.plan_open(1_000_000), OpenPlan::Done));
+    }
+
+    #[test]
+    fn phase_clock_ignores_invalid_overrides() {
+        let start = Instant::now();
+        let sched = ArrivalSchedule::Constant {
+            rate: 10.0,
+            duration: Duration::from_secs(10),
+        };
+        let clock = PhaseClock::new(
+            start,
+            sched.duration(),
+            Some(sched),
+            PacerControl::default(),
+        );
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            clock.apply(
+                PacerControl {
+                    paused: false,
+                    rate_override: Some(bad),
+                },
+                start + Duration::from_secs(1),
+            );
+            let OpenPlan::Due(t) = clock.plan_open(30) else {
+                panic!("due")
+            };
+            assert!(
+                approx(t, start + Duration::from_secs(3)),
+                "{bad} must be ignored"
+            );
+        }
+        assert_eq!(
+            *clock.version.borrow(),
+            0,
+            "invalid overrides never bump the version"
+        );
+    }
+
+    /// `(iter_start, scheduled_at)` per dispatched iteration.
+    type DispatchLog = Arc<Mutex<Vec<(Instant, Option<Instant>)>>>;
+
+    fn recording_handler(
+        log: DispatchLog,
+    ) -> impl Fn(IterationContext) -> std::future::Ready<()> + Send + Sync + 'static {
+        move |ctx: IterationContext| {
+            log.lock().unwrap().push((ctx.iter_start, ctx.scheduled_at));
+            std::future::ready(())
+        }
+    }
+
+    fn count_between(log: &[(Instant, Option<Instant>)], from: Instant, to: Instant) -> usize {
+        log.iter().filter(|(t, _)| *t >= from && *t < to).count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_loop_pause_stops_dispatch_and_resume_has_no_burst_or_co_skew() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (_dispatch_tx, dispatch_rx) = watch::channel(false);
+        let (_force_tx, force_rx) = watch::channel(false);
+        let (control_tx, control_rx) = watch::channel(PacerControl::default());
+
+        let controller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let paused_at = Instant::now();
+            control_tx.send_modify(|c| c.paused = true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let resumed_at = Instant::now();
+            control_tx.send_modify(|c| c.paused = false);
+            (paused_at, resumed_at, control_tx)
+        });
+
+        let t0 = Instant::now();
+        let summary = run_phase_controlled(
+            PhaseSchedule::ConstantArrivalRate {
+                rate: 100.0,
+                duration: Duration::from_millis(1_200),
+                max_in_flight: 64,
+            },
+            PacerConfig::default(),
+            dispatch_rx,
+            force_rx,
+            control_rx,
+            recording_handler(Arc::clone(&log)),
+        )
+        .await;
+        let (paused_at, resumed_at, _control_tx) = controller.await.unwrap();
+        let log = log.lock().unwrap().clone();
+
+        let grace = Duration::from_millis(15);
+        assert_eq!(
+            count_between(&log, paused_at + grace, resumed_at),
+            0,
+            "no dispatch while paused"
+        );
+        // 100 rps over 200 ms ~= 20; a catch-up burst would add the ~50 skipped arrivals.
+        let after = count_between(&log, resumed_at, resumed_at + Duration::from_millis(200));
+        assert!(after <= 26, "resume must not burst (saw {after} in 200 ms)");
+        // Every arrival is dispatched exactly once and the phase end was shifted by the pause.
+        assert_eq!(summary.dispatched_iterations, 120);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1_650),
+            "{:?}",
+            t0.elapsed()
+        );
+        // CO: dispatch lag after resume excludes the pause.
+        for (iter_start, scheduled_at) in log.iter().filter(|(t, _)| *t >= resumed_at) {
+            let lag = iter_start.saturating_duration_since(scheduled_at.unwrap());
+            assert!(lag < Duration::from_millis(60), "post-resume lag {lag:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_loop_rate_override_scales_up_and_down_smoothly() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (_dispatch_tx, dispatch_rx) = watch::channel(false);
+        let (_force_tx, force_rx) = watch::channel(false);
+        let (control_tx, control_rx) = watch::channel(PacerControl::default());
+
+        let controller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let up_at = Instant::now();
+            control_tx.send_modify(|c| c.rate_override = Some(200.0));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let down_at = Instant::now();
+            control_tx.send_modify(|c| c.rate_override = Some(20.0));
+            (up_at, down_at, control_tx)
+        });
+
+        run_phase_controlled(
+            PhaseSchedule::ConstantArrivalRate {
+                rate: 50.0,
+                duration: Duration::from_millis(1_600),
+                max_in_flight: 64,
+            },
+            PacerConfig::default(),
+            dispatch_rx,
+            force_rx,
+            control_rx,
+            recording_handler(Arc::clone(&log)),
+        )
+        .await;
+        let (up_at, down_at, _control_tx) = controller.await.unwrap();
+        let log = log.lock().unwrap().clone();
+
+        let ms = Duration::from_millis;
+        // Switch-over is smooth: first 50 ms at 200 rps ~= 10 (no burst).
+        let switch = count_between(&log, up_at, up_at + ms(50));
+        assert!(switch <= 14, "no burst at override (saw {switch})");
+        let high = count_between(&log, up_at + ms(50), up_at + ms(550));
+        assert!(
+            (80..=120).contains(&high),
+            "200 rps over 0.5 s ~= 100, saw {high}"
+        );
+        let low = count_between(&log, down_at + ms(50), down_at + ms(550));
+        assert!(
+            (6..=14).contains(&low),
+            "20 rps over 0.5 s ~= 10, saw {low}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_cancel_wins_while_paused_for_open_and_closed_loop() {
+        for schedule in [
+            PhaseSchedule::ConstantArrivalRate {
+                rate: 100.0,
+                duration: Duration::from_secs(30),
+                max_in_flight: 4,
+            },
+            PhaseSchedule::ConstantVus {
+                vus: 2,
+                duration: Duration::from_secs(30),
+            },
+            PhaseSchedule::RampingVus {
+                start_vus: 1,
+                end_vus: 4,
+                duration: Duration::from_secs(30),
+            },
+        ] {
+            let (dispatch_tx, dispatch_rx) = watch::channel(false);
+            let (_force_tx, force_rx) = watch::channel(false);
+            // Paused before the phase even starts.
+            let (_control_tx, control_rx) = watch::channel(PacerControl {
+                paused: true,
+                rate_override: None,
+            });
+            let stopper = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = dispatch_tx.send(true);
+            });
+            let t0 = Instant::now();
+            let summary = tokio::time::timeout(
+                Duration::from_secs(3),
+                run_phase_controlled(
+                    schedule,
+                    PacerConfig::default(),
+                    dispatch_rx,
+                    force_rx,
+                    control_rx,
+                    |_ctx| async {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    },
+                ),
+            )
+            .await
+            .expect("dispatch_cancel must end a paused phase");
+            stopper.await.unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(1), "{schedule:?}");
+            assert_eq!(summary.dispatched_iterations, 0, "{schedule:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_loop_rate_override_caps_iteration_starts() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (_dispatch_tx, dispatch_rx) = watch::channel(false);
+        let (_force_tx, force_rx) = watch::channel(false);
+        let (_control_tx, control_rx) = watch::channel(PacerControl {
+            paused: false,
+            rate_override: Some(40.0),
+        });
+        let summary = run_phase_controlled(
+            PhaseSchedule::ConstantVus {
+                vus: 4,
+                duration: Duration::from_millis(500),
+            },
+            PacerConfig::default(),
+            dispatch_rx,
+            force_rx,
+            control_rx,
+            recording_handler(Arc::clone(&log)),
+        )
+        .await;
+        // 40 rps over 0.5 s ~= 20 starts (unthrottled no-op handlers would run far more).
+        assert!(
+            (15..=25).contains(&summary.dispatched_iterations),
+            "dispatched {}",
+            summary.dispatched_iterations
+        );
     }
 }

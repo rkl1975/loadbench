@@ -1,10 +1,10 @@
 # ADR-0013: Add Automated Capacity Discovery (`find-limit`), Multi-Run Statistical Gates (`compare`), and Pure-Rust Traffic Replay (`v0.7.0`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0002`, `ADR-0003`, `ADR-0004` (`OperatorPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`Coordinator`), `ADR-0008`, `ADR-0009` (`RunHistoryStore`)
-- **Related Issues / PRs:** Milestone `#7` (M7 / `v0.7.0`), Epics `#122`, `#126`, `#130`
+- **Related Issues / PRs:** Milestone `#7` (M7 / `v0.7.0`), Epics `#122`, `#126`, `#130`, PR `#188`
 - **Affected Subsystems:** `loadbench-core` (`config/{env,types,lifecycle}.rs`, `engine/{mod,pacer,lifecycle,runner}.rs`, `metrics/mod.rs`, `safety/policy.rs`), `loadbench-report` (`diff.rs`, `json.rs`, `store.rs`, `stats.rs`), `loadbench-cli` (`commands/{mod,run,mcp,cluster,find_limit,compare,replay}.rs`), `loadbench-mcp` (`sandbox.rs`, `tools.rs`), `schemas/loadbench-spec.v1.json`
 
 ---

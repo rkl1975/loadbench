@@ -7,7 +7,8 @@
 //! Security model (ADR-0012 Driver 2): tool arguments are produced by the model and therefore
 //! untrusted. They can never change *where* a request goes:
 //!
-//! - the `scheme://host[:port]` origin of every HTTP / gRPC tool is static YAML (placeholders are
+//! - the `scheme://host[:port]` origin of every HTTP / gRPC tool (and the whole endpoint URL of
+//!   every MCP tool, M6 #179) is static YAML (placeholders are
 //!   rejected there) and is checked against the run's `EffectivePolicy` SSRF policy before load;
 //! - `{arg}` placeholders are allowed only in the URL path and query, and every substituted value
 //!   is encoded with [`percent_encoding::NON_ALPHANUMERIC`] (so `/`, `?`, `#`, `%`, `.` and `@`
@@ -24,9 +25,57 @@ use serde_json::{Map, Value};
 use super::ConfigError;
 use super::types::{
     AgenticLoopConfig, GrpcToolHandlerConfig, HttpToolHandlerConfig, MAX_TOOL_HANDLERS,
-    MAX_TOOL_PAYLOAD_BYTES, MockToolHandlerConfig, TOOL_HANDLER_WILDCARD, ToolHandlerConfig,
-    parse_duration,
+    MAX_TOOL_PAYLOAD_BYTES, McpToolHandlerConfig, MockToolHandlerConfig, TOOL_HANDLER_WILDCARD,
+    ToolHandlerConfig, parse_duration,
 };
+
+/// MCP session header assigned by the server in the `initialize` response.
+pub const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+/// Negotiated MCP protocol revision, sent on every request after `initialize`.
+pub const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+/// Request headers the MCP client sets itself; `tool_handlers.*.mcp.headers` may not set them.
+pub const MCP_RESERVED_HEADERS: &[&str] = &[
+    "accept",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    MCP_PROTOCOL_VERSION_HEADER,
+    MCP_SESSION_ID_HEADER,
+    "transfer-encoding",
+];
+/// Maximum length of an MCP tool name (`tool_handlers.*.mcp.tool`).
+pub const MAX_MCP_TOOL_NAME_LEN: usize = 128;
+
+/// `true` when `name` is a header the MCP client manages itself (case-insensitive).
+#[must_use]
+pub fn is_reserved_mcp_header(name: &str) -> bool {
+    MCP_RESERVED_HEADERS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(name))
+}
+
+/// Validate a static MCP endpoint URL: `http(s)://host[:port]/path[?query]` with no `{arg}`
+/// placeholders anywhere (the model can never choose where an MCP request goes).
+pub fn validate_static_mcp_url(raw: &str) -> Result<(), String> {
+    let template = ToolUrlTemplate::compile(raw)?;
+    if template.arguments().next().is_some() {
+        return Err(format!(
+            "MCP tool URL '{raw}' must be static: {{arg}} placeholders are not allowed (pass tool arguments with 'json')"
+        ));
+    }
+    Ok(())
+}
+
+/// `true` for a valid MCP tool name (`^[A-Za-z0-9_.-]{1,128}$`).
+#[must_use]
+pub fn valid_mcp_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MCP_TOOL_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
 
 /// Methods accepted by `tool_handlers.<name>.http.method`.
 pub const TOOL_HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -503,6 +552,43 @@ fn validate_grpc(cfg: &GrpcToolHandlerConfig, path: &str) -> Result<(), ConfigEr
     validate_timeout(cfg.timeout.as_deref(), &format!("{path}/timeout"))
 }
 
+fn validate_mcp(cfg: &McpToolHandlerConfig, path: &str) -> Result<(), ConfigError> {
+    let err = |suffix: &str, message: String| ConfigError::SemanticValidation {
+        instance_path: format!("{path}{suffix}"),
+        message,
+    };
+    // An unresolved `${ENV}` (deferred validation) is checked once the environment is known.
+    if !cfg.url.contains("${") {
+        validate_static_mcp_url(&cfg.url).map_err(|m| err("/url", m))?;
+    }
+    if let Some(tool) = cfg.tool.as_deref()
+        && !valid_mcp_tool_name(tool)
+    {
+        return Err(err(
+            "/tool",
+            format!(
+                "MCP tool name '{tool}' must match ^[A-Za-z0-9_.-]{{1,{MAX_MCP_TOOL_NAME_LEN}}}$"
+            ),
+        ));
+    }
+    if let Some(name) = cfg.headers.keys().find(|k| is_reserved_mcp_header(k)) {
+        return Err(err(
+            &format!("/headers/{name}"),
+            format!("header '{name}' is set by the MCP client and cannot be overridden"),
+        ));
+    }
+    if let Some(json) = &cfg.json
+        && !json.is_object()
+    {
+        return Err(err(
+            "/json",
+            "mcp.json must be a JSON object (MCP tool arguments are an object)".to_string(),
+        ));
+    }
+    validate_headers(cfg.headers.iter(), path, "headers")?;
+    validate_timeout(cfg.timeout.as_deref(), &format!("{path}/timeout"))
+}
+
 /// Validate `sse.agentic_loop.tool_handlers` (`base` is the `.../agentic_loop` pointer).
 pub(crate) fn validate_tool_handlers(
     cfg: &AgenticLoopConfig,
@@ -537,13 +623,15 @@ fn validate_tool_handler(
     if handler.stdio.is_some() {
         return Err(ConfigError::SemanticValidation {
             instance_path: format!("{path}/stdio"),
-            message: "stdio tool handlers are forbidden: loadbench never spawns tool processes; use mock, http or grpc".to_string(),
+            message: "stdio tool handlers are forbidden: loadbench never spawns tool processes; use mock, http, grpc or mcp (Streamable HTTP)".to_string(),
         });
     }
     if handler.kind().is_none() {
         return Err(ConfigError::SemanticValidation {
             instance_path: path.to_string(),
-            message: format!("tool handler '{name}' must set exactly one of mock, http or grpc"),
+            message: format!(
+                "tool handler '{name}' must set exactly one of mock, http, grpc or mcp"
+            ),
         });
     }
     if let Some(mock) = &handler.mock {
@@ -554,6 +642,9 @@ fn validate_tool_handler(
     }
     if let Some(grpc) = &handler.grpc {
         validate_grpc(grpc, &format!("{path}/grpc"))?;
+    }
+    if let Some(mcp) = &handler.mcp {
+        validate_mcp(mcp, &format!("{path}/mcp"))?;
     }
     Ok(())
 }
@@ -571,6 +662,9 @@ pub(crate) fn tool_handler_urls<'a>(
         }
         if let Some(grpc) = &handler.grpc {
             out.push((format!("{path}/grpc/target"), grpc.target.as_str()));
+        }
+        if let Some(mcp) = &handler.mcp {
+            out.push((format!("{path}/mcp/url"), mcp.url.as_str()));
         }
     }
     out
@@ -687,5 +781,50 @@ mod tests {
             t.render(Some(&args(json!({ "q": "x", "limit": [1], "flag": 1 })))),
             Err(ToolTemplateError::NotScalar("limit".to_string()))
         );
+    }
+
+    #[test]
+    fn mcp_endpoints_are_static_http_urls_and_listed_for_ssrf() {
+        assert!(validate_static_mcp_url("https://mcp.example.test/mcp").is_ok());
+        assert!(validate_static_mcp_url("http://127.0.0.1:8931/mcp?tenant=a").is_ok());
+        for bad in [
+            "ws://mcp.example.test/mcp",
+            "stdio:///usr/bin/mcp",
+            "http://mcp.example.test/{tenant}/mcp",
+            "http://{host}/mcp",
+            "http://user@mcp.example.test/mcp",
+            "http://mcp.example.test/mcp#frag",
+        ] {
+            assert!(validate_static_mcp_url(bad).is_err(), "{bad}");
+        }
+        assert!(valid_mcp_tool_name("tickets.get"));
+        assert!(valid_mcp_tool_name(&"a".repeat(MAX_MCP_TOOL_NAME_LEN)));
+        assert!(!valid_mcp_tool_name(""));
+        assert!(!valid_mcp_tool_name("bad name"));
+        assert!(!valid_mcp_tool_name(&"a".repeat(MAX_MCP_TOOL_NAME_LEN + 1)));
+        for h in [
+            "Mcp-Session-Id",
+            "MCP-PROTOCOL-VERSION",
+            "Accept",
+            "content-type",
+        ] {
+            assert!(is_reserved_mcp_header(h), "{h}");
+        }
+        assert!(!is_reserved_mcp_header("authorization"));
+
+        let cfg: AgenticLoopConfig = serde_json::from_value(json!({
+            "max_turns": 2,
+            "max_context_tokens": 100,
+            "tool_handlers": { "t": { "mcp": { "url": "http://169.254.169.254/mcp" } } }
+        }))
+        .unwrap();
+        assert_eq!(
+            tool_handler_urls(&cfg, "/a"),
+            vec![(
+                "/a/tool_handlers/t/mcp/url".to_string(),
+                "http://169.254.169.254/mcp"
+            )]
+        );
+        assert_eq!(cfg.tool_handlers["t"].kind(), Some("mcp"));
     }
 }

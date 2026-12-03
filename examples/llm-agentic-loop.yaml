@@ -9,8 +9,9 @@
 #
 # Supported profiles: `openai_chat` and `anthropic_messages` (others exit 3 at validation).
 # Tool calls are dispatched to `tool_handlers`: `mock` (seeded latency + static JSON, no I/O),
-# live `http` (static origin; `{arg}` path/query placeholders are percent-encoded) or unary
-# `grpc` (descriptors from the top-level `grpc` block). `stdio` handlers are always rejected.
+# live `http` (static origin; `{arg}` path/query placeholders are percent-encoded), unary
+# `grpc` (descriptors from the top-level `grpc` block) or `mcp` (JSON-RPC 2.0 `tools/call` on a
+# static MCP Streamable-HTTP endpoint, pure-Rust client). `stdio` handlers are always rejected.
 # Tools without a handler (and no "*" entry) get a tool error. Run reports include
 # `agent_turns` and `agent_task_success_rate`.
 version: "1"
@@ -21,6 +22,7 @@ safety:
   allow_hosts:
     - "llm.staging.example.com"
     - "tools.staging.example.com"
+    - "mcp.staging.example.com"
   max_in_flight: 8
 
 feeders:
@@ -64,6 +66,13 @@ scenarios:
                     query: { type: "string" }
                     limit: { type: "integer" }
                   required: ["query"]
+              - name: "lookup_ticket"
+                description: "Fetch a support ticket"
+                parameters:
+                  type: "object"
+                  properties:
+                    id: { type: "string" }
+                  required: ["id"]
           agentic_loop:
             max_turns: 6                   # LLM requests per task (1..=256)
             max_context_tokens: 16000      # bound on each request's ceil(chars/4) prompt estimate
@@ -80,6 +89,14 @@ scenarios:
                   method: "GET"
                   url: "https://tools.staging.example.com/v1/search/{query}?limit={limit}"
                   timeout: "2s"
+              lookup_ticket:               # live MCP server over Streamable HTTP (never stdio)
+                mcp:
+                  url: "https://mcp.staging.example.com/mcp"   # static endpoint, SSRF-checked
+                  tool: "tickets.get"      # MCP tool name (default: the name the model used)
+                  json: { ticket_id: "{id}" }                  # arguments template
+                  headers:
+                    authorization: "Bearer ${MCP_TOKEN}"
+                  timeout: "5s"
               "*":                         # any other tool name
                 mock:
                   result: { error: "unknown tool" }

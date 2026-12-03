@@ -396,7 +396,7 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
                 "agentic_loop",
                 "tool_handlers",
                 _,
-                "http" | "grpc",
+                "http" | "grpc" | "mcp",
                 "timeout",
             ] => {
                 return ScalarCoercionKind::Duration;

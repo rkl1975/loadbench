@@ -30,11 +30,11 @@ pub use types::{
     LlmCustomPaths, LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS,
     MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED,
     MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED,
-    MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted, OtlpSpecConfig, PhaseConfig,
-    RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
-    ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
-    TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig,
-    WsSubprotocol, parse_duration,
+    McpToolHandlerConfig, MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted,
+    OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig,
+    RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig,
+    StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig,
+    WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -1194,7 +1194,7 @@ fn placeholder_replacement_for_pointer(pointer: &str) -> Option<Value> {
                 "agentic_loop",
                 "tool_handlers",
                 _,
-                "http" | "grpc",
+                "http" | "grpc" | "mcp",
                 "timeout",
             ] => Some(Value::String("1s".to_string())),
             ["checks", _, "graphql_no_errors"] => Some(Value::Bool(true)),

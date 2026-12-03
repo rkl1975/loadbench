@@ -220,8 +220,9 @@ pub const TOOL_HANDLER_WILDCARD: &str = "*";
 /// Upper bound on `sse.agentic_loop.tool_handlers` entries.
 pub const MAX_TOOL_HANDLERS: usize = 128;
 
-/// How one tool is executed inside an `agentic_loop` (M6 #118). Exactly one of `mock`, `http`
-/// or `grpc` must be set. `stdio` (spawning a local tool process) is always rejected.
+/// How one tool is executed inside an `agentic_loop` (M6 #118, #179). Exactly one of `mock`,
+/// `http`, `grpc` or `mcp` must be set. `stdio` (spawning a local tool process) is always
+/// rejected.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolHandlerConfig {
@@ -234,24 +235,30 @@ pub struct ToolHandlerConfig {
     /// Call a live unary gRPC method, using the spec-level `grpc` descriptor configuration.
     #[serde(default)]
     pub grpc: Option<GrpcToolHandlerConfig>,
+    /// Call a tool on a live MCP server over Streamable HTTP (JSON-RPC 2.0 `tools/call`).
+    #[serde(default)]
+    pub mcp: Option<McpToolHandlerConfig>,
     /// Never allowed: present only so validation can explain why (no process spawning).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdio: Option<Value>,
 }
 
 impl ToolHandlerConfig {
-    /// Name of the configured handler kind (`mock`, `http`, `grpc`), `None` when not exactly one.
+    /// Name of the configured handler kind (`mock`, `http`, `grpc`, `mcp`), `None` when not
+    /// exactly one.
     #[must_use]
     pub fn kind(&self) -> Option<&'static str> {
         match (
             self.mock.is_some(),
             self.http.is_some(),
             self.grpc.is_some(),
+            self.mcp.is_some(),
             self.stdio.is_some(),
         ) {
-            (true, false, false, false) => Some("mock"),
-            (false, true, false, false) => Some("http"),
-            (false, false, true, false) => Some("grpc"),
+            (true, false, false, false, false) => Some("mock"),
+            (false, true, false, false, false) => Some("http"),
+            (false, false, true, false, false) => Some("grpc"),
+            (false, false, false, true, false) => Some("mcp"),
             _ => None,
         }
     }
@@ -317,6 +324,30 @@ pub struct GrpcToolHandlerConfig {
     #[serde(default)]
     pub json: Option<Value>,
     /// Per-call timeout (default: the spec request timeout).
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+/// Live MCP tool (M6 #179): a pure-Rust Streamable-HTTP JSON-RPC 2.0 client calls `tools/call`
+/// on a static endpoint (no placeholders), through the run's SSRF-pinned connector. The session
+/// (`initialize`) is shared by every VU of the handler. There is no `stdio` transport.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolHandlerConfig {
+    /// Static `http(s)://host[:port]/path` MCP endpoint.
+    pub url: String,
+    /// MCP tool name to call. Default: the name the model used (useful with `"*"`).
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Static request headers (for example `Authorization`). `Accept`, `Content-Type`,
+    /// `Mcp-Session-Id` and `MCP-Protocol-Version` are set by loadbench.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// `arguments` template (same placeholder rules as `http.json`). Default: the tool-call
+    /// arguments object.
+    #[serde(default)]
+    pub json: Option<Value>,
+    /// Per-call timeout including a first `initialize` (default: the spec request timeout).
     #[serde(default)]
     pub timeout: Option<String>,
 }

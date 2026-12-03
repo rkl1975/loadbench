@@ -15,6 +15,10 @@
 //! - **`grpc`** — a unary call through [`DynamicGrpcClient`] over the same connector, with
 //!   descriptors from the spec-level `grpc` block (`proto_files` / `descriptor_set` /
 //!   `reflection`, maintainer decision D9).
+//! - **`mcp`** — a JSON-RPC 2.0 `tools/call` on a static MCP Streamable-HTTP endpoint through the
+//!   pure-Rust [`McpClient`] (M6 #179) over the same connector; the `initialize` session is
+//!   shared by every VU of the handler and the flattened result is cut to
+//!   `max_tool_result_bytes` (<= 64 KiB) before it is appended to the conversation.
 //!
 //! Failures never abort the task: they are returned to the model as tool errors
 //! (`is_error: true`) with a short JSON message, exactly like a real agent framework would.
@@ -40,9 +44,10 @@ use crate::config::tool_handlers::{
 };
 use crate::config::{
     AgenticLoopConfig, ConfigError, GrpcToolHandlerConfig, HttpToolHandlerConfig,
-    MAX_TOOL_PAYLOAD_BYTES, MockToolHandlerConfig, TOOL_HANDLER_WILDCARD, ToolHandlerConfig,
-    parse_duration,
+    MAX_TOOL_PAYLOAD_BYTES, McpToolHandlerConfig, MockToolHandlerConfig, TOOL_HANDLER_WILDCARD,
+    ToolHandlerConfig, parse_duration,
 };
+use crate::protocols::mcp_client::McpClient;
 use crate::protocols::{
     DynamicGrpcClient, ProtocolConnector, ProtocolError, resolve_method_in_pool,
 };
@@ -432,10 +437,78 @@ impl GrpcHandler {
 }
 
 #[derive(Debug)]
+struct McpHandler {
+    /// MCP tool name; `None` calls the tool the model named.
+    tool: Option<String>,
+    json: Option<ToolJsonTemplate>,
+    client: McpClient,
+}
+
+impl McpHandler {
+    fn compile(cfg: &McpToolHandlerConfig, path: &str) -> Result<Self, ConfigError> {
+        let invalid = |suffix: &str, message: String| ConfigError::SemanticValidation {
+            instance_path: format!("{path}{suffix}"),
+            message,
+        };
+        // Re-checked here because `${ENV}` URLs are only validated once resolved.
+        crate::config::tool_handlers::validate_static_mcp_url(&cfg.url)
+            .map_err(|m| invalid("/url", m))?;
+        let client = McpClient::new(
+            &cfg.url,
+            header_map(&cfg.headers, &format!("{path}/headers"))?,
+            timeout_of(cfg.timeout.as_deref(), &format!("{path}/timeout"))?,
+        )
+        .map_err(|e| invalid("/url", e.to_string()))?;
+        Ok(Self {
+            tool: cfg.tool.clone(),
+            json: cfg.json.as_ref().map(ToolJsonTemplate::compile),
+            client,
+        })
+    }
+
+    async fn call(
+        &self,
+        connector: &ProtocolConnector,
+        vu_id: u64,
+        called: &str,
+        arguments: &str,
+        max_result_bytes: usize,
+    ) -> ToolOutput {
+        let args = match parse_arguments(arguments) {
+            Ok(a) => a,
+            Err(e) => return error_output(e),
+        };
+        let payload = match &self.json {
+            Some(t) => match t.render(args.as_ref()) {
+                Ok(v) => v,
+                Err(e) => return error_output(e),
+            },
+            None => match args {
+                Some(map) => Value::Object(map),
+                None => return error_output(ToolTemplateError::ArgumentsNotObject),
+            },
+        };
+        let name = self.tool.as_deref().unwrap_or(called);
+        match self
+            .client
+            .call_tool(connector, vu_id, name, payload, max_result_bytes)
+            .await
+        {
+            Ok(result) => ToolOutput {
+                content: result.content,
+                is_error: result.is_error,
+            },
+            Err(e) => error_output(format!("mcp tool call failed: {e}")),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum CompiledToolHandler {
     Mock(MockHandler),
     Http(HttpHandler),
     Grpc(GrpcHandler),
+    Mcp(McpHandler),
 }
 
 /// Compiled `sse.agentic_loop.tool_handlers` of one step (shared by every VU).
@@ -474,24 +547,28 @@ impl CompiledToolHandlers {
                 message: "stdio tool handlers are forbidden".to_string(),
             });
         }
-        match (&cfg.mock, &cfg.http, &cfg.grpc) {
-            (Some(m), None, None) => Ok(CompiledToolHandler::Mock(MockHandler::compile(
+        match (&cfg.mock, &cfg.http, &cfg.grpc, &cfg.mcp) {
+            (Some(m), None, None, None) => Ok(CompiledToolHandler::Mock(MockHandler::compile(
                 name,
                 m,
                 &format!("{path}/mock"),
             )?)),
-            (None, Some(h), None) => Ok(CompiledToolHandler::Http(HttpHandler::compile(
+            (None, Some(h), None, None) => Ok(CompiledToolHandler::Http(HttpHandler::compile(
                 h,
                 &format!("{path}/http"),
             )?)),
-            (None, None, Some(g)) => Ok(CompiledToolHandler::Grpc(GrpcHandler::compile(
+            (None, None, Some(g), None) => Ok(CompiledToolHandler::Grpc(GrpcHandler::compile(
                 g,
                 &format!("{path}/grpc"),
+            )?)),
+            (None, None, None, Some(m)) => Ok(CompiledToolHandler::Mcp(McpHandler::compile(
+                m,
+                &format!("{path}/mcp"),
             )?)),
             _ => Err(ConfigError::SemanticValidation {
                 instance_path: path.to_string(),
                 message: format!(
-                    "tool handler '{name}' must set exactly one of mock, http or grpc"
+                    "tool handler '{name}' must set exactly one of mock, http, grpc or mcp"
                 ),
             }),
         }
@@ -557,6 +634,10 @@ impl ToolDispatcher<'_> {
             CompiledToolHandler::Http(h) => h.call(self.connector, call.arguments, cap).await,
             CompiledToolHandler::Grpc(g) => {
                 g.call(self.connector, self.vu_id, call.arguments, cap)
+                    .await
+            }
+            CompiledToolHandler::Mcp(m) => {
+                m.call(self.connector, self.vu_id, call.name, call.arguments, cap)
                     .await
             }
         }

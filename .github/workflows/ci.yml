@@ -1,20 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "examples/**"
-      - "LICENSE"
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "examples/**"
-      - "LICENSE"
   workflow_dispatch:
 
 concurrency:

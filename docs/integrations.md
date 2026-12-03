@@ -48,9 +48,24 @@ loadbench ui --bind 127.0.0.1:9090 --runs-dir ~/.loadbench/runs
 
 - **Zero-CDN Self-Hosted SPA:** Embedded via `rust-embed` with SSE live metrics (`GET /api/events`) and persisted historical runs (`GET /api/runs`, `GET /api/trends`).
 - **Persistent `RunHistoryStore` ([`store.rs`](../crates/loadbench-report/src/store.rs)):** Pure-Rust atomic JSON index supporting run tagging (`POST /api/runs/{id}/tag`) and baseline pinning (`POST /api/runs/{id}/pin-baseline`).
+- **Live Control (`v0.8.0`):** the dashboard now has **Pause / Resume** buttons next to scale and stop (`POST /api/pause`, `POST /api/resume`, `409 no_active_run` when idle), a **worker table** (state, RPS, active VUs, last heartbeat), **per-step latency** (p50/p95/p99/max, errors), a redacted **error tail**, and **breaker margins** (`abort_on` error rate, LLM cost cap, thresholds: current vs limit). `GET /api/session` reports the mode (`local` / `coordinator` / `attach`) and which controls are available.
+- **Cluster Dashboards (`v0.8.0`):**
+  ```bash
+  # Serve the dashboard from the coordinator itself
+  loadbench coordinator --listen 0.0.0.0:50051 --ca ./certs/ca.crt --cert ./certs/coordinator.crt --key ./certs/coordinator.key \
+    --token "cluster-secret" --spec examples/http-basic.yaml \
+    --ui-bind 127.0.0.1:9090 --ui-allow-hosts dash.example.internal --bearer-token "$UI_TOKEN"
+
+  # Or attach a separate dashboard (or TUI) to a running coordinator with an OPERATOR cert
+  loadbench ui --attach https://coordinator.example.internal:50051 \
+    --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key --ca-pin "<CA_PIN_SHA256>"
+  loadbench ui --attach https://coordinator.example.internal:50051 --tui --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key
+  ```
+  Generate the operator cert with `loadbench certs --operators alice` (see [Distributed Cluster](./distributed-cluster.md#upgrading-from-v07-regenerate-your-mtls-certificates)). Known limitation: `recent_errors` (the error tail) is empty for cluster runs.
 - **Security Hardening:**
-  - Refuses to bind non-loopback addresses without `--bearer-token` / `LOADBENCH_UI_TOKEN` (exits `3`).
-  - Enforces `Host`/`Origin` validation (`403`) and an ephemeral CSRF token header on all mutating endpoints (`POST /api/scale`, `POST /api/stop`, `tag`, `pin-baseline`) even on `127.0.0.1`.
+  - Refuses to bind non-loopback addresses without `--bearer-token` / `LOADBENCH_UI_TOKEN` (exits `3`); the same applies to `coordinator --ui-bind`. The coordinator's UI Host allowlist flag is `--ui-allow-hosts` (not `--allow-hosts`, which is the workload SSRF allowlist).
+  - The bearer token is handed to the browser in the URL fragment (`http://host:9090/#token=<TOKEN>`). Fragments are not sent to the server or written to access logs; the page keeps the token in memory, strips it from the address bar, and sends it as `Authorization: Bearer` on `fetch` calls (the SSE stream authenticates separately because `EventSource` cannot set headers).
+  - Enforces `Host`/`Origin` validation (`403`) and an ephemeral CSRF token header on all mutating endpoints (`POST /api/scale`, `POST /api/pause`, `POST /api/resume`, `POST /api/stop`, `tag`, `pin-baseline`) even on `127.0.0.1`.
 
 ---
 
@@ -59,6 +74,18 @@ loadbench ui --bind 127.0.0.1:9090 --runs-dir ~/.loadbench/runs
 Enabled with `--features tui` ([`crates/loadbench-cli/src/tui.rs`](../crates/loadbench-cli/src/tui.rs)):
 
 - Displays live RPS + sparkline, `p50`/`p95`/`p99`/`max` latency percentiles, HTTP status class counters (`1xx`–`5xx` + transport errors), and active/open pool connections.
+- **Interactive controls (`v0.8.0`):**
+
+  | Key | Action |
+  | :--- | :--- |
+  | `+` / `=` | Raise the target rate by 10% (at least 1 rps), clamped to the policy `max_rps` |
+  | `-` / `_` | Lower the target rate by 10% (at least 1 rps, never below 1 rps) |
+  | `p` | Pause / resume arrivals |
+  | `1`–`4` / `Tab` | Switch views |
+  | `x` | Graceful stop; a second `x` within 2 s forces stop |
+  | `q` / `Ctrl+C` | Stop and quit (a second press forces exit) |
+
+  The same TUI drives a local run (`run --tui`), a coordinator (`coordinator --tui`), or an attached cluster (`ui --attach <endpoint> --tui`, operator cert required). In cluster mode it also shows a worker table. Rate changes made in the TUI, dashboard, MCP `scale_load`, or operator are all clamped by the same policy `max_rps`.
 - Automatically detects non-TTY (`std::io::IsTerminal`) in CI pipelines and falls back to clean single-line summary output without emitting ANSI control sequences.
 
 ---

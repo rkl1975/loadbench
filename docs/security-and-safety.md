@@ -65,6 +65,15 @@ cidrs:
 - **`replay` host rebasing & SSRF:** recorded URLs are rebased onto `--target` (only the path and query are kept, so scheme-relative `//host` cannot escape). `--replay-recorded-hosts` requires an allow-hosts list. Every final URL passes `SsrfPolicy` before DNS and again on resolved addresses.
 - **MCP:** the `replay` tool and `kind: replay` specs are jailed to `--workspace-root`, default `allow_mutations: false`, and reject `preserve_auth: true` and `replay_recorded_hosts: true`. `find_limit` is clamped to the operator `max_rps` and `--max-duration`.
 
+### Cluster Control-Plane Authorization & Operator Hardening (`v0.8.0`, [ADR-0014](./adr/0014-m8-live-control-plane-k8s-operator-and-tui.md))
+
+- **Role-separated mTLS:** `loadbench certs` stamps an `OU` on every leaf (`loadbench-worker`, `loadbench-operator`; the coordinator cert is server-only). Control RPCs (`ObserveCluster`, `ScaleRate`, `Pause`, `Resume`, `Stop`) need `OU=loadbench-operator`; worker RPCs need `OU=loadbench-worker` with `CN == worker_id`, or the shared pool cert `CN=loadbench-worker-pool` plus a per-session token (random 32 bytes, bound to the cert fingerprint, constant-time verified, re-checked on every stream message). Certs without an `OU` (`v0.7`) are rejected: regenerate with `loadbench certs`. See [Distributed Cluster](./distributed-cluster.md#role-separated-authorization-mtls).
+- **Cert name validation:** names are limited to `[A-Za-z0-9._-]`, no leading dot, no duplicates, `ca` / `coordinator` reserved, so a worker name cannot traverse paths or overwrite the CA/coordinator key.
+- **Clamped control:** `ScaleRate`, TUI/dashboard rate changes, and `Pause`/`Resume` honour the operator `--policy`; rates are clamped to `max_rps`, and `NaN`/`inf`/non-positive overrides are rejected.
+- **Redacted live telemetry:** the error tail carries only redacted messages (no headers or bodies, truncated to 512 chars); bearer tokens and join tokens have redacted `Debug` output and certificate structs never print key material.
+- **Operator (`loadbench-operator`):** namespaced least-privilege `Role`, immutable policy ConfigMap that a `LoadTest` may only narrow, Pod Security `restricted` pods with no ServiceAccount token, default-deny `NetworkPolicy`, per-run mTLS Secrets, and `Lease` leader election. See [Distributed Cluster §6](./distributed-cluster.md#6-kubernetes-operator-loadbench-operator).
+- **Dashboard exposure:** `coordinator --ui-bind` and `ui` refuse non-loopback binds without a bearer token; keep them on loopback or behind a TLS-terminating proxy, since the dashboard serves plain HTTP.
+
 ### LLM Cost Guardrails (`--features llm`)
 
 Every LLM request (`kind: llm`, `sse.profile` / `sse.llm` steps, and every `sse.agentic_loop` turn) passes one choke point (`engine::llm_exec::run_llm_call`) that drives an `AtomicU64` nano-USD 3-phase ledger ([`safety/cost.rs`](../crates/loadbench-core/src/safety/cost.rs)):

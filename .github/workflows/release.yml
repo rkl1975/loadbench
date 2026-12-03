@@ -101,19 +101,23 @@ jobs:
 
           IMAGE_REF=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("image_ref", ""))')
           IMAGE_DIGEST=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("image_digest", ""))')
+          OPERATOR_IMAGE_REF=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("operator_image_ref", ""))')
+          OPERATOR_IMAGE_DIGEST=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("operator_image_digest", ""))')
           STAGE_SHA=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json"))["sha"])')
 
           echo "formula_ready=${FORMULA_READY}" >> "$GITHUB_OUTPUT"
           echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
           echo "image_digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "operator_image_ref=${OPERATOR_IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "operator_image_digest=${OPERATOR_IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
           echo "stage_sha=${STAGE_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        if: steps.prep.outputs.image_digest != ''
+        if: steps.prep.outputs.image_digest != '' || steps.prep.outputs.operator_image_digest != ''
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        if: steps.prep.outputs.image_digest != '' && (inputs.trivy_digest_scan == true || inputs.dry_run != true)
+        if: (steps.prep.outputs.image_digest != '' || steps.prep.outputs.operator_image_digest != '') && (inputs.trivy_digest_scan == true || inputs.dry_run != true)
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -138,6 +142,31 @@ jobs:
         env:
           IMAGE_REF: ${{ steps.prep.outputs.image_ref }}
           IMAGE_DIGEST: ${{ steps.prep.outputs.image_digest }}
+          PROD_TAG: ${{ inputs.version }}
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE_REF}:${PROD_TAG}" \
+            -t "${IMAGE_REF}:latest" \
+            "${IMAGE_REF}@${IMAGE_DIGEST}"
+
+      - name: Scan Stage operator GHCR image digest with Trivy (zero rebuild)
+        if: steps.prep.outputs.operator_image_digest != '' && inputs.trivy_digest_scan == true
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: "${{ steps.prep.outputs.operator_image_ref }}@${{ steps.prep.outputs.operator_image_digest }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+
+      - name: Promote exact Stage operator GHCR image digest to Prod tags
+        if: steps.prep.outputs.operator_image_digest != '' && inputs.dry_run != true
+        env:
+          IMAGE_REF: ${{ steps.prep.outputs.operator_image_ref }}
+          IMAGE_DIGEST: ${{ steps.prep.outputs.operator_image_digest }}
           PROD_TAG: ${{ inputs.version }}
         run: |
           docker buildx imagetools create \

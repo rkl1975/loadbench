@@ -16,8 +16,8 @@ test-fast:
       trap 'rm -rf "${tmp_target}"' EXIT
     fi
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
-    cargo test --workspace --lib --all-features
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
+    cargo test --workspace --exclude loadbench-operator --lib --all-features
 
 verify:
     #!/usr/bin/env bash
@@ -31,34 +31,43 @@ verify:
     bin_path="${CARGO_TARGET_DIR:-target}/debug/loadbench"
 
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-    cargo clippy --workspace --all-targets --features protocols -- -D warnings
-    cargo clippy --workspace --all-targets --features http3 -- -D warnings
-    cargo clippy --workspace --all-targets --features telemetry -- -D warnings
-    cargo clippy --workspace --all-targets --features scripting -- -D warnings
-    cargo clippy --workspace --all-targets --features mcp -- -D warnings
-    cargo clippy --workspace --all-targets --features cluster -- -D warnings
-    cargo clippy --workspace --all-targets --features llm -- -D warnings
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features protocols -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features http3 -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features telemetry -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features scripting -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features mcp -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features cluster -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features llm -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features dashboard -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features tui -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
+    cargo clippy -p loadbench-operator --all-targets -- -D warnings
     rm -f "${bin_path}"
-    cargo test --workspace --no-default-features
+    cargo test --workspace --exclude loadbench-operator --no-default-features
     rm -f "${bin_path}"
-    cargo test --workspace
+    cargo test --workspace --exclude loadbench-operator
     rm -f "${bin_path}"
-    cargo test --workspace --features protocols
+    cargo test --workspace --exclude loadbench-operator --features protocols
     rm -f "${bin_path}"
-    cargo test --workspace --features http3
+    cargo test --workspace --exclude loadbench-operator --features http3
     rm -f "${bin_path}"
-    cargo test --workspace --features telemetry
+    cargo test --workspace --exclude loadbench-operator --features telemetry
     rm -f "${bin_path}"
-    cargo test --workspace --features scripting
+    cargo test --workspace --exclude loadbench-operator --features scripting
     rm -f "${bin_path}"
-    cargo test --workspace --features mcp
+    cargo test --workspace --exclude loadbench-operator --features mcp
     rm -f "${bin_path}"
-    cargo test --workspace --features cluster
+    cargo test --workspace --exclude loadbench-operator --features cluster
     rm -f "${bin_path}"
-    cargo test --workspace --features llm
+    cargo test --workspace --exclude loadbench-operator --features llm
     rm -f "${bin_path}"
-    cargo test --workspace --all-features
+    cargo test --workspace --exclude loadbench-operator --features dashboard
+    rm -f "${bin_path}"
+    cargo test --workspace --exclude loadbench-operator --features tui
+    rm -f "${bin_path}"
+    cargo test --workspace --exclude loadbench-operator --all-features
+    rm -f "${bin_path}"
+    cargo test -p loadbench-operator
     cargo deny check

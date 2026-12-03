@@ -38,4 +38,4 @@ jobs:
         env:
           TARGET: x86_64-unknown-linux-musl
           RUN_STRESS: ${{ (github.event_name == 'schedule' || inputs.run_stress) && '1' || '0' }}
-        run: ./scripts/bench.sh
+        run: ./scripts/bench.sh --keep-cache

@@ -4,6 +4,7 @@
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0001`, `ADR-0004` (`OperatorPolicy` / `SsrfPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`ClusterService`), `ADR-0007`, `ADR-0009`, `ADR-0010`, `ADR-0013` (`compare` exit codes), `ADR-0015` (`wasmi`)
+- **Partially Implemented / Amended By:** [`ADR-0017`](./0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md) (tag-agnostic `loadbench-${TARGET}/` tarballs, zero-re-tar `release.yml` byte-copy, Stage SPDX SBOM, zero-rebuild Trivy digest scan, and keeping `fuzz.yml` manual while private)
 - **Related Issues / PRs:** Milestone `#10` (M10 / `v1.0.0`), Epics `#157`, `#160`, `#163`
 - **Affected Subsystems:** `Cargo.toml` (`exclude = ["fuzz"]`), `schemas/loadbench-spec.v1.json`, `loadbench-report`, `loadbench-cli` (`main.rs`, `commands/run.rs`), `Dockerfile.operator`, `.github/workflows/` (`ci.yml`, `fuzz.yml`, `stage.yml`, `release.yml`, `site.yml`), `fuzz/` (new isolated crate), `install.sh`, `SECURITY.md`, `docs/site/`
 

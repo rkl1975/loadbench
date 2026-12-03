@@ -177,9 +177,12 @@ main() {
   echo "Checksum verified (${actual_sha})."
 
   tar -xzf "${TMP_DIR}/${archive_name}" -C "${TMP_DIR}"
-  local extracted_bin="${TMP_DIR}/loadbench-${tag}-${target}/loadbench"
+  local extracted_bin="${TMP_DIR}/loadbench-${target}/loadbench"
   if [ ! -f "${extracted_bin}" ]; then
-    echo "error: binary not found in archive at ${extracted_bin}" >&2
+    extracted_bin="${TMP_DIR}/loadbench-${tag}-${target}/loadbench"
+  fi
+  if [ ! -f "${extracted_bin}" ]; then
+    echo "error: binary not found in archive for ${target}" >&2
     exit 1
   fi
 

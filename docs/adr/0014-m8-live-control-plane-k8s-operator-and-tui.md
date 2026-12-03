@@ -4,6 +4,7 @@
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0002` (`Pacer`), `ADR-0004` (`OperatorPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`ClusterService` / `ui/mod.rs`), `ADR-0008` (`tui.rs`), `ADR-0009`, `ADR-0010`
+- **Amended By (CI/CD):** [`ADR-0017`](./0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md) (`ci.yml` `fast`/`full` modes + `cargo-nextest`, selectable `stage.yml` targets + `macos_lto_thin`, `release.yml` zero-re-tar & Trivy digest scan)
 - **Related Issues / PRs:** Milestone `#8` (M8 / `v0.8.0`), Epics `#134`, `#138`, `#142`
 - **Affected Subsystems:** `loadbench-core` (`engine/{pacer,runner}.rs`), `loadbench-cluster` (`Cargo.toml`, `proto/cluster.proto`, `grpc.rs`, `certs.rs`, `merge.rs`), `loadbench-cli` (`Cargo.toml`, `main.rs`, `commands/{certs,cluster}.rs`, `ui/mod.rs`, `ui/assets/`, `tui.rs`), `crates/loadbench-operator` (standalone binary crate), `loadbench-mcp`, `deploy/k8s/` (`{coordinator,worker}-job.yaml`, `networkpolicy.yaml`), `Dockerfile.operator`, `justfile`, `.github/workflows/{ci,stage,release}.yml`
 

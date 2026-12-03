@@ -7,6 +7,8 @@
 - **Affected Subsystems:** `Cargo.toml`, `loadbench-core`, `loadbench-cli`, `loadbench-mcp`, `loadbench-cluster`, `loadbench-report`, `schemas/`
 
 > **v0.3.0 Implementation Note:** `v0.3.0` added a 9th Cargo feature flag, `http3` (`crates/loadbench-cli/Cargo.toml`, `crates/loadbench-core/Cargo.toml`), alongside the 8 `v0.2` features listed in this historical ADR.
+>
+> **CI/CD Note ([ADR-0017](./0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md)):** `ci.yml` now runs `cargo deny check` via `taiki-e/install-action@cargo-deny` and executes tests with `cargo-nextest` (`.config/nextest.toml`) under selectable `fast` / `full` `workflow_dispatch` modes.
 
 ---
 

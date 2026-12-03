@@ -304,9 +304,7 @@ impl CoordinatorState {
                 } else {
                     "ready"
                 };
-                let vus = merger
-                    .worker_gauge(id)
-                    .map_or(w.active_vus, |(vus, _)| vus);
+                let vus = merger.worker_gauge(id).map_or(w.active_vus, |(vus, _)| vus);
                 WorkerLiveStatus {
                     worker_id: id.clone(),
                     state: state.to_string(),
@@ -1372,6 +1370,7 @@ impl ClusterService for CoordinatorService {
         request: Request<RegisterWorkerRequest>,
     ) -> Result<Response<RegisterWorkerResponse>, Status> {
         let auth = self.peer_auth(&request)?;
+        let presented_session = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let req = request.into_inner();
         if req.worker_id.trim().is_empty() {
             return Err(Status::invalid_argument("worker_id must not be empty"));
@@ -1397,6 +1396,33 @@ impl ClusterService for CoordinatorService {
 
         let bound = self.state.bound_spec_features.read().await;
         let mut workers = self.state.workers.write().await;
+        // A shared pool certificate must not let one pod hijack another pod's live session:
+        // re-registering a worker_id whose binding is still live (heartbeat within the lease)
+        // requires that binding's current session token. Per-worker certs (CN == worker_id)
+        // are already pinned to their id by `require_worker`.
+        if let (WorkerCredential::Pool, PeerAuth::Mtls(peer)) = (credential, &auth) {
+            let existing = self
+                .state
+                .session_bindings
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&req.worker_id).cloned());
+            let live = workers.get(&req.worker_id).is_some_and(|w| {
+                unix_ms_now().saturating_sub(w.last_heartbeat_unix_ms) <= lease_ms
+            });
+            if let Some(binding) = existing
+                && live
+                && !presented_session
+                    .as_deref()
+                    .is_some_and(|t| verify_session_token(&binding, &req.worker_id, peer, t))
+            {
+                return Err(Status::already_exists(format!(
+                    "worker_id '{}' already has a live session; present its session token or \
+                     wait for its lease to expire",
+                    req.worker_id
+                )));
+            }
+        }
         if self.state.run_dispatched.load(Ordering::SeqCst) {
             return Ok(Response::new(RegisterWorkerResponse {
                 accepted: false,
@@ -1871,7 +1897,16 @@ impl ClusterService for CoordinatorService {
             )));
         };
         let ttl_ms = u64::try_from(leaser.lease_ttl().as_millis()).unwrap_or(15_000);
+        if let Some(owner) = leaser.lease_owner(req.lease_id)
+            && owner != req.worker_id
+        {
+            return Err(Status::permission_denied(format!(
+                "lease {} is not held by worker '{}'",
+                req.lease_id, req.worker_id
+            )));
+        }
         let ok = leaser.ack_progress(
+            &req.worker_id,
             req.lease_id,
             req.consumed_rows,
             req.completed,
@@ -2352,6 +2387,8 @@ pub async fn run_worker_session_with_options(
     {
         reg_req.metadata_mut().insert("x-join-token", val);
     }
+    // Re-registering with the coordinator that minted our session proves continuity.
+    let reg_req = with_session_token(reg_req, runtime_state.session_token().as_deref());
 
     let reg_resp = client.register_worker(reg_req).await?.into_inner();
     if !reg_resp.accepted {
@@ -2361,8 +2398,8 @@ pub async fn run_worker_session_with_options(
         return Err(ClusterError::RegistrationRejected(reg_resp.reason));
     }
 
-    let session_token = (!reg_resp.worker_session_token.is_empty())
-        .then(|| reg_resp.worker_session_token.clone());
+    let session_token =
+        (!reg_resp.worker_session_token.is_empty()).then(|| reg_resp.worker_session_token.clone());
     if let Ok(mut guard) = runtime_state.session_token.lock() {
         guard.clone_from(&session_token);
     }

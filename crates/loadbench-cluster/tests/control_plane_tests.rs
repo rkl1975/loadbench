@@ -325,9 +325,9 @@ async fn observe_cluster_streams_live_events_at_clamped_interval() {
 #[tokio::test]
 async fn live_event_reports_merged_metrics_steps_rps_and_breaker_margins() {
     use loadbench_cluster::merge::encode_histogram_v2_deflate;
+    use loadbench_cluster::pb::{MetricsDeltaMsg, SeriesMetricsDelta};
     use loadbench_core::metrics::histogram::new_u64_aggregate as new_u64_aggregate_for_tests;
     use loadbench_core::thresholds::AbortOnEvaluator;
-    use loadbench_cluster::pb::{MetricsDeltaMsg, SeriesMetricsDelta};
 
     let h = start_coordinator(
         CoordinatorState::with_options(
@@ -794,10 +794,8 @@ async fn mtls_pool_cert_requires_session_token_on_later_worker_rpcs() {
     assert_eq!(err.code(), Code::Unauthenticated, "{err:?}");
 
     let mut bad = tonic::Request::new(hb(2));
-    bad.metadata_mut().insert(
-        SESSION_TOKEN_METADATA,
-        "00".repeat(32).parse().unwrap(),
-    );
+    bad.metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, "00".repeat(32).parse().unwrap());
     assert_eq!(
         w.heartbeat(bad).await.unwrap_err().code(),
         Code::Unauthenticated
@@ -820,4 +818,76 @@ async fn mtls_pool_cert_requires_session_token_on_later_worker_rpcs() {
         reg.worker_session_token.parse().unwrap(),
     );
     assert!(w.heartbeat(other).await.is_err());
+}
+
+#[tokio::test]
+async fn mtls_pool_cert_cannot_hijack_live_worker_session() {
+    use loadbench_cluster::authz::{SESSION_TOKEN_METADATA, WORKER_POOL_CN};
+    // 100ms heartbeat -> 300ms lease.
+    let m = mtls_harness(
+        &[WORKER_POOL_CN],
+        CoordinatorState::new("run-hijack", Duration::from_millis(100), None),
+    )
+    .await;
+    let reg_req = || RegisterWorkerRequest {
+        worker_id: "pool-pod-1".to_string(),
+        join_token: String::new(),
+        max_rps_cap: 0,
+        max_in_flight_cap: 0,
+        client_time_unix_ms: 1,
+        features: None,
+    };
+    let mut victim = m.connect(&m.worker_cert, &m.worker_key).await;
+    let first = victim
+        .register_worker(reg_req())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.accepted);
+
+    // Another holder of the shared pool cert tries to take over the live worker_id.
+    let mut attacker = m.connect(&m.worker_cert, &m.worker_key).await;
+    let err = attacker.register_worker(reg_req()).await.unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
+    let mut wrong = tonic::Request::new(reg_req());
+    wrong
+        .metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, "00".repeat(32).parse().unwrap());
+    assert_eq!(
+        attacker.register_worker(wrong).await.unwrap_err().code(),
+        Code::AlreadyExists
+    );
+
+    // The victim's session is untouched.
+    let mut hb = tonic::Request::new(loadbench_cluster::pb::HeartbeatRequest {
+        worker_id: "pool-pod-1".to_string(),
+        run_id: String::new(),
+        seq: 1,
+        active_vus: 0,
+        sent_requests: 0,
+    });
+    hb.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        first.worker_session_token.parse().unwrap(),
+    );
+    assert!(victim.heartbeat(hb).await.is_ok());
+
+    // The legitimate holder may re-register by presenting its current session token.
+    let mut again = tonic::Request::new(reg_req());
+    again.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        first.worker_session_token.parse().unwrap(),
+    );
+    let second = victim.register_worker(again).await.unwrap().into_inner();
+    assert!(second.accepted);
+    assert_ne!(second.worker_session_token, first.worker_session_token);
+
+    // Once the binding's lease expires (no heartbeats), the id may be claimed afresh.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let third = attacker
+        .register_worker(reg_req())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(third.accepted);
 }

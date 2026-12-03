@@ -450,12 +450,15 @@ fn validate_cert_names(workers: &[String], operators: &[String]) -> Result<(), C
                  (not starting with '.')"
             )));
         }
-        if name == "ca" || name == "coordinator" {
+        // Case-insensitive: on case-insensitive filesystems (APFS / NTFS defaults) `CA.key`
+        // and `ca.key` are the same file.
+        let folded = name.to_ascii_lowercase();
+        if folded == "ca" || folded == "coordinator" {
             return Err(ClusterError::CertGen(format!(
                 "certificate name '{name}' is reserved"
             )));
         }
-        if !seen.insert(name.as_str()) {
+        if !seen.insert(folded) {
             return Err(ClusterError::CertGen(format!(
                 "duplicate certificate name '{name}' across --workers / --operators"
             )));
@@ -465,14 +468,25 @@ fn validate_cert_names(workers: &[String], operators: &[String]) -> Result<(), C
 }
 
 fn write_pem_file(path: &Path, content: &str, is_private_key: bool) -> Result<(), ClusterError> {
-    fs::write(path, content)?;
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    // Private keys are created 0600 so the key never exists on disk with wider permissions.
+    #[cfg(unix)]
+    if is_private_key {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    // `mode` only applies at creation: tighten a pre-existing file before writing the key.
     #[cfg(unix)]
     if is_private_key {
         use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     let _ = is_private_key;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }

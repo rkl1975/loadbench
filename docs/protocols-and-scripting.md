@@ -80,6 +80,8 @@ Implemented in [`crates/loadbench-core/src/protocols/llm.rs`](../crates/loadbenc
 
 From those arrival instants the run records **TTFT** (first non-empty content/reasoning delta), **ITL** (gaps between token-bearing deltas), **TPOT** (`(e2e - ttft) / (output_tokens - 1)`, only when `output_tokens > 1`), **e2e**, input/output/cached **tokens/sec**, `finish_reason` counts, `llm_rate_limited` (`429`s), and **tool-call argument validity** against the request's `tools` JSON Schemas ([`metrics/llm.rs`](../crates/loadbench-core/src/metrics/llm.rs), [`protocols/llm_tools.rs`](../crates/loadbench-core/src/protocols/llm_tools.rs)). They populate `RunReport.summary.metrics` (`llm_ttft`, `llm_itl`, `llm_tpot`, `llm_tokens_per_sec`, ...), per-step `<step>:llm_ttft` / `<step>:llm_itl` / `<step>:llm_tpot` histogram series, and the `llm_ttft`, `llm_itl`, `llm_tpot`, `llm_tokens_per_sec`, `llm_tool_call_valid_rate` and `llm_rate_limited` thresholds (see [YAML Reference §6c and §7](./yaml-reference.md#llm-telemetry)). See [YAML Reference §6c](./yaml-reference.md#6c-kind-llm-and-sseprofile---features-llm) and [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
 
+The timing math is regression-tested by [`tests/llm_integration.rs`](../crates/loadbench-core/tests/llm_integration.rs) (`--features llm`): a scripted `hyper` mock LLM server drives every provider profile on a paused `tokio` clock (TTFT/ITL/TPOT within ±2 ms of the scheduled frame delays) and over live loopback TCP through `run_llm_call` and the full runner (within 25 ms), including streamed `tool_calls`, `usage`, and `429` + `Retry-After` handling (rate-limited, `$0`, retried only when `retry_on` lists `429`).
+
 ---
 
 ## 6. Mixed-Protocol Journeys (`kind: "mixed"`)

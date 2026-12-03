@@ -964,6 +964,25 @@ impl LlmCallOutcome {
             })
     }
 
+    /// `true` when this call is charged `$0` and contributes no billable tokens: an HTTP `429`
+    /// (decision D6) or a failure before response headers arrived (the server never accepted
+    /// the request). Telemetry token totals and the cost ledger (#120) both key off this.
+    #[must_use]
+    pub fn is_unbilled(&self) -> bool {
+        self.rate_limited || !self.headers_received
+    }
+
+    /// Input tokens that count towards token totals / cost: [`Self::input_tokens`], or `0` when
+    /// [`Self::is_unbilled`].
+    #[must_use]
+    pub fn billable_input_tokens(&self) -> u64 {
+        if self.is_unbilled() {
+            0
+        } else {
+            self.input_tokens().0
+        }
+    }
+
     /// Time to first token: `request_start` to the first non-empty **content or reasoning**
     /// delta (tool-call deltas do not count; decoders never emit empty deltas).
     #[must_use]

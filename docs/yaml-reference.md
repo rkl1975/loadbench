@@ -318,7 +318,7 @@ scenarios:
             reasoning_tokens: "$.details.reasoning_tokens"
 ```
 
-Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`, counted in `llm_rate_limited`) and its body is not decoded. Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
+Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`, counted in `llm_rate_limited`), its body is not decoded, and it is charged `$0`: it adds no input or output tokens (neither does a request that failed before response headers arrived). LLM steps are **not** retried implicitly: a `429` is retried only when the scenario's `retry_on.statuses` lists `429`, honouring integer-second `Retry-After` capped at `2s` (see §6 `retry_on`); every attempt is a separate LLM call in the telemetry. Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
 
 #### LLM telemetry
 
@@ -335,7 +335,7 @@ Every LLM step (`kind: llm`, or any step with `sse.profile`) records, from the `
 | `llm_tool_call_valid_rate` | Share of assembled tool calls whose arguments validate against the request's `tools` JSON Schemas |
 | `llm_rate_limited` | HTTP `429` responses |
 
-Token counts use server `usage` where reported, else the deterministic `ceil(chars / 4)` estimate (output: emitted content + reasoning + tool-call text; input: the request body). Latency histograms are recorded only for `2xx` responses in phases that record metrics (not warmup); counters, token totals, `finish_reason`s and tool-call validity count every call.
+Token counts use server `usage` where reported, else the deterministic `ceil(chars / 4)` estimate (output: emitted content + reasoning + tool-call text; input: the request body; `429`s and pre-header failures count `0`). Latency histograms are recorded only for `2xx` responses in phases that record metrics (not warmup); counters, token totals, `finish_reason`s and tool-call validity count every call.
 
 **Tool-call validation:** the `tools` array of the step's static `json:` (or JSON `body:`) request body is compiled with JSON Schema in any provider shape — OpenAI Chat `function.parameters`, OpenAI Responses `parameters`, Anthropic `input_schema`, Gemini `functionDeclarations[].parameters` / `parametersJsonSchema`. A call is valid when its arguments are complete (not truncated at 64 KiB), parse as JSON (empty means `{}`), and validate against the named tool's schema. Calls to undeclared tools are invalid. Tools declared without a usable schema (or a schema in a provider dialect the validator rejects, such as Gemini's upper-case `OBJECT`) and requests that declare no tools only require a JSON-object argument.
 

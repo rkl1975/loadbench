@@ -78,6 +78,8 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
+# `test-util` enables `tokio::time::pause()` for the simulated-clock LLM suite (#114); no new crate.
+tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 tonic = { version = "0.13", default-features = false, features = ["tls-ring", "transport", "router", "codegen", "prost"] }
 tonic-reflection = { version = "0.13", default-features = false, features = ["server"] }

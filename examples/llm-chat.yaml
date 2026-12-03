@@ -21,6 +21,13 @@ phases:
 
 scenarios:
   - name: "chat"
+    # LLM steps are never retried implicitly. List 429 here to retry rate-limited calls
+    # (integer-second Retry-After honoured, capped at 2s); every attempt, including each 429,
+    # is counted in the LLM telemetry, and a 429 is charged $0.
+    retry_on:
+      statuses: [429]
+      max_retries: 2
+      backoff: "exponential"
     steps:
       - name: "ask"
         sse:

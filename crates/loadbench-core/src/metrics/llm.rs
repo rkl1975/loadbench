@@ -96,6 +96,7 @@ pub struct LlmTelemetrySummary {
     pub aborted: u64,
     pub cancelled: u64,
     /// Input tokens: server `usage` where reported, else `ceil(request_body_chars / 4)`.
+    /// `429` responses and pre-header failures contribute `0` (charged `$0`, D6).
     pub input_tokens: u64,
     /// Output tokens: server `usage` where reported, else `ceil(emitted_chars / 4)`.
     pub output_tokens: u64,

@@ -133,6 +133,7 @@ pub struct LlmRunStats {
     pub output_tokens: AtomicU64,
     pub tool_calls: AtomicU64,
     /// Input tokens, server-reported where available else the request-body char/4 estimate.
+    /// `429`s and pre-header failures add nothing ([`LlmCallOutcome::is_unbilled`]).
     pub input_tokens: AtomicU64,
     /// TTFT/ITL/TPOT/e2e histograms, `finish_reason` counts, tool-call validity, activity window.
     pub telemetry: crate::metrics::LlmTelemetry,
@@ -201,7 +202,7 @@ impl LlmRunStats {
         self.tool_calls
             .fetch_add(o.tool_calls.len() as u64, Ordering::Relaxed);
         self.input_tokens
-            .fetch_add(o.input_tokens().0, Ordering::Relaxed);
+            .fetch_add(o.billable_input_tokens(), Ordering::Relaxed);
 
         let tel = &self.telemetry;
         if record_distributions && o.status.is_some_and(|s| (200..300).contains(&s)) {
@@ -391,5 +392,35 @@ mod tests {
         assert!((s.input_tokens_per_sec - 100.0).abs() < 1e-9);
         assert!((s.cached_tokens_per_sec - 40.0).abs() < 1e-9);
         assert_eq!(s.finish_reasons.get("stop"), Some(&2));
+    }
+
+    #[test]
+    fn rate_limited_and_pre_header_calls_add_no_input_tokens() {
+        let stats = LlmRunStats::default();
+        // A 429 whose request body would estimate to 25 input tokens: charged $0 (D6).
+        let mut limited = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        limited.status = Some(429);
+        limited.headers_received = true;
+        limited.rate_limited = true;
+        limited.estimated_input_tokens = 25;
+        assert!(limited.is_unbilled());
+        assert_eq!(limited.billable_input_tokens(), 0);
+        stats.record(&limited);
+        // Pre-header failure (connect refused, request timeout before headers): $0 too.
+        let mut pre_header = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        pre_header.estimated_input_tokens = 25;
+        assert!(pre_header.is_unbilled());
+        stats.record(&pre_header);
+        // A 2xx without server usage falls back to the request-body estimate.
+        let mut ok = LlmCallOutcome::empty(LlmProfile::OpenaiChat);
+        ok.status = Some(200);
+        ok.headers_received = true;
+        ok.estimated_input_tokens = 25;
+        assert!(!ok.is_unbilled());
+        assert_eq!(ok.billable_input_tokens(), 25);
+        stats.record(&ok);
+        let s = stats.summary();
+        assert_eq!((s.calls, s.rate_limited, s.input_tokens), (3, 1, 25));
+        assert_eq!(s.output_tokens, 0);
     }
 }

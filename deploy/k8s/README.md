@@ -15,7 +15,7 @@ Generate the cluster CA, coordinator cert (with the headless service DNS SANs), 
 loadbench certs \
   --out-dir ./certs \
   --coordinator-san loadbench-coordinator,loadbench-coordinator.default.svc.cluster.local,localhost,127.0.0.1 \
-  --workers worker
+  --workers loadbench-worker-pool
 ```
 
 Note the `ca_pin_sha256` value printed by `loadbench certs`.

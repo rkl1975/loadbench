@@ -1,0 +1,103 @@
+# Default-deny for every loadbench pod in the namespace, plus explicit allows.
+# Adjust the "targets" egress rule to the system under test. The cloud metadata
+# endpoint (IMDS, 169.254.169.254/32) is excluded from every egress allow.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loadbench-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loadbench
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loadbench-coordinator-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loadbench
+      app.kubernetes.io/component: coordinator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loadbench
+              app.kubernetes.io/component: worker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loadbench
+              app.kubernetes.io/component: operator
+      ports:
+        - protocol: TCP
+          port: 50051
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loadbench-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loadbench
+  policyTypes:
+    - Egress
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Workers/operator -> coordinator gRPC
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loadbench
+              app.kubernetes.io/component: coordinator
+      ports:
+        - protocol: TCP
+          port: 50051
+    # Load targets (HTTP/HTTPS); IMDS is explicitly excepted.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+---
+# The operator additionally talks to the Kubernetes API server.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loadbench-operator-apiserver-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loadbench
+      app.kubernetes.io/component: operator
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 6443

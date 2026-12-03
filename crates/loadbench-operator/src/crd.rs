@@ -21,6 +21,7 @@ pub struct LoadTestSpec {
     /// ConfigMap holding the loadbench spec YAML (inline specs are not supported).
     pub spec_config_map_ref: SpecRef,
     /// Number of worker pods (1..=1000).
+    #[schemars(range(min = 1, max = 1000))]
     pub workers: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
@@ -31,8 +32,10 @@ pub struct LoadTestSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_config_map_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub heartbeat_interval_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0))]
     pub ttl_seconds_after_finished: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceRequirements>,
@@ -109,6 +112,7 @@ pub struct LoadTestStatus {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct LoadTestClusterSpec {
+    #[schemars(range(min = 1, max = 1000))]
     pub pool_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,

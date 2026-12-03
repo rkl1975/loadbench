@@ -758,6 +758,7 @@ mod tests {
             cidrs: CidrPermissions::default(),
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         }
     }
 
@@ -832,6 +833,7 @@ mod tests {
             },
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let connector = Arc::new(
             ProtocolConnector::new(
@@ -877,6 +879,7 @@ mod tests {
             cidrs: CidrPermissions::default(),
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let rps_connector = Arc::new(
             ProtocolConnector::new(
@@ -971,6 +974,7 @@ mod tests {
             },
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let tls_opts = TlsOptions {
             custom_ca_pem: Some(cert_pem.into_bytes()),
@@ -1151,6 +1155,7 @@ mod tests {
             },
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let tls_opts = TlsOptions {
             custom_ca_pem: Some(cert_pem.into_bytes()),
@@ -1275,6 +1280,7 @@ mod tests {
             },
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let tls_opts = TlsOptions {
             custom_ca_pem: Some(cert_pem.into_bytes()),

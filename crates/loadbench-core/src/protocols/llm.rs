@@ -177,6 +177,9 @@ impl CompiledCustomPaths {
 pub struct LlmStreamSpec {
     pub profile: LlmProfile,
     custom: Option<std::sync::Arc<CompiledCustomPaths>>,
+    /// Pricing / reservation recipe attached by the runner's cost pre-flight (#120). `None`
+    /// means the call cannot be priced: under an active cost cap the choke point refuses it.
+    cost: Option<std::sync::Arc<crate::safety::LlmCostRule>>,
 }
 
 impl LlmStreamSpec {
@@ -192,7 +195,22 @@ impl LlmStreamSpec {
             }
             _ => None,
         };
-        Ok(Self { profile, custom })
+        Ok(Self {
+            profile,
+            custom,
+            cost: None,
+        })
+    }
+
+    /// Attach the step's pre-flight cost rule (see `safety::plan_llm_costs`).
+    pub fn set_cost_rule(&mut self, rule: crate::safety::LlmCostRule) {
+        self.cost = Some(std::sync::Arc::new(rule));
+    }
+
+    /// Pre-flight cost rule, if one was attached.
+    #[must_use]
+    pub fn cost_rule(&self) -> Option<&crate::safety::LlmCostRule> {
+        self.cost.as_deref()
     }
 
     /// Fresh decoder for one response stream.
@@ -885,6 +903,10 @@ pub struct LlmCallOutcome {
     pub retry_after: Option<Duration>,
     pub events_decoded: u64,
     pub malformed_events: u64,
+    /// Estimated cost settled against the cost ledger for this call, exact nano-USD (#120).
+    pub cost_nano_usd: u64,
+    /// The cost ledger refused the call before dialing (cap reached); nothing was sent.
+    pub budget_refused: bool,
 }
 
 impl LlmCallOutcome {
@@ -911,6 +933,8 @@ impl LlmCallOutcome {
             retry_after: None,
             events_decoded: 0,
             malformed_events: 0,
+            cost_nano_usd: 0,
+            budget_refused: false,
         }
     }
 
@@ -987,6 +1011,8 @@ impl LlmObserver {
             retry_after: self.retry_after,
             events_decoded: self.acc.events_decoded(),
             malformed_events: self.acc.malformed_events(),
+            cost_nano_usd: 0,
+            budget_refused: false,
         }
     }
 }

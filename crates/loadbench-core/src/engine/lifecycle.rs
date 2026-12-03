@@ -659,6 +659,15 @@ impl CompiledStep {
         }
     }
 
+    /// Mutable LLM decoding recipe (used to attach the pre-flight cost rule, #120).
+    #[cfg(feature = "llm")]
+    pub fn llm_spec_mut(&mut self) -> Option<&mut crate::protocols::llm::LlmStreamSpec> {
+        match &mut self.kind {
+            CompiledStepKind::Sse { llm, .. } => llm.as_mut(),
+            _ => None,
+        }
+    }
+
     /// Canonical method tag for traces and error records (`"GET"`, `"GRPC"`, `"WS"`, etc.).
     #[must_use]
     pub fn method_str(&self) -> &str {

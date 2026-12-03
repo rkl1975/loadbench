@@ -42,6 +42,10 @@ pub struct Spec {
     /// Scenarios; required (non-empty) for every kind except `replay`.
     #[serde(default)]
     pub scenarios: Vec<ScenarioConfig>,
+    /// LLM token pricing by model name (`"*"` matches any model), USD per 1M tokens in YAML,
+    /// stored as nano-USD. Required for non-loopback LLM targets (the built-in table is empty).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pricing: crate::safety::PricingTable,
 }
 
 /// Supported workload protocol kinds in v1.
@@ -463,6 +467,14 @@ pub struct SafetyConfig {
     pub max_in_flight: Option<u64>,
     #[serde(default)]
     pub abort_on: Option<AbortOnConfig>,
+    /// LLM spend cap, stored as exact nano-USD (YAML value is USD, e.g. `5.0`). Intersected with
+    /// the operator policy / `--max-cost-usd` via `min`; `NaN`/`Inf`/`<= 0` are rejected at parse.
+    #[serde(
+        default,
+        with = "crate::safety::cost::serde_budget_usd",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_estimated_cost_usd: Option<u64>,
 }
 
 /// Circuit-breaker threshold that aborts a run with exit code `2`.

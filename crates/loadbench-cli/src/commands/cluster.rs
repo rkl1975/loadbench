@@ -570,6 +570,8 @@ async fn execute_coordinator_with_spec(
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // Distributed cost-cap sharding (`floor(cap / W)`) lands with #181.
+        max_estimated_cost_usd: None,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -1020,6 +1022,8 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        // Distributed cost-cap sharding (`floor(cap / W)`) lands with #181.
+        max_estimated_cost_usd: None,
     };
 
     let policy_ceiling =

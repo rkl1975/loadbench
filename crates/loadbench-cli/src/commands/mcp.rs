@@ -99,6 +99,8 @@ pub(crate) fn build_operator_policy(args: &McpArgs) -> Result<OperatorPolicy, St
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: args.max_duration,
+        // `McpArgs --max-cost-usd` lands with the MCP/cluster budget story (#181).
+        max_estimated_cost_usd: None,
     };
 
     Ok(if args.policy.is_some() {

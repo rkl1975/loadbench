@@ -314,6 +314,10 @@ pub struct RunSummary {
     pub http_req_duration_ms: LatencyStats,
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricSummary>,
+    /// Estimated LLM spend (exact nano-USD + display USD) and cost-cap state (M6, #120).
+    /// Omitted when the run had no LLM steps and no cost cap, so v1.0 reports round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_cost: Option<loadbench_core::safety::LlmCostSummary>,
 }
 
 /// Latency distribution summary in milliseconds.
@@ -536,6 +540,7 @@ mod tests {
                     max: 120.0,
                 },
                 metrics: BTreeMap::new(),
+                ..Default::default()
             },
             thresholds: vec![ThresholdOutcome {
                 expression: "http_req_duration{p95} < 100ms".to_string(),

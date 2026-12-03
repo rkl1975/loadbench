@@ -45,6 +45,10 @@ pub struct RunArgs {
     /// Operator max_in_flight ceiling override
     #[arg(long)]
     pub max_in_flight: Option<u64>,
+    /// LLM spend cap in USD (e.g. `5` or `0.25`), enforced as exact nano-USD; the run stops
+    /// gracefully with exit 2 when reached. Can only lower `--policy` / spec caps
+    #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    pub max_cost_nano_usd: Option<u64>,
     /// Optional path to write the JSON run summary
     #[arg(long, visible_alias = "output")]
     pub output_json: Option<PathBuf>,
@@ -281,6 +285,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
         allow_metadata: None,
         allow_proxy_env: None,
         max_duration: None,
+        max_estimated_cost_usd: args.max_cost_nano_usd,
     };
 
     let op_policy = if args.policy.is_some() {
@@ -375,6 +380,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&op_policy))
         .with_allow_metrics_server(true);
+    // One LLM cost ledger for every `--repeat` iteration: the budget is cumulative.
+    #[cfg(feature = "llm")]
+    let runner_options = runner_options.with_cost_ledger(Arc::new(
+        loadbench_core::safety::CostLedger::new(effective.max_estimated_cost_usd),
+    ));
 
     let build_runner = || {
         ScenarioRunner::new_with_options(
@@ -889,6 +899,7 @@ fn assemble_run_report(
             retries_total: summary.retries_total,
             http_req_duration_ms: stats,
             metrics: BTreeMap::new(),
+            llm_cost: summary.llm_cost.clone(),
         },
         thresholds,
         errors,
@@ -1008,6 +1019,7 @@ pub(crate) mod tests {
             teardown: Default::default(),
             errors: Vec::new(),
             dispatch_lag_p99_ms: 0.0,
+            ..Default::default()
         }
     }
 
@@ -1190,6 +1202,7 @@ pub(crate) mod tests {
 
     fn default_run_args(spec: PathBuf) -> RunArgs {
         RunArgs {
+            max_cost_nano_usd: None,
             spec,
             dry_run: false,
             smoke: false,
@@ -2342,5 +2355,42 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(cli.args.output_json, Some(PathBuf::from("out.json")));
         assert_eq!(cli.args.tags, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn max_cost_usd_flag_parses_to_exact_nano_usd_and_rejects_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+
+        let cli = Cli::try_parse_from(["run", "spec.yaml", "--max-cost-usd", "2.5"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, Some(2_500_000_000));
+        let cli = Cli::try_parse_from(["run", "spec.yaml"]).unwrap();
+        assert_eq!(cli.args.max_cost_nano_usd, None);
+        for bad in ["0", "-1", "NaN", "inf", "abc", "1e-12"] {
+            assert!(
+                Cli::try_parse_from(["run", "spec.yaml", "--max-cost-usd", bad]).is_err(),
+                "--max-cost-usd {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn max_cost_usd_flag_narrows_the_effective_policy() {
+        let cli = OperatorCliOverrides {
+            max_estimated_cost_usd: Some(3_000_000_000),
+            ..Default::default()
+        };
+        let spec_safety = loadbench_core::config::SafetyConfig {
+            max_estimated_cost_usd: Some(5_000_000_000),
+            ..Default::default()
+        };
+        let eff = OperatorPolicy::from_cli(&cli).intersect(&spec_safety);
+        assert_eq!(eff.max_estimated_cost_usd, Some(3_000_000_000));
+        assert!(!eff.operator_managed, "CLI-only runs are standalone");
     }
 }

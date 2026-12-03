@@ -12,7 +12,7 @@ kind: "http"                          # Required: "http" | "grpc" | "ws" | "sse"
 target: "https://staging.example.com" # Required: base URL or ${ENV_VAR} (ws:// or wss:// for kind: ws; https:// for kind: http3)
 
 timeouts: ...                         # Optional connect/tls/request/graceful_stop durations
-safety: ...                           # Optional SSRF, max_rps, max_in_flight, abort_on
+safety: ...                           # Optional SSRF, max_rps, max_in_flight, abort_on, max_estimated_cost_usd
 auth: ...                             # Optional periodic HTTP token refresh step
 setup: ...                            # Optional sequential HTTP pre-traffic steps
 teardown: ...                         # Optional best-effort HTTP post-traffic steps
@@ -23,6 +23,7 @@ feeders: ...                          # Optional CSV/JSONL data sources
 phases: ...                           # Required (minItems: 1) for all kinds except kind: "replay" (forbidden on replay)
 scenarios: ...                        # Required (minItems: 1) for all kinds except kind: "replay" (forbidden on replay)
 replay: ...                           # Required for kind: "replay" (forbidden on all other kinds; see §6b)
+pricing: ...                          # LLM token prices by model; required for non-loopback LLM targets (see §6d)
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 
@@ -72,9 +73,10 @@ safety:
     error_rate: 0.15      # Fraction 0.0..=1.0
     window: "10s"         # Sliding evaluation window
     min_samples: 20       # Will NOT trip before at least 20 requests complete in window
+  max_estimated_cost_usd: 5.0   # LLM spend cap in USD (needs --features llm to matter; see §6d)
 ```
 
-> **Security note:** `safety` in the YAML can only **narrow** CLI flags and `--policy` rules; a spec cannot widen `allow_hosts`, `max_rps`, `max_in_flight`, or enable loopback/private/metadata CIDRs. See [Security & Safety](./security-and-safety.md).
+> **Security note:** `safety` in the YAML can only **narrow** CLI flags and `--policy` rules; a spec cannot widen `allow_hosts`, `max_rps`, `max_in_flight`, `max_estimated_cost_usd`, or enable loopback/private/metadata CIDRs. See [Security & Safety](./security-and-safety.md).
 
 ---
 
@@ -288,6 +290,9 @@ Each response yields content and reasoning deltas, assembled tool calls, a `fini
 version: "1"
 kind: "llm"
 target: "https://llm.staging.example.com"
+pricing:                                  # required for non-loopback targets (§6d)
+  example-model: { input_per_1m: 3.0, output_per_1m: 15.0 }
+  "*": { input_per_1m: 1.0, output_per_1m: 4.0 }   # any other model (e.g. custom_sse below)
 phases:
   - { name: "steady", executor: "constant-vus", vus: 2, duration: "30s" }
 scenarios:
@@ -300,6 +305,7 @@ scenarios:
           headers: { authorization: "Bearer ${LLM_API_KEY}" }
           json:
             model: "example-model"
+            max_tokens: 256
             stream: true
             stream_options: { include_usage: true }
             messages: [{ role: "user", content: "Hello" }]
@@ -307,7 +313,7 @@ scenarios:
         sse:
           path: "/generate_stream"
           profile: "custom_sse"
-          json: { prompt: "hello" }
+          json: { prompt: "hello", max_new_tokens: 128 }
           custom:                         # every selector is optional (RFC 9535 JSONPath)
             content: "$.token.text"
             reasoning: "$.thought"
@@ -319,6 +325,60 @@ scenarios:
 ```
 
 Response events are decoded only for `2xx` responses. A `429` is recorded as rate-limited (with any `Retry-After`) and its body is not decoded. Label cardinality is the same as SSE (`<step>`, `<step>:ttfe`, `<step>:inter_event`). Cluster workers built without `llm` are refused for these specs. See [`examples/llm-chat.yaml`](../examples/llm-chat.yaml).
+
+---
+
+## 6d. LLM `pricing` and the `max_estimated_cost_usd` cost cap (`--features llm`)
+
+Every LLM request (`kind: llm` steps and `sse.profile` steps) is priced and accounted in an exact-integer **nano-USD** ledger (`1 USD = 1_000_000_000`), so budgets never drift through floating-point accumulation. USD values in YAML are converted once at parse time.
+
+```yaml
+pricing:                       # USD per 1M tokens, keyed by model name
+  example-model:
+    input_per_1m: 3.0          # required
+    output_per_1m: 15.0        # required
+    cached_per_1m: 0.3         # optional; defaults to input_per_1m
+    reasoning_per_1m: 15.0     # optional; defaults to output_per_1m
+  "*":                         # optional wildcard for any model without an exact entry
+    input_per_1m: 1.0
+    output_per_1m: 4.0
+
+safety:
+  max_estimated_cost_usd: 5.0  # USD; must be > 0 (NaN/Inf/<= 0 rejected at parse time)
+```
+
+- **Model resolution:** the request body's `model` field, else a Gemini-style `models/<name>:` path segment. Templated values (`{{...}}` / `${...}`) count as unknown and match only `"*"`.
+- **The built-in pricing table is empty.** A **non-loopback** LLM target whose model has no YAML `pricing` entry (or operator-policy `pricing` entry) fails pre-flight with exit `3` — unknown models fail closed. Loopback targets (`localhost`, `127.0.0.0/8`, `::1`; local Ollama / vLLM) cost `$0` unless you price them.
+- **Operator floors:** under an operator policy (`--policy`) or the MCP sandbox, spec `pricing` is raised field-wise to the operator's `pricing` rates — YAML can never under-price tokens against an operator cap.
+- **Cap intersection:** the effective cap is `min(operator policy, --max-cost-usd, safety.max_estimated_cost_usd)`; YAML can only lower it.
+- **Every pricing number accepts `${ENV}`** (coerced to a number); so does `safety.max_estimated_cost_usd`.
+
+**3-phase ledger.** For each call the engine:
+
+1. **Reserves** the worst case *before dialing*: `prompt_est * max(input, cached) + max_tokens * max(output, reasoning)`, where `prompt_est = ceil(chars / 4)` of the rendered request body and `max_tokens` is read from the rendered body (`max_tokens`, `max_completion_tokens`, `max_output_tokens`, `generationConfig.maxOutputTokens`, `max_new_tokens`, `parameters.max_new_tokens`, `options.num_predict`). If the reservation would exceed the cap, nothing is sent and the run stops gracefully with **exit `2`**.
+2. **Reconciles** the server `usage` (prompt incl. cached, completion incl. reasoning, falling back to the prompt estimate / `char/4` output estimate per missing field) and refunds the unused reservation. A `429` or a failure before response headers costs `$0`; any other response (including `4xx`/`5xx` after headers) pays at least for the prompt.
+3. **Settles** aborted, timed-out and cancelled streams from the emitted text: prompt plus `ceil(emitted chars / 4)` output tokens at `max(output, reasoning)`.
+
+When settled spend reaches the cap, or a reservation is denied, the cost circuit breaker trips: in-flight calls finish (and are settled), no new LLM request is dialed, and the run exits `2`.
+
+**Missing `max_tokens` while a cap is active:** under an operator policy (`--policy`) or the MCP sandbox the run fails pre-flight with exit `3` (every LLM request must carry a literal `max_tokens`); in standalone CLI mode (`--max-cost-usd` / YAML cap only) the call reserves `DEFAULT_RESERVATION_MAX_TOKENS = 4096` output tokens instead.
+
+The JSON report records the estimate under `summary.llm_cost`:
+
+```json
+"llm_cost": {
+  "estimated_cost_nano_usd": 68000,
+  "estimated_cost_usd": 0.000068,
+  "max_estimated_cost_nano_usd": 100000,
+  "max_estimated_cost_usd": 0.0001,
+  "reserved_nano_usd": 0,
+  "calls_settled": 4,
+  "reservations_denied": 1,
+  "budget_exhausted": true
+}
+```
+
+`run --repeat N` and `find-limit` share one ledger across every repeat / probe, so the cap is cumulative. Costs are **estimates** from your configured prices and the server-reported (or estimated) token counts, not provider invoices.
 
 ---
 

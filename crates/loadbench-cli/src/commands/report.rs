@@ -106,6 +106,7 @@ mod tests {
                     max: 60.0,
                 },
                 metrics: Default::default(),
+                ..Default::default()
             },
             thresholds: vec![],
             errors: vec![ErrorSample {

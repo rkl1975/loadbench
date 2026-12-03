@@ -1,10 +1,16 @@
 //! Safety policy, canonical SSRF filtering, redirect IP pinning, and secret-value taint redaction.
 
+pub mod cost;
 pub mod policy;
 pub mod preflight;
 pub mod ssrf;
 pub mod taint;
 
+pub use cost::{
+    BudgetExhausted, CostLedger, CostReservation, DEFAULT_RESERVATION_MAX_TOKENS, LlmCostRule,
+    LlmCostSummary, ModelPricing, NANO_USD_PER_USD, PricingTable, nano_to_usd, parse_max_cost_usd,
+    plan_llm_costs, usd_to_nano,
+};
 pub use policy::{
     CidrPermissions, EffectivePolicy, MaxRpsLimiter, OperatorCliOverrides, OperatorPolicy,
     PolicyThrottled, SafetyPolicyError, evaluate_policy_throttled_threshold,

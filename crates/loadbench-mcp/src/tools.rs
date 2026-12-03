@@ -1307,6 +1307,7 @@ fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunRe
                 max: detailed.service_latency.max_ms,
             },
             metrics: BTreeMap::new(),
+            llm_cost: summary.llm_cost.clone(),
         },
         thresholds,
         errors,
@@ -1347,6 +1348,7 @@ mod tests {
             cidrs: Default::default(),
             abort_on: None,
             max_duration: None,
+            ..Default::default()
         };
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let redactor = Redactor::new();

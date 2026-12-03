@@ -144,6 +144,7 @@ async fn ws_scaling_keepalive_and_frame_rtt_histograms() {
             allow_proxy_env: false,
         },
         max_duration: None,
+        ..Default::default()
     };
     let effective = op_policy.intersect(&SafetyConfig::default());
     let connector = ProtocolConnector::new(
@@ -482,6 +483,7 @@ async fn operator_policy_enforces_allow_hosts_and_max_rps_for_protocols() {
             ..Default::default()
         },
         max_duration: None,
+        ..Default::default()
     };
     let effective = op_policy.intersect(&SafetyConfig::default());
     let connector = ProtocolConnector::new(

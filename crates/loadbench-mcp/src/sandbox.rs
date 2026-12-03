@@ -589,13 +589,16 @@ impl McpSandbox {
             validated.has_unresolved_env,
         )?;
 
-        let effective_policy = if let Some(spec) = &validated.spec {
+        let mut effective_policy = if let Some(spec) = &validated.spec {
             self.enforce_spec_capabilities(spec, validated.has_unresolved_env)?;
             self.config.operator_policy.intersect(&spec.safety)
         } else {
             let doc_safety = safety_config_from_document(&validated.document.value);
             self.config.operator_policy.intersect(&doc_safety)
         };
+        // The MCP sandbox is always operator-managed (D5): under an active cost cap every LLM
+        // request needs a literal `max_tokens`, and spec pricing is floored at operator rates.
+        effective_policy.operator_managed = true;
 
         Ok(ValidatedMcpSpec {
             validated,
@@ -783,9 +786,12 @@ impl McpSandbox {
     /// Effective operator policy for tools that carry no spec `safety` block (`replay`).
     #[must_use]
     pub fn operator_effective_policy(&self) -> EffectivePolicy {
-        self.config
+        let mut effective = self
+            .config
             .operator_policy
-            .intersect(&config::SafetyConfig::default())
+            .intersect(&config::SafetyConfig::default());
+        effective.operator_managed = true;
+        effective
     }
 
     /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
@@ -1397,6 +1403,13 @@ fn safety_config_from_document(doc: &serde_json::Value) -> loadbench_core::confi
             serde_json::from_value::<loadbench_core::config::AbortOnConfig>(abort_on_val.clone())
     {
         safety.abort_on = Some(abort_on);
+    }
+    if let Some(usd) = obj
+        .get("max_estimated_cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        && let Ok(nano) = loadbench_core::safety::usd_to_nano(usd)
+    {
+        safety.max_estimated_cost_usd = Some(nano);
     }
     safety
 }

@@ -336,9 +336,9 @@ Usage: loadbench coordinator [OPTIONS]
 - `--listen <ADDR>` (default `127.0.0.1:50051`), `--ca <CA>`, `--cert <CERT>`, `--key <KEY>`, `--token <TOKEN>`
 - `--heartbeat-interval <DUR>` (default `5s`; 3x dead-man lease = `15s`)
 - `--on-worker-drop <MODE>` (`abort`, `continue`, or `rebalance`; default `abort`)
-- `--ui-bind <ADDR>` — Serve the live dashboard from the coordinator (`--features dashboard`) with Pause/Resume/scale/stop, worker table, per-step latency, error tail, and breaker margins. Binding a non-loopback address **requires** `--bearer-token`.
+- `--ui-bind <ADDR>` — Serve the live dashboard from the coordinator (`--features dashboard`) with Pause/Resume/scale/stop, worker table, per-step latency, error tail, and breaker margins. Binding a non-loopback address **requires** `--ui-bearer-token` (or `LOADBENCH_UI_TOKEN`).
 - `--ui-allow-hosts <HOSTS>` — Extra allowed `Host` header values for the coordinator dashboard (distinct from `--allow-hosts`, which is the workload SSRF allowlist).
-- `--bearer-token <TOKEN>` — Bearer token protecting the coordinator dashboard (`--ui-bind`). The dashboard reads it from the URL fragment (`http://host:port/#token=<TOKEN>`; fragments are never sent to the server or logged) and strips it from the address bar.
+- `--ui-bearer-token <TOKEN>` (`$LOADBENCH_UI_TOKEN`) — Bearer token protecting the coordinator dashboard (`--ui-bind`). Also `--ui-allow-origins` and `--ui-runs-dir`. The dashboard reads it from the URL fragment (`http://host:port/#token=<TOKEN>`; fragments are never sent to the server or logged) and strips it from the address bar.
 - `--tui` — Show the interactive TUI on the coordinator (`--features tui`; see [Integrations §3](./integrations.md#3-live-terminal-ui---tui)).
 - `--max-bundle-bytes <N>` (default `52428800` / 50 MB)
 - `--run-id <ID>`, `--allow-insecure-http` (dev only)

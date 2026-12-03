@@ -802,8 +802,8 @@
   document.getElementById('cmp-a').addEventListener('change', renderComparison);
   document.getElementById('cmp-b').addEventListener('change', renderComparison);
 
-  initSession().then(applyControls);
-  connectSse();
+  // Session first: it sets the SSE auth cookie, so the stream must not race it.
+  initSession().then(() => { applyControls(); connectSse(); });
   loadHistory();
 })();
 </script>

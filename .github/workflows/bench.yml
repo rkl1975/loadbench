@@ -7,8 +7,6 @@ on:
         description: "Run the ignored high-RPS stress benchmark in addition to the smoke suite"
         type: boolean
         default: true
-  schedule:
-    - cron: "0 6 * * 1"
 
 permissions:
   contents: read

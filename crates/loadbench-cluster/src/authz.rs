@@ -7,11 +7,16 @@
 //!   `OU=loadbench-operator`.
 //! * Plaintext servers (only via `--allow-insecure-http`) treat every peer as
 //!   [`PeerAuth::Insecure`].
+//! * Under mTLS, certificates without any `OU` (pre-v0.8 certs) are rejected on every RPC
+//!   (lead decision L1); regenerate them with `loadbench certs`.
 
 use std::fmt;
 
-// M8 stub: B2 parses peer certificates with `x509-parser` in `parse_peer_identity`.
-use x509_parser as _;
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom, SystemRandom};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+use crate::certs::sha256_hex;
 
 /// `OU` stamped on worker client certificates.
 pub const OU_WORKER: &str = "loadbench-worker";
@@ -60,9 +65,52 @@ pub enum AuthzError {
 }
 
 /// Parse `CN`, every `OU`, and the SHA-256 fingerprint from a leaf certificate DER.
+///
+/// Exactly one non-empty UTF-8 `CN` is required (multiple `CN`s are ambiguous and rejected);
+/// `OU` values that are not valid strings are rejected rather than silently skipped.
 pub fn parse_peer_identity(leaf_der: &[u8]) -> Result<PeerIdentity, AuthzError> {
-    let _ = leaf_der;
-    todo!("M8 B2: parse_peer_identity via x509-parser")
+    let (rest, cert) = X509Certificate::from_der(leaf_der)
+        .map_err(|e| AuthzError::InvalidCertificate(format!("DER parse error: {e}")))?;
+    if !rest.is_empty() {
+        return Err(AuthzError::InvalidCertificate(
+            "trailing data after certificate".to_string(),
+        ));
+    }
+    let subject = cert.subject();
+
+    let mut cns = subject.iter_common_name();
+    let cn_attr = cns
+        .next()
+        .ok_or_else(|| AuthzError::InvalidCertificate("subject has no CN".to_string()))?;
+    if cns.next().is_some() {
+        return Err(AuthzError::InvalidCertificate(
+            "subject has multiple CNs".to_string(),
+        ));
+    }
+    let common_name = cn_attr
+        .as_str()
+        .map_err(|e| AuthzError::InvalidCertificate(format!("CN is not a string: {e}")))?
+        .to_string();
+    if common_name.is_empty() {
+        return Err(AuthzError::InvalidCertificate(
+            "subject CN is empty".to_string(),
+        ));
+    }
+
+    let org_units = subject
+        .iter_organizational_unit()
+        .map(|ou| {
+            ou.as_str()
+                .map(str::to_string)
+                .map_err(|e| AuthzError::InvalidCertificate(format!("OU is not a string: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(PeerIdentity {
+        common_name,
+        org_units,
+        cert_sha256: sha256_hex(leaf_der),
+    })
 }
 
 /// Resolve the caller's [`PeerAuth`]. Returns [`PeerAuth::Insecure`] when `!mtls_required`.
@@ -74,8 +122,25 @@ pub fn peer_auth_from_request<T>(
     if !mtls_required {
         return Ok(PeerAuth::Insecure);
     }
-    let _ = req;
-    todo!("M8 B2: peer_auth_from_request mTLS branch")
+    let certs = req.peer_certs().ok_or_else(|| {
+        tonic::Status::unauthenticated("mTLS required: no verified client certificate presented")
+    })?;
+    let leaf = certs.first().ok_or_else(|| {
+        tonic::Status::unauthenticated("mTLS required: empty client certificate chain")
+    })?;
+    let identity = parse_peer_identity(leaf.as_ref())
+        .map_err(|e| tonic::Status::unauthenticated(e.to_string()))?;
+    // L1: legacy (pre-v0.8) certificates carry no OU and are rejected on all RPCs.
+    if identity.org_units.is_empty() {
+        return Err(tonic::Status::permission_denied(
+            "client certificate has no OU (pre-v0.8 cert); regenerate with `loadbench certs`",
+        ));
+    }
+    Ok(PeerAuth::Mtls(identity))
+}
+
+fn has_ou(id: &PeerIdentity, ou: &str) -> bool {
+    id.org_units.iter().any(|o| o == ou)
 }
 
 /// Control RPC gate: `Insecure` is allowed; mTLS peers need `OU=loadbench-operator`.
@@ -83,7 +148,12 @@ pub fn peer_auth_from_request<T>(
 pub fn require_operator(auth: &PeerAuth) -> Result<(), tonic::Status> {
     match auth {
         PeerAuth::Insecure => Ok(()),
-        PeerAuth::Mtls(id) if id.org_units.iter().any(|ou| ou == OU_OPERATOR) => Ok(()),
+        // A cert carrying the worker OU never authorizes control RPCs, even if it also
+        // (mis)carries the operator OU (ADR-0014 Driver 1).
+        PeerAuth::Mtls(id) if has_ou(id, OU_WORKER) => Err(tonic::Status::permission_denied(
+            "worker certificates (OU=loadbench-worker) may not call control RPCs",
+        )),
+        PeerAuth::Mtls(id) if has_ou(id, OU_OPERATOR) => Ok(()),
         PeerAuth::Mtls(_) => Err(tonic::Status::permission_denied(
             "control RPCs require an operator certificate (OU=loadbench-operator)",
         )),
@@ -97,9 +167,14 @@ pub fn require_worker(auth: &PeerAuth, worker_id: &str) -> Result<WorkerCredenti
     match auth {
         PeerAuth::Insecure => Ok(WorkerCredential::PerWorker),
         PeerAuth::Mtls(id) => {
-            if !id.org_units.iter().any(|ou| ou == OU_WORKER) {
+            if !has_ou(id, OU_WORKER) {
                 return Err(tonic::Status::permission_denied(
                     "worker RPCs require a worker certificate (OU=loadbench-worker)",
+                ));
+            }
+            if has_ou(id, OU_OPERATOR) || has_ou(id, OU_COORDINATOR) {
+                return Err(tonic::Status::permission_denied(
+                    "worker certificate must not carry operator/coordinator OU",
                 ));
             }
             if id.common_name == WORKER_POOL_CN {
@@ -155,8 +230,37 @@ pub fn mint_session_token(
     worker_id: &str,
     peer: &PeerIdentity,
 ) -> Result<(WorkerSessionToken, SessionBinding), AuthzError> {
-    let _ = (worker_id, peer);
-    todo!("M8 B2: mint_session_token")
+    let mut raw = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| AuthzError::Rng)?;
+    let mut token = String::with_capacity(64);
+    for b in raw {
+        token.push_str(&format!("{b:02x}"));
+    }
+    let binding = SessionBinding {
+        worker_id: worker_id.to_string(),
+        peer_cert_sha256: peer.cert_sha256.clone(),
+        token_hash: token_hash(&token),
+    };
+    Ok((WorkerSessionToken(token), binding))
+}
+
+fn token_hash(token: &str) -> [u8; 32] {
+    let d = digest(&SHA256, token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// Constant-time equality of two fixed-size digests (no early exit; `black_box` keeps the
+/// optimizer from short-circuiting the accumulator).
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for i in 0..32 {
+        acc |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(acc) == 0
 }
 
 /// Constant-time verification of a presented session token against its binding.
@@ -167,8 +271,12 @@ pub fn verify_session_token(
     peer: &PeerIdentity,
     presented: &str,
 ) -> bool {
-    let _ = (b, worker_id, peer, presented);
-    todo!("M8 B2: verify_session_token")
+    // worker_id / cert fingerprint are not secret; the token comparison is constant-time on
+    // SHA-256 digests so neither content nor length of the presented token leaks via timing.
+    let token_ok = ct_eq_32(&b.token_hash, &token_hash(presented));
+    let worker_ok = b.worker_id == worker_id;
+    let cert_ok = b.peer_cert_sha256 == peer.cert_sha256;
+    token_ok & worker_ok & cert_ok
 }
 
 /// Read the session token from [`SESSION_TOKEN_METADATA`], if present and ASCII.

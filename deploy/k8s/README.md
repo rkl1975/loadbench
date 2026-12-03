@@ -30,8 +30,8 @@ kubectl create secret generic loadbench-coordinator-tls \
 
 kubectl create secret generic loadbench-worker-tls \
   --from-file=ca.crt=./certs/ca.crt \
-  --from-file=worker.crt=./certs/worker.crt \
-  --from-file=worker.key=./certs/worker.key
+  --from-file=worker.crt=./certs/loadbench-worker-pool.crt \
+  --from-file=worker.key=./certs/loadbench-worker-pool.key
 ```
 
 ## 3. Configure CA Pin & Join Token

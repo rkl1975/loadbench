@@ -59,7 +59,7 @@ loadbench ui --bind 127.0.0.1:9090 --runs-dir ~/.loadbench/runs
   # Or attach a separate dashboard (or TUI) to a running coordinator with an OPERATOR cert
   loadbench ui --attach https://coordinator.example.internal:50051 \
     --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key --ca-pin "<CA_PIN_SHA256>"
-  loadbench ui --attach https://coordinator.example.internal:50051 --tui --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key
+  loadbench ui --attach https://coordinator.example.internal:50051 --tui --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key --ca-pin "<CA_PIN_SHA256>"
   ```
   Generate the operator cert with `loadbench certs --operators alice` (see [Distributed Cluster](./distributed-cluster.md#upgrading-from-v07-regenerate-your-mtls-certificates)). Known limitation: `recent_errors` (the error tail) is empty for cluster runs.
 - **Security Hardening:**

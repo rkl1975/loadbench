@@ -376,8 +376,8 @@ Usage: loadbench ui [OPTIONS]
 - `--bind <ADDR>` (default `127.0.0.1:9090`) — Binding non-loopback addresses **requires** `--bearer-token` / `LOADBENCH_UI_TOKEN` (exits `3` otherwise).
 - `--runs-dir <PATH>` (default `~/.loadbench/runs`) — Directory for `RunHistoryStore` JSON reports and trend history.
 - `--bearer-token <TOKEN>` (`$LOADBENCH_UI_TOKEN`), `--allow-hosts`, `--allow-origins`, `--policy`, `--max-rps`, `--max-in-flight`.
-- `--attach <ENDPOINT>` — Attach the dashboard to a running cluster coordinator (`https://host:50051`) via `ObserveCluster`, with Pause/Resume/scale/stop through the control RPCs. Requires `--ca`, `--cert` (an **operator** cert from `loadbench certs --operators`), `--key`, and optionally `--ca-pin <SHA256>`.
-- `--tui` — With `--attach`, show the interactive terminal UI instead of serving the web dashboard.
+- `--attach <ENDPOINT>` — Attach the dashboard to a running cluster coordinator (`https://host:50051`) via `ObserveCluster`, with Pause/Resume/scale/stop through the control RPCs. Requires `--ca`, `--cert` (an **operator** cert from `loadbench certs --operators`), `--key`, and `--ca-pin <SHA256>` (all four are mandatory; exits `3` if any is missing or the credentials are rejected, `4` on transport failure).
+- `--tui` — With `--attach`, also run the interactive terminal UI; the web dashboard keeps serving on `--bind`. Quitting the attached TUI with `q` stops the remote run.
 - The bearer token reaches the browser through the URL fragment (`#token=`).
 
 ---

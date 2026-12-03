@@ -27,6 +27,7 @@ Implemented in [`crates/loadbench-core/src/protocols/h3.rs`](../crates/loadbench
   - Verifies ALPN negotiation (`h3`).
   - `parse_alt_svc` / `parse_alt_svc_headers` / `supports_h3_alt_svc` parse `Alt-Svc` headers (`h3=":443"; ma=86400`, `h3-29=...`).
 - **Split QUIC Timing Breakdown:** `H3TimingRecorder` records **QUIC/TLS handshake latency** (`<step>:quic_handshake` telemetry series, `2x` `protocol_series_multiplier`) separately from **H3 stream request latency** (`<step>`) into `Histogram<u32>` shards and `Histogram<u64>` run aggregates (`service_hist`, `co_hist`, `H3RunSummary`).
+- **Early responses (RFC 9114 §4.1.2):** If a server sends a complete response and then aborts reading the request stream (`STOP_SENDING`) before the request body or FIN has been sent, `H3Client::send_request` keeps the response instead of reporting a `send_data`/`stream finish` transport error. The send-side error is reported only when no response can be read.
 - **RAII Connection Hygiene:** `H3ConnectionGuard` ensures bounded graceful shutdown and UDP endpoint cleanup even on cancelled futures or early errors.
 
 ---

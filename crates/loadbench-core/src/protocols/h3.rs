@@ -595,23 +595,36 @@ impl H3Client {
                 .await
                 .map_err(|e| ProtocolError::Http3(format!("send_request failed: {e}")))?;
 
-            if let Some(body) = &config.body
-                && !body.is_empty()
-            {
+            // RFC 9114 §4.1.2: a server MAY send a complete response and then abort reading
+            // the request stream (STOP_SENDING) before the client's body/FIN arrives, and
+            // "clients MUST NOT discard complete responses as a result of having their request
+            // terminated abruptly". A send-side failure is therefore only fatal if no response
+            // can be read afterwards; otherwise the race between our FIN and the server's
+            // STOP_SENDING surfaces as a spurious transport error under load.
+            let send_result: Result<(), ProtocolError> = async {
+                if let Some(body) = &config.body
+                    && !body.is_empty()
+                {
+                    stream
+                        .send_data(body.clone())
+                        .await
+                        .map_err(|e| ProtocolError::Http3(format!("send_data failed: {e}")))?;
+                }
                 stream
-                    .send_data(body.clone())
+                    .finish()
                     .await
-                    .map_err(|e| ProtocolError::Http3(format!("send_data failed: {e}")))?;
+                    .map_err(|e| ProtocolError::Http3(format!("stream finish failed: {e}")))
             }
-            stream
-                .finish()
-                .await
-                .map_err(|e| ProtocolError::Http3(format!("stream finish failed: {e}")))?;
+            .await;
 
-            let resp = stream
-                .recv_response()
-                .await
-                .map_err(|e| ProtocolError::Http3(format!("recv_response failed: {e}")))?;
+            let resp = match stream.recv_response().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return Err(send_result.err().unwrap_or_else(|| {
+                        ProtocolError::Http3(format!("recv_response failed: {e}"))
+                    }));
+                }
+            };
             let (parts, ()) = resp.into_parts();
 
             let max_bytes = self.max_response_bytes;
@@ -1322,6 +1335,107 @@ mod tests {
             matches!(&err, ProtocolError::Http3(msg) if msg.contains("exceeds maximum allowed size") && msg.contains("4096")),
             "unexpected H3 cap error: {err:?}"
         );
+
+        server_task.abort();
+    }
+
+    /// RFC 9114 §4.1.2: a server may send a complete response and abort reading the request
+    /// stream (STOP_SENDING) before the client has finished sending. The client must surface
+    /// the complete response instead of failing on the aborted send side. A body far larger than
+    /// the QUIC stream receive window keeps the client blocked in `send_data` when the
+    /// STOP_SENDING arrives, so the race is reproduced deterministically.
+    #[tokio::test]
+    async fn h3_keeps_complete_response_when_server_stops_reading_request_early() {
+        crate::transport::install_rustls_ring_provider();
+
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+        ])
+        .expect("generate self-signed cert");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse cert pem");
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server tls config");
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server_endpoint =
+            quinn::Endpoint::server(server_cfg, bind_addr).expect("bind h3 server");
+        let server_addr = server_endpoint.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            while let Some(incoming) = server_endpoint.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let Ok((_req, mut stream)) = resolver.resolve_request().await else {
+                            break;
+                        };
+                        // Abort reading the (large) request body, then send a complete response.
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                        let resp = Response::builder()
+                            .status(StatusCode::ACCEPTED)
+                            .body(())
+                            .expect("response");
+                        if stream.send_response(resp).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.send_data(Bytes::from_static(b"early")).await;
+                        let _ = stream.finish().await;
+                    }
+                });
+            }
+        });
+
+        let policy = EffectivePolicy {
+            allow_hosts: vec!["127.0.0.1".to_owned()],
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![server_addr.port()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tls_opts = TlsOptions {
+            custom_ca_pem: Some(cert_pem.into_bytes()),
+            ..Default::default()
+        };
+        let connector = Arc::new(
+            ProtocolConnector::new(test_dns(), &policy, default_timeouts(), &tls_opts)
+                .expect("connector"),
+        );
+        let client = H3Client::new(connector).expect("h3 client");
+
+        let mut cfg = H3Config::new(
+            format!("https://127.0.0.1:{}/upload", server_addr.port())
+                .parse()
+                .unwrap(),
+        );
+        cfg.method = Method::POST;
+        cfg.body = Some(Bytes::from(vec![b'x'; 32 * 1024 * 1024]));
+
+        let resp = client
+            .send_request(&cfg, 0)
+            .await
+            .expect("complete response must not be discarded after STOP_SENDING");
+        assert_eq!(resp.status, StatusCode::ACCEPTED);
+        assert_eq!(resp.body.as_ref(), b"early");
 
         server_task.abort();
     }

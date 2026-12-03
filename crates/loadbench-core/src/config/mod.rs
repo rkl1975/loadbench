@@ -652,7 +652,7 @@ pub fn scenario_targets(spec: &Spec) -> Vec<(String, String)> {
 }
 
 /// Iterate over `setup`, `teardown`, `auth`, and scenario steps with their JSON pointers.
-fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
+pub(crate) fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {
     spec.setup
         .iter()
         .enumerate()

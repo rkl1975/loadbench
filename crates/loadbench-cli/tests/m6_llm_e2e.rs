@@ -11,6 +11,7 @@ fn repo_root() -> PathBuf {
 fn validate_llm_example_exits_3_without_the_llm_feature() {
     for example in [
         "examples/llm-chat.yaml",
+        "examples/llm-openai-chat.yaml",
         "examples/llm-prompt-dataset.yaml",
         "examples/llm-agentic-loop.yaml",
     ] {

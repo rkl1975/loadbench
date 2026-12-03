@@ -559,6 +559,8 @@ The JSON report records the estimate under `summary.llm_cost`:
 
 `run --repeat N` and `find-limit` share one ledger across every repeat / probe, so the cap is cumulative. Costs are **estimates** from your configured prices and the server-reported (or estimated) token counts, not provider invoices.
 
+**MCP sandbox (`loadbench mcp`).** LLM requests (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`; scenario, `setup`, `teardown` and `auth` steps) whose dial URL — an absolute `sse.path`, else the step `target`, else the spec `target` — is not loopback (`127.0.0.0/8`, `::1`, IPv4-mapped loopback, `localhost`) are rejected with exit-`3` semantics unless the operator started the server with `--allow-external-llm` **and** an operator cost cap (`--max-cost-usd` or `--policy`). Each such request must also carry a literal `max_tokens` (error path `.../sse/json` or `.../sse/llm/max_tokens`). A spec-level `safety.max_estimated_cost_usd` can lower the operator cap but never satisfies this requirement on its own, and templated (`${...}`) targets count as external. Credential headers on LLM steps (`authorization`, `x-api-key`, `anthropic-api-key`, `x-goog-api-key`, `openai-organization`) are always redacted.
+
 ---
 
 ## 7. Unified Threshold Grammar (`thresholds`)

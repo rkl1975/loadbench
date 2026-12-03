@@ -74,6 +74,12 @@ pub struct McpArgs {
     /// `<= 0`; can only lower a `--policy` `max_estimated_cost_usd` cap.
     #[arg(long = "max-cost-usd", value_name = "USD", value_parser = loadbench_core::safety::parse_max_cost_usd)]
     pub max_cost_nano_usd: Option<u64>,
+    /// Allow LLM specs (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) to target
+    /// non-loopback hosts (disabled by default). Requires an operator cost cap (`--max-cost-usd`
+    /// or a `--policy` `max_estimated_cost_usd`); every external LLM request must also set a
+    /// literal `max_tokens`.
+    #[arg(long)]
+    pub allow_external_llm: bool,
 }
 
 /// Build the operator SSRF/safety policy from [`McpArgs`].
@@ -119,8 +125,25 @@ pub(crate) fn build_sandbox_config(
         allow_setup_teardown: args.allow_setup_teardown,
         allow_rhai: args.allow_rhai,
         allow_object_store: args.allow_object_store,
+        allow_external_llm: args.allow_external_llm,
         ..Default::default()
     }
+}
+
+/// `--allow-external-llm` is only meaningful with an operator cost cap: refuse to start
+/// (exit `3`) instead of serving a sandbox that would reject every external LLM spec.
+pub(crate) fn check_external_llm_args(
+    args: &McpArgs,
+    operator_policy: &OperatorPolicy,
+) -> Result<(), String> {
+    if args.allow_external_llm && operator_policy.max_estimated_cost_usd.is_none() {
+        return Err(
+            "--allow-external-llm requires an LLM cost cap: pass --max-cost-usd <USD> or a \
+             --policy file with max_estimated_cost_usd"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Build [`HttpAuthConfig`] for `loadbench mcp --http`, trimming and filtering empty entries.
@@ -171,6 +194,10 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    if let Err(err) = check_external_llm_args(args, &operator_policy) {
+        eprintln!("error: {err}");
+        return ExitCode::from(3);
+    }
 
     let env_allow: BTreeSet<String> = args
         .env_allow
@@ -277,7 +304,44 @@ mod tests {
             allow_rhai: false,
             allow_object_store: false,
             max_cost_nano_usd: None,
+            allow_external_llm: false,
         }
+    }
+
+    #[test]
+    fn allow_external_llm_flag_is_plumbed_and_requires_a_cost_cap() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: McpArgs,
+        }
+
+        let cli = Cli::try_parse_from(["mcp"]).unwrap();
+        assert!(!cli.args.allow_external_llm);
+        let policy = build_operator_policy(&cli.args).unwrap();
+        assert!(check_external_llm_args(&cli.args, &policy).is_ok());
+        let cfg = build_sandbox_config(&cli.args, policy, BTreeSet::new());
+        assert!(!cfg.allow_external_llm);
+
+        let cli = Cli::try_parse_from(["mcp", "--allow-external-llm"]).unwrap();
+        assert!(cli.args.allow_external_llm);
+        let policy = build_operator_policy(&cli.args).unwrap();
+        let err = check_external_llm_args(&cli.args, &policy).unwrap_err();
+        assert!(err.contains("--max-cost-usd"), "{err}");
+
+        let cli =
+            Cli::try_parse_from(["mcp", "--allow-external-llm", "--max-cost-usd", "2"]).unwrap();
+        let policy = build_operator_policy(&cli.args).unwrap();
+        assert!(check_external_llm_args(&cli.args, &policy).is_ok());
+        assert_eq!(policy.max_estimated_cost_usd, Some(2_000_000_000));
+        let cfg = build_sandbox_config(&cli.args, policy, BTreeSet::new());
+        assert!(cfg.allow_external_llm);
+        assert_eq!(
+            cfg.operator_policy.max_estimated_cost_usd,
+            Some(2_000_000_000)
+        );
     }
 
     #[test]

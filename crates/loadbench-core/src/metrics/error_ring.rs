@@ -342,6 +342,67 @@ mod tests {
     }
 
     #[test]
+    fn ring_buffer_redacts_llm_provider_credential_headers() {
+        let ring = ErrorRingBuffer::with_snippet_limit(4, 512);
+        let redactor = Redactor::new();
+        let llm_headers = [
+            ("x-api-key", "test-key-not-real-anthropic"),
+            ("anthropic-api-key", "test-key-not-real-legacy"),
+            ("x-goog-api-key", "test-key-not-real-gemini"),
+            ("OpenAI-Organization", "org-test-not-real"),
+        ];
+        let mut guard = redactor.ephemeral_guard();
+        for (name, value) in llm_headers {
+            assert!(guard.taint_header_secret(name, value), "{name}");
+        }
+        let req_headers: Vec<(String, String)> = llm_headers
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .chain(std::iter::once((
+                "content-type".to_string(),
+                "application/json".to_string(),
+            )))
+            .collect();
+        let resp_headers = vec![(
+            "openai-organization".to_string(),
+            "org-test-not-real".to_string(),
+        )];
+        let resp_body =
+            br#"{"error":{"message":"bad key test-key-not-real-gemini for org-test-not-real"}}"#;
+        ring.record_with_guard(
+            RawErrorSample {
+                scenario: "llm",
+                step: "chat",
+                method: "POST",
+                url: "http://127.0.0.1:11434/v1/chat/completions?key=test-key-not-real-gemini",
+                status: Some(401),
+                error: "401 from provider; x-api-key: test-key-not-real-anthropic",
+                request_headers: &req_headers,
+                request_body: Some(br#"{"model":"m"}"#),
+                response_headers: &resp_headers,
+                response_body: Some(resp_body),
+            },
+            &guard,
+        );
+
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), 1);
+        for (name, value) in &snap[0].request_headers {
+            if name == "content-type" {
+                assert_eq!(value, "application/json");
+            } else {
+                assert_eq!(value, REDACTED, "{name}");
+            }
+        }
+        assert_eq!(snap[0].response_headers[0].1, REDACTED);
+        let json = serde_json::to_string(&snap).expect("serialize error ring");
+        for (name, value) in llm_headers {
+            assert!(!json.contains(value), "{name} leaked: {json}");
+        }
+        assert!(json.contains("application/json"));
+    }
+
+    #[test]
     fn zero_capacity_ring_stores_nothing() {
         let ring = ErrorRingBuffer::new(0);
         let redactor = Redactor::new();

@@ -420,6 +420,64 @@ fn step_body(step: &StepConfig) -> Option<Value> {
     })
 }
 
+/// One LLM request site of a spec (scenario, `setup`, `teardown` or `auth` step), as seen by the
+/// MCP sandbox's `allow_external_llm` guardrail (M6 #121).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmDialTarget {
+    /// JSON pointer of the step (`/scenarios/0/steps/1`, `/setup/0`, `/auth/step`).
+    pub instance_path: String,
+    /// URL the request dials: an absolute `sse.path`, else the step `target`, else spec `target`.
+    pub url: String,
+    /// `true` when [`is_loopback_url`] holds for `url` (`canonicalize_ip(ip).is_loopback()` or
+    /// `localhost`). Unparseable / templated URLs are never loopback (fail closed).
+    pub loopback: bool,
+    /// Literal output-token limit of the request (`max_tokens` or a provider equivalent).
+    pub max_tokens: Option<u64>,
+    /// JSON pointer where `max_tokens` belongs (`.../sse/llm/max_tokens` or `.../sse/json`).
+    pub max_tokens_path: String,
+}
+
+/// `true` for a step that issues LLM requests: an SSE step under `kind: llm`, or one with
+/// `sse.profile`, an `sse.llm` preset or an `sse.agentic_loop`.
+fn is_llm_request_step(kind: SpecKind, step: &StepConfig) -> bool {
+    step.sse.as_ref().is_some_and(|sse| {
+        kind == SpecKind::Llm
+            || sse.profile.is_some()
+            || sse.llm.is_some()
+            || sse.agentic_loop.is_some()
+    })
+}
+
+/// Every LLM request site of `spec` (all of `setup`, `teardown`, `auth` and scenario steps) with
+/// its dial URL, loopback classification and literal `max_tokens`.
+#[must_use]
+pub fn llm_dial_targets(spec: &Spec) -> Vec<LlmDialTarget> {
+    crate::config::all_spec_steps(spec)
+        .filter(|(_, step)| is_llm_request_step(spec.kind, step))
+        .filter_map(|(path, step)| {
+            let sse = step.sse.as_ref()?;
+            let base = step.target.as_deref().unwrap_or(&spec.target);
+            let url = if sse.path.starts_with("http://") || sse.path.starts_with("https://") {
+                sse.path.as_str()
+            } else {
+                base
+            };
+            let max_tokens_path = if sse.llm.is_some() {
+                format!("{path}/sse/llm/max_tokens")
+            } else {
+                format!("{path}/sse/json")
+            };
+            Some(LlmDialTarget {
+                loopback: is_loopback_url(url),
+                url: url.to_string(),
+                max_tokens: step_body(step).as_ref().and_then(request_max_tokens),
+                max_tokens_path,
+                instance_path: path,
+            })
+        })
+        .collect()
+}
+
 /// Pre-flight cost plan: one [`LlmCostRule`] per LLM scenario step, keyed by
 /// `(scenario_index, step_index)`.
 ///
@@ -981,6 +1039,37 @@ mod tests {
                 operator_managed: true,
                 ..Default::default()
             }
+        }
+
+        #[test]
+        fn llm_dial_targets_cover_profiles_step_targets_and_absolute_paths() {
+            let s = spec("llm", "https://llm.example.com", "", STEP_MAX);
+            let t = llm_dial_targets(&s);
+            assert_eq!(t.len(), 1);
+            assert_eq!(t[0].instance_path, "/scenarios/0/steps/0");
+            assert_eq!(t[0].url, "https://llm.example.com");
+            assert!(!t[0].loopback);
+            assert_eq!(t[0].max_tokens, Some(64));
+            assert_eq!(t[0].max_tokens_path, "/scenarios/0/steps/0/sse/json");
+
+            let s = spec("llm", "http://127.0.0.1:11434", "", STEP_NO_MAX);
+            let t = llm_dial_targets(&s);
+            assert!(t[0].loopback);
+            assert_eq!(t[0].max_tokens, None);
+
+            // `kind: mixed`: only steps with an LLM marker count; per-step target and absolute
+            // `sse.path` decide the dial URL.
+            let steps = "      - get: \"/plain\"\n      - sse:\n          path: \"/events\"\n      - target: \"https://api.example.com\"\n        sse:\n          method: \"POST\"\n          path: \"/v1/messages\"\n          profile: \"anthropic_messages\"\n          json: { model: \"m1\", max_tokens: 8 }\n      - sse:\n          method: \"POST\"\n          path: \"https://other.example.com/v1/chat/completions\"\n          profile: \"openai_chat\"\n          json: { model: \"m1\" }\n";
+            let s = spec("mixed", "http://127.0.0.1:9", "", steps);
+            let t = llm_dial_targets(&s);
+            assert_eq!(t.len(), 2, "{t:?}");
+            assert_eq!(t[0].instance_path, "/scenarios/0/steps/2");
+            assert_eq!(t[0].url, "https://api.example.com");
+            assert_eq!(t[0].max_tokens, Some(8));
+            assert_eq!(t[1].instance_path, "/scenarios/0/steps/3");
+            assert_eq!(t[1].url, "https://other.example.com/v1/chat/completions");
+            assert!(!t[1].loopback);
+            assert_eq!(t[1].max_tokens, None);
         }
 
         #[test]

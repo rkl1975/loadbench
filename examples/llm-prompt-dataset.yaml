@@ -6,12 +6,18 @@
 # `gemini_sse` (drop `model`; put it in `sse.path`) without touching the preset.
 version: "1"
 kind: "llm"
-target: "https://llm.staging.example.com"
+target: "http://127.0.0.1:8000"   # local OpenAI-compatible server; run with --allow-loopback
+
+# Shadow pricing (placeholder rates): loopback is $0 unless priced. A hosted target needs a
+# `pricing` entry, `safety.allow_hosts` and a credential header (see examples/llm-chat.yaml).
+pricing:
+  example-model:
+    input_per_1m: 3.0
+    output_per_1m: 15.0
 
 safety:
-  allow_hosts:
-    - "llm.staging.example.com"
   max_in_flight: 8
+  max_estimated_cost_usd: 1.0
 
 feeders:
   prompts:
@@ -31,8 +37,6 @@ scenarios:
         sse:
           path: "/v1/chat/completions"
           profile: "openai_chat"
-          headers:
-            authorization: "Bearer ${LLM_API_KEY}"
           llm:
             model: "example-model"
             system_prompt: "You are a concise assistant."

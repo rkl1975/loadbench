@@ -7,8 +7,8 @@
 | Code | Diagnosis | How to Fix |
 | :--- | :--- | :--- |
 | **`1`** | Threshold, feeder exhaustion (`error`), or `--baseline` regression failed | Inspect printed threshold summary / Markdown diff; increase `--min-samples` if sample noise is too high (`< 100`), or fix upstream regression |
-| **`2`** | `abort_on` circuit breaker tripped or `SIGINT` received | Check upstream `5xx` errors in `RunReport.errors`; tune `safety.abort_on.min_samples` (default `20`) if early startup blips trip prematurely |
-| **`3`** | Invalid YAML, schema error, unset `${ENV}`, disabled Cargo feature (`UnsupportedFeature`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEM, invalid Rhai hook, SSRF/`--policy` violation, cluster feature-parity mismatch, unreadable baseline, or invalid CLI arguments | Export missing env vars (or use `--allow-unresolved-env` with `validate`), rebuild with `--features <name>` or `--all-features`, pass `--allow-non-loopback-metrics` for non-loopback `/metrics`, check `line:col` schema errors, or opt in explicitly (e.g. `--allow-loopback`) |
+| **`2`** | `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or `SIGINT` received | Check upstream `5xx` errors in `RunReport.errors`; tune `safety.abort_on.min_samples` (default `20`) if early startup blips trip prematurely; for a cost-cap stop inspect `summary.llm_cost` and raise the cap or lower `max_tokens` / VUs |
+| **`3`** | Invalid YAML, schema error, unset `${ENV}`, disabled Cargo feature (`UnsupportedFeature`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEM, invalid Rhai hook, SSRF/`--policy` violation, unpriced non-loopback LLM model, missing LLM `max_tokens` under an operator / MCP cost cap, external LLM target rejected by `loadbench mcp`, cluster feature-parity mismatch, unreadable baseline, or invalid CLI arguments | Export missing env vars (or use `--allow-unresolved-env` with `validate`), rebuild with `--features <name>` or `--all-features`, pass `--allow-non-loopback-metrics` for non-loopback `/metrics`, check `line:col` schema errors, or opt in explicitly (e.g. `--allow-loopback`) |
 | **`4`** | Internal runtime, I/O, or distributed cluster failure | Check coordinator/worker connectivity, file write permissions, and stderr logs |
 
 ---
@@ -38,7 +38,7 @@ When open-loop arrivals outpace available VUs or CPU, `loadbench` drops iteratio
 
 ### `"unsupported feature ... rebuild with '--features ...' or '--all-features'"` (Exit `3`)
 
-Slim default builds exclude optional `protocols` (`grpc`, `ws`, `sse`), `http3`, `telemetry`, and `scripting` (`hooks`) features.
+Slim default builds exclude optional `protocols` (`grpc`, `ws`, `sse`), `http3`, `telemetry`, `scripting` (`hooks`), and `llm` (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) features.
 - Rebuild with the requested flag (e.g. `cargo build --release -p loadbench-cli --all-features`) or install an official release binary (which ships with `--all-features`).
 
 ### `telemetry.metrics_server.bind` Non-Loopback Rejection (Exit `3`)
@@ -51,6 +51,17 @@ In `loadbench mcp` mode:
 - All file and directory paths (`feeders.path`, `baseline_path`, certs, `grpc.proto_files`, `grpc.descriptor_set`, `grpc.include_paths`, and context-scoped `hooks.*.path` when `--allow-rhai` is enabled) must reside inside `--workspace-root` without symlinks escaping the root (`cap-std` jail; `.proto`/`.binpb` reads are capped at `16 MiB`).
 - `setup`/`teardown`, `rhai` (`hooks`), and remote `object_store` URIs require explicit `--allow-setup-teardown`, `--allow-rhai`, and `--allow-object-store` CLI opt-ins; `telemetry.metrics_server` is disabled (`allow_metrics_server: false`), and telemetry collector URLs must satisfy `--policy` / operator CIDRs (`spec.safety.allow_hosts` cannot allowlist collectors).
 - Env vars referenced in specs require explicit `--env-allow VAR1,VAR2`.
+
+### MCP Server Rejects an LLM Spec ("external LLM endpoints are disabled in MCP mode")
+
+`loadbench mcp` only accepts LLM specs (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) whose requests dial a loopback model server (`127.0.0.1`, `::1`, `localhost`). The error names the step's JSON pointer and host.
+- Point the spec at a local server (vLLM, Ollama, llama.cpp) and start the server with `--allow-loopback`, or
+- have the operator restart it with `--allow-external-llm --max-cost-usd <USD>` (a `--policy` `max_estimated_cost_usd` also counts; a cap inside the spec does not), and set a literal `max_tokens` on every external LLM request. Templated targets such as `${LLM_BASE_URL}` count as external.
+- `loadbench mcp --allow-external-llm` without any operator cost cap exits `3` at start-up.
+
+### LLM Run Exits `3`: "no pricing for model ... on non-loopback LLM target"
+
+The built-in pricing table is intentionally empty. Add a `pricing:` entry for the model (or `"*"`) with `input_per_1m` / `output_per_1m` (USD per 1M tokens), or have the operator supply `pricing` in `--policy`. Loopback targets need no pricing (`$0`).
 
 ### Web Dashboard (`loadbench ui`) Exits `3` on `0.0.0.0` or Returns `403`
 

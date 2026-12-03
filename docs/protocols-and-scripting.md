@@ -82,6 +82,8 @@ From those arrival instants the run records **TTFT** (first non-empty content/re
 
 The timing math is regression-tested by [`tests/llm_integration.rs`](../crates/loadbench-core/tests/llm_integration.rs) (`--features llm`): a scripted `hyper` mock LLM server drives every provider profile on a paused `tokio` clock (TTFT/ITL/TPOT within ±2 ms of the scheduled frame delays) and over live loopback TCP through `run_llm_call` and the full runner (within 25 ms), including streamed `tool_calls`, `usage`, and `429` + `Retry-After` handling (rate-limited, `$0`, retried only when `retry_on` lists `429`).
 
+**Credentials and external providers.** Provider keys set in `sse.headers` (`authorization`, `x-api-key`, `anthropic-api-key`, `x-goog-api-key`, `openai-organization`) are redacted from every report, error record and telemetry error, and are dropped if the provider redirects to another origin ([Security & Safety](./security-and-safety.md#llm-credentials--external-llm-endpoints---features-llm)). Under `loadbench mcp`, LLM requests may only dial loopback servers unless the operator passes `--allow-external-llm` together with an operator `--max-cost-usd`. Ready-to-run loopback examples: [`examples/llm-openai-chat.yaml`](../examples/llm-openai-chat.yaml), [`examples/llm-chat.yaml`](../examples/llm-chat.yaml), [`examples/llm-prompt-dataset.yaml`](../examples/llm-prompt-dataset.yaml), [`examples/llm-agentic-loop.yaml`](../examples/llm-agentic-loop.yaml).
+
 ---
 
 ## 6. Mixed-Protocol Journeys (`kind: "mixed"`)

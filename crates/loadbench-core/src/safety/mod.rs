@@ -8,8 +8,8 @@ pub mod taint;
 
 pub use cost::{
     BudgetExhausted, CostLedger, CostReservation, DEFAULT_RESERVATION_MAX_TOKENS, LlmCostRule,
-    LlmCostSummary, ModelPricing, NANO_USD_PER_USD, PricingTable, nano_to_usd, parse_max_cost_usd,
-    plan_llm_costs, usd_to_nano,
+    LlmCostSummary, LlmDialTarget, ModelPricing, NANO_USD_PER_USD, PricingTable, is_loopback_url,
+    llm_dial_targets, nano_to_usd, parse_max_cost_usd, plan_llm_costs, usd_to_nano,
 };
 pub use policy::{
     CidrPermissions, EffectivePolicy, MaxRpsLimiter, OperatorCliOverrides, OperatorPolicy,

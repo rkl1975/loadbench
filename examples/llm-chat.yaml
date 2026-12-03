@@ -5,13 +5,23 @@
 #   openai_chat | openai_responses | anthropic_messages | gemini_sse | custom_sse
 # The same `sse.profile` key also works on SSE steps inside `kind: mixed`.
 #
-# Cost guardrails: the built-in pricing table is empty, so a non-loopback target needs a
-# `pricing` entry for its model (or "*"), else the run exits 3. The prices below are
-# placeholders; use your provider's current rates. `safety.max_estimated_cost_usd` (or
-# `--max-cost-usd`) stops the run gracefully with exit 2 once the estimated spend reaches it.
+# This example targets a local OpenAI-compatible server on loopback; run it with
+# `loadbench run examples/llm-chat.yaml --allow-loopback`.
+#
+# Cost guardrails: the built-in pricing table is empty. Loopback targets cost $0 unless priced;
+# a non-loopback target needs a `pricing` entry for its model (or "*"), else the run exits 3.
+# The prices below are placeholders; use your provider's current rates.
+# `safety.max_estimated_cost_usd` (or `--max-cost-usd`) stops the run gracefully with exit 2
+# once the estimated spend reaches it.
+#
+# Hosted provider: set `target` to the provider URL, list it in `safety.allow_hosts`, and add the
+# credential header, e.g. `authorization: "Bearer ${LLM_API_KEY}"` (Anthropic: `x-api-key`,
+# Gemini: `x-goog-api-key`). Those headers are redacted from every report and error record and
+# are stripped on cross-origin redirects. Under `loadbench mcp`, external LLM targets are
+# rejected unless the operator passes `--allow-external-llm` and `--max-cost-usd`.
 version: "1"
 kind: "llm"
-target: "https://llm.staging.example.com"
+target: "http://127.0.0.1:8000"
 
 pricing:
   example-model:
@@ -21,8 +31,6 @@ pricing:
     reasoning_per_1m: 15.0
 
 safety:
-  allow_hosts:
-    - "llm.staging.example.com"
   max_in_flight: 8
   max_estimated_cost_usd: 2.0
 
@@ -47,8 +55,6 @@ scenarios:
           # `kind: llm` steps default to POST.
           path: "/v1/chat/completions"
           profile: "openai_chat"
-          headers:
-            authorization: "Bearer ${LLM_API_KEY}"
           json:
             model: "example-model"
             max_tokens: 256            # bounds the per-call cost reservation

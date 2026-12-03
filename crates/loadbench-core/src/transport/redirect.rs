@@ -1,13 +1,13 @@
 //! Per-hop HTTP 3xx redirect following with SSRF validation and IP pinning.
 
-use http::header::{AUTHORIZATION, COOKIE, LOCATION};
-use http::{Method, StatusCode, Uri};
+use http::header::LOCATION;
+use http::{HeaderMap, Method, StatusCode, Uri};
 use url::Url;
 
 use super::pool::{
     RequestBody, TransportError, TransportPool, TransportRequest, TransportResponse, VuCookieJar,
 };
-use crate::safety::SsrfPolicy;
+use crate::safety::{SsrfPolicy, is_sensitive_header_name};
 
 /// Execute `req` on `pool`, following HTTP 3xx redirects up to `policy.max_redirects`.
 ///
@@ -53,8 +53,7 @@ pub async fn execute_with_redirects(
         let cross_origin = is_cross_origin(&current_url, &next_url);
         let mut next_headers = current_req.headers.clone();
         if cross_origin {
-            next_headers.remove(AUTHORIZATION);
-            next_headers.remove(COOKIE);
+            strip_sensitive_headers(&mut next_headers);
         }
 
         let (next_method, next_body) = match resp.status {
@@ -78,6 +77,22 @@ pub async fn execute_with_redirects(
             headers: next_headers,
             body: next_body,
         };
+    }
+}
+
+/// Remove every credential-bearing header before a cross-origin redirect hop.
+///
+/// Uses [`is_sensitive_header_name`], so `authorization`, `proxy-authorization`, `cookie`,
+/// LLM provider keys (`x-api-key`, `anthropic-api-key`, `x-goog-api-key`,
+/// `openai-organization`) and the `x-amz-*` / `x-ms-*` families never reach another origin.
+fn strip_sensitive_headers(headers: &mut HeaderMap) {
+    let sensitive: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| is_sensitive_header_name(name.as_str()))
+        .cloned()
+        .collect();
+    for name in sensitive {
+        headers.remove(name);
     }
 }
 
@@ -249,6 +264,214 @@ mod tests {
 
         redir_server.abort();
         target_server.abort();
+    }
+
+    const SENSITIVE_REDIRECT_HEADERS: [&str; 12] = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "anthropic-api-key",
+        "x-goog-api-key",
+        "openai-organization",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-ms-client-principal",
+        "x-auth-token",
+        "private-token",
+    ];
+
+    fn llm_request_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for name in SENSITIVE_REDIRECT_HEADERS {
+            headers.insert(
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_static("test-value-not-real"),
+            );
+        }
+        headers.insert(
+            http::HeaderName::from_static("content-type"),
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::HeaderName::from_static("anthropic-version"),
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        headers
+    }
+
+    #[test]
+    fn strip_sensitive_headers_removes_every_sensitive_name_and_keeps_the_rest() {
+        let mut headers = llm_request_headers();
+        strip_sensitive_headers(&mut headers);
+        for name in SENSITIVE_REDIRECT_HEADERS {
+            assert!(headers.get(name).is_none(), "{name} must be stripped");
+        }
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
+        assert_eq!(headers.len(), 2);
+    }
+
+    /// Spawn a server that records the request head it receives and replies with `response`.
+    fn spawn_capture_server(
+        listener: TcpListener,
+        response: String,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (handle, seen)
+    }
+
+    async fn run_redirect_hop(target_host: &str) -> (String, String) {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let (target_server, target_seen) = spawn_capture_server(
+            target_listener,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok".to_string(),
+        );
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let location = format!("http://{target_host}:{}/final", target_addr.port());
+        let (redir_server, redir_seen) = spawn_capture_server(
+            redir_listener,
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nConnection: close\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+
+        let mut records = HashMap::new();
+        for host in ["start.internal", "target.internal"] {
+            records.insert(host.to_owned(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        }
+        let dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, records));
+        let pool =
+            TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+        let policy = SsrfPolicy {
+            allow_hosts: vec!["*.internal".to_owned()],
+            allow_loopback: Some(vec![redir_addr.port(), target_addr.port()]),
+            ..Default::default()
+        };
+        let req = TransportRequest {
+            method: Method::POST,
+            uri: format!("http://start.internal:{}/v1/chat", redir_addr.port())
+                .parse::<Uri>()
+                .unwrap(),
+            headers: llm_request_headers(),
+            body: RequestBody::Empty,
+        };
+        let resp = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+
+        redir_server.abort();
+        target_server.abort();
+        let first = redir_seen.lock().unwrap().join("\n");
+        let second = target_seen.lock().unwrap().join("\n");
+        (first, second)
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_all_sensitive_headers() {
+        let (first, second) = run_redirect_hop("target.internal").await;
+        for name in SENSITIVE_REDIRECT_HEADERS {
+            assert!(
+                first.contains(&format!("{name}: test-value-not-real")),
+                "origin hop must carry {name}: {first}"
+            );
+            assert!(
+                !second.contains(&format!("{name}:")),
+                "{name} leaked across origins: {second}"
+            );
+        }
+        assert!(!second.contains("test-value-not-real"), "{second}");
+        assert!(
+            second.contains("content-type: application/json"),
+            "{second}"
+        );
+        assert!(second.contains("anthropic-version: 2023-06-01"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn cross_port_redirect_on_same_host_is_cross_origin_and_strips_headers() {
+        // Same host name, different port: still a different origin.
+        let (_first, second) = run_redirect_hop("start.internal").await;
+        assert!(!second.contains("test-value-not-real"), "{second}");
+        assert!(
+            second.contains("content-type: application/json"),
+            "{second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_keeps_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if head.starts_with("post /final") {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
+                } else {
+                    "HTTP/1.1 307 Temporary Redirect\r\nConnection: close\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                };
+                seen_clone.lock().unwrap().push(head);
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let dns = Arc::new(DnsResolver::with_static_records(
+            DnsMode::Cache,
+            HashMap::new(),
+        ));
+        let pool =
+            TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+        let policy = SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+        let req = TransportRequest {
+            method: Method::POST,
+            uri: format!("http://127.0.0.1:{}/start", addr.port())
+                .parse::<Uri>()
+                .unwrap(),
+            headers: llm_request_headers(),
+            body: RequestBody::Empty,
+        };
+        let resp = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        server.abort();
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[1].starts_with("post /final"), "{heads:?}");
+        assert!(
+            heads[1].contains("openai-organization: test-value-not-real"),
+            "{heads:?}"
+        );
+        assert!(
+            heads[1].contains("x-api-key: test-value-not-real"),
+            "{heads:?}"
+        );
     }
 
     #[tokio::test]

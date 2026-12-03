@@ -25,6 +25,7 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "x-otlp-key",
     "anthropic-api-key",
     "x-goog-api-key",
+    "openai-organization",
     "private-token",
     "x-csrf-token",
     "x-xsrf-token",
@@ -1136,6 +1137,7 @@ mod tests {
             "x-otlp-key",
             "Anthropic-Api-Key",
             "x-goog-api-key",
+            "OpenAI-Organization",
             "x-amz-security-token",
             "X-Amz-Date",
             "x-amz-content-sha256",
@@ -1150,11 +1152,106 @@ mod tests {
             "user-agent",
             "x-request-id",
             "x-amzn-trace",
+            "openai-project",
+            "anthropic-version",
         ] {
             assert!(
                 !is_sensitive_header_name(name),
                 "{name} must not be sensitive"
             );
         }
+    }
+
+    /// The four LLM credential headers named by #121.
+    const LLM_HEADERS: [(&str, &str); 4] = [
+        ("x-api-key", "test-key-not-real-anthropic"),
+        ("anthropic-api-key", "test-key-not-real-legacy"),
+        ("x-goog-api-key", "test-key-not-real-gemini"),
+        ("OpenAI-Organization", "org-test-not-real"),
+    ];
+
+    #[test]
+    fn llm_credential_headers_are_scrubbed_from_every_redactor_sink() {
+        let redactor = Redactor::new();
+        for (name, _) in LLM_HEADERS {
+            assert!(is_sensitive_header_name(name), "{name}");
+            assert!(
+                is_sensitive_header_name(&name.to_ascii_uppercase()),
+                "{name}"
+            );
+        }
+
+        // Header-pair sink (error ring request/response headers).
+        let mut pairs: Vec<(String, String)> = LLM_HEADERS
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .collect();
+        pairs.push(("content-type".to_string(), "application/json".to_string()));
+        let scrubbed = redactor.scrub_headers(&pairs);
+        for (i, (name, value)) in scrubbed.iter().enumerate() {
+            if i < LLM_HEADERS.len() {
+                assert_eq!(value, REDACTED, "{name}");
+            } else {
+                assert_eq!(value, "application/json");
+            }
+        }
+
+        // `HeaderMap` sink (transport / telemetry exporters).
+        let mut hmap = HeaderMap::new();
+        for (name, value) in LLM_HEADERS {
+            hmap.insert(
+                http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(value),
+            );
+        }
+        redactor.scrub_http_headers(&mut hmap);
+        for (name, _) in LLM_HEADERS {
+            assert_eq!(hmap.get(name).unwrap(), REDACTED, "{name}");
+        }
+
+        // JSON sink (reports, MCP results).
+        let mut obj = serde_json::Map::new();
+        for (name, value) in LLM_HEADERS {
+            obj.insert(name.to_string(), Value::String(value.to_string()));
+        }
+        let scrubbed_json = redactor.scrub_json(&Value::Object(obj));
+        for (name, value) in LLM_HEADERS {
+            assert_eq!(scrubbed_json[name], REDACTED, "{name}");
+            assert!(!scrubbed_json.to_string().contains(value), "{name}");
+        }
+
+        // Inline text sink (stderr, JUnit, Markdown, error messages).
+        let inline: String = LLM_HEADERS
+            .iter()
+            .map(|(n, v)| format!("{n}: {v}\n"))
+            .collect();
+        let scrubbed_text = redactor.scrub_str(&inline);
+        for (name, value) in LLM_HEADERS {
+            assert!(!scrubbed_text.contains(value), "{name}: {scrubbed_text}");
+            assert!(
+                scrubbed_text.contains(&format!("{name}: {REDACTED}")),
+                "{name}: {scrubbed_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn llm_credential_header_values_are_tainted_for_free_text_sinks() {
+        let redactor = Redactor::new();
+        let mut guard = redactor.ephemeral_guard();
+        for (name, value) in LLM_HEADERS {
+            assert!(guard.taint_header_secret(name, value), "{name}");
+        }
+        // A provider echoing the credential back in an error body must not leak it.
+        let body = LLM_HEADERS
+            .iter()
+            .map(|(_, v)| format!("invalid credential {v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let scrubbed = guard.scrub_str(&body);
+        for (_, value) in LLM_HEADERS {
+            assert!(!scrubbed.contains(value), "{scrubbed}");
+        }
+        assert_eq!(scrubbed.matches(REDACTED).count(), LLM_HEADERS.len());
     }
 }

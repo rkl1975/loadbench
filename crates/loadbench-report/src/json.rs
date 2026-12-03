@@ -780,6 +780,25 @@ mod tests {
     }
 
     #[test]
+    fn json_report_scrubs_llm_provider_credential_headers() {
+        let redactor = Redactor::new();
+        let mut report = sample_report();
+        report.errors[0].message = "provider rejected request\nx-api-key: test-key-not-real-a\nanthropic-api-key: test-key-not-real-b\nx-goog-api-key: test-key-not-real-g\nOpenAI-Organization: org-test-not-real\nContent-Type: application/json".to_string();
+        report.thresholds[0].message = Some("openai-organization: org-test-not-real".to_string());
+
+        let json = report.to_json_string(&redactor).unwrap();
+        for secret in [
+            "test-key-not-real-a",
+            "test-key-not-real-b",
+            "test-key-not-real-g",
+            "org-test-not-real",
+        ] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+        assert!(json.contains("Content-Type: application/json"), "{json}");
+    }
+
+    #[test]
     fn json_roundtrip_scrubs_capacity_probe_failure_reasons() {
         let redactor = Redactor::new();
         redactor.add_global_secret("super_secret_cap_token");

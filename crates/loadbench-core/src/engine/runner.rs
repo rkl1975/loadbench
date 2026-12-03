@@ -10391,6 +10391,50 @@ mod tests {
         assert_eq!(redactor.scrub_str("1200"), "1200");
     }
 
+    #[test]
+    fn register_step_sensitive_headers_taints_llm_provider_credentials_on_sse_steps() {
+        use crate::config::{SseStepConfig, StepConfig};
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-api-key".to_string(), "test-key-not-real-a".to_string());
+        headers.insert(
+            "anthropic-api-key".to_string(),
+            "test-key-not-real-b".to_string(),
+        );
+        headers.insert(
+            "x-goog-api-key".to_string(),
+            "test-key-not-real-g".to_string(),
+        );
+        headers.insert(
+            "OpenAI-Organization".to_string(),
+            "org-test-not-real".to_string(),
+        );
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        let step = StepConfig {
+            sse: Some(SseStepConfig {
+                path: "/v1/chat/completions".to_string(),
+                headers,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let redactor = Redactor::new();
+        register_step_sensitive_headers(&step, &redactor);
+        for secret in [
+            "test-key-not-real-a",
+            "test-key-not-real-b",
+            "test-key-not-real-g",
+            "org-test-not-real",
+        ] {
+            assert_eq!(
+                redactor.scrub_str(&format!("provider echoed {secret}")),
+                "provider echoed [REDACTED]",
+                "{secret}"
+            );
+        }
+        assert_eq!(redactor.scrub_str("application/json"), "application/json");
+    }
+
     #[tokio::test]
     async fn scenario_runner_enforces_effective_allow_hosts_even_when_ssrf_policy_is_none() {
         use crate::config::{SpecKind, StepConfig};

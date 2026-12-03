@@ -18,9 +18,11 @@ use loadbench_core::config::{
 };
 use loadbench_core::feeders::{Feeder, FeederError};
 use loadbench_core::metrics::ErrorRecord;
+use loadbench_core::safety::cost::request_max_tokens;
 use loadbench_core::safety::{
-    CostLedger, CostReservation, EffectivePolicy, OperatorPolicy, Redactor, SafetyPolicyError,
-    SsrfPolicy, plan_llm_costs, ssrf_policy_for_telemetry,
+    CostLedger, CostReservation, EffectivePolicy, LlmDialTarget, OperatorPolicy, Redactor,
+    SafetyPolicyError, SsrfPolicy, is_loopback_url, llm_dial_targets, plan_llm_costs,
+    ssrf_policy_for_telemetry,
 };
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde::{Deserialize, Serialize};
@@ -121,6 +123,11 @@ pub struct McpSandboxConfig {
     pub allow_object_store: bool,
     /// Allow `telemetry.metrics_server` in MCP specs (default `false`).
     pub allow_metrics_server: bool,
+    /// Allow LLM requests (`kind: llm`, `sse.profile`, `sse.llm`, `sse.agentic_loop`) to
+    /// non-loopback hosts (default `false`, `--allow-external-llm`, M6 #121). Even when `true`,
+    /// an operator `max_estimated_cost_usd` cap (`--max-cost-usd` / `--policy`) and a literal
+    /// `max_tokens` on every external LLM request are mandatory.
+    pub allow_external_llm: bool,
 }
 
 impl Default for McpSandboxConfig {
@@ -133,6 +140,7 @@ impl Default for McpSandboxConfig {
             allow_rhai: false,
             allow_object_store: false,
             allow_metrics_server: false,
+            allow_external_llm: false,
         }
     }
 }
@@ -751,8 +759,10 @@ impl McpSandbox {
 
         let mut effective_policy = if let Some(spec) = &validated.spec {
             self.enforce_spec_capabilities(spec, validated.has_unresolved_env)?;
+            self.enforce_external_llm(&llm_dial_targets(spec))?;
             self.config.operator_policy.intersect(&spec.safety)
         } else {
+            self.enforce_external_llm(&document_llm_dial_targets(&validated.document.value))?;
             let doc_safety = safety_config_from_document(&validated.document.value);
             self.config.operator_policy.intersect(&doc_safety)
         };
@@ -997,6 +1007,61 @@ impl McpSandbox {
             clamped: applied_rate < requested_rate,
             policy_max_rps,
         }
+    }
+
+    /// M6 #121 `allow_external_llm` guardrail. Every LLM request site that dials a non-loopback
+    /// host (anything but `canonicalize_ip(ip).is_loopback()` / `localhost`; templated or
+    /// unparseable URLs fail closed) requires, in order:
+    ///
+    /// 1. `allow_external_llm` (`loadbench mcp --allow-external-llm`);
+    /// 2. an operator `max_estimated_cost_usd` cap (`--max-cost-usd` or `--policy`): the cap
+    ///    must come from the operator, not from the (untrusted) MCP caller's spec;
+    /// 3. a literal `max_tokens` (or provider equivalent) so the worst case can be reserved.
+    ///
+    /// Violations are [`ConfigError::SemanticValidation`] (exit `3` semantics). Loopback targets
+    /// (local Ollama / vLLM) are unaffected.
+    fn enforce_external_llm(&self, targets: &[LlmDialTarget]) -> Result<(), SandboxError> {
+        for target in targets.iter().filter(|t| !t.loopback) {
+            let host = url::Url::parse(&target.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "<templated or unparseable URL>".to_string());
+            if !self.config.allow_external_llm {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: target.instance_path.clone(),
+                    message: format!(
+                        "LLM request targets non-loopback host '{host}': external LLM endpoints \
+                         are disabled in MCP mode; the operator must start `loadbench mcp` with \
+                         --allow-external-llm and --max-cost-usd (only loopback LLM servers are \
+                         allowed by default)"
+                    ),
+                }
+                .into());
+            }
+            if self.config.operator_policy.max_estimated_cost_usd.is_none() {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: target.instance_path.clone(),
+                    message: format!(
+                        "LLM request targets non-loopback host '{host}': --allow-external-llm \
+                         requires an operator max_estimated_cost_usd cap (--max-cost-usd or \
+                         --policy); a spec-level safety.max_estimated_cost_usd is not enough"
+                    ),
+                }
+                .into());
+            }
+            if target.max_tokens.is_none() {
+                return Err(ConfigError::SemanticValidation {
+                    instance_path: target.max_tokens_path.clone(),
+                    message: format!(
+                        "LLM request to non-loopback host '{host}' must set a literal \
+                         `max_tokens` (or the provider equivalent) in MCP mode so its worst-case \
+                         cost can be reserved before dialing"
+                    ),
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
 
     fn enforce_spec_capabilities(
@@ -1539,6 +1604,98 @@ fn validate_telemetry_endpoint(
             .validate_url_pre_dns(&parsed)
             .map_err(|err| SandboxError::TelemetrySsrf(redactor.scrub_str(&err.to_string())))
     }
+}
+
+/// JSON-document form of [`llm_dial_targets`], used when `validate_spec` runs with
+/// `allow_unresolved_env` and no typed [`Spec`] is available. Unresolved `${VAR}` URLs are not
+/// loopback, so the guardrail fails closed on them.
+fn document_llm_dial_targets(doc: &serde_json::Value) -> Vec<LlmDialTarget> {
+    use serde_json::Value;
+    let kind_llm = doc.get("kind").and_then(Value::as_str) == Some("llm");
+    let spec_target = doc.get("target").and_then(Value::as_str).unwrap_or("");
+    let mut steps: Vec<(String, &Value)> = Vec::new();
+    for key in ["setup", "teardown"] {
+        for (idx, step) in doc
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            steps.push((format!("/{key}/{idx}"), step));
+        }
+    }
+    if let Some(step) = doc.get("auth").and_then(|a| a.get("step")) {
+        steps.push(("/auth/step".to_string(), step));
+    }
+    for (sc_idx, sc) in doc
+        .get("scenarios")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (st_idx, step) in sc
+            .get("steps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            steps.push((format!("/scenarios/{sc_idx}/steps/{st_idx}"), step));
+        }
+    }
+
+    let present = |v: &Value, key: &str| v.get(key).is_some_and(|x| !x.is_null());
+    steps
+        .into_iter()
+        .filter_map(|(path, step)| {
+            let sse = step.get("sse").filter(|v| v.is_object())?;
+            let is_llm = kind_llm
+                || present(sse, "profile")
+                || present(sse, "llm")
+                || present(sse, "agentic_loop");
+            if !is_llm {
+                return None;
+            }
+            let sse_path = sse.get("path").and_then(Value::as_str).unwrap_or("");
+            let url = if sse_path.starts_with("http://") || sse_path.starts_with("https://") {
+                sse_path
+            } else {
+                step.get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or(spec_target)
+            };
+            let (max_tokens, max_tokens_path) =
+                if let Some(llm) = sse.get("llm").filter(|v| !v.is_null()) {
+                    (
+                        llm.get("max_tokens").and_then(Value::as_u64),
+                        format!("{path}/sse/llm/max_tokens"),
+                    )
+                } else {
+                    let body = sse
+                        .get("json")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                        .or_else(|| {
+                            sse.get("body")
+                                .and_then(Value::as_str)
+                                .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                        });
+                    (
+                        body.as_ref().and_then(request_max_tokens),
+                        format!("{path}/sse/json"),
+                    )
+                };
+            Some(LlmDialTarget {
+                loopback: is_loopback_url(url),
+                url: url.to_string(),
+                max_tokens,
+                max_tokens_path,
+                instance_path: path,
+            })
+        })
+        .collect()
 }
 
 fn safety_config_from_document(doc: &serde_json::Value) -> loadbench_core::config::SafetyConfig {

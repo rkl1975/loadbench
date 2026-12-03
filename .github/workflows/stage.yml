@@ -7,6 +7,30 @@ on:
         description: "Optional stage release tag (defaults to stage-<shortsha>)"
         required: false
         default: ""
+      build_macos_arm64:
+        description: "Build Apple Silicon macOS binary (aarch64-apple-darwin)"
+        type: boolean
+        default: true
+      build_macos_x64:
+        description: "Build Intel macOS binary (x86_64-apple-darwin)"
+        type: boolean
+        default: false
+      build_linux_x64:
+        description: "Build Linux x86_64 musl binary"
+        type: boolean
+        default: false
+      build_linux_arm64:
+        description: "Build Linux aarch64 musl binary"
+        type: boolean
+        default: false
+      build_container:
+        description: "Build & scan multi-arch GHCR container + SPDX SBOM (enables both Linux musl targets)"
+        type: boolean
+        default: false
+      macos_lto_thin:
+        description: "Use thin LTO + 4 codegen units on macOS for ~2x faster 10x-billed builds"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -23,39 +47,122 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
       stage_tag: ${{ steps.meta.outputs.stage_tag }}
+      macos_targets: ${{ steps.meta.outputs.macos_targets }}
+      has_macos: ${{ steps.meta.outputs.has_macos }}
+      linux_matrix: ${{ steps.meta.outputs.linux_matrix }}
+      has_linux: ${{ steps.meta.outputs.has_linux }}
+      build_container: ${{ steps.meta.outputs.build_container }}
+      all_targets_json: ${{ steps.meta.outputs.all_targets_json }}
     steps:
-      - name: Resolve stage metadata
+      - name: Resolve stage metadata and target selection
         id: meta
+        env:
+          INPUT_STAGE_TAG: ${{ inputs.stage_tag }}
+          BUILD_MACOS_ARM64: ${{ inputs.build_macos_arm64 }}
+          BUILD_MACOS_X64: ${{ inputs.build_macos_x64 }}
+          BUILD_LINUX_X64: ${{ inputs.build_linux_x64 }}
+          BUILD_LINUX_ARM64: ${{ inputs.build_linux_arm64 }}
+          BUILD_CONTAINER: ${{ inputs.build_container }}
         run: |
-          SHORT_SHA="${GITHUB_SHA::7}"
-          TAG="${{ inputs.stage_tag }}"
-          if [ -z "${TAG}" ]; then
-            TAG="stage-${SHORT_SHA}"
-          fi
-          echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "stage_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os, sys
 
-  build:
-    name: Build Stage Binary (${{ matrix.target }})
+          sha = os.environ["GITHUB_SHA"]
+          short_sha = sha[:7]
+          stage_tag = os.environ.get("INPUT_STAGE_TAG", "").strip() or f"stage-{short_sha}"
+
+          b_mac_arm = os.environ.get("BUILD_MACOS_ARM64", "false") == "true"
+          b_mac_x64 = os.environ.get("BUILD_MACOS_X64", "false") == "true"
+          b_ctr = os.environ.get("BUILD_CONTAINER", "false") == "true"
+          b_lin_x64 = (os.environ.get("BUILD_LINUX_X64", "false") == "true") or b_ctr
+          b_lin_arm = (os.environ.get("BUILD_LINUX_ARM64", "false") == "true") or b_ctr
+
+          macos_targets = []
+          if b_mac_arm:
+            macos_targets.append("aarch64-apple-darwin")
+          if b_mac_x64:
+            macos_targets.append("x86_64-apple-darwin")
+
+          linux_matrix = []
+          if b_lin_x64:
+            linux_matrix.append({"target": "x86_64-unknown-linux-musl", "arch": "amd64"})
+          if b_lin_arm:
+            linux_matrix.append({"target": "aarch64-unknown-linux-musl", "arch": "arm64"})
+
+          all_targets = macos_targets + [x["target"] for x in linux_matrix]
+          if not all_targets:
+            print("ERROR: At least one target OS/architecture must be selected.", file=sys.stderr)
+            sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"sha={sha}\n")
+            f.write(f"short_sha={short_sha}\n")
+            f.write(f"stage_tag={stage_tag}\n")
+            f.write(f"macos_targets={' '.join(macos_targets)}\n")
+            f.write(f"has_macos={'true' if macos_targets else 'false'}\n")
+            f.write(f"linux_matrix={json.dumps(linux_matrix)}\n")
+            f.write(f"has_linux={'true' if linux_matrix else 'false'}\n")
+            f.write(f"build_container={'true' if b_ctr else 'false'}\n")
+            f.write(f"all_targets_json={json.dumps(all_targets)}\n")
+          PY
+
+  build_macos:
+    name: Build Stage macOS (${{ needs.plan.outputs.macos_targets }})
     needs: plan
+    if: needs.plan.outputs.has_macos == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ needs.plan.outputs.macos_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stage-macos
+
+      - name: Build and package selected macOS release binaries
+        env:
+          STAGE_TAG: ${{ needs.plan.outputs.stage_tag }}
+          MACOS_TARGETS: ${{ needs.plan.outputs.macos_targets }}
+          MACOS_LTO_THIN: ${{ inputs.macos_lto_thin }}
+        run: |
+          if [ "${MACOS_LTO_THIN}" = "true" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
+          fi
+          mkdir -p dist
+          for TARGET in ${MACOS_TARGETS}; do
+            echo "::group::Build ${TARGET} (--all-features)"
+            cargo build --release --locked --all-features --bin loadbench --target "${TARGET}"
+            STAGE_DIR="loadbench-${TARGET}"
+            ARCHIVE="loadbench-${STAGE_TAG}-${TARGET}.tar.gz"
+            rm -rf "${STAGE_DIR}"
+            mkdir -p "${STAGE_DIR}"
+            cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
+            cp LICENSE README.md "${STAGE_DIR}/"
+            chmod +x "${STAGE_DIR}/loadbench"
+            tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+            echo "::endgroup::"
+          done
+
+      - name: Upload macOS stage archive artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-dist-macos
+          path: dist/*
+
+  build_linux:
+    name: Build Stage Linux (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.has_linux == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            arch: amd64
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            arch: arm64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            arch: darwin-amd64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            arch: darwin-arm64
-    runs-on: ${{ matrix.os }}
+        include: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -68,7 +175,6 @@ jobs:
           key: stage-${{ matrix.target }}
 
       - name: Install Linux musl cross-compilation tools
-        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -83,24 +189,20 @@ jobs:
         run: |
           cargo build --release --locked --all-features --bin loadbench --target ${{ matrix.target }}
 
-      - name: Package stage archive and checksum
+      - name: Package tag-agnostic stage archive and checksum
         env:
           STAGE_TAG: ${{ needs.plan.outputs.stage_tag }}
           TARGET: ${{ matrix.target }}
         run: |
-          STAGE_DIR="loadbench-${STAGE_TAG}-${TARGET}"
-          ARCHIVE="${STAGE_DIR}.tar.gz"
+          STAGE_DIR="loadbench-${TARGET}"
+          ARCHIVE="loadbench-${STAGE_TAG}-${TARGET}.tar.gz"
+          rm -rf "${STAGE_DIR}" dist
           mkdir -p "${STAGE_DIR}" dist
           cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
           cp LICENSE README.md "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/loadbench"
-          tar -czf "${ARCHIVE}" "${STAGE_DIR}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          else
-            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          fi
-          mv "${ARCHIVE}" "${ARCHIVE}.sha256" dist/
+          tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
 
       - name: Upload stage archive artifact
         uses: actions/upload-artifact@v4
@@ -109,7 +211,7 @@ jobs:
           path: dist/*
 
       - name: Upload Linux binary for container packaging
-        if: matrix.os == 'ubuntu-latest'
+        if: needs.plan.outputs.build_container == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: stage-bin-${{ matrix.arch }}
@@ -117,7 +219,8 @@ jobs:
 
   package_container:
     name: Package & Scan Stage Container (GHCR)
-    needs: [plan, build]
+    needs: [plan, build_linux]
+    if: needs.plan.outputs.build_container == 'true'
     runs-on: ubuntu-latest
     outputs:
       image_ref: ${{ steps.meta.outputs.image_ref }}
@@ -149,6 +252,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: loadbench:stage-scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Smoke test stage Docker image
         run: docker run --rm loadbench:stage-scan --help
@@ -186,13 +291,31 @@ jobs:
           file: Dockerfile.package
           platforms: linux/amd64,linux/arm64
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.sha_tag }}
             ${{ steps.meta.outputs.image_ref }}:stage
 
+      - name: Generate container SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.image_ref }}@${{ steps.push.outputs.digest }}
+          output-file: loadbench-container.spdx.json
+          upload-artifact: false
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload container SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-sbom
+          path: loadbench-container.spdx.json
+
   publish_stage:
     name: Publish Stage Pre-Release & Manifest
-    needs: [plan, build, package_container]
+    needs: [plan, build_macos, build_linux, package_container]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.build_macos.result == 'success' || needs.build_macos.result == 'skipped') && (needs.build_linux.result == 'success' || needs.build_linux.result == 'skipped') && (needs.package_container.result == 'success' || needs.package_container.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -204,11 +327,19 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Download container SBOM
+        if: needs.plan.outputs.build_container == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: stage-sbom
+          path: dist
+
       - name: Prepare stage checksums, schema, and stage-manifest.json
         env:
           SHA: ${{ needs.plan.outputs.sha }}
           SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
           STAGE_TAG: ${{ needs.plan.outputs.stage_tag }}
+          TARGETS_JSON: ${{ needs.plan.outputs.all_targets_json }}
           IMAGE_REF: ${{ needs.package_container.outputs.image_ref }}
           IMAGE_DIGEST: ${{ needs.package_container.outputs.image_digest }}
         run: |
@@ -218,15 +349,21 @@ jobs:
           cp schemas/loadbench-spec.v1.json dist/v1.json
           cp schemas/loadbench-spec.v1.json dist/loadbench-spec.v1.json
 
-          cat <<EOF > dist/stage-manifest.json
-          {
-            "sha": "${SHA}",
-            "short_sha": "${SHORT_SHA}",
-            "stage_tag": "${STAGE_TAG}",
-            "image_ref": "${IMAGE_REF}",
-            "image_digest": "${IMAGE_DIGEST}"
+          python3 - <<'PY'
+          import json, os
+
+          manifest = {
+              "sha": os.environ["SHA"],
+              "short_sha": os.environ["SHORT_SHA"],
+              "stage_tag": os.environ["STAGE_TAG"],
+              "targets": json.loads(os.environ["TARGETS_JSON"]),
+              "image_ref": os.environ.get("IMAGE_REF", ""),
+              "image_digest": os.environ.get("IMAGE_DIGEST", ""),
           }
-          EOF
+          with open("dist/stage-manifest.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
           ls -lh dist/
 
       - name: Create Stage GitHub Pre-Release
@@ -238,11 +375,4 @@ jobs:
           prerelease: true
           make_latest: "false"
           generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-            dist/SHA256SUMS.txt
-            dist/install.sh
-            dist/v1.json
-            dist/loadbench-spec.v1.json
-            dist/stage-manifest.json
+          files: dist/*

@@ -67,16 +67,23 @@ just clean
 RUN_STRESS=1 ./scripts/bench.sh  # Includes #[ignore] high-RPS stress harness
 ```
 
-Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/bench.yml).
+Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/bench.yml) (which passes `--keep-cache` to reuse `Swatinem/rust-cache@v2`).
+
+### CI Workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml) & [`.config/nextest.toml`](../.config/nextest.toml))
+
+- **Manual-only (`workflow_dispatch`)** with a `mode` selector:
+  - `fast` *(default)*: runs `cargo fmt --all -- --check`, `cargo clippy --all-features`, `cargo nextest run --all-features`, doctests, `gitleaks`, and `cargo deny check`.
+  - `full`: adds `--no-default-features` (`clippy` + `nextest` + doctests) and the 7-feature `feature-clippy` loop (`protocols`, `http3`, `telemetry`, `scripting`, `mcp`, `cluster`, `llm`).
+- [`.config/nextest.toml`](../.config/nextest.toml) parallelizes standard tests while pinning timing-sensitive `pacer`, `commands::schedule::tests`, `bench_harness`, `cluster_tests`, `cluster_multiprocess`, `h3_*`, `find_limit_e2e`, `replay_e2e`, `telemetry_runner_integration`, and `llm_*` tests to `max-threads = 1`.
 
 ### Architecture Decision Records
 
-Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0011`), with `Proposed` M6–M10 roadmap ADRs in `ADR-0012` through `ADR-0016`. Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
+Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0013`, and [`ADR-0017`](./adr/0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md)), with `Proposed` M8–M10 roadmap ADRs in `ADR-0014`–`ADR-0016`. Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
 
 ### Release Process ([`.github/workflows/stage.yml`](../.github/workflows/stage.yml) & [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 
-`loadbench` uses a **build-once Stage → zero-rebuild Prod promotion** pipeline so production gets the exact binaries and container digest tested in Stage (and release builds only run when explicitly triggered):
+`loadbench` uses a **build-once Stage → zero-rebuild Prod promotion** pipeline ([ADR-0017](./adr/0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md)) so production gets the exact binaries and container digest tested in Stage (and release builds only run when explicitly triggered):
 
 1. Bump `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml), run `cargo check --workspace --all-features`, run `RUST_TEST_THREADS=1 just verify`, and push `main`.
-2. **Release to Stage (`workflow_dispatch`):** Run `gh workflow run stage.yml --ref main` (or trigger **Release to Stage** in GitHub Actions). This builds all 4 targets (`x86_64`/`aarch64` Linux `musl` & macOS) once, packages the Linux `musl` binaries via [`Dockerfile.package`](../Dockerfile.package) (zero QEMU Rust compilation), scans with Trivy, pushes `ghcr.io/rkl1975/loadbench:stage` & `:sha-<shortsha>`, and publishes a `stage-<shortsha>` GitHub pre-release with `stage-manifest.json`.
-3. **Promote Stage to Prod (`workflow_dispatch`):** Run `gh workflow run release.yml --ref main -f stage_tag=stage-<shortsha> -f version=vX.Y.Z` to promote the verified Stage binaries, schema, Homebrew formula, and exact GHCR image digest (`:vX.Y.Z` + `:latest`) with zero recompilation.
+2. **Release to Stage (`workflow_dispatch`):** Run `gh workflow run stage.yml --ref main` (or trigger **Release to Stage** in GitHub Actions). By default it builds Apple Silicon (`aarch64-apple-darwin`) on a single `macos-latest` runner with `macos_lto_thin: true`, with optional toggles for `build_macos_x64`, `build_linux_x64`, `build_linux_arm64`, and `build_container` (which automatically enables both Linux `musl` targets, packages [`Dockerfile.package`](../Dockerfile.package) with Buildx GHA cache, runs Trivy `CRITICAL,HIGH`, pushes `ghcr.io/rkl1975/loadbench:stage` & `:sha-<shortsha>`, and attaches an SPDX SBOM). Archives use tag-agnostic `loadbench-${TARGET}/` directories and publish a `stage-<shortsha>` GitHub pre-release with `stage-manifest.json`.
+3. **Promote Stage to Prod (`workflow_dispatch`):** Run `gh workflow run release.yml --ref main -f stage_tag=stage-<shortsha> -f version=vX.Y.Z` to byte-copy the verified Stage tarballs without re-tarring, optionally run a zero-rebuild Trivy digest scan (`trivy_digest_scan: true`), promote the exact GHCR image digest (`:vX.Y.Z` + `:latest`), and update `Formula/loadbench.rb` / Homebrew tap when all 4 targets are present.

@@ -1,0 +1,10 @@
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[test-groups]
+serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/pacer/) | test(/commands::schedule::tests/) | binary(bench_harness) | binary(cluster_tests) | binary(cluster_multiprocess) | binary(h3_integration) | binary(h3_runner_integration) | binary(find_limit_e2e) | binary(replay_e2e) | binary(telemetry_runner_integration) | binary(llm_integration) | binary(llm_runner_integration)'
+test-group = "serial"

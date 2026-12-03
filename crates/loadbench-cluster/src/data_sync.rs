@@ -360,6 +360,16 @@ impl WorkerSecretStore {
     pub fn redactor(&self) -> &Redactor {
         &self.redactor
     }
+
+    /// Wipe the secret set, taint values, shared template vars, and the redactor's global
+    /// taints (warm-pool worker reset, M8 #176). Returns the number of secret entries removed.
+    pub fn clear(&self) -> usize {
+        let previous = self.secret_set.swap(Arc::new(SecretSet::default()));
+        self.taint_values.store(Arc::new(BTreeSet::new()));
+        self.shared_vars.store(Arc::new(Default::default()));
+        self.redactor.clear_global_secrets();
+        previous.entries.len()
+    }
 }
 
 /// Handle to the coordinator's background `auth.refresh_interval` propagation task.

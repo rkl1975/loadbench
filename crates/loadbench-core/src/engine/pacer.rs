@@ -440,6 +440,35 @@ where
     run_phase_two_stage(schedule, config, cancel.clone(), cancel, handler).await
 }
 
+/// Live pacer control (M8 #173): pause dispatch and/or override the arrival rate.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PacerControl {
+    pub paused: bool,
+    pub rate_override: Option<f64>,
+}
+
+/// Controlled variant of [`run_phase_two_stage`] honouring a live [`PacerControl`].
+///
+/// `dispatch_cancel` always overrides `paused`. On resume, `phase_start`/`phase_end` shift by
+/// the paused duration so no catch-up burst occurs.
+// M8 stub: `control` is ignored until B1 lands the controlled pacer.
+#[allow(dead_code)]
+pub(crate) async fn run_phase_controlled<F, Fut>(
+    schedule: PhaseSchedule,
+    config: PacerConfig,
+    dispatch_cancel: watch::Receiver<bool>,
+    force_cancel: watch::Receiver<bool>,
+    control: watch::Receiver<PacerControl>,
+    handler: F,
+) -> PhaseSummary
+where
+    F: Fn(IterationContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    drop(control);
+    run_phase_two_stage(schedule, config, dispatch_cancel, force_cancel, handler).await
+}
+
 /// Two-stage cancellation variant of [`run_phase`]:
 /// * `dispatch_cancel`: stops scheduling/starting new iterations once `true`, letting already
 ///   in-flight iterations finish draining.

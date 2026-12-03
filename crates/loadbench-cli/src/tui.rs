@@ -133,7 +133,121 @@ fn empty_snapshot() -> LiveMetricsSnapshot {
         max_rps: None,
         aborted_by_circuit_breaker: false,
         aborted_by_sigint: false,
+        ..Default::default()
     }
+}
+
+/// Live control action requested from the TUI (M8 #143).
+#[allow(dead_code)] // M8 stub: wired by B9.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ControlAction {
+    SetRate { rps: f64 },
+    Pause,
+    Resume,
+    Stop,
+    ForceStop,
+}
+
+/// Result of applying a [`ControlAction`].
+#[allow(dead_code)] // M8 stub: wired by B9.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ControlOutcome {
+    pub applied_rps: Option<f64>,
+    pub clamped: bool,
+    pub message: String,
+}
+
+/// One worker row in the cluster TUI view.
+#[allow(dead_code)] // M8 stub: wired by B9.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TuiWorkerRow {
+    pub worker_id: String,
+    pub state: String,
+    pub rps: f64,
+    pub active_vus: u64,
+    pub last_heartbeat_ms: u64,
+}
+
+/// Source of live metrics and sink for control actions (local runner or cluster attach).
+#[allow(dead_code)] // M8 stub: wired by B9.
+pub trait TuiController: Send + Sync {
+    fn label(&self) -> String;
+    fn snapshot(&self) -> LiveMetricsSnapshot;
+    fn workers(&self) -> Vec<TuiWorkerRow> {
+        Vec::new()
+    }
+    /// Synchronous; the cluster implementation queues to an mpsc task.
+    fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String>;
+}
+
+/// [`TuiController`] backed by an in-process [`ScenarioRunner`].
+#[allow(dead_code)] // M8 stub: wired by B9.
+pub struct LocalRunnerController {
+    runner: Arc<ScenarioRunner>,
+    label: String,
+}
+
+#[allow(dead_code)] // M8 stub: wired by B9.
+impl LocalRunnerController {
+    #[must_use]
+    pub fn new(runner: Arc<ScenarioRunner>, label: impl Into<String>) -> Self {
+        Self {
+            runner,
+            label: label.into(),
+        }
+    }
+}
+
+impl TuiController for LocalRunnerController {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+
+    fn snapshot(&self) -> LiveMetricsSnapshot {
+        self.runner.live_metrics()
+    }
+
+    fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String> {
+        match action {
+            ControlAction::SetRate { rps } => {
+                let out = self.runner.set_rate_override(Some(rps));
+                if out.rejected {
+                    return Err(format!("invalid rate: {rps}"));
+                }
+                Ok(ControlOutcome {
+                    applied_rps: out.applied_rps,
+                    clamped: out.clamped,
+                    message: String::new(),
+                })
+            }
+            ControlAction::Pause => {
+                self.runner.pause();
+                Ok(ControlOutcome::default())
+            }
+            ControlAction::Resume => {
+                self.runner.resume();
+                Ok(ControlOutcome::default())
+            }
+            ControlAction::Stop => {
+                self.runner.shutdown_signal().trigger_graceful_stop();
+                Ok(ControlOutcome::default())
+            }
+            ControlAction::ForceStop => {
+                self.runner.shutdown_signal().trigger_hard_stop();
+                Ok(ControlOutcome::default())
+            }
+        }
+    }
+}
+
+/// Interactive controlled TUI loop until `finished` flips to `true` or the user quits.
+#[allow(dead_code)] // M8 stub: wired by B9.
+pub async fn run_controlled_tui(
+    controller: Arc<dyn TuiController>,
+    finished: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let _ = (controller, finished);
+    todo!("M8 B9: run_controlled_tui")
 }
 
 /// Render a single frame of the live loadbench TUI.
@@ -499,6 +613,7 @@ mod tests {
             max_rps: Some(1000),
             aborted_by_circuit_breaker: false,
             aborted_by_sigint: false,
+            ..Default::default()
         };
         state.update(snap1, Duration::from_secs(2), 1.5);
 

@@ -11,6 +11,7 @@ use rcgen::{
 use ring::digest::{SHA256, digest};
 
 use crate::ClusterError;
+use crate::authz::{OU_COORDINATOR, OU_OPERATOR, OU_WORKER, WORKER_POOL_CN};
 
 /// Generated Certificate Authority bundle (PEM certificate, PEM private key, SHA-256 fingerprint).
 #[derive(Debug, Clone)]
@@ -37,6 +38,30 @@ pub struct WrittenClusterCerts {
     pub coordinator_cert: PathBuf,
     pub coordinator_key: PathBuf,
     pub worker_certs: Vec<(String, PathBuf, PathBuf)>,
+    /// Operator client certs (`OU=loadbench-operator`) written by
+    /// [`write_cluster_certs_with_operators`].
+    pub operator_certs: Vec<(String, PathBuf, PathBuf)>,
+}
+
+/// In-memory cluster PKI for the Kubernetes operator (the CA private key is never returned).
+#[derive(Clone)]
+pub struct ClusterPki {
+    pub ca: CaBundle,
+    pub coordinator: CertKeyPair,
+    pub worker_pool: CertKeyPair,
+    pub operator: CertKeyPair,
+}
+
+impl std::fmt::Debug for ClusterPki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterPki")
+            .field("ca_fingerprint_sha256", &self.ca.fingerprint_sha256)
+            .field("ca", &"<redacted>")
+            .field("coordinator", &"<redacted>")
+            .field("worker_pool", &"<redacted>")
+            .field("operator", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Compute lowercase hex SHA-256 fingerprint of DER-encoded certificate bytes.
@@ -100,6 +125,29 @@ pub fn generate_leaf_cert(
     is_server: bool,
     is_client: bool,
 ) -> Result<CertKeyPair, ClusterError> {
+    build_leaf_cert(
+        ca_cert,
+        ca_key,
+        common_name,
+        None,
+        san_dns,
+        san_ips,
+        is_server,
+        is_client,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_leaf_cert(
+    ca_cert: &Certificate,
+    ca_key: &KeyPair,
+    common_name: &str,
+    org_unit: Option<&str>,
+    san_dns: &[String],
+    san_ips: &[IpAddr],
+    is_server: bool,
+    is_client: bool,
+) -> Result<CertKeyPair, ClusterError> {
     let mut params = CertificateParams::new(san_dns.to_vec())
         .map_err(|e| ClusterError::CertGen(e.to_string()))?;
     for ip in san_ips {
@@ -108,6 +156,11 @@ pub fn generate_leaf_cert(
     params
         .distinguished_name
         .push(DnType::CommonName, common_name);
+    if let Some(ou) = org_unit {
+        params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, ou);
+    }
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
@@ -133,21 +186,32 @@ pub fn generate_leaf_cert(
     })
 }
 
-/// Generate a complete cluster mTLS PKI (`ca`, `coordinator`, and N `worker` certs)
-/// and write them to `out_dir`.
-pub fn write_cluster_certs(
-    out_dir: &Path,
-    coordinator_sans: &[String],
-    worker_names: &[String],
-) -> Result<WrittenClusterCerts, ClusterError> {
-    fs::create_dir_all(out_dir)?;
+/// Generate a leaf certificate with `CN=common_name` and `OU=org_unit`, signed by the CA.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_leaf_cert_with_ou(
+    ca_cert: &Certificate,
+    ca_key: &KeyPair,
+    common_name: &str,
+    org_unit: &str,
+    san_dns: &[String],
+    san_ips: &[IpAddr],
+    is_server: bool,
+    is_client: bool,
+) -> Result<CertKeyPair, ClusterError> {
+    build_leaf_cert(
+        ca_cert,
+        ca_key,
+        common_name,
+        Some(org_unit),
+        san_dns,
+        san_ips,
+        is_server,
+        is_client,
+    )
+}
 
-    let (ca_bundle, ca_cert, ca_key) = generate_ca("loadbench-cluster-ca")?;
-    let ca_cert_path = out_dir.join("ca.crt");
-    let ca_key_path = out_dir.join("ca.key");
-    write_pem_file(&ca_cert_path, &ca_bundle.cert_pem, false)?;
-    write_pem_file(&ca_key_path, &ca_bundle.key_pem, true)?;
-
+/// Split coordinator SANs into DNS names and IPs (defaults to `localhost` / `127.0.0.1`).
+fn split_sans(coordinator_sans: &[String]) -> (Vec<String>, Vec<IpAddr>) {
     let mut dns_sans = Vec::new();
     let mut ip_sans = Vec::new();
     for san in coordinator_sans {
@@ -165,11 +229,90 @@ pub fn write_cluster_certs(
         dns_sans.push("localhost".to_string());
         ip_sans.push("127.0.0.1".parse().expect("valid loopback IP"));
     }
+    (dns_sans, ip_sans)
+}
 
-    let coord_pair = generate_leaf_cert(
+/// Generate an in-memory cluster PKI: CA, coordinator server cert, shared worker-pool client
+/// cert (`CN=loadbench-worker-pool`), and an operator client cert. The CA key is dropped.
+pub fn generate_cluster_pki_in_memory(
+    coordinator_sans: &[String],
+) -> Result<ClusterPki, ClusterError> {
+    let (ca_bundle, ca_cert, ca_key) = generate_ca("loadbench-cluster-ca")?;
+    let (dns_sans, ip_sans) = split_sans(coordinator_sans);
+    let coordinator = generate_leaf_cert_with_ou(
         &ca_cert,
         &ca_key,
         "loadbench-coordinator",
+        OU_COORDINATOR,
+        &dns_sans,
+        &ip_sans,
+        true,
+        false,
+    )?;
+    let worker_pool = generate_leaf_cert_with_ou(
+        &ca_cert,
+        &ca_key,
+        WORKER_POOL_CN,
+        OU_WORKER,
+        &[],
+        &[],
+        false,
+        true,
+    )?;
+    let operator = generate_leaf_cert_with_ou(
+        &ca_cert,
+        &ca_key,
+        "loadbench-operator",
+        OU_OPERATOR,
+        &[],
+        &[],
+        false,
+        true,
+    )?;
+    Ok(ClusterPki {
+        ca: CaBundle {
+            cert_pem: ca_bundle.cert_pem,
+            key_pem: String::new(),
+            fingerprint_sha256: ca_bundle.fingerprint_sha256,
+        },
+        coordinator,
+        worker_pool,
+        operator,
+    })
+}
+
+/// Generate a complete cluster mTLS PKI (`ca`, `coordinator`, and N `worker` certs)
+/// and write them to `out_dir`.
+pub fn write_cluster_certs(
+    out_dir: &Path,
+    coordinator_sans: &[String],
+    worker_names: &[String],
+) -> Result<WrittenClusterCerts, ClusterError> {
+    write_cluster_certs_with_operators(out_dir, coordinator_sans, worker_names, &[])
+}
+
+/// [`write_cluster_certs`] plus N operator client certs (`OU=loadbench-operator`).
+pub fn write_cluster_certs_with_operators(
+    out_dir: &Path,
+    coordinator_sans: &[String],
+    worker_names: &[String],
+    operator_names: &[String],
+) -> Result<WrittenClusterCerts, ClusterError> {
+    fs::create_dir_all(out_dir)?;
+
+    let (ca_bundle, ca_cert, ca_key) = generate_ca("loadbench-cluster-ca")?;
+    let ca_cert_path = out_dir.join("ca.crt");
+    let ca_key_path = out_dir.join("ca.key");
+    write_pem_file(&ca_cert_path, &ca_bundle.cert_pem, false)?;
+    write_pem_file(&ca_key_path, &ca_bundle.key_pem, true)?;
+
+    let (dns_sans, ip_sans) = split_sans(coordinator_sans);
+
+    let coord_pair = generate_leaf_cert_with_ou(
+        &ca_cert,
+        &ca_key,
+        "loadbench-coordinator",
+        OU_COORDINATOR,
         &dns_sans,
         &ip_sans,
         true,
@@ -186,10 +329,11 @@ pub fn write_cluster_certs(
         if name.is_empty() {
             continue;
         }
-        let pair = generate_leaf_cert(
+        let pair = generate_leaf_cert_with_ou(
             &ca_cert,
             &ca_key,
             name,
+            OU_WORKER,
             &[name.to_string()],
             &[],
             false,
@@ -202,6 +346,29 @@ pub fn write_cluster_certs(
         worker_certs.push((name.to_string(), cert_path, key_path));
     }
 
+    let mut operator_certs = Vec::with_capacity(operator_names.len());
+    for operator in operator_names {
+        let name = operator.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let pair = generate_leaf_cert_with_ou(
+            &ca_cert,
+            &ca_key,
+            name,
+            OU_OPERATOR,
+            &[],
+            &[],
+            false,
+            true,
+        )?;
+        let cert_path = out_dir.join(format!("{name}.crt"));
+        let key_path = out_dir.join(format!("{name}.key"));
+        write_pem_file(&cert_path, &pair.cert_pem, false)?;
+        write_pem_file(&key_path, &pair.key_pem, true)?;
+        operator_certs.push((name.to_string(), cert_path, key_path));
+    }
+
     Ok(WrittenClusterCerts {
         out_dir: out_dir.to_path_buf(),
         ca_cert: ca_cert_path,
@@ -210,6 +377,7 @@ pub fn write_cluster_certs(
         coordinator_cert: coord_cert_path,
         coordinator_key: coord_key_path,
         worker_certs,
+        operator_certs,
     })
 }
 

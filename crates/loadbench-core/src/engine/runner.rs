@@ -42,7 +42,7 @@ use crate::engine::lifecycle::{
     evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
     evaluate_compiled_ws_subscription_checks,
 };
-use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase_two_stage};
+use crate::engine::pacer::{PacerConfig, PacerControl, PhaseSchedule, run_phase_two_stage};
 use crate::engine::retry::{
     AttemptOutcome, BackoffStrategy as EngineBackoff, RetryPolicy, execute_with_retry,
 };
@@ -355,8 +355,50 @@ impl AbortOnTracker {
     }
 }
 
+/// Outcome of [`ScenarioRunner::set_rate_override`] (M8 #173).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct RateOverrideOutcome {
+    pub requested_rps: Option<f64>,
+    pub applied_rps: Option<f64>,
+    pub clamped: bool,
+    pub rejected: bool,
+}
+
+/// Per-step latency quantiles for live views (M8 #173).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepLatencySnapshot {
+    pub scenario: String,
+    pub step: String,
+    pub count: u64,
+    pub errors: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+/// One already-redacted error-ring tail entry (no headers or bodies) for live views.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ErrorTailEntry {
+    pub timestamp_ms: u64,
+    pub scenario: String,
+    pub step: String,
+    pub status: Option<u16>,
+    pub error: String,
+}
+
+/// Distance of a circuit breaker / threshold from tripping, for live views.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BreakerMargin {
+    pub name: String,
+    pub current: f64,
+    pub limit: f64,
+    pub margin: f64,
+    pub tripped: bool,
+}
+
 /// Live metrics snapshot from a running or completed [`ScenarioRunner`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LiveMetricsSnapshot {
     pub http_reqs_total: u64,
     pub http_req_failed: u64,
@@ -390,6 +432,23 @@ pub struct LiveMetricsSnapshot {
     pub max_rps: Option<u64>,
     pub aborted_by_circuit_breaker: bool,
     pub aborted_by_sigint: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub paused_total_ms: u64,
+    #[serde(default)]
+    pub rate_override_rps: Option<f64>,
+    #[serde(default)]
+    pub target_rps: Option<f64>,
+    #[serde(default)]
+    pub steps: Vec<StepLatencySnapshot>,
+    /// Redacted error-ring tail (capped at 20 entries).
+    #[serde(default)]
+    pub recent_errors: Vec<ErrorTailEntry>,
+    #[serde(default)]
+    pub breaker_margins: Vec<BreakerMargin>,
 }
 
 /// Summary metrics produced by a [`ScenarioRunner`] execution.
@@ -920,6 +979,8 @@ struct RunnerRuntime {
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
     graceful_stop: Duration,
+    /// Live pause / rate-override control consumed by the pacer (M8 #173).
+    pacer_control: watch::Sender<PacerControl>,
 }
 
 impl RunnerRuntime {
@@ -1560,6 +1621,7 @@ impl ScenarioRunner {
             max_grpc_connections,
             max_ws_connections,
             graceful_stop,
+            pacer_control: watch::Sender::new(PacerControl::default()),
         });
 
         Ok(Self {
@@ -1731,6 +1793,76 @@ impl ScenarioRunner {
             max_rps: self.runtime.limiter.load().max_rps(),
             aborted_by_circuit_breaker: self.circuit_breaker_tripped(),
             aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
+            ..Default::default()
+        }
+    }
+
+    /// Pause dispatch of new iterations. Returns `true` if the state changed (M8 #173).
+    pub fn pause(&self) -> bool {
+        self.runtime.pacer_control.send_if_modified(|c| {
+            let changed = !c.paused;
+            c.paused = true;
+            changed
+        })
+    }
+
+    /// Resume dispatch after [`Self::pause`]. Returns `true` if the state changed.
+    pub fn resume(&self) -> bool {
+        self.runtime.pacer_control.send_if_modified(|c| {
+            let changed = c.paused;
+            c.paused = false;
+            changed
+        })
+    }
+
+    /// `true` while dispatch is paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.runtime.pacer_control.borrow().paused
+    }
+
+    /// Current pacer control value.
+    #[must_use]
+    pub fn pacer_control(&self) -> PacerControl {
+        *self.runtime.pacer_control.borrow()
+    }
+
+    /// Subscribe to pacer control changes.
+    #[must_use]
+    pub fn subscribe_pacer_control(&self) -> watch::Receiver<PacerControl> {
+        self.runtime.pacer_control.subscribe()
+    }
+
+    /// Override the arrival rate. Clamped to `EffectivePolicy.max_rps`.
+    /// NaN / infinite / `<= 0` values are rejected (`rejected = true`, no change).
+    /// `None` clears the override.
+    pub fn set_rate_override(&self, rps: Option<f64>) -> RateOverrideOutcome {
+        let Some(requested) = rps else {
+            self.runtime
+                .pacer_control
+                .send_modify(|c| c.rate_override = None);
+            return RateOverrideOutcome::default();
+        };
+        if !requested.is_finite() || requested <= 0.0 {
+            return RateOverrideOutcome {
+                requested_rps: Some(requested),
+                applied_rps: None,
+                clamped: false,
+                rejected: true,
+            };
+        }
+        let (applied, clamped) = match self.effective_policy.max_rps {
+            Some(cap) if requested > cap as f64 => (cap as f64, true),
+            _ => (requested, false),
+        };
+        self.runtime
+            .pacer_control
+            .send_modify(|c| c.rate_override = Some(applied));
+        RateOverrideOutcome {
+            requested_rps: Some(requested),
+            applied_rps: Some(applied),
+            clamped,
+            rejected: false,
         }
     }
 

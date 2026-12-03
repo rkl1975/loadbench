@@ -241,6 +241,15 @@ impl Redactor {
         added
     }
 
+    /// Remove every global secret taint (warm-pool worker reset, M8 #176).
+    /// Returns the number of taint variants removed.
+    pub fn clear_global_secrets(&self) -> usize {
+        let mut guard = self.global.write().expect("redactor lock poisoned");
+        let removed = guard.variants().len();
+        guard.clear();
+        removed
+    }
+
     /// Returns `true` if `raw` is currently in the global taint set.
     pub fn is_globally_tainted(&self, raw: &str) -> bool {
         let guard = self.global.read().expect("redactor lock poisoned");

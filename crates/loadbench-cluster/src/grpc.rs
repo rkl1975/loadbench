@@ -13,11 +13,9 @@ use loadbench_core::config::{
 };
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{EffectivePolicy, SsrfPolicy};
+use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, SsrfPolicy};
 #[cfg(feature = "telemetry")]
-use loadbench_core::safety::{
-    OperatorPolicy, Redactor, canonicalize_ip, ssrf_policy_for_telemetry,
-};
+use loadbench_core::safety::{Redactor, canonicalize_ip, ssrf_policy_for_telemetry};
 #[cfg(feature = "telemetry")]
 use loadbench_core::telemetry::{
     MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig, RemoteWriteExporter,
@@ -49,12 +47,14 @@ use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtract
 use crate::pb::cluster_service_client::ClusterServiceClient;
 use crate::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::pb::{
-    AckUniqueBatchRequest, AckUniqueBatchResponse, CompiledFeatures as PbCompiledFeatures,
-    ControlAck, ControlCommand, ControlSubscribeRequest, FeederBundleChunk, FeederBundleRequest,
-    HeartbeatPingCommand, HeartbeatRequest, HeartbeatResponse, LeaseUniqueBatchRequest,
-    LeaseUniqueBatchResponse, MetricsAck, MetricsDeltaMsg, ProtoBundleChunk, ProtoBundleRequest,
-    RegisterWorkerRequest, RegisterWorkerResponse, ScaleRateCommand, ScaleRateRequest,
-    StartRunCommand, StopCommand, StopRequest, control_command,
+    AckUniqueBatchRequest, AckUniqueBatchResponse, ClusterLiveEvent,
+    CompiledFeatures as PbCompiledFeatures, ControlAck, ControlCommand, ControlSubscribeRequest,
+    FeederBundleChunk, FeederBundleRequest, HeartbeatPingCommand, HeartbeatRequest,
+    HeartbeatResponse, LeaseUniqueBatchRequest, LeaseUniqueBatchResponse, MetricsAck,
+    MetricsDeltaMsg, ObserveClusterRequest, PauseRequest, PauseRunCommand, ProtoBundleChunk,
+    ProtoBundleRequest, RegisterWorkerRequest, RegisterWorkerResponse, ResumeRequest,
+    ResumeRunCommand, ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand,
+    StopRequest, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -114,6 +114,10 @@ pub struct CoordinatorState {
     total_llm_cost_nano_usd: AtomicU64,
     /// Set once the global LLM budget was breached or a worker exhausted its shard.
     llm_budget_exhausted: AtomicBool,
+    /// Coordinator operator policy (`--policy`); clamps live `ScaleRate` (M8 #135).
+    operator_policy: OperatorPolicy,
+    /// `true` while the run is paused via `Pause` (M8 #135).
+    paused: AtomicBool,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -174,8 +178,99 @@ impl CoordinatorState {
             llm_cost_cap_nano_usd: std::sync::Mutex::new(None),
             total_llm_cost_nano_usd: AtomicU64::new(0),
             llm_budget_exhausted: AtomicBool::new(false),
+            operator_policy: OperatorPolicy::default(),
+            paused: AtomicBool::new(false),
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Builder: attach the coordinator [`OperatorPolicy`] (default `OperatorPolicy::default()`).
+    #[must_use]
+    pub fn with_operator_policy(mut self, policy: OperatorPolicy) -> Self {
+        self.operator_policy = policy;
+        self
+    }
+
+    /// Coordinator operator policy.
+    #[must_use]
+    pub fn operator_policy(&self) -> &OperatorPolicy {
+        &self.operator_policy
+    }
+
+    /// Clamp a requested aggregate rate to `operator_policy.max_rps`.
+    /// Returns `(applied, clamped)`.
+    #[must_use]
+    pub fn clamp_rate(&self, requested: u64) -> (u64, bool) {
+        match self.operator_policy.max_rps {
+            Some(cap) if requested > cap => (cap, true),
+            _ => (requested, false),
+        }
+    }
+
+    /// Broadcast a `PauseRunCommand` to all connected workers. Returns delivered count.
+    pub async fn broadcast_pause(&self, run_id: &str, reason: &str) -> u32 {
+        self.paused.store(true, Ordering::SeqCst);
+        self.broadcast_control(control_command::Payload::PauseRun(PauseRunCommand {
+            run_id: run_id.to_string(),
+            reason: reason.to_string(),
+        }))
+        .await
+    }
+
+    /// Broadcast a `ResumeRunCommand` to all connected workers. Returns delivered count.
+    pub async fn broadcast_resume(&self, run_id: &str) -> u32 {
+        self.paused.store(false, Ordering::SeqCst);
+        self.broadcast_control(control_command::Payload::ResumeRun(ResumeRunCommand {
+            run_id: run_id.to_string(),
+        }))
+        .await
+    }
+
+    /// `true` while the run is paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Build an aggregated live event for `ObserveCluster`.
+    ///
+    /// M8 stub: B3 fills elapsed/rps/latency quantiles, workers, steps, and breaker margins.
+    pub async fn live_event(&self) -> ClusterLiveEvent {
+        let total = self.total_http_reqs();
+        let failed = self.total_http_failed();
+        let paused = self.is_paused();
+        let status = if self.stopped.load(Ordering::SeqCst) {
+            "stopping"
+        } else if paused {
+            "paused"
+        } else if self.run_dispatched.load(Ordering::SeqCst) {
+            "running"
+        } else {
+            "pending"
+        };
+        ClusterLiveEvent {
+            run_id: self.run_id.clone(),
+            timestamp_unix_ms: unix_ms_now(),
+            status: status.to_string(),
+            http_reqs_total: total,
+            http_req_failed: failed,
+            error_rate: if total == 0 {
+                0.0
+            } else {
+                failed as f64 / total as f64
+            },
+            policy_max_rps: self.operator_policy.max_rps,
+            llm_cost_nano_usd: self.total_llm_cost_nano_usd(),
+            llm_budget_exhausted: self.llm_budget_exhausted.load(Ordering::SeqCst),
+            paused,
+            abort_reason: self
+                .abort_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default(),
+            ..Default::default()
         }
     }
 
@@ -1070,12 +1165,26 @@ impl CoordinatorState {
 #[derive(Debug, Clone)]
 pub struct CoordinatorService {
     state: Arc<CoordinatorState>,
+    /// `true` when served over mTLS; plaintext (`--allow-insecure-http`) peers are
+    /// treated as `PeerAuth::Insecure` (M8 #135).
+    #[allow(dead_code)] // M8 stub: read by B3's authz-enforcing handlers.
+    mtls_required: bool,
 }
 
 impl CoordinatorService {
+    /// Plaintext-compatible service (`mtls_required = false`).
     #[must_use]
     pub fn new(state: Arc<CoordinatorState>) -> Self {
-        Self { state }
+        Self::with_mtls(state, false)
+    }
+
+    /// Service with explicit mTLS enforcement.
+    #[must_use]
+    pub fn with_mtls(state: Arc<CoordinatorState>, mtls_required: bool) -> Self {
+        Self {
+            state,
+            mtls_required,
+        }
     }
 
     #[must_use]
@@ -1123,6 +1232,7 @@ impl ClusterService for CoordinatorService {
                 heartbeat_interval_ms: hb_ms,
                 lease_timeout_ms: lease_ms,
                 server_time_unix_ms: unix_ms_now(),
+                worker_session_token: String::new(),
             }));
         }
         if let Some(required) = bound.as_ref() {
@@ -1138,6 +1248,7 @@ impl ClusterService for CoordinatorService {
                         heartbeat_interval_ms: hb_ms,
                         lease_timeout_ms: lease_ms,
                         server_time_unix_ms: unix_ms_now(),
+                        worker_session_token: String::new(),
                     }));
                 }
             }
@@ -1169,6 +1280,7 @@ impl ClusterService for CoordinatorService {
             heartbeat_interval_ms: hb_ms,
             lease_timeout_ms: lease_ms,
             server_time_unix_ms: unix_ms_now(),
+            worker_session_token: String::new(),
         }))
     }
 
@@ -1357,6 +1469,26 @@ impl ClusterService for CoordinatorService {
         }))
     }
 
+    async fn pause(&self, _request: Request<PauseRequest>) -> Result<Response<ControlAck>, Status> {
+        Err(Status::unimplemented("M8 B3: Pause"))
+    }
+
+    async fn resume(
+        &self,
+        _request: Request<ResumeRequest>,
+    ) -> Result<Response<ControlAck>, Status> {
+        Err(Status::unimplemented("M8 B3: Resume"))
+    }
+
+    type ObserveClusterStream = ReceiverStream<Result<ClusterLiveEvent, Status>>;
+
+    async fn observe_cluster(
+        &self,
+        _request: Request<ObserveClusterRequest>,
+    ) -> Result<Response<Self::ObserveClusterStream>, Status> {
+        Err(Status::unimplemented("M8 B3: ObserveCluster"))
+    }
+
     type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, Status>>;
 
     async fn stream_feeder_bundle(
@@ -1507,6 +1639,7 @@ pub async fn spawn_coordinator_server(
     let local_addr = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
 
+    let mtls_required = tls.is_some();
     let mut builder = Server::builder();
     if let Some(tls_cfg) = tls {
         let identity = Identity::from_pem(tls_cfg.server_cert_pem, tls_cfg.server_key_pem);
@@ -1515,7 +1648,7 @@ pub async fn spawn_coordinator_server(
         builder = builder.tls_config(server_tls)?;
     }
 
-    let svc = ClusterServiceServer::new(CoordinatorService::new(state));
+    let svc = ClusterServiceServer::new(CoordinatorService::with_mtls(state, mtls_required));
     let handle = tokio::spawn(async move {
         builder
             .add_service(svc)
@@ -2147,6 +2280,11 @@ pub async fn run_worker_session_with_options(
                                     .secret_store
                                     .apply_secret_set(SecretSet::from_proto(&update));
                             }
+                            // M8 stub: B1/B3 wire pause/resume into the active runner.
+                            Some(
+                                control_command::Payload::PauseRun(_)
+                                | control_command::Payload::ResumeRun(_),
+                            ) => {}
                             Some(control_command::Payload::Ping(_)) | None => {}
                         }
                     }

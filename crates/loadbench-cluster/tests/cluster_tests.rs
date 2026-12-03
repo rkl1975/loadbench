@@ -3855,6 +3855,9 @@ async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
         MetricsDeltaMsg, ProtoBundle, ProtoBundleChunk, ProtoBundleRequest, RegisterWorkerRequest,
         RegisterWorkerResponse, ScaleRateRequest, StopRequest,
     };
+    use loadbench_cluster::pb::{
+        ClusterLiveEvent, ObserveClusterRequest, PauseRequest, ResumeRequest,
+    };
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::ReceiverStream;
 
@@ -3943,6 +3946,25 @@ async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
             &self,
             _: tonic::Request<AckUniqueBatchRequest>,
         ) -> Result<tonic::Response<AckUniqueBatchResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn pause(
+            &self,
+            _: tonic::Request<PauseRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn resume(
+            &self,
+            _: tonic::Request<ResumeRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type ObserveClusterStream = ReceiverStream<Result<ClusterLiveEvent, tonic::Status>>;
+        async fn observe_cluster(
+            &self,
+            _: tonic::Request<ObserveClusterRequest>,
+        ) -> Result<tonic::Response<Self::ObserveClusterStream>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
     }

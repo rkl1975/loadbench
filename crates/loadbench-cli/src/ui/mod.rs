@@ -110,8 +110,16 @@ impl Default for LiveMetricsEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DashboardControlCommand {
-    ScaleRate { rate_per_sec: u64 },
+    ScaleRate {
+        rate_per_sec: u64,
+    },
     Stop,
+    /// M8 #136: `POST /api/pause`.
+    #[allow(dead_code)] // M8 stub: emitted by B11's /api/pause handler.
+    Pause,
+    /// M8 #136: `POST /api/resume`.
+    #[allow(dead_code)] // M8 stub: emitted by B11's /api/resume handler.
+    Resume,
 }
 
 /// Persisted run summary entry returned by `/api/runs` and `/api/history`.

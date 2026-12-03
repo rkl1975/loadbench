@@ -245,6 +245,14 @@ impl VuCookieJar {
         Self::default()
     }
 
+    /// Drop every stored cookie (warm-pool worker reset, M8 #176).
+    pub fn clear(&self) {
+        self.store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn apply_request_cookies(&self, url: &Url, headers: &mut HeaderMap) {
         if headers.contains_key(COOKIE) {
             return;
@@ -535,6 +543,22 @@ impl TransportPool {
     /// Return the number of cached pooled connections currently tracked.
     pub fn open_connections(&self) -> usize {
         self.pool.try_lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Drop every pooled connection and cached per-origin TLS config (warm-pool worker reset,
+    /// M8 #176). Returns the number of pooled connection slots removed.
+    pub async fn clear(&self) -> usize {
+        let removed = {
+            let mut guard = self.pool.lock().await;
+            let n = guard.len();
+            guard.clear();
+            n
+        };
+        self.origin_tls_configs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        removed
     }
 
     /// Execute an HTTP request for `vu_id` and `slot` (used when `PoolMode::Pooled`).

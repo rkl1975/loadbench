@@ -1,11 +1,14 @@
 //! Distributed cluster mode (`tonic` gRPC + mandatory mTLS, CA-pinned join tokens,
 //! `3x` heartbeat dead-man lease, and isolated control RPCs).
 
+pub mod authz;
 pub mod certs;
 pub mod coordinator;
 pub mod data_sync;
 pub mod grpc;
 pub mod merge;
+pub mod observe;
+pub mod worker_reset;
 
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.
 #[allow(clippy::result_large_err, clippy::large_enum_variant)]

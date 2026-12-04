@@ -226,7 +226,8 @@ fn run_init_from_curl(from_curl: Option<&str>, output: Option<&std::path::Path>)
 /// Print a clap parse result and map it to loadbench's exit-code contract: `--help` /
 /// `--version` exit `0`; every invalid CLI argument (unknown flag, bad `--max-cost-usd` value,
 /// missing subcommand, ...) exits `3` ("configuration / input error"), never clap's default `2`,
-/// which loadbench reserves for "threshold breached / LLM cost cap reached".
+/// which the frozen v1 contract reserves for a circuit-breaker (`abort_on`) abort, the
+/// `--max-cost-usd` cost cap, or cluster `--on-worker-drop abort` (see `exit_codes`).
 fn clap_error_exit(err: &clap::Error) -> ExitCode {
     let _ = err.print();
     if err.use_stderr() {

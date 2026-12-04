@@ -10,7 +10,7 @@ use loadbench_cluster::coordinator::{OnWorkerDrop, WorkerDropAction};
 use loadbench_cluster::data_sync::ProtoBundleData;
 use loadbench_cluster::data_sync::{
     CoordinatorLifecycleOrchestrator, DEFAULT_MAX_BUNDLE_BYTES, collect_worker_spec_secrets,
-    prepare_worker_spec,
+    prepare_worker_spec_with_wasm,
 };
 #[cfg(feature = "protocols")]
 use loadbench_cluster::grpc::resolve_spec_proto_bundle;
@@ -701,6 +701,7 @@ fn prepare_coordinator_ui(
     }
     #[cfg(not(feature = "dashboard"))]
     {
+        let _ = idp_policy;
         if ui.ui_bind.is_some() {
             eprintln!(
                 "error: --ui-bind requires a loadbench build with the 'dashboard' feature (rebuild with --features cluster,dashboard)"
@@ -987,7 +988,9 @@ async fn execute_coordinator_with_spec(
         None
     };
 
-    let worker_spec = match prepare_worker_spec(&spec) {
+    // WASM hook modules are content-addressed into a bundle streamed to workers via
+    // `StreamWasmBundle`; workers never receive host paths.
+    let (worker_spec, wasm_bundle) = match prepare_worker_spec_with_wasm(&spec) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
@@ -1057,6 +1060,7 @@ async fn execute_coordinator_with_spec(
     if !worker_env_secrets.is_empty() {
         state.set_env_taint_secrets(worker_env_secrets).await;
     }
+    state.register_wasm_bundle(wasm_bundle).await;
 
     #[cfg(feature = "protocols")]
     let proto_bundle_proto = if let Some(bundle) = proto_bundle_data {

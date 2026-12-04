@@ -1,6 +1,6 @@
 # ADR-0016: Freeze `v1.0.0` Public Contracts, Add Continuous Fuzzing (`cargo-fuzz`/`proptest`), SLSA Level 3 Attestation, and Launch `loadbench.dev` (`v1.0.0`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0001`, `ADR-0004` (`OperatorPolicy` / `SsrfPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`ClusterService`), `ADR-0007`, `ADR-0009`, `ADR-0010`, `ADR-0013` (`compare` exit codes), `ADR-0015` (`wasmi`)

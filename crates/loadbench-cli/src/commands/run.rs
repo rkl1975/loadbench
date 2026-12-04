@@ -460,7 +460,9 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let mut run_error: Option<RunOutcomeError> = None;
     let mut stopped_by_max_duration = false;
     // `SIGINT` (exit 130) is tracked through `ShutdownSignal::sigint_triggered()` only: each
-    // runner's own signal during a run, plus a process-wide latch covering `--repeat` cooldowns.
+    // runner's own signal during a run, plus a process-wide latch covering `--repeat` cooldowns
+    // and the gaps between runs. Without the TUI each run installs its own listener (the latch
+    // is only checked); under the TUI the latch forwards to the runner (see `run_with_tui`).
     let sigint_latch = SigintLatch::spawn();
     let mut sigint_seen = false;
 
@@ -475,6 +477,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     stopped_by_max_duration = true;
                     break;
                 }
+                eprintln!(
+                    "run: cooldown {:.1}s before repeat {}/{}",
+                    cooldown.as_secs_f64(),
+                    index + 1,
+                    repeat
+                );
                 tokio::select! {
                     () = tokio::time::sleep(cooldown) => {}
                     () = sigint_latch.wait() => {
@@ -498,9 +506,23 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 }
             },
         };
+        // A SIGINT received before this run starts (e.g. while the runner was being built,
+        // between repeats) stops here: the next run never starts.
+        if sigint_latch.triggered() {
+            sigint_seen = true;
+            break;
+        }
         let started_at = std::time::Instant::now();
         let run_signal = Arc::clone(this_runner.shutdown_signal());
-        let result = run_once(Arc::new(this_runner), &spec, &redactor, use_tui, args.tui).await;
+        let result = run_once(
+            Arc::new(this_runner),
+            &spec,
+            &redactor,
+            use_tui,
+            args.tui,
+            &sigint_latch,
+        )
+        .await;
         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
         sigint_seen |= run_signal.sigint_triggered() || sigint_latch.triggered();
         match result {
@@ -533,6 +555,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 _ => String::new(),
             }
         );
+    }
+
+    if runs.is_empty() && run_error.is_none() {
+        // Only a SIGINT before the first run starts leaves nothing to report.
+        eprintln!("run: received SIGINT before the run started; stopping");
+        return exit_codes::exit(exit_codes::SIGINT);
     }
 
     let mut late_error_code: Option<u8> = None;
@@ -654,6 +682,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 false
             };
 
+            exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
             exit_codes::exit(exit_codes::load_run_exit_code(
                 sigint_seen,
                 any_aborted,
@@ -750,36 +779,41 @@ fn persist_to_history(
     Ok(())
 }
 
-/// Execute one scenario run (TUI when requested and available).
+/// Execute one scenario run (TUI when requested and available). Without the TUI the runner
+/// installs its own `SIGINT` listener; under the TUI `sigint` forwards to it instead.
 async fn run_once(
     runner: Arc<ScenarioRunner>,
     spec: &Spec,
     redactor: &Redactor,
     use_tui: bool,
     tui_requested: bool,
+    sigint: &SigintLatch,
 ) -> Result<DetailedRunSummary, RunOutcomeError> {
     #[cfg(not(feature = "tui"))]
-    let _ = (spec, redactor);
+    let _ = (spec, redactor, sigint);
     if use_tui {
         #[cfg(feature = "tui")]
         {
-            return crate::tui::run_with_tui(Arc::clone(&runner), redactor.scrub_url(&spec.target))
-                .await
-                .map(|summary| {
-                    let service_latency = runner.service_latency_stats();
-                    let co_latency = runner.co_latency_stats();
-                    let scenario_stats = runner.scenario_stats();
-                    let (thresholds_passed, threshold_outcomes) =
-                        runner.evaluate_thresholds(&summary);
-                    DetailedRunSummary {
-                        summary,
-                        service_latency,
-                        co_latency,
-                        scenario_stats,
-                        thresholds_passed,
-                        threshold_outcomes,
-                    }
-                });
+            return crate::tui::run_with_tui(
+                Arc::clone(&runner),
+                redactor.scrub_url(&spec.target),
+                sigint,
+            )
+            .await
+            .map(|summary| {
+                let service_latency = runner.service_latency_stats();
+                let co_latency = runner.co_latency_stats();
+                let scenario_stats = runner.scenario_stats();
+                let (thresholds_passed, threshold_outcomes) = runner.evaluate_thresholds(&summary);
+                DetailedRunSummary {
+                    summary,
+                    service_latency,
+                    co_latency,
+                    scenario_stats,
+                    thresholds_passed,
+                    threshold_outcomes,
+                }
+            });
         }
     } else if tui_requested && !cfg!(feature = "tui") {
         eprintln!(

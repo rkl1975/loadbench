@@ -314,6 +314,11 @@ async fn schedule_async(
     };
     let dispatcher = AlertDispatcher::new(alert_pool, redactor.clone());
 
+    // One process-wide SIGINT latch (exit 130, detected via the latch's
+    // `ShutdownSignal::sigint_triggered()`): it covers cron waits and the gaps between
+    // iterations, and forwards to each iteration's runner while it runs.
+    let sigint_latch = SigintLatch::spawn();
+
     if args.once {
         return run_single_iteration(
             args,
@@ -326,7 +331,7 @@ async fn schedule_async(
             &redactor,
             &dispatcher,
             alert_format,
-            true,
+            Some(&sigint_latch),
         )
         .await;
     }
@@ -364,9 +369,7 @@ async fn schedule_async(
         return ExitCode::from(3);
     }
 
-    // Ctrl-C while waiting for the next cron trigger exits 130 (detected via the latch's
-    // `ShutdownSignal::sigint_triggered()`).
-    let sigint_latch = SigintLatch::spawn();
+    // Ctrl-C while waiting for the next cron trigger exits 130.
     loop {
         let wait_dur = match cron_expr.next_duration_after(SystemTime::now()) {
             Ok(d) => d,
@@ -401,7 +404,7 @@ async fn schedule_async(
             &redactor,
             &dispatcher,
             alert_format,
-            true,
+            Some(&sigint_latch),
         )
         .await;
 
@@ -423,7 +426,7 @@ async fn run_single_iteration(
     redactor: &Redactor,
     dispatcher: &AlertDispatcher,
     alert_format: AlertFormat,
-    install_ctrl_c: bool,
+    sigint_latch: Option<&SigintLatch>,
 ) -> ExitCode {
     let runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(telemetry_ssrf_policy.clone())
@@ -455,30 +458,22 @@ async fn run_single_iteration(
         }
     };
 
-    // Bridge SIGINT to `runner.shutdown_signal()` during the active run (graceful stop, then hard
-    // stop on a second SIGINT) and always abort the listener guard on return so tasks never leak
-    // across cron iterations. `--once` installs it too, so Ctrl-C exits 130 after teardown.
-    let ctrl_c_guard = if install_ctrl_c {
-        let sig = Arc::clone(runner.shutdown_signal());
-        Some(tokio::spawn(async move {
-            loop {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    break;
-                }
-                if sig.handle_sigint() >= 2 {
-                    break;
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    // A SIGINT received before this iteration starts (during a previous iteration's
+    // teardown, while building this runner, ...) stops here without running it.
+    if sigint_latch.is_some_and(SigintLatch::triggered) {
+        eprintln!("schedule: received SIGINT; stopping");
+        return exit_codes::exit(exit_codes::SIGINT);
+    }
+    // Forward the latch's SIGINTs to `runner.shutdown_signal()` during the active run (graceful
+    // stop, then hard stop on a second SIGINT); the runner installs no listener of its own, so
+    // nothing is counted twice. The guard stops forwarding on return so tasks never leak across
+    // cron iterations. `--once` forwards too, so Ctrl-C exits 130 after teardown.
+    let forwarder =
+        sigint_latch.map(|latch| latch.forward_to(Arc::clone(runner.shutdown_signal())));
 
     let started_at = Instant::now();
     let run_result = runner.run_with_details(false).await;
-    if let Some(guard) = ctrl_c_guard {
-        guard.abort();
-    }
+    drop(forwarder);
     let sigint = runner.shutdown_signal().sigint_triggered();
 
     let detailed = match run_result {
@@ -610,6 +605,7 @@ async fn evaluate_iteration_outcome(
         }
     }
 
+    exit_codes::print_sigint_supersedes_abort_note(sigint, summary.aborted_by_circuit_breaker);
     exit_codes::exit(exit_codes::load_run_exit_code(
         sigint,
         summary.aborted_by_circuit_breaker,
@@ -864,7 +860,7 @@ mod tests {
             &redactor,
             &dispatcher,
             AlertFormat::Generic,
-            false,
+            None,
         )
         .await;
         assert_eq!(code, ExitCode::from(1));
@@ -879,6 +875,74 @@ mod tests {
 
         target_handle.abort();
         hook_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_sigint_skips_the_next_iteration_and_exits_130() {
+        let (target_addr, target_reqs, target_handle) = spawn_mock_http_server("200 OK").await;
+        let spec = build_spec(
+            &format!("http://127.0.0.1:{}", target_addr.port()),
+            "http_req_failed < 0.5",
+        );
+        let op_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        });
+        let effective = op_policy.intersect(&spec.safety);
+        let ssrf_policy = build_ssrf_policy(&effective);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let redactor = Redactor::new();
+        let dispatcher = AlertDispatcher::new(
+            TransportPool::new(
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                ShutdownController::new(),
+            )
+            .unwrap()
+            .with_ssrf_policy(build_webhook_ssrf_policy(&op_policy)),
+            redactor.clone(),
+        );
+        let args = ScheduleArgs {
+            max_cost_nano_usd: None,
+            spec: PathBuf::from("loadbench.yaml"),
+            cron: Some("0 0 1 1 *".to_string()),
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: false,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: None,
+            allow_non_loopback_metrics: false,
+        };
+
+        // A SIGINT that arrived between iterations (latched, no runner listening yet).
+        let latch = SigintLatch::spawn();
+        latch.signal().handle_sigint();
+        let code = run_single_iteration(
+            &args,
+            &spec,
+            &effective,
+            &ssrf_policy,
+            &ssrf_policy,
+            &TransportConfig::default(),
+            &dns,
+            &redactor,
+            &dispatcher,
+            AlertFormat::Generic,
+            Some(&latch),
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(130));
+        assert!(should_exit_cron_loop(code));
+        assert!(
+            target_reqs.lock().await.is_empty(),
+            "the interrupted iteration must not send any traffic"
+        );
+        target_handle.abort();
     }
 
     #[tokio::test]
@@ -983,6 +1047,7 @@ mod tests {
         let sig_detailed = runner.run_with_details(false).await.expect("sigint run");
         let sigint = runner.shutdown_signal().sigint_triggered();
         assert!(sigint);
+        assert!(sig_detailed.summary.aborted_by_sigint);
         assert!(!sig_detailed.summary.aborted_by_circuit_breaker);
         assert!(!sig_detailed.summary.feeder_exhausted_error);
 

@@ -988,7 +988,7 @@ teardown:
         ),
     );
 
-    let child = Command::new(loadbench_bin())
+    let child = isolated_loadbench_command()
         .args(["run", "--allow-loopback", spec_path.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1091,7 +1091,7 @@ teardown:
         ),
     );
 
-    let child = Command::new(loadbench_bin())
+    let child = isolated_loadbench_command()
         .args([
             "run",
             "--allow-loopback",

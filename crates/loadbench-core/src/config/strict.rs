@@ -6,8 +6,8 @@
 //!
 //! Rules (the frozen v1 list is documented in `docs/compatibility-v1.md`):
 //!
-//! - [`RULE_PLAINTEXT_URL`]: a target / base URL / endpoint uses plaintext `http://` or `ws://`
-//!   to a host that is not loopback. Checked fields: `/target`; every step's `target`, absolute
+//! - [`RULE_PLAINTEXT_URL`]: a target / base URL / endpoint uses plaintext `http://`, `ws://`
+//!   or `grpc://` to a host that is not loopback. Checked fields: `/target`; every step's `target`, absolute
 //!   `get`/`post`/`put`/`patch`/`delete`/`head` URL, `ws.path` and `sse.path` (in `setup`,
 //!   `teardown`, `auth.step` and `scenarios[*].steps`); `sse.agentic_loop.tool_handlers.*`
 //!   `http.url`, `grpc.target` and `mcp.url` (MCP endpoint); `auth.oauth2_client_credentials.
@@ -19,11 +19,13 @@
 //!   list is empty (no legacy aliases exist); the plumbing is in place so a future 1.x minor can
 //!   deprecate a field with a `--strict` warning at least one minor before its removal in 2.0.
 //!
-//! Loopback hosts are exempt: `127.0.0.0/8`, `::1` and `localhost` (case-insensitive). Hosts
-//! that are still `${ENV}` placeholders (with `--allow-unresolved-env`) or `{{template}}`
-//! expressions are unknown and never warned about; nor is a value whose scheme is itself a
-//! placeholder. Only the host is ever printed (never userinfo, path or query), and any part of
-//! it that came from a resolved `${ENV}` value is redacted.
+//! Loopback hosts are exempt: `127.0.0.0/8`, IPv4-mapped `::ffff:127.0.0.0/104`, `::1` and
+//! `localhost` / `localhost.` (case-insensitive). A host that is still a `${ENV}` placeholder
+//! (with `--allow-unresolved-env`) or a `{{template}}` expression is unknown and never warned
+//! about; nor is a value whose scheme is itself a placeholder. A placeholder only in the
+//! userinfo, port or path does not make the host unknown. Only the host is ever printed (never
+//! userinfo, port, path or query); a host that came wholly or partly from a resolved `${ENV}`
+//! value is printed as `<redacted>`. Control characters in pointer segments are escaped.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -33,7 +35,8 @@ use serde_json::Value;
 use super::ValidatedSpec;
 use super::env::redact_resolved_values;
 
-/// Rule id for plaintext `http://` / `ws://` target, base URL, MCP and collector endpoints.
+/// Rule id for plaintext `http://` / `ws://` / `grpc://` target, base URL, MCP and collector
+/// endpoints.
 pub const RULE_PLAINTEXT_URL: &str = "strict/plaintext-url";
 /// Rule id for remote feeders fetched over plaintext `http://`.
 pub const RULE_PLAINTEXT_FEEDER: &str = "strict/plaintext-feeder";
@@ -82,7 +85,12 @@ pub const DEPRECATED_FIELDS: &[DeprecatedField] = &[];
 /// variables are checked too; any resolved value is redacted from the printed host.
 #[must_use]
 pub fn lint_strict(validated: &ValidatedSpec) -> Vec<StrictWarning> {
-    let mut warnings = lint_document(&validated.document.value, DEPRECATED_FIELDS);
+    let mut warnings = lint_document_inner(
+        &validated.document.value,
+        DEPRECATED_FIELDS,
+        &validated.resolved_secrets,
+    );
+    // Defense in depth: also scrub any resolved value that still appears verbatim.
     if !validated.resolved_secrets.is_empty() {
         for w in &mut warnings {
             w.message = redact_resolved_values(&w.message, &validated.resolved_secrets);
@@ -95,170 +103,211 @@ pub fn lint_strict(validated: &ValidatedSpec) -> Vec<StrictWarning> {
 /// deprecation list. Exposed for tests and embedders; [`lint_strict`] is the CLI entry point.
 #[must_use]
 pub fn lint_document(document: &Value, deprecated: &[DeprecatedField]) -> Vec<StrictWarning> {
+    lint_document_inner(document, deprecated, &[])
+}
+
+fn lint_document_inner(
+    document: &Value,
+    deprecated: &[DeprecatedField],
+    resolved_env: &[String],
+) -> Vec<StrictWarning> {
     let mut out = Vec::new();
-    lint_plaintext_urls(document, &mut out);
+    let mut lint = UrlLint {
+        resolved_env,
+        out: &mut out,
+    };
+    lint.plaintext_urls(document);
     lint_deprecated_fields(document, deprecated, &mut out);
     out
 }
 
-/// Escape a JSON object key for use as an RFC 6901 pointer segment.
+/// Escape a JSON object key for use as an RFC 6901 pointer segment. Control characters are
+/// additionally escaped (e.g. a newline becomes `\n`) so a crafted key cannot inject lines or
+/// terminal escape sequences into the printed warning.
 fn escape_segment(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
+    let mut escaped = String::with_capacity(key.len());
+    for c in key.chars() {
+        match c {
+            '~' => escaped.push_str("~0"),
+            '/' => escaped.push_str("~1"),
+            c if c.is_control() => escaped.extend(c.escape_debug()),
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
-fn lint_plaintext_urls(doc: &Value, out: &mut Vec<StrictWarning>) {
-    check_url(doc.get("target"), "/target", RULE_PLAINTEXT_URL, out);
+/// `true` when `host` (as printed) came wholly or partly from a resolved `${ENV}` value:
+/// some resolved value contains the host, or the host contains a resolved value (of at least
+/// 3 bytes, like [`redact_resolved_values`]). Case-insensitive.
+fn host_from_resolved_env(host: &str, resolved_env: &[String]) -> bool {
+    let host = host.to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    resolved_env.iter().any(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        !value.is_empty()
+            && (value.contains(bare) || (value.len() >= 3 && host.contains(value.as_str())))
+    })
+}
 
-    for (container, steps) in [
-        ("/setup", doc.get("setup")),
-        ("/teardown", doc.get("teardown")),
-    ] {
-        if let Some(steps) = steps.and_then(Value::as_array) {
-            for (i, step) in steps.iter().enumerate() {
-                lint_step(step, &format!("{container}/{i}"), out);
+struct UrlLint<'a> {
+    resolved_env: &'a [String],
+    out: &'a mut Vec<StrictWarning>,
+}
+
+impl UrlLint<'_> {
+    fn plaintext_urls(&mut self, doc: &Value) {
+        self.check_url(doc.get("target"), "/target", RULE_PLAINTEXT_URL);
+
+        for (container, steps) in [
+            ("/setup", doc.get("setup")),
+            ("/teardown", doc.get("teardown")),
+        ] {
+            if let Some(steps) = steps.and_then(Value::as_array) {
+                for (i, step) in steps.iter().enumerate() {
+                    self.lint_step(step, &format!("{container}/{i}"));
+                }
+            }
+        }
+
+        if let Some(auth) = doc.get("auth") {
+            if let Some(step) = auth.get("step") {
+                self.lint_step(step, "/auth/step");
+            }
+            for block in ["oauth2_client_credentials", "jwt_assertion"] {
+                self.check_url(
+                    auth.get(block).and_then(|b| b.get("token_url")),
+                    &format!("/auth/{block}/token_url"),
+                    RULE_PLAINTEXT_URL,
+                );
+            }
+        }
+
+        if let Some(scenarios) = doc.get("scenarios").and_then(Value::as_array) {
+            for (si, scenario) in scenarios.iter().enumerate() {
+                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                    for (i, step) in steps.iter().enumerate() {
+                        self.lint_step(step, &format!("/scenarios/{si}/steps/{i}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(telemetry) = doc.get("telemetry") {
+            for collector in ["otlp", "prometheus_remote_write"] {
+                self.check_url(
+                    telemetry.get(collector).and_then(|c| c.get("endpoint")),
+                    &format!("/telemetry/{collector}/endpoint"),
+                    RULE_PLAINTEXT_URL,
+                );
+            }
+        }
+
+        if let Some(feeders) = doc.get("feeders").and_then(Value::as_object) {
+            for (name, feeder) in feeders {
+                let base = format!("/feeders/{}", escape_segment(name));
+                self.check_url(
+                    feeder.get("path"),
+                    &format!("{base}/path"),
+                    RULE_PLAINTEXT_FEEDER,
+                );
+                self.check_url(
+                    feeder
+                        .get("object_store")
+                        .and_then(|o| o.get("endpoint_url")),
+                    &format!("{base}/object_store/endpoint_url"),
+                    RULE_PLAINTEXT_FEEDER,
+                );
             }
         }
     }
 
-    if let Some(auth) = doc.get("auth") {
-        if let Some(step) = auth.get("step") {
-            lint_step(step, "/auth/step", out);
-        }
-        for block in ["oauth2_client_credentials", "jwt_assertion"] {
-            check_url(
-                auth.get(block).and_then(|b| b.get("token_url")),
-                &format!("/auth/{block}/token_url"),
+    fn lint_step(&mut self, step: &Value, pointer: &str) {
+        for field in ["target", "get", "post", "put", "patch", "delete", "head"] {
+            self.check_url(
+                step.get(field),
+                &format!("{pointer}/{field}"),
                 RULE_PLAINTEXT_URL,
-                out,
             );
         }
-    }
-
-    if let Some(scenarios) = doc.get("scenarios").and_then(Value::as_array) {
-        for (si, scenario) in scenarios.iter().enumerate() {
-            if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
-                for (i, step) in steps.iter().enumerate() {
-                    lint_step(step, &format!("/scenarios/{si}/steps/{i}"), out);
+        for proto in ["ws", "sse"] {
+            self.check_url(
+                step.get(proto).and_then(|p| p.get("path")),
+                &format!("{pointer}/{proto}/path"),
+                RULE_PLAINTEXT_URL,
+            );
+        }
+        if let Some(handlers) = step
+            .get("sse")
+            .and_then(|s| s.get("agentic_loop"))
+            .and_then(|a| a.get("tool_handlers"))
+            .and_then(Value::as_object)
+        {
+            for (name, handler) in handlers {
+                let base = format!(
+                    "{pointer}/sse/agentic_loop/tool_handlers/{}",
+                    escape_segment(name)
+                );
+                for (kind, field) in [("http", "url"), ("grpc", "target"), ("mcp", "url")] {
+                    self.check_url(
+                        handler.get(kind).and_then(|h| h.get(field)),
+                        &format!("{base}/{kind}/{field}"),
+                        RULE_PLAINTEXT_URL,
+                    );
                 }
             }
         }
     }
 
-    if let Some(telemetry) = doc.get("telemetry") {
-        for collector in ["otlp", "prometheus_remote_write"] {
-            check_url(
-                telemetry.get(collector).and_then(|c| c.get("endpoint")),
-                &format!("/telemetry/{collector}/endpoint"),
-                RULE_PLAINTEXT_URL,
-                out,
-            );
-        }
-    }
-
-    if let Some(feeders) = doc.get("feeders").and_then(Value::as_object) {
-        for (name, feeder) in feeders {
-            let base = format!("/feeders/{}", escape_segment(name));
-            check_url(
-                feeder.get("path"),
-                &format!("{base}/path"),
-                RULE_PLAINTEXT_FEEDER,
-                out,
-            );
-            check_url(
-                feeder
-                    .get("object_store")
-                    .and_then(|o| o.get("endpoint_url")),
-                &format!("{base}/object_store/endpoint_url"),
-                RULE_PLAINTEXT_FEEDER,
-                out,
-            );
+    fn check_url(&mut self, value: Option<&Value>, pointer: &str, rule: &'static str) {
+        let Some(raw) = value.and_then(Value::as_str) else {
+            return;
+        };
+        if let Some((scheme, host)) = plaintext_non_loopback_host(raw) {
+            let host = if host_from_resolved_env(&host, self.resolved_env) {
+                "<redacted>".to_string()
+            } else {
+                host
+            };
+            self.out.push(StrictWarning {
+                rule,
+                pointer: pointer.to_string(),
+                message: format!("uses plaintext {scheme}:// to non-loopback host {host}"),
+            });
         }
     }
 }
 
-fn lint_step(step: &Value, pointer: &str, out: &mut Vec<StrictWarning>) {
-    for field in ["target", "get", "post", "put", "patch", "delete", "head"] {
-        check_url(
-            step.get(field),
-            &format!("{pointer}/{field}"),
-            RULE_PLAINTEXT_URL,
-            out,
-        );
-    }
-    for proto in ["ws", "sse"] {
-        check_url(
-            step.get(proto).and_then(|p| p.get("path")),
-            &format!("{pointer}/{proto}/path"),
-            RULE_PLAINTEXT_URL,
-            out,
-        );
-    }
-    if let Some(handlers) = step
-        .get("sse")
-        .and_then(|s| s.get("agentic_loop"))
-        .and_then(|a| a.get("tool_handlers"))
-        .and_then(Value::as_object)
-    {
-        for (name, handler) in handlers {
-            let base = format!(
-                "{pointer}/sse/agentic_loop/tool_handlers/{}",
-                escape_segment(name)
-            );
-            for (kind, field) in [("http", "url"), ("grpc", "target"), ("mcp", "url")] {
-                check_url(
-                    handler.get(kind).and_then(|h| h.get(field)),
-                    &format!("{base}/{kind}/{field}"),
-                    RULE_PLAINTEXT_URL,
-                    out,
-                );
-            }
-        }
-    }
-}
-
-fn check_url(
-    value: Option<&Value>,
-    pointer: &str,
-    rule: &'static str,
-    out: &mut Vec<StrictWarning>,
-) {
-    let Some(raw) = value.and_then(Value::as_str) else {
-        return;
-    };
-    if let Some((scheme, host)) = plaintext_non_loopback_host(raw) {
-        out.push(StrictWarning {
-            rule,
-            pointer: pointer.to_string(),
-            message: format!("uses plaintext {scheme}:// to non-loopback host {host}"),
-        });
-    }
-}
-
-/// Classify `raw`: `Some((scheme, host))` when it is an `http://` / `ws://` URL whose host is
-/// known and not loopback; `None` for TLS schemes, relative paths, non-URL values, loopback
-/// hosts, and hosts that are unresolved `${ENV}` / `{{template}}` placeholders.
+/// Classify `raw`: `Some((scheme, host))` when it is an `http://` / `ws://` / `grpc://` URL
+/// whose host is known and not loopback; `None` for TLS schemes, relative paths, non-URL
+/// values, loopback hosts, and hosts that are unresolved `${ENV}` / `{{template}}`
+/// placeholders. Placeholders only in the userinfo, port or path do not hide the host.
 #[must_use]
 pub fn plaintext_non_loopback_host(raw: &str) -> Option<(&'static str, String)> {
     let trimmed = raw.trim();
     let (scheme_part, rest) = trimmed.split_once("://")?;
-    let scheme = if scheme_part.eq_ignore_ascii_case("http") {
-        "http"
-    } else if scheme_part.eq_ignore_ascii_case("ws") {
-        "ws"
-    } else {
-        return None;
-    };
+    let scheme = ["http", "ws", "grpc"]
+        .into_iter()
+        .find(|s| scheme_part.eq_ignore_ascii_case(s))?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.contains("${") || authority.contains("{{") {
+    // Userinfo ends at the last `@`; only the host decides whether the URL is "unknown".
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host_raw = host_part(host_port);
+    if host_raw.is_empty() || host_raw.contains("${") || host_raw.contains("{{") {
         return None;
     }
-    let parsed = url::Url::parse(&format!("{scheme}://{authority}/")).ok()?;
+    let parsed = url::Url::parse(&format!("http://{host_raw}/")).ok()?;
     let host = parsed.host()?;
     let loopback = match &host {
-        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Domain(name) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            name.eq_ignore_ascii_case("localhost")
+        }
         url::Host::Ipv4(ip) => IpAddr::V4(*ip).is_loopback(),
-        url::Host::Ipv6(ip) => IpAddr::V6(*ip).is_loopback(),
+        url::Host::Ipv6(ip) => {
+            IpAddr::V6(*ip).is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
     };
     if loopback {
         return None;
@@ -272,6 +321,37 @@ pub fn plaintext_non_loopback_host(raw: &str) -> Option<(&'static str, String)> 
         return None;
     }
     Some((scheme, host))
+}
+
+/// The host of a `host[:port]` authority (userinfo already stripped). A bracketed IPv6
+/// literal keeps its brackets; otherwise the host ends at the first `:` outside a `${…}` /
+/// `{{…}}` placeholder.
+fn host_part(host_port: &str) -> &str {
+    if host_port.starts_with('[') {
+        return host_port
+            .find(']')
+            .map_or(host_port, |end| &host_port[..=end]);
+    }
+    let bytes = host_port.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if host_port[i..].starts_with("${") {
+            match host_port[i..].find('}') {
+                Some(end) => i += end + 1,
+                None => return host_port,
+            }
+        } else if host_port[i..].starts_with("{{") {
+            match host_port[i..].find("}}") {
+                Some(end) => i += end + 2,
+                None => return host_port,
+            }
+        } else if bytes[i] == b':' {
+            return &host_port[..i];
+        } else {
+            i += 1;
+        }
+    }
+    host_port
 }
 
 fn lint_deprecated_fields(
@@ -361,6 +441,32 @@ mod tests {
                 "http",
                 "api.example.com",
             ),
+            // D5: a placeholder only in userinfo / port does not hide a literal host.
+            (
+                "http://user:${PASS}@api.example.com/",
+                "http",
+                "api.example.com",
+            ),
+            (
+                "http://api.example.com:${PORT}/x",
+                "http",
+                "api.example.com",
+            ),
+            (
+                "http://${USER}:{{pw}}@api.example.com:{{port}}",
+                "http",
+                "api.example.com",
+            ),
+            // D5: plaintext gRPC is covered and reported as grpc://.
+            ("grpc://grpc.example.com:50051", "grpc", "grpc.example.com"),
+            ("GRPC://10.1.2.3:50051/pkg.Svc", "grpc", "10.1.2.3"),
+            // Mapped / trailing-dot look-alikes that are NOT loopback.
+            ("http://[::ffff:10.0.0.1]/", "http", "[::ffff:10.0.0.1]"),
+            (
+                "http://localhost.evil.example.",
+                "http",
+                "localhost.evil.example.",
+            ),
         ] {
             assert_eq!(
                 plaintext_non_loopback_host(raw),
@@ -395,8 +501,19 @@ mod tests {
             "http://${API_HOST}:8080",
             "http://{{host}}/v1",
             "http://user:${PASS}@${HOST}/",
+            "http://${HOST}:${PORT}/",
+            "http://api.{{tenant}}.example.com/",
+            "grpc://${GRPC_HOST}:50051",
             "http:///no-host",
             "not a url",
+            // D5 loopback additions: trailing-dot localhost, IPv4-mapped 127.0.0.0/8, grpc.
+            "http://localhost.:8080/x",
+            "ws://LOCALHOST./socket",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[::ffff:7f12:3456]/",
+            "grpc://127.0.0.1:50051",
+            "grpc://[::1]:50051",
+            "grpc://localhost:50051",
         ] {
             assert_eq!(plaintext_non_loopback_host(raw), None, "{raw}");
         }
@@ -466,6 +583,50 @@ mod tests {
             "warning[strict/plaintext-url]: /target uses plaintext http:// to non-loopback host api.example.com"
         );
         assert!(warnings[2].message.contains("plaintext ws://"));
+    }
+
+    #[test]
+    fn plaintext_url_rule_covers_grpc_tool_handlers_and_targets() {
+        let doc = json!({
+            "target": "grpc://grpc.example.com:50051",
+            "scenarios": [{"name": "s", "steps": [
+                {"sse": {"path": "/events", "agentic_loop": {"tool_handlers": {
+                    "rpc": {"grpc": {"target": "grpc://tools.example.com:50051", "method": "a.B/C"}},
+                    "tls": {"grpc": {"target": "grpcs://tools.example.com:50051", "method": "a.B/C"}}
+                }}}}
+            ]}]
+        });
+        let warnings = lint(&doc);
+        assert_eq!(
+            pointers(&warnings),
+            vec![
+                "/target",
+                "/scenarios/0/steps/0/sse/agentic_loop/tool_handlers/rpc/grpc/target",
+            ]
+        );
+        assert_eq!(
+            warnings[0].to_string(),
+            "warning[strict/plaintext-url]: /target uses plaintext grpc:// to non-loopback host grpc.example.com"
+        );
+    }
+
+    #[test]
+    fn pointer_segments_escape_control_characters() {
+        let doc = json!({
+            "feeders": {
+                "a\nb": {"path": "http://x.example.com/a.csv"},
+                "\u{1b}[31mred~/": {"path": "http://y.example.com/b.csv"}
+            }
+        });
+        let warnings = lint(&doc);
+        assert_eq!(
+            pointers(&warnings),
+            vec!["/feeders/\\u{1b}[31mred~0~1/path", "/feeders/a\\nb/path",]
+        );
+        for w in &warnings {
+            let printed = w.to_string();
+            assert!(!printed.chars().any(char::is_control), "{printed:?}");
+        }
     }
 
     #[test]
@@ -601,5 +762,96 @@ mod tests {
             pointers(&lint_strict(&validated)),
             vec!["/scenarios/0/steps/1/get"]
         );
+    }
+
+    fn lint_with_env(yaml: &str, vars: &[(&str, &str)]) -> Vec<StrictWarning> {
+        let env: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let validated = validate_str_with_env(
+            yaml,
+            &env,
+            EnvOptions {
+                allow_unresolved_env: true,
+            },
+        )
+        .expect("valid spec");
+        lint_strict(&validated)
+    }
+
+    fn spec_with_steps(target: &str, gets: &[&str]) -> String {
+        use std::fmt::Write as _;
+        let mut yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"{target}\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n"
+        );
+        for get in gets {
+            writeln!(yaml, "      - get: \"{get}\"").expect("write to String");
+        }
+        yaml
+    }
+
+    #[test]
+    fn lint_strict_redacts_hosts_from_whole_partial_and_mixed_case_env_values() {
+        let yaml = spec_with_steps(
+            "${LB_WHOLE_URL}",
+            &[
+                "http://${LB_SUBDOMAIN}.corp.example.com/x",
+                "http://${LB_MIXED_HOST}/y",
+                "http://visible.example.com/${LB_PATH}",
+                "http://user:${LB_PASS}@literal.example.com:${LB_PORT}/z",
+            ],
+        );
+        let warnings = lint_with_env(
+            &yaml,
+            &[
+                ("LB_WHOLE_URL", "http://Whole-Url.Example.com:8080/api"),
+                ("LB_SUBDOMAIN", "secret-tenant"),
+                ("LB_MIXED_HOST", "Mixed-Case.Example.COM"),
+                ("LB_PATH", "some/path"),
+                ("LB_PASS", "dummy-not-a-password"),
+                ("LB_PORT", "8443"),
+            ],
+        );
+        assert_eq!(
+            pointers(&warnings),
+            vec![
+                "/target",
+                "/scenarios/0/steps/0/get",
+                "/scenarios/0/steps/1/get",
+                "/scenarios/0/steps/2/get",
+                "/scenarios/0/steps/3/get",
+            ]
+        );
+        for w in &warnings[..3] {
+            assert!(w.message.ends_with("host <redacted>"), "{w}");
+        }
+        for w in &warnings {
+            let lower = w.to_string().to_ascii_lowercase();
+            for leaked in ["whole-url", "secret-tenant", "mixed-case", "dummy-not"] {
+                assert!(!lower.contains(leaked), "{w}");
+            }
+        }
+        assert!(warnings[3].message.ends_with("host visible.example.com"));
+        assert!(warnings[4].message.ends_with("host literal.example.com"));
+    }
+
+    #[test]
+    fn unresolved_userinfo_or_port_placeholder_still_warns_on_literal_host() {
+        let yaml = spec_with_steps(
+            "https://api.example.com",
+            &[
+                "http://user:${LB_UNSET_PASS}@plain.example.com/",
+                "http://plain2.example.com:${LB_UNSET_PORT}/",
+                "http://${LB_UNSET_HOST}:${LB_UNSET_PORT}/",
+            ],
+        );
+        let warnings = lint_with_env(&yaml, &[]);
+        assert_eq!(
+            pointers(&warnings),
+            vec!["/scenarios/0/steps/0/get", "/scenarios/0/steps/1/get"]
+        );
+        assert!(warnings[0].message.ends_with("host plain.example.com"));
+        assert!(warnings[1].message.ends_with("host plain2.example.com"));
     }
 }

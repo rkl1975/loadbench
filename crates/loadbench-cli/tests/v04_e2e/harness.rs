@@ -132,6 +132,32 @@ pub fn loadbench_bin() -> &'static str {
     env!("CARGO_BIN_EXE_loadbench")
 }
 
+/// Variables an isolated `loadbench` subprocess keeps from the test's environment. Everything
+/// else (cloud / LLM provider / `LOADBENCH_*` credentials, proxies, ...) is stripped so the host
+/// shell's secrets and config never leak into the run.
+pub const ISOLATED_ENV_KEEP: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SYSTEMROOT",
+    "RUST_BACKTRACE",
+    "LLVM_PROFILE_FILE",
+];
+
+/// A `loadbench` [`Command`] with a cleared environment plus [`ISOLATED_ENV_KEEP`].
+pub fn isolated_loadbench_command() -> Command {
+    let mut cmd = Command::new(loadbench_bin());
+    cmd.env_clear();
+    for key in ISOLATED_ENV_KEEP {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
 pub fn run_cli(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> CliOutput {
     let mut cmd = Command::new(loadbench_bin());
     cmd.args(args);

@@ -1,0 +1,1 @@
+{"resourceSpans": [{"scopeSpans": [{"spans": [{"name": "GET /x", "kind": 2, "startTimeUnixNano": "1768467600000000000", "attributes": [{"key": "http.request.method", "value": {"stringValue": "GET"}}, {"key": "url.full", "value": {"stringValue": "https://staging.example.com/x"}}]}]}]}]}

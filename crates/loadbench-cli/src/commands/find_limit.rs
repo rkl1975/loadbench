@@ -8,19 +8,22 @@
 //! `capacity` populated.
 //!
 //! Exit codes: `0` capacity found (any stop reason except `failed_at_start`/`aborted`),
-//! `1` the start rate already fails, `2` aborted (`SIGINT` / `abort_on`), `3` config/usage,
-//! `4` runtime error.
+//! `1` the start rate already fails, `2` aborted by a circuit breaker (`abort_on` / cost cap),
+//! `3` config/usage, `4` runtime error, `130` interrupted by `SIGINT` (during a probe or a
+//! cooldown; detected via `ShutdownSignal::sigint_triggered()`, never summary flags).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::exit_codes::{self, SigintForwarder, SigintLatch};
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec, parse_duration};
 use loadbench_core::engine::find_limit::{
     FindLimitConfig, FindLimitError, FindLimitOutcome, FindLimitStopReason, GeneratorHealthGate,
-    RunnerFuture, RunnerProbeExecutor, run_find_limit,
+    ProbeExecutor, ProbeObservation, ProbeRequest, RunnerFuture, RunnerProbeExecutor,
+    run_find_limit,
 };
 use loadbench_core::engine::{RunnerError, RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
@@ -34,7 +37,8 @@ use loadbench_report::capacity::build_capacity_report;
 
 use crate::commands::run::{
     build_run_report_with_details, build_ssrf_policy, exit_code_for_runner_error, load_tls_ca_pem,
-    print_config_error, print_unsupported_feature_error, validate_metrics_server_bind,
+    post_run_error_exit_code, print_config_error, print_unsupported_feature_error,
+    validate_metrics_server_bind,
 };
 
 /// Arguments for `loadbench find-limit`.
@@ -188,12 +192,66 @@ fn search_config(args: &FindLimitArgs) -> Result<FindLimitConfig, String> {
     })
 }
 
-fn exit_code_for_outcome(outcome: &FindLimitOutcome) -> ExitCode {
-    match outcome.stop_reason {
-        FindLimitStopReason::FailedAtStart => ExitCode::from(1),
-        FindLimitStopReason::Aborted => ExitCode::from(2),
-        _ if outcome.max_sustainable_rps.is_none() => ExitCode::from(1),
-        _ => ExitCode::SUCCESS,
+/// Map a finished search to an exit code. `sigint` (from a [`SigintLatch`]) wins: core reports
+/// both `SIGINT` and circuit-breaker trips as [`FindLimitStopReason::Aborted`].
+fn exit_code_for_outcome(outcome: &FindLimitOutcome, sigint: bool) -> ExitCode {
+    exit_codes::exit(if sigint {
+        exit_codes::SIGINT
+    } else {
+        match outcome.stop_reason {
+            FindLimitStopReason::FailedAtStart => exit_codes::FAILED,
+            FindLimitStopReason::Aborted => exit_codes::ABORTED,
+            _ if outcome.max_sustainable_rps.is_none() => exit_codes::FAILED,
+            _ => exit_codes::SUCCESS,
+        }
+    })
+}
+
+/// Why a probe of a [`LatchedProbeExecutor`] did not run to an observation.
+#[derive(Debug)]
+enum LatchedProbeError<E> {
+    /// A `SIGINT` was received before the probe started; it never ran.
+    Interrupted,
+    /// The wrapped executor failed.
+    Probe(E),
+}
+
+/// [`ProbeExecutor`] wrapper that makes the process-wide [`SigintLatch`] authoritative for the
+/// whole search, with no window where a `SIGINT` is missed: one received before a probe starts
+/// skips it, one during a cooldown ends the cooldown (search stops as `aborted`), and one
+/// during a probe reaches that probe's runner through the forwarder installed by the runner
+/// factory (the probes run without listeners of their own, so nothing is counted twice).
+struct LatchedProbeExecutor<'a, X> {
+    inner: X,
+    latch: &'a SigintLatch,
+}
+
+impl<X> ProbeExecutor for LatchedProbeExecutor<'_, X>
+where
+    X: ProbeExecutor + Send,
+    X::Error: Send,
+{
+    type Error = LatchedProbeError<X::Error>;
+
+    async fn run_probe(&mut self, request: &ProbeRequest) -> Result<ProbeObservation, Self::Error> {
+        if self.latch.triggered() {
+            return Err(LatchedProbeError::Interrupted);
+        }
+        self.inner
+            .run_probe(request)
+            .await
+            .map_err(LatchedProbeError::Probe)
+    }
+
+    async fn cooldown(&mut self, pause: Duration) -> bool {
+        tokio::select! {
+            completed = self.inner.cooldown(pause) => completed && !self.latch.triggered(),
+            () = self.latch.wait() => false,
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.inner.elapsed()
     }
 }
 
@@ -344,11 +402,20 @@ async fn find_limit_async(
         };
     }
 
+    // Probes and cooldowns react to SIGINT only through this latch: it records it, so the exit
+    // code can tell an operator interrupt (130) from a breaker abort (2), and forwards it to
+    // the probe that is running (see `LatchedProbeExecutor`).
+    let sigint_latch = SigintLatch::spawn();
+    // Forwarder for the current probe's runner; replacing it stops forwarding to the previous.
+    let probe_forwarder: Arc<std::sync::Mutex<Option<SigintForwarder>>> = Arc::default();
+
     let factory = {
         let effective = effective.clone();
         let ssrf_policy = ssrf_policy.clone();
         let redactor = redactor.clone();
         let dns = Arc::clone(&dns);
+        let sigint_source = sigint_latch.source();
+        let probe_forwarder = Arc::clone(&probe_forwarder);
         move |probe_spec: Spec| -> RunnerFuture {
             let effective = effective.clone();
             let ssrf_policy = ssrf_policy.clone();
@@ -356,8 +423,10 @@ async fn find_limit_async(
             let transport_config = transport_config.clone();
             let dns = Arc::clone(&dns);
             let runner_options = runner_options.clone();
+            let sigint_source = Arc::clone(&sigint_source);
+            let probe_forwarder = Arc::clone(&probe_forwarder);
             Box::pin(async move {
-                ScenarioRunner::new_with_options(
+                let runner = ScenarioRunner::new_with_options(
                     probe_spec,
                     effective,
                     Some(ssrf_policy),
@@ -367,7 +436,15 @@ async fn find_limit_async(
                     DEFAULT_ERROR_RING_CAPACITY,
                     runner_options,
                 )
-                .await
+                .await?;
+                let forwarder = exit_codes::forward_sigints(
+                    sigint_source,
+                    Arc::clone(runner.shutdown_signal()),
+                );
+                *probe_forwarder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(forwarder);
+                Ok(runner)
             })
         }
     };
@@ -389,23 +466,54 @@ async fn find_limit_async(
         config.time_budget().as_secs_f64(),
     );
 
-    let mut executor = RunnerProbeExecutor::new(spec.clone(), factory, true);
-    let outcome = match run_find_limit(&config, &mut executor).await {
+    let mut executor = LatchedProbeExecutor {
+        inner: RunnerProbeExecutor::new(spec.clone(), factory, false),
+        latch: &sigint_latch,
+    };
+    let result = run_find_limit(&config, &mut executor).await;
+    drop(
+        probe_forwarder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+    let outcome = match result {
         Ok(o) => o,
         Err(FindLimitError::Config(msg)) => {
             eprintln!("error: {msg}");
             return ExitCode::from(3);
         }
-        Err(FindLimitError::Probe { error, probes }) => {
+        Err(FindLimitError::Probe {
+            error: LatchedProbeError::Interrupted,
+            probes,
+        }) => {
+            eprintln!(
+                "find-limit: received SIGINT before probe {} started; stopping",
+                probes.len()
+            );
+            return exit_codes::exit(exit_codes::SIGINT);
+        }
+        Err(FindLimitError::Probe {
+            error: LatchedProbeError::Probe(error),
+            probes,
+        }) => {
             eprintln!(
                 "error: probe {} failed: {}",
                 probes.len(),
                 redactor.scrub_str(&error.to_string())
             );
+            if sigint_latch.triggered() {
+                return exit_codes::exit(exit_codes::SIGINT);
+            }
             return exit_code_for_runner_error(&error);
         }
     };
-    let details = executor.into_details();
+    let sigint = sigint_latch.triggered();
+    let details = executor.inner.into_details();
+    exit_codes::print_sigint_supersedes_abort_note(
+        sigint,
+        details.iter().any(|d| d.summary.aborted_by_circuit_breaker),
+    );
 
     for p in &outcome.probes {
         let o = &p.observation;
@@ -467,12 +575,15 @@ async fn find_limit_async(
                 Ok(j) => j,
                 Err(err) => {
                     eprintln!("error: failed to serialize run report: {err}");
-                    return ExitCode::from(4);
+                    return exit_codes::exit(post_run_error_exit_code(
+                        sigint,
+                        exit_codes::INTERNAL,
+                    ));
                 }
             };
             if let Err(err) = std::fs::write(out_path, json) {
                 eprintln!("error: failed to write '{}': {err}", out_path.display());
-                return ExitCode::from(4);
+                return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
             }
         }
         if let Some(runs_dir) = &args.runs_dir {
@@ -492,13 +603,16 @@ async fn find_limit_async(
                         "error: failed to persist run to '{}': {err}",
                         runs_dir.display()
                     );
-                    return ExitCode::from(4);
+                    return exit_codes::exit(post_run_error_exit_code(
+                        sigint,
+                        exit_codes::INTERNAL,
+                    ));
                 }
             }
         }
     }
 
-    exit_code_for_outcome(&outcome)
+    exit_code_for_outcome(&outcome, sigint)
 }
 
 #[cfg(test)]
@@ -510,6 +624,97 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: FindLimitArgs,
+    }
+
+    /// Inner executor that counts probes and sleeps through cooldowns.
+    struct CountingExecutor {
+        probes: usize,
+    }
+
+    impl ProbeExecutor for CountingExecutor {
+        type Error = std::convert::Infallible;
+
+        async fn run_probe(
+            &mut self,
+            _request: &ProbeRequest,
+        ) -> Result<ProbeObservation, Self::Error> {
+            self.probes += 1;
+            Ok(ProbeObservation::default())
+        }
+
+        async fn cooldown(&mut self, pause: Duration) -> bool {
+            tokio::time::sleep(pause).await;
+            true
+        }
+
+        fn elapsed(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    fn probe_request() -> ProbeRequest {
+        ProbeRequest {
+            index: 0,
+            target_rps: 5,
+            warmup: Duration::ZERO,
+            step_duration: Duration::from_secs(1),
+            deadline: Duration::from_secs(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn latched_executor_skips_probe_after_sigint_between_probes() {
+        let latch = SigintLatch::spawn();
+        let mut exec = LatchedProbeExecutor {
+            inner: CountingExecutor { probes: 0 },
+            latch: &latch,
+        };
+        assert!(exec.run_probe(&probe_request()).await.is_ok());
+        assert_eq!(exec.inner.probes, 1);
+        // SIGINT lands between probes (no probe running, no cooldown in progress).
+        latch.signal().handle_sigint();
+        assert!(matches!(
+            exec.run_probe(&probe_request()).await,
+            Err(LatchedProbeError::Interrupted)
+        ));
+        assert_eq!(exec.inner.probes, 1, "the next probe must not start");
+        // A cooldown after the SIGINT ends at once and reports the interrupt.
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            exec.cooldown(Duration::from_secs(3600)),
+        )
+        .await
+        .expect("cooldown ends promptly after SIGINT");
+        assert!(!ended);
+    }
+
+    #[tokio::test]
+    async fn latched_executor_cooldown_wakes_on_sigint_during_the_pause() {
+        let latch = SigintLatch::spawn();
+        let signal = Arc::clone(latch.signal());
+        let mut exec = LatchedProbeExecutor {
+            inner: CountingExecutor { probes: 0 },
+            latch: &latch,
+        };
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            signal.handle_sigint();
+        });
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            exec.cooldown(Duration::from_secs(3600)),
+        )
+        .await
+        .expect("cooldown ends promptly after SIGINT");
+        assert!(!ended);
+        // Without a SIGINT a short cooldown completes normally.
+        let latch = SigintLatch::spawn();
+        let mut exec = LatchedProbeExecutor {
+            inner: CountingExecutor { probes: 0 },
+            latch: &latch,
+        };
+        assert!(exec.cooldown(Duration::from_millis(1)).await);
+        trigger.await.expect("trigger task");
     }
 
     fn parse(extra: &[&str]) -> FindLimitArgs {
@@ -609,17 +814,47 @@ mod tests {
             S::SearchCeiling,
         ] {
             assert_eq!(
-                exit_code_for_outcome(&outcome(reason, Some(5))),
+                exit_code_for_outcome(&outcome(reason, Some(5)), false),
                 ExitCode::SUCCESS
+            );
+            // SIGINT always wins.
+            assert_eq!(
+                exit_code_for_outcome(&outcome(reason, Some(5)), true),
+                ExitCode::from(130)
             );
         }
         assert_eq!(
-            exit_code_for_outcome(&outcome(S::FailedAtStart, None)),
+            exit_code_for_outcome(&outcome(S::FailedAtStart, None), false),
             ExitCode::from(1)
         );
         assert_eq!(
-            exit_code_for_outcome(&outcome(S::Aborted, Some(5))),
+            exit_code_for_outcome(&outcome(S::MaxProbes, None), false),
+            ExitCode::from(1)
+        );
+        // Aborted without SIGINT = circuit breaker / cost cap -> 2; with SIGINT -> 130.
+        assert_eq!(
+            exit_code_for_outcome(&outcome(S::Aborted, Some(5)), false),
             ExitCode::from(2)
+        );
+        assert_eq!(
+            exit_code_for_outcome(&outcome(S::Aborted, Some(5)), true),
+            ExitCode::from(130)
+        );
+        assert_eq!(
+            exit_code_for_outcome(&outcome(S::FailedAtStart, None), true),
+            ExitCode::from(130)
+        );
+    }
+
+    #[test]
+    fn post_interrupt_report_or_history_error_keeps_sigint_130() {
+        assert_eq!(
+            post_run_error_exit_code(true, exit_codes::INTERNAL),
+            exit_codes::SIGINT
+        );
+        assert_eq!(
+            post_run_error_exit_code(false, exit_codes::INTERNAL),
+            exit_codes::INTERNAL
         );
     }
 }

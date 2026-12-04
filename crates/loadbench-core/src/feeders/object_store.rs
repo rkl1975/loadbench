@@ -708,7 +708,13 @@ impl SidecarIndex {
                     path: path.to_path_buf(),
                     detail: "row count overflow".to_string(),
                 })?;
-        if bytes.len() != header_end + expected_offsets_bytes {
+        let Some(expected_total) = header_end.checked_add(expected_offsets_bytes) else {
+            return Err(FeederError::InvalidIndex {
+                path: path.to_path_buf(),
+                detail: "index size overflow".to_string(),
+            });
+        };
+        if bytes.len() != expected_total {
             return Err(FeederError::InvalidIndex {
                 path: path.to_path_buf(),
                 detail: format!(
@@ -2194,6 +2200,25 @@ mod tests {
         assert!(
             matches!(err_corrupt, FeederError::InvalidIndex { .. }),
             "expected InvalidIndex, got {err_corrupt:?}"
+        );
+    }
+
+    #[test]
+    fn sidecar_decode_rejects_index_size_overflow_without_panicking() {
+        let mut bytes = Vec::with_capacity(31);
+        bytes.extend_from_slice(SIDE_CAR_MAGIC);
+        bytes.push(0); // FeederFormat::Csv
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // file_len
+        bytes.extend_from_slice(&0x1fff_ffff_ffff_fffd_u64.to_le_bytes()); // row_count
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // header_len
+        bytes.extend_from_slice(b"[]");
+        assert_eq!(bytes.len(), 31);
+
+        let err = SidecarIndex::decode(&bytes, Path::new("crafted.idx"))
+            .expect_err("overflowing sidecar total byte size must return Err(InvalidIndex)");
+        assert!(
+            matches!(err, FeederError::InvalidIndex { .. }),
+            "expected InvalidIndex, got {err:?}"
         );
     }
 }

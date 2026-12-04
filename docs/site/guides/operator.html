@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Clusters and the Kubernetes operator: loadbench guides</title>
+<meta name="description" content="Run loadbench as an mTLS coordinator with workers, control live runs, and declare runs as LoadTest and LoadTestCluster resources with loadbench-operator.">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="../index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="../index.html">Home</a></li>
+<li><a href="../install.html">Install</a></li>
+<li><a href="../verify.html">Verify</a></li>
+<li><a href="../schemas/index.html">Schemas</a></li>
+<li><a href="index.html" aria-current="true">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<nav class="sub-nav" aria-label="Guides">
+<ul>
+<li><a href="protocols.html">Protocols</a></li>
+<li><a href="operator.html" aria-current="page">Clusters and operator</a></li>
+<li><a href="auth.html">Authentication</a></li>
+</ul>
+</nav>
+<h1>Clusters and the Kubernetes operator</h1>
+<p class="lead">The same <code>loadbench</code> binary can act as a coordinator or a worker (the <code>cluster</code> feature). The separate <code>loadbench-operator</code> runs those processes for you on Kubernetes.</p>
+
+<h2 id="cluster">Coordinator and workers</h2>
+<p>All cluster traffic is gRPC over mandatory mutual TLS. Start by generating a CA and certificates; <code>--operators</code> adds client certificates for people and tools that will control runs:</p>
+<pre><code>loadbench certs --out-dir ./certs \
+  --coordinator-san coordinator.example.internal,127.0.0.1,localhost \
+  --workers worker-1,worker-2 \
+  --operators alice</code></pre>
+<p>Then start the coordinator with a spec and join workers to it:</p>
+<pre><code>loadbench coordinator --listen 0.0.0.0:50051 \
+  --ca ./certs/ca.crt --cert ./certs/coordinator.crt --key ./certs/coordinator.key \
+  --token "$JOIN_TOKEN" --min-workers 2 \
+  --policy ./operator-policy.yaml --spec ./loadbench.yaml
+
+loadbench worker --connect https://coordinator.example.internal:50051 \
+  --ca ./certs/ca.crt --cert ./certs/worker-1.crt --key ./certs/worker-1.key \
+  --ca-pin "$CA_PIN_SHA256" --token "$JOIN_TOKEN" --worker-id worker-1</code></pre>
+<p>What the coordinator guarantees:</p>
+<ul>
+<li><strong>Fair sharding.</strong> Rate, VUs, in-flight limits and connections are split evenly across workers. Setup, teardown and token refresh run once, on the coordinator.</li>
+<li><strong>Feature parity.</strong> A worker built without a feature the spec needs is refused before the run starts (exit <code>3</code>).</li>
+<li><strong>Synchronised start.</strong> RTT probes let every worker start on the same wall-clock boundary.</li>
+<li><strong>Lossless metrics.</strong> Workers stream HDR histogram deltas that the coordinator de-duplicates and merges, so cluster percentiles are exact.</li>
+<li><strong>Safe failure.</strong> Workers stop if coordinator heartbeats lapse. <code>--on-worker-drop</code> chooses <code>abort</code> (the default, exit <code>2</code>), <code>continue</code> or <code>rebalance</code>.</li>
+<li><strong>Shared data.</strong> Local feeder files up to 50 MB are streamed to workers in SHA-256-verified chunks; indexed feeders are sharded so each worker reads only its own rows.</li>
+</ul>
+
+<h2 id="control">Controlling a live run</h2>
+<p>The coordinator exposes <code>ObserveCluster</code>, <code>Pause</code>, <code>Resume</code>, <code>ScaleRate</code> and <code>Stop</code>. These require an operator certificate (<code>OU=loadbench-operator</code>) or, when OIDC is configured, a bearer token with a sufficient role; worker certificates can never call them. Rate changes are clamped to the operator policy's <code>max_rps</code>, and pausing does not cause a burst on resume.</p>
+<pre><code># Web dashboard attached to a running coordinator (operator certificate required)
+loadbench ui --attach https://coordinator.example.internal:50051 \
+  --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key --ca-pin "$CA_PIN_SHA256"</code></pre>
+<p>The coordinator can also serve the dashboard itself with <code>--ui-bind</code>, and <code>--tui</code> gives an interactive terminal view.</p>
+
+<h2 id="operator">The Kubernetes operator</h2>
+<p><code>loadbench-operator</code> is a pure-Rust controller that reconciles two custom resources in the <code>loadbench.dev/v1alpha1</code> API group:</p>
+<div class="table-scroll" role="region" aria-label="Custom resources" tabindex="0">
+<table>
+<caption>Custom resources</caption>
+<thead>
+<tr><th scope="col">Kind</th><th scope="col">Short name</th><th scope="col">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td><code>LoadTest</code></td><td><code>lt</code></td><td>One run. The spec comes from a ConfigMap (<code>specConfigMapRef</code>); <code>workers</code> sets the worker count (1 to 1000). Live phase, RPS, p95/p99 latency and error rate are written to <code>.status</code>.</td></tr>
+<tr><td><code>LoadTestCluster</code></td><td><code>ltc</code></td><td>A warm pool of <code>poolSize</code> long-lived workers that <code>LoadTest</code>s use through <code>clusterRef</code>, avoiding pod start-up per run. One run holds the pool at a time.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="install-operator">Install and run</h3>
+<pre><code># CRDs are cluster-scoped: apply them as a cluster admin
+kubectl apply -f deploy/operator/crds.json
+kubectl apply -f deploy/operator/policy-configmap.yaml   # set allow_hosts and max_rps first
+kubectl apply -f deploy/operator/rbac.yaml
+kubectl apply -f deploy/operator/deployment.yaml
+
+kubectl create configmap checkout-spec --from-file=loadbench.yaml=examples/http-basic.yaml
+kubectl apply -f examples/operator-loadtest.yaml
+kubectl get loadtests -w</code></pre>
+<p>A minimal <code>LoadTest</code>:</p>
+<pre><code>apiVersion: loadbench.dev/v1alpha1
+kind: LoadTest
+metadata:
+  name: checkout-smoke
+spec:
+  specConfigMapRef:
+    name: checkout-spec
+  workers: 3
+  ttlSecondsAfterFinished: 600</code></pre>
+<p>For each run the operator validates the spec against its policy, creates a per-run mTLS Secret, a coordinator Service and Job, and a worker Job, then streams <code>ObserveCluster</code> into the resource status.</p>
+
+<h3 id="operator-security">Security posture</h3>
+<ul>
+<li><strong>Policy ceiling.</strong> An immutable policy ConfigMap bounds every run; a <code>LoadTest</code>'s <code>policyConfigMapRef</code> can only narrow it.</li>
+<li><strong>Least privilege.</strong> A namespaced <code>Role</code> with no wildcards and no access to CRDs.</li>
+<li><strong>Restricted pods.</strong> Non-root UID <code>65532</code>, read-only root filesystem, all capabilities dropped, <code>RuntimeDefault</code> seccomp, and no ServiceAccount token in coordinator or worker pods.</li>
+<li><strong>Network.</strong> A default-deny <code>NetworkPolicy</code> that excludes the cloud metadata address from egress.</li>
+<li><strong>High availability.</strong> Two replicas with <code>Lease</code>-based leader election.</li>
+</ul>
+
+<h2 id="more">Further reading</h2>
+<ul>
+<li><a href="https://github.com/rkl1975/loadbench/blob/main/docs/distributed-cluster.md">Distributed cluster reference</a></li>
+<li><a href="https://github.com/rkl1975/loadbench/tree/main/deploy">Docker Compose, Kubernetes and operator manifests</a></li>
+<li><a href="https://github.com/rkl1975/loadbench/blob/main/examples/operator-loadtestcluster.yaml">Warm pool example</a></li>
+</ul>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

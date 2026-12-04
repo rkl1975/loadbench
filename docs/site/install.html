@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Install loadbench</title>
+<meta name="description" content="Install loadbench with the checksum- and Sigstore-verifying install.sh, Homebrew, Docker, or from source.">
+<link rel="stylesheet" href="assets/site.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="index.html">Home</a></li>
+<li><a href="install.html" aria-current="page">Install</a></li>
+<li><a href="verify.html">Verify</a></li>
+<li><a href="schemas/index.html">Schemas</a></li>
+<li><a href="guides/index.html">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<h1>Install loadbench</h1>
+<p class="lead">Release archives are static binaries for Linux (<code>musl</code>) and macOS on <code>x86_64</code> and <code>aarch64</code>. They are built with every Cargo feature enabled.</p>
+
+<h2 id="script">Shell installer (<code>install.sh</code>)</h2>
+<p>The installer is served from this site at <a href="install.sh"><code>/install.sh</code></a> as plain text, and is attached to each GitHub Release. The copy here is checked in CI to be byte-identical to <code>install.sh</code> in the repository.</p>
+<pre><code>curl -fsSL https://loadbench.dev/install.sh | bash</code></pre>
+<p>Piping to a shell runs whatever the server returns. If you prefer to read the script first:</p>
+<pre><code>curl -fsSLO https://loadbench.dev/install.sh
+less install.sh
+bash install.sh --require-cosign</code></pre>
+<p>Pass options after <code>bash -s --</code> when piping:</p>
+<pre><code>curl -fsSL https://loadbench.dev/install.sh | \
+  bash -s -- --version v1.0.0 --install-dir "$HOME/.local/bin" --require-cosign</code></pre>
+
+<h3 id="options">Options</h3>
+<div class="table-scroll" role="region" aria-label="install.sh options" tabindex="0">
+<table>
+<caption>install.sh options</caption>
+<thead>
+<tr><th scope="col">Option</th><th scope="col">Effect</th></tr>
+</thead>
+<tbody>
+<tr><td><code>-v</code>, <code>--version &lt;TAG&gt;</code></td><td>Release tag to install, for example <code>v1.0.0</code>. Default: the latest release. Also read from <code>LOADBENCH_VERSION</code>.</td></tr>
+<tr><td><code>-d</code>, <code>--install-dir &lt;DIR&gt;</code></td><td>Destination directory. Default: <code>/usr/local/bin</code> when running as root and it is writable, otherwise <code>~/.local/bin</code>. Also read from <code>LOADBENCH_INSTALL_DIR</code>.</td></tr>
+<tr><td><code>--require-cosign</code></td><td>Fail closed unless the release's <code>SHA256SUMS.txt</code> verifies against its Sigstore bundle (<code>SHA256SUMS.txt.bundle</code>) with <code>cosign</code>. Without this flag, a missing bundle or a missing <code>cosign</code> only prints a warning.</td></tr>
+<tr><td><code>--allow-custom-repo</code></td><td>Allow <code>LOADBENCH_REPO</code> to point the installer at a mirror of the official <code>rkl1975/loadbench</code> releases. The Cosign signer identity stays pinned to the official release workflow, so releases signed by a fork fail verification. The repository is pinned to <code>rkl1975/loadbench</code>; setting <code>LOADBENCH_REPO</code> without this flag is an error.</td></tr>
+<tr><td><code>-h</code>, <code>--help</code></td><td>Print usage.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="what-it-checks">What the installer verifies</h3>
+<ol>
+<li>It downloads the archive for your platform and the release's <code>SHA256SUMS.txt</code>, and refuses to install if the archive's SHA-256 does not match.</li>
+<li>When <code>cosign</code> v3.0.0 or later is installed and the release has <code>SHA256SUMS.txt.bundle</code>, it verifies that bundle, pinned to the release workflow identity shown on the <a href="verify.html#cosign-blob">verify page</a>. A bundle that fails verification always stops the install. An installed cosign older than v3.0.0 is treated as not installed: the installer warns and skips the signature check, so upgrade it to get that check.</li>
+<li>With <code>--require-cosign</code>, a missing bundle or a missing (or older than v3.0.0) <code>cosign</code> also stops the install, so it never silently falls back to checksums only.</li>
+<li>Every download is HTTPS-only, ignores <code>~/.curlrc</code> and is time-bounded (20 s to connect, 600 s in total); a timeout stops the install.</li>
+</ol>
+<div class="note">
+<p>Release signing and build attestations are switched on once the repository is public; see <a href="verify.html#availability">availability</a>. Until then releases carry checksums and SBOMs only, and <code>--require-cosign</code> will refuse to install them.</p>
+</div>
+
+<h2 id="homebrew">Homebrew</h2>
+<pre><code>brew tap rkl1975/tap https://github.com/rkl1975/homebrew-tap.git
+brew install loadbench</code></pre>
+<p>The formula is generated by the release workflow from the same archives and checksums the installer uses.</p>
+
+<h2 id="docker">Docker</h2>
+<p>Multi-arch distroless images run as a non-root user (UID <code>65532</code>) with <code>/data</code> as the working directory:</p>
+<pre><code>docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:v1.0.0 validate loadbench.yaml</code></pre>
+<p>The Kubernetes operator ships separately as <code>ghcr.io/rkl1975/loadbench-operator</code>; see the <a href="guides/operator.html">operator guide</a>. For production, pin images by digest and verify them as described in <a href="verify.html#images">verifying images</a>.</p>
+
+<h2 id="source">Build from source</h2>
+<p>Requires Rust 1.90 or newer (current stable recommended). No OpenSSL, <code>protoc</code> or other system libraries are needed; TLS uses <code>rustls</code> with <code>ring</code>, which only needs a C compiler.</p>
+<pre><code>git clone https://github.com/rkl1975/loadbench.git
+cd loadbench
+
+# Slim core: HTTP/1.1 and HTTP/2, YAML v1, feeders, importers, reports, diff, compare, find-limit, replay
+cargo build --release -p loadbench-cli
+
+# Full build, matching the release archives
+cargo build --release -p loadbench-cli --all-features</code></pre>
+<div class="table-scroll" role="region" aria-label="Optional Cargo features" tabindex="0">
+<table>
+<caption>Optional Cargo features</caption>
+<thead>
+<tr><th scope="col">Feature</th><th scope="col">Adds</th></tr>
+</thead>
+<tbody>
+<tr><td><code>protocols</code></td><td>gRPC, WebSockets and SSE (<code>kind: grpc | ws | sse</code>)</td></tr>
+<tr><td><code>http3</code></td><td>HTTP/3 over QUIC (<code>kind: http3</code>)</td></tr>
+<tr><td><code>llm</code></td><td>LLM streaming profiles, agentic loops and the cost ledger (<code>kind: llm</code>); implies <code>protocols</code></td></tr>
+<tr><td><code>scripting</code></td><td>Sandboxed Rhai hooks</td></tr>
+<tr><td><code>wasm-hooks</code></td><td>Sandboxed WASM hooks (<code>wasmi</code>). Off by default like every feature: enable it with <code>--features wasm-hooks</code> or <code>--all-features</code>; release archives include it</td></tr>
+<tr><td><code>telemetry</code></td><td>Prometheus <code>/metrics</code>, Remote Write and OTLP export</td></tr>
+<tr><td><code>cluster</code></td><td><code>certs</code>, <code>coordinator</code> and <code>worker</code> commands</td></tr>
+<tr><td><code>object-store</code></td><td><code>s3://</code>, <code>gs://</code> and <code>az://</code> feeders and the <code>index</code> command</td></tr>
+<tr><td><code>mcp</code></td><td>The sandboxed Model Context Protocol server (<code>mcp</code>)</td></tr>
+<tr><td><code>dashboard</code></td><td>The embedded web UI (<code>ui</code>)</td></tr>
+<tr><td><code>tui</code></td><td>The interactive terminal UI (<code>run --tui</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>A spec that uses a feature the binary was built without is rejected with exit code <code>3</code>.</p>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

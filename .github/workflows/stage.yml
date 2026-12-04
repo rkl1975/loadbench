@@ -1,5 +1,28 @@
 name: Release to Stage
 
+# Triggers: workflow_dispatch only while the repository is private (ADR-0017). Stage builds are
+# always a deliberate, manual action; there is no push/tag trigger to add once the repo is public.
+#
+# Supply-chain hardening (ADR-0016 / #164):
+# - Least privilege: the workflow-level token has no scopes (`permissions: {}`); every job
+#   declares exactly the scopes it needs.
+# - SBOMs: every built target ships a CycloneDX SBOM from Cargo metadata (`cargo-cyclonedx`,
+#   `loadbench-<target>.cdx.json`) and an SPDX SBOM of the packaged binary (`syft` via
+#   anchore/sbom-action, `loadbench-<target>.spdx.json`) inside `stage-dist`, alongside the
+#   container SPDX SBOMs. release.yml copies all `*.cdx.json` / `*.spdx.json` to the Prod release.
+# - Provenance: `actions/attest-build-provenance` attests the raw `loadbench` binaries (subject
+#   name `loadbench-<target>`), the tag-agnostic tarballs (byte-copied unchanged to Prod, so the
+#   digest stays valid), every SBOM (`*.cdx.json`, `*.spdx.json`, container SBOMs included) and
+#   both GHCR image digests. release.yml verifies all of them before signing. This is SLSA Build
+#   provenance (L2; L3 planned via reusable workflow).
+# - Dispatch this workflow from main: release.yml refuses to promote a Stage commit that is not
+#   main or an ancestor of main, and verifies provenance with `--source-ref refs/heads/main`.
+#   GitHub artifact attestations are unavailable for private repositories on personal accounts,
+#   so every attestation step is gated on `!github.event.repository.private` and activates
+#   automatically once the repository is public (maintainer decision Q1).
+# - Every `uses:` is pinned to a full 40-character commit SHA (Dependabot keeps the pins fresh);
+#   cargo-cyclonedx is pinned in CARGO_CYCLONEDX_VERSION (bump deliberately).
+
 on:
   workflow_dispatch:
     inputs:
@@ -32,17 +55,19 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned cargo-cyclonedx release (bump deliberately; Dependabot does not track it).
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
 
 jobs:
   plan:
     name: Plan Stage Build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       sha: ${{ steps.meta.outputs.sha }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
@@ -65,11 +90,14 @@ jobs:
           BUILD_CONTAINER: ${{ inputs.build_container }}
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
 
           sha = os.environ["GITHUB_SHA"]
           short_sha = sha[:7]
           stage_tag = os.environ.get("INPUT_STAGE_TAG", "").strip() or f"stage-{short_sha}"
+          if not re.fullmatch(r"[0-9A-Za-z._-]+", stage_tag):
+            print(f"ERROR: stage_tag {stage_tag!r} does not match ^[0-9A-Za-z._-]+$", file=sys.stderr)
+            sys.exit(1)
 
           b_mac_arm = os.environ.get("BUILD_MACOS_ARM64", "false") == "true"
           b_mac_x64 = os.environ.get("BUILD_MACOS_X64", "false") == "true"
@@ -111,16 +139,30 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_macos == 'true'
     runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write # attest-build-provenance (Sigstore OIDC)
+      attestations: write # attest-build-provenance (attestation store)
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           targets: ${{ needs.plan.outputs.macos_targets }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: stage-macos
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Install syft (SPDX SBOM generator)
+        id: syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
       - name: Build and package selected macOS release binaries
         env:
@@ -132,7 +174,8 @@ jobs:
             export CARGO_PROFILE_RELEASE_LTO=thin
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
           fi
-          mkdir -p dist
+          rm -rf dist provenance
+          mkdir -p dist provenance
           for TARGET in ${MACOS_TARGETS}; do
             echo "::group::Build ${TARGET} (--all-features)"
             cargo build --release --locked --all-features --bin loadbench --target "${TARGET}"
@@ -145,11 +188,48 @@ jobs:
             chmod +x "${STAGE_DIR}/loadbench"
             tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+            # Raw binary as an attestation subject named loadbench-<target>.
+            cp "target/${TARGET}/release/loadbench" "provenance/loadbench-${TARGET}"
             echo "::endgroup::"
           done
 
+      - name: Generate CycloneDX + SPDX SBOMs for selected macOS targets
+        env:
+          MACOS_TARGETS: ${{ needs.plan.outputs.macos_targets }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          for TARGET in ${MACOS_TARGETS}; do
+            # CycloneDX from Cargo metadata (resolved --all-features dependency graph for TARGET).
+            find crates -maxdepth 2 -name '*.cdx.json' -delete
+            cargo cyclonedx --format json --all-features --target "${TARGET}"
+            CDX_FILES=$(find crates/loadbench-cli -maxdepth 1 -name '*.cdx.json')
+            if [ "$(printf '%s\n' "${CDX_FILES}" | grep -c .)" -ne 1 ]; then
+              echo "ERROR: expected exactly one CycloneDX SBOM for loadbench-cli, found: ${CDX_FILES:-none}" >&2
+              exit 1
+            fi
+            cp "${CDX_FILES}" "dist/loadbench-${TARGET}.cdx.json"
+            # SPDX of the packaged binary directory (identical bytes to the tarball contents).
+            SYFT_FILE_METADATA_SELECTION=all SYFT_FILE_METADATA_DIGESTS=sha256 \
+              "${SYFT}" scan "dir:loadbench-${TARGET}" \
+              --source-name "loadbench-${TARGET}" \
+              -o "spdx-json=dist/loadbench-${TARGET}.spdx.json"
+          done
+          find crates -maxdepth 2 -name '*.cdx.json' -delete
+          ls -lh dist/
+
+      - name: Attest build provenance (raw binaries + tarballs + SBOMs)
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            provenance/loadbench-*
+            dist/*.tar.gz
+            dist/*.cdx.json
+            dist/*.spdx.json
+
       - name: Upload macOS stage archive artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage-dist-macos
           path: dist/*
@@ -163,16 +243,30 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # attest-build-provenance (Sigstore OIDC)
+      attestations: write # attest-build-provenance (attestation store)
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: stage-${{ matrix.target }}
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Install syft (SPDX SBOM generator)
+        id: syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
       - name: Install Linux musl cross-compilation tools
         run: |
@@ -196,23 +290,58 @@ jobs:
         run: |
           STAGE_DIR="loadbench-${TARGET}"
           ARCHIVE="loadbench-${STAGE_TAG}-${TARGET}.tar.gz"
-          rm -rf "${STAGE_DIR}" dist
-          mkdir -p "${STAGE_DIR}" dist
+          rm -rf "${STAGE_DIR}" dist provenance
+          mkdir -p "${STAGE_DIR}" dist provenance
           cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
           cp LICENSE README.md "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/loadbench"
           tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          # Raw binary as an attestation subject named loadbench-<target>.
+          cp "target/${TARGET}/release/loadbench" "provenance/loadbench-${TARGET}"
+
+      - name: Generate CycloneDX + SPDX SBOMs
+        env:
+          TARGET: ${{ matrix.target }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          # CycloneDX from Cargo metadata (resolved --all-features dependency graph for TARGET).
+          find crates -maxdepth 2 -name '*.cdx.json' -delete
+          cargo cyclonedx --format json --all-features --target "${TARGET}"
+          CDX_FILES=$(find crates/loadbench-cli -maxdepth 1 -name '*.cdx.json')
+          if [ "$(printf '%s\n' "${CDX_FILES}" | grep -c .)" -ne 1 ]; then
+            echo "ERROR: expected exactly one CycloneDX SBOM for loadbench-cli, found: ${CDX_FILES:-none}" >&2
+            exit 1
+          fi
+          cp "${CDX_FILES}" "dist/loadbench-${TARGET}.cdx.json"
+          find crates -maxdepth 2 -name '*.cdx.json' -delete
+          # SPDX of the packaged binary directory (identical bytes to the tarball contents).
+          SYFT_FILE_METADATA_SELECTION=all SYFT_FILE_METADATA_DIGESTS=sha256 \
+            "${SYFT}" scan "dir:loadbench-${TARGET}" \
+            --source-name "loadbench-${TARGET}" \
+            -o "spdx-json=dist/loadbench-${TARGET}.spdx.json"
+          ls -lh dist/
+
+      - name: Attest build provenance (raw binary + tarball + SBOMs)
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            provenance/loadbench-*
+            dist/*.tar.gz
+            dist/*.cdx.json
+            dist/*.spdx.json
 
       - name: Upload stage archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage-dist-${{ matrix.target }}
           path: dist/*
 
       - name: Upload Linux binary for container packaging
         if: needs.plan.outputs.build_container == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage-bin-${{ matrix.arch }}
           path: target/${{ matrix.target }}/release/loadbench
@@ -222,14 +351,19 @@ jobs:
     needs: [plan, build_linux]
     if: needs.plan.outputs.build_container == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push image + attestation to GHCR
+      id-token: write # attest-build-provenance (Sigstore OIDC)
+      attestations: write # attest-build-provenance (attestation store)
     outputs:
       image_ref: ${{ steps.meta.outputs.image_ref }}
       image_digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download pre-built Linux musl binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: stage-bin-*
           path: stage-bins-raw
@@ -242,10 +376,10 @@ jobs:
           chmod +x stage-bins/amd64/loadbench stage-bins/arm64/loadbench
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build single-arch stage image for smoke & Trivy scan
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.package
@@ -259,7 +393,7 @@ jobs:
         run: docker run --rm loadbench:stage-scan --help
 
       - name: Scan stage image with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: "loadbench:stage-scan"
           format: "table"
@@ -277,7 +411,7 @@ jobs:
           echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -285,7 +419,7 @@ jobs:
 
       - name: Push multi-arch stage container image (amd64 + arm64)
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.package
@@ -298,7 +432,7 @@ jobs:
             ${{ steps.meta.outputs.image_ref }}:stage
 
       - name: Generate container SPDX SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           image: ${{ steps.meta.outputs.image_ref }}@${{ steps.push.outputs.digest }}
           output-file: loadbench-container.spdx.json
@@ -306,8 +440,24 @@ jobs:
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Attest container build provenance (GHCR digest)
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image_ref }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest container SBOM build provenance
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: loadbench-container.spdx.json
+
       - name: Upload container SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage-sbom
           path: loadbench-container.spdx.json
@@ -317,20 +467,25 @@ jobs:
     needs: plan
     if: needs.plan.outputs.build_container == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push image + attestation to GHCR
+      id-token: write # attest-build-provenance (Sigstore OIDC)
+      attestations: write # attest-build-provenance (attestation store)
     outputs:
       image_ref: ${{ steps.meta.outputs.image_ref }}
       image_digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU (arm64 emulation)
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build single-arch operator image for smoke & Trivy scan
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.operator
@@ -344,7 +499,7 @@ jobs:
         run: docker run --rm loadbench-operator:stage-scan --print-crd
 
       - name: Scan operator image with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: "loadbench-operator:stage-scan"
           format: "table"
@@ -362,7 +517,7 @@ jobs:
           echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -370,7 +525,7 @@ jobs:
 
       - name: Push multi-arch operator image (amd64 + arm64)
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.operator
@@ -383,7 +538,7 @@ jobs:
             ${{ steps.meta.outputs.image_ref }}:stage
 
       - name: Generate operator container SPDX SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           image: ${{ steps.meta.outputs.image_ref }}@${{ steps.push.outputs.digest }}
           output-file: loadbench-operator-container.spdx.json
@@ -391,8 +546,24 @@ jobs:
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Attest operator container build provenance (GHCR digest)
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image_ref }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest operator container SBOM build provenance
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: loadbench-operator-container.spdx.json
+
       - name: Upload operator SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage-sbom-operator
           path: loadbench-operator-container.spdx.json
@@ -402,11 +573,13 @@ jobs:
     needs: [plan, build_macos, build_linux, package_container, package_operator_container]
     if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.build_macos.result == 'success' || needs.build_macos.result == 'skipped') && (needs.build_linux.result == 'success' || needs.build_linux.result == 'skipped') && (needs.package_container.result == 'success' || needs.package_container.result == 'skipped') && (needs.package_operator_container.result == 'success' || needs.package_operator_container.result == 'skipped') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the Stage pre-release + upload assets
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download stage archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: stage-dist-*
           path: dist
@@ -414,14 +587,14 @@ jobs:
 
       - name: Download container SBOM
         if: needs.plan.outputs.build_container == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: stage-sbom
           path: dist
 
       - name: Download operator container SBOM
         if: needs.plan.outputs.build_container == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: stage-sbom-operator
           path: dist
@@ -437,7 +610,7 @@ jobs:
           OPERATOR_IMAGE_REF: ${{ needs.package_operator_container.outputs.image_ref }}
           OPERATOR_IMAGE_DIGEST: ${{ needs.package_operator_container.outputs.image_digest }}
         run: |
-          (cd dist && cat *.sha256 > SHA256SUMS.txt)
+          (cd dist && cat ./*.sha256 > SHA256SUMS.txt)
           cp install.sh dist/install.sh
           chmod +x dist/install.sh
           cp schemas/loadbench-spec.v1.json dist/v1.json
@@ -464,7 +637,7 @@ jobs:
           ls -lh dist/
 
       - name: Create Stage GitHub Pre-Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.plan.outputs.stage_tag }}
           target_commitish: ${{ needs.plan.outputs.sha }}

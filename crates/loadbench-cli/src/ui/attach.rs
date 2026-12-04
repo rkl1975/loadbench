@@ -676,8 +676,14 @@ pub async fn apply_tui_action(
         ControlAction::Pause => control.pause("operator pause (tui)").await,
         ControlAction::Resume => control.resume().await,
         // No remote hard-stop RPC exists: ForceStop is a (repeated) graceful Stop.
-        ControlAction::Stop => control.stop("operator stop (tui)").await,
-        ControlAction::ForceStop => control.stop("operator force stop (tui)").await,
+        // `ui --attach` is a server mode: the Ctrl+C key stops the attached run like `q` and
+        // the process still exits 0 (only load-running subcommands report SIGINT as 130).
+        ControlAction::Stop | ControlAction::Interrupt { hard: false } => {
+            control.stop("operator stop (tui)").await
+        }
+        ControlAction::ForceStop | ControlAction::Interrupt { hard: true } => {
+            control.stop("operator force stop (tui)").await
+        }
     }
 }
 

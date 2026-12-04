@@ -111,7 +111,8 @@ Enabled with `--features tui` ([`crates/loadbench-cli/src/tui.rs`](../crates/loa
   | `p` | Pause / resume arrivals |
   | `1`–`4` / `Tab` | Switch views |
   | `x` | Graceful stop; a second `x` within 2 s forces stop |
-  | `q` / `Ctrl+C` | Stop and quit (a second press forces exit) |
+  | `q` | Stop and quit (a second press forces exit); the run exits by its results (`0`, `1`, or `2`) |
+  | `Ctrl+C` | Interrupt, handled as `SIGINT` (in `run --tui` the first press stops gracefully and a second one hard-stops); the run exits `130` |
 
   The same TUI drives a local run (`run --tui`), a coordinator (`coordinator --tui`), or an attached cluster (`ui --attach <endpoint> --tui`, operator cert required). In cluster mode it also shows a worker table. Rate changes made in the TUI, dashboard, MCP `scale_load`, or operator are all clamped by the same policy `max_rps`.
 - Automatically detects non-TTY (`std::io::IsTerminal`) in CI pipelines and falls back to clean single-line summary output without emitting ANSI control sequences.
@@ -150,10 +151,10 @@ Declaratively wired via top-level `telemetry:` in `loadbench.yaml` across `loadb
 
 ## 6. GitHub Action (`loadbench-action`)
 
-Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`):
+Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`). The action installs `loadbench` through [`install.sh`](../install.sh), so the binary is checked against the release `SHA256SUMS.txt` (see [`SECURITY.md`](../SECURITY.md)):
 
 ```yaml
-- uses: rkl1975/loadbench/action@v0.3.0
+- uses: rkl1975/loadbench/action@v1.0.0
   with:
     spec: examples/ci-baseline-gate.yaml
     policy: examples/operator-policy.yaml
@@ -164,4 +165,4 @@ Implemented in [`action/action.yml`](../action/action.yml) (with `version` defau
     version: "latest"
 ```
 
-Outputs `exit-code` (`0–4`), `json-output`, `junit-output`, and `markdown-output` for direct PR comment workflows and test-result annotations.
+Outputs `exit-code` (the frozen v1 codes `0`–`4`, or `130` if the run is interrupted by `SIGINT`; see [Getting Started](./getting-started.md#deterministic-exit-codes-frozen-in-v100)), `json-output`, `junit-output`, and `markdown-output` for direct PR comment workflows and test-result annotations. To also fail the job on plaintext non-loopback URLs in the spec, run `loadbench validate --strict` (exit `3` on any warning) in an earlier step.

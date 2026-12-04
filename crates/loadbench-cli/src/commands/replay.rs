@@ -27,7 +27,10 @@ use loadbench_report::{
     ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RunHistoryStore, RunReport,
 };
 
-use super::run::{build_ssrf_policy, load_tls_ca_pem, print_config_error};
+use super::run::{
+    build_ssrf_policy, load_tls_ca_pem, post_run_error_exit_code, print_config_error,
+};
+use crate::exit_codes::{self, SigintLatch};
 
 /// Arguments for `loadbench replay`.
 #[derive(Debug, Clone, Args)]
@@ -327,12 +330,9 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
     };
     let limiter = effective.limiter();
 
-    let interrupt = Arc::clone(&shutdown);
-    let ctrl_c = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupt.trigger_shutdown();
-        }
-    });
+    // SIGINT stops the replay gracefully (shared shutdown controller) and exits 130; the latch
+    // is a `ShutdownSignal`, so detection goes through `sigint_triggered()`.
+    let sigint_latch = SigintLatch::spawn_with_shutdown(Arc::clone(&shutdown));
 
     // Operator wall-clock cap (`max_duration` from --policy): stop the replay when it elapses.
     let deadline_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -358,7 +358,8 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         &limiter,
     )
     .await;
-    ctrl_c.abort();
+    let sigint = sigint_latch.triggered();
+    drop(sigint_latch);
     if let Some(task) = deadline_task {
         task.abort();
     }
@@ -374,7 +375,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         Ok(s) => s,
         Err(err @ (ReplayError::InvalidOptions(_) | ReplayError::Source { .. })) => {
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-            return ExitCode::from(3);
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::CONFIG));
         }
     };
 
@@ -386,12 +387,12 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
             Ok(j) => j,
             Err(err) => {
                 eprintln!("error: failed to serialize run report: {err}");
-                return ExitCode::from(4);
+                return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
             }
         };
         if let Err(err) = std::fs::write(out_path, json) {
             eprintln!("error: failed to write '{}': {err}", out_path.display());
-            return ExitCode::from(4);
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
         }
     }
 
@@ -408,16 +409,35 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
                 "error: failed to persist run into '{}': {err}",
                 runs_dir.display()
             );
-            return ExitCode::from(4);
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
         }
     }
 
-    if summary.read_error.is_some() {
-        ExitCode::from(4)
-    } else if summary.shutdown && !stopped_by_deadline {
-        ExitCode::from(2)
+    exit_codes::exit(replay_exit_code(
+        sigint,
+        summary.read_error.is_some(),
+        summary.shutdown,
+        stopped_by_deadline,
+    ))
+}
+
+/// Exit code of a finished replay: `130` on `SIGINT` (wins over everything), `4` on a trace
+/// read error, `0` when it completed or was stopped by the operator `max_duration`. A shutdown
+/// with neither cause (defensive; no other trigger exists today) keeps the historical `2`.
+fn replay_exit_code(
+    sigint: bool,
+    read_error: bool,
+    shutdown: bool,
+    stopped_by_deadline: bool,
+) -> u8 {
+    if sigint {
+        exit_codes::SIGINT
+    } else if read_error {
+        exit_codes::INTERNAL
+    } else if shutdown && !stopped_by_deadline {
+        exit_codes::ABORTED
     } else {
-        ExitCode::SUCCESS
+        exit_codes::SUCCESS
     }
 }
 
@@ -723,6 +743,17 @@ mod tests {
     }
 
     #[test]
+    fn replay_exit_code_maps_sigint_130_read_error_4_and_deadline_0() {
+        // (sigint, read_error, shutdown, stopped_by_deadline) -> code
+        assert_eq!(replay_exit_code(false, false, false, false), 0);
+        assert_eq!(replay_exit_code(false, false, true, true), 0);
+        assert_eq!(replay_exit_code(false, true, false, false), 4);
+        assert_eq!(replay_exit_code(true, false, true, false), 130);
+        assert_eq!(replay_exit_code(true, true, true, true), 130);
+        assert_eq!(replay_exit_code(false, false, true, false), 2);
+    }
+
+    #[test]
     fn replay_tag_parses_comma_delimited_values() {
         let cli = Cli::try_parse_from([
             "replay",
@@ -750,5 +781,25 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(execute_replay(&cli.args), ExitCode::from(3));
+    }
+
+    #[test]
+    fn post_interrupt_report_or_history_error_keeps_sigint_130() {
+        assert_eq!(
+            post_run_error_exit_code(true, exit_codes::INTERNAL),
+            exit_codes::SIGINT
+        );
+        assert_eq!(
+            post_run_error_exit_code(true, exit_codes::CONFIG),
+            exit_codes::SIGINT
+        );
+        assert_eq!(
+            post_run_error_exit_code(false, exit_codes::INTERNAL),
+            exit_codes::INTERNAL
+        );
+        assert_eq!(
+            post_run_error_exit_code(false, exit_codes::CONFIG),
+            exit_codes::CONFIG
+        );
     }
 }

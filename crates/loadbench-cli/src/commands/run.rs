@@ -15,6 +15,8 @@ use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
 };
 
+use crate::exit_codes::{self, SigintLatch};
+
 /// Arguments for `loadbench run`.
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
@@ -457,6 +459,13 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let mut runs: Vec<(DetailedRunSummary, f64)> = Vec::new();
     let mut run_error: Option<RunOutcomeError> = None;
     let mut stopped_by_max_duration = false;
+    // `SIGINT` (exit 130) is tracked through `ShutdownSignal::sigint_triggered()` only: each
+    // runner's own signal during a run, plus a process-wide latch covering `--repeat` cooldowns
+    // and the gaps between runs. Runners install no listener of their own: with or without the
+    // TUI the latch forwards its SIGINTs to the active runner (see `run_once`), so every SIGINT
+    // is counted exactly once and none is missed.
+    let sigint_latch = SigintLatch::spawn();
+    let mut sigint_seen = false;
 
     for index in 0..repeat {
         if index > 0 {
@@ -469,7 +478,19 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     stopped_by_max_duration = true;
                     break;
                 }
-                tokio::time::sleep(cooldown).await;
+                eprintln!(
+                    "run: cooldown {:.1}s before repeat {}/{}",
+                    cooldown.as_secs_f64(),
+                    index + 1,
+                    repeat
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(cooldown) => {}
+                    () = sigint_latch.wait() => {
+                        sigint_seen = true;
+                        break;
+                    }
+                }
                 if repeat_ceiling_reached(loop_started, max_duration_secs) {
                     stopped_by_max_duration = true;
                     break;
@@ -481,18 +502,34 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             None => match build_runner().await {
                 Ok(r) => r,
                 Err(err) => {
+                    sigint_seen |= sigint_latch.triggered();
                     run_error = Some(RunOutcomeError::Runner(err));
                     break;
                 }
             },
         };
+        // A SIGINT received before this run starts (e.g. while the runner was being built,
+        // between repeats) stops here: the next run never starts.
+        if sigint_latch.triggered() {
+            sigint_seen = true;
+            break;
+        }
         let started_at = std::time::Instant::now();
-        let result = run_once(Arc::new(this_runner), &spec, &redactor, use_tui, args.tui).await;
+        let run_signal = Arc::clone(this_runner.shutdown_signal());
+        let result = run_once(
+            Arc::new(this_runner),
+            &spec,
+            &redactor,
+            use_tui,
+            args.tui,
+            &sigint_latch,
+        )
+        .await;
         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        sigint_seen |= run_signal.sigint_triggered() || sigint_latch.triggered();
         match result {
             Ok(detailed) => {
-                let aborted = detailed.summary.aborted_by_circuit_breaker
-                    || detailed.summary.aborted_by_sigint;
+                let aborted = detailed.summary.aborted_by_circuit_breaker || sigint_seen;
                 runs.push((detailed, elapsed));
                 if aborted {
                     break;
@@ -504,6 +541,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             }
         }
     }
+    sigint_seen |= sigint_latch.triggered();
 
     if repeat > 1 && runs.len() < repeat {
         eprintln!(
@@ -520,6 +558,12 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 _ => String::new(),
             }
         );
+    }
+
+    if runs.is_empty() && run_error.is_none() {
+        // Only a SIGINT before the first run starts leaves nothing to report.
+        eprintln!("run: received SIGINT before the run started; stopping");
+        return exit_codes::exit(exit_codes::SIGINT);
     }
 
     let mut late_error_code: Option<u8> = None;
@@ -568,7 +612,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             }
             let any_aborted = runs
                 .iter()
-                .any(|(d, _)| d.summary.aborted_by_circuit_breaker || d.summary.aborted_by_sigint);
+                .any(|(d, _)| d.summary.aborted_by_circuit_breaker);
             let any_failed = runs
                 .iter()
                 .any(|(d, _)| d.summary.feeder_exhausted_error || !d.thresholds_passed);
@@ -578,12 +622,20 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     Ok(j) => j,
                     Err(err) => {
                         eprintln!("error: failed to serialize run report: {err}");
-                        return ExitCode::from(4);
+                        exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                        return exit_codes::exit(post_run_error_exit_code(
+                            sigint_seen,
+                            exit_codes::INTERNAL,
+                        ));
                     }
                 };
                 if let Err(err) = std::fs::write(out_path, json) {
                     eprintln!("error: failed to write '{}': {err}", out_path.display());
-                    return ExitCode::from(4);
+                    exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                    return exit_codes::exit(post_run_error_exit_code(
+                        sigint_seen,
+                        exit_codes::INTERNAL,
+                    ));
                 }
             }
 
@@ -591,7 +643,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 && let Err(msg) = persist_to_history(dir, &report, &args.tags, &redactor)
             {
                 eprintln!("error: {msg}");
-                return ExitCode::from(4);
+                exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                return exit_codes::exit(post_run_error_exit_code(
+                    sigint_seen,
+                    exit_codes::INTERNAL,
+                ));
             }
 
             if repeat > 1 {
@@ -634,32 +690,53 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     }
                     Err(msg) => {
                         eprintln!("error: {msg}");
-                        return ExitCode::from(3);
+                        exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                        return exit_codes::exit(post_run_error_exit_code(
+                            sigint_seen,
+                            exit_codes::CONFIG,
+                        ));
                     }
                 }
             } else {
                 false
             };
 
-            if any_aborted {
-                ExitCode::from(2)
-            } else if let Some(code) = late_error_code {
-                ExitCode::from(code)
-            } else if any_failed || baseline_failed {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
+            exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+            exit_codes::exit(exit_codes::load_run_exit_code(
+                sigint_seen,
+                any_aborted,
+                late_error_code,
+                any_failed || baseline_failed,
+            ))
         }
         Err(RunOutcomeError::Runner(err)) => {
             let code = exit_code_for_runner_error(&err);
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-            code
+            if sigint_seen {
+                exit_codes::exit(exit_codes::SIGINT)
+            } else {
+                code
+            }
         }
         Err(RunOutcomeError::Other(err)) => {
             eprintln!("error: {}", redactor.scrub_str(&err));
-            ExitCode::from(4)
+            exit_codes::exit(if sigint_seen {
+                exit_codes::SIGINT
+            } else {
+                exit_codes::INTERNAL
+            })
         }
+    }
+}
+
+/// Exit code when a post-run step (report serialization/write, history persistence, or
+/// `--baseline` evaluation) fails: `SIGINT` (`130`) wins when Ctrl-C was already observed,
+/// otherwise the underlying `error_code` (`3` or `4`) is preserved.
+pub(crate) fn post_run_error_exit_code(sigint_seen: bool, error_code: u8) -> u8 {
+    if sigint_seen {
+        exit_codes::SIGINT
+    } else {
+        error_code
     }
 }
 
@@ -732,44 +809,54 @@ fn persist_to_history(
     Ok(())
 }
 
-/// Execute one scenario run (TUI when requested and available).
+/// Execute one scenario run (TUI when requested and available). Without the TUI the runner
+/// installs its own `SIGINT` listener; under the TUI `sigint` forwards to it instead.
 async fn run_once(
     runner: Arc<ScenarioRunner>,
     spec: &Spec,
     redactor: &Redactor,
     use_tui: bool,
     tui_requested: bool,
+    sigint: &SigintLatch,
 ) -> Result<DetailedRunSummary, RunOutcomeError> {
     #[cfg(not(feature = "tui"))]
     let _ = (spec, redactor);
     if use_tui {
         #[cfg(feature = "tui")]
         {
-            return crate::tui::run_with_tui(Arc::clone(&runner), redactor.scrub_url(&spec.target))
-                .await
-                .map(|summary| {
-                    let service_latency = runner.service_latency_stats();
-                    let co_latency = runner.co_latency_stats();
-                    let scenario_stats = runner.scenario_stats();
-                    let (thresholds_passed, threshold_outcomes) =
-                        runner.evaluate_thresholds(&summary);
-                    DetailedRunSummary {
-                        summary,
-                        service_latency,
-                        co_latency,
-                        scenario_stats,
-                        thresholds_passed,
-                        threshold_outcomes,
-                    }
-                });
+            return crate::tui::run_with_tui(
+                Arc::clone(&runner),
+                redactor.scrub_url(&spec.target),
+                sigint,
+            )
+            .await
+            .map(|summary| {
+                let service_latency = runner.service_latency_stats();
+                let co_latency = runner.co_latency_stats();
+                let scenario_stats = runner.scenario_stats();
+                let (thresholds_passed, threshold_outcomes) = runner.evaluate_thresholds(&summary);
+                DetailedRunSummary {
+                    summary,
+                    service_latency,
+                    co_latency,
+                    scenario_stats,
+                    thresholds_passed,
+                    threshold_outcomes,
+                }
+            });
         }
     } else if tui_requested && !cfg!(feature = "tui") {
         eprintln!(
             "warning: --tui requested but binary was built without the 'tui' feature; falling back to summary output"
         );
     }
+    // Same as the TUI path: the runner installs no listener of its own and the process-wide
+    // latch forwards every SIGINT (1st = graceful stop, 2nd = hard stop) to it. A per-run
+    // listener would miss a SIGINT that arrives before the run registers it; the latch's
+    // forwarder replays an already-received SIGINT synchronously before the run starts.
+    let _forwarder = sigint.forward_to(Arc::clone(runner.shutdown_signal()));
     runner
-        .run_with_details(true)
+        .run_with_details(false)
         .await
         .map_err(RunOutcomeError::Runner)
 }
@@ -2548,5 +2635,28 @@ pub(crate) mod tests {
             "trap".to_string(),
         ));
         assert_eq!(exit_code_for_runner_error(&err), ExitCode::from(3));
+    }
+
+    #[test]
+    fn post_run_error_exit_code_gives_sigint_precedence_over_3_and_4() {
+        // Post-run report/history (4) and --baseline (3) errors return 130 after SIGINT.
+        assert_eq!(post_run_error_exit_code(true, exit_codes::INTERNAL), 130);
+        assert_eq!(post_run_error_exit_code(true, exit_codes::CONFIG), 130);
+        // Without SIGINT, the underlying error code is preserved (never masked by ABORTED).
+        assert_eq!(post_run_error_exit_code(false, exit_codes::INTERNAL), 4);
+        assert_eq!(post_run_error_exit_code(false, exit_codes::CONFIG), 3);
+        // Late errors after repeat iterations also yield 130 whenever SIGINT was observed.
+        for any_aborted in [false, true] {
+            for late_code in [exit_codes::CONFIG, exit_codes::INTERNAL] {
+                assert_eq!(
+                    exit_codes::load_run_exit_code(true, any_aborted, Some(late_code), false),
+                    exit_codes::SIGINT
+                );
+            }
+        }
+        assert_eq!(
+            exit_codes::sigint_supersedes_abort_note(true, true),
+            Some(exit_codes::SIGINT_SUPERSEDES_ABORT_NOTE)
+        );
     }
 }

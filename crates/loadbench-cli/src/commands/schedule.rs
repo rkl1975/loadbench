@@ -23,6 +23,7 @@ use crate::commands::run::{
     build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff, load_tls_ca_pem,
     print_config_error, print_unsupported_feature_error, validate_metrics_server_bind,
 };
+use crate::exit_codes::{self, SigintLatch};
 
 /// Arguments for `loadbench schedule`.
 #[derive(Debug, Clone, Args)]
@@ -144,8 +145,18 @@ fn build_webhook_ssrf_policy(op_policy: &OperatorPolicy) -> SsrfPolicy {
     ssrf_policy_for_telemetry(op_policy)
 }
 
+/// The cron loop stops on an abort (`2`), a configuration error (`3`) or `SIGINT` (`130`);
+/// threshold regressions (`1`) and transient errors keep the schedule running.
 fn should_exit_cron_loop(code: ExitCode) -> bool {
-    code == ExitCode::from(2) || code == ExitCode::from(3)
+    [exit_codes::ABORTED, exit_codes::CONFIG, exit_codes::SIGINT]
+        .into_iter()
+        .any(|c| code == exit_codes::exit(c))
+}
+
+/// `true` for a genuine operator `SIGINT` that was not accompanied by a circuit-breaker trip or
+/// feeder exhaustion: such an iteration skips alert dispatch.
+fn sigint_skips_alerts(sigint: bool, summary: &loadbench_core::engine::RunSummary) -> bool {
+    sigint && !summary.aborted_by_circuit_breaker && !summary.feeder_exhausted_error
 }
 
 async fn schedule_async(
@@ -303,6 +314,11 @@ async fn schedule_async(
     };
     let dispatcher = AlertDispatcher::new(alert_pool, redactor.clone());
 
+    // One process-wide SIGINT latch (exit 130, detected via the latch's
+    // `ShutdownSignal::sigint_triggered()`): it covers cron waits and the gaps between
+    // iterations, and forwards to each iteration's runner while it runs.
+    let sigint_latch = SigintLatch::spawn();
+
     if args.once {
         return run_single_iteration(
             args,
@@ -315,7 +331,7 @@ async fn schedule_async(
             &redactor,
             &dispatcher,
             alert_format,
-            false,
+            Some(&sigint_latch),
         )
         .await;
     }
@@ -353,6 +369,7 @@ async fn schedule_async(
         return ExitCode::from(3);
     }
 
+    // Ctrl-C while waiting for the next cron trigger exits 130.
     loop {
         let wait_dur = match cron_expr.next_duration_after(SystemTime::now()) {
             Ok(d) => d,
@@ -369,10 +386,10 @@ async fn schedule_async(
         );
 
         tokio::select! {
-            _ = tokio::time::sleep(wait_dur) => {}
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("schedule: received shutdown signal");
-                return ExitCode::SUCCESS;
+            () = tokio::time::sleep(wait_dur) => {}
+            () = sigint_latch.wait() => {
+                eprintln!("schedule: received SIGINT; stopping");
+                return exit_codes::exit(exit_codes::SIGINT);
             }
         }
 
@@ -387,7 +404,7 @@ async fn schedule_async(
             &redactor,
             &dispatcher,
             alert_format,
-            true,
+            Some(&sigint_latch),
         )
         .await;
 
@@ -409,7 +426,7 @@ async fn run_single_iteration(
     redactor: &Redactor,
     dispatcher: &AlertDispatcher,
     alert_format: AlertFormat,
-    install_ctrl_c: bool,
+    sigint_latch: Option<&SigintLatch>,
 ) -> ExitCode {
     let runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(telemetry_ssrf_policy.clone())
@@ -441,37 +458,37 @@ async fn run_single_iteration(
         }
     };
 
-    // In cron mode, `tokio::signal::ctrl_c()` in `schedule_async` installs a process-wide SIGINT
-    // handler; bridge SIGINT to `runner.shutdown_signal()` during the active run and always abort
-    // the listener guard on return so tasks never leak across iterations.
-    let ctrl_c_guard = if install_ctrl_c {
-        let sig = Arc::clone(runner.shutdown_signal());
-        Some(tokio::spawn(async move {
-            loop {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    break;
-                }
-                if sig.handle_sigint() >= 2 {
-                    break;
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    // A SIGINT received before this iteration starts (during a previous iteration's
+    // teardown, while building this runner, ...) stops here without running it.
+    if sigint_latch.is_some_and(SigintLatch::triggered) {
+        eprintln!("schedule: received SIGINT; stopping");
+        return exit_codes::exit(exit_codes::SIGINT);
+    }
+    // Forward the latch's SIGINTs to `runner.shutdown_signal()` during the active run (graceful
+    // stop, then hard stop on a second SIGINT); the runner installs no listener of its own, so
+    // nothing is counted twice. The guard stops forwarding on return so tasks never leak across
+    // cron iterations. `--once` forwards too, so Ctrl-C exits 130 after teardown.
+    let forwarder =
+        sigint_latch.map(|latch| latch.forward_to(Arc::clone(runner.shutdown_signal())));
 
     let started_at = Instant::now();
     let run_result = runner.run_with_details(false).await;
-    if let Some(guard) = ctrl_c_guard {
-        guard.abort();
-    }
+    drop(forwarder);
+    // The latch also covers a SIGINT that landed after the run returned but before the
+    // forwarder was dropped (it would not have reached the runner any more).
+    let sigint = runner.shutdown_signal().sigint_triggered()
+        || sigint_latch.is_some_and(SigintLatch::triggered);
 
     let detailed = match run_result {
         Ok(d) => d,
         Err(err) => {
             let code = crate::commands::run::exit_code_for_runner_error(&err);
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-            return code;
+            return if sigint {
+                exit_codes::exit(exit_codes::SIGINT)
+            } else {
+                code
+            };
         }
     };
     let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
@@ -480,6 +497,7 @@ async fn run_single_iteration(
         args,
         spec,
         &detailed,
+        sigint,
         elapsed_secs,
         redactor,
         dispatcher,
@@ -488,10 +506,14 @@ async fn run_single_iteration(
     .await
 }
 
+/// Report, alert on and map one iteration's outcome to an exit code. `sigint` must come from
+/// the runner's `ShutdownSignal::sigint_triggered()` (never `summary.aborted_by_sigint`).
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_iteration_outcome(
     args: &ScheduleArgs,
     spec: &Spec,
     detailed: &DetailedRunSummary,
+    sigint: bool,
     elapsed_secs: f64,
     redactor: &Redactor,
     dispatcher: &AlertDispatcher,
@@ -546,14 +568,10 @@ async fn evaluate_iteration_outcome(
         }
     }
 
-    // Genuine SIGINT abort skips alert dispatch and exits 2.
-    // Note: loadbench-core sets `shutdown_signal.stage() >= 1` (and thus `aborted_by_sigint`)
-    // on `abort_on` circuit-breaker trips and feeder exhaustion too, so exclude those here.
-    if summary.aborted_by_sigint
-        && !summary.aborted_by_circuit_breaker
-        && !summary.feeder_exhausted_error
-    {
-        return ExitCode::from(2);
+    // A genuine operator SIGINT skips alert dispatch and exits 130. A SIGINT that coincides with
+    // a circuit-breaker trip or feeder exhaustion still alerts, then exits 130 (SIGINT wins).
+    if sigint_skips_alerts(sigint, summary) {
+        return exit_codes::exit(exit_codes::SIGINT);
     }
 
     if !regression_reasons.is_empty() {
@@ -581,16 +599,26 @@ async fn evaluate_iteration_outcome(
                 .await
             {
                 eprintln!("error: failed to dispatch webhook alert: {err}");
-                return ExitCode::from(4);
+                if sigint {
+                    // D2: the 130 below also supersedes a breaker trip's 2.
+                    exit_codes::print_sigint_supersedes_abort_note(
+                        sigint,
+                        summary.aborted_by_circuit_breaker,
+                    );
+                    return exit_codes::exit(exit_codes::SIGINT);
+                }
+                return exit_codes::exit(exit_codes::INTERNAL);
             }
         }
-        if summary.aborted_by_circuit_breaker {
-            return ExitCode::from(2);
-        }
-        return ExitCode::from(1);
     }
 
-    ExitCode::SUCCESS
+    exit_codes::print_sigint_supersedes_abort_note(sigint, summary.aborted_by_circuit_breaker);
+    exit_codes::exit(exit_codes::load_run_exit_code(
+        sigint,
+        summary.aborted_by_circuit_breaker,
+        None,
+        !regression_reasons.is_empty(),
+    ))
 }
 
 #[cfg(test)]
@@ -839,7 +867,7 @@ mod tests {
             &redactor,
             &dispatcher,
             AlertFormat::Generic,
-            false,
+            None,
         )
         .await;
         assert_eq!(code, ExitCode::from(1));
@@ -854,6 +882,74 @@ mod tests {
 
         target_handle.abort();
         hook_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_sigint_skips_the_next_iteration_and_exits_130() {
+        let (target_addr, target_reqs, target_handle) = spawn_mock_http_server("200 OK").await;
+        let spec = build_spec(
+            &format!("http://127.0.0.1:{}", target_addr.port()),
+            "http_req_failed < 0.5",
+        );
+        let op_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        });
+        let effective = op_policy.intersect(&spec.safety);
+        let ssrf_policy = build_ssrf_policy(&effective);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let redactor = Redactor::new();
+        let dispatcher = AlertDispatcher::new(
+            TransportPool::new(
+                TransportConfig::default(),
+                Arc::clone(&dns),
+                ShutdownController::new(),
+            )
+            .unwrap()
+            .with_ssrf_policy(build_webhook_ssrf_policy(&op_policy)),
+            redactor.clone(),
+        );
+        let args = ScheduleArgs {
+            max_cost_nano_usd: None,
+            spec: PathBuf::from("loadbench.yaml"),
+            cron: Some("0 0 1 1 *".to_string()),
+            webhook: None,
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: false,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: None,
+            allow_non_loopback_metrics: false,
+        };
+
+        // A SIGINT that arrived between iterations (latched, no runner listening yet).
+        let latch = SigintLatch::spawn();
+        latch.signal().handle_sigint();
+        let code = run_single_iteration(
+            &args,
+            &spec,
+            &effective,
+            &ssrf_policy,
+            &ssrf_policy,
+            &TransportConfig::default(),
+            &dns,
+            &redactor,
+            &dispatcher,
+            AlertFormat::Generic,
+            Some(&latch),
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(130));
+        assert!(should_exit_cron_loop(code));
+        assert!(
+            target_reqs.lock().await.is_empty(),
+            "the interrupted iteration must not send any traffic"
+        );
+        target_handle.abort();
     }
 
     #[tokio::test]
@@ -911,7 +1007,7 @@ mod tests {
         assert!(captured[0].contains("circuit breaker tripped (abort_on)"));
         drop(captured);
 
-        // Verify genuine SIGINT abort exits 2 WITHOUT dispatching a webhook alert.
+        // Verify genuine SIGINT abort exits 130 WITHOUT dispatching a webhook alert.
         let (ok_addr, _ok_reqs, ok_handle) = spawn_mock_http_server("200 OK").await;
         let sigint_yaml = format!(
             "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:{}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n",
@@ -956,6 +1052,8 @@ mod tests {
             sig.handle_sigint();
         });
         let sig_detailed = runner.run_with_details(false).await.expect("sigint run");
+        let sigint = runner.shutdown_signal().sigint_triggered();
+        assert!(sigint);
         assert!(sig_detailed.summary.aborted_by_sigint);
         assert!(!sig_detailed.summary.aborted_by_circuit_breaker);
         assert!(!sig_detailed.summary.feeder_exhausted_error);
@@ -969,13 +1067,14 @@ mod tests {
             &args,
             &sigint_spec,
             &sig_detailed,
+            sigint,
             0.1,
             &redactor,
             &dispatcher,
             AlertFormat::Generic,
         )
         .await;
-        assert_eq!(sig_code, ExitCode::from(2));
+        assert_eq!(sig_code, ExitCode::from(130));
         assert_eq!(
             hook_reqs.lock().await.len(),
             1,
@@ -988,12 +1087,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_webhook_after_breaker_trip_exits_130_on_sigint_and_4_otherwise() {
+        // A webhook endpoint that refuses connections: dispatch fails.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let spec = build_spec("http://127.0.0.1:9", "http_req_failed < 0.5");
+        let op_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        });
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let redactor = Redactor::new();
+        let dispatcher = AlertDispatcher::new(
+            TransportPool::new(TransportConfig::default(), dns, ShutdownController::new())
+                .unwrap()
+                .with_ssrf_policy(build_webhook_ssrf_policy(&op_policy)),
+            redactor.clone(),
+        );
+        let args = ScheduleArgs {
+            max_cost_nano_usd: None,
+            spec: PathBuf::from("loadbench.yaml"),
+            cron: None,
+            webhook: Some(format!("http://127.0.0.1:{closed_port}/alert")),
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: None,
+            allow_non_loopback_metrics: false,
+        };
+        // The breaker tripped (so an alert is attempted even under SIGINT).
+        let detailed = DetailedRunSummary {
+            summary: loadbench_core::engine::RunSummary {
+                aborted_by_circuit_breaker: true,
+                ..Default::default()
+            },
+            service_latency: loadbench_core::engine::LatencyStatsMs::default(),
+            co_latency: loadbench_core::engine::LatencyStatsMs::default(),
+            scenario_stats: std::collections::BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: Vec::new(),
+        };
+        // SIGINT wins (130, with the D2 note on stderr) even when the alert dispatch fails.
+        let code = evaluate_iteration_outcome(
+            &args,
+            &spec,
+            &detailed,
+            true,
+            0.1,
+            &redactor,
+            &dispatcher,
+            AlertFormat::Generic,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(130));
+        // Without SIGINT the failed dispatch is an internal error.
+        let code = evaluate_iteration_outcome(
+            &args,
+            &spec,
+            &detailed,
+            false,
+            0.1,
+            &redactor,
+            &dispatcher,
+            AlertFormat::Generic,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(4));
+    }
+
+    #[test]
+    fn sigint_skips_alerts_only_for_genuine_operator_sigint() {
+        let base = loadbench_core::engine::RunSummary::default();
+        assert!(!sigint_skips_alerts(false, &base));
+        assert!(sigint_skips_alerts(true, &base));
+        let breaker = loadbench_core::engine::RunSummary {
+            aborted_by_circuit_breaker: true,
+            ..Default::default()
+        };
+        assert!(!sigint_skips_alerts(true, &breaker));
+        let exhausted = loadbench_core::engine::RunSummary {
+            feeder_exhausted_error: true,
+            ..Default::default()
+        };
+        assert!(!sigint_skips_alerts(true, &exhausted));
+        // `aborted_by_sigint` alone (without the runner's sigint_triggered()) is never SIGINT.
+        let flagged = loadbench_core::engine::RunSummary {
+            aborted_by_sigint: true,
+            ..Default::default()
+        };
+        assert!(!sigint_skips_alerts(false, &flagged));
+    }
+
+    #[tokio::test]
     async fn schedule_cron_exits_immediately_on_invalid_baseline_with_exit_code_3() {
         use std::time::Duration;
 
         assert!(should_exit_cron_loop(ExitCode::from(3)));
         assert!(should_exit_cron_loop(ExitCode::from(2)));
+        assert!(should_exit_cron_loop(ExitCode::from(130)));
         assert!(!should_exit_cron_loop(ExitCode::from(1)));
+        assert!(!should_exit_cron_loop(ExitCode::from(4)));
+        assert!(!should_exit_cron_loop(ExitCode::SUCCESS));
         assert!(!should_exit_cron_loop(ExitCode::SUCCESS));
 
         let (target_addr, target_reqs, target_handle) = spawn_mock_http_server("200 OK").await;
@@ -1210,6 +1410,7 @@ mod tests {
             &args,
             &spec,
             &current_detailed,
+            false,
             2.0,
             &redactor,
             &dispatcher,

@@ -988,7 +988,7 @@ teardown:
         ),
     );
 
-    let child = Command::new(loadbench_bin())
+    let child = isolated_loadbench_command()
         .args(["run", "--allow-loopback", spec_path.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1025,8 +1025,8 @@ teardown:
 
     assert_eq!(
         out.status.code(),
-        Some(2),
-        "expected SIGINT exit 2, stdout={} stderr={}",
+        Some(130),
+        "expected SIGINT exit 130, stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1091,7 +1091,7 @@ teardown:
         ),
     );
 
-    let child = Command::new(loadbench_bin())
+    let child = isolated_loadbench_command()
         .args([
             "run",
             "--allow-loopback",
@@ -1134,8 +1134,8 @@ teardown:
 
     assert_eq!(
         out.status.code(),
-        Some(2),
-        "expected SIGINT exit 2, stdout={} stderr={}",
+        Some(130),
+        "expected SIGINT exit 130, stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

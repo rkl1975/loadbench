@@ -43,10 +43,14 @@ inputs:
     description: "Optional additional CLI flags passed to `loadbench run`"
     required: false
     default: ""
+  require-cosign:
+    description: "Pass --require-cosign to install.sh: fail unless the release checksums verify with cosign (v3.0.0 or later must be on PATH)"
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
-    description: "Exit code returned by loadbench (0=pass, 1=threshold/regression, 2=safety violation, 3=config/input error, 4=runtime error)"
+    description: "Exit code returned by loadbench (frozen v1 contract: 0=pass, 1=threshold/check/regression, 2=circuit-breaker abort or cost cap, 3=config/schema/policy error, 4=internal/I/O/cluster error, 130=SIGINT/Ctrl-C)"
     value: ${{ steps.execute.outputs.exit_code }}
   json-output:
     description: "Path to the run JSON summary"
@@ -65,14 +69,27 @@ runs:
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REQUIRE_COSIGN: ${{ inputs.require-cosign }}
       run: |
         INPUT_VERSION="${INPUT_VERSION:-latest}"
         INSTALL_DIR="${RUNNER_TEMP}/loadbench-bin"
         mkdir -p "${INSTALL_DIR}"
+        INSTALL_ARGS=(--version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}")
+        case "${INPUT_REQUIRE_COSIGN}" in
+          true) INSTALL_ARGS+=(--require-cosign) ;;
+          false|"") ;;
+          *)
+            echo "::error::require-cosign must be 'true' or 'false' (got '${INPUT_REQUIRE_COSIGN}')"
+            exit 3
+            ;;
+        esac
         if [ -f "${GITHUB_ACTION_PATH}/../install.sh" ]; then
-          bash "${GITHUB_ACTION_PATH}/../install.sh" --version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}"
+          bash "${GITHUB_ACTION_PATH}/../install.sh" "${INSTALL_ARGS[@]}"
         else
-          curl -fsSL "https://github.com/rkl1975/loadbench/releases/latest/download/install.sh" | bash -s -- --version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}"
+          curl -q -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 600 \
+            "https://github.com/rkl1975/loadbench/releases/latest/download/install.sh" \
+            | bash -s -- "${INSTALL_ARGS[@]}"
         fi
         echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
 
@@ -174,7 +191,7 @@ runs:
 
     - name: Upload JUnit report
       if: always() && inputs.junit-output != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: loadbench-junit
         path: ${{ inputs.junit-output }}
@@ -182,7 +199,7 @@ runs:
 
     - name: Upload Markdown summary
       if: always() && inputs.markdown-output != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: loadbench-markdown
         path: ${{ inputs.markdown-output }}

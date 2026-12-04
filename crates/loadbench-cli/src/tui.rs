@@ -169,7 +169,7 @@ impl TuiState {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c' | 'C') if ctrl => self.quit_action(now),
+            KeyCode::Char('c' | 'C') if ctrl => self.interrupt_action(now),
             KeyCode::Char(_) if ctrl => None,
             KeyCode::Char('+' | '=') => Some(self.step_rate(1.0)),
             KeyCode::Char('-' | '_') => Some(self.step_rate(-1.0)),
@@ -217,7 +217,21 @@ impl TuiState {
         None
     }
 
-    /// `q` / Ctrl+C: graceful stop first, hard stop when a stop is already in flight.
+    /// Ctrl+C (raw mode turns it into a key, not a signal) is treated as `SIGINT`, so the run
+    /// exits `130`: the first requests a graceful stop, the next (or one after any stop already
+    /// in flight) a hard stop and leaves the TUI.
+    fn interrupt_action(&mut self, now: Instant) -> Option<ControlAction> {
+        let hard = self.stop_requested || self.snapshot.aborted_by_sigint;
+        if hard {
+            self.quit = true;
+        } else {
+            self.stop_requested = true;
+            self.last_stop_at = Some(now);
+        }
+        Some(ControlAction::Interrupt { hard })
+    }
+
+    /// `q`: operator stop — graceful first, hard when a stop is already in flight.
     /// The TUI exits only once the hard stop was requested (or the run finishes).
     fn quit_action(&mut self, now: Instant) -> Option<ControlAction> {
         if self.stop_requested || self.snapshot.aborted_by_sigint {
@@ -265,6 +279,12 @@ impl TuiState {
                             "graceful stop requested (x again: force)".to_string()
                         }
                         ControlAction::ForceStop => "force stop requested".to_string(),
+                        ControlAction::Interrupt { hard: false } => {
+                            "SIGINT: graceful stop requested (Ctrl+C again: force)".to_string()
+                        }
+                        ControlAction::Interrupt { hard: true } => {
+                            "SIGINT: force stop requested".to_string()
+                        }
                     }
                 } else {
                     out.message
@@ -351,11 +371,17 @@ fn empty_snapshot() -> LiveMetricsSnapshot {
 /// Live control action requested from the TUI (M8 #143).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ControlAction {
-    SetRate { rps: f64 },
+    SetRate {
+        rps: f64,
+    },
     Pause,
     Resume,
     Stop,
     ForceStop,
+    /// The Ctrl+C key, treated as `SIGINT` (exit `130`); `hard` for the second one.
+    Interrupt {
+        hard: bool,
+    },
 }
 
 /// Result of applying a [`ControlAction`].
@@ -449,6 +475,11 @@ impl TuiController for LocalRunnerController {
                 self.runner.shutdown_signal().trigger_hard_stop();
                 Ok(ControlOutcome::default())
             }
+            // Same two-stage path as an OS SIGINT, so the run reports `sigint_triggered()`.
+            ControlAction::Interrupt { .. } => {
+                self.runner.shutdown_signal().handle_sigint();
+                Ok(ControlOutcome::default())
+            }
         }
     }
 }
@@ -462,6 +493,7 @@ pub use cluster_controller::spawn_coordinator_tui_controller;
 #[cfg(feature = "cluster")]
 mod cluster_controller {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use loadbench_cluster::grpc::CoordinatorState;
@@ -619,15 +651,21 @@ mod cluster_controller {
             ControlAction::ForceStop => Ok(state
                 .broadcast_stop(run_id, "operator force stop (tui)")
                 .await),
+            ControlAction::Interrupt { .. } => {
+                Ok(state.broadcast_stop(run_id, "operator ctrl-c (tui)").await)
+            }
         }
     }
 
     /// `coordinator --tui`: poll `CoordinatorState::live_event` and execute queued actions.
-    /// The task ends when the controller is dropped.
+    /// The task ends when the controller is dropped. A Ctrl+C key
+    /// ([`ControlAction::Interrupt`]) sets `interrupted` before the stop is broadcast, so the
+    /// coordinator reports it as `SIGINT` (exit `130`).
     #[must_use]
     pub fn spawn_coordinator_tui_controller(
         state: Arc<CoordinatorState>,
         label: impl Into<String>,
+        interrupted: Arc<AtomicBool>,
     ) -> (Arc<ClusterTuiController>, tokio::task::JoinHandle<()>) {
         let (latest_tx, latest_rx) = watch::channel(pb::ClusterLiveEvent::default());
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -644,6 +682,9 @@ mod cluster_controller {
                     }
                     action = rx.recv() => match action {
                         Some(action) => {
+                            if matches!(action, ControlAction::Interrupt { .. }) {
+                                interrupted.store(true, Ordering::SeqCst);
+                            }
                             if let Err(err) = apply_coordinator_action(&state, action).await {
                                 let _ = outcomes_tx.send((action, Err(err)));
                             }
@@ -767,7 +808,12 @@ mod cluster_controller {
                 Duration::from_secs(5),
                 None,
             ));
-            let (ctl, handle) = spawn_coordinator_tui_controller(Arc::clone(&state), "coord");
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let (ctl, handle) = spawn_coordinator_tui_controller(
+                Arc::clone(&state),
+                "coord",
+                Arc::clone(&interrupted),
+            );
             let mut seen = false;
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -786,10 +832,40 @@ mod cluster_controller {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             assert!(state.is_stopped());
+            // An operator force stop is not a SIGINT.
+            assert!(!interrupted.load(Ordering::SeqCst));
             drop(ctl);
             tokio::time::timeout(Duration::from_secs(2), handle)
                 .await
                 .expect("controller task ends when the controller is dropped")
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn coordinator_ctrl_c_key_marks_sigint_before_stopping() {
+            let state = Arc::new(CoordinatorState::new(
+                "tui-sigint",
+                Duration::from_secs(5),
+                None,
+            ));
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let (ctl, handle) = spawn_coordinator_tui_controller(
+                Arc::clone(&state),
+                "coord",
+                Arc::clone(&interrupted),
+            );
+            ctl.apply(ControlAction::Interrupt { hard: false }).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !state.is_stopped() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.is_stopped(), "Ctrl+C key stops the coordinator run");
+            // Set before the stop broadcast, so whoever sees the stop also sees the SIGINT.
+            assert!(interrupted.load(Ordering::SeqCst));
+            drop(ctl);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .unwrap()
                 .unwrap();
         }
 
@@ -800,7 +876,11 @@ mod cluster_controller {
                 Duration::from_secs(5),
                 None,
             ));
-            let (ctl, handle) = spawn_coordinator_tui_controller(Arc::clone(&state), "coord");
+            let (ctl, handle) = spawn_coordinator_tui_controller(
+                Arc::clone(&state),
+                "coord",
+                Arc::new(AtomicBool::new(false)),
+            );
             ctl.apply(ControlAction::Pause).unwrap();
             let mut drained = Vec::new();
             for _ in 0..40 {
@@ -1380,26 +1460,25 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// After the TUI returned, give a still-running run the usual OS Ctrl+C listener (graceful,
-/// then hard stop): `run(false)` installs none because the TUI normally owns Ctrl+C, so a TUI
-/// that failed to start / draw (or closed early) would otherwise leave the run unstoppable.
-fn install_ctrl_c_fallback(
-    signal: &Arc<loadbench_core::engine::ShutdownSignal>,
-    run_finished: bool,
-) -> Option<tokio::task::JoinHandle<()>> {
-    (!run_finished).then(|| signal.spawn_ctrl_c_listener())
-}
-
 /// Execute `runner` while rendering the live `ratatui` dashboard.
 ///
 /// Falls back to non-TUI execution if stdout/stderr is not an interactive TTY.
+///
+/// The run uses `run(false)` (no listener of its own); every OS `SIGINT` the process-wide
+/// `sigint` latch observes — e.g. an external `kill -INT` — is forwarded to the runner for the
+/// whole run (during the TUI and after it closes), and the Ctrl+C key does the same through
+/// [`ControlAction::Interrupt`], so both exit `130`.
 pub async fn run_with_tui(
     runner: Arc<ScenarioRunner>,
     target: String,
+    sigint: &crate::exit_codes::SigintLatch,
 ) -> Result<RunSummary, crate::commands::run::RunOutcomeError> {
+    let forwarder = sigint.forward_to(Arc::clone(runner.shutdown_signal()));
     if !is_interactive_tty() {
+        // No TUI: still `run(false)` + the latch's forwarder, so no SIGINT is missed or
+        // counted twice.
         return runner
-            .run(true)
+            .run(false)
             .await
             .map_err(crate::commands::run::RunOutcomeError::Runner);
     }
@@ -1414,15 +1493,12 @@ pub async fn run_with_tui(
         res
     });
 
-    // Terminal setup / draw failures are non-fatal: the run proceeds without a UI.
+    // Terminal setup / draw failures are non-fatal: the run proceeds without a UI (and stays
+    // stoppable through the forwarded SIGINT).
     let _ = run_controlled_tui(controller, finished_rx).await;
-    let ctrl_c_fallback =
-        install_ctrl_c_fallback(runner.shutdown_signal(), run_handle.is_finished());
 
     let joined = run_handle.await;
-    if let Some(listener) = ctrl_c_fallback {
-        listener.abort();
-    }
+    drop(forwarder);
     match joined {
         Ok(inner) => inner.map_err(crate::commands::run::RunOutcomeError::Runner),
         Err(join_err) => Err(crate::commands::run::RunOutcomeError::Other(
@@ -1678,37 +1754,56 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_fallback_is_installed_only_while_the_run_is_still_going() {
-        use loadbench_core::transport::ShutdownController;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let signal = loadbench_core::engine::ShutdownSignal::new(
-                ShutdownController::new(),
-                ShutdownController::new(),
-            );
-            // TUI failed (or closed) while the run continues: a SIGINT listener is installed.
-            let listener = install_ctrl_c_fallback(&signal, false).expect("listener installed");
-            tokio::task::yield_now().await;
-            assert!(!listener.is_finished(), "listener waits for Ctrl+C");
-            listener.abort();
-            // Run already finished: nothing to install.
-            assert!(install_ctrl_c_fallback(&signal, true).is_none());
-            assert_eq!(signal.stage(), 0);
-        });
+    fn ctrl_c_key_is_a_sigint_interrupt_and_other_ctrl_chars_are_ignored() {
+        let mut s = TuiState::new("t");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            s.handle_key(ctrl_c),
+            Some(ControlAction::Interrupt { hard: false })
+        );
+        assert!(!s.quit);
+        assert_eq!(
+            s.handle_key(ctrl_c),
+            Some(ControlAction::Interrupt { hard: true })
+        );
+        assert!(s.quit);
+        // Upper-case C with Ctrl (e.g. caps lock) is the same key.
+        let ctrl_upper = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL);
+        assert_eq!(
+            TuiState::new("t").handle_key(ctrl_upper),
+            Some(ControlAction::Interrupt { hard: false })
+        );
+        // Ctrl+C after an operator stop (q / x) escalates to a hard SIGINT stop.
+        let mut s = TuiState::new("t");
+        assert_eq!(s.handle_key(ch('x')), Some(ControlAction::Stop));
+        assert_eq!(
+            s.handle_key(ctrl_c),
+            Some(ControlAction::Interrupt { hard: true })
+        );
+        assert!(s.quit);
+        // q / x stay operator stops (not SIGINT).
+        let mut s = TuiState::new("t");
+        assert_eq!(s.handle_key(ch('q')), Some(ControlAction::Stop));
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(TuiState::new("t").handle_key(ctrl_p), None);
     }
 
     #[test]
-    fn ctrl_c_quits_like_q_and_other_ctrl_chars_are_ignored() {
+    fn interrupt_outcome_messages_name_sigint() {
         let mut s = TuiState::new("t");
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(s.handle_key(ctrl_c), Some(ControlAction::Stop));
-        assert_eq!(s.handle_key(ctrl_c), Some(ControlAction::ForceStop));
-        assert!(s.quit);
-        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-        assert_eq!(TuiState::new("t").handle_key(ctrl_p), None);
+        s.record_outcome(
+            ControlAction::Interrupt { hard: false },
+            Ok(ControlOutcome::default()),
+        );
+        assert_eq!(
+            s.message,
+            "SIGINT: graceful stop requested (Ctrl+C again: force)"
+        );
+        s.record_outcome(
+            ControlAction::Interrupt { hard: true },
+            Ok(ControlOutcome::default()),
+        );
+        assert_eq!(s.message, "SIGINT: force stop requested");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod env;
 pub mod lifecycle;
+pub mod strict;
 pub mod tool_handlers;
 pub mod types;
 

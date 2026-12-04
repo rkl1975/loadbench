@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Guides: loadbench</title>
+<meta name="description" content="Guides for loadbench protocols, clusters and the Kubernetes operator, and authentication.">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="../index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="../index.html">Home</a></li>
+<li><a href="../install.html">Install</a></li>
+<li><a href="../verify.html">Verify</a></li>
+<li><a href="../schemas/index.html">Schemas</a></li>
+<li><a href="index.html" aria-current="page">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<h1>Guides</h1>
+<p class="lead">Short overviews of the main areas of loadbench. Each guide links to the full reference in the repository.</p>
+<ul class="cards">
+<li>
+<h2><a href="protocols.html">Protocols and scripting</a></h2>
+<p>Which <code>kind</code> to use for HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSockets, SSE, LLM streaming and mixed journeys, the metrics each records, and the Rhai and WASM hook sandboxes.</p>
+</li>
+<li>
+<h2><a href="operator.html">Clusters and the Kubernetes operator</a></h2>
+<p>Running a coordinator and workers over mTLS, controlling a live run, and declaring runs as <code>LoadTest</code> resources.</p>
+</li>
+<li>
+<h2><a href="auth.html">Authentication</a></h2>
+<p>Authenticating load against your service, reading data from private object stores, and protecting the dashboard and control plane.</p>
+</li>
+</ul>
+<p>For everything else, start at the <a href="https://github.com/rkl1975/loadbench/blob/main/docs/README.md">documentation hub</a>.</p>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

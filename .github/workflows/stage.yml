@@ -149,7 +149,7 @@ jobs:
           done
 
       - name: Upload macOS stage archive artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stage-dist-macos
           path: dist/*
@@ -205,14 +205,14 @@ jobs:
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
 
       - name: Upload stage archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stage-dist-${{ matrix.target }}
           path: dist/*
 
       - name: Upload Linux binary for container packaging
         if: needs.plan.outputs.build_container == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stage-bin-${{ matrix.arch }}
           path: target/${{ matrix.target }}/release/loadbench
@@ -307,7 +307,7 @@ jobs:
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload container SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stage-sbom
           path: loadbench-container.spdx.json
@@ -392,7 +392,7 @@ jobs:
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload operator SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stage-sbom-operator
           path: loadbench-operator-container.spdx.json

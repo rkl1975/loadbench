@@ -1,5 +1,10 @@
 name: Benchmark Suite
 
+# Triggers: workflow_dispatch only while the repository is private (ADR-0017). Once public, a
+# weekly `schedule:` (e.g. `- cron: "0 6 * * 1"`) can be added; RUN_STRESS below already treats
+# scheduled runs as stress runs.
+# Every `uses:` is pinned to a full 40-character commit SHA (Dependabot keeps the pins fresh).
+
 on:
   workflow_dispatch:
     inputs:
@@ -8,8 +13,7 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,14 +22,19 @@ jobs:
   benchmark:
     name: Loopback Benchmark & Size Budgets
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: bench-x86_64-unknown-linux-musl
 

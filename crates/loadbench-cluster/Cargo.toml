@@ -38,7 +38,7 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [build-dependencies]
-protox = "0.8"
+protox = "0.10"
 tonic-build = "0.13"
 
 [dev-dependencies]

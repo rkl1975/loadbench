@@ -174,7 +174,7 @@ runs:
 
     - name: Upload JUnit report
       if: always() && inputs.junit-output != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: loadbench-junit
         path: ${{ inputs.junit-output }}
@@ -182,7 +182,7 @@ runs:
 
     - name: Upload Markdown summary
       if: always() && inputs.markdown-output != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: loadbench-markdown
         path: ${{ inputs.markdown-output }}

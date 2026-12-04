@@ -9714,7 +9714,25 @@ pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), 
 #[cfg(feature = "wasm-hooks")]
 pub fn validate_spec_wasm_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
     let mut hooks = HookCompileCtx::new(redactor, HookKindFilter::WasmOnly, None);
-    validate_spec_hooks_filtered(spec, &mut hooks)
+    validate_spec_hooks_filtered(spec, &mut hooks)?;
+    // Scenario steps are covered above; also validate the spec-level, setup, teardown and
+    // `auth.step` hook blocks so a broken module there fails at validate time, not at run.
+    for (block_path, block) in crate::config::spec_hooks_blocks(spec) {
+        if block_path.starts_with("/scenarios/") {
+            continue;
+        }
+        let max_ops =
+            resolve_effective_max_hook_operations(None, block.max_operations, &block_path)?;
+        for (field, src) in [
+            ("before_request", block.before_request.as_ref()),
+            ("after_response", block.after_response.as_ref()),
+        ] {
+            if let Some(src) = src.filter(|src| hooks.filter.includes(src)) {
+                hooks.compile_source(src, &format!("{block_path}/{field}"), max_ops)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]

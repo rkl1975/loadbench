@@ -232,3 +232,107 @@ fn garbage_bytes_are_rejected_not_panicked() {
         assert!(matches!(err, WasmHookError::Compile(_)), "{err:?}");
     }
 }
+
+#[test]
+fn out_of_bounds_out_ptr_with_present_header_and_var_returns_invalid_code() {
+    // The header / var exist, so the host reaches the write step; an out_ptr beyond the 1-page
+    // memory must come back as -2 (documented "out-of-bounds pointer"), not a trap or panic.
+    for out_ptr in [65_536i64, 65_535 + 16, 0x7fff_ffff, -1] {
+        let src = format!(
+            r#"(module {IMPORTS}
+                (memory (export "memory") 1)
+                (data (i32.const 0) "x-a")
+                (data (i32.const 8) "k")
+                (func (export "before_request") (result i32)
+                    (if (i32.ne (call $req_get_header (i32.const 0) (i32.const 3) (i32.const {out_ptr}) (i32.const 16)) (i32.const -2))
+                        (then unreachable))
+                    (if (i32.ne (call $get_var (i32.const 8) (i32.const 1) (i32.const {out_ptr}) (i32.const 16)) (i32.const -2))
+                        (then unreachable))
+                    i32.const 0))"#
+        );
+        let hook = compile_src(&src, WasmHookConfig::with_max_fuel(100_000)).expect("compile");
+        let mut req = HookRequest::default();
+        req.headers.insert("x-a".into(), "value".into());
+        req.vars.insert("k".into(), "vv".into());
+        hook.run_before_request(&mut req)
+            .unwrap_or_else(|e| panic!("out_ptr={out_ptr}: {e:?}"));
+    }
+}
+
+#[test]
+fn present_header_and_var_are_written_when_out_ptr_is_in_bounds() {
+    // Control for the test above: with a valid out_ptr the same calls return the value length,
+    // proving the -2 above comes from the bounds check and not from a missing header / var.
+    let src = format!(
+        r#"(module {IMPORTS}
+            (memory (export "memory") 1)
+            (data (i32.const 0) "x-a")
+            (data (i32.const 8) "k")
+            (func (export "before_request") (result i32)
+                (if (i32.ne (call $req_get_header (i32.const 0) (i32.const 3) (i32.const 64) (i32.const 16)) (i32.const 5))
+                    (then unreachable))
+                (if (i32.ne (call $get_var (i32.const 8) (i32.const 1) (i32.const 64) (i32.const 16)) (i32.const 2))
+                    (then unreachable))
+                i32.const 0))"#
+    );
+    let hook = compile_src(&src, WasmHookConfig::with_max_fuel(100_000)).expect("compile");
+    let mut req = HookRequest::default();
+    req.headers.insert("x-a".into(), "value".into());
+    req.vars.insert("k".into(), "vv".into());
+    hook.run_before_request(&mut req).expect("in-bounds write");
+}
+
+fn spec_with_broken_wasm_only_in(section: &str) -> loadbench_core::config::Spec {
+    // "bm90IHdhc20=" is base64 for "not wasm": well-formed base64, not a module.
+    let broken = r#"hooks:
+      before_request:
+        wasm_inline: "bm90IHdhc20=""#;
+    let setup = if section == "setup" {
+        format!("setup:\n  - post: \"/login\"\n    {broken}\n")
+    } else {
+        String::new()
+    };
+    let teardown = if section == "teardown" {
+        format!("teardown:\n  - post: \"/logout\"\n    {broken}\n")
+    } else {
+        String::new()
+    };
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9"
+{setup}{teardown}phases:
+  - name: "p"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s"
+    steps:
+      - get: "/"
+"#
+    );
+    loadbench_core::config::validate_str_with_env(
+        &yaml,
+        &loadbench_core::config::ProcessEnv,
+        loadbench_core::config::EnvOptions::default(),
+    )
+    .expect("spec parses")
+    .spec
+    .expect("materialized")
+}
+
+#[test]
+fn validate_spec_wasm_hooks_walks_setup_and_teardown_blocks() {
+    use loadbench_core::safety::Redactor;
+    for section in ["setup", "teardown"] {
+        let spec = spec_with_broken_wasm_only_in(section);
+        let err = loadbench_core::engine::validate_spec_wasm_hooks(&spec, &Redactor::new())
+            .expect_err("broken module in setup/teardown must fail validation");
+        assert!(
+            err.to_string().to_lowercase().contains("wasm"),
+            "{section}: {err}"
+        );
+    }
+}

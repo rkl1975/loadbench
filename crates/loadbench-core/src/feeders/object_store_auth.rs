@@ -433,22 +433,31 @@ impl BearerTokenSource {
                 "gs:// service account token_uri is not a valid URL for '{raw_uri}'"
             ))
         })?;
-        if !matches!(token_url.scheme(), "http" | "https") || token_url.host_str().is_none() {
+        // The key file is user-supplied: its token_uri receives a signed assertion, so it must
+        // be HTTPS and must not widen the operator's SSRF policy (S3-5).
+        if token_url.scheme() != "https" || token_url.host_str().is_none() {
             return Err(FeederError::ObjectStore(
-                "gs:// service account token_uri must be an http(s) URL".to_string(),
+                "gs:// service account token_uri must be an https URL".to_string(),
             ));
         }
+        let token_host = token_url
+            .host_str()
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
+            .unwrap_or_default();
+        base.validate_host(&token_host).map_err(|_| {
+            FeederError::ObjectStore(
+                "gs:// service account token_uri host is not in safety.allow_hosts".to_string(),
+            )
+        })?;
         let token_uri: Uri = token_url.as_str().parse().map_err(|_| {
             FeederError::ObjectStore("gs:// service account token_uri is invalid".to_string())
         })?;
         let policy = SsrfPolicy {
-            allow_hosts: token_url
-                .host_str()
-                .map(|h| vec![h.trim_start_matches('[').trim_end_matches(']').to_owned()])
-                .unwrap_or_default(),
+            allow_hosts: vec![token_host],
             allow_loopback: base.allow_loopback.clone(),
             allow_private_cidrs: base.allow_private_cidrs,
-            allow_metadata: base.allow_metadata,
+            // A token endpoint is never a cloud metadata service.
+            allow_metadata: false,
             respect_proxy_env: false,
             max_redirects: 0,
         };

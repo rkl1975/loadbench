@@ -1,6 +1,7 @@
 //! Offline integration tests for authenticated object-store feeders (ADR-0015, #150 / #178):
 //! S3 SigV4, GCS service-account bearer tokens, Azure Shared Key / SAS, redirect stripping and
-//! re-signing, and secret-free error messages. All servers are plain-HTTP loopback mocks.
+//! re-signing, and secret-free error messages. Servers are loopback mocks (plain HTTP, or HTTPS
+//! with an rcgen test CA for the GCS token endpoint, which must be `https`).
 #![cfg(feature = "object-store")]
 
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ use loadbench_core::engine::secret_files::SecretFileSource;
 use loadbench_core::feeders::object_store::HttpRangeStore;
 use loadbench_core::feeders::{Feeder, FeederError, FeederOptions, ObjectStoreAuthOptions};
 use loadbench_core::safety::{Redactor, SsrfPolicy};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const ACCESS_KEY: &str = "AKIDEXAMPLE";
@@ -97,38 +98,88 @@ type Responder = Arc<dyn Fn(&Captured) -> Reply + Send + Sync>;
 type Seen = Arc<std::sync::Mutex<Vec<Captured>>>;
 
 async fn spawn_mock(responder: Responder) -> (u16, Seen, tokio::task::JoinHandle<()>) {
+    spawn_mock_with_tls(responder, None).await
+}
+
+async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    seen: Seen,
+    responder: Responder,
+) {
+    let Some(req) = read_request(&mut stream).await else {
+        return;
+    };
+    let (status, headers, body) = responder(&req);
+    let is_head = req.method == "HEAD";
+    seen.lock().unwrap().push(req);
+    let mut out = format!(
+        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (n, v) in headers {
+        out.push_str(&format!("{n}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    let _ = stream.write_all(out.as_bytes()).await;
+    if !is_head {
+        let _ = stream.write_all(&body).await;
+    }
+    let _ = stream.shutdown().await;
+}
+
+async fn spawn_mock_with_tls(
+    responder: Responder,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> (u16, Seen, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = Arc::clone(&seen);
     let handle = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        while let Ok((stream, _)) = listener.accept().await {
             let seen = Arc::clone(&seen2);
             let responder = Arc::clone(&responder);
+            let tls = tls.clone();
             tokio::spawn(async move {
-                let Some(req) = read_request(&mut stream).await else {
-                    return;
-                };
-                let (status, headers, body) = responder(&req);
-                let is_head = req.method == "HEAD";
-                seen.lock().unwrap().push(req);
-                let mut out = format!(
-                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
-                    body.len()
-                );
-                for (n, v) in headers {
-                    out.push_str(&format!("{n}: {v}\r\n"));
+                match tls {
+                    Some(acceptor) => {
+                        if let Ok(s) = acceptor.accept(stream).await {
+                            serve_one(s, seen, responder).await;
+                        }
+                    }
+                    None => serve_one(stream, seen, responder).await,
                 }
-                out.push_str("\r\n");
-                let _ = stream.write_all(out.as_bytes()).await;
-                if !is_head {
-                    let _ = stream.write_all(&body).await;
-                }
-                let _ = stream.shutdown().await;
             });
         }
     });
     (port, seen, handle)
+}
+
+/// rcgen test CA PEM + a TLS acceptor for a `127.0.0.1` certificate signed by it.
+fn test_tls() -> (Vec<u8>, tokio_rustls::TlsAcceptor) {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let srv_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+        srv_key.serialize_der(),
+    ));
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![srv_cert.der().clone()], key)
+    .unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (
+        ca_cert.pem().into_bytes(),
+        tokio_rustls::TlsAcceptor::from(Arc::new(cfg)),
+    )
 }
 
 /// Serve `DATA` with `Range` support.
@@ -468,13 +519,14 @@ async fn gs_service_account_token_is_exchanged_cached_and_sent_as_bearer() {
             range_reply(req)
         }
     });
-    let (port, seen, _h) = spawn_mock(responder).await;
+    let (ca_pem, acceptor) = test_tls();
+    let (port, seen, _h) = spawn_mock_with_tls(responder, Some(acceptor)).await;
     let sa = serde_json::json!({
         "type": "service_account",
         "client_email": "svc@demo.iam.gserviceaccount.com",
         "private_key_id": "kid-1",
         "private_key": rsa_pem(),
-        "token_uri": format!("http://127.0.0.1:{port}/token"),
+        "token_uri": format!("https://127.0.0.1:{port}/token"),
     });
     let mut files = BTreeMap::new();
     files.insert(
@@ -485,10 +537,11 @@ async fn gs_service_account_token_is_exchanged_cached_and_sent_as_bearer() {
     let options = ObjectStoreAuthOptions {
         secret_files: SecretFileSource::preloaded(files),
         redactor: Some(redactor.clone()),
+        custom_ca_pem: Some(ca_pem),
         ..Default::default()
     };
     let cfg = store_cfg(|o| {
-        o.endpoint_url = Some(format!("http://127.0.0.1:{port}"));
+        o.endpoint_url = Some(format!("https://127.0.0.1:{port}"));
         o.credentials_file = Some("/jail/sa.json".into());
     });
     let store = HttpRangeStore::with_object_store(
@@ -520,6 +573,64 @@ async fn gs_service_account_token_is_exchanged_cached_and_sent_as_bearer() {
     }
     // The fetched token is tainted.
     assert!(!redactor.scrub_str(GCS_TOKEN).contains(GCS_TOKEN));
+}
+
+/// S3-5: a key file's `token_uri` must be `https`, must stay inside `safety.allow_hosts`, and
+/// can never reach link-local / metadata addresses even when the base policy allows them.
+#[tokio::test]
+async fn gs_service_account_token_uri_cannot_widen_ssrf_policy() {
+    let open = |token_uri: &str, base: SsrfPolicy| {
+        let sa = serde_json::json!({
+            "type": "service_account",
+            "client_email": "svc@demo.iam.gserviceaccount.com",
+            "private_key_id": "kid-1",
+            "private_key": rsa_pem(),
+            "token_uri": token_uri,
+        });
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/jail/sa.json".to_string(),
+            serde_json::to_vec(&sa).unwrap(),
+        );
+        let options = ObjectStoreAuthOptions {
+            secret_files: SecretFileSource::preloaded(files),
+            ..Default::default()
+        };
+        let cfg = store_cfg(|o| {
+            o.endpoint_url = Some("https://storage.example.test".into());
+            o.credentials_file = Some("/jail/sa.json".into());
+        });
+        HttpRangeStore::with_object_store("gs://bkt/obj.csv", base, Some(&cfg), &options)
+    };
+    let permissive = SsrfPolicy {
+        allow_loopback: Some(Vec::new()),
+        allow_metadata: true,
+        allow_private_cidrs: true,
+        ..SsrfPolicy::default()
+    };
+    for uri in [
+        "http://127.0.0.1:9/token",
+        "http://169.254.169.254/computeMetadata/v1/token",
+    ] {
+        let err = open(uri, permissive.clone()).unwrap_err().to_string();
+        assert!(err.contains("must be an https URL"), "{uri}: {err}");
+    }
+
+    // https to a metadata IP: building succeeds, but the fetch is blocked by the SSRF policy
+    // (metadata never allowed for token endpoints), so no bearer token is ever produced.
+    let store = open("https://169.254.169.254/token", permissive.clone()).unwrap();
+    let err = store.get_range(0, 2).await.unwrap_err().to_string();
+    assert!(err.contains("SSRF policy blocked 169.254.169.254"), "{err}");
+
+    // An operator allow-list is not widened by the key file.
+    let restricted = SsrfPolicy {
+        allow_hosts: vec!["storage.example.test".into()],
+        ..SsrfPolicy::default()
+    };
+    let err = open("https://oauth2.evil.test/token", restricted)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not in safety.allow_hosts"), "{err}");
 }
 
 #[tokio::test]

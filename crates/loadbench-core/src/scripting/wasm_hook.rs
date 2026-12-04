@@ -384,6 +384,10 @@ impl WasmHook {
             .set_max_recursion_depth(config.effective_call_depth())
             .enforced_limits(EnforcedLimits::strict());
         let engine = Engine::new(&wasm_config);
+        // Validate the whole binary before translation: wasmi's translator debug-asserts on
+        // some invalid bodies (e.g. an opcode after a function's final `end`, found by
+        // fuzzing), so untrusted bytes must never reach `Module::new` unvalidated.
+        Module::validate(&engine, bytes).map_err(|err| WasmHookError::Compile(err.to_string()))?;
         let module =
             Module::new(&engine, bytes).map_err(|err| WasmHookError::Compile(err.to_string()))?;
 
@@ -1203,6 +1207,40 @@ mod tests {
         );
         let err = WasmHook::compile(&bytes, WasmHookConfig::default()).expect_err("start fn");
         assert!(matches!(err, WasmHookError::Compile(_)), "{err:?}");
+    }
+
+    /// Fuzz regression (#161): a function body with an opcode after its final `end`
+    /// (`i32.const 0; end; nop`) is invalid Wasm. wasmi's translator hit a debug assertion on
+    /// it; `compile` now validates first and must return `Compile`, never panic.
+    #[test]
+    fn rejects_trailing_opcode_after_final_end_without_panicking() {
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        // type section: one type `() -> i32`
+        bytes.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f]);
+        // function section: one function of type 0
+        bytes.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        // export section: `before_request` = func 0
+        bytes.extend_from_slice(&[0x07, 0x12, 0x01, 0x0e]);
+        bytes.extend_from_slice(b"before_request");
+        bytes.extend_from_slice(&[0x00, 0x00]);
+        // code section: body = no locals; i32.const 0; end; nop
+        bytes.extend_from_slice(&[0x0a, 0x07, 0x01, 0x05, 0x00, 0x41, 0x00, 0x0b, 0x01]);
+
+        let outcome = std::panic::catch_unwind(|| {
+            WasmHook::compile(&bytes, WasmHookConfig::default()).map(|_| ())
+        });
+        let err = outcome
+            .expect("compile must not panic on invalid modules")
+            .expect_err("trailing opcode after the final `end` is invalid");
+        assert!(matches!(err, WasmHookError::Compile(_)), "{err:?}");
+
+        // The same module without the trailing `nop` is valid (the fixture itself is sound).
+        let mut valid = bytes.clone();
+        valid.pop();
+        let code_section = valid.len() - 8;
+        valid[code_section + 1] = 0x06; // section size
+        valid[code_section + 3] = 0x04; // body size
+        WasmHook::compile(&valid, WasmHookConfig::default()).expect("valid module compiles");
     }
 
     #[test]

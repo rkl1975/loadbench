@@ -15,8 +15,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+# Least privilege: the workflow-level token has no scopes; each job asks for `contents: read` only.
+permissions: {}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -30,6 +30,8 @@ jobs:
   rust-all:
     name: Rust (all-features, fmt)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -57,7 +59,8 @@ jobs:
         run: cargo nextest run --workspace --exclude loadbench-operator --all-features -E 'binary(proptest_invariants)' --no-fail-fast
 
       - name: Run tests (all-features, nextest)
-        run: cargo nextest run --workspace --exclude loadbench-operator --all-features --no-fail-fast
+        # proptest_invariants already ran in its own step above; exclude it so it runs once.
+        run: cargo nextest run --workspace --exclude loadbench-operator --all-features -E 'not binary(proptest_invariants)' --no-fail-fast
 
       - name: Run doctests (all-features)
         run: cargo test --workspace --exclude loadbench-operator --doc --all-features
@@ -66,6 +69,8 @@ jobs:
     name: Rust (no-default-features)
     if: ${{ inputs.mode == 'full' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -95,6 +100,8 @@ jobs:
     name: Rust (feature-clippy)
     if: ${{ inputs.mode == 'full' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -119,6 +126,8 @@ jobs:
     name: Rust (operator, Linux-only)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -171,8 +180,10 @@ jobs:
     name: Security (gitleaks, deny)
     runs-on: ubuntu-latest
     permissions:
+      # workflow_dispatch only: gitleaks scans the checked-out history and needs no PR API access.
+      # Add `pull-requests: read` here if a `pull_request` trigger is enabled after the repository
+      # goes public (gitleaks-action then lists the PR's commits through the API).
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

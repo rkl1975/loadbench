@@ -4,16 +4,40 @@
 
 ## Exit Codes Quick Lookup
 
+The exit codes `0`, `1`, `2`, `3`, `4`, and `130` are frozen for `v1.x` (see the [v1 Compatibility Guarantee](./compatibility-v1.md)). `0` means pass (including a `compare` verdict of `inconclusive`).
+
 | Code | Diagnosis | How to Fix |
 | :--- | :--- | :--- |
-| **`1`** | Threshold, feeder exhaustion (`error`), or `--baseline` regression failed | Inspect printed threshold summary / Markdown diff; increase `--min-samples` if sample noise is too high (`< 100`), or fix upstream regression |
-| **`2`** | `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or `SIGINT` received | Check upstream `5xx` errors in `RunReport.errors`; tune `safety.abort_on.min_samples` (default `20`) if early startup blips trip prematurely; for a cost-cap stop inspect `summary.llm_cost` and raise the cap or lower `max_tokens` / VUs |
-| **`3`** | Invalid YAML, schema error, unset `${ENV}`, disabled Cargo feature (`UnsupportedFeature`, including `object-store` / `wasm-hooks`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEM, invalid Rhai or WASM hook, SSRF/`--policy` violation, unpriced non-loopback LLM model, missing LLM `max_tokens` under an operator / MCP cost cap, external LLM target rejected by `loadbench mcp`, cluster feature-parity mismatch, unreadable baseline, or invalid CLI arguments | Export missing env vars (or use `--allow-unresolved-env` with `validate`), rebuild with `--features <name>` or `--all-features`, pass `--allow-non-loopback-metrics` for non-loopback `/metrics`, check `line:col` schema errors, or opt in explicitly (e.g. `--allow-loopback`, `--allow-wasm`, `--allow-object-store`) |
+| **`1`** | Threshold / check, feeder exhaustion (`error`), `--baseline` / `diff` regression, or significant `compare` regression failed | Inspect printed threshold summary / Markdown diff; increase `--min-samples` if sample noise is too high (`< 100`), or fix upstream regression |
+| **`2`** | `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or a cluster worker dropped under `--on-worker-drop abort` | Check upstream `5xx` errors in `RunReport.errors`; tune `safety.abort_on.min_samples` (default `20`) if early startup blips trip prematurely; for a cost-cap stop inspect `summary.llm_cost` and raise the cap or lower `max_tokens` / VUs; for a worker drop check worker connectivity or use `--on-worker-drop continue` / `rebalance` |
+| **`3`** | Invalid YAML, schema error, unset `${ENV}`, disabled Cargo feature (`UnsupportedFeature`, including `object-store` / `wasm-hooks`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEM, invalid Rhai or WASM hook, SSRF/`--policy` violation, unpriced non-loopback LLM model, missing LLM `max_tokens` under an operator / MCP cost cap, external LLM target rejected by `loadbench mcp`, cluster feature-parity mismatch, unreadable baseline, pre-flight failure, invalid CLI arguments, or any `loadbench validate --strict` hygiene warning | Export missing env vars (or use `--allow-unresolved-env` with `validate`), rebuild with `--features <name>` or `--all-features`, pass `--allow-non-loopback-metrics` for non-loopback `/metrics`, check `line:col` schema errors, fix each `--strict` warning by its JSON pointer (see [below](#loadbench-validate---strict-exits-3-with-hygiene-warnings)), or opt in explicitly (e.g. `--allow-loopback`, `--allow-wasm`, `--allow-object-store`) |
 | **`4`** | Internal runtime, I/O, or distributed cluster failure | Check coordinator/worker connectivity, file write permissions, and stderr logs |
+| **`130`** | Interrupted by `SIGINT` / Ctrl-C (any subcommand: `run`, `coordinator`, `schedule`, `find-limit`, `replay`, ...) | Expected after a manual Ctrl-C (or a CI job cancellation that sends `SIGINT`); see [below](#run-exits-130-after-ctrl-c) |
 
 ---
 
 ## Common Issues
+
+### Run Exits `130` After Ctrl-C
+
+Since `v1.0.0`, `SIGINT` (Ctrl-C) exits `130` on every subcommand (it used to exit `2` for `run`, `schedule`, `find-limit`, and `replay`). The first Ctrl-C stops new iterations and drains in-flight work and `teardown` within `timeouts.graceful_stop`; a second Ctrl-C forces an immediate hard stop. Both exit `130`. A circuit-breaker (`abort_on`) or cost-cap abort still exits `2`, and feeder exhaustion with `on_exhausted: error` still exits `1`, even though they also stop the run early.
+- CI scripts that treated `2` as "interrupted" should match `130` instead, and keep `2` for "aborted by a safety breaker".
+- Do not use an interrupted run as a `--baseline` or as a `compare` sample.
+
+### `loadbench validate --strict` Exits `3` With Hygiene Warnings
+
+`--strict` prints one warning per line on stderr, each with the JSON-pointer path of the offending field, and exits `3` if there is at least one warning (plain `validate` still exits `0` for a valid spec). The rules:
+- **Plaintext non-loopback URLs:** a target / base URL, MCP endpoint, or telemetry `endpoint` using `http://` or `ws://` to a host other than `127.0.0.0/8`, `::1`, or `localhost`. Fix: switch to `https://` / `wss://`, or point it at a loopback address for local testing.
+- **Plaintext remote feeders:** a remote feeder `path` fetched over `http://` from a non-loopback host. Fix: serve it over `https://`, use an authenticated `s3://` / `gs://` / `az://` object-store URI, or copy the file locally. `https://` and object-store feeders are not flagged, because their integrity cannot be checked offline; local feeders are never flagged.
+- There are no deprecated-field warnings in `1.0.0` (no `v0.x` aliases exist); deprecations added later in `1.x` will be reported through the same channel.
+- Specs that use `${ENV}` placeholders need `--allow-unresolved-env` (or the variables exported) so `--strict` can get past env resolution. Every `loadbench` spec in [`examples/`](../examples/) passes `loadbench validate --strict`.
+
+### `install.sh` Fails Verification
+
+- **`SHA256SUMS.txt` mismatch:** the archive's SHA-256 does not match its entry in the release's `SHA256SUMS.txt` (or the archive has no entry). Re-run the installer to rule out a truncated download or a caching proxy; if it persists, do not install the binary, and report it as described in [`SECURITY.md`](../SECURITY.md).
+- **`cosign` missing with `--require-cosign`:** `--require-cosign` fails closed when `cosign` is not on `PATH` or the release has no `SHA256SUMS.txt.bundle`. Install [`cosign`](https://github.com/sigstore/cosign), or drop the flag to fall back to checksum-only verification. Releases cut while the repository was private have no `.bundle` files (signing is gated on a public repository), so `--require-cosign` cannot succeed for them.
+- **`cosign verify-blob` fails:** the bundle does not match `SHA256SUMS.txt` or was not issued to this repository's `release.yml` on `refs/heads/main` (`--certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'`, issuer `https://token.actions.githubusercontent.com`). This always aborts the install, with or without `--require-cosign`. Treat it as a possible tampering signal and verify manually using [`SECURITY.md`](../SECURITY.md).
+- **`LOADBENCH_REPO` is set:** the installer refuses to download from a repository other than `rkl1975/loadbench` unless you also pass `--allow-custom-repo`. Unset the variable (`unset LOADBENCH_REPO`), or, for a fork or mirror you trust, run `LOADBENCH_REPO=<owner>/<repo> bash install.sh --allow-custom-repo`.
 
 ### `"SSRF policy blocked <ip>:<port> (...)"` (Loopback / Private IP)
 

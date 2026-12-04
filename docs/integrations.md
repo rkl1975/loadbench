@@ -150,10 +150,10 @@ Declaratively wired via top-level `telemetry:` in `loadbench.yaml` across `loadb
 
 ## 6. GitHub Action (`loadbench-action`)
 
-Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`):
+Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`). The action installs `loadbench` through [`install.sh`](../install.sh), so the binary is checked against the release `SHA256SUMS.txt` (see [`SECURITY.md`](../SECURITY.md)).:
 
 ```yaml
-- uses: rkl1975/loadbench/action@v0.3.0
+- uses: rkl1975/loadbench/action@v1.0.0
   with:
     spec: examples/ci-baseline-gate.yaml
     policy: examples/operator-policy.yaml
@@ -164,4 +164,4 @@ Implemented in [`action/action.yml`](../action/action.yml) (with `version` defau
     version: "latest"
 ```
 
-Outputs `exit-code` (`0–4`), `json-output`, `junit-output`, and `markdown-output` for direct PR comment workflows and test-result annotations.
+Outputs `exit-code` (the frozen v1 codes `0`–`4`, or `130` if the run is interrupted by `SIGINT`; see [Getting Started](./getting-started.md#deterministic-exit-codes-frozen-in-v100)), `json-output`, `junit-output`, and `markdown-output` for direct PR comment workflows and test-result annotations. To also fail the job on plaintext non-loopback URLs in the spec, run `loadbench validate --strict` (exit `3` on any warning) in an earlier step.

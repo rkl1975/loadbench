@@ -40,7 +40,7 @@
 <li>The spec schema <a href="schemas/v1.json"><code>/schemas/v1.json</code></a> (<code>version: "1"</code>). See the <a href="schemas/index.html">schema registry</a>.</li>
 <li>The <code>RunReport</code> JSON format, <code>schema_version: "1.0"</code>.</li>
 <li>The process <a href="#exit-codes">exit codes</a> below, so CI pipelines can branch on them.</li>
-<li><code>loadbench validate --strict</code>, which flags insecure production patterns such as plaintext <code>http://</code> or <code>ws://</code> targets on non-loopback hosts.</li>
+<li><code>loadbench validate --strict</code>, which flags insecure production patterns such as plaintext <code>http://</code>, <code>ws://</code> or <code>grpc://</code> targets on non-loopback hosts.</li>
 </ul>
 
 <h2 id="install">Quick install</h2>
@@ -68,7 +68,7 @@ loadbench run --output-json baseline.json loadbench.yaml
 loadbench run --baseline baseline.json --output-json current.json loadbench.yaml</code></pre>
 
 <h2 id="exit-codes">Exit codes</h2>
-<p>These values are part of the v1 contract and apply to every subcommand.</p>
+<p>These values are part of the v1 contract. <code>130</code> applies to the subcommands that run load; the long-running server modes handle Ctrl-C differently (see the last row).</p>
 <div class="table-scroll" role="region" aria-label="loadbench process exit codes" tabindex="0">
 <table>
 <caption>loadbench process exit codes</caption>
@@ -81,7 +81,7 @@ loadbench run --baseline baseline.json --output-json current.json loadbench.yaml
 <tr><td><code>2</code></td><td>Aborted by a guardrail: the <code>abort_on</code> circuit breaker, the LLM cost cap (<code>--max-cost-usd</code>), or a cluster worker drop under <code>--on-worker-drop abort</code>.</td></tr>
 <tr><td><code>3</code></td><td>Configuration, schema, policy, SSRF or pre-flight error; a feature not compiled into this binary; invalid CLI arguments; or any <code>validate --strict</code> warning.</td></tr>
 <tr><td><code>4</code></td><td>Internal, I/O or cluster error.</td></tr>
-<tr><td><code>130</code></td><td>Interrupted by <code>SIGINT</code> (Ctrl-C) in <code>run</code>, <code>schedule</code>, <code>find-limit</code>, <code>replay</code> or the cluster commands (<code>coordinator</code>, <code>worker</code>).</td></tr>
+<tr><td><code>130</code></td><td>Interrupted by <code>SIGINT</code> (Ctrl-C) in a subcommand that runs load: <code>run</code>, <code>schedule</code>, <code>find-limit</code>, <code>replay</code> or <code>coordinator --spec</code>, including the Ctrl+C key in the interactive TUI. The server modes <code>ui</code>, <code>worker</code> and <code>coordinator</code> without <code>--spec</code> shut down gracefully and exit <code>0</code>; <code>mcp</code> is killed by the default <code>SIGINT</code> action, which shells report as <code>130</code>.</td></tr>
 </tbody>
 </table>
 </div>

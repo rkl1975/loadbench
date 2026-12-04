@@ -55,7 +55,7 @@ bash install.sh --require-cosign</code></pre>
 <tr><td><code>-v</code>, <code>--version &lt;TAG&gt;</code></td><td>Release tag to install, for example <code>v1.0.0</code>. Default: the latest release. Also read from <code>LOADBENCH_VERSION</code>.</td></tr>
 <tr><td><code>-d</code>, <code>--install-dir &lt;DIR&gt;</code></td><td>Destination directory. Default: <code>/usr/local/bin</code> when running as root and it is writable, otherwise <code>~/.local/bin</code>. Also read from <code>LOADBENCH_INSTALL_DIR</code>.</td></tr>
 <tr><td><code>--require-cosign</code></td><td>Fail closed unless the release's <code>SHA256SUMS.txt</code> verifies against its Sigstore bundle (<code>SHA256SUMS.txt.bundle</code>) with <code>cosign</code>. Without this flag, a missing bundle or a missing <code>cosign</code> only prints a warning.</td></tr>
-<tr><td><code>--allow-custom-repo</code></td><td>Allow <code>LOADBENCH_REPO</code> to point the installer at a fork. The repository is pinned to <code>rkl1975/loadbench</code>; setting <code>LOADBENCH_REPO</code> without this flag is an error.</td></tr>
+<tr><td><code>--allow-custom-repo</code></td><td>Allow <code>LOADBENCH_REPO</code> to point the installer at a mirror of the official <code>rkl1975/loadbench</code> releases. The Cosign signer identity stays pinned to the official release workflow, so releases signed by a fork fail verification. The repository is pinned to <code>rkl1975/loadbench</code>; setting <code>LOADBENCH_REPO</code> without this flag is an error.</td></tr>
 <tr><td><code>-h</code>, <code>--help</code></td><td>Print usage.</td></tr>
 </tbody>
 </table>
@@ -64,7 +64,7 @@ bash install.sh --require-cosign</code></pre>
 <h3 id="what-it-checks">What the installer verifies</h3>
 <ol>
 <li>It downloads the archive for your platform and the release's <code>SHA256SUMS.txt</code>, and refuses to install if the archive's SHA-256 does not match.</li>
-<li>When <code>cosign</code> is installed and the release has <code>SHA256SUMS.txt.bundle</code>, it verifies that bundle, pinned to the release workflow identity shown on the <a href="verify.html#cosign-blob">verify page</a>. A bundle that fails verification always stops the install.</li>
+<li>When <code>cosign</code> is installed and the release has <code>SHA256SUMS.txt.bundle</code>, it verifies that bundle, pinned to the release workflow identity shown on the <a href="verify.html#cosign-blob">verify page</a>. A bundle that fails verification always stops the install. Use cosign v3.x (v2.4 is the minimum that can verify these bundles); if verification fails with an older cosign, upgrade it first.</li>
 <li>With <code>--require-cosign</code>, a missing bundle or a missing <code>cosign</code> also stops the install, so it never silently falls back to checksums only.</li>
 </ol>
 <div class="note">
@@ -82,7 +82,7 @@ brew install loadbench</code></pre>
 <p>The Kubernetes operator ships separately as <code>ghcr.io/rkl1975/loadbench-operator</code>; see the <a href="guides/operator.html">operator guide</a>. For production, pin images by digest and verify them as described in <a href="verify.html#images">verifying images</a>.</p>
 
 <h2 id="source">Build from source</h2>
-<p>Requires Rust 1.85 or newer (edition 2024). No OpenSSL, <code>protoc</code> or other system libraries are needed; TLS uses <code>rustls</code> with <code>ring</code>, which only needs a C compiler.</p>
+<p>Requires Rust 1.90 or newer (current stable recommended). No OpenSSL, <code>protoc</code> or other system libraries are needed; TLS uses <code>rustls</code> with <code>ring</code>, which only needs a C compiler.</p>
 <pre><code>git clone https://github.com/rkl1975/loadbench.git
 cd loadbench
 
@@ -102,7 +102,7 @@ cargo build --release -p loadbench-cli --all-features</code></pre>
 <tr><td><code>http3</code></td><td>HTTP/3 over QUIC (<code>kind: http3</code>)</td></tr>
 <tr><td><code>llm</code></td><td>LLM streaming profiles, agentic loops and the cost ledger (<code>kind: llm</code>); implies <code>protocols</code></td></tr>
 <tr><td><code>scripting</code></td><td>Sandboxed Rhai hooks</td></tr>
-<tr><td><code>wasm-hooks</code></td><td>Sandboxed WASM hooks (only in <code>--all-features</code> builds)</td></tr>
+<tr><td><code>wasm-hooks</code></td><td>Sandboxed WASM hooks (<code>wasmi</code>). Off by default like every feature: enable it with <code>--features wasm-hooks</code> or <code>--all-features</code>; release archives include it</td></tr>
 <tr><td><code>telemetry</code></td><td>Prometheus <code>/metrics</code>, Remote Write and OTLP export</td></tr>
 <tr><td><code>cluster</code></td><td><code>certs</code>, <code>coordinator</code> and <code>worker</code> commands</td></tr>
 <tr><td><code>object-store</code></td><td><code>s3://</code>, <code>gs://</code> and <code>az://</code> feeders and the <code>index</code> command</td></tr>

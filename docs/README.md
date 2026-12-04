@@ -2,7 +2,7 @@
 
 Welcome to the official documentation for **`loadbench`** (`https://loadbench.dev`) — a zero-compile, single-binary Rust load testing engine for **local AI-driven testing**, **CI/CD SLO & regression gates**, and **distributed mTLS clusters**.
 
-These docs describe **`v1.0.0` (GA)**. The v1 spec schema, `RunReport` `schema_version: "1.0"`, and exit codes (`0`, `1`, `2`, `3`, `4`, `130`) are frozen for the `1.x` line under an additive-only policy — see the [v1 Compatibility Guarantee](./compatibility-v1.md). Release artifacts can be verified with `SHA256SUMS.txt`, Cosign keyless signatures, and build provenance attestations — see [`SECURITY.md`](../SECURITY.md).
+These docs describe **`v1.0.0` (GA)**. The v1 spec schema, `RunReport` `schema_version: "1.0"`, and exit codes (`0`, `1`, `2`, `3`, `4`, `130`) are frozen for the `1.x` line under an additive-only policy — see the [v1 Compatibility Guarantee](./compatibility-v1.md). Release artifacts can be verified with `SHA256SUMS.txt`, Cosign keyless signatures, and build provenance attestations — see [`SECURITY.md`](../SECURITY.md). Signatures and attestations are produced only once the repository is public; releases cut while it is private carry `SHA256SUMS.txt` and SBOMs only.
 
 ---
 
@@ -53,4 +53,4 @@ flowchart LR
 | [**Troubleshooting & FAQ**](./troubleshooting.md) | Diagnosing exit codes `0`–`4` and `130` (Ctrl-C), `validate --strict` warnings, `install.sh` checksum / Cosign / `LOADBENCH_REPO` errors, disabled Cargo feature errors, SSRF blocks, `TIME_WAIT`/`EADDRNOTAVAIL`, MCP jail errors, cluster TLS pins, and Docker BuildKit caching |
 | [**Roadmap (`v0.5.0`–`v1.0.0`)**](./roadmap.md) | Milestones M5–M10 dependency DAG, feature summaries, and links to the milestone ADRs (`ADR-0011`–`ADR-0016`) |
 | [**Architecture Decision Records**](./adr/README.md) | MADR records explaining core design trade-offs: `ADR-0001`–`ADR-0015` and `ADR-0017` are `Accepted`; `ADR-0016` (M10 / `v1.0.0`) remains `Proposed` until the maintainer accepts it after the M10 merge |
-| [**`loadbench.dev` site source**](./site/) | Static, hand-written HTML/CSS for [`https://loadbench.dev`](https://loadbench.dev): install and verification pages, guides, the `/schemas/v1.json` registry (byte-identical to [`schemas/loadbench-spec.v1.json`](../schemas/loadbench-spec.v1.json)), and `/install.sh` (byte-identical to the root [`install.sh`](../install.sh)) |
+| [**`loadbench.dev` site source**](./site/) | Static, hand-written HTML/CSS for [`https://loadbench.dev`](https://loadbench.dev): install and verification pages, guides, the `/schemas/v1.json` registry (byte-identical to [`schemas/loadbench-spec.v1.json`](../schemas/loadbench-spec.v1.json)), and `/install.sh` (byte-identical to the root [`install.sh`](../install.sh)). This repository is only the source: [`scripts/check-site.py`](../scripts/check-site.py) checks it, and no workflow here deploys it |

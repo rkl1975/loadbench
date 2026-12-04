@@ -29,14 +29,14 @@ curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install
 | :--- | :--- | :--- |
 | `-v`, `--version <TAG>` / `LOADBENCH_VERSION` | `latest` | Release tag to install (`v1.0.0` or `1.0.0`) |
 | `-d`, `--install-dir <DIR>` / `LOADBENCH_INSTALL_DIR` | `/usr/local/bin` as root (if writable), else `~/.local/bin` | Destination directory |
-| `--require-cosign` | off | Fail closed unless `cosign` is installed, the release has `SHA256SUMS.txt.bundle`, and the signature verifies. Without it, the signature check is skipped when `cosign` is not installed or the release has no `.bundle` (a missing bundle prints a warning); the `SHA256SUMS.txt` check always applies |
-| `--allow-custom-repo` | off | Required to honor `LOADBENCH_REPO=<owner/repo>` (for forks or mirrors). Setting `LOADBENCH_REPO` without it is an error, so an inherited environment variable cannot silently redirect the download |
+| `--require-cosign` | off | Fail closed unless `cosign` is installed, the release has `SHA256SUMS.txt.bundle`, and the signature verifies. Without it, the signature check is skipped with a warning when `cosign` is not installed or the release has no `.bundle`; the `SHA256SUMS.txt` check always applies |
+| `--allow-custom-repo` | off | Required to honor `LOADBENCH_REPO=<owner/repo>`, for mirrors of the official `rkl1975/loadbench` releases. The Cosign signer identity stays pinned to the official release workflow, so releases signed by a fork fail verification. Setting `LOADBENCH_REPO` without the flag is an error, so an inherited environment variable cannot silently redirect the download |
 | `-h`, `--help` | | Print usage |
 
 **How verification works:**
 
 1. The installer downloads the archive (`loadbench-<tag>-<target>.tar.gz`) and the release's `SHA256SUMS.txt`.
-2. If `cosign` is on `PATH` and the release has `SHA256SUMS.txt.bundle`, it runs `cosign verify-blob` on `SHA256SUMS.txt` with the identity pinned to this repository's release workflow (`--certificate-oidc-issuer https://token.actions.githubusercontent.com`, `--certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'`). A bundle that fails verification always aborts the install, with or without `--require-cosign`.
+2. If `cosign` is on `PATH` and the release has `SHA256SUMS.txt.bundle`, it runs `cosign verify-blob` (cosign v3.x recommended; v2.4 or newer is the minimum that can verify these bundles) on `SHA256SUMS.txt` with the identity pinned to this repository's release workflow (`--certificate-oidc-issuer https://token.actions.githubusercontent.com`, `--certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'`). A bundle that fails verification always aborts the install, with or without `--require-cosign`.
 3. The archive's SHA-256 must match its entry in `SHA256SUMS.txt`; any mismatch aborts the install.
 
 To verify a download by hand (or check build provenance with `gh attestation verify`), follow [`SECURITY.md`](../SECURITY.md). Releases cut while the repository was private carry no Cosign bundles or attestations, so use `--require-cosign` only for releases that publish `SHA256SUMS.txt.bundle`.
@@ -60,7 +60,7 @@ docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:latest --help
 
 ### Build from Source (Cargo Feature Flags)
 
-Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ system libraries (such as OpenSSL, zlib, or `protoc`) are needed (a standard C compiler is only required for `ring`'s bundled C/asm; `rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
+Requires Rust 1.90 or newer (current stable recommended); the workspace uses `edition = 2024`. Zero external C/C++ system libraries (such as OpenSSL, zlib, or `protoc`) are needed (a standard C compiler is only required for `ring`'s bundled C/asm; `rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
 
 ```bash
 # Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)
@@ -183,7 +183,7 @@ loadbench diff \
 | `2` | Aborted — `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or a cluster worker dropped under `--on-worker-drop abort` (takes precedence over `1`) |
 | `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`), unpriced non-loopback LLM model, or a missing LLM `max_tokens` or operator price under an operator-policy cost cap, `loadbench mcp --allow-external-llm` without an operator cost cap, invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, invalid Rhai or WASM hooks, SSRF/policy rejection, pre-flight failure, invalid CLI arguments, or any `validate --strict` hygiene warning |
 | `4` | Runtime / Cluster error — internal execution, I/O, or distributed transport failure |
-| `130` | Interrupted — `SIGINT` / Ctrl-C on any subcommand (`run`, `coordinator`, `schedule`, `find-limit`, `replay`, ...). The first Ctrl-C drains gracefully (bounded by `timeouts.graceful_stop`), a second one hard-stops; both exit `130`, distinct from a circuit-breaker abort (`2`) |
+| `130` | Interrupted — `SIGINT` / Ctrl-C on every subcommand that runs load (`run`, `schedule`, `find-limit`, `replay`, `coordinator --spec`), including the Ctrl+C key in the interactive TUI. On `run`, `schedule`, and `find-limit` the first Ctrl-C drains gracefully (bounded by `timeouts.graceful_stop`) and a second one hard-stops; both exit `130`, distinct from a circuit-breaker abort (`2`). Server modes (`ui`, `worker`, `coordinator` without `--spec`) exit `0` on Ctrl-C; `mcp` is killed by the default `SIGINT` action (shells report `130`) |
 
 These codes are part of the v1 contract and will not change within `1.x` (see the [v1 Compatibility Guarantee](./compatibility-v1.md)).
 
@@ -208,7 +208,7 @@ See the [CLI reference](./cli-reference.md#loadbench-compare) for every flag and
 ### Live Control: TUI, Cluster Dashboard & Kubernetes Operator (`v0.8.0`)
 
 ```bash
-# Interactive TUI: + / - change the rate by 10%, p pauses, x stops, q quits
+# Interactive TUI: + / - change the rate by 10%, p pauses, x stops, q quits, Ctrl+C interrupts (exit 130)
 loadbench run loadbench.yaml --tui
 
 # Cluster with an operator client cert for live control (regenerate any v0.7 certs: they are rejected)

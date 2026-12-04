@@ -21,7 +21,7 @@ object-store = ["loadbench-core/object-store"]
 arc-swap.workspace = true
 hdrhistogram.workspace = true
 loadbench-core = { path = "../loadbench-core" }
-prost = "0.13"
+prost = "0.14"
 rcgen.workspace = true
 ring = "0.17"
 rustls.workspace = true

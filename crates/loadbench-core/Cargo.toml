@@ -50,7 +50,7 @@ hyper.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
 percent-encoding.workspace = true
-prost = { version = "0.13", optional = true }
+prost = { version = "0.14", optional = true }
 prost-reflect = { version = "0.14", default-features = false, features = ["serde"], optional = true }
 prost-types = { version = "0.13", optional = true }
 protox = { version = "0.8", optional = true }

@@ -9,8 +9,11 @@ name: Fuzz
 #   * 900 s is the public-repo nightly setting: 9 targets x (900 s + nightly ASan compile)
 #     ~= 4,860-5,400 runner-min/month, which assumes $0 public-repo runner billing and exceeds
 #     private-repo quotas.
-#   * 1200 s is the hard ceiling (rejected above it): with the 25-minute job timeout it leaves
-#     ~5 minutes for the (rust-cache warmed) ASan build, corpus pruning and cache saves.
+#   * 1200 s is the hard ceiling (rejected above it; 0 and non-numbers are rejected too). The
+#     libFuzzer step has a 23-minute step timeout and the job a 45-minute timeout, so 1200 s plus
+#     a cold (cache-miss) nightly ASan build, corpus pruning and cache saves fit.
+# Toolchain: a dated nightly (FUZZ_TOOLCHAIN) so the rust-cache key and ASan builds are
+# reproducible; bump it deliberately together with a local `cargo +<toolchain> fuzz build` check.
 # Crash handling: only redacted reports (target, input digest/size, crash signature, sanitized
 # stack frames) are ever uploaded or filed; raw crash inputs never leave the runner (decision B4).
 on:
@@ -21,7 +24,7 @@ on:
         type: number
         default: 300
   # Enable when repo is public (ADR-0017): nightly run of all 9 targets at 900 s each. Scheduled
-  # runs carry no inputs, so MAX_TOTAL_TIME below falls back to 900.
+  # runs carry no inputs, so MAX_TOTAL_TIME below uses 900 for `schedule` events.
   # schedule:
   #   - cron: "17 3 * * *"
 
@@ -33,8 +36,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  # `inputs` is empty on `schedule`, so scheduled (public) runs use the 900 s budget.
-  MAX_TOTAL_TIME: ${{ inputs.max_total_time || 900 }}
+  # `inputs` is empty on `schedule`, so scheduled (public) runs use the 900 s budget. Manual runs
+  # use the input verbatim (no fallback), so `0` is rejected by validation instead of becoming 900.
+  MAX_TOTAL_TIME: ${{ github.event_name == 'schedule' && '900' || inputs.max_total_time }}
+  # Dated nightly: `rustc +nightly -V` = 1.102.0-nightly (5989b83b1 2026-12-03), channel manifest
+  # date 2026-12-04, verified locally with cargo-fuzz 0.13.2.
+  FUZZ_TOOLCHAIN: nightly-2026-12-04
   # Cap on the cached, fuzzer-grown corpus per target: 9 targets x 5 MiB = 45 MiB, inside the
   # 50 MiB total corpus-cache budget (ADR-0016 Driver 3).
   CORPUS_CAP_BYTES: "5242880" # 5 MiB
@@ -45,7 +52,7 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -72,6 +79,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "$((10#$MAX_TOTAL_TIME))" -eq 0 ]; then
+            echo "::error::max_total_time must not be 0 (libFuzzer treats 0 as 'run forever'); use 1-1200 seconds"
+            exit 1
+          fi
           if [ "$MAX_TOTAL_TIME" -lt 1 ] || [ "$MAX_TOTAL_TIME" -gt 1200 ]; then
             echo "::error::max_total_time must be between 1 and 1200 seconds (got $MAX_TOTAL_TIME)"
             exit 1
@@ -83,12 +94,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
-          toolchain: nightly
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
 
-      # Caches ~/.cargo and fuzz/target (the isolated fuzz workspace), one key per target.
+      # Caches ~/.cargo and fuzz/target (the isolated fuzz workspace). One cache shared by all 9
+      # legs (the dependency graph is identical); the first leg to finish saves it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: fuzz-${{ matrix.target }}
+          shared-key: fuzz
           workspaces: fuzz -> target
 
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
@@ -97,7 +109,7 @@ jobs:
 
       - name: Check cargo-fuzz version
         run: |
-          version=$(cargo +nightly fuzz --version)
+          version=$(cargo "+${FUZZ_TOOLCHAIN}" fuzz --version)
           echo "$version"
           if [ "$version" != "cargo-fuzz ${CARGO_FUZZ_VERSION}" ]; then
             echo "::error::expected cargo-fuzz ${CARGO_FUZZ_VERSION}, got '${version}'"
@@ -115,19 +127,20 @@ jobs:
             fuzz-corpus-${{ matrix.target }}-
 
       # AddressSanitizer is cargo-fuzz's default sanitizer; it is passed explicitly for clarity.
-      - name: Build target (nightly, ASan)
-        run: cargo +nightly fuzz build --sanitizer address "$TARGET"
+      - name: Build target (dated nightly, ASan)
+        run: cargo "+${FUZZ_TOOLCHAIN}" fuzz build --sanitizer address "$TARGET"
 
       - name: Run libFuzzer
         id: run
         # Hard bound: max_total_time <= 1200 s (20 min) plus slack for libFuzzer start-up and
-        # final stats. The in-shell `timeout` fires first and records status 124 (a hang).
-        timeout-minutes: 22
+        # final stats. The in-shell `timeout` (<= 1290 s + 30 s kill grace = 22 min) fires first
+        # and records status 124 (a hang).
+        timeout-minutes: 23
         run: |
           mkdir -p "fuzz/artifacts/$TARGET"
           set +e
           timeout --kill-after=30 "$((MAX_TOTAL_TIME + 90))" \
-            cargo +nightly fuzz run --sanitizer address "$TARGET" -- \
+            cargo "+${FUZZ_TOOLCHAIN}" fuzz run --sanitizer address "$TARGET" -- \
             -max_total_time="$MAX_TOTAL_TIME" \
             -rss_limit_mb=2048 \
             -timeout=60 \
@@ -168,7 +181,7 @@ jobs:
           top_frames=$(grep -E '^[[:space:]]*#[0-9]+ ' fuzz-run.log \
             | sed -nE 's/^[[:space:]]*#[0-9]+ (0x[0-9a-f]+ )?in ([^ ]+).*/\2/p' \
             | sed -E 's/::h[0-9a-f]{16}$//' \
-            | grep -vE '^(_|<unknown>|std::|core::|alloc::|fuzzer::|libfuzzer_sys::|LLVMFuzzer|rust_fuzzer_test_input|rust_panic|rust_begin_unwind|panic_abort::|main$|abort$|raise$|gsignal$)' \
+            | grep -vE '^(_|<unknown>|std::|core::|alloc::|<(std|core|alloc)::|fuzzer::|libfuzzer_sys::|LLVMFuzzer|rust_fuzzer_test_input|rust_panic|rust_begin_unwind|panic_abort::|main$|abort$|raise$|gsignal$)' \
             | head -n 3 | paste -sd ';' - || true)
           summary_kind=$(grep -oE '^SUMMARY: [A-Za-z]+: [A-Za-z_-]+' fuzz-run.log | head -n 1 || true)
           echo "panic location: ${panic_loc:-<none>}"
@@ -191,8 +204,8 @@ jobs:
           done
           ls -1 crash-report
 
-      # Redacted reports only. Raw crash inputs are never uploaded (decision B4); reproduce from
-      # the committed corpus and the signature/trace in the report.
+      # Redacted reports only. Raw crash inputs are never uploaded (decision B4); reproduce by
+      # running the target locally over the corpus, guided by the signature/trace in the report.
       - name: Upload redacted crash report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -211,7 +224,7 @@ jobs:
           if [ "$(size)" -gt "$CORPUS_CAP_BYTES" ]; then
             # Minimize first (bounded to fit the job timeout), then drop the largest inputs until
             # under the cap.
-            timeout 120 cargo +nightly fuzz cmin --sanitizer address "$TARGET" > /dev/null 2>&1 || true
+            timeout 120 cargo "+${FUZZ_TOOLCHAIN}" fuzz cmin --sanitizer address "$TARGET" > /dev/null 2>&1 || true
             while [ "$(size)" -gt "$CORPUS_CAP_BYTES" ]; do
               largest=$(find "$dir" -type f -printf '%s %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
               [ -n "$largest" ] || break
@@ -292,7 +305,7 @@ jobs:
 
             # 3. New signature: open an issue. Body: target, signature, digest, size, run link and
             # the sanitized trace only; never raw input.
-            jq -r '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nPanic location: `\(.panic_location)`\nTop frames: `\(.top_frames)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nReproduce locally with the corpus and `cargo +nightly fuzz run \(.target)`; see fuzz/README.md."' \
+            jq -r --arg tc "$FUZZ_TOOLCHAIN" '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nPanic location: `\(.panic_location)`\nTop frames: `\(.top_frames)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nThe crash input is not attached (it never leaves the runner). To reproduce, run the target locally over the corpus (`cargo +\($tc) fuzz run \(.target) fuzz/corpus/\(.target)`), or start a manual Fuzz run and use the signature and trace in its redacted crash-report artifact to narrow the input; see fuzz/README.md."' \
               "$r" > body.md
             url=$(gh issue create --title "fuzz: ${kind} in ${target} (${sig})" --label fuzz --body-file body.md)
             echo "Opened ${url}"

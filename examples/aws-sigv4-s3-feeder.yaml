@@ -1,0 +1,51 @@
+# Authenticated S3 Range-GET feeder plus SigV4-signed target requests (--features object-store).
+#
+# * `feeders.<name>.object_store` signs the feeder's Range GETs with AWS SigV4. Credential
+#   values must be exact `${ENV}` placeholders (literal secrets are rejected by validation).
+# * `auth.aws_sigv4` signs every request sent to `target` (here an API Gateway endpoint).
+#
+# Run (validate needs the placeholders set):
+#   export AWS_ACCESS_KEY_ID=AKIDEXAMPLE-not-real
+#   export AWS_SECRET_ACCESS_KEY=secret-not-real
+#   loadbench validate examples/aws-sigv4-s3-feeder.yaml
+version: "1"
+kind: "http"
+target: "https://abc123.execute-api.us-east-1.amazonaws.com"
+
+auth:
+  aws_sigv4:
+    region: "us-east-1"
+    service: "execute-api"
+    credentials: "static"
+    access_key_id: "${AWS_ACCESS_KEY_ID}"
+    secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+    # Other sources: env | imds (needs operator policy allow_metadata: true) | web_identity
+    # (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, or role_arn / web_identity_token_file).
+
+feeders:
+  users:
+    path: "s3://loadbench-data/users.csv"
+    mode: "unique"
+    on_exhausted: "stop"
+    object_store:
+      region: "us-east-1"
+      # endpoint_url: "https://minio.internal.example.com:9000"   # MinIO etc.; implies path_style
+      # path_style: true
+      credentials:
+        access_key_id: "${AWS_ACCESS_KEY_ID}"
+        secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+
+phases:
+  - name: "steady"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "30s"
+    max_in_flight: 40
+
+scenarios:
+  - name: "signed_lookup"
+    steps:
+      - name: "get_user"
+        get: "/prod/users/{{users.user_id}}"
+        checks:
+          - status: 200

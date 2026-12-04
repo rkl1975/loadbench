@@ -140,6 +140,9 @@ pub struct CoordinatorState {
     llm_budget_exhausted: AtomicBool,
     /// Coordinator operator policy (`--policy`); clamps live `ScaleRate` (M8 #135).
     operator_policy: OperatorPolicy,
+    /// Base object-store options for coordinator-side feeder index loads (custom CA, secret
+    /// file source).
+    feeder_auth: loadbench_core::feeders::ObjectStoreAuthOptions,
     /// `true` while the run is paused via `Pause` (M8 #135).
     paused: AtomicBool,
     /// Pooled-worker session bindings keyed by `worker_id` (M8 #135).
@@ -208,6 +211,7 @@ impl CoordinatorState {
             total_llm_cost_nano_usd: AtomicU64::new(0),
             llm_budget_exhausted: AtomicBool::new(false),
             operator_policy: OperatorPolicy::default(),
+            feeder_auth: loadbench_core::feeders::ObjectStoreAuthOptions::default(),
             paused: AtomicBool::new(false),
             session_bindings: std::sync::Mutex::new(HashMap::new()),
             oidc: None,
@@ -220,6 +224,14 @@ impl CoordinatorState {
     #[must_use]
     pub fn with_operator_policy(mut self, policy: OperatorPolicy) -> Self {
         self.operator_policy = policy;
+        self
+    }
+
+    /// Builder: extra PEM CA bundle (e.g. the coordinator's `--tls-ca`) trusted when the
+    /// coordinator fetches feeder `.idx` sidecars / object-store tokens over HTTPS (M9 #151).
+    #[must_use]
+    pub fn with_feeder_tls_ca_pem(mut self, pem: Option<Vec<u8>>) -> Self {
+        self.feeder_auth.custom_ca_pem = pem;
         self
     }
 
@@ -1003,9 +1015,14 @@ impl CoordinatorState {
         let effective = self.operator_policy.intersect(&spec.safety);
         let ssrf = ssrf_policy_from_effective_policy(&effective);
         let redactor = loadbench_core::safety::Redactor::new();
-        let sources = crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor)
-            .await
-            .map_err(ClusterError::DataSync)?;
+        let sources = crate::feeder_shard::load_feeder_shard_sources(
+            &spec,
+            &ssrf,
+            &redactor,
+            &self.feeder_auth,
+        )
+        .await
+        .map_err(ClusterError::DataSync)?;
         let secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
         if !secrets.is_empty() {
             cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {

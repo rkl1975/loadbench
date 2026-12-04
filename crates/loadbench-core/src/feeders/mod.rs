@@ -191,6 +191,10 @@ pub struct ObjectStoreAuthOptions {
     /// AWS credential provider options (env lookup, clock, IMDS / STS endpoint overrides).
     /// `redactor` / `dns` inside are filled from the fields above when unset.
     pub aws: crate::transport::AwsCredentialProviderOptions,
+    /// Extra PEM CA certificates trusted (alongside `webpki-roots`) for object-store and token
+    /// endpoint HTTPS fetches — the runner passes its own `--tls-ca` bundle here so private
+    /// endpoints (e.g. MinIO behind an internal CA) verify like the load target does.
+    pub custom_ca_pem: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for ObjectStoreAuthOptions {
@@ -200,6 +204,7 @@ impl std::fmt::Debug for ObjectStoreAuthOptions {
             .field("redactor", &self.redactor.as_ref().map(|_| "[REDACTED]"))
             .field("dns", &self.dns.is_some())
             .field("aws", &self.aws)
+            .field("custom_ca_pem", &self.custom_ca_pem.is_some())
             .finish()
     }
 }

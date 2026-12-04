@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use loadbench_core::config::{FeederConfig, FeederMode, ObjectStoreCredentials, Spec};
-use loadbench_core::feeders::{Feeder, FeederOptions, FeederShard, FeederShardPlan};
+use loadbench_core::feeders::{
+    Feeder, FeederOptions, FeederShard, FeederShardPlan, ObjectStoreAuthOptions,
+};
 use loadbench_core::safety::{Redactor, SsrfPolicy};
 use ring::digest::{SHA256, digest};
 
@@ -168,6 +170,7 @@ pub async fn load_feeder_shard_sources(
     spec: &Spec,
     ssrf_policy: &SsrfPolicy,
     redactor: &Redactor,
+    auth: &ObjectStoreAuthOptions,
 ) -> Result<Vec<FeederShardSource>, DataSyncError> {
     let mut out = Vec::new();
     for (name, cfg) in &spec.feeders {
@@ -175,7 +178,7 @@ pub async fn load_feeder_shard_sources(
             continue;
         }
         taint_feeder_credentials(cfg, redactor);
-        match load_index(name, cfg, ssrf_policy, redactor).await {
+        match load_index(name, cfg, ssrf_policy, redactor, auth).await {
             Ok(Some((offsets, file_len))) => out.push(FeederShardSource {
                 feeder_name: name.clone(),
                 mode: cfg.mode,
@@ -232,13 +235,14 @@ async fn load_index(
     cfg: &FeederConfig,
     ssrf_policy: &SsrfPolicy,
     redactor: &Redactor,
+    auth: &ObjectStoreAuthOptions,
 ) -> Result<Option<(Vec<u64>, u64)>, String> {
     #[cfg(feature = "object-store")]
     if loadbench_core::feeders::object_store::is_remote_uri(&cfg.path) {
         use loadbench_core::feeders::object_store::{HttpRangeStore, SidecarIndex};
-        let auth = loadbench_core::feeders::ObjectStoreAuthOptions {
+        let auth = ObjectStoreAuthOptions {
             redactor: Some(redactor.clone()),
-            ..Default::default()
+            ..auth.clone()
         };
         let store = HttpRangeStore::with_object_store(
             &cfg.path,
@@ -259,7 +263,7 @@ async fn load_index(
         return Ok(Some((index.offsets, index.file_len)));
     }
     #[cfg(not(feature = "object-store"))]
-    let _ = (ssrf_policy, redactor);
+    let _ = (ssrf_policy, redactor, auth);
     if cfg.path.contains("://") {
         return Err(
             "remote feeders need a coordinator built with the object-store feature".to_string(),

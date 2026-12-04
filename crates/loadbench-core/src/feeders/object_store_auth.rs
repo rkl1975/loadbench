@@ -308,6 +308,9 @@ pub(crate) fn build_store_auth(
             };
             let mut aws = options.aws.clone();
             aws.redactor = Some(redactor.clone());
+            if aws.transport.tls.custom_ca_pem.is_none() {
+                aws.transport.tls.custom_ca_pem = options.custom_ca_pem.clone();
+            }
             if aws.dns.is_none() {
                 aws.dns = Some(Arc::clone(dns));
             }
@@ -347,6 +350,7 @@ pub(crate) fn build_store_auth(
                 dns,
                 redactor.clone(),
                 raw_uri,
+                options.custom_ca_pem.clone(),
             )?;
             Ok(StoreAuth::Bearer(Arc::new(source)))
         }
@@ -422,6 +426,7 @@ impl BearerTokenSource {
         dns: &SharedDnsResolver,
         redactor: Redactor,
         raw_uri: &str,
+        custom_ca_pem: Option<Vec<u8>>,
     ) -> Result<Self, FeederError> {
         let token_url = Url::parse(&key.token_uri).map_err(|_| {
             FeederError::ObjectStore(format!(
@@ -447,13 +452,11 @@ impl BearerTokenSource {
             respect_proxy_env: false,
             max_redirects: 0,
         };
-        let pool = TransportPool::new(
-            TransportConfig::default(),
-            Arc::clone(dns),
-            ShutdownController::new(),
-        )?
-        .with_max_response_bytes(MAX_TOKEN_RESPONSE_BYTES)
-        .with_ssrf_policy(policy);
+        let mut config = TransportConfig::default();
+        config.tls.custom_ca_pem = custom_ca_pem;
+        let pool = TransportPool::new(config, Arc::clone(dns), ShutdownController::new())?
+            .with_max_response_bytes(MAX_TOKEN_RESPONSE_BYTES)
+            .with_ssrf_policy(policy);
         Ok(Self {
             kind: TokenKind::ServiceAccount {
                 key,

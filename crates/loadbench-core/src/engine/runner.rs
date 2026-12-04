@@ -1287,6 +1287,7 @@ impl ScenarioRunner {
                     secret_files: options.secret_files.clone(),
                     redactor: Some(redactor.clone()),
                     dns: Some(dns.clone()),
+                    custom_ca_pem: transport_config.tls.custom_ca_pem.clone(),
                     ..Default::default()
                 },
                 ..crate::feeders::FeederOptions::default()

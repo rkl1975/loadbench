@@ -186,12 +186,13 @@ impl HttpRangeStore {
         let raw_uri = raw_uri.into();
         let redactor = options.redactor.clone().unwrap_or_default();
         let dns = store_dns(options)?;
-        let config = TransportConfig {
+        let mut config = TransportConfig {
             pool_mode: PoolMode::Pooled {
                 h2_connections_per_host: 4,
             },
             ..TransportConfig::default()
         };
+        config.tls.custom_ca_pem = options.custom_ca_pem.clone();
         let mut pool = TransportPool::new(config, Arc::clone(&dns), ShutdownController::new())?
             .with_ssrf_policy(ssrf_policy.clone());
 

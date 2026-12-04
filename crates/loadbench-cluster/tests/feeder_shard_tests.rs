@@ -1,20 +1,28 @@
 //! #152: in-process coordinator + 3 workers sharding an `s3://` CSV feeder with a `.idx`
-//! sidecar (M9 #151). The S3 endpoint is a loopback mock (`object_store.endpoint_url`, path
-//! style) that serves Range GETs and records every request's `Authorization` header.
+//! sidecar (M9 #151). The S3 endpoint is a loopback **HTTPS** mock (rcgen CA + server cert for
+//! `127.0.0.1`, trusted through the coordinator's / workers' custom CA option;
+//! `object_store.endpoint_url`, path style) that serves keep-alive Range GETs and records every
+//! request's connection, `Range` and `Authorization` header. The load target is a separate
+//! plain-HTTP loopback mock.
 //!
-//! Asserts: every `unique` row is consumed exactly once across the 3 workers; each worker only
-//! fetches bytes inside its own shard; every object-store request carries a SigV4
-//! `Authorization` header; the feeder credentials never ride inside the worker `spec_yaml` and
-//! are tainted in every worker's Redactor.
+//! Asserts: every `unique` row is consumed exactly once across the 3 workers; every object-store
+//! connection (each worker has its own pool) only fetches bytes inside a single shard, and the
+//! three shards are each read; every object-store request carries a SigV4 `Authorization`
+//! header; the S3 endpoint's certificate is really verified (no CA -> index load fails); the
+//! feeder credentials never ride inside the worker `spec_yaml` and are tainted in every worker's
+//! Redactor.
 #![cfg(feature = "object-store")]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loadbench_cluster::data_sync::prepare_worker_spec;
 use loadbench_cluster::grpc::{
-    CoordinatorState, WorkerRuntimeState, run_worker_session, spawn_coordinator_server,
+    ConnectRetryConfig, CoordinatorState, WorkerRuntimeState, WorkerSessionOptions,
+    run_worker_session_with_options, spawn_coordinator_server,
 };
 use loadbench_cluster::pb::StartRunCommand;
 use loadbench_cluster::{EndpointSecurityConfig, WorkerPolicyCeiling};
@@ -22,8 +30,6 @@ use loadbench_core::config::{EnvLookup, EnvOptions, FeederMode, validate_str_wit
 use loadbench_core::feeders::object_store::SidecarIndex;
 use loadbench_core::feeders::{FeederFormat, FeederShardPlan};
 use loadbench_core::safety::{CidrPermissions, OperatorCliOverrides, OperatorPolicy};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 const ROWS: usize = 30;
@@ -66,6 +72,7 @@ fn index_for(data: &[u8]) -> SidecarIndex {
 
 #[derive(Debug, Clone)]
 struct Seen {
+    conn: u64,
     path: String,
     range: Option<String>,
     authorization: Option<String>,
@@ -73,79 +80,136 @@ struct Seen {
 
 type Log = Arc<Mutex<Vec<Seen>>>;
 
-/// One loopback server: `/bucket/data.csv[.idx]` (S3 path-style, Range-aware) and the load
-/// target `/hit?id=<n>`.
-async fn spawn_mock(data: Vec<u8>, idx: Vec<u8>) -> (u16, Log) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+/// rcgen test CA + a `127.0.0.1` server certificate signed by it.
+fn test_tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let srv_params =
+        rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap();
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+        srv_key.serialize_der(),
+    ));
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![srv_cert.der().clone()], key)
+    .unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (ca_cert.pem().into_bytes(), Arc::new(cfg))
+}
+
+/// Serve keep-alive HTTP/1.1 requests on one connection until the peer closes it.
+fn serve_conn<S: Read + Write>(mut stream: S, conn: u64, log: &Log, data: &[u8], idx: &[u8]) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        buf.drain(..head_end);
+        let mut lines = head.split("\r\n");
+        let mut req = lines.next().unwrap_or_default().split(' ');
+        let method = req.next().unwrap_or_default().to_owned();
+        let path = req.next().unwrap_or_default().to_owned();
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        let range = header("range");
+        log.lock().unwrap().push(Seen {
+            conn,
+            path: path.clone(),
+            range: range.clone(),
+            authorization: header("authorization"),
+        });
+        let body: &[u8] = match path.as_str() {
+            "/bucket/data.csv" => data,
+            "/bucket/data.csv.idx" => idx,
+            p if p.starts_with("/hit") => b"ok",
+            _ => b"",
+        };
+        let (status, extra, payload) = if body.is_empty() {
+            (404, String::new(), Vec::new())
+        } else if let Some(r) = range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
+            let (a, b) = r.split_once('-').unwrap();
+            let a: usize = a.parse().unwrap();
+            let b: usize = b.parse::<usize>().unwrap().min(body.len() - 1);
+            (
+                206,
+                format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len()),
+                body[a..=b].to_vec(),
+            )
+        } else {
+            (200, String::new(), body.to_vec())
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}\r\n",
+            payload.len()
+        );
+        let mut out = resp.into_bytes();
+        if method != "HEAD" {
+            out.extend_from_slice(&payload);
+        }
+        if stream
+            .write_all(&out)
+            .and_then(|()| stream.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// One loopback server (HTTPS when `tls` is set): `/bucket/data.csv[.idx]` (S3 path-style,
+/// Range-aware) and the load target `/hit?id=<n>`.
+fn spawn_mock(data: Vec<u8>, idx: Vec<u8>, tls: Option<Arc<rustls::ServerConfig>>) -> (u16, Log) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log2 = Arc::clone(&log);
     let data = Arc::new(data);
     let idx = Arc::new(idx);
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let log = Arc::clone(&log2);
-            let data = Arc::clone(&data);
-            let idx = Arc::clone(&idx);
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut chunk).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
+    let next_conn = Arc::new(AtomicU64::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let conn = next_conn.fetch_add(1, Ordering::Relaxed);
+            let (log, data, idx, tls) = (
+                Arc::clone(&log2),
+                Arc::clone(&data),
+                Arc::clone(&idx),
+                tls.clone(),
+            );
+            std::thread::spawn(move || match tls {
+                Some(cfg) => {
+                    let Ok(server) = rustls::ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    let tls_stream = rustls::StreamOwned::new(server, stream);
+                    serve_conn(tls_stream, conn, &log, &data, &idx);
                 }
-                let head = String::from_utf8_lossy(&buf).to_string();
-                let mut lines = head.split("\r\n");
-                let mut req = lines.next().unwrap_or_default().split(' ');
-                let method = req.next().unwrap_or_default().to_owned();
-                let path = req.next().unwrap_or_default().to_owned();
-                let headers: Vec<(String, String)> = lines
-                    .filter_map(|l| l.split_once(':'))
-                    .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
-                    .collect();
-                let header = |name: &str| {
-                    headers
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, v)| v.clone())
-                };
-                let range = header("range");
-                log.lock().unwrap().push(Seen {
-                    path: path.clone(),
-                    range: range.clone(),
-                    authorization: header("authorization"),
-                });
-                let body: &[u8] = match path.as_str() {
-                    "/bucket/data.csv" => &data,
-                    "/bucket/data.csv.idx" => &idx,
-                    p if p.starts_with("/hit") => b"ok",
-                    _ => b"",
-                };
-                let (status, extra, payload) = if body.is_empty() {
-                    (404, String::new(), Vec::new())
-                } else if let Some(r) = range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
-                    let (a, b) = r.split_once('-').unwrap();
-                    let a: usize = a.parse().unwrap();
-                    let b: usize = b.parse::<usize>().unwrap().min(body.len() - 1);
-                    (
-                        206,
-                        format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len()),
-                        body[a..=b].to_vec(),
-                    )
-                } else {
-                    (200, String::new(), body.to_vec())
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n",
-                    payload.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                if method != "HEAD" {
-                    let _ = stream.write_all(&payload).await;
-                }
-                let _ = stream.shutdown().await;
+                None => serve_conn(stream, conn, &log, &data, &idx),
             });
         }
     });
@@ -173,12 +237,12 @@ fn assert_sigv4(auth: Option<&str>, path: &str) {
     assert!(!auth.contains(SECRET_KEY));
 }
 
-fn feeder_spec(port: u16) -> loadbench_core::config::Spec {
+fn feeder_spec(target_port: u16, s3_port: u16) -> loadbench_core::config::Spec {
     let yaml = format!(
         r#"
 version: "1"
 kind: "http"
-target: "http://127.0.0.1:{port}"
+target: "http://127.0.0.1:{target_port}"
 phases:
   - name: "p1"
     executor: "constant-vus"
@@ -190,7 +254,7 @@ feeders:
     mode: "unique"
     on_exhausted: "stop"
     object_store:
-      endpoint_url: "http://127.0.0.1:{port}"
+      endpoint_url: "https://127.0.0.1:{s3_port}"
       region: "us-east-1"
       credentials:
         source: "static"
@@ -225,9 +289,11 @@ scenarios:
 async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_shards() {
     let data = data();
     let index = index_for(&data);
-    let (port, log) = spawn_mock(data.clone(), index.encode().unwrap()).await;
+    let (ca_pem, tls_cfg) = test_tls();
+    let (s3_port, log) = spawn_mock(data.clone(), index.encode().unwrap(), Some(tls_cfg));
+    let (target_port, hits_log) = spawn_mock(Vec::new(), Vec::new(), None);
 
-    let spec = feeder_spec(port);
+    let spec = feeder_spec(target_port, s3_port);
     let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
     assert!(spec_yaml.contains(SECRET_KEY), "resolved before stripping");
 
@@ -235,12 +301,37 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
         allow_loopback: true,
         ..CidrPermissions::default()
     };
+    let policy = OperatorPolicy {
+        cidrs: loopback,
+        ..OperatorPolicy::default()
+    };
+
+    // The S3 endpoint certificate is really verified: without the test CA the coordinator
+    // cannot load the `.idx` sidecar, so the unique feeder refuses to start (S3-1).
+    let untrusting = CoordinatorState::new("run-no-ca", Duration::from_millis(100), None)
+        .with_operator_policy(policy.clone());
+    let mut probe = StartRunCommand {
+        run_id: "run-no-ca".to_string(),
+        spec_yaml: spec_yaml.clone(),
+        ..StartRunCommand::default()
+    };
+    let err = untrusting
+        .prepare_feeder_sharding(&mut probe)
+        .await
+        .expect_err("untrusted HTTPS endpoint must not be indexed");
+    assert!(err.to_string().contains("feeder 'users'"), "{err}");
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.path != "/bucket/data.csv.idx"),
+        "no request may complete over an unverified TLS session"
+    );
+
     let coord_state = Arc::new(
         CoordinatorState::new("run-feeder-shard", Duration::from_millis(100), None)
-            .with_operator_policy(OperatorPolicy {
-                cidrs: loopback,
-                ..OperatorPolicy::default()
-            }),
+            .with_operator_policy(policy)
+            .with_feeder_tls_ca_pem(Some(ca_pem.clone())),
     );
     let (coord_tx, coord_rx) = watch::channel(false);
     let (coord_addr, coord_handle) = spawn_coordinator_server(
@@ -330,8 +421,22 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
         let s = sec.clone();
         let c = ceiling.clone();
         let (_tx, rx) = watch::channel(false);
+        // Workers trust the S3 endpoint through their `--tls-ca` bundle.
+        let opts = WorkerSessionOptions {
+            tls_ca_pem: Some(ca_pem.clone()),
+            ..WorkerSessionOptions::default()
+        };
         handles.push(tokio::spawn(async move {
-            run_worker_session(&s, id.to_string(), c, st, rx).await
+            run_worker_session_with_options(
+                &s,
+                id.to_string(),
+                c,
+                st,
+                rx,
+                ConnectRetryConfig::default(),
+                opts,
+            )
+            .await
         }));
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -351,7 +456,7 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
     // Wait until every row was hit (or the run ends).
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let hits = log
+            let hits = hits_log
                 .lock()
                 .unwrap()
                 .iter()
@@ -369,10 +474,11 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let seen = log.lock().unwrap().clone();
+    let target_seen = hits_log.lock().unwrap().clone();
 
     // Every row consumed exactly once across the cluster.
     let mut hits: HashMap<u64, usize> = HashMap::new();
-    for s in seen.iter().filter(|s| s.path.starts_with("/hit")) {
+    for s in target_seen.iter().filter(|s| s.path.starts_with("/hit")) {
         let id: u64 = s.path.trim_start_matches("/hit?id=").parse().unwrap();
         *hits.entry(id).or_default() += 1;
     }
@@ -381,7 +487,9 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
     }
     assert_eq!(hits.len(), ROWS, "unexpected ids: {hits:?}");
 
-    // Workers (ordered by worker_id) each read only inside their own shard.
+    // Workers (ordered by worker_id) each read only inside their own shard. Each worker has
+    // its own connection pool and the mock keeps connections alive, so a TLS connection is
+    // attributed to exactly one worker: every connection must stay inside a single shard.
     let plan = FeederShardPlan::plan_offsets(
         &index.offsets,
         index.file_len,
@@ -394,6 +502,7 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
     .unwrap();
     let mut touched = [false; 3];
     let mut data_requests = 0usize;
+    let mut conn_owner: HashMap<u64, usize> = HashMap::new();
     for s in seen.iter().filter(|s| s.path.starts_with("/bucket/")) {
         assert_sigv4(s.authorization.as_deref(), &s.path);
         if s.path != "/bucket/data.csv" {
@@ -413,10 +522,18 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
             .iter()
             .position(|sh| sh.byte_start <= a && b <= sh.byte_end)
             .unwrap_or_else(|| panic!("range [{a},{b}) crosses or leaves every shard"));
+        let first = *conn_owner.entry(s.conn).or_insert(owner);
+        assert_eq!(
+            first, owner,
+            "connection {} read from shards {first} and {owner}",
+            s.conn
+        );
         touched[owner] = true;
     }
     assert!(data_requests >= 3);
     assert_eq!(touched, [true; 3], "every worker read its own shard");
+    let owners: BTreeSet<usize> = conn_owner.values().copied().collect();
+    assert_eq!(owners.len(), 3, "three workers, three disjoint readers");
 
     // Feeder credentials are tainted on every worker.
     for st in &states {
@@ -435,8 +552,10 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
 /// feeder, never a credential) instead of letting every worker open the whole object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
-    let (port, log) = spawn_mock(data(), Vec::new()).await;
-    let spec = feeder_spec(port);
+    let (ca_pem, tls_cfg) = test_tls();
+    let (s3_port, log) = spawn_mock(data(), Vec::new(), Some(tls_cfg));
+    let (target_port, hits_log) = spawn_mock(Vec::new(), Vec::new(), None);
+    let spec = feeder_spec(target_port, s3_port);
     let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
     let coord_state = Arc::new(
         CoordinatorState::new("run-missing-idx", Duration::from_millis(100), None)
@@ -446,7 +565,8 @@ async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
                     ..CidrPermissions::default()
                 },
                 ..OperatorPolicy::default()
-            }),
+            })
+            .with_feeder_tls_ca_pem(Some(ca_pem)),
     );
     let (coord_tx, coord_rx) = watch::channel(false);
     let (coord_addr, coord_handle) = spawn_coordinator_server(
@@ -481,7 +601,16 @@ async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
         let c = ceiling.clone();
         let (_tx, rx) = watch::channel(false);
         handles.push(tokio::spawn(async move {
-            run_worker_session(&s, id.to_string(), c, st, rx).await
+            run_worker_session_with_options(
+                &s,
+                id.to_string(),
+                c,
+                st,
+                rx,
+                ConnectRetryConfig::default(),
+                WorkerSessionOptions::default(),
+            )
+            .await
         }));
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -525,9 +654,14 @@ async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let seen = log.lock().unwrap().clone();
     assert!(
+        seen.iter().any(|s| s.path == "/bucket/data.csv.idx"),
+        "the coordinator tried the sidecar: {seen:?}"
+    );
+    assert!(
         seen.iter().all(|s| s.path == "/bucket/data.csv.idx"),
         "unexpected requests after refused start: {seen:?}"
     );
+    assert!(hits_log.lock().unwrap().is_empty(), "no worker ran");
 
     for h in handles {
         h.abort();

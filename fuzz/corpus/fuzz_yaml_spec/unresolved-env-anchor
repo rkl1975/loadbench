@@ -1,0 +1,8 @@
+version: "1"
+kind: "http"
+target: &t "${MISSING_TARGET}"
+phases:
+  - &ph {name: "p", executor: "constant-arrival-rate", rate: 1, duration: "1s", max_in_flight: 1}
+scenarios:
+  - name: "s"
+    steps: [{name: "g", get: "/"}]

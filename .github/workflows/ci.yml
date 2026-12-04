@@ -21,29 +21,40 @@ permissions:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # Bounded, deterministic property tests (M10 #162): every test run (nextest included) uses 64
+  # cases with the fixed seed in crates/loadbench-core/tests/proptest_invariants.rs; shrunk
+  # failures persist to crates/loadbench-core/proptest-regressions/ (commit them).
+  PROPTEST_CASES: "64"
 
 jobs:
   rust-all:
     name: Rust (all-features, fmt)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: all-features
 
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run clippy (all-features)
         run: cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
+
+      - name: Run proptest invariants (all-features, PROPTEST_CASES=64)
+        # Same feature resolution as the full test run below, so no extra compilation.
+        run: cargo nextest run --workspace --exclude loadbench-operator --all-features -E 'binary(proptest_invariants)' --no-fail-fast
 
       - name: Run tests (all-features, nextest)
         run: cargo nextest run --workspace --exclude loadbench-operator --all-features --no-fail-fast
@@ -56,17 +67,20 @@ jobs:
     if: ${{ inputs.mode == 'full' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: no-default-features
 
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest
 
       - name: Run clippy (no-default-features)
         run: cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
@@ -82,13 +96,14 @@ jobs:
     if: ${{ inputs.mode == 'full' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: feature-clippy
 
@@ -105,17 +120,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: operator
 
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest
 
       - name: Run clippy (operator)
         run: cargo clippy -p loadbench-operator --all-targets -- -D warnings
@@ -126,6 +144,29 @@ jobs:
       - name: Run doctests (operator)
         run: cargo test -p loadbench-operator --doc
 
+  fuzz-check:
+    # Type-checks the isolated cargo-fuzz workspace (fuzz/, excluded from the main workspace) on
+    # stable; the libFuzzer runs themselves need nightly and live in fuzz.yml (ADR-0016).
+    name: Fuzz targets (cargo check, isolated workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fuzz-check
+          workspaces: fuzz -> target
+
+      - name: Check all fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+
   security:
     name: Security (gitleaks, deny)
     runs-on: ubuntu-latest
@@ -133,17 +174,19 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@v3
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny
 
       - name: Cargo deny check
         run: cargo deny check

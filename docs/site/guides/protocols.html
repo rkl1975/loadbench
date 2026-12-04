@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Protocols and scripting: loadbench guides</title>
+<meta name="description" content="Choosing a loadbench spec kind: HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSockets, SSE, LLM streaming, mixed journeys and replay, plus sandboxed Rhai and WASM hooks.">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="../index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="../index.html">Home</a></li>
+<li><a href="../install.html">Install</a></li>
+<li><a href="../verify.html">Verify</a></li>
+<li><a href="../schemas/index.html">Schemas</a></li>
+<li><a href="index.html" aria-current="true">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<nav class="sub-nav" aria-label="Guides">
+<ul>
+<li><a href="protocols.html" aria-current="page">Protocols</a></li>
+<li><a href="operator.html">Clusters and operator</a></li>
+<li><a href="auth.html">Authentication</a></li>
+</ul>
+</nav>
+<h1>Protocols and scripting</h1>
+<p class="lead">A spec's top-level <code>kind</code> selects the protocol. Every protocol shares the same phases, thresholds, feeders and safety pipeline: DNS results are checked against the SSRF policy and the validated IP is pinned for every connection.</p>
+
+<h2 id="kinds">Spec kinds</h2>
+<div class="table-scroll" role="region" aria-label="Supported values of kind" tabindex="0">
+<table>
+<caption>Supported values of <code>kind</code></caption>
+<thead>
+<tr><th scope="col"><code>kind</code></th><th scope="col">Cargo feature</th><th scope="col">What it does</th><th scope="col">Extra metric series</th></tr>
+</thead>
+<tbody>
+<tr><td><code>http</code></td><td>default</td><td>HTTP/1.1 and HTTP/2 over <code>hyper</code> and <code>rustls</code>. DNS, TCP connect and TLS handshake are timed separately from server latency. Cookies are kept per VU, and redirects are re-checked against the SSRF policy at every hop.</td><td>None beyond the standard <code>http_req_*</code> metrics</td></tr>
+<tr><td><code>http3</code></td><td><code>http3</code></td><td>HTTP/3 over QUIC (<code>quinn</code> and <code>h3</code>) to an <code>https://</code> target, with ALPN and <code>Alt-Svc</code> reporting in <code>--smoke</code>.</td><td><code>&lt;step&gt;:quic_handshake</code></td></tr>
+<tr><td><code>grpc</code></td><td><code>protocols</code></td><td>Dynamic gRPC with no <code>protoc</code>: schemas come from <code>.proto</code> files, a <code>FileDescriptorSet</code>, or server reflection. Unary, server-, client- and bidirectional streaming. Checks can assert <code>grpc_status</code>.</td><td><code>&lt;step&gt;:ttfm</code>, <code>&lt;step&gt;:inter_msg</code> (streaming)</td></tr>
+<tr><td><code>ws</code></td><td><code>protocols</code></td><td>WebSockets (<code>ws://</code>, <code>wss://</code>): text or binary frames with per-frame round-trip time, keepalive pings, and GraphQL subscriptions over <code>graphql-transport-ws</code>.</td><td><code>&lt;step&gt;:ping</code>; <code>&lt;step&gt;:ttfe</code>, <code>&lt;step&gt;:inter_event</code> for subscriptions</td></tr>
+<tr><td><code>sse</code></td><td><code>protocols</code></td><td>Server-Sent Events, timestamped as each event arrives, with <code>min_events</code> / <code>max_events</code> checks and a <code>graphql-sse</code> preset.</td><td><code>&lt;step&gt;:ttfe</code>, <code>&lt;step&gt;:inter_event</code></td></tr>
+<tr><td><code>llm</code></td><td><code>llm</code></td><td>Streaming LLM APIs: <code>openai_chat</code>, <code>openai_responses</code>, <code>anthropic_messages</code>, <code>gemini_sse</code> and <code>custom_sse</code> profiles, prompt datasets, and multi-turn <code>agentic_loop</code> tool calling. A cost ledger can stop the run at a spending cap.</td><td><code>&lt;step&gt;:llm_ttft</code>, <code>&lt;step&gt;:llm_itl</code>, <code>&lt;step&gt;:llm_tpot</code></td></tr>
+<tr><td><code>mixed</code></td><td>per step</td><td>One journey that chains HTTP, HTTP/3, gRPC, WebSocket and SSE steps, passing extracted values between them. A step can override <code>target</code>; each override is checked against <code>allow_hosts</code> and the SSRF policy.</td><td>Those of the protocols used</td></tr>
+<tr><td><code>replay</code></td><td>default</td><td>Replays recorded HAR 1.2, Nginx/Envoy NDJSON or OTLP JSON traffic with its original timing, via <code>loadbench replay</code>. Credentials are stripped and only <code>GET</code>, <code>HEAD</code> and <code>OPTIONS</code> are sent unless you opt in. Single node only.</td><td>Standard metrics</td></tr>
+</tbody>
+</table>
+</div>
+<p>A binary built without the needed feature rejects the spec with exit code <code>3</code>. Release archives include every feature.</p>
+
+<h2 id="example">Example: a gRPC spec</h2>
+<pre><code>version: "1"
+kind: "grpc"
+target: "https://grpc.staging.example.com:443"
+
+safety:
+  allow_hosts: ["grpc.staging.example.com"]
+  max_rps: 200
+
+grpc:
+  proto_files: ["./examples/proto/echo.proto"]
+  include_paths: ["./examples/proto"]
+
+phases:
+  - name: "steady"
+    executor: "constant-arrival-rate"
+    rate: 40
+    duration: "30s"
+    max_in_flight: 64
+
+scenarios:
+  - name: "echo"
+    steps:
+      - name: "echo"
+        grpc:
+          method: "echo.v1.EchoService/Echo"
+          json: { message: "hello-{{uuid()}}" }
+        checks:
+          - grpc_status: 0
+
+thresholds:
+  - "http_req_duration{quantile:p95} &lt; 150ms"
+  - "http_req_failed &lt; 0.01"</code></pre>
+<p>Run <code>loadbench run --dry-run</code> first: for gRPC it compiles the <code>.proto</code> files and checks the method exists without dialing the target.</p>
+
+<h2 id="llm">LLM benchmarking</h2>
+<p>For <code>kind: llm</code> (or an SSE step with <code>sse.profile</code>), loadbench decodes each streamed delta and records:</p>
+<dl>
+<dt>TTFT</dt><dd>Time to the first content or reasoning token.</dd>
+<dt>ITL</dt><dd>Inter-token latency: the gaps between token-bearing deltas.</dd>
+<dt>TPOT</dt><dd>Time per output token after the first.</dd>
+<dt>Throughput and validity</dt><dd>Input, output and cached tokens per second, <code>finish_reason</code> counts, <code>429</code> rate limiting, and whether tool-call arguments match the request's JSON Schemas.</dd>
+</dl>
+<p>Token counts come from the server's <code>usage</code> report, or a deterministic estimate of one token per four characters when the server sends none. Every call is priced against a nano-USD ledger: a call that would exceed <code>--max-cost-usd</code> (or <code>safety.max_estimated_cost_usd</code>) is not sent, and the run stops with exit code <code>2</code>. A non-loopback model with no <code>pricing</code> entry is rejected at pre-flight. Provider keys in headers such as <code>authorization</code> and <code>x-api-key</code> are redacted from every report and dropped on cross-origin redirects.</p>
+
+<h2 id="hooks">Hooks: Rhai and WASM</h2>
+<p><code>hooks.before_request</code> can change a request (headers, body, path, variables) and <code>hooks.after_response</code> can inspect a response and skip, jump to another step, or abort. A hook is written in either language:</p>
+<ul>
+<li><strong>Rhai</strong> (<code>scripting</code> feature): no filesystem, network or <code>eval</code>; at most 10,000 operations per call by default, further capped by the operator policy; limits on call depth, string, array and map sizes.</li>
+<li><strong>WASM</strong> (<code>wasm-hooks</code> feature): run by the <code>wasmi</code> interpreter with no JIT. Modules may only import the <code>loadbench</code> host functions (no WASI), get fresh instances per call, are fuel-metered, and are limited to 16 MiB of memory. Modules from <code>wasm_path</code> may be up to 4 MiB; <code>wasm_inline</code> up to 1 MiB decoded.</li>
+</ul>
+<p>Both expose HMAC-SHA256, SHA-256, base64 and timestamp helpers for request signing. Under <code>loadbench mcp</code> both are off unless the operator passes <code>--allow-rhai</code> or <code>--allow-wasm</code>.</p>
+
+<h2 id="more">Further reading</h2>
+<ul>
+<li><a href="https://github.com/rkl1975/loadbench/blob/main/docs/protocols-and-scripting.md">Protocols and scripting reference</a></li>
+<li><a href="https://github.com/rkl1975/loadbench/blob/main/docs/yaml-reference.md">YAML v1 reference</a></li>
+<li><a href="https://github.com/rkl1975/loadbench/tree/main/examples">Example specs</a> for every kind</li>
+</ul>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

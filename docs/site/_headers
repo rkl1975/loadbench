@@ -1,0 +1,32 @@
+# Cloudflare Pages response headers for loadbench.dev (publish directory: docs/site).
+# https://developers.cloudflare.com/pages/configuration/headers/
+#
+# Every HTML page repeats this Content-Security-Policy in a <meta http-equiv> tag
+# (minus frame-ancestors, which browsers ignore in <meta>), so a file preview or a
+# mirror without these headers is still protected. scripts/check-site.py fails if
+# the two policies drift apart. The site ships no JavaScript, so script-src and
+# connect-src fall back to default-src 'none'.
+
+/*
+  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()
+  Strict-Transport-Security: max-age=63072000; includeSubDomains
+  Cross-Origin-Opener-Policy: same-origin
+
+# The installer is served as plain text so browsers display it instead of
+# downloading or interpreting it. It is a byte copy of /install.sh in the repo.
+/install.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300
+
+# Schema registry: byte copy of schemas/loadbench-spec.v1.json. CORS is open so
+# browser-based editors and validators can fetch it. Add one block per new
+# schema version; do not use a /schemas/* splat, which would also relabel the
+# registry's index.html.
+/schemas/v1.json
+  Content-Type: application/schema+json; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Authentication: loadbench guides</title>
+<meta name="description" content="Authenticate loadbench traffic with OAuth2 client credentials, JWT assertions, AWS SigV4 and rotating client certificates; read private object-store feeders; protect the dashboard and coordinator with OIDC.">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="../index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="../index.html">Home</a></li>
+<li><a href="../install.html">Install</a></li>
+<li><a href="../verify.html">Verify</a></li>
+<li><a href="../schemas/index.html">Schemas</a></li>
+<li><a href="index.html" aria-current="true">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<nav class="sub-nav" aria-label="Guides">
+<ul>
+<li><a href="protocols.html">Protocols</a></li>
+<li><a href="operator.html">Clusters and operator</a></li>
+<li><a href="auth.html" aria-current="page">Authentication</a></li>
+</ul>
+</nav>
+<h1>Authentication</h1>
+<p class="lead">loadbench authenticates in three places: the load it sends to your service, the data it reads from object stores, and who may watch or control a run.</p>
+
+<h2 id="secrets">Secrets in specs</h2>
+<p>Keep credentials out of spec files: reference environment variables as <code>${NAME}</code>. Every resolved secret, issued token and signed credential is registered with a redactor that scrubs it, including its URL-encoded, JSON-escaped and base64 forms, from logs, error records, every report format and MCP responses. Sensitive headers such as <code>Authorization</code>, <code>Cookie</code> and <code>x-api-key</code> are always redacted and are removed when a redirect changes origin.</p>
+
+<h2 id="strategies">Authenticating load: the <code>auth</code> block</h2>
+<p>At most one token strategy may be set. <code>aws_sigv4</code> and <code>mtls_client_rotation</code> can be combined with a token strategy and with each other.</p>
+<div class="table-scroll" role="region" aria-label="Auth strategies" tabindex="0">
+<table>
+<caption>Auth strategies</caption>
+<thead>
+<tr><th scope="col">Strategy</th><th scope="col">Type</th><th scope="col">Behaviour</th></tr>
+</thead>
+<tbody>
+<tr><td><code>step</code></td><td>Token</td><td>Runs an ordinary HTTP step (for example a login call) every <code>refresh_interval</code> and extracts the token from its response.</td></tr>
+<tr><td><code>oauth2_client_credentials</code></td><td>Token</td><td>OAuth 2.0 client credentials grant (RFC 6749 section 4.4), with <code>client_secret_post</code> or <code>client_secret_basic</code>. Refreshed at 80% of <code>expires_in</code>.</td></tr>
+<tr><td><code>jwt_assertion</code></td><td>Token</td><td>Signs a JWT with a PEM private key (<code>RS256</code>, <code>ES256</code> or <code>EdDSA</code>). Used directly as the bearer token, or exchanged at <code>token_url</code> through the RFC 7523 <code>jwt-bearer</code> grant.</td></tr>
+<tr><td><code>aws_sigv4</code></td><td>Signing</td><td>Signs every request with AWS Signature Version 4, after hooks run. Credentials come from <code>static</code> values, <code>env</code>, <code>imds</code> (EC2 instance role) or <code>web_identity</code> (EKS IRSA).</td></tr>
+<tr><td><code>mtls_client_rotation</code></td><td>Transport</td><td>Presents a client certificate and reloads it when the files change, or immediately on <code>SIGHUP</code>. New handshakes use the new certificate; open connections are kept.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Token strategies publish the token as a variable (default <code>access_token</code>) that steps use as <code>{{access_token}}</code>:</p>
+<pre><code>auth:
+  oauth2_client_credentials:
+    token_url: "https://idp.example.com/oauth2/token"
+    client_id: "${OAUTH_CLIENT_ID}"
+    client_secret: "${OAUTH_CLIENT_SECRET}"
+    scope: "orders.read"
+
+scenarios:
+  - name: "orders"
+    steps:
+      - name: "list"
+        get: "/api/orders"
+        headers:
+          Authorization: "Bearer {{access_token}}"</code></pre>
+<div class="note">
+<p>Instance metadata is off by default. <code>credentials: imds</code> fails closed unless the operator policy sets <code>cidrs.allow_metadata: true</code>; allowing private address ranges never implies it.</p>
+</div>
+<p>In a cluster, token strategies run once on the coordinator and the token reaches workers over the secret channel; SigV4 signing and certificate rotation happen on each worker. Under <code>loadbench mcp</code>, key and certificate files are read through the workspace jail, and certificate rotation is disabled for the run.</p>
+
+<h2 id="object-store">Private object-store feeders</h2>
+<p>With the <code>object-store</code> feature, a feeder <code>path</code> can be <code>s3://</code>, <code>gs://</code> or <code>az://</code>, read with signed HTTP range requests:</p>
+<ul>
+<li><code>s3://</code>: SigV4, with the same credential sources as <code>aws_sigv4</code>; custom endpoints such as MinIO are supported.</li>
+<li><code>gs://</code>: a bearer token from a service-account JSON file (<code>credentials_file</code>) or a pre-issued access token.</li>
+<li><code>az://</code>: an account SharedKey or a SAS token.</li>
+</ul>
+<p>Credential values must be exact <code>${ENV}</code> placeholders; literal secrets in the spec fail validation. Without an <code>object_store</code> block, requests are anonymous.</p>
+
+<h2 id="control-plane">Protecting the dashboard and control plane</h2>
+<p><code>loadbench ui</code> and the coordinator (its control RPCs and <code>--ui-bind</code> dashboard) accept OIDC bearer tokens when started with <code>--oidc-issuer</code>, <code>--jwks-url</code> and <code>--oidc-audience</code>. Roles are read from <code>--oidc-role-claim</code> (default <code>roles</code>):</p>
+<div class="table-scroll" role="region" aria-label="Dashboard and control-plane roles" tabindex="0">
+<table>
+<caption>Dashboard and control-plane roles</caption>
+<thead>
+<tr><th scope="col">Role</th><th scope="col">May</th></tr>
+</thead>
+<tbody>
+<tr><td><code>viewer</code></td><td>Observe runs.</td></tr>
+<tr><td><code>operator</code></td><td>Also pause, resume, change the rate of, and stop runs.</td></tr>
+<tr><td><code>admin</code></td><td>Everything. Operator mTLS certificates and the static bearer token map to this role.</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>Only <code>RS256</code>, <code>ES256</code> and <code>EdDSA</code> tokens are accepted; <code>none</code> and <code>HS*</code> are rejected. <code>exp</code> is required, and <code>iss</code>, <code>aud</code> and <code>nbf</code> are checked.</li>
+<li>The JWKS URL is given explicitly (no discovery), fetched without following redirects, and must not be plaintext <code>http://</code> on a non-loopback host.</li>
+<li>With OIDC or a non-loopback bind, the dashboard requires TLS unless you explicitly pass the insecure-HTTP flag. A non-loopback bind also needs authentication: a static bearer token or OIDC.</li>
+<li>Missing or invalid tokens get <code>401</code>; a valid token with too low a role gets <code>403</code>.</li>
+</ul>
+<p>Cluster mTLS is separate: worker certificates (<code>OU=loadbench-worker</code>) can only perform worker calls, and control calls need <code>OU=loadbench-operator</code> or an OIDC role. See the <a href="operator.html#control">operator guide</a>.</p>
+
+<h2 id="more">Further reading</h2>
+<ul>
+<li><a href="https://github.com/rkl1975/loadbench/blob/main/docs/yaml-reference.md">YAML reference</a> (auth strategies and object-store feeders)</li>
+<li><a href="https://github.com/rkl1975/loadbench/blob/main/docs/security-and-safety.md">Security and safety architecture</a></li>
+<li>Examples: <a href="https://github.com/rkl1975/loadbench/blob/main/examples/oauth2-client-credentials.yaml">OAuth2</a>, <a href="https://github.com/rkl1975/loadbench/blob/main/examples/jwt-assertion.yaml">JWT assertion</a>, <a href="https://github.com/rkl1975/loadbench/blob/main/examples/aws-sigv4-s3-feeder.yaml">SigV4 with an S3 feeder</a></li>
+</ul>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

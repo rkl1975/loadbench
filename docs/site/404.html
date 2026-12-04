@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Page not found: loadbench</title>
+<!--
+  Cloudflare Pages serves this file for a missing path at any depth (for example
+  /guides/missing/page), so a relative href would resolve against that missing
+  directory. This page is therefore the one exception to the site's relative-links
+  rule and uses root-absolute paths; scripts/check-site.py allows them only here.
+-->
+<link rel="stylesheet" href="/assets/site.css">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="/index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="/index.html">Home</a></li>
+<li><a href="/install.html">Install</a></li>
+<li><a href="/verify.html">Verify</a></li>
+<li><a href="/schemas/index.html">Schemas</a></li>
+<li><a href="/guides/index.html">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<h1>Page not found</h1>
+<p>There is no page at this address. It may have moved, or the link may be mistyped.</p>
+<ul>
+<li><a href="/index.html">Go to the home page</a></li>
+<li><a href="/schemas/index.html">Browse the schema registry</a></li>
+<li><a href="https://github.com/rkl1975/loadbench/tree/main/docs">Read the documentation on GitHub</a></li>
+</ul>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

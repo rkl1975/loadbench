@@ -1,0 +1,65 @@
+name: Site Integrity
+
+# Check-only workflow for the static loadbench.dev site (docs/site/) and the
+# repository Markdown. It never builds or deploys anything.
+#
+# Deployment is handled outside GitHub Actions: the maintainer configures the
+# Cloudflare Pages Git integration for this repository with no build command and
+# publish directory `docs/site` (headers come from docs/site/_headers). No
+# Cloudflare credentials are stored in this repository or used by this workflow.
+#
+# What it checks (scripts/check-site.py, Python standard library only):
+#   - docs/site/schemas/v1.json is byte-identical to schemas/loadbench-spec.v1.json
+#   - docs/site/install.sh is byte-identical to install.sh
+#   - docs/site/_headers sets a strict CSP and security headers, and every page
+#     carries the matching <meta http-equiv="Content-Security-Policy">
+#   - site HTML is well-formed and accessible (lang, one h1, landmarks, skip
+#     link, labelled controls) with no inline scripts or styles
+#   - zero broken internal links in the site, README.md, SECURITY.md and every
+#     docs/**/*.md file (no Markdown exclusions; ADRs and audits included)
+#
+# Triggers: workflow_dispatch only while the repository is private (ADR-0017:
+# zero automatic Actions minutes). Once the repository is public, enable the
+# push / pull_request triggers below so the checks run on every relevant change.
+on:
+  workflow_dispatch:
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - "docs/**"
+  #     - "README.md"
+  #     - "SECURITY.md"
+  #     - "schemas/loadbench-spec.v1.json"
+  #     - "install.sh"
+  #     - "scripts/check-site.py"
+  #     - ".github/workflows/site.yml"
+  # pull_request:
+  #   paths:
+  #     - "docs/**"
+  #     - "README.md"
+  #     - "SECURITY.md"
+  #     - "schemas/loadbench-spec.v1.json"
+  #     - "install.sh"
+  #     - "scripts/check-site.py"
+  #     - ".github/workflows/site.yml"
+
+permissions: {}
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Site parity, CSP and links
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check site integrity and Markdown links
+        run: python3 scripts/check-site.py

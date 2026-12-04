@@ -9,20 +9,19 @@ name: Fuzz
 #   * 900 s is the public-repo nightly setting: 9 targets x (900 s + nightly ASan compile)
 #     ~= 4,860-5,400 runner-min/month, which assumes $0 public-repo runner billing and exceeds
 #     private-repo quotas.
+#   * 1200 s is the hard ceiling (rejected above it): with the 25-minute job timeout it leaves
+#     ~5 minutes for the (rust-cache warmed) ASan build, corpus pruning and cache saves.
+# Crash handling: only redacted reports (target, input digest/size, crash signature, sanitized
+# stack frames) are ever uploaded or filed; raw crash inputs never leave the runner (decision B4).
 on:
   workflow_dispatch:
     inputs:
       max_total_time:
-        description: "libFuzzer -max_total_time per target, seconds (300 private-safe; 900 public nightly)"
+        description: "libFuzzer -max_total_time per target, seconds (1-1200; 300 private-safe; 900 public nightly)"
         type: number
         default: 300
-      upload_raw_crash_inputs:
-        description: "Also upload raw crash inputs (private triage only; reports are always redacted)"
-        type: boolean
-        default: false
   # Enable when repo is public (ADR-0017): nightly run of all 9 targets at 900 s each. Scheduled
-  # runs carry no inputs, so MAX_TOTAL_TIME below falls back to 900 and raw crash inputs are
-  # never uploaded.
+  # runs carry no inputs, so MAX_TOTAL_TIME below falls back to 900.
   # schedule:
   #   - cron: "17 3 * * *"
 
@@ -36,8 +35,11 @@ env:
   CARGO_TERM_COLOR: never
   # `inputs` is empty on `schedule`, so scheduled (public) runs use the 900 s budget.
   MAX_TOTAL_TIME: ${{ inputs.max_total_time || 900 }}
-  # Cap on the cached, fuzzer-grown corpus per target.
-  CORPUS_CAP_BYTES: "52428800" # 50 MiB
+  # Cap on the cached, fuzzer-grown corpus per target: 9 targets x 5 MiB = 45 MiB, inside the
+  # 50 MiB total corpus-cache budget (ADR-0016 Driver 3).
+  CORPUS_CAP_BYTES: "5242880" # 5 MiB
+  # Pinned cargo-fuzz release (bump deliberately; Dependabot does not track it).
+  CARGO_FUZZ_VERSION: "0.13.2"
 
 jobs:
   fuzz:
@@ -62,6 +64,19 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
+      - name: Validate max_total_time
+        run: |
+          case "$MAX_TOTAL_TIME" in
+            ''|*[!0-9]*)
+              echo "::error::max_total_time must be a whole number of seconds (got '$MAX_TOTAL_TIME')"
+              exit 1
+              ;;
+          esac
+          if [ "$MAX_TOTAL_TIME" -lt 1 ] || [ "$MAX_TOTAL_TIME" -gt 1200 ]; then
+            echo "::error::max_total_time must be between 1 and 1200 seconds (got $MAX_TOTAL_TIME)"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -70,15 +85,23 @@ jobs:
         with:
           toolchain: nightly
 
+      # Caches ~/.cargo and fuzz/target (the isolated fuzz workspace), one key per target.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fuzz-${{ matrix.target }}
+          workspaces: fuzz -> target
+
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@${{ env.CARGO_FUZZ_VERSION }}
 
-      - name: Verify cargo-fuzz (fallback install)
+      - name: Check cargo-fuzz version
         run: |
-          if ! cargo +nightly fuzz --version; then
-            cargo install cargo-fuzz --locked
-            cargo +nightly fuzz --version
+          version=$(cargo +nightly fuzz --version)
+          echo "$version"
+          if [ "$version" != "cargo-fuzz ${CARGO_FUZZ_VERSION}" ]; then
+            echo "::error::expected cargo-fuzz ${CARGO_FUZZ_VERSION}, got '${version}'"
+            exit 1
           fi
 
       # Fuzzer-grown corpus, merged over the committed seeds in fuzz/corpus/<target>/ and pruned
@@ -97,13 +120,14 @@ jobs:
 
       - name: Run libFuzzer
         id: run
+        # Hard bound: max_total_time <= 1200 s (20 min) plus slack for libFuzzer start-up and
+        # final stats. The in-shell `timeout` fires first and records status 124 (a hang).
+        timeout-minutes: 22
         run: |
-          case "$MAX_TOTAL_TIME" in
-            ''|*[!0-9]*) echo "max_total_time must be a positive integer" >&2; exit 2 ;;
-          esac
           mkdir -p "fuzz/artifacts/$TARGET"
           set +e
-          cargo +nightly fuzz run --sanitizer address "$TARGET" -- \
+          timeout --kill-after=30 "$((MAX_TOTAL_TIME + 90))" \
+            cargo +nightly fuzz run --sanitizer address "$TARGET" -- \
             -max_total_time="$MAX_TOTAL_TIME" \
             -rss_limit_mb=2048 \
             -timeout=60 \
@@ -126,6 +150,7 @@ jobs:
             echo "No crash artifacts for $TARGET."
             exit 0
           fi
+          touch fuzz-run.log
           # Sanitized, truncated stack trace: stack frames, the panic location (message dropped,
           # since it may embed input bytes) and sanitizer SUMMARY lines only. Hex dumps, Base64
           # inputs and assertion messages are never kept.
@@ -135,33 +160,45 @@ jobs:
             grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log | head -n 1 || true
             grep -E '^SUMMARY: ' fuzz-run.log | sed -E 's/[^[:print:]]//g' | cut -c1-200 | head -n 3 || true
           } > crash-report/trace.txt
+          # Crash signature for issue de-duplication: target + crash kind + panic location + the
+          # top 3 project frames (addresses, offsets and symbol hashes stripped; sanitizer,
+          # libFuzzer, libc and std/core/alloc panic machinery skipped) + sanitizer summary kind.
+          panic_loc=$(grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log \
+            | head -n 1 | sed -E 's/^panicked at //' || true)
+          top_frames=$(grep -E '^[[:space:]]*#[0-9]+ ' fuzz-run.log \
+            | sed -nE 's/^[[:space:]]*#[0-9]+ (0x[0-9a-f]+ )?in ([^ ]+).*/\2/p' \
+            | sed -E 's/::h[0-9a-f]{16}$//' \
+            | grep -vE '^(_|<unknown>|std::|core::|alloc::|fuzzer::|libfuzzer_sys::|LLVMFuzzer|rust_fuzzer_test_input|rust_panic|rust_begin_unwind|panic_abort::|main$|abort$|raise$|gsignal$)' \
+            | head -n 3 | paste -sd ';' - || true)
+          summary_kind=$(grep -oE '^SUMMARY: [A-Za-z]+: [A-Za-z_-]+' fuzz-run.log | head -n 1 || true)
+          echo "panic location: ${panic_loc:-<none>}"
+          echo "top frames:     ${top_frames:-<none>}"
+          echo "summary:        ${summary_kind:-<none>}"
           for f in "${files[@]}"; do
             sha=$(sha256sum "$f" | cut -d' ' -f1)
             kind=$(basename "$f" | cut -d- -f1)
             size=$(stat -c %s "$f")
+            signature=$(printf 'target=%s\nkind=%s\npanic=%s\nframes=%s\nsummary=%s\n' \
+              "$TARGET" "$kind" "$panic_loc" "$top_frames" "$summary_kind" | sha256sum | cut -c1-16)
             jq -n --arg target "$TARGET" --arg sha256 "$sha" --arg kind "$kind" \
               --argjson size "$size" --rawfile trace crash-report/trace.txt \
+              --arg signature "$signature" --arg panic_location "$panic_loc" \
+              --arg top_frames "$top_frames" \
               --arg run_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              '{target: $target, kind: $kind, sha256: $sha256, size_bytes: $size, run_url: $run_url, trace: $trace}' \
+              '{target: $target, kind: $kind, sha256: $sha256, size_bytes: $size, signature: $signature,
+                panic_location: $panic_location, top_frames: $top_frames, run_url: $run_url, trace: $trace}' \
               > "crash-report/${kind}-${sha}.json"
           done
           ls -1 crash-report
 
+      # Redacted reports only. Raw crash inputs are never uploaded (decision B4); reproduce from
+      # the committed corpus and the signature/trace in the report.
       - name: Upload redacted crash report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-crash-report-${{ matrix.target }}
           path: crash-report/*.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Upload raw crash inputs (opt-in, private triage)
-        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_raw_crash_inputs }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: fuzz-crash-inputs-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}/
           if-no-files-found: ignore
           retention-days: 14
 
@@ -172,8 +209,9 @@ jobs:
           [ -d "$dir" ] || exit 0
           size() { du -sb "$dir" | cut -f1; }
           if [ "$(size)" -gt "$CORPUS_CAP_BYTES" ]; then
-            # Minimize first (bounded), then drop the largest inputs until under the cap.
-            timeout 300 cargo +nightly fuzz cmin --sanitizer address "$TARGET" > /dev/null 2>&1 || true
+            # Minimize first (bounded to fit the job timeout), then drop the largest inputs until
+            # under the cap.
+            timeout 120 cargo +nightly fuzz cmin --sanitizer address "$TARGET" > /dev/null 2>&1 || true
             while [ "$(size)" -gt "$CORPUS_CAP_BYTES" ]; do
               largest=$(find "$dir" -type f -printf '%s %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
               [ -n "$largest" ] || break
@@ -190,6 +228,9 @@ jobs:
 
   # Files deduplicated GitHub issues for scheduled crashes on main. Dormant while the repository
   # is private: `schedule` is commented out above, so this job never runs on manual dispatches.
+  # De-duplication: a crash input already mentioned in an open `fuzz` issue is skipped; a new
+  # input whose crash signature (target + panic location + top frames) matches an open issue is
+  # added as a comment on that issue; only a new signature opens a new issue.
   report:
     name: Report crashes
     needs: fuzz
@@ -206,7 +247,7 @@ jobs:
           path: reports
           merge-multiple: true
 
-      - name: Create or deduplicate issues
+      - name: Create, comment on, or skip issues
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -218,20 +259,42 @@ jobs:
             exit 0
           fi
           gh label create fuzz --color B60205 --description "cargo-fuzz crash" --force > /dev/null
+          declare -A filed=()
           for r in "${reports[@]}"; do
             target=$(jq -r .target "$r")
             sha=$(jq -r .sha256 "$r")
             kind=$(jq -r .kind "$r")
+            sig=$(jq -r .signature "$r")
             short=${sha:0:12}
-            title="fuzz: ${kind} in ${target} (${short})"
-            # Deduplicate on the crash-input digest among open fuzz issues.
-            existing=$(gh issue list --state open --label fuzz --search "${sha} in:body" --json number --jq '.[0].number // empty')
-            if [ -n "$existing" ]; then
-              echo "Crash ${short} already tracked in #${existing}; skipping."
+            marker="fuzz-signature: ${sig}"
+
+            # 1. Exact crash input already tracked (issue body or a comment): nothing to add.
+            dup_input=$(gh issue list --state open --label fuzz --search "${sha} in:body,comments" \
+              --json number --jq '.[0].number // empty')
+            if [ -n "$dup_input" ]; then
+              echo "Crash input ${short} already tracked in #${dup_input}; skipping."
               continue
             fi
-            # Body: target, digest, size, run link and the sanitized trace only; never raw input.
-            jq -r '"Target: `\(.target)`\nKind: `\(.kind)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nReproduce locally with the corpus and `cargo +nightly fuzz run \(.target)`; see fuzz/README.md."' \
+
+            # 2. Same signature (target + panic location + top frames): comment on that issue.
+            existing="${filed[$sig]:-}"
+            if [ -z "$existing" ]; then
+              existing=$(gh issue list --state open --label fuzz --search "${sig} in:body" --limit 50 \
+                --json number,body | jq -r --arg m "$marker" '[.[] | select(.body | contains($m))][0].number // empty')
+            fi
+            if [ -n "$existing" ]; then
+              jq -r '"Another crash input with the same signature was found.\n\nKind: `\(.kind)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)"' \
+                "$r" > comment.md
+              gh issue comment "$existing" --body-file comment.md
+              echo "Signature ${sig} already tracked in #${existing}; commented."
+              continue
+            fi
+
+            # 3. New signature: open an issue. Body: target, signature, digest, size, run link and
+            # the sanitized trace only; never raw input.
+            jq -r '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nPanic location: `\(.panic_location)`\nTop frames: `\(.top_frames)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nReproduce locally with the corpus and `cargo +nightly fuzz run \(.target)`; see fuzz/README.md."' \
               "$r" > body.md
-            gh issue create --title "$title" --label fuzz --body-file body.md
+            url=$(gh issue create --title "fuzz: ${kind} in ${target} (${sig})" --label fuzz --body-file body.md)
+            echo "Opened ${url}"
+            filed[$sig]="${url##*/}"
           done

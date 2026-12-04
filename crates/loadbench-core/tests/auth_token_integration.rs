@@ -19,6 +19,7 @@ use loadbench_core::engine::lifecycle::{LifecycleError, SharedVars};
 use loadbench_core::engine::secret_files::SecretFileSource;
 use loadbench_core::engine::start_auth_refresh;
 use loadbench_core::feeders::TemplateContext;
+use loadbench_core::safety::SsrfPolicy;
 use loadbench_core::safety::{JwtAlg, JwtSigningKey, Redactor, verify_jws};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TlsOptions, TransportAuthOptions,
@@ -46,6 +47,8 @@ enum Mode {
     Issue,
     /// 401 with an OAuth2 error body that echoes a secret-looking value.
     Reject,
+    /// 307 Temporary Redirect to `http://127.0.0.1:<port>/oauth/token`.
+    Redirect(u16),
 }
 
 struct MockTokenServer {
@@ -83,6 +86,7 @@ async fn spawn_token_server(mode: Mode) -> MockTokenServer {
                         g.push(req);
                         g.len()
                     };
+                    let mut extra = String::new();
                     let (status, body) = match mode {
                         Mode::Issue => (
                             "200 OK",
@@ -96,9 +100,13 @@ async fn spawn_token_server(mode: Mode) -> MockTokenServer {
                                 r#"{{"error":"invalid_client","error_description":"bad secret {CLIENT_SECRET}"}}"#
                             ),
                         ),
+                        Mode::Redirect(port) => {
+                            extra = format!("location: http://127.0.0.1:{port}/oauth/token\r\n");
+                            ("307 Temporary Redirect", String::new())
+                        }
                     };
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     if sock.write_all(resp.as_bytes()).await.is_err() {
@@ -616,4 +624,43 @@ async fn jwt_bearer_token_request_through_sigv4_pool_is_not_signed() {
         assert_not_sigv4_signed(&seen[0]);
     }
     refresher.stop().await;
+}
+
+/// S1-2: a token endpoint answering 307/308 must not have the secret form body replayed to the
+/// redirect target (even when the SSRF policy would allow following it); start fails instead.
+#[tokio::test]
+async fn oauth2_token_redirect_is_not_followed() {
+    let target = spawn_token_server(Mode::Issue).await;
+    let server = spawn_token_server(Mode::Redirect(target.addr.port())).await;
+    let vars = shared_vars();
+    let auth = oauth2_auth(&server, OAuth2ClientAuthMethod::ClientSecretPost);
+    let policy = SsrfPolicy {
+        allow_loopback: Some(Vec::new()),
+        ..SsrfPolicy::default()
+    };
+    assert!(policy.max_redirects > 0, "policy would otherwise follow");
+
+    let err = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        pool(),
+        Some(policy),
+        Arc::clone(&vars),
+        Redactor::new(),
+        &SecretFileSource::preloaded(BTreeMap::new()),
+    )
+    .await
+    .err()
+    .expect("a redirecting token endpoint must fail start_auth_refresh");
+
+    assert!(
+        matches!(err, LifecycleError::HttpStatus { status: 307, .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(server.seen.lock().unwrap().len(), 1);
+    assert!(
+        target.seen.lock().unwrap().is_empty(),
+        "redirect target received the token request"
+    );
+    assert_eq!(vars.load().get("access_token"), None);
 }

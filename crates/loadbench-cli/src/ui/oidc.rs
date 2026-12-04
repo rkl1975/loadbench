@@ -21,7 +21,7 @@ use axum::Router;
 use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
 use loadbench_core::safety::{
     JwksCache, MAX_JWKS_BYTES, OidcConfig, OidcError, OperatorPolicy, Role, SsrfPolicy,
-    VerifiedIdentity, ssrf_policy_for_idp,
+    VerifiedIdentity, ssrf_policy_for_idp, validate_claims,
 };
 use loadbench_core::transport::{
     DnsMode, DnsResolver, RequestBody, ShutdownController, TlsOptions, TransportConfig,
@@ -82,6 +82,20 @@ impl UiOidcVerifier {
         self.cache
             .verify_and_authorize(token, &self.config, SystemTime::now(), move || fetch())
             .await
+    }
+
+    /// [`Self::verify`] that also returns the token's `exp` (Unix seconds), so session
+    /// artefacts derived from it (the SSE ticket cookie) never outlive the bearer token.
+    /// `exp` is `None` only if it is not representable as an integer number of seconds.
+    pub async fn verify_with_expiry(
+        &self,
+        token: &str,
+    ) -> Result<(VerifiedIdentity, Option<i64>), OidcError> {
+        let fetch = Arc::clone(&self.fetch);
+        let claims = self.cache.verify(token, move || fetch()).await?;
+        let identity = validate_claims(&claims, &self.config, SystemTime::now())?;
+        let exp = claims.get("exp").and_then(serde_json::Value::as_i64);
+        Ok((identity, exp))
     }
 }
 

@@ -53,6 +53,77 @@ struct UiAssets;
 /// only after the bearer check passed; never accepted on any other route.
 pub const SSE_COOKIE_NAME: &str = "loadbench_sse";
 
+/// Upper bound on concurrently valid per-OIDC-session SSE tickets.
+const MAX_SSE_SESSION_TICKETS: usize = 4096;
+
+/// Seconds since the Unix epoch (saturating; `0` if the clock is before 1970).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Per-OIDC-session SSE tickets, each valid only until the `exp` of the bearer token that
+/// minted it (the static `sse_ticket` is reserved for static-bearer / no-auth sessions).
+#[derive(Default)]
+pub struct SseTicketStore {
+    tickets: std::sync::Mutex<Vec<(String, i64)>>,
+}
+
+impl SseTicketStore {
+    /// Mint a fresh random ticket expiring at `exp` (Unix seconds). Expired tickets are
+    /// pruned; when the store is full the soonest-expiring ticket is evicted.
+    fn mint(&self, exp: i64, now: i64) -> String {
+        let ticket = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut tickets = self
+            .tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tickets.retain(|(_, e)| *e > now);
+        if tickets.len() >= MAX_SSE_SESSION_TICKETS
+            && let Some(idx) = tickets
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, e))| *e)
+                .map(|(i, _)| i)
+        {
+            tickets.swap_remove(idx);
+        }
+        tickets.push((ticket.clone(), exp));
+        ticket
+    }
+
+    /// `true` when `value` is a minted ticket whose token has not expired at `now`.
+    fn is_valid(&self, value: &str, now: i64) -> bool {
+        let tickets = self
+            .tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Constant-time compare against every live ticket (no early exit on a match).
+        tickets.iter().fold(false, |found, (ticket, exp)| {
+            found | (constant_time_eq(value, ticket) & (*exp > now))
+        })
+    }
+}
+
+/// `Set-Cookie` value for the SSE ticket: `Secure` when served over TLS, and `Max-Age`
+/// when the ticket is bound to an expiring (OIDC) session.
+fn sse_cookie_header(ticket: &str, secure: bool, max_age: Option<i64>) -> String {
+    let mut cookie =
+        format!("{SSE_COOKIE_NAME}={ticket}; Path=/api/events; HttpOnly; SameSite=Strict");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    if let Some(age) = max_age {
+        cookie.push_str(&format!("; Max-Age={}", age.max(0)));
+    }
+    cookie
+}
+
 /// CLI arguments for `loadbench ui`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct UiArgs {
@@ -432,6 +503,8 @@ pub struct DashboardState {
     pub csrf_token: Arc<String>,
     /// Random value of the HttpOnly [`SSE_COOKIE_NAME`] cookie accepted on `/api/events`.
     pub sse_ticket: Arc<String>,
+    /// Per-session SSE tickets minted for OIDC callers (expire with the token).
+    pub sse_sessions: Arc<SseTicketStore>,
     pub live_metrics: Arc<RwLock<LiveMetricsEvent>>,
     pub events_tx: broadcast::Sender<LiveMetricsEvent>,
     pub control_tx: broadcast::Sender<DashboardControlCommand>,
@@ -460,6 +533,7 @@ impl DashboardState {
             config: Arc::new(config),
             csrf_token: Arc::new(csrf_token),
             sse_ticket: Arc::new(sse_ticket),
+            sse_sessions: Arc::default(),
             live_metrics: Arc::new(RwLock::new(LiveMetricsEvent::default())),
             events_tx,
             control_tx,
@@ -506,8 +580,13 @@ struct SecurityConfig {
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     sse_ticket: String,
+    sse_sessions: Arc<SseTicketStore>,
     oidc: Option<Arc<UiOidcVerifier>>,
 }
+
+/// `exp` (Unix seconds) of the OIDC bearer token that authenticated the request, if any.
+#[derive(Clone, Copy, Debug)]
+struct SessionExpiry(i64);
 
 /// Why a request failed authentication / authorization.
 enum AuthFailure {
@@ -531,11 +610,12 @@ impl SecurityConfig {
 
     /// Resolve the caller's role: static `--bearer-token` (constant-time, `admin`) first,
     /// then OIDC verification; the SSE cookie authorizes `GET /api/events` only (`viewer`).
+    /// The second value is the OIDC token's `exp`, when the caller authenticated via OIDC.
     async fn resolve_role(
         &self,
         headers: &HeaderMap,
         sse_route: bool,
-    ) -> Result<Role, AuthFailure> {
+    ) -> Result<(Role, Option<i64>), AuthFailure> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let first = values.next();
         if values.next().is_some() {
@@ -553,11 +633,12 @@ impl SecurityConfig {
             if let Some(expected) = self.static_bearer()
                 && constant_time_eq(expected, token)
             {
-                return Ok(Role::Admin);
+                return Ok((Role::Admin, None));
             }
             if let Some(oidc) = &self.oidc {
-                return match oidc.verify(token).await {
-                    Ok(identity) => Ok(identity.role),
+                return match oidc.verify_with_expiry(token).await {
+                    // An OIDC session without a usable `exp` gets an already-expired bound.
+                    Ok((identity, exp)) => Ok((identity.role, Some(exp.unwrap_or(i64::MIN)))),
                     Err(err) if err.http_status() == 403 => Err(AuthFailure::Forbidden(
                         "token carries no recognized role (viewer|operator|admin)".to_string(),
                     )),
@@ -573,7 +654,7 @@ impl SecurityConfig {
         // EventSource cannot send headers: the SSE stream alone also accepts the
         // HttpOnly SameSite=Strict cookie minted by an authenticated /api/session.
         if first.is_none() && sse_route && self.sse_cookie_matches(headers) {
-            return Ok(Role::Viewer);
+            return Ok((Role::Viewer, None));
         }
         Err(AuthFailure::Unauthorized(
             "missing or invalid bearer token".to_string(),
@@ -594,11 +675,10 @@ impl SecurityConfig {
             .any(|allowed| allowed.eq_ignore_ascii_case(origin))
     }
 
-    /// `true` when a `Cookie` header carries the [`SSE_COOKIE_NAME`] ticket.
+    /// `true` when a `Cookie` header carries the static [`SSE_COOKIE_NAME`] ticket or a
+    /// per-session ticket whose OIDC token has not yet expired.
     fn sse_cookie_matches(&self, headers: &HeaderMap) -> bool {
-        if self.sse_ticket.is_empty() {
-            return false;
-        }
+        let now = unix_now();
         headers
             .get_all(header::COOKIE)
             .iter()
@@ -609,7 +689,11 @@ impl SecurityConfig {
                     .strip_prefix(SSE_COOKIE_NAME)
                     .and_then(|rest| rest.strip_prefix('='))
             })
-            .any(|value| constant_time_eq(value.trim(), &self.sse_ticket))
+            .any(|value| {
+                let value = value.trim();
+                (!self.sse_ticket.is_empty() && constant_time_eq(value, &self.sse_ticket))
+                    || self.sse_sessions.is_valid(value, now)
+            })
     }
 }
 
@@ -715,7 +799,12 @@ where
                 let sse_route =
                     req.method() == axum::http::Method::GET && req.uri().path() == "/api/events";
                 let role = match security.resolve_role(req.headers(), sse_route).await {
-                    Ok(role) => role,
+                    Ok((role, exp)) => {
+                        if let Some(exp) = exp {
+                            req.extensions_mut().insert(SessionExpiry(exp));
+                        }
+                        role
+                    }
                     Err(AuthFailure::Unauthorized(msg)) => {
                         return Ok(json_error_response(
                             StatusCode::UNAUTHORIZED,
@@ -797,6 +886,7 @@ pub fn build_router(state: DashboardState) -> Router {
         allowed_hosts: state.config.allowed_hosts.clone(),
         allowed_origins: state.config.allowed_origins.clone(),
         sse_ticket: (*state.sse_ticket).clone(),
+        sse_sessions: Arc::clone(&state.sse_sessions),
         oidc: state.config.oidc.clone(),
     });
 
@@ -873,6 +963,7 @@ struct SessionResponse {
 async fn get_session(
     State(state): State<DashboardState>,
     role: Option<axum::Extension<AuthenticatedRole>>,
+    expiry: Option<axum::Extension<SessionExpiry>>,
 ) -> Response<Body> {
     let role = role.map_or(Role::Admin, |axum::Extension(AuthenticatedRole(r))| r);
     let can_control = role >= Role::Operator;
@@ -893,11 +984,21 @@ async fn get_session(
     })
     .into_response();
     // Reaching this handler means Host/Origin (and bearer, when configured) passed.
-    let cookie = format!(
-        "{SSE_COOKIE_NAME}={}; Path=/api/events; HttpOnly; SameSite=Strict",
-        state.sse_ticket
-    );
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
+    // OIDC sessions get a per-session ticket bound to the token's `exp` (never the static
+    // ticket, which does not expire); static-bearer / no-auth sessions keep the static one.
+    let secure = state.config.tls.is_some();
+    let cookie = match expiry {
+        Some(axum::Extension(SessionExpiry(exp))) => {
+            let now = unix_now();
+            let remaining = exp.saturating_sub(now);
+            (remaining > 0).then(|| {
+                let ticket = state.sse_sessions.mint(exp, now);
+                sse_cookie_header(&ticket, secure, Some(remaining))
+            })
+        }
+        None => Some(sse_cookie_header(&state.sse_ticket, secure, None)),
+    };
+    if let Some(value) = cookie.and_then(|c| HeaderValue::from_str(&c).ok()) {
         res.headers_mut().insert(header::SET_COOKIE, value);
     }
     res.headers_mut()
@@ -1684,6 +1785,43 @@ mod tests {
     use std::collections::BTreeMap;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tower::ServiceExt;
+
+    #[test]
+    fn sse_cookie_is_secure_under_tls_and_carries_max_age_for_sessions() {
+        let plain = sse_cookie_header("t1", false, None);
+        assert_eq!(
+            plain,
+            "loadbench_sse=t1; Path=/api/events; HttpOnly; SameSite=Strict"
+        );
+        let tls = sse_cookie_header("t1", true, None);
+        assert!(tls.ends_with("; Secure"), "{tls}");
+        let bound = sse_cookie_header("t2", true, Some(42));
+        assert!(bound.contains("; Secure"), "{bound}");
+        assert!(bound.ends_with("; Max-Age=42"), "{bound}");
+    }
+
+    #[test]
+    fn sse_session_tickets_expire_with_the_token() {
+        let store = SseTicketStore::default();
+        let ticket = store.mint(1_000, 900);
+        assert!(store.is_valid(&ticket, 999));
+        assert!(!store.is_valid(&ticket, 1_000), "expired at exp");
+        assert!(!store.is_valid("forged", 999));
+        // Minting prunes expired tickets.
+        let _ = store.mint(5_000, 2_000);
+        assert_eq!(store.tickets.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sse_session_store_is_bounded() {
+        let store = SseTicketStore::default();
+        let first = store.mint(10, 0);
+        for i in 0..MAX_SSE_SESSION_TICKETS {
+            let _ = store.mint(100 + i64::try_from(i).unwrap(), 0);
+        }
+        assert_eq!(store.tickets.lock().unwrap().len(), MAX_SSE_SESSION_TICKETS);
+        assert!(!store.is_valid(&first, 1), "soonest-expiring evicted");
+    }
 
     fn sample_report(run_id: &str, ts: &str, rps: f64, p95: f64) -> RunReport {
         RunReport {

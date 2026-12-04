@@ -180,10 +180,13 @@ impl Drop for Dashboard {
 }
 
 fn temp_dir(label: &str) -> PathBuf {
+    // Unique per call: tests in this binary run in parallel and share pid + second.
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "loadbench_ui_oidc_{label}_{}_{}",
+        "loadbench_ui_oidc_{label}_{}_{}_{}",
         std::process::id(),
-        now()
+        now(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -329,6 +332,45 @@ impl Dashboard {
         let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
         let json = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
         (status, json)
+    }
+
+    /// Send one GET and return only `(status, response head)`; the body is not read, so this
+    /// also works for the never-ending SSE stream.
+    fn get_head(&self, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+        let tcp = TcpStream::connect(&self.addr).expect("connect dashboard");
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut stream: Box<dyn Wire> = match &self.tls {
+            Some(cfg) => {
+                let name = rustls_pki_types::ServerName::try_from("127.0.0.1").expect("name");
+                let conn = rustls::ClientConnection::new(Arc::clone(cfg), name).expect("tls conn");
+                Box::new(rustls::StreamOwned::new(conn, tcp))
+            }
+            None => Box::new(tcp),
+        };
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nConnection: close\r\nHost: {}\r\n",
+            self.addr
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).expect("write request");
+        let mut raw = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => raw.push(byte[0]),
+                _ => break,
+            }
+        }
+        let head = String::from_utf8_lossy(&raw).into_owned();
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, head)
     }
 
     fn get(&self, path: &str, bearer: Option<&str>) -> (u16, Value) {
@@ -564,6 +606,67 @@ fn run_matrix(use_tls: bool) {
         "",
     );
     assert_eq!(s, 403, "foreign Origin");
+}
+
+/// S1-3: the SSE ticket cookie minted for an OIDC session must not outlive the bearer token
+/// (`Max-Age` = exp - now, server-side expiry check) and is `Secure` when served over TLS.
+fn run_sse_cookie_expiry(use_tls: bool) {
+    let keys = Keys::new();
+    let dash = start_dashboard(use_tls, &keys);
+
+    let exp = now() + 3;
+    let mut short = claims(json!(["viewer"]));
+    short["exp"] = json!(exp);
+    let short = token(&keys.es, ES_KID, &short);
+
+    let (s, head) = dash.get_head(
+        "/api/session",
+        &[("Authorization", &format!("Bearer {short}"))],
+    );
+    assert_eq!(s, 200, "short-lived session: {head}");
+    let set_cookie = head
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, v)| v.trim().to_string())
+        })
+        .expect("Set-Cookie on /api/session");
+    assert!(set_cookie.starts_with("loadbench_sse="), "{set_cookie}");
+    assert_eq!(
+        set_cookie.contains("; Secure"),
+        use_tls,
+        "Secure iff TLS: {set_cookie}"
+    );
+    let max_age: u64 = set_cookie
+        .split(';')
+        .find_map(|a| a.trim().strip_prefix("Max-Age="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("Max-Age bound to token exp: {set_cookie}"));
+    assert!((1..=3).contains(&max_age), "Max-Age {max_age} <= exp - now");
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // Before expiry the cookie alone opens the SSE stream.
+    let (s, head) = dash.get_head("/api/events", &[("Cookie", &cookie_pair)]);
+    assert_eq!(s, 200, "cookie before expiry: {head}");
+
+    // After the token's exp the same cookie is refused server-side (browsers would also drop
+    // it via Max-Age, but a replayed cookie must not work either).
+    while now() <= exp {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (s, head) = dash.get_head("/api/events", &[("Cookie", &cookie_pair)]);
+    assert_eq!(s, 401, "cookie after token expiry: {head}");
+}
+
+#[test]
+fn sse_cookie_expires_with_oidc_token_over_tls() {
+    run_sse_cookie_expiry(true);
+}
+
+#[test]
+fn sse_cookie_expires_with_oidc_token_over_loopback_http() {
+    run_sse_cookie_expiry(false);
 }
 
 #[test]

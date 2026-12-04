@@ -277,6 +277,29 @@
           "sensitive_columns": {
             "type": "array",
             "items": { "type": "string", "minLength": 1 }
+          },
+          "object_store": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "endpoint_url": { "$ref": "#/$defs/stringOrEnv" },
+              "region": { "$ref": "#/$defs/stringOrEnv" },
+              "path_style": { "type": "boolean" },
+              "credentials_file": { "$ref": "#/$defs/stringOrEnv" },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "source": { "enum": ["static", "env", "imds", "web_identity"] },
+                  "access_key_id": { "$ref": "#/$defs/stringOrEnv" },
+                  "secret_access_key": { "$ref": "#/$defs/stringOrEnv" },
+                  "session_token": { "$ref": "#/$defs/stringOrEnv" },
+                  "access_token": { "$ref": "#/$defs/stringOrEnv" },
+                  "account_key": { "$ref": "#/$defs/stringOrEnv" },
+                  "sas_token": { "$ref": "#/$defs/stringOrEnv" }
+                }
+              }
+            }
           }
         }
       }

@@ -10,6 +10,8 @@
 pub mod llm_prompt;
 #[cfg(feature = "object-store")]
 pub mod object_store;
+#[cfg(feature = "object-store")]
+pub mod object_store_auth;
 pub mod template;
 
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};
@@ -100,6 +102,11 @@ pub enum FeederError {
     Transport(#[from] crate::transport::TransportError),
     #[error("feeder reader task failed: {0}")]
     TaskJoin(String),
+    /// Authenticated object-store failure (credentials, token exchange, signing, or a
+    /// transport error on an authenticated store). Messages are scrubbed and never contain
+    /// credentials.
+    #[error("object-store feeder error: {0}")]
+    ObjectStore(String),
 }
 
 impl FeederError {
@@ -163,6 +170,36 @@ pub struct FeederOptions {
     pub idx_path: Option<PathBuf>,
     pub range_chunk_size: usize,
     pub hot_row_cache_capacity: usize,
+    /// Credential plumbing for feeders with an `object_store` block (secret files, redactor,
+    /// DNS, AWS credential endpoints). Ignored for local / anonymous feeders.
+    pub object_store_auth: ObjectStoreAuthOptions,
+}
+
+/// Context used to authenticate `s3://` / `gs://` / `az://` feeders configured with an
+/// `object_store` block.
+#[derive(Clone, Default)]
+pub struct ObjectStoreAuthOptions {
+    /// Source for `object_store.credentials_file` reads (pre-loaded + jailed in MCP mode).
+    pub secret_files: crate::engine::secret_files::SecretFileSource,
+    /// Redactor that receives every credential / fetched token (a private one is used when
+    /// `None`; error messages are always scrubbed).
+    pub redactor: Option<crate::safety::Redactor>,
+    /// Shared DNS resolver (a fresh caching resolver when `None`).
+    pub dns: Option<crate::transport::SharedDnsResolver>,
+    /// AWS credential provider options (env lookup, clock, IMDS / STS endpoint overrides).
+    /// `redactor` / `dns` inside are filled from the fields above when unset.
+    pub aws: crate::transport::AwsCredentialProviderOptions,
+}
+
+impl std::fmt::Debug for ObjectStoreAuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStoreAuthOptions")
+            .field("secret_files", &self.secret_files)
+            .field("redactor", &self.redactor.as_ref().map(|_| "[REDACTED]"))
+            .field("dns", &self.dns.is_some())
+            .field("aws", &self.aws)
+            .finish()
+    }
 }
 
 impl Default for FeederOptions {
@@ -175,6 +212,7 @@ impl Default for FeederOptions {
             idx_path: None,
             range_chunk_size: DEFAULT_RANGE_CHUNK_SIZE,
             hot_row_cache_capacity: DEFAULT_HOT_ROW_CACHE_CAPACITY,
+            object_store_auth: ObjectStoreAuthOptions::default(),
         }
     }
 }
@@ -1149,6 +1187,7 @@ mod tests {
                     mode: FeederMode::Unique,
                     on_exhausted: OnExhausted::Stop,
                     sensitive_columns: vec![],
+                    object_store: None,
                 },
             )
             .await
@@ -1199,6 +1238,7 @@ mod tests {
                     mode: FeederMode::Unique,
                     on_exhausted: OnExhausted::Error,
                     sensitive_columns: vec![],
+                    object_store: None,
                 },
             )
             .await
@@ -1252,6 +1292,7 @@ mod tests {
                 mode: FeederMode::Shared,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1273,6 +1314,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Wrap,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1299,6 +1341,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1325,6 +1368,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Wrap,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1346,6 +1390,7 @@ mod tests {
                 mode: FeederMode::Random,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1369,6 +1414,7 @@ mod tests {
                 mode: FeederMode::Zipf,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1408,6 +1454,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1429,6 +1476,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1451,6 +1499,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec!["ssn".to_string(), "api_key".to_string()],
+                object_store: None,
             },
         )
         .await

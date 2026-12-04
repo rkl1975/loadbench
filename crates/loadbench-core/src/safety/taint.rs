@@ -51,6 +51,9 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "x-amz-signature",
     "x-amz-credential",
     "x-amz-security-token",
+    // GCS V4 signed-URL parameters.
+    "x-goog-signature",
+    "x-goog-credential",
 ];
 
 const SENSITIVE_FIELD_SUBSTRINGS: &[&str] =
@@ -780,6 +783,61 @@ fn scrub_json_with_variants(value: &Value, global: &[String], ephemeral: &[Strin
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn m9_150_hyphenated_s3_and_gcs_query_params_are_scrubbed() {
+        let r = Redactor::new();
+        let url = "https://bucket.s3.us-east-1.amazonaws.com/k.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                   &X-Amz-Credential=AKIDEXAMPLE%2F20240101%2Fus-east-1%2Fs3%2Faws4_request\
+                   &X-Amz-Security-Token=sts-session-not-real&X-Amz-Signature=deadbeefnotreal\
+                   &x-goog-signature=goog-sig-not-real&X-Goog-Credential=svc%40p.iam\
+                   &sig=az-sig-not-real&sv=2021-08-06";
+        let out = r.scrub_url(url);
+        for secret in [
+            "AKIDEXAMPLE%2F20240101",
+            "sts-session-not-real",
+            "deadbeefnotreal",
+            "goog-sig-not-real",
+            "svc%40p.iam",
+            "az-sig-not-real",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        // Non-sensitive parameters survive.
+        assert!(out.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), "{out}");
+        assert!(out.contains("sv=2021-08-06"), "{out}");
+        for name in [
+            "x-amz-signature",
+            "X-Amz-Credential",
+            "x-amz-security-token",
+            "x-goog-signature",
+            "X-Goog-Credential",
+            "sig",
+        ] {
+            assert!(is_sensitive_query_param(name), "{name}");
+        }
+        // Hyphenated header families stay sensitive.
+        for name in [
+            "x-amz-security-token",
+            "X-Amz-Date",
+            "x-ms-date",
+            "x-ms-version",
+        ] {
+            assert!(is_sensitive_header_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn m9_150_oauth_and_sts_secrets_are_tainted() {
+        let r = Redactor::new();
+        assert!(r.add_header_secret("Bearer ya29.gcs-token-not-real"));
+        assert!(r.add_global_secret("sts-secret-key-not-real"));
+        let out = r.scrub_str(
+            "token ya29.gcs-token-not-real and key sts-secret-key-not-real in an error message",
+        );
+        assert!(!out.contains("ya29.gcs-token-not-real"), "{out}");
+        assert!(!out.contains("sts-secret-key-not-real"), "{out}");
+    }
 
     #[test]
     fn redactor_and_taint_set_debug_never_print_secrets() {

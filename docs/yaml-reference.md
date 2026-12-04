@@ -18,7 +18,7 @@ setup: ...                            # Optional sequential HTTP pre-traffic ste
 teardown: ...                         # Optional best-effort HTTP post-traffic steps
 grpc: ...                             # Required for kind: grpc, or mixed with grpc steps (proto_files / descriptor_set / reflection)
 telemetry: ...                        # Optional prometheus_remote_write, otlp, metrics_server
-hooks: ...                            # Optional spec-wide Rhai before_request / after_response hooks
+hooks: ...                            # Optional spec-wide Rhai or WASM (`wasm_path` / `wasm_inline`, `--features wasm-hooks`) before_request / after_response hooks
 feeders: ...                          # Optional CSV/JSONL data sources
 phases: ...                           # Required (minItems: 1) for all kinds except kind: "replay" (forbidden on replay)
 scenarios: ...                        # Required (minItems: 1) for all kinds except kind: "replay" (forbidden on replay)
@@ -112,6 +112,73 @@ teardown:
 - `setup` and `auth` extractions register secrets globally in [`Redactor`](../crates/loadbench-core/src/safety/taint.rs) (`add_global_secret`), whereas per-iteration `scenarios` step extracts and `feeders.*.sensitive_columns` register secrets via `EphemeralTaintGuard`, whenever `secret: true` or the variable name matches `token|jwt|secret|password|key|cookie` (minimum length `6` characters). Resolved `${ENV_VAR}` secrets and literal values (`>= 6` chars) in `telemetry.*.headers` (including `x-otlp-key` and `Authorization`) and `telemetry.metrics_server.auth_token` are also registered in `Redactor`.
 - `setup`, `teardown`, and `auth.step` remain standard HTTP steps even when `kind` is `grpc`, `ws`, `sse`, `http3`, or `mixed`.
 
+### 3a. Auth strategies (`v0.9.0`)
+
+`auth` is a flat struct. At most **one token strategy** may be set (`step`, `oauth2_client_credentials`, or `jwt_assertion`); `aws_sigv4` and `mtls_client_rotation` combine with any token strategy and with each other. `refresh_interval` is required for `step` and optional otherwise. Token strategies publish the token to a shared variable (default `access_token`, override with `token_var`; a non-empty `[A-Za-z0-9_]` identifier) that steps reference as `{{access_token}}`, and register it with the `Redactor`. Credential fields support `${ENV}` interpolation and are zeroized on drop; `Debug` output prints `[REDACTED]`.
+
+**`oauth2_client_credentials`** — RFC 6749 section 4.4. The token is refreshed at `expires_in * 0.8`.
+
+```yaml
+auth:
+  oauth2_client_credentials:
+    token_url: "https://idp.example.com/oauth2/token"
+    client_id: "${OAUTH_CLIENT_ID}"
+    client_secret: "${OAUTH_CLIENT_SECRET}"
+    scope: "orders.read"                  # optional
+    audience: "https://api.example.com"   # optional
+    auth_method: "client_secret_post"     # or client_secret_basic (HTTP Basic)
+    token_var: "access_token"             # optional
+```
+
+**`jwt_assertion`** — signs a JWT with a PEM private key (`ring`; `alg` is `RS256`, `ES256` or `EdDSA`). Keys are PKCS#8 PEM (RSA, EC P-256, Ed25519) or PKCS#1 RSA PEM; SEC1 `BEGIN EC PRIVATE KEY` is rejected with a clear error. With `token_url` the assertion is exchanged through the RFC 7523 `jwt-bearer` grant (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`); without it the self-signed JWT is used directly as the bearer token. `jti` is random per assertion.
+
+```yaml
+auth:
+  jwt_assertion:
+    private_key_path: "./secrets/service-key.pem"   # jailed + pre-loaded in MCP mode
+    alg: "ES256"
+    kid: "key-1"                                    # optional
+    issuer: "loadbench@example.com"
+    subject: "loadbench@example.com"                # optional, defaults to issuer
+    audience: "https://idp.example.com/oauth2/token"
+    ttl: "5m"                                       # 1s..=1h, default 5m
+    token_url: "https://idp.example.com/oauth2/token"   # optional (see above)
+    scope: "orders.read"                            # optional
+```
+
+**`aws_sigv4`** — signs every request to the target with AWS Signature Version 4 (after `before_request` hooks, so all wire headers are covered). `service: "s3"` selects S3 semantics (single URI encode, `x-amz-content-sha256`); every other service uses double URI encoding. Redirects: cross-origin hops strip SigV4 headers, same-origin hops are re-signed.
+
+| `credentials` | Behavior |
+| :--- | :--- |
+| `static` *(default when `access_key_id` is set)* | `access_key_id`, `secret_access_key`, optional `session_token` (use `${ENV}`) |
+| `env` *(default otherwise)* | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN` from the process environment |
+| `imds` | EC2 IMDSv2 instance-role credentials. **Fails closed** unless the effective operator policy sets `cidrs.allow_metadata: true` (`--policy`) |
+| `web_identity` | STS `AssumeRoleWithWebIdentity` (EKS IRSA): `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`, overridable with `web_identity_token_file` / `role_arn` |
+
+Inline keys with any source other than `static` are rejected. AssumeRole chaining and ECS container credentials are not supported.
+
+```yaml
+auth:
+  aws_sigv4:
+    region: "us-east-1"
+    service: "execute-api"
+    credentials: "static"
+    access_key_id: "${AWS_ACCESS_KEY_ID}"
+    secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+```
+
+**`mtls_client_rotation`** — presents a client certificate through a dynamic `rustls` resolver that reloads `client_cert` / `client_key` (PEM) when the files change. The files are polled every `refresh_interval` (default `60s`, must be `> 0`), and on Unix `SIGHUP` forces an immediate reload. Rotation only affects new TLS handshakes; pooled connections are never dropped.
+
+```yaml
+auth:
+  mtls_client_rotation:
+    client_cert: "./certs/client.pem"
+    client_key: "./certs/client.key"
+    refresh_interval: "60s"
+```
+
+In cluster mode `oauth2_client_credentials`, `jwt_assertion` and `step` run on the coordinator (like setup/teardown) and their tokens reach workers through `SecretSet`; `aws_sigv4` and `mtls_client_rotation` are forwarded to workers, which sign and rotate locally. In MCP mode every key / certificate / token file is read through the `WorkspaceJail`. Examples: [`oauth2-client-credentials.yaml`](../examples/oauth2-client-credentials.yaml), [`jwt-assertion.yaml`](../examples/jwt-assertion.yaml), [`aws-sigv4-s3-feeder.yaml`](../examples/aws-sigv4-s3-feeder.yaml).
+
 ---
 
 ## 4. `feeders`
@@ -137,6 +204,56 @@ feeders:
 | | `random` / `zipf` | Non-sequential indexed access (supports `.idx` byte-offset sidecars via `loadbench index`) |
 | `on_exhausted` | `stop` *(default)*, `wrap`, `error` | Cleanly stop phase early (`stop`), wrap to row 0 (`wrap`), or fail the run with exit code `1` (`error`) |
 | `sensitive_columns` | `[]` *(default)* | List of column names whose values are scrubbed from logs, error rings, HTML/JSON reports, and traces |
+| `object_store` | *(absent = anonymous)* | Authenticated `s3://` / `gs://` / `az://` Range GETs (`--features object-store`, see below) |
+
+### 4a. Authenticated object-store feeders (`object_store`, `v0.9.0`)
+
+With `--features object-store`, a feeder `path` of `s3://bucket/key`, `gs://bucket/object` or `az://account/container/blob` is fetched with `Range` GETs signed per provider. Without an `object_store` block the request stays anonymous (pre-0.9 behavior). Requests go through the SSRF-pinned transport; cross-origin redirects strip credentials and same-origin S3 redirects are re-signed.
+
+```yaml
+feeders:
+  users:
+    path: "s3://data-bucket/users.csv"
+    mode: "unique"
+    object_store:
+      region: "us-east-1"            # s3 only, default us-east-1
+      endpoint_url: "https://minio.internal:9000"   # optional; MinIO / Azurite / GCS emulator
+      path_style: true               # default true when endpoint_url is set, else virtual-hosted (s3)
+      credentials:
+        access_key_id: "${AWS_ACCESS_KEY_ID}"
+        secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+        session_token: "${AWS_SESSION_TOKEN}"      # optional
+  events:
+    path: "gs://data-bucket/events.jsonl"
+    object_store:
+      credentials_file: "./secrets/gcp-sa.json"   # service-account JSON -> JWT assertion -> OAuth2 token
+  orders:
+    path: "az://myaccount/container/orders.csv"
+    object_store:
+      credentials:
+        account_key: "${AZURE_STORAGE_KEY}"        # SharedKey; or sas_token: "${AZURE_SAS_TOKEN}"
+```
+
+| Scheme | Auth | Default URL |
+| :--- | :--- | :--- |
+| `s3://` | SigV4 (`service: s3`, single URI encode, `UNSIGNED-PAYLOAD` / empty-body hash for GET). `credentials.source` is `static` (default with `access_key_id`), `env`, `imds` (needs `allow_metadata`) or `web_identity` (token file via `credentials_file`) | virtual-hosted `https://<bucket>.s3.amazonaws.com/<key>`, or path-style `<endpoint_url>/<bucket>/<key>` |
+| `gs://` | `Authorization: Bearer` from a service-account JSON in `credentials_file` (cached, refreshed at `expires_in * 0.8`; the token endpoint is fetched through the SSRF policy limited to the token URI host, no redirects) or a pre-minted `credentials.access_token` | `https://storage.googleapis.com/<bucket>/<object>` or `endpoint_url` |
+| `az://` | SharedKey from `credentials.account_key`, or `credentials.sas_token` (`sv=...&sig=...`) | `https://<account>.blob.core.windows.net/<container>/<blob>` or `endpoint_url` |
+
+Rules: every `credentials` value except `source` must be an exact `${ENV_VAR}` placeholder in the spec (literal secrets are rejected by validation); `credentials_file` is read through `SecretFileSource` (jailed and pre-loaded in MCP mode, never `std::fs`); resolved credentials and signed tokens are registered with the `Redactor` and never appear in error messages. Azure AD / managed identity is not supported. `object_store` on a non-object-store path is rejected. Example: [`aws-sigv4-s3-feeder.yaml`](../examples/aws-sigv4-s3-feeder.yaml).
+
+### 4b. Feeder sharding in cluster mode (`v0.9.0`)
+
+In cluster mode the coordinator shards an **indexed** feeder (remote `<path>.idx` sidecar built with `loadbench index`, or a local file's row offsets) so each worker fetches only its own byte range instead of relaying every row:
+
+| `mode` | Cluster behavior |
+| :--- | :--- |
+| `unique` | **Sharded.** Rows are split into contiguous `[row_start, row_end)` ranges, one per worker; the first `rows % workers` workers get one extra row. A worker reads only its byte range (`.idx` offsets, so a row is never split). Fewer rows than workers leaves some shards empty; those workers hit `on_exhausted` immediately |
+| `per_vu` | **Sharded.** Each worker owns its global VU slice and reads the rows those VUs map to |
+| `zipf` | **Sharded.** Every worker reads the full range with a distinct, deterministic seed (base seed mixed with the worker index) |
+| `shared` / `random` | **Relayed** through the coordinator (not sharded) |
+
+Feeders without an `.idx` index keep the pre-0.9 behavior (coordinator relay / `UniqueBatchLeaser`). Object-store credentials are not placed in the worker `spec_yaml`; they travel over the `SecretSet` channel so the worker `Redactor` taints them. Workers that lack the `feeder_sharding` capability are refused for specs with sharded feeders. See [Distributed Cluster](./distributed-cluster.md#feeder-sharding-v090).
 
 ---
 
@@ -240,6 +357,8 @@ hooks:
       if resp.status == 429 { return resp.skip(); }
     }
 ```
+
+> **WASM hooks (`v0.9.0`, `--features wasm-hooks`):** a hook value may instead be `{ wasm_path: "./hook.wasm" }` or `{ wasm_inline: "<base64 .wasm, <= 1 MiB>" }` (never combined with `script` / `path` in the same value). `max_operations` is the fuel budget. ABI, limits and MCP / cluster behavior: [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090); example: [`wasm-hook.yaml`](../examples/wasm-hook.yaml).
 
 > **Telemetry SSRF Note:** Collector URLs (`prometheus_remote_write.endpoint`, `otlp.endpoint`) are validated against `operator_policy.cidrs` and `operator_policy.allow_hosts` (`--policy` / CLI flags), **not** `spec.safety.allow_hosts`. See [`examples/telemetry-and-hooks.yaml`](../examples/telemetry-and-hooks.yaml) and [Security & Safety](./security-and-safety.md).
 

@@ -116,4 +116,53 @@ Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/lo
   - `after_response`: Inspect `status`/`body`/`headers` (case-insensitive `header`)/`vars` and return dynamic `BranchAction` decisions via `skip()`, `jump_to(step)`, `abort(reason)`, or string/map directives.
 - **MCP Mode Safety:** `rhai` hooks are **disabled by default** when running via `loadbench mcp` (`ScenarioRunner::with_allow_scripting(false)`) unless explicitly enabled with `--allow-rhai` (which lifts the `RHAI_FORBIDDEN_KEYS` check and jails `hooks.before_request.path` / `hooks.after_response.path` via context-scoped `WorkspaceJail` inside `--workspace-root`).
 
+---
+
+## 8. Sandboxed WASM Hooks (`--features wasm-hooks`, `v0.9.0`)
+
+`before_request` / `after_response` hooks can also be WebAssembly modules, executed by the pure-Rust [`wasmi`](https://crates.io/crates/wasmi) interpreter ([`scripting/wasm_hook.rs`](../crates/loadbench-core/src/scripting/wasm_hook.rs); [ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md)). There is no JIT and no `PROT_EXEC` mapping. The `wasm-hooks` feature is **not** part of the default build and is only included by `--all-features` / the full release binary; a spec that uses WASM hooks without it fails fast (exit `3`), the same way `scripting` does.
+
+**YAML.** Each hook value is *either* Rhai (`script` / `path` / string shorthand) *or* WASM (`wasm_path` / `wasm_inline`); a hybrid inside one value is rejected, as is more than one source.
+
+```yaml
+hooks:
+  max_operations: 5000          # fuel per invocation, 1:1 with max_hook_operations
+  before_request:
+    wasm_path: "./hooks/sign.wasm"        # <= 4 MiB file
+  after_response:
+    wasm_inline: "AGFzbQEAAAAB..."        # base64 .wasm, <= 1 MiB decoded
+```
+
+See [`examples/wasm-hook.yaml`](../examples/wasm-hook.yaml) and its source [`examples/hooks/add-header.wat`](../examples/hooks/add-header.wat). `loadbench validate` compiles every module (`validate_spec_wasm_hooks`).
+
+**Guest exports (ABI v1).** `before_request: () -> i32` and/or `after_response: () -> i32`. Return `0` = continue (the last `branch_*` directive, if any, is applied); any other value fails the invocation. A module must not declare a `start` function; if it imports any pointer-taking host function it must export its linear memory as `memory`.
+
+**Host imports** (import module `"loadbench"`; strings are `(ptr, len)` UTF-8 ranges in guest memory; getters write to `(out_ptr, out_cap)` and return the full length, writing nothing and returning the needed length when `out_cap` is too small):
+
+| import | signature | hooks |
+| :--- | :--- | :--- |
+| `req_get_header` | `(name_ptr, name_len, out_ptr, out_cap) -> i32` | `before_request` |
+| `req_set_header` | `(name_ptr, name_len, val_ptr, val_len) -> i32` (0 = ok) | `before_request` |
+| `remove_header` | `(name_ptr, name_len) -> i32` (0 = removed, -1 = absent) | `before_request` |
+| `req_set_body` | `(ptr, len) -> i32` (0 = ok) | `before_request` |
+| `resp_status` | `() -> i32` | `after_response` |
+| `resp_get_header` | `(name_ptr, name_len, out_ptr, out_cap) -> i32` | `after_response` |
+| `get_var` | `(name_ptr, name_len, out_ptr, out_cap) -> i32` | both |
+| `set_var` | `(name_ptr, name_len, val_ptr, val_len) -> i32` (0 = ok) | both |
+| `hmac_sha256_hex` / `hmac_sha256_base64` | `(key_ptr, key_len, msg_ptr, msg_len, out_ptr, out_cap) -> i32` | both |
+| `sha256_hex` | `(msg_ptr, msg_len, out_ptr, out_cap) -> i32` | both |
+| `base64_encode` | `(in_ptr, in_len, out_ptr, out_cap) -> i32` | both |
+| `unix_timestamp_ms` | `() -> i64` | both |
+| `branch_skip` | `() -> i32` (0 = ok) | both |
+| `branch_jump` | `(name_ptr, name_len) -> i32` (0 = ok) | both |
+| `branch_abort` | `(reason_ptr, reason_len) -> i32` (0 = ok) | both |
+
+Negative return codes: `-1` not found, `-2` invalid UTF-8 / invalid header name or value (CR, LF and NUL are rejected) / negative length / out-of-bounds pointer, `-3` value larger than 64 KiB, `-4` not available in this hook kind, `-5` more than 64 `branch_*` calls (the invocation then fails). Header lookups are ASCII case-insensitive and `req_set_header` replaces an existing header.
+
+**Limits.** Fuel per invocation = `max_operations` (host calls also charge `1 + ceil(input_bytes / 64)` plus `ceil(output_bytes / 64)`); linear memory <= 16 MiB; tables <= 1024 elements; call depth 32; module <= 4 MiB (inline <= 1 MiB). Only `loadbench` imports are allowed (no WASI, filesystem, network, env, clock or random). Every invocation gets a fresh instance, so no state leaks between calls. Exhausting fuel or memory, or trapping, fails the hook call with an error that never contains module bytes.
+
+**MCP.** `loadbench mcp` rejects specs with WASM hooks unless `--allow-wasm` is set (default off). `--allow-wasm` does not enable Rhai (`--allow-rhai` is separate), and hybrid values are rejected. With it, `wasm_path` is read strictly through the `WorkspaceJail` (no raw `std::fs`, symlink escapes rejected, <= 4 MiB) and each module (path or inline) is structurally inspected before the run: no `start` function, only `loadbench` imports, memory / table limits.
+
+**Cluster.** The coordinator ships module bytes to workers by content hash through the `StreamWasmBundle` RPC (SHA-256 verified, <= 1 MiB per module), so workers need no local `.wasm` files and a worker refuses a bundle whose hash does not match. Workers that were built without `wasm-hooks` are refused for specs using WASM hooks (`CompiledFeatures.wasm_hooks`).
+
 > See [`examples/`](../examples/) and [`crates/loadbench-core/tests/`](../crates/loadbench-core/tests/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete example specs and end-to-end Rust tests of each protocol.

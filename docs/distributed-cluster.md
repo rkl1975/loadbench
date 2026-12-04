@@ -149,6 +149,25 @@ For massive remote CSV/JSONL datasets ([`object_store.rs`](../crates/loadbench-c
   loadbench index https://data.staging.internal/users.jsonl -o users.jsonl.idx
   ```
 
+### Feeder Sharding (`v0.9.0`)
+
+For feeders with an `.idx` index, the coordinator computes a shard plan (contiguous row ranges mapped to byte ranges via the `.idx` offsets) and sends each worker its own slice in `StartRunCommand`; the worker opens only that range (`Feeder::open_shard`) and never receives the other workers' rows.
+
+- `unique` — contiguous row ranges, one per worker (first `rows % workers` get one extra row); replaces `LeaseUniqueBatch` for that feeder. A worker with an empty shard (fewer rows than workers) reports exhaustion immediately, per `on_exhausted`.
+- `per_vu` — each worker's global VU slice maps to its rows.
+- `zipf` — full range per worker with a distinct deterministic seed (base seed mixed with worker index).
+- `shared` / `random` — **not sharded**; the coordinator relay keeps serving them. Feeders without an `.idx` keep the relay / `UniqueBatchLeaser` behavior.
+- Shards always align to row boundaries; plans reject `workers == 0`, non-monotonic offsets and ranges beyond the object length.
+- Authenticated `object_store` feeders: resolved credentials are not included in the worker `spec_yaml`; they are delivered over the secret channel so the worker `Redactor` taints them.
+- `CompiledFeatures.feeder_sharding`: workers lacking it are refused for specs with sharded feeders.
+
+See [YAML Reference §4b](./yaml-reference.md#4b-feeder-sharding-in-cluster-mode-v090).
+
+### WASM Hook Distribution & Coordinator OIDC (`v0.9.0`)
+
+- `StreamWasmBundle` ships WASM hook modules to workers by SHA-256 content hash (<= 1 MiB per module, chunked). Workers verify the hash, hold the bundle for the run, reset it between warm runs, and refuse a mismatch. Workers built without `wasm-hooks` are refused for specs using WASM hooks. See [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090).
+- The coordinator accepts OIDC bearer tokens on control RPCs (`authorization: Bearer <jwt>` gRPC metadata) when started with `--oidc-issuer`, `--jwks-url` and `--oidc-audience` (`--oidc-role-claim`, default `roles`): `ObserveCluster` needs `viewer`, `ScaleRate` / `Pause` / `Resume` / `Stop` need `operator`. Operator mTLS certificates remain `admin`; worker certificates never authorize control RPCs. The same verifier protects `--ui-bind` (TLS via `--ui-tls-cert` / `--ui-tls-key`). See [Security & Safety](./security-and-safety.md).
+
 ---
 
 ## 5. Kubernetes & Docker Compose Deployment

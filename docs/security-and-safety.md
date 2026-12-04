@@ -33,6 +33,8 @@ allow_hosts:
 max_rps: 200
 max_in_flight: 100
 max_hook_operations: 5000
+allow_idp_hosts:         # extra OIDC/JWKS hosts besides --oidc-issuer / --jwks-url (exact or *.domain)
+  - "login.staging.internal"
 max_duration: 1800        # whole seconds; caps find-limit budgets, replay and run --repeat (0 rejected)
 max_estimated_cost_usd: 25.0   # LLM spend cap in USD (stored as exact nano-USD; NaN/Inf/<= 0 rejected)
 pricing:                  # LLM pricing floors, USD per 1M tokens ("*" = any model)
@@ -73,6 +75,16 @@ cidrs:
 - **Redacted live telemetry:** the error tail carries only redacted messages (no headers or bodies, truncated to 512 chars); bearer tokens and join tokens have redacted `Debug` output and certificate structs never print key material.
 - **Operator (`loadbench-operator`):** namespaced least-privilege `Role`, immutable policy ConfigMap that a `LoadTest` may only narrow, Pod Security `restricted` pods with no ServiceAccount token, default-deny `NetworkPolicy`, per-run mTLS Secrets, and `Lease` leader election. See [Distributed Cluster §6](./distributed-cluster.md#6-kubernetes-operator-loadbench-operator).
 - **Dashboard exposure:** `coordinator --ui-bind` and `ui` refuse non-loopback binds without a bearer token; keep them on loopback or behind a TLS-terminating proxy, since the dashboard serves plain HTTP.
+
+### Enterprise Auth, OIDC/RBAC & WASM Hooks (`v0.9.0`, [ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md))
+
+- **Auth strategies** (`oauth2_client_credentials`, `jwt_assertion`, `aws_sigv4`, `mtls_client_rotation`; see [YAML Reference §3a](./yaml-reference.md#3a-auth-strategies-v090)): pure-Rust `ring` + `rustls` only. Secret-bearing config structs print `[REDACTED]` in `Debug` and are zeroized on drop. Issued tokens and signed credentials are registered with the `Redactor`; SigV4 `Authorization`, `x-amz-*` and `x-ms-*` headers and presign query parameters are scrubbed (hyphenated and S3 query-parameter names included). Cross-origin redirects strip every auth header, and same-origin SigV4 redirects are re-signed.
+- **IMDS is opt-in:** `aws_sigv4` / S3 feeder `credentials: imds` fails closed unless the effective operator policy sets `cidrs.allow_metadata: true`; `allow_private_cidrs` never implies it.
+- **OIDC / JWKS RBAC** for `loadbench ui` and the coordinator (control RPCs and `--ui-bind` dashboard): `--oidc-issuer`, `--jwks-url` (mandatory, **no discovery**), `--oidc-audience`, `--oidc-role-claim` (dotted claim path, default `roles`, string or array). Roles are ordered `viewer < operator < admin`: `viewer` may observe (`ObserveCluster`, dashboard `GET`), `operator` may also control (`ScaleRate`, `Pause`, `Resume`, `Stop`, dashboard `POST` / `DELETE`), and operator mTLS certificates (`OU=loadbench-operator`) and the static bearer token map to `admin`. Worker certificates never authorize control RPCs, even alongside a bearer token. Tokens: `RS256` / `ES256` / `EdDSA` only (`none` and `HS*` rejected); `exp` mandatory (leeway `<= 60s`), `nbf`, `iss` and `aud` checked; the JWK must match the token's `kty` / `use` / `alg`. Missing, invalid or expired tokens return `401` (gRPC `UNAUTHENTICATED`); a valid token with an insufficient role returns `403` (`PERMISSION_DENIED`). Unknown-`kid` JWKS refreshes are rate-limited to one per `>= 60s` and the JWKS body is capped at 256 KiB.
+- **IdP fetch policy:** JWKS requests use `max_redirects: 0` and a host allow-list of the issuer host + the JWKS host + `allow_idp_hosts` from the operator `--policy` (exact names or `*.domain`), independent of target `allow_hosts`. A non-loopback `http://` JWKS URL is refused.
+- **Dashboard transport:** OIDC (or a non-loopback bind) requires TLS (`--tls-cert` / `--tls-key` for `loadbench ui`; `--ui-tls-cert` / `--ui-tls-key` for `coordinator --ui-bind`) unless `--allow-insecure-http` / `--ui-allow-insecure-http` is passed explicitly. Requests with duplicate `Host` or `Origin` headers are rejected with `400`.
+- **WASM hooks** (`--features wasm-hooks`): `wasmi` interpreter, deterministic fuel, 16 MiB memory cap, `loadbench`-only imports, no `start` function. In MCP mode they need `--allow-wasm` (independent of `--allow-rhai`), `wasm_path` is read through the `WorkspaceJail`, and every module is structurally inspected before the run. See [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090).
+- **Object-store credentials:** `feeders.*.object_store.credentials` values must be exact `${ENV}` placeholders (literal secrets are rejected); `credentials_file` is read via `SecretFileSource` (jailed in MCP mode); in cluster mode they are sent to workers over the secret channel, not inside the worker `spec_yaml`.
 
 ### LLM Cost Guardrails (`--features llm`)
 

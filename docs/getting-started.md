@@ -46,7 +46,7 @@ Requires Rust `edition = 2024` (Rust 1.85+). Zero external C/C++ system librarie
 # Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)
 cargo build --release -p loadbench-cli
 
-# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting, llm)
+# Full binary (adds mcp, cluster, object-store, tui, dashboard, protocols, http3, telemetry, scripting, wasm-hooks, llm)
 cargo build --release -p loadbench-cli --all-features
 ```
 
@@ -55,11 +55,12 @@ cargo build --release -p loadbench-cli --all-features
 | *(default slim)* | HTTP/1.1 & HTTP/2, YAML v1, feeders, importers, HTML/JSON/NDJSON/JUnit reports, diff, statistical comparison, capacity discovery, traffic replay, cron scheduler | `run`, `schedule`, `validate`, `diff`, `compare`, `find-limit`, `replay`, `init`, `report` |
 | `mcp` | Sandboxed Model Context Protocol server (`rmcp` + `axum` + `cap-std`) | `mcp` |
 | `cluster` | Distributed coordinator/worker (`tonic` mTLS, lossless `hdrhistogram` merging) | `certs`, `coordinator`, `worker` |
-| `object-store` | SSRF-pinned HTTP Range GET feeders & `.idx` hot-row cache | `index` |
+| `object-store` | SSRF-pinned HTTP Range GET feeders (anonymous or authenticated `s3://` SigV4, `gs://` Bearer, `az://` SharedKey/SAS via `feeders.*.object_store`), `.idx` hot-row cache and cluster feeder sharding | `index` |
 | `protocols` | Dynamic gRPC (`protox`/`prost-reflect`), WebSockets, General SSE | `kind: grpc \| ws \| sse` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
 | `http3` | HTTP/3 over QUIC (`quinn` + `h3` + `rustls`/`ring`) | `kind: http3` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
 | `telemetry` | Prometheus `/metrics` & Remote Write, OTLP/HTTP protobuf | `telemetry:` block in `loadbench.yaml` (`run`, `schedule`, `coordinator --spec`, `--allow-non-loopback-metrics`) |
 | `scripting` | Sandboxed `rhai` (`sync`) `before_request` / `after_response` hooks | `hooks:` block in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`) |
+| `wasm-hooks` | Sandboxed `wasmi` WASM `before_request` / `after_response` hooks (ABI v1). **Not** in the default build: only included by `--all-features` / the full release binary | `hooks.*.wasm_path` / `wasm_inline` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`), `mcp --allow-wasm` |
 | `llm` | LLM streaming decoders (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_sse`, `custom_sse`) with server `usage` + `ceil(chars/4)` token fallback, TTFT/ITL/TPOT telemetry, `sse.llm` prompt presets, native `sse.agentic_loop` tool calling, and the nano-USD cost ledger; implies `protocols` | `kind: llm`, `sse.profile` / `sse.llm` / `sse.agentic_loop` steps and `pricing:` (`validate`, `run`, `schedule`, `find-limit`, `coordinator --spec`), `--max-cost-usd`, `mcp --allow-external-llm` |
 | `tui` | Live `ratatui` terminal UI (`--tui`, auto-disabled on non-TTY) | `run --tui` |
 | `dashboard` | Embedded `axum` + `rust-embed` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |

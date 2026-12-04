@@ -5,18 +5,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loadbench_cluster::data_sync::{
-    MAX_WASM_BUNDLE_MODULE_BYTES, WASM_BUNDLE_CHUNK_BYTES, WasmBundle, parse_wasm_content_ref,
-    prepare_worker_spec_with_wasm, wasm_sha256_hex, worker_spec_wasm_hashes,
+    MAX_WASM_BUNDLE_MODULE_BYTES, WASM_BUNDLE_CHUNK_BYTES, WasmBundle, wasm_sha256_hex,
+};
+#[cfg(feature = "wasm-hooks")]
+use loadbench_cluster::data_sync::{
+    parse_wasm_content_ref, prepare_worker_spec_with_wasm, worker_spec_wasm_hashes,
 };
 use loadbench_cluster::grpc::{
     CoordinatorState, WorkerRuntimeState, fetch_wasm_module_with_session, spawn_coordinator_server,
 };
 use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
-use loadbench_core::config::{EnvOptions, ProcessEnv, Spec, validate_str_with_env};
+use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
 use tokio::sync::watch;
 
-fn spec_with_wasm_path(path: &str) -> Spec {
-    let yaml = format!(
+fn spec_yaml_with_wasm_path(path: &str) -> String {
+    format!(
         r#"
 version: "1"
 kind: "http"
@@ -37,11 +40,37 @@ scenarios:
           after_response:
             wasm_path: "{path}"
 "#
-    );
-    validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
-        .expect("valid spec")
-        .spec
-        .expect("materialized")
+    )
+}
+
+#[cfg(feature = "wasm-hooks")]
+fn spec_with_wasm_path(path: &str) -> loadbench_core::config::Spec {
+    validate_str_with_env(
+        &spec_yaml_with_wasm_path(path),
+        &ProcessEnv,
+        EnvOptions::default(),
+    )
+    .expect("valid spec")
+    .spec
+    .expect("materialized")
+}
+
+/// Without `wasm-hooks`, a `wasm_path` hook never reaches bundle preparation: validation
+/// refuses the spec up front, so a coordinator built without the feature cannot ship one.
+#[cfg(not(feature = "wasm-hooks"))]
+#[test]
+fn wasm_hook_spec_is_rejected_without_wasm_hooks_feature() {
+    match validate_str_with_env(
+        &spec_yaml_with_wasm_path("/nonexistent/hook.wasm"),
+        &ProcessEnv,
+        EnvOptions::default(),
+    ) {
+        Err(loadbench_core::config::ConfigError::UnsupportedFeature { feature, path, .. }) => {
+            assert_eq!(feature, "wasm-hooks");
+            assert_eq!(path, "/hooks/before_request/wasm_path");
+        }
+        other => panic!("expected UnsupportedFeature(wasm-hooks), got {other:?}"),
+    }
 }
 
 #[test]
@@ -83,6 +112,7 @@ fn bundle_enforces_cap_and_hash() {
     assert!(bundle.is_empty());
 }
 
+#[cfg(feature = "wasm-hooks")]
 #[test]
 fn worker_spec_rewrites_wasm_paths_to_content_hashes() {
     let dir = std::env::temp_dir().join(format!("lb-wasm-bundle-{}", std::process::id()));

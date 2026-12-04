@@ -955,7 +955,7 @@ async fn execute_coordinator_with_spec(
         timeouts,
         ..TransportConfig::default()
     };
-    transport_config.tls.custom_ca_pem = custom_ca_pem;
+    transport_config.tls.custom_ca_pem = custom_ca_pem.clone();
 
     let dns = match DnsResolver::new(DnsMode::Cache) {
         Ok(d) => Arc::new(d),
@@ -1049,7 +1049,9 @@ async fn execute_coordinator_with_spec(
         on_worker_drop,
         abort_on_eval,
     )
-    .with_operator_policy(op_policy.clone());
+    .with_operator_policy(op_policy.clone())
+    // `--tls-ca` also covers the coordinator's own feeder `.idx` / token fetches (M9 #151).
+    .with_feeder_tls_ca_pem(custom_ca_pem);
     if let Some(cfg) = &spec.safety.abort_on {
         coordinator_state = coordinator_state.with_abort_on_limit(cfg.error_rate);
     }

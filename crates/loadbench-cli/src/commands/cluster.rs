@@ -218,14 +218,15 @@ pub struct WorkerArgs {
     pub tls_ca: Option<PathBuf>,
 }
 
+/// Coordinator run verdict: `SIGINT` (`130`) wins over a breaker / worker-drop abort (`2`),
+/// matching [`crate::exit_codes::load_run_exit_code`].
 fn coordinator_exit_code(ctrl_c_aborted: bool, aborted_by_breaker: bool) -> ExitCode {
-    if ctrl_c_aborted {
-        ExitCode::from(130)
-    } else if aborted_by_breaker {
-        ExitCode::from(2)
-    } else {
-        ExitCode::SUCCESS
-    }
+    crate::exit_codes::exit(crate::exit_codes::load_run_exit_code(
+        ctrl_c_aborted,
+        aborted_by_breaker,
+        None,
+        false,
+    ))
 }
 
 fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
@@ -1194,7 +1195,7 @@ async fn execute_coordinator_with_spec(
             h.finish(&state, timeouts.graceful_stop).await;
         }
         shutdown_coordinator_server(shutdown_tx, server_handle).await;
-        return ExitCode::from(130);
+        return crate::exit_codes::exit(crate::exit_codes::SIGINT);
     }
 
     if let Err(err) = state
@@ -1300,7 +1301,7 @@ async fn execute_coordinator_with_spec(
             h.finish(&state, timeouts.graceful_stop).await;
         }
         shutdown_coordinator_server(shutdown_tx, server_handle).await;
-        return ExitCode::from(130);
+        return crate::exit_codes::exit(crate::exit_codes::SIGINT);
     }
 
     if let Err(err) = state
@@ -1334,7 +1335,7 @@ async fn execute_coordinator_with_spec(
                 h.finish(&state, timeouts.graceful_stop).await;
             }
             shutdown_coordinator_server(shutdown_tx, server_handle).await;
-            return ExitCode::from(130);
+            return crate::exit_codes::exit(crate::exit_codes::SIGINT);
         }
         if let Err(err) = state
             .check_worker_feature_parity_with_policy(&spec, &effective)

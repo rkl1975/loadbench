@@ -4,7 +4,7 @@
 Usage: loadbench <COMMAND>
 ```
 
-Every subcommand below is verified against `loadbench --help` (`v0.9.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
+Every subcommand below is verified against `loadbench --help` (`v0.9.0`, built with `--all-features`); `validate --strict` and the `130` exit code were verified against the M10 (`v1.0.0`) development build. Feature-gated commands are noted alongside each command. Exit codes are frozen for `1.x`: see [Exit Codes](#exit-codes) and [v1 Compatibility Guarantee](./compatibility-v1.md).
 
 ---
 
@@ -14,7 +14,7 @@ Every subcommand below is verified against `loadbench --help` (`v0.9.0`, built w
 | :--- | :--- | :--- |
 | `run` | *(core)* | Execute a `loadbench.yaml` scenario, dry-run, smoke test, or inline baseline gate |
 | `schedule` | *(core)* | Run a scenario on a 5-field UTC cron schedule with SSRF-pinned webhook alerts |
-| `validate` | *(core)* | Validate YAML 1.2 + embedded v1 JSON Schema and `${ENV}` resolution |
+| `validate` | *(core)* | Validate YAML 1.2 + embedded v1 JSON Schema and `${ENV}` resolution; `--strict` adds hygiene lints (exit `3` on any warning) |
 | `diff` | *(core)* | Compare a saved `RunReport` JSON against a baseline (`markdown`, `json`, `junit`) |
 | `compare` | *(core)* | Statistically compare repeat runs against a baseline window (MAD trim, Mann-Whitney U / Welch, Holm-Bonferroni); exit `1` on significant regression |
 | `find-limit` | *(core)* | Discover max sustainable RPS and the latency knee with adaptive AIMD + binary-search probes |
@@ -60,7 +60,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--no-tui` | `false` | Explicitly disable live TUI even on a TTY |
 | `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
 | `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
-| `--repeat <N>` | `1` | Run the scenario `N` times back to back; every run is recorded in `RunReport.repeat_runs` (input for `loadbench compare`). The report summary is taken from the median-p95 run; exit is `2` if any run aborted, else `1` if any run failed thresholds. Stops early (with a warning) once the operator `max_duration` is reached |
+| `--repeat <N>` | `1` | Run the scenario `N` times back to back; every run is recorded in `RunReport.repeat_runs` (input for `loadbench compare`). The report summary is taken from the median-p95 run; exit is `130` if `SIGINT` arrived (during a run or a `--cooldown`), else `2` if any run aborted (`abort_on` / cost cap), else `1` if any run failed thresholds. Stops early (with a warning) once the operator `max_duration` is reached |
 | `--cooldown <DURATION>` | `0s` | Pause between repeats (e.g. `5s`, `500ms`) |
 | `--runs-dir <DIR>` | none | Persist the run report into a `RunHistoryStore` directory |
 | `--tag <TAG>` | none | Tag the persisted run (repeatable or comma-separated; requires `--runs-dir`) |
@@ -82,7 +82,7 @@ Usage: loadbench schedule [OPTIONS] [SPEC]
 | `--webhook <URL>` | none | SSRF-pinned webhook URL for threshold/baseline/`abort_on` alerts |
 | `--alert-format <FMT>` | `generic` | Alert payload format (`generic`, `slack`, `pagerduty`) |
 | `--baseline <PATH>` | none | Optional baseline `RunReport` JSON for inline regression checks |
-| `--once` | `false` | Execute a single scheduled run immediately and exit |
+| `--once` | `false` | Execute a single scheduled run immediately and exit. `SIGINT` stops the run gracefully (teardown runs) and exits `130`; in cron mode `SIGINT` during a run or while waiting for the next trigger exits `130` (a genuine interrupt dispatches no webhook alert) |
 | `--policy <PATH>` | none | Optional read-only operator safety policy YAML |
 | `--allow-loopback` | `false` | Allow loopback targets and loopback webhook endpoints |
 | `--allow-private-cidrs` | `false` | Allow private RFC1918 / ULA / CGNAT CIDRs |
@@ -104,6 +104,19 @@ Usage: loadbench validate [OPTIONS] [SPEC]
 
 - `[SPEC]` defaults to `loadbench.yaml`.
 - `--allow-unresolved-env` permits `${ENV_VAR}` placeholders to remain unset during offline CI schema checks.
+- `--strict` also runs hygiene lints on a valid spec. Each warning goes to stderr on its own line with a rule id and the JSON pointer of the field, and any warning makes the command exit `3` (nothing is printed on stdout). Without `--strict`, `validate` is unchanged: exit `0` when valid, `3` when invalid. `--strict` composes with `--allow-unresolved-env`. The v1 rules are listed in [v1 Compatibility §4](./compatibility-v1.md#4-loadbench-validate---strict):
+  - `strict/plaintext-url` — a target, base URL, absolute step URL, `ws.path` / `sse.path`, agentic-loop tool-handler (`http.url`, `grpc.target`, MCP `mcp.url`), auth `token_url`, or telemetry collector `endpoint` uses `http://` / `ws://` to a host that is not loopback (`127.0.0.0/8`, `::1`, `localhost` are exempt);
+  - `strict/plaintext-feeder` — a remote feeder `path` or its `object_store.endpoint_url` uses `http://` to a non-loopback host;
+  - `strict/deprecated-field` — a deprecated field is used (the v1.0 list is empty).
+
+  Hosts that are still `${ENV}` placeholders (with `--allow-unresolved-env`) or `{{template}}` expressions are treated as unknown and never warned about.
+
+  ```text
+  $ loadbench validate --strict loadbench.yaml
+  warning[strict/plaintext-url]: /scenarios/0/steps/1/get uses plaintext http:// to non-loopback host plain.example.com
+  $ echo $?
+  3
+  ```
 - Also checks Cargo feature availability (`check_spec_features` / `check_value_features` for `object-store`, `protocols`, `http3`, `telemetry`, `scripting`, `wasm-hooks`, and `llm`) and validates Rhai (`validate_spec_rhai_hooks`: `.rhai` path readability/size, AST compilation, and `jump_to` target step names) and WASM (`validate_spec_wasm_hooks`: `.wasm` size `<= 4 MiB` / `wasm_inline <= 1 MiB` decoded, ABI v1 exports/imports, no `start` function) hooks, exiting `3` on disabled features or invalid hooks.
 
 ---
@@ -193,7 +206,7 @@ Usage: loadbench find-limit [OPTIONS] [SPEC]
 
 **Output:** `RunReport.capacity` holds `max_sustainable_rps`, `knee_rps` / `knee_p99_ms` (Kneedle maximum-curvature point; omitted when the p99 rise is ≤ 15% or there are fewer than 3 distinct rates), `bottleneck` (`target_slo`, `generator_saturation`, or `unknown`), `stop_reason` (`converged`, `max_probes`, `max_duration`, `policy_ceiling`, `search_ceiling`, `failed_at_start`, or `aborted`), and every probe.
 
-**Exit codes:** `0` capacity found, `1` no probe passed (`failed_at_start`, including targets blocked by SSRF policy), `2` abort, `3` config/usage (including a budget too small for one probe), `4` runtime.
+**Exit codes:** `0` capacity found, `1` no probe passed (`failed_at_start`, including targets blocked by SSRF policy), `2` circuit-breaker abort (`abort_on` / cost cap), `3` config/usage (including a budget too small for one probe), `4` runtime, `130` interrupted by `SIGINT` (during a probe or a cooldown).
 
 ---
 
@@ -221,7 +234,7 @@ Usage: loadbench replay [OPTIONS] [LOG]
 
 Replay counters are reported as `summary.metrics` entries with `unit: "count"`, for example `replay_events_read`, `replay_skipped_mutations`, `replay_stripped_headers`, `replay_stripped_query_params`, and `replay_ssrf_blocked`, plus a one-line stderr summary.
 
-**Exit codes:** `0` OK, `2` interrupted, `3` usage/config (including `kind: replay` passed to `loadbench run`, `find-limit`, `schedule`, or `coordinator --spec`), `4` runtime / unreadable log.
+**Exit codes:** `0` OK (including a stop at the operator `max_duration`), `3` usage/config (including `kind: replay` passed to `loadbench run`, `find-limit`, `schedule`, or `coordinator --spec`), `4` runtime / unreadable log, `130` interrupted by `SIGINT`.
 
 ```bash
 loadbench replay ./prod-sample.har --target https://staging.example.com --speed 2.0 --allow-hosts staging.example.com
@@ -398,4 +411,15 @@ Usage: loadbench ui [OPTIONS]
 | `POD_NAMESPACE` / `POD_NAME` | `loadbench-operator` | Operator namespace / leader-election identity (downward API) |
 | `RUST_TEST_THREADS` | `cargo test` | Set to `1` locally to eliminate CPU contention on microsecond timer tests |
 
-**Exit Codes (`0–4`):** `0` Pass (and `compare` `inconclusive`), `1` Threshold/Regression fail (including a significant `compare` regression and `find-limit` `failed_at_start`), `2` `abort_on`, LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`, unpriced non-loopback LLM models, a missing LLM `max_tokens` or a model without an operator price under an operator-policy cost cap, invalid CLI arguments (unknown flags, invalid values such as `--max-cost-usd nan`; clap's own exit `2` is remapped to `3`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, invalid or runtime-failing WASM hooks (`validate_spec_wasm_hooks`, `RunnerError::WasmHook`, `StreamWasmBundle` bundle errors), and cluster feature-parity mismatches), `4` Internal/Cluster error.
+### Exit Codes
+
+The exit codes are part of the frozen v1 contract ([v1 Compatibility §3](./compatibility-v1.md#3-cli-exit-codes)) and are the same for every subcommand:
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Pass (and `compare` `inconclusive`) |
+| `1` | Threshold / check / regression fail: failed thresholds or checks, feeder exhausted (`on_exhausted: error`), `diff` / inline `--baseline` regression, a significant `compare` regression, `find-limit` `failed_at_start` |
+| `2` | Run aborted by a safety stop: circuit breaker (`safety.abort_on`), LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or cluster `--on-worker-drop abort` |
+| `3` | Config / Policy / Schema / Preflight error, including `validate --strict` warnings, disabled Cargo features (`object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`), SSRF-blocked targets, unpriced non-loopback LLM models, a missing LLM `max_tokens` or a model without an operator price under an operator-policy cost cap, invalid CLI arguments (unknown flags, invalid values such as `--max-cost-usd nan`; clap's own exit `2` is remapped to `3`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, invalid or runtime-failing WASM hooks (`validate_spec_wasm_hooks`, `RunnerError::WasmHook`, `StreamWasmBundle` bundle errors), and cluster feature-parity mismatches |
+| `4` | Internal / I/O / Cluster error |
+| `130` | Interrupted by `SIGINT` (Ctrl-C) on `run`, `schedule`, `find-limit`, `replay`, and `coordinator`. The first `SIGINT` stops load gracefully (teardown runs, reports are still written); a second one hard-stops. `SIGINT` wins over a concurrent circuit-breaker trip. Server modes are excluded: `ui` and `coordinator` without `--spec` exit `0` on Ctrl-C, and `mcp` / `worker` are terminated by the default `SIGINT` action (shells report `130`) |

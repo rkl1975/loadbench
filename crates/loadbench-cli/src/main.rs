@@ -1,4 +1,5 @@
 mod commands;
+mod exit_codes;
 #[cfg(feature = "tui")]
 mod tui;
 #[cfg(feature = "dashboard")]
@@ -45,6 +46,10 @@ enum Commands {
         /// Allow unresolved ${ENV_VAR} placeholders without failing validation
         #[arg(long)]
         allow_unresolved_env: bool,
+        /// Also run hygiene lints (plaintext http:// / ws:// to non-loopback hosts, deprecated
+        /// fields); print each warning to stderr with its JSON pointer and exit 3 on any warning
+        #[arg(long)]
+        strict: bool,
     },
     /// Compare a run JSON report against a baseline
     Diff {
@@ -135,7 +140,9 @@ enum Commands {
     Ui(ui::UiArgs),
 }
 
-fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode {
+/// `loadbench validate [--strict]`: exit `0` when valid, `3` when invalid or (with `--strict`)
+/// when any hygiene warning is emitted.
+fn run_validate(path: &std::path::Path, allow_unresolved_env: bool, strict: bool) -> ExitCode {
     match config::validate_file_with_env(
         path,
         &ProcessEnv,
@@ -178,14 +185,21 @@ fn run_validate(path: &std::path::Path, allow_unresolved_env: bool) -> ExitCode 
                     return ExitCode::from(3);
                 }
             }
-            #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-            let _ = &validated;
+            if strict {
+                let warnings = config::strict::lint_strict(&validated);
+                if !warnings.is_empty() {
+                    for warning in &warnings {
+                        eprintln!("{warning}");
+                    }
+                    return exit_codes::exit(exit_codes::CONFIG);
+                }
+            }
             println!("valid: {}", path.display());
-            ExitCode::SUCCESS
+            exit_codes::exit(exit_codes::SUCCESS)
         }
         Err(err) => {
             print_config_error(path, &err);
-            ExitCode::from(3)
+            exit_codes::exit(exit_codes::CONFIG)
         }
     }
 }
@@ -235,7 +249,8 @@ fn main() -> ExitCode {
         Commands::Validate {
             spec,
             allow_unresolved_env,
-        } => run_validate(&spec, allow_unresolved_env),
+            strict,
+        } => run_validate(&spec, allow_unresolved_env, strict),
         Commands::Diff {
             baseline,
             current,
@@ -375,16 +390,45 @@ mod tests {
         );
         let invalid_path = dir.write_file("invalid.yaml", "version: \"1\"\nkind: \"http\"\n");
 
-        assert_eq!(run_validate(&valid_path, false), ExitCode::SUCCESS);
-        assert_eq!(run_validate(&invalid_path, false), ExitCode::from(3));
+        assert_eq!(run_validate(&valid_path, false, false), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&invalid_path, false, false), ExitCode::from(3));
 
         let env_path = dir.write_file(
             "env.yaml",
             "version: \"1\"\nkind: \"http\"\ntarget: \"https://staging.example.com\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: \"${UNSET_TEST_RPS_9999}\"\n    duration: \"10s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n",
         );
 
-        assert_eq!(run_validate(&env_path, false), ExitCode::from(3));
-        assert_eq!(run_validate(&env_path, true), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&env_path, false, false), ExitCode::from(3));
+        assert_eq!(run_validate(&env_path, true, false), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn cli_validate_strict_exits_3_on_warnings_and_plain_validate_is_unchanged() {
+        let dir = TestTempDir::new("validate_strict");
+        let spec = |target: &str| {
+            format!(
+                "version: \"1\"\nkind: \"http\"\ntarget: \"{target}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n"
+            )
+        };
+        let plaintext = dir.write_file("plaintext.yaml", spec("http://staging.example.com"));
+        let tls = dir.write_file("tls.yaml", spec("https://staging.example.com"));
+        let loopback = dir.write_file("loopback.yaml", spec("http://127.0.0.1:8080"));
+        let invalid = dir.write_file("invalid.yaml", "version: \"1\"\nkind: \"http\"\n");
+
+        assert_eq!(run_validate(&plaintext, false, false), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&plaintext, false, true), ExitCode::from(3));
+        assert_eq!(run_validate(&plaintext, true, true), ExitCode::from(3));
+        assert_eq!(run_validate(&tls, false, true), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&loopback, false, true), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&invalid, false, true), ExitCode::from(3));
+
+        // `--strict` composes with `--allow-unresolved-env`: an unresolved host is unknown.
+        let unresolved = dir.write_file(
+            "unresolved.yaml",
+            spec("http://${LB_STRICT_UNIT_UNSET_HOST_9999}:8080"),
+        );
+        assert_eq!(run_validate(&unresolved, true, true), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&unresolved, false, true), ExitCode::from(3));
     }
 
     #[test]
@@ -404,7 +448,7 @@ mod tests {
         assert!(!content.contains("tok_123"));
         assert!(!content.contains("sid=abc"));
         assert!(!content.contains("xyz"));
-        assert_eq!(run_validate(&out_path, true), ExitCode::SUCCESS);
+        assert_eq!(run_validate(&out_path, true, false), ExitCode::SUCCESS);
 
         assert_eq!(run_init_from_curl(None, None), ExitCode::from(3));
         for flag in [
@@ -488,37 +532,37 @@ mod tests {
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&grpc_path, false), expected_protocols);
-        assert_eq!(run_validate(&ws_path, false), expected_protocols);
-        assert_eq!(run_validate(&sse_path, false), expected_protocols);
+        assert_eq!(run_validate(&grpc_path, false, false), expected_protocols);
+        assert_eq!(run_validate(&ws_path, false, false), expected_protocols);
+        assert_eq!(run_validate(&sse_path, false, false), expected_protocols);
 
         let expected_h3 = if cfg!(feature = "http3") {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&h3_path, false), expected_h3);
+        assert_eq!(run_validate(&h3_path, false, false), expected_h3);
 
         let expected_tel = if cfg!(feature = "telemetry") {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&tel_path, false), expected_tel);
+        assert_eq!(run_validate(&tel_path, false, false), expected_tel);
 
         let expected_hooks = if cfg!(feature = "scripting") {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&hooks_path, false), expected_hooks);
+        assert_eq!(run_validate(&hooks_path, false, false), expected_hooks);
 
         // Semantically invalid ws spec (wrong target scheme) always exits 3 regardless of feature flags.
         let bad_ws_path = dir.write_file(
             "bad_ws.yaml",
             "version: \"1\"\nkind: \"ws\"\ntarget: \"https://not-ws.example.com\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"5s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - ws:\n          send_text: \"hello\"\n",
         );
-        assert_eq!(run_validate(&bad_ws_path, false), ExitCode::from(3));
+        assert_eq!(run_validate(&bad_ws_path, false, false), ExitCode::from(3));
     }
 
     #[test]
@@ -560,30 +604,39 @@ mod tests {
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&grpc_env_path, true), expected_protocols);
+        assert_eq!(
+            run_validate(&grpc_env_path, true, false),
+            expected_protocols
+        );
 
         let expected_h3 = if cfg!(feature = "http3") {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&h3_env_path, true), expected_h3);
+        assert_eq!(run_validate(&h3_env_path, true, false), expected_h3);
 
         let expected_tel = if cfg!(feature = "telemetry") {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&tel_env_path, true), expected_tel);
+        assert_eq!(run_validate(&tel_env_path, true, false), expected_tel);
 
         let expected_hooks = if cfg!(feature = "scripting") {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(3)
         };
-        assert_eq!(run_validate(&hooks_env_path, true), expected_hooks);
+        assert_eq!(run_validate(&hooks_env_path, true, false), expected_hooks);
 
-        assert_eq!(run_validate(&duration_env_path, true), ExitCode::SUCCESS);
-        assert_eq!(run_validate(&bad_sem_env_path, true), ExitCode::from(3));
+        assert_eq!(
+            run_validate(&duration_env_path, true, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_validate(&bad_sem_env_path, true, false),
+            ExitCode::from(3)
+        );
     }
 }

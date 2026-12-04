@@ -5,8 +5,9 @@
 
 use std::path::PathBuf;
 
+use loadbench_core::config::ConfigError;
 use loadbench_core::engine::RunnerOptions;
-use loadbench_core::scripting::base64_encode;
+use loadbench_core::scripting::base64_encode_bytes;
 use loadbench_mcp::sandbox::{MAX_JAILED_WASM_BYTES, McpSandbox, McpSandboxConfig, SandboxError};
 
 /// `(module (func (export "before_request") (result i32) i32.const 0))`
@@ -38,6 +39,7 @@ impl Dirs {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(workspace.join("hooks/ok.wasm"), OK_MODULE).unwrap();
         std::fs::write(outside.join("evil.wasm"), OK_MODULE).unwrap();
+        std::fs::write(workspace.join("hooks/h.rhai"), "\"continue\"").unwrap();
         Self {
             root,
             workspace,
@@ -102,10 +104,16 @@ fn hybrid_hook_values_are_rejected_even_with_both_runtimes_allowed() {
         "    wasm_path: \"hooks/ok.wasm\"\n    wasm_inline: \"AGFzbQEAAAA=\"",
     ] {
         let result = sandbox.validate_spec_yaml(&spec(hook), false);
-        assert!(
-            result.is_err(),
-            "hybrid hook value must be rejected: {hook}"
-        );
+        let err = result.expect_err(&format!("hybrid hook value must be rejected: {hook}"));
+        match err {
+            SandboxError::Config(ConfigError::SchemaValidation(violations)) => assert!(
+                violations
+                    .iter()
+                    .any(|v| v.instance_path.starts_with("/hooks/before_request")),
+                "violation must point at the hybrid hook value for {hook}: {violations:?}"
+            ),
+            other => panic!("expected a hook shape (schema) error for {hook}, got {other:?}"),
+        }
     }
 }
 
@@ -177,19 +185,135 @@ fn symlink_escape_is_rejected() {
     }
 }
 
-#[test]
-fn oversized_modules_are_rejected() {
-    let dirs = Dirs::new("big");
-    let mut big = OK_MODULE.to_vec();
-    big.resize(MAX_JAILED_WASM_BYTES + 1, 0);
-    std::fs::write(dirs.workspace.join("hooks/big.wasm"), &big).unwrap();
-    let sandbox = dirs.sandbox(false, true);
-    dirs.preload(&sandbox, "    wasm_path: \"hooks/big.wasm\"")
-        .expect_err("oversized wasm_path module must be rejected");
+/// A structurally valid module (`OK_MODULE` plus one custom section) of exactly `total` bytes.
+fn padded_module(total: usize) -> Vec<u8> {
+    // custom section: id 0, LEB128 size, name "x" (len-prefixed), zero padding.
+    let mut out = OK_MODULE.to_vec();
+    let header = 1 + 3; // section id + 3-byte LEB128 size (all test sizes are < 2 MiB * 2)
+    let payload = total - out.len() - header;
+    assert!(payload < (1 << 21), "3-byte LEB128 only");
+    out.push(0x00);
+    out.push(0x80 | (payload & 0x7f) as u8);
+    out.push(0x80 | ((payload >> 7) & 0x7f) as u8);
+    out.push(((payload >> 14) & 0x7f) as u8);
+    out.push(1);
+    out.push(b'x');
+    out.resize(total, 0);
+    out
+}
 
-    // Inline modules are capped at 1 MiB decoded.
-    let inline = base64_encode(&"A".repeat(1024 * 1024 + 1));
-    let hook = format!("    wasm_inline: \"{inline}\"");
-    let result = dirs.preload(&sandbox, &hook);
-    assert!(result.is_err(), "oversized wasm_inline must be rejected");
+#[test]
+fn oversized_wasm_path_file_is_rejected_by_the_file_cap() {
+    let dirs = Dirs::new("big-file");
+    let sandbox = dirs.sandbox(false, true);
+
+    // Control: a structurally valid module larger than the inline cap but within the file cap.
+    std::fs::write(
+        dirs.workspace.join("hooks/mid.wasm"),
+        padded_module(1024 * 1024 + 4096),
+    )
+    .unwrap();
+    dirs.preload(&sandbox, "    wasm_path: \"hooks/mid.wasm\"")
+        .expect("valid module under the file cap is accepted");
+
+    // The cap is 4 MiB: a valid module only the size makes invalid must fail on size.
+    let mut big = padded_module(2 * 1024 * 1024);
+    big.extend(std::iter::repeat_n(
+        0u8,
+        MAX_JAILED_WASM_BYTES + 1 - big.len(),
+    ));
+    std::fs::write(dirs.workspace.join("hooks/big.wasm"), &big).unwrap();
+    let err = dirs
+        .preload(&sandbox, "    wasm_path: \"hooks/big.wasm\"")
+        .expect_err("oversized wasm_path module must be rejected");
+    assert!(
+        matches!(err, SandboxError::FileTooLarge { max_bytes, .. } if max_bytes == MAX_JAILED_WASM_BYTES),
+        "expected FileTooLarge, got {err:?}"
+    );
+}
+
+#[test]
+fn oversized_wasm_inline_is_rejected_by_the_inline_cap() {
+    use loadbench_core::scripting::{WasmHook, WasmHookError};
+    const INLINE_CAP: usize = 1024 * 1024;
+
+    // A valid inline module just under the YAML size cap is accepted end to end.
+    let dirs = Dirs::new("big-inline");
+    let sandbox = dirs.sandbox(false, true);
+    let ok = format!(
+        "    wasm_inline: \"{}\"",
+        base64_encode_bytes(&padded_module(512 * 1024))
+    );
+    dirs.preload(&sandbox, &ok)
+        .expect("valid inline module under the caps is accepted");
+
+    // Through MCP the 1 MiB YAML cap fires before the inline cap can (base64 of a 1 MiB module
+    // is ~1.4 MiB): the specific variant is `InputTooLarge`.
+    let over = format!(
+        "    wasm_inline: \"{}\"",
+        base64_encode_bytes(&padded_module(INLINE_CAP + 1))
+    );
+    let err = dirs
+        .preload(&sandbox, &over)
+        .expect_err("oversized wasm_inline must be rejected");
+    assert!(
+        matches!(err, SandboxError::Config(ConfigError::InputTooLarge { .. })),
+        "expected InputTooLarge, got {err:?}"
+    );
+
+    // The core inline cap itself (the one MCP's inspection and the runner both use).
+    WasmHook::decode_inline(&base64_encode_bytes(&padded_module(INLINE_CAP)))
+        .expect("exactly at the inline cap decodes");
+    let err = WasmHook::decode_inline(&base64_encode_bytes(&padded_module(INLINE_CAP + 1)))
+        .expect_err("one byte over the inline cap");
+    assert!(matches!(err, WasmHookError::InvalidInline(_)), "{err:?}");
+}
+
+fn spec_with_hooks(hooks_block: &str) -> String {
+    spec("    wasm_path: \"hooks/ok.wasm\"").replace(
+        "hooks:\n  before_request:\n    wasm_path: \"hooks/ok.wasm\"\n",
+        hooks_block,
+    )
+}
+
+#[test]
+fn disallowed_runtime_error_names_the_hook_kinds_present() {
+    let dirs = Dirs::new("msg");
+    let sandbox = dirs.sandbox(false, false);
+    let wasm_only =
+        spec_with_hooks("hooks:\n  before_request:\n    wasm_path: \"hooks/ok.wasm\"\n");
+    let rhai_only = spec_with_hooks("hooks:\n  before_request: \"continue\"\n");
+    // Mixed, with the Rhai key first and with the WASM key first.
+    let mixed_a = spec_with_hooks(
+        "hooks:\n  before_request: \"continue\"\n  after_response:\n    wasm_path: \"hooks/ok.wasm\"\n",
+    );
+    let mixed_b = spec_with_hooks(
+        "hooks:\n  before_request:\n    wasm_path: \"hooks/ok.wasm\"\n  after_response: \"continue\"\n",
+    );
+
+    let err = sandbox.validate_spec_yaml(&wasm_only, false).unwrap_err();
+    assert!(matches!(err, SandboxError::WasmDisabled), "{err:?}");
+    let err = sandbox.validate_spec_yaml(&rhai_only, false).unwrap_err();
+    assert!(matches!(err, SandboxError::RhaiDisabled), "{err:?}");
+    for mixed in [&mixed_a, &mixed_b] {
+        let err = sandbox.validate_spec_yaml(mixed, false).unwrap_err();
+        assert!(matches!(err, SandboxError::RhaiAndWasmDisabled), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--allow-rhai") && msg.contains("--allow-wasm"),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn empty_hooks_block_keeps_historical_rhai_requirement() {
+    let dirs = Dirs::new("msg-empty");
+    let sandbox = dirs.sandbox(false, false);
+    let empty = spec_with_hooks("hooks: {}\n");
+    // A hooks block without any WASM value keeps its historical Rhai requirement.
+    assert!(matches!(
+        sandbox.validate_spec_yaml(&empty, false),
+        Err(SandboxError::RhaiDisabled)
+    ));
 }

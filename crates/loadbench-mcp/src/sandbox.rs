@@ -82,6 +82,11 @@ pub enum SandboxError {
     ObjectStoreDisabled(String),
     #[error("rhai scripting hooks are rejected in MCP mode")]
     RhaiDisabled,
+    /// Hooks need both runtimes and neither `--allow-rhai` nor `--allow-wasm` is set.
+    #[error(
+        "rhai and wasm hooks are both rejected in MCP mode; enable with --allow-rhai and --allow-wasm"
+    )]
+    RhaiAndWasmDisabled,
     /// WASM hook values (`wasm_path` / `wasm_inline`) without `--allow-wasm`.
     #[error("wasm hooks are rejected in MCP mode (McpSandboxRejected); enable with --allow-wasm")]
     WasmDisabled,
@@ -886,15 +891,12 @@ impl McpSandbox {
     /// # Errors
     /// [`SandboxError::RhaiDisabled`] / [`SandboxError::WasmDisabled`].
     pub fn check_hook_runtimes(&self, spec: &Spec) -> Result<(), SandboxError> {
+        let (mut rhai, mut wasm) = (false, false);
         for (_, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
-            if !self.config.allow_rhai && hooks.needs_rhai() {
-                return Err(SandboxError::RhaiDisabled);
-            }
-            if !self.config.allow_wasm && hooks.has_wasm() {
-                return Err(SandboxError::WasmDisabled);
-            }
+            rhai |= hooks.needs_rhai();
+            wasm |= hooks.has_wasm();
         }
-        Ok(())
+        self.check_hook_value_kinds(rhai, wasm)
     }
 
     /// Load every WASM hook module referenced by `spec` strictly through the [`WorkspaceJail`]
@@ -1407,6 +1409,9 @@ impl McpSandbox {
             serde_json::Value::Object(map) => {
                 for (key, v) in map {
                     let key_lower = key.to_ascii_lowercase();
+                    if key_lower == "hooks" {
+                        self.check_json_hooks_block(v)?;
+                    }
                     self.check_hook_key(&key_lower, hook_ctx)?;
                     if hook_ctx == HookScanCtx::InHooksObject
                         && (key_lower == "before_request" || key_lower == "after_response")
@@ -1554,6 +1559,9 @@ impl McpSandbox {
                     let mut next_ctx = HookScanCtx::None;
                     if let YamlData::Value(Scalar::String(key)) = &k.data {
                         let key_lower = key.to_ascii_lowercase();
+                        if key_lower == "hooks" {
+                            self.check_yaml_hooks_block(v)?;
+                        }
                         self.check_hook_key(&key_lower, hook_ctx)?;
                         if key_lower == "hooks" {
                             next_ctx = HookScanCtx::InHooksObject;
@@ -1605,50 +1613,96 @@ impl McpSandbox {
 
     /// Structural hook value check: a bare string or `{script|path}` is Rhai.
     fn check_json_hook_value(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
-        let (rhai, wasm) = match value {
-            serde_json::Value::Object(map) => (
-                map.keys().any(|k| {
-                    let k = k.to_ascii_lowercase();
-                    k == "script" || k == "path"
-                }),
-                map.keys()
-                    .any(|k| WASM_HOOK_KEYS.contains(&k.to_ascii_lowercase().as_str())),
-            ),
-            serde_json::Value::Null => (false, false),
-            _ => (true, false),
-        };
+        let (rhai, wasm) = json_hook_kinds(value);
         self.check_hook_value_kinds(rhai, wasm)
     }
 
     fn check_yaml_hook_value(&self, node: &MarkedYaml<'_>) -> Result<(), SandboxError> {
-        let (rhai, wasm) = match &node.data {
-            YamlData::Mapping(map) => {
-                let keys: Vec<String> = map
-                    .keys()
-                    .filter_map(|k| match &k.data {
-                        YamlData::Value(Scalar::String(key)) => Some(key.to_ascii_lowercase()),
-                        _ => None,
-                    })
-                    .collect();
-                (
-                    keys.iter().any(|k| k == "script" || k == "path"),
-                    keys.iter().any(|k| WASM_HOOK_KEYS.contains(&k.as_str())),
-                )
-            }
-            YamlData::Value(Scalar::Null) => (false, false),
-            _ => (true, false),
-        };
+        let (rhai, wasm) = yaml_hook_kinds(node);
         self.check_hook_value_kinds(rhai, wasm)
     }
 
     fn check_hook_value_kinds(&self, rhai: bool, wasm: bool) -> Result<(), SandboxError> {
-        if rhai && !self.config.allow_rhai {
-            return Err(SandboxError::RhaiDisabled);
+        match (
+            rhai && !self.config.allow_rhai,
+            wasm && !self.config.allow_wasm,
+        ) {
+            (true, true) => Err(SandboxError::RhaiAndWasmDisabled),
+            (true, false) => Err(SandboxError::RhaiDisabled),
+            (false, true) => Err(SandboxError::WasmDisabled),
+            (false, false) => Ok(()),
         }
-        if wasm && !self.config.allow_wasm {
-            return Err(SandboxError::WasmDisabled);
+    }
+
+    /// Classify a whole `hooks` block before any key-level scan so the error names the
+    /// disallowed runtime(s) regardless of key order.
+    fn check_json_hooks_block(&self, block: &serde_json::Value) -> Result<(), SandboxError> {
+        let (mut rhai, mut wasm) = (false, false);
+        if let serde_json::Value::Object(map) = block {
+            for (k, v) in map {
+                let k = k.to_ascii_lowercase();
+                if k == "before_request" || k == "after_response" {
+                    let (r, w) = json_hook_kinds(v);
+                    rhai |= r;
+                    wasm |= w;
+                }
+            }
         }
-        Ok(())
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    fn check_yaml_hooks_block(&self, block: &MarkedYaml<'_>) -> Result<(), SandboxError> {
+        let (mut rhai, mut wasm) = (false, false);
+        if let YamlData::Mapping(map) = &block.data {
+            for (k, v) in map {
+                if let YamlData::Value(Scalar::String(key)) = &k.data {
+                    let key = key.to_ascii_lowercase();
+                    if key == "before_request" || key == "after_response" {
+                        let (r, w) = yaml_hook_kinds(v);
+                        rhai |= r;
+                        wasm |= w;
+                    }
+                }
+            }
+        }
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+}
+
+/// `(needs_rhai, has_wasm)` for one hook value (JSON).
+fn json_hook_kinds(value: &serde_json::Value) -> (bool, bool) {
+    match value {
+        serde_json::Value::Object(map) => (
+            map.keys().any(|k| {
+                let k = k.to_ascii_lowercase();
+                k == "script" || k == "path"
+            }),
+            map.keys()
+                .any(|k| WASM_HOOK_KEYS.contains(&k.to_ascii_lowercase().as_str())),
+        ),
+        serde_json::Value::Null => (false, false),
+        _ => (true, false),
+    }
+}
+
+/// `(needs_rhai, has_wasm)` for one hook value (YAML).
+fn yaml_hook_kinds(node: &MarkedYaml<'_>) -> (bool, bool) {
+    match &node.data {
+        YamlData::Mapping(map) => {
+            let keys: Vec<String> = map
+                .keys()
+                .filter_map(|k| match &k.data {
+                    YamlData::Value(Scalar::String(key)) => Some(key.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            (
+                keys.iter().any(|k| k == "script" || k == "path"),
+                keys.iter().any(|k| WASM_HOOK_KEYS.contains(&k.as_str())),
+            )
+        }
+        YamlData::Value(Scalar::Null) => (false, false),
+        _ => (true, false),
     }
 }
 

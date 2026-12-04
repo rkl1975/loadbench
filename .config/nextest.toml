@@ -6,5 +6,5 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 serial = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'test(/pacer/) | test(/commands::schedule::tests/) | binary(bench_harness) | binary(cluster_tests) | binary(cluster_multiprocess) | binary(h3_integration) | binary(h3_runner_integration) | binary(find_limit_e2e) | binary(replay_e2e) | binary(telemetry_runner_integration) | binary(llm_integration) | binary(llm_runner_integration) | binary(/^pacer_control/) | binary(control_plane_tests) | binary(worker_reset_tests) | binary(ui_attach_multiprocess)'
+filter = 'test(/pacer/) | test(/commands::schedule::tests/) | binary(bench_harness) | binary(cluster_tests) | binary(cluster_multiprocess) | binary(h3_integration) | binary(h3_runner_integration) | binary(find_limit_e2e) | binary(replay_e2e) | binary(telemetry_runner_integration) | binary(llm_integration) | binary(llm_runner_integration) | binary(/^pacer_control/) | binary(control_plane_tests) | binary(worker_reset_tests) | binary(ui_attach_multiprocess) | binary(oidc_rbac_tests) | binary(ui_oidc_rbac) | binary(feeder_shard_tests)'
 test-group = "serial"

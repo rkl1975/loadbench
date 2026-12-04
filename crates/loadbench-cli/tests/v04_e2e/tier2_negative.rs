@@ -3905,6 +3905,7 @@ scenarios:
                     http3: false,
                     telemetry: false,
                     scripting: false,
+                    object_store: false,
                     ..Default::default()
                 }),
             })
@@ -4267,6 +4268,7 @@ scenarios:
                 http3: false,
                 telemetry: cfg!(feature = "telemetry"),
                 scripting: false,
+                object_store: false,
                 ..Default::default()
             }),
         })

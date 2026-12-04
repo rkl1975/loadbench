@@ -69,6 +69,10 @@ pub struct McpArgs {
     /// Allow remote object_store URIs in MCP specs (disabled by default).
     #[arg(long)]
     pub allow_object_store: bool,
+    /// Allow WASM hook modules (`wasm_path` / `wasm_inline`) in MCP specs (disabled by default).
+    /// Modules are structurally inspected before any run.
+    #[arg(long)]
+    pub allow_wasm: bool,
     /// Session-wide LLM spend cap in USD (e.g. `5` or `0.25`), enforced as exact nano-USD across
     /// every `run_test` / `find_limit` invocation of this server. Rejects NaN, Inf and values
     /// `<= 0`; can only lower a `--policy` `max_estimated_cost_usd` cap.
@@ -126,6 +130,7 @@ pub(crate) fn build_sandbox_config(
         allow_setup_teardown: args.allow_setup_teardown,
         allow_rhai: args.allow_rhai,
         allow_object_store: args.allow_object_store,
+        allow_wasm: args.allow_wasm,
         allow_external_llm: args.allow_external_llm,
         ..Default::default()
     }
@@ -304,6 +309,7 @@ mod tests {
             allow_setup_teardown: false,
             allow_rhai: false,
             allow_object_store: false,
+            allow_wasm: false,
             max_cost_nano_usd: None,
             allow_external_llm: false,
         }

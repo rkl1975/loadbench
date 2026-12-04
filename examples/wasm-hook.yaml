@@ -1,0 +1,30 @@
+# Sandboxed WASM hook (ABI v1, requires a build with `--features wasm-hooks`, which is only
+# part of `--all-features` / the full release binary).
+#
+# `wasm_inline` is the base64 of a .wasm module (<= 1 MiB decoded); its source is
+# examples/hooks/add-header.wat. Use `wasm_path: "./hooks/add-header.wasm"` for a file instead
+# (<= 4 MiB; jailed in MCP mode). A hook value is either Rhai or WASM, never both.
+# `max_operations` is the fuel budget per invocation.
+version: "1"
+kind: "http"
+target: "https://api.staging.example.com"
+
+hooks:
+  max_operations: 5000
+  before_request:
+    wasm_inline: "AGFzbQEAAAABDQJgBH9/f38Bf2AAAX8CHAEJbG9hZGJlbmNoDnJlcV9zZXRfaGVhZGVyAAADAgEBBQMBAAEHGwIGbWVtb3J5AgAOYmVmb3JlX3JlcXVlc3QAAQoRAQ8AQQBBBkEQQQQQABpBAAsLFQIAQQALBngtaG9vawBBEAsEd2FzbQ=="
+
+phases:
+  - name: "steady"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "30s"
+    max_in_flight: 40
+
+scenarios:
+  - name: "hooked"
+    steps:
+      - name: "health"
+        get: "/health"
+        checks:
+          - status: 200

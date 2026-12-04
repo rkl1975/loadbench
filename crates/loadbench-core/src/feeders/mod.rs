@@ -10,8 +10,12 @@
 pub mod llm_prompt;
 #[cfg(feature = "object-store")]
 pub mod object_store;
+#[cfg(feature = "object-store")]
+pub mod object_store_auth;
+pub mod shard;
 pub mod template;
 
+pub use shard::{FeederShard, FeederShardPlan};
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};
 
 use crate::config::{FeederConfig, FeederMode, OnExhausted};
@@ -35,6 +39,30 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const MAX_EXACT_ZIPF_CDF: usize = 100_000;
 const DEFAULT_RANGE_CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_HOT_ROW_CACHE_CAPACITY: usize = 4096;
+
+/// Remote URI schemes supported by the `object-store` feeder.
+const REMOTE_SCHEMES: &[&str] = &["http://", "https://", "s3://", "gs://", "az://"];
+
+/// Returns `true` if `raw` looks like a supported remote object-store URI.
+///
+/// Unconditionally compiled (not gated on the `object-store` Cargo feature) so slim builds
+/// and sandbox validators classify `http://`, `https://`, `s3://`, `gs://`, and `az://` URIs
+/// identically.
+#[must_use]
+pub fn is_remote_uri(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    REMOTE_SCHEMES.iter().any(|s| lower.starts_with(s))
+}
+
+#[cfg(not(feature = "object-store"))]
+fn reject_remote_or_object_store(config: &FeederConfig) -> Result<(), FeederError> {
+    if is_remote_uri(&config.path) || config.object_store.is_some() {
+        return Err(FeederError::InvalidConfig(
+            "remote object-store feeders require the 'object-store' (`object_store`) Cargo feature; rebuild with '--features object-store' or '--all-features'".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// Supported local feeder file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +128,11 @@ pub enum FeederError {
     Transport(#[from] crate::transport::TransportError),
     #[error("feeder reader task failed: {0}")]
     TaskJoin(String),
+    /// Authenticated object-store failure (credentials, token exchange, signing, or a
+    /// transport error on an authenticated store). Messages are scrubbed and never contain
+    /// credentials.
+    #[error("object-store feeder error: {0}")]
+    ObjectStore(String),
 }
 
 impl FeederError {
@@ -163,6 +196,41 @@ pub struct FeederOptions {
     pub idx_path: Option<PathBuf>,
     pub range_chunk_size: usize,
     pub hot_row_cache_capacity: usize,
+    /// Credential plumbing for feeders with an `object_store` block (secret files, redactor,
+    /// DNS, AWS credential endpoints). Ignored for local / anonymous feeders.
+    pub object_store_auth: ObjectStoreAuthOptions,
+}
+
+/// Context used to authenticate `s3://` / `gs://` / `az://` feeders configured with an
+/// `object_store` block.
+#[derive(Clone, Default)]
+pub struct ObjectStoreAuthOptions {
+    /// Source for `object_store.credentials_file` reads (pre-loaded + jailed in MCP mode).
+    pub secret_files: crate::engine::secret_files::SecretFileSource,
+    /// Redactor that receives every credential / fetched token (a private one is used when
+    /// `None`; error messages are always scrubbed).
+    pub redactor: Option<crate::safety::Redactor>,
+    /// Shared DNS resolver (a fresh caching resolver when `None`).
+    pub dns: Option<crate::transport::SharedDnsResolver>,
+    /// AWS credential provider options (env lookup, clock, IMDS / STS endpoint overrides).
+    /// `redactor` / `dns` inside are filled from the fields above when unset.
+    pub aws: crate::transport::AwsCredentialProviderOptions,
+    /// Extra PEM CA certificates trusted (alongside `webpki-roots`) for object-store and token
+    /// endpoint HTTPS fetches — the runner passes its own `--tls-ca` bundle here so private
+    /// endpoints (e.g. MinIO behind an internal CA) verify like the load target does.
+    pub custom_ca_pem: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ObjectStoreAuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStoreAuthOptions")
+            .field("secret_files", &self.secret_files)
+            .field("redactor", &self.redactor.as_ref().map(|_| "[REDACTED]"))
+            .field("dns", &self.dns.is_some())
+            .field("aws", &self.aws)
+            .field("custom_ca_pem", &self.custom_ca_pem.is_some())
+            .finish()
+    }
 }
 
 impl Default for FeederOptions {
@@ -175,6 +243,7 @@ impl Default for FeederOptions {
             idx_path: None,
             range_chunk_size: DEFAULT_RANGE_CHUNK_SIZE,
             hot_row_cache_capacity: DEFAULT_HOT_ROW_CACHE_CAPACITY,
+            object_store_auth: ObjectStoreAuthOptions::default(),
         }
     }
 }
@@ -220,6 +289,10 @@ struct IndexedFeeder {
     file: std::sync::Mutex<File>,
     zipf_cdf: Option<Vec<f64>>,
     zipf_exponent: f64,
+    /// Global row index of `offsets[0]` (non-zero only for shards).
+    row_base: u64,
+    /// Worker shard state when opened via [`Feeder::open_shard`].
+    shard: Option<shard::ShardRuntime>,
 }
 
 impl Feeder {
@@ -257,9 +330,11 @@ impl Feeder {
         }
 
         #[cfg(feature = "object-store")]
-        if object_store::is_remote_uri(&config.path) {
+        if is_remote_uri(&config.path) {
             return object_store::open_remote_feeder(name, config, options).await;
         }
+        #[cfg(not(feature = "object-store"))]
+        reject_remote_or_object_store(&config)?;
 
         let path = PathBuf::from(&config.path);
         let format = match options.format {
@@ -312,9 +387,11 @@ impl Feeder {
         }
 
         #[cfg(feature = "object-store")]
-        if object_store::is_remote_uri(&config.path) {
+        if is_remote_uri(&config.path) {
             return object_store::open_remote_feeder(name, config, options).await;
         }
+        #[cfg(not(feature = "object-store"))]
+        reject_remote_or_object_store(&config)?;
 
         let path = PathBuf::from(&config.path);
         let format = match options.format {
@@ -427,6 +504,85 @@ impl Feeder {
         })
     }
 
+    /// Open one worker's [`FeederShard`] of an indexed feeder (cluster sharding, #151).
+    ///
+    /// Only rows `[shard.row_start, shard.row_end)` (bytes `[shard.byte_start,
+    /// shard.byte_end)`) of the data are ever read. Remote object-store shards require a `.idx`
+    /// sidecar (`options.idx_path` or `<uri>.idx`) so the worker never scans the whole
+    /// object. The worker's index must match the one the plan was built from
+    /// ([`FeederShard::validate_against`]). Rows keep their global `row_index`; `next_row`
+    /// takes worker-local VU ids (`per_vu` adds `shard.vu_start`).
+    pub async fn open_shard(
+        name: impl Into<String>,
+        config: FeederConfig,
+        shard: FeederShard,
+        options: FeederOptions,
+    ) -> Result<Self, FeederError> {
+        let name = name.into();
+        if !options.zipf_exponent.is_finite() || options.zipf_exponent <= 0.0 {
+            return Err(FeederError::InvalidConfig(
+                "zipf_exponent must be a finite number > 0".to_string(),
+            ));
+        }
+        if config.mode != shard.mode || !FeederShardPlan::is_sharded_mode(shard.mode) {
+            return Err(FeederError::InvalidConfig(format!(
+                "feeder '{name}' mode {:?} cannot be opened as a {:?} shard",
+                config.mode, shard.mode
+            )));
+        }
+
+        #[cfg(feature = "object-store")]
+        if is_remote_uri(&config.path) {
+            return object_store::open_remote_shard(name, config, shard, options).await;
+        }
+        #[cfg(not(feature = "object-store"))]
+        reject_remote_or_object_store(&config)?;
+
+        let path = PathBuf::from(&config.path);
+        let format = match options.format {
+            Some(fmt) => fmt,
+            None => FeederFormat::from_path(&path)?,
+        };
+        let mode = config.mode;
+        let on_exhausted = config.on_exhausted;
+        let sensitive_columns = config.sensitive_columns.clone();
+        let zipf_exponent = options.zipf_exponent;
+        let indexed = tokio::task::spawn_blocking(move || {
+            let mut indexed = build_indexed_feeder(
+                path,
+                format,
+                mode,
+                on_exhausted,
+                sensitive_columns,
+                zipf_exponent,
+                None,
+            )?;
+            indexed.apply_shard(shard)?;
+            Ok::<_, FeederError>(indexed)
+        })
+        .await
+        .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
+
+        let headers = indexed.headers.clone();
+        Ok(Self {
+            name,
+            config,
+            format,
+            headers,
+            backend: FeederBackend::Indexed(Arc::new(indexed)),
+        })
+    }
+
+    /// The worker shard this feeder was opened with, if any.
+    pub fn shard(&self) -> Option<&FeederShard> {
+        match &self.backend {
+            FeederBackend::Stream(_) => None,
+            FeederBackend::Indexed(indexed) => indexed.shard.as_ref().map(|s| &s.shard),
+            #[cfg(feature = "object-store")]
+            FeederBackend::ObjectStoreIndexed(indexed) => indexed.shard(),
+        }
+    }
+
     /// Fetch the next row for virtual user `vu_id`.
     pub async fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
         match &self.backend {
@@ -439,6 +595,25 @@ impl Feeder {
             }
             #[cfg(feature = "object-store")]
             FeederBackend::ObjectStoreIndexed(indexed) => indexed.next_row(vu_id).await,
+        }
+    }
+
+    /// Preview the row [`Self::next_row`] would return for `vu_id`, without consuming it where
+    /// the backend allows: indexed and object-store feeders (including cluster shards) leave the
+    /// `unique` cursor and the shard `zipf` RNG untouched (a sharded `zipf` preview returns the
+    /// most popular row). Streaming (`shared` / non-indexed `unique`) feeders cannot peek and
+    /// consume one row, as before. An empty shard yields an exhaustion outcome, never an error.
+    pub async fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        match &self.backend {
+            FeederBackend::Stream(stream) => stream.next_row(self.config.on_exhausted).await,
+            FeederBackend::Indexed(indexed) => {
+                let indexed = Arc::clone(indexed);
+                tokio::task::spawn_blocking(move || indexed.peek_row(vu_id))
+                    .await
+                    .map_err(|e| FeederError::TaskJoin(e.to_string()))?
+            }
+            #[cfg(feature = "object-store")]
+            FeederBackend::ObjectStoreIndexed(indexed) => indexed.peek_row(vu_id).await,
         }
     }
 
@@ -536,7 +711,49 @@ impl StreamFeeder {
 }
 
 impl IndexedFeeder {
+    /// Restrict this feeder to `shard` (validated against the full index), rebasing offsets.
+    fn apply_shard(&mut self, shard: FeederShard) -> Result<(), FeederError> {
+        shard.validate_against(&self.offsets, self.file_len)?;
+        let start = shard.row_start as usize;
+        let end = shard.row_end as usize;
+        self.offsets = self.offsets[start..end].to_vec();
+        self.file_len = shard.byte_end;
+        self.row_base = shard.row_start;
+        self.zipf_cdf = if self.mode == FeederMode::Zipf
+            && self.offsets.len() > 1
+            && self.offsets.len() <= MAX_EXACT_ZIPF_CDF
+        {
+            Some(build_zipf_cdf(self.offsets.len(), self.zipf_exponent))
+        } else {
+            None
+        };
+        self.shard = Some(shard::ShardRuntime::new(shard));
+        Ok(())
+    }
+
+    fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        match &self.shard {
+            Some(shard) => match shard.peek(vu_id, self.on_exhausted)? {
+                shard::ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.read_row_at(idx)?)),
+                shard::ShardPick::Outcome(outcome) => Ok(outcome),
+            },
+            // Unsharded indexed modes (`per_vu` / `random` / `zipf`) keep no cursor.
+            None => self.next_row(vu_id),
+        }
+    }
+
     fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        if let Some(shard) = &self.shard {
+            return match shard.pick(
+                vu_id,
+                self.on_exhausted,
+                self.zipf_exponent,
+                self.zipf_cdf.as_deref(),
+            )? {
+                shard::ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.read_row_at(idx)?)),
+                shard::ShardPick::Outcome(outcome) => Ok(outcome),
+            };
+        }
         if self.offsets.is_empty() {
             return Ok(exhausted_outcome(self.on_exhausted));
         }
@@ -589,12 +806,12 @@ impl IndexedFeeder {
             FeederFormat::Csv => parse_csv_row_bytes(&self.path, &self.headers, &buf)?,
             FeederFormat::Jsonl => {
                 let line = buf.split(|&b| b == b'\n').next().unwrap_or(&buf);
-                parse_jsonl_line_bytes(&self.path, idx + 1, line)?
+                parse_jsonl_line_bytes(&self.path, self.row_base as usize + idx + 1, line)?
             }
         };
 
         Ok(build_feeder_row(
-            idx as u64,
+            self.row_base + idx as u64,
             values,
             &self.sensitive_columns,
         ))
@@ -894,6 +1111,8 @@ fn build_indexed_feeder(
         file: std::sync::Mutex::new(read_file),
         zipf_cdf,
         zipf_exponent,
+        row_base: 0,
+        shard: None,
     })
 }
 
@@ -1149,6 +1368,7 @@ mod tests {
                     mode: FeederMode::Unique,
                     on_exhausted: OnExhausted::Stop,
                     sensitive_columns: vec![],
+                    object_store: None,
                 },
             )
             .await
@@ -1199,6 +1419,7 @@ mod tests {
                     mode: FeederMode::Unique,
                     on_exhausted: OnExhausted::Error,
                     sensitive_columns: vec![],
+                    object_store: None,
                 },
             )
             .await
@@ -1252,6 +1473,7 @@ mod tests {
                 mode: FeederMode::Shared,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1273,6 +1495,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Wrap,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1299,6 +1522,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1325,6 +1549,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Wrap,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1346,6 +1571,7 @@ mod tests {
                 mode: FeederMode::Random,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1369,6 +1595,7 @@ mod tests {
                 mode: FeederMode::Zipf,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1408,6 +1635,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1429,6 +1657,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
         )
         .await
@@ -1451,6 +1680,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec!["ssn".to_string(), "api_key".to_string()],
+                object_store: None,
             },
         )
         .await
@@ -1540,5 +1770,171 @@ mod tests {
             CompiledTemplate::compile("{{choice([])}}"),
             Err(TemplateError::InvalidGeneratorArgs { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn local_unique_shards_are_disjoint_and_cover_all_rows() {
+        let csv_file = TempFeederFile::new("csv", &ten_row_csv());
+        let config = |mode| FeederConfig {
+            path: csv_file.path_str(),
+            mode,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec!["api_key".to_string()],
+            object_store: None,
+        };
+        // The coordinator plans from the same offset index the workers build.
+        let full = Feeder::open("users", config(FeederMode::PerVu))
+            .await
+            .expect("open full feeder");
+        let offsets = full.row_offsets().expect("indexed").to_vec();
+        let file_len = std::fs::metadata(&csv_file.path).unwrap().len();
+        let plan =
+            FeederShardPlan::plan_offsets(&offsets, file_len, FeederMode::Unique, 3, 0, &[], 1)
+                .expect("plan");
+
+        let mut seen = BTreeSet::new();
+        for shard in &plan.shards {
+            let feeder = Feeder::open_shard(
+                "users",
+                config(FeederMode::Unique),
+                *shard,
+                FeederOptions::default(),
+            )
+            .await
+            .expect("open shard");
+            assert_eq!(feeder.shard(), Some(shard));
+            loop {
+                match feeder.next_row(0).await.expect("next_row") {
+                    FeederOutcome::Row(row) => {
+                        assert!((shard.row_start..shard.row_end).contains(&row.row_index));
+                        assert_eq!(row.get("id"), Some(row.row_index.to_string().as_str()));
+                        assert_eq!(row.sensitive_values().len(), 1);
+                        assert!(seen.insert(row.row_index), "duplicate row");
+                    }
+                    FeederOutcome::ExhaustedStop => break,
+                    FeederOutcome::ExhaustedError => panic!("unexpected error outcome"),
+                }
+            }
+        }
+        assert_eq!(seen, (0..10).collect::<BTreeSet<u64>>());
+
+        // A shard whose plan does not match the worker's index is refused.
+        let mut stale = plan.shards[0];
+        stale.file_len += 1;
+        let err = Feeder::open_shard(
+            "users",
+            config(FeederMode::Unique),
+            stale,
+            FeederOptions::default(),
+        )
+        .await
+        .err()
+        .expect("stale shard rejected");
+        assert!(err.to_string().contains("planned for"), "{err}");
+    }
+
+    #[test]
+    fn is_remote_uri_classifies_schemes_consistently() {
+        for uri in [
+            "http://example.com/a.csv",
+            "https://example.com/a.csv?sig=1#frag",
+            "  S3://bucket/key.csv  ",
+            "gs://bucket/key.jsonl",
+            "AZ://account/container/blob.ndjson",
+        ] {
+            assert!(is_remote_uri(uri), "expected remote URI: {uri}");
+        }
+        for local in [
+            "data/users.csv",
+            "/tmp/users.csv",
+            "file:///tmp/users.csv",
+            "ftp://example.com/a.csv",
+            "abfs://container@account/blob.csv",
+            "",
+        ] {
+            assert!(!is_remote_uri(local), "expected non-remote path: {local}");
+        }
+    }
+
+    #[cfg(not(feature = "object-store"))]
+    #[tokio::test]
+    async fn slim_build_rejects_remote_feeder_and_object_store_fast() {
+        use crate::config::types::FeederObjectStoreConfig;
+
+        let dummy_file = TempFeederFile::new("csv", "id\n1\n");
+        let remote_cfg = FeederConfig {
+            path: "s3://bucket/users.csv".to_string(),
+            mode: FeederMode::Unique,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec![],
+            object_store: None,
+        };
+        let https_cfg = FeederConfig {
+            path: "https://example.com/users.csv".to_string(),
+            mode: FeederMode::Shared,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec![],
+            object_store: None,
+        };
+        let local_with_store_cfg = FeederConfig {
+            path: dummy_file.path_str(),
+            mode: FeederMode::Shared,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec![],
+            object_store: Some(FeederObjectStoreConfig::default()),
+        };
+
+        for cfg in [
+            remote_cfg.clone(),
+            https_cfg.clone(),
+            local_with_store_cfg.clone(),
+        ] {
+            let err = Feeder::open_with_options("u", cfg, FeederOptions::default())
+                .await
+                .err()
+                .expect("slim build must fail fast");
+            let msg = err.to_string();
+            assert!(
+                matches!(err, FeederError::InvalidConfig(_)),
+                "expected InvalidConfig, got {err:?}"
+            );
+            assert!(
+                msg.contains("object-store") && msg.contains("object_store"),
+                "{msg}"
+            );
+
+            let std_file = File::open(&dummy_file.path).unwrap();
+            let err_std = Feeder::open_std_file_with_options(
+                "u",
+                remote_cfg.clone(),
+                std_file,
+                FeederOptions::default(),
+            )
+            .await
+            .err()
+            .expect("open_std_file_with_options must fail fast");
+            assert!(matches!(err_std, FeederError::InvalidConfig(_)));
+            assert!(err_std.to_string().contains("object-store"));
+        }
+
+        let dummy_shard = FeederShard {
+            worker_index: 0,
+            worker_count: 1,
+            mode: FeederMode::Unique,
+            row_start: 0,
+            row_end: 1,
+            byte_start: 0,
+            byte_end: 5,
+            total_rows: 1,
+            file_len: 5,
+            vu_start: 0,
+            seed: 0,
+        };
+        let err_shard = Feeder::open_shard("u", remote_cfg, dummy_shard, FeederOptions::default())
+            .await
+            .err()
+            .expect("open_shard must fail fast");
+        assert!(matches!(err_shard, FeederError::InvalidConfig(_)));
+        assert!(err_shard.to_string().contains("object-store"));
     }
 }

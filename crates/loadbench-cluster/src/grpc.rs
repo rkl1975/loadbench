@@ -13,7 +13,7 @@ use loadbench_core::config::{
 };
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, SsrfPolicy};
+use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Role, SsrfPolicy};
 #[cfg(feature = "telemetry")]
 use loadbench_core::safety::{Redactor, canonicalize_ip, ssrf_policy_for_telemetry};
 #[cfg(feature = "telemetry")]
@@ -33,8 +33,9 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server,
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::authz::{
-    PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential, mint_session_token,
-    peer_auth_from_request, require_operator, require_worker, require_worker_cert,
+    OidcVerifier, PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential,
+    bearer_token_from_metadata, control_role_from_peer, mint_session_token, oidc_error_status,
+    peer_auth_from_request, require_operator, require_role, require_worker, require_worker_cert,
     session_token_from_metadata, verify_session_token, verify_session_token_for_peer,
 };
 use crate::coordinator::{
@@ -45,8 +46,11 @@ use crate::coordinator::{
 use crate::data_sync::verify_inline_proto_bundle;
 use crate::data_sync::{
     DEFAULT_MAX_BUNDLE_BYTES, DataSyncError, FeederBundle, FeederBundleAssembler,
-    ProtoBundleAssembler, ProtoBundleData, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
-    assign_global_vu_offsets, shard_cost_cap_nano,
+    MAX_WASM_BUNDLE_MODULE_BYTES, ProtoBundleAssembler, ProtoBundleData,
+    SECRET_KEY_AWS_ACCESS_KEY_ID, SECRET_KEY_AWS_SECRET_ACCESS_KEY, SECRET_KEY_AWS_SESSION_TOKEN,
+    SECRET_KEY_AWS_WEB_IDENTITY_TOKEN, SECRET_KEY_MTLS_CLIENT_CERT_PEM,
+    SECRET_KEY_MTLS_CLIENT_KEY_PEM, SecretSet, UniqueBatchLeaser, WasmBundle, WorkerSecretStore,
+    assign_global_vu_offsets, shard_cost_cap_nano, worker_spec_wasm_hashes,
 };
 use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
 use crate::pb::cluster_service_client::ClusterServiceClient;
@@ -59,7 +63,7 @@ use crate::pb::{
     MetricsDeltaMsg, ObserveClusterRequest, PauseRequest, PauseRunCommand, ProtoBundleChunk,
     ProtoBundleRequest, RegisterWorkerRequest, RegisterWorkerResponse, ResumeRequest,
     ResumeRunCommand, ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand,
-    StopRequest, WorkerLiveStatus, control_command,
+    StopRequest, WasmBundleChunk, WasmBundleRequest, WorkerLiveStatus, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -74,11 +78,24 @@ fn unix_ms_now() -> u64 {
 }
 
 /// TLS configuration for the coordinator gRPC server.
-#[derive(Debug, Clone)]
+///
+/// `Debug` never prints PEM material and buffers are zeroized on drop (ADR-0015 / M9 #177).
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct CoordinatorTlsConfig {
     pub ca_cert_pem: Vec<u8>,
     pub server_cert_pem: Vec<u8>,
     pub server_key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for CoordinatorTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REDACTED_DEBUG: &str = "[REDACTED]";
+        f.debug_struct("CoordinatorTlsConfig")
+            .field("ca_cert_pem", &REDACTED_DEBUG)
+            .field("server_cert_pem", &REDACTED_DEBUG)
+            .field("server_key_pem", &REDACTED_DEBUG)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +105,8 @@ struct RegisteredWorker {
     active_vus: u64,
     sent_requests: u64,
     features: CompiledFeatures,
+    /// Worker reported `CompiledFeatures.feeder_sharding` (M9 #151).
+    feeder_sharding: bool,
 }
 
 /// Shared coordinator state.
@@ -109,6 +128,8 @@ pub struct CoordinatorState {
     bound_spec_features: RwLock<Option<Vec<(&'static str, &'static str)>>>,
     feeder_bundles: RwLock<HashMap<String, FeederBundle>>,
     proto_bundles: RwLock<HashMap<String, ProtoBundleData>>,
+    /// Content-addressed WASM hook modules served by `StreamWasmBundle` (M9 #155).
+    wasm_bundle: RwLock<WasmBundle>,
     unique_leasers: Mutex<HashMap<String, UniqueBatchLeaser>>,
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
@@ -121,10 +142,15 @@ pub struct CoordinatorState {
     llm_budget_exhausted: AtomicBool,
     /// Coordinator operator policy (`--policy`); clamps live `ScaleRate` (M8 #135).
     operator_policy: OperatorPolicy,
+    /// Base object-store options for coordinator-side feeder index loads (custom CA, secret
+    /// file source).
+    feeder_auth: loadbench_core::feeders::ObjectStoreAuthOptions,
     /// `true` while the run is paused via `Pause` (M8 #135).
     paused: AtomicBool,
     /// Pooled-worker session bindings keyed by `worker_id` (M8 #135).
     session_bindings: std::sync::Mutex<HashMap<String, SessionBinding>>,
+    /// Optional OIDC bearer verifier for control RPCs (M9 #148).
+    oidc: Option<Arc<OidcVerifier>>,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -178,6 +204,7 @@ impl CoordinatorState {
             bound_spec_features: RwLock::new(None),
             feeder_bundles: RwLock::new(HashMap::new()),
             proto_bundles: RwLock::new(HashMap::new()),
+            wasm_bundle: RwLock::new(WasmBundle::default()),
             unique_leasers: Mutex::new(HashMap::new()),
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
@@ -186,8 +213,10 @@ impl CoordinatorState {
             total_llm_cost_nano_usd: AtomicU64::new(0),
             llm_budget_exhausted: AtomicBool::new(false),
             operator_policy: OperatorPolicy::default(),
+            feeder_auth: loadbench_core::feeders::ObjectStoreAuthOptions::default(),
             paused: AtomicBool::new(false),
             session_bindings: std::sync::Mutex::new(HashMap::new()),
+            oidc: None,
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
         }
@@ -198,6 +227,28 @@ impl CoordinatorState {
     pub fn with_operator_policy(mut self, policy: OperatorPolicy) -> Self {
         self.operator_policy = policy;
         self
+    }
+
+    /// Builder: extra PEM CA bundle (e.g. the coordinator's `--tls-ca`) trusted when the
+    /// coordinator fetches feeder `.idx` sidecars / object-store tokens over HTTPS (M9 #151).
+    #[must_use]
+    pub fn with_feeder_tls_ca_pem(mut self, pem: Option<Vec<u8>>) -> Self {
+        self.feeder_auth.custom_ca_pem = pem;
+        self
+    }
+
+    /// Builder: accept `authorization: Bearer <jwt>` on control RPCs, verified by `verifier`
+    /// (M9 #148). Operator mTLS keeps working (as `admin`); plaintext peers then need a token.
+    #[must_use]
+    pub fn with_oidc_verifier(mut self, verifier: Arc<OidcVerifier>) -> Self {
+        self.oidc = Some(verifier);
+        self
+    }
+
+    /// Configured OIDC control-RPC verifier, if any.
+    #[must_use]
+    pub fn oidc_verifier(&self) -> Option<&Arc<OidcVerifier>> {
+        self.oidc.as_ref()
     }
 
     /// Builder: record the global `abort_on` error-rate threshold so live events can report
@@ -521,11 +572,15 @@ impl CoordinatorState {
                 }
             }
         }
-        let proto = secret_set.to_proto();
-        {
+        let proto = {
             let mut guard = self.secret_set.write().await;
+            if secret_set.version < guard.version {
+                return 0;
+            }
+            let proto = secret_set.to_proto();
             *guard = secret_set;
-        }
+            proto
+        };
         self.broadcast_control(control_command::Payload::SecretSet(proto))
             .await
     }
@@ -536,6 +591,13 @@ impl CoordinatorState {
             .write()
             .await
             .insert(bundle.feeder_name.clone(), bundle);
+    }
+
+    /// Register the run's content-addressed WASM hook modules (from
+    /// [`prepare_worker_spec_with_wasm`](crate::data_sync::prepare_worker_spec_with_wasm)) for
+    /// worker download via `StreamWasmBundle`. Replaces any previously registered bundle.
+    pub async fn register_wasm_bundle(&self, bundle: WasmBundle) {
+        *self.wasm_bundle.write().await = bundle;
     }
 
     /// Register a chunked [`ProtoBundleData`] for worker download via `StreamProtoBundle`.
@@ -806,6 +868,7 @@ impl CoordinatorState {
         template: &StartRunCommand,
         workload: ClusterWorkload,
         now_ms: u64,
+        require_feeder_sharding: bool,
     ) -> Result<
         (
             Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)>,
@@ -859,6 +922,22 @@ impl CoordinatorState {
             }
         }
 
+        if require_feeder_sharding {
+            let mut lacking: Vec<&String> = workers
+                .iter()
+                .filter(|(_, w)| !w.feeder_sharding)
+                .map(|(id, _)| id)
+                .collect();
+            lacking.sort();
+            if let Some(worker_id) = lacking.first() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id: (*worker_id).clone(),
+                    feature: "feeder-sharding".to_string(),
+                    capability: "feeder_shards".to_string(),
+                });
+            }
+        }
+
         planner.set_workload(workload);
         let slices = planner.compute_slices();
         let schedule = planner.compute_start_schedule(now_ms);
@@ -884,7 +963,12 @@ impl CoordinatorState {
     ///
     /// Fails closed before mutating `run_dispatched` or `llm_cost_cap_nano_usd` or sending any
     /// command when the coordinator or any worker lacks required capabilities.
-    pub async fn try_broadcast_start_run(&self, cmd: StartRunCommand) -> Result<u32, ClusterError> {
+    pub async fn try_broadcast_start_run(
+        &self,
+        mut cmd: StartRunCommand,
+    ) -> Result<u32, ClusterError> {
+        let sources = self.prepare_feeder_sharding(&mut cmd).await?;
+        let require_sharding = !sources.is_empty() || !cmd.feeder_secrets.is_empty();
         let (targets, slices, _) = self
             .prepare_start_run_slices_checked(
                 &cmd,
@@ -896,11 +980,88 @@ impl CoordinatorState {
                     connections: cmd.connections,
                 },
                 unix_ms_now(),
+                require_sharding,
             )
             .await?;
+        let shards = crate::feeder_shard::plan_feeder_shards(
+            &sources,
+            &slices,
+            crate::feeder_shard::feeder_base_seed(&cmd.run_id),
+        )?;
         Ok(self
-            .send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms)
+            .send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms, &shards)
             .await)
+    }
+
+    /// M9 #151: strip feeder `object_store` credentials out of `cmd.spec_yaml` into
+    /// `cmd.feeder_secrets`, and load the row index of every shardable indexed feeder (using
+    /// the credentials before they are stripped, through `operator_policy ∩ spec.safety`).
+    ///
+    /// Called by the `try_broadcast_start_run*` entry points; public for inspection/tests.
+    ///
+    /// # Errors
+    /// [`ClusterError::DataSync`] when `spec_yaml` is not a valid serialized worker spec, or a
+    /// `unique` / `per_vu` feeder cannot be indexed for sharding (fail closed: opening it in full
+    /// on every worker would duplicate rows; the message names the feeder, never a credential).
+    pub async fn prepare_feeder_sharding(
+        &self,
+        cmd: &mut StartRunCommand,
+    ) -> Result<Vec<crate::feeder_shard::FeederShardSource>, ClusterError> {
+        if cmd.spec_yaml.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut spec: Spec = serde_json::from_str(&cmd.spec_yaml).map_err(|e| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
+                "invalid serialized worker spec: {e}"
+            )))
+        })?;
+        if spec.feeders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let effective = self.operator_policy.intersect(&spec.safety);
+        let ssrf = ssrf_policy_from_effective_policy(&effective);
+        let redactor = loadbench_core::safety::Redactor::new();
+        // M5: preload `object_store.credentials_file` bytes and taint all feeder credentials
+        // (all modes) BEFORE `load_feeder_shard_sources` / `load_index`, then strip into
+        // `cmd.feeder_secrets` afterward so coordinator uses real paths while workers never do.
+        let preloaded_files = crate::feeder_shard::preload_feeder_credentials_files(
+            &spec,
+            &self.feeder_auth.secret_files,
+        )
+        .map_err(ClusterError::DataSync)?;
+        let coord_auth = loadbench_core::feeders::ObjectStoreAuthOptions {
+            secret_files: preloaded_files,
+            ..self.feeder_auth.clone()
+        };
+        crate::feeder_shard::taint_all_feeder_credentials(
+            &spec,
+            &coord_auth.secret_files,
+            &redactor,
+        );
+        let sources =
+            crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor, &coord_auth)
+                .await
+                .map_err(ClusterError::DataSync)?;
+        let mut secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
+        let stripped_files = crate::feeder_shard::strip_feeder_credentials_files(
+            &mut spec,
+            &coord_auth.secret_files,
+        )
+        .map_err(|e| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(
+                redactor.scrub_str(&e.to_string()),
+            ))
+        })?;
+        secrets.extend(stripped_files);
+        if !secrets.is_empty() {
+            cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {
+                ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
+                    "failed to serialize worker spec: {e}"
+                )))
+            })?;
+            cmd.feeder_secrets.extend(secrets);
+        }
+        Ok(sources)
     }
 
     /// Validate coordinator and every target worker's capabilities against `cmd`, then shard and
@@ -910,8 +1071,10 @@ impl CoordinatorState {
     /// command when the coordinator or any worker lacks required capabilities.
     pub async fn try_broadcast_start_run_scheduled(
         &self,
-        cmd: StartRunCommand,
+        mut cmd: StartRunCommand,
     ) -> Result<(u32, StartSchedule), ClusterError> {
+        let sources = self.prepare_feeder_sharding(&mut cmd).await?;
+        let require_sharding = !sources.is_empty() || !cmd.feeder_secrets.is_empty();
         let now_ms = unix_ms_now();
         let (targets, slices, schedule) = self
             .prepare_start_run_slices_checked(
@@ -924,10 +1087,16 @@ impl CoordinatorState {
                     connections: cmd.connections,
                 },
                 now_ms,
+                require_sharding,
             )
             .await?;
+        let shards = crate::feeder_shard::plan_feeder_shards(
+            &sources,
+            &slices,
+            crate::feeder_shard::feeder_base_seed(&cmd.run_id),
+        )?;
         let delivered = self
-            .send_sharded_start_targets(&cmd, &targets, &slices, schedule.start_at_unix_ms)
+            .send_sharded_start_targets(&cmd, &targets, &slices, schedule.start_at_unix_ms, &shards)
             .await;
         Ok((delivered, schedule))
     }
@@ -973,6 +1142,7 @@ impl CoordinatorState {
         targets: &[(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)],
         slices: &[WorkerSlice],
         start_at_unix_ms: u64,
+        feeder_shards: &HashMap<String, Vec<crate::pb::FeederShardMsg>>,
     ) -> u32 {
         let vu_offsets = assign_global_vu_offsets(slices);
         // #181: shard the global nano-USD LLM budget deterministically as `floor(cap / W)` so the
@@ -1004,6 +1174,11 @@ impl CoordinatorState {
                     max_estimated_cost_nano_usd: worker_cost_cap,
                     llm_operator_managed: template.llm_operator_managed,
                     llm_operator_pricing: template.llm_operator_pricing.clone(),
+                    feeder_shards: feeder_shards
+                        .get(&slice.worker_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    feeder_secrets: template.feeder_secrets.clone(),
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -1322,9 +1497,44 @@ impl CoordinatorService {
         peer_auth_from_request(request, self.mtls_required)
     }
 
-    /// Control RPC gate (`ObserveCluster`, `ScaleRate`, `Pause`, `Resume`, `Stop`).
-    fn authorize_operator<T>(&self, request: &Request<T>) -> Result<(), Status> {
-        require_operator(&self.peer_auth(request)?)
+    /// Control RPC gate (`ObserveCluster` needs `viewer+`; `ScaleRate`, `Pause`, `Resume`,
+    /// `Stop` need `operator+`). Returns the caller's role.
+    ///
+    /// * Without OIDC: unchanged M8 behaviour (operator mTLS or plaintext peers, as `admin`).
+    /// * With OIDC: an operator certificate is `admin`; a worker certificate is always denied;
+    ///   otherwise an `authorization: Bearer <jwt>` is required (`UNAUTHENTICATED` when
+    ///   missing/invalid/expired, `PERMISSION_DENIED` for an insufficient role).
+    async fn authorize_control<T>(
+        &self,
+        request: &Request<T>,
+        required: Role,
+        rpc: &str,
+    ) -> Result<Role, Status> {
+        let Some(verifier) = self.state.oidc.as_ref() else {
+            require_operator(&self.peer_auth(request)?)?;
+            return Ok(Role::Admin);
+        };
+        let has_cert = request.peer_certs().is_some_and(|c| !c.is_empty());
+        if self.mtls_required
+            && has_cert
+            && let PeerAuth::Mtls(id) = self.peer_auth(request)?
+            && let Some(decision) = control_role_from_peer(&id)
+        {
+            let role = decision?;
+            require_role(role, required, rpc)?;
+            return Ok(role);
+        }
+        let Some(token) = bearer_token_from_metadata(request.metadata())? else {
+            return Err(Status::unauthenticated(
+                "control RPCs require an operator certificate (OU=loadbench-operator) or an OIDC bearer token",
+            ));
+        };
+        let identity = verifier
+            .verify(token)
+            .await
+            .map_err(|e| oidc_error_status(&e))?;
+        require_role(identity.role, required, rpc)?;
+        Ok(identity.role)
     }
 
     /// Worker RPC gate. Pool credentials must also present the session token minted at
@@ -1394,6 +1604,7 @@ impl ClusterService for CoordinatorService {
 
         let hb_ms = u64::try_from(self.state.heartbeat_interval.as_millis()).unwrap_or(5_000);
         let lease_ms = hb_ms.saturating_mul(3);
+        let feeder_sharding = req.features.as_ref().is_some_and(|f| f.feeder_sharding);
         let features = req
             .features
             .map(|f| CompiledFeatures {
@@ -1403,6 +1614,8 @@ impl ClusterService for CoordinatorService {
                 scripting: f.scripting,
                 llm: f.llm,
                 m5_spec: f.m5_spec,
+                wasm_hooks: f.wasm_hooks,
+                object_store: f.object_store,
             })
             .unwrap_or_default();
 
@@ -1473,6 +1686,7 @@ impl ClusterService for CoordinatorService {
                 }
                 w.last_heartbeat_unix_ms = unix_ms_now();
                 w.features = features;
+                w.feeder_sharding = feeder_sharding;
             })
             .or_insert(RegisteredWorker {
                 control_tx: None,
@@ -1480,6 +1694,7 @@ impl ClusterService for CoordinatorService {
                 active_vus: 0,
                 sent_requests: 0,
                 features,
+                feeder_sharding,
             });
         drop(workers);
         drop(bound);
@@ -1698,7 +1913,8 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ScaleRateRequest>,
     ) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "ScaleRate")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
@@ -1723,7 +1939,8 @@ impl ClusterService for CoordinatorService {
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "Stop")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
@@ -1744,7 +1961,8 @@ impl ClusterService for CoordinatorService {
     }
 
     async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "Pause")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1769,7 +1987,8 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ResumeRequest>,
     ) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "Resume")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1796,7 +2015,8 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ObserveClusterRequest>,
     ) -> Result<Response<Self::ObserveClusterStream>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Viewer, "ObserveCluster")
+            .await?;
         let req = request.into_inner();
         if !req.run_id.is_empty() && req.run_id != self.state.run_id {
             return Err(Status::not_found(format!("unknown run '{}'", req.run_id)));
@@ -1881,6 +2101,38 @@ impl ClusterService for CoordinatorService {
         };
 
         let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            for chunk in chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    type StreamWasmBundleStream = ReceiverStream<Result<WasmBundleChunk, Status>>;
+
+    async fn stream_wasm_bundle(
+        &self,
+        request: Request<WasmBundleRequest>,
+    ) -> Result<Response<Self::StreamWasmBundleStream>, Status> {
+        // Same worker mTLS (`OU=loadbench-worker`) + session-token authz as the other bundles.
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        let chunks = self
+            .state
+            .wasm_bundle
+            .read()
+            .await
+            .to_chunks(&run_id, &req.sha256)
+            .ok_or_else(|| Status::not_found("unknown wasm module hash"))?;
+        let (tx, rx) = mpsc::channel(8);
         tokio::spawn(async move {
             for chunk in chunks {
                 if tx.send(Ok(chunk)).await.is_err() {
@@ -1985,11 +2237,19 @@ pub async fn spawn_coordinator_server(
     let incoming = TcpListenerStream::new(listener);
 
     let mtls_required = tls.is_some();
+    // With OIDC, control-plane clients may authenticate by bearer token alone, so the TLS
+    // layer makes client certificates optional; worker RPCs still demand a verified
+    // `OU=loadbench-worker` certificate in `peer_auth_from_request` (M9 #148).
+    let client_cert_optional = state.oidc_verifier().is_some();
     let mut builder = Server::builder();
     if let Some(tls_cfg) = tls {
-        let identity = Identity::from_pem(tls_cfg.server_cert_pem, tls_cfg.server_key_pem);
-        let ca = Certificate::from_pem(tls_cfg.ca_cert_pem);
-        let server_tls = ServerTlsConfig::new().identity(identity).client_ca_root(ca);
+        // Copies are handed to tonic; `tls_cfg` zeroizes its own buffers on drop.
+        let identity = Identity::from_pem(&tls_cfg.server_cert_pem, &tls_cfg.server_key_pem);
+        let ca = Certificate::from_pem(&tls_cfg.ca_cert_pem);
+        let server_tls = ServerTlsConfig::new()
+            .identity(identity)
+            .client_ca_root(ca)
+            .client_auth_optional(client_cert_optional);
         builder = builder.tls_config(server_tls)?;
     }
 
@@ -2011,6 +2271,13 @@ pub async fn spawn_coordinator_server(
     Ok((local_addr, handle))
 }
 
+/// Serialized worker-side mTLS client certificate reload state (`H1`).
+#[derive(Debug, Default)]
+pub struct ClientCertReloadState {
+    pub reloader: Option<Arc<loadbench_core::transport::RotatingClientCert>>,
+    pub last_applied_version: u64,
+}
+
 /// Live worker runtime state observable by callers and tests.
 pub struct WorkerRuntimeState {
     pub worker_id: String,
@@ -2029,6 +2296,8 @@ pub struct WorkerRuntimeState {
     pub stop_reason: std::sync::Mutex<Option<String>>,
     pub run_error: std::sync::Mutex<Option<String>>,
     pub active_runner: std::sync::Mutex<Option<Arc<ScenarioRunner>>>,
+    /// Active rotating mTLS client certificate resolver and applied `SecretSet.version` (`H1`).
+    pub active_client_cert: std::sync::Mutex<ClientCertReloadState>,
     pub secret_store: WorkerSecretStore,
     /// Pooled-credential session token returned by `RegisterWorker` (M8 #135).
     pub session_token: std::sync::Mutex<Option<String>>,
@@ -2042,6 +2311,9 @@ pub struct WorkerRuntimeState {
     /// Baseline `effective_policy.max_rps` of the installed runner (restored when scaling from
     /// `0` to `> 0`). Lock ordering: always acquire [`Self::active_runner`] BEFORE this mutex.
     pub(crate) baseline_max_rps: std::sync::Mutex<Option<u64>>,
+    /// Verified WASM hook modules for the current run (fetched via `StreamWasmBundle`);
+    /// cleared by [`Self::reset`].
+    pub wasm_bundle: std::sync::Mutex<WasmBundle>,
     /// Generation id of the current run task. Bumped when a run task is spawned and by
     /// [`Self::reset`], so a stale (orphaned) run task can never touch a newer run's state.
     /// Read and written under [`Self::active_runner`].
@@ -2109,12 +2381,14 @@ impl WorkerRuntimeState {
             stop_reason: std::sync::Mutex::new(None),
             run_error: std::sync::Mutex::new(None),
             active_runner: std::sync::Mutex::new(None),
+            active_client_cert: std::sync::Mutex::new(ClientCertReloadState::default()),
             secret_store: WorkerSecretStore::default(),
             session_token: std::sync::Mutex::new(None),
             pause_requested: AtomicBool::new(false),
             rate_override_requested: AtomicBool::new(false),
             baseline_max_rps: std::sync::Mutex::new(None),
             run_generation: AtomicU64::new(0),
+            wasm_bundle: std::sync::Mutex::new(WasmBundle::default()),
         }
     }
 
@@ -2243,6 +2517,83 @@ impl WorkerRuntimeState {
         }
         if let Ok(mut guard) = self.stop_reason.lock() {
             *guard = Some(reason.into());
+        }
+    }
+
+    /// Install the active `RotatingClientCert` for `generation` with the `initial_version`
+    /// already loaded into `RunnerOptions`, then immediately reconcile against any newer
+    /// `SecretSet` that arrived while `ScenarioRunner` was initializing (`H1`).
+    pub fn install_client_cert_reloader(
+        &self,
+        generation: u64,
+        reloader: Arc<loadbench_core::transport::RotatingClientCert>,
+        initial_version: u64,
+    ) {
+        let mut state = self
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_current_run(generation) {
+            return;
+        }
+        state.reloader = Some(reloader);
+        state.last_applied_version = initial_version;
+        let latest = self.secret_store.current_secret_set();
+        Self::apply_client_cert_locked(&mut state, &latest, self.secret_store.redactor());
+    }
+
+    /// Apply mTLS PEMs from `secret_set` to the active `RotatingClientCert` if and only if
+    /// `secret_set.version > last_applied_version`, serialized under [`Self::active_client_cert`] (`H1`).
+    pub fn sync_client_cert_from_secret_set(&self, secret_set: &SecretSet) {
+        let mut state = self
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::apply_client_cert_locked(&mut state, secret_set, self.secret_store.redactor());
+    }
+
+    fn apply_client_cert_locked(
+        state: &mut ClientCertReloadState,
+        secret_set: &SecretSet,
+        redactor: &loadbench_core::safety::Redactor,
+    ) {
+        let Some(reloader) = state.reloader.as_ref() else {
+            return;
+        };
+        if secret_set.version <= state.last_applied_version {
+            return;
+        }
+        let cert_pem = secret_set
+            .entries
+            .iter()
+            .find(|e| e.name == SECRET_KEY_MTLS_CLIENT_CERT_PEM)
+            .map(|e| e.value.as_str());
+        let key_pem = secret_set
+            .entries
+            .iter()
+            .find(|e| e.name == SECRET_KEY_MTLS_CLIENT_KEY_PEM)
+            .map(|e| e.value.as_str());
+        let (Some(cert_pem), Some(key_pem)) = (cert_pem, key_pem) else {
+            return;
+        };
+        redactor.add_global_secret(key_pem);
+        let unchanged = reloader.current_pem().is_some_and(|(cur_cert, cur_key)| {
+            cur_cert == cert_pem.as_bytes() && cur_key.as_slice() == key_pem.as_bytes()
+        });
+        if unchanged {
+            state.last_applied_version = secret_set.version;
+            return;
+        }
+        match reloader.reload_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()) {
+            Ok(()) => {
+                state.last_applied_version = secret_set.version;
+            }
+            Err(err) => {
+                let scrubbed = redactor.scrub_str(&err.to_string());
+                eprintln!(
+                    "warning: worker failed to reload rotated mTLS client certificate: {scrubbed}"
+                );
+            }
         }
     }
 }
@@ -2553,6 +2904,9 @@ pub async fn run_worker_session_with_options(
             scripting: compiled.scripting,
             llm: compiled.llm,
             m5_spec: compiled.m5_spec,
+            wasm_hooks: compiled.wasm_hooks,
+            feeder_sharding: true,
+            object_store: compiled.object_store,
         }),
     });
     if !token.is_empty()
@@ -2784,9 +3138,18 @@ pub async fn run_worker_session_with_options(
                                 break;
                             }
                             Some(control_command::Payload::SecretSet(update)) => {
-                                runtime_state
+                                let has_mtls_update = update.entries.iter().any(|e| {
+                                    e.name == SECRET_KEY_MTLS_CLIENT_CERT_PEM
+                                        || e.name == SECRET_KEY_MTLS_CLIENT_KEY_PEM
+                                });
+                                if runtime_state
                                     .secret_store
-                                    .apply_secret_set(SecretSet::from_proto(&update));
+                                    .apply_secret_set(SecretSet::from_proto(&update))
+                                    && has_mtls_update
+                                {
+                                    let current = runtime_state.secret_store.current_secret_set();
+                                    runtime_state.sync_client_cert_from_secret_set(&current);
+                                }
                             }
                             Some(control_command::Payload::PauseRun(_)) => {
                                 runtime_state.set_paused(true);
@@ -3029,11 +3392,93 @@ async fn execute_worker_spec_run(
     for (_, target) in scenario_targets(&worker_spec) {
         policy_ceiling.check_target_url(&target)?;
     }
-    // Defense in depth: workers never run lifecycle steps or export telemetry directly.
+    // Defense in depth: workers never run lifecycle steps, coordinator-only auth token
+    // strategies, or export telemetry directly. Worker-side `aws_sigv4` /
+    // `mtls_client_rotation` survive symmetrically with `prepare_worker_spec`.
     worker_spec.setup.clear();
     worker_spec.teardown.clear();
-    worker_spec.auth = None;
+    worker_spec.auth = worker_spec
+        .auth
+        .as_ref()
+        .and_then(loadbench_core::config::AuthConfig::worker_side);
     worker_spec.telemetry = None;
+
+    // M9 #151: feeder object-store credentials arrive outside `spec_yaml`; taint + re-inject.
+    let feeder_secret_files = crate::feeder_shard::inject_feeder_object_store_secrets(
+        &mut worker_spec,
+        &start.feeder_secrets,
+        runtime_state.secret_store.redactor(),
+    )
+    .map_err(ClusterError::DataSync)?;
+    let feeder_shards = crate::feeder_shard::shards_from_msgs(&start.feeder_shards)
+        .map_err(ClusterError::DataSync)?;
+
+    // H1 / H4 / M8: rehydrate worker-side `aws_sigv4` static credentials, preloaded
+    // `web_identity_token_file` bytes, and `mtls_client_rotation` PEMs from `SecretSet`.
+    let worker_secrets = runtime_state.secret_store.current_secret_set();
+    let find_worker_secret = |name: &str| -> Option<String> {
+        worker_secrets
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.value.clone())
+    };
+    let mut preloaded_secret_files = feeder_secret_files.clone();
+    let mut deny_aws_env = false;
+    if let Some(aws) = worker_spec.auth.as_mut().and_then(|a| a.aws_sigv4.as_mut()) {
+        let redactor = runtime_state.secret_store.redactor();
+        if let Some(k) = find_worker_secret(SECRET_KEY_AWS_ACCESS_KEY_ID) {
+            redactor.add_global_secret(&k);
+            aws.access_key_id = Some(k);
+        }
+        if let Some(s) = find_worker_secret(SECRET_KEY_AWS_SECRET_ACCESS_KEY) {
+            redactor.add_global_secret(&s);
+            aws.secret_access_key = Some(s);
+        }
+        if let Some(t) = find_worker_secret(SECRET_KEY_AWS_SESSION_TOKEN) {
+            redactor.add_global_secret(&t);
+            aws.session_token = Some(t);
+        }
+        if let Some(tok) = find_worker_secret(SECRET_KEY_AWS_WEB_IDENTITY_TOKEN) {
+            redactor.add_global_secret(&tok);
+            preloaded_secret_files.insert(
+                loadbench_core::config::WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH.to_string(),
+                tok.into_bytes(),
+            );
+        }
+        deny_aws_env = matches!(
+            aws.credential_source(),
+            loadbench_core::config::AwsCredentialSource::Static
+                | loadbench_core::config::AwsCredentialSource::WebIdentity
+        );
+    }
+    let initial_mtls_version = worker_secrets.version;
+    let initial_mtls_pem = if worker_spec
+        .auth
+        .as_ref()
+        .is_some_and(|a| a.mtls_client_rotation.is_some())
+    {
+        let cert_pem = find_worker_secret(SECRET_KEY_MTLS_CLIENT_CERT_PEM).ok_or_else(|| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(
+                "worker missing mTLS client certificate PEM in SecretSet".to_string(),
+            ))
+        })?;
+        let key_pem = find_worker_secret(SECRET_KEY_MTLS_CLIENT_KEY_PEM).ok_or_else(|| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(
+                "worker missing mTLS client private key PEM in SecretSet".to_string(),
+            ))
+        })?;
+        runtime_state
+            .secret_store
+            .redactor()
+            .add_global_secret(&key_pem);
+        Some((
+            cert_pem.into_bytes(),
+            zeroize::Zeroizing::new(key_pem.into_bytes()),
+        ))
+    } else {
+        None
+    };
 
     apply_slice_to_worker_spec(
         &mut worker_spec,
@@ -3081,6 +3526,27 @@ async fn execute_worker_spec_run(
     #[cfg(not(feature = "protocols"))]
     let _ = &mut client;
 
+    // M9 #155: WASM hook modules arrive by content hash only; workers never open module paths.
+    let mut wasm_bundle = WasmBundle::default();
+    for hash in worker_spec_wasm_hashes(&worker_spec).map_err(ClusterError::DataSync)? {
+        let bytes = fetch_wasm_module_with_session(
+            &mut client,
+            &worker_id,
+            &start.run_id,
+            &hash,
+            runtime_state.session_token().as_deref(),
+        )
+        .await?;
+        wasm_bundle
+            .insert_verified(&hash, &bytes)
+            .map_err(ClusterError::DataSync)?;
+    }
+    let preloaded_wasm = wasm_bundle.to_preloaded_modules();
+    *runtime_state
+        .wasm_bundle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = wasm_bundle;
+
     let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
     // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors, and
     // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
@@ -3108,7 +3574,21 @@ async fn execute_worker_spec_run(
         .with_allow_telemetry_export(false)
         .with_allow_metrics_server(false)
         .with_allow_scripting(true)
+        .with_preloaded_wasm_modules(preloaded_wasm)
+        .with_feeder_shards(feeder_shards)
+        .with_preloaded_secret_files(preloaded_secret_files)
+        .with_disable_cert_watcher(true)
+        // S3-6: feeder credential files come only from the coordinator, never this host's fs.
+        .with_feeder_secret_files(
+            loadbench_core::engine::secret_files::SecretFileSource::preloaded(feeder_secret_files),
+        )
         .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
+    if deny_aws_env {
+        runner_options = runner_options.with_aws_env(Arc::new(|_| None));
+    }
+    if let Some((cert_pem, key_pem)) = initial_mtls_pem {
+        runner_options = runner_options.with_preloaded_client_cert_pem(cert_pem, key_pem);
+    }
     if let Some(max_ops) = policy_ceiling.policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
     }
@@ -3143,6 +3623,10 @@ async fn execute_worker_spec_run(
     if !runtime_state.install_runner(run_generation, Some(Arc::clone(&runner))) {
         // Superseded (session reset) before the runner was installed.
         return Ok(());
+    }
+
+    if let Some(reloader) = runner.client_cert_reloader() {
+        runtime_state.install_client_cert_reloader(run_generation, reloader, initial_mtls_version);
     }
 
     if *abort_rx.borrow() {
@@ -3241,6 +3725,12 @@ async fn execute_worker_spec_run(
     drop(metrics_tx);
     let _ = stream_handle.await;
 
+    if runtime_state.is_current_run(run_generation) {
+        *runtime_state
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ClientCertReloadState::default();
+    }
     runtime_state.complete_run(run_generation);
 
     run_res.map(|_| ()).map_err(ClusterError::Runner)
@@ -3410,6 +3900,61 @@ pub async fn fetch_verified_proto_bundle_with_session(
         received: assembler.received_bytes(),
         expected: expected.total_bytes,
     }))
+}
+
+/// Download one `StreamWasmBundle` module by sha256 and verify its size (<= 4 MiB), chunk
+/// sequence, and content hash. Mismatched hashes are refused.
+///
+/// # Errors
+/// [`ClusterError`] on transport failure, oversize, malformed chunking, or hash mismatch.
+pub async fn fetch_wasm_module_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    sha256: &str,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
+    let invalid = |msg: String| ClusterError::DataSync(DataSyncError::InvalidConfig(msg));
+    let mut stream = client
+        .stream_wasm_bundle(with_session_token(
+            Request::new(WasmBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                sha256: sha256.to_string(),
+            }),
+            session_token,
+        ))
+        .await?
+        .into_inner();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut next_index = 0u64;
+    while let Some(chunk) = stream.message().await? {
+        if chunk.sha256 != sha256 || chunk.chunk_index != next_index {
+            return Err(invalid(
+                "wasm bundle chunk out of sequence or for another module".to_string(),
+            ));
+        }
+        let total = usize::try_from(chunk.total_bytes).unwrap_or(usize::MAX);
+        if total > MAX_WASM_BUNDLE_MODULE_BYTES
+            || buf.len().saturating_add(chunk.data.len()) > MAX_WASM_BUNDLE_MODULE_BYTES
+        {
+            return Err(invalid(format!(
+                "wasm bundle module exceeds the {MAX_WASM_BUNDLE_MODULE_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk.data);
+        next_index += 1;
+        if chunk.is_last {
+            if buf.len() != total || next_index != chunk.total_chunks {
+                return Err(invalid("incomplete wasm bundle module".to_string()));
+            }
+            WasmBundle::default()
+                .insert_verified(sha256, &buf)
+                .map_err(ClusterError::DataSync)?;
+            return Ok(buf);
+        }
+    }
+    Err(invalid("wasm bundle stream ended early".to_string()))
 }
 
 /// Coordinator-side telemetry exporter configuration (`#[cfg(feature = "telemetry")]`).
@@ -3943,6 +4488,8 @@ scenarios:
                     max_estimated_cost_nano_usd: cap,
                     llm_operator_managed: managed,
                     llm_operator_pricing: pricing,
+                    feeder_shards: Vec::new(),
+                    feeder_secrets: Vec::new(),
                 },
                 1,
                 1,

@@ -1298,6 +1298,7 @@ thresholds:
                 http3: false,
                 telemetry: false,
                 scripting: false,
+                object_store: false,
                 ..Default::default()
             }),
         })

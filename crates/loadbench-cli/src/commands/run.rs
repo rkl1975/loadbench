@@ -208,6 +208,8 @@ pub(crate) fn exit_code_for_runner_error(err: &RunnerError) -> ExitCode {
         RunnerError::Config(_) => ExitCode::from(3),
         #[cfg(feature = "scripting")]
         RunnerError::Scripting(_) => ExitCode::from(3),
+        #[cfg(feature = "wasm-hooks")]
+        RunnerError::WasmHook(_) => ExitCode::from(3),
         _ => ExitCode::from(4),
     }
 }
@@ -2537,5 +2539,14 @@ pub(crate) mod tests {
         let eff = OperatorPolicy::from_cli(&cli).intersect(&spec_safety);
         assert_eq!(eff.max_estimated_cost_usd, Some(3_000_000_000));
         assert!(!eff.operator_managed, "CLI-only runs are standalone");
+    }
+
+    #[cfg(feature = "wasm-hooks")]
+    #[test]
+    fn exit_code_for_runner_error_maps_wasm_hook_to_3() {
+        let err = RunnerError::WasmHook(loadbench_core::scripting::WasmHookError::Trap(
+            "trap".to_string(),
+        ));
+        assert_eq!(exit_code_for_runner_error(&err), ExitCode::from(3));
     }
 }

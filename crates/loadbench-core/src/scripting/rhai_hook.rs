@@ -2,18 +2,15 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rhai::{AST, ASTNode, CallFnOptions, Dynamic, Engine, EvalAltResult, Expr, Map, Scope};
-use ring::{digest, hmac};
 use thiserror::Error;
 
-/// Default maximum number of Rhai operations per hook invocation.
-pub const DEFAULT_MAX_OPERATIONS: u64 = 10_000;
+pub use super::common::{
+    BranchAction, DEFAULT_MAX_OPERATIONS, HookRequest, HookResponse, base64_encode,
+    hmac_sha256_base64, hmac_sha256_hex, sha256_hex, unix_timestamp_ms,
+};
 
 /// Errors returned by sandboxed Rhai hook compilation or execution.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -64,39 +61,6 @@ impl RhaiHookConfig {
             ..Self::default()
         }
     }
-}
-
-/// Dynamic branching directive produced by a `before_request` or `after_response` hook.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum BranchAction {
-    /// Proceed normally with the current step.
-    #[default]
-    Continue,
-    /// Skip the current step (in `before_request`) or remaining steps as configured.
-    SkipStep,
-    /// Jump to a named step within the current scenario.
-    JumpToStep(String),
-    /// Abort the current VU iteration with a reason.
-    AbortIteration(String),
-}
-
-/// Mutable HTTP request context passed into `before_request` hooks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HookRequest {
-    pub method: String,
-    pub path: String,
-    pub headers: BTreeMap<String, String>,
-    pub body: String,
-    pub vars: BTreeMap<String, String>,
-}
-
-/// HTTP response context passed into `after_response` hooks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HookResponse {
-    pub status: u16,
-    pub headers: BTreeMap<String, String>,
-    pub body: String,
-    pub vars: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,48 +246,6 @@ fn headers_to_rhai_map(map: &BTreeMap<String, String>) -> Map {
     let mut out = Map::new();
     for (k, v) in map {
         out.insert(k.to_ascii_lowercase().into(), Dynamic::from(v.clone()));
-    }
-    out
-}
-
-/// Return the current Unix epoch timestamp in milliseconds.
-pub fn unix_timestamp_ms() -> i64 {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    i64::try_from(ms).unwrap_or(i64::MAX)
-}
-
-/// Compute lowercase hexadecimal HMAC-SHA256(`secret`, `message`).
-pub fn hmac_sha256_hex(secret: &str, message: &str) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-    let tag = hmac::sign(&key, message.as_bytes());
-    bytes_to_lower_hex(tag.as_ref())
-}
-
-/// Compute standard Base64 HMAC-SHA256(`secret`, `message`).
-pub fn hmac_sha256_base64(secret: &str, message: &str) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-    let tag = hmac::sign(&key, message.as_bytes());
-    BASE64_STANDARD.encode(tag.as_ref())
-}
-
-/// Compute lowercase hexadecimal SHA-256(`input`).
-pub fn sha256_hex(input: &str) -> String {
-    let sum = digest::digest(&digest::SHA256, input.as_bytes());
-    bytes_to_lower_hex(sum.as_ref())
-}
-
-/// Encode `input` as standard Base64.
-pub fn base64_encode(input: &str) -> String {
-    BASE64_STANDARD.encode(input.as_bytes())
-}
-
-fn bytes_to_lower_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }

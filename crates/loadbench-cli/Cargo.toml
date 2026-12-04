@@ -15,41 +15,53 @@ path = "src/main.rs"
 default = []
 mcp = ["dep:loadbench-mcp"]
 cluster = ["dep:loadbench-cluster"]
-object-store = ["loadbench-core/object-store"]
+object-store = ["loadbench-core/object-store", "loadbench-mcp?/object-store", "loadbench-cluster?/object-store"]
 tui = ["loadbench-report/tui", "dep:ratatui", "dep:crossterm"]
 dashboard = [
     "loadbench-report/dashboard",
     "dep:axum",
+    "dep:hyper-util",
     "dep:rust-embed",
+    "dep:rustls",
+    "dep:rustls-pki-types",
     "dep:serde",
     "dep:subtle",
+    "dep:tokio-rustls",
     "dep:tokio-stream",
     "dep:tower",
     "dep:uuid",
+    "dep:zeroize",
 ]
 protocols = ["loadbench-core/protocols", "loadbench-mcp?/protocols", "loadbench-cluster?/protocols"]
 http3 = ["loadbench-core/http3", "loadbench-mcp?/http3", "loadbench-cluster?/http3"]
 telemetry = ["loadbench-core/telemetry", "loadbench-mcp?/telemetry", "loadbench-cluster?/telemetry"]
 scripting = ["loadbench-core/scripting", "loadbench-mcp?/scripting", "loadbench-cluster?/scripting"]
 llm = ["protocols", "loadbench-core/llm", "loadbench-mcp?/llm", "loadbench-cluster?/llm"]
+wasm-hooks = ["loadbench-core/wasm-hooks", "loadbench-mcp?/wasm-hooks", "loadbench-cluster?/wasm-hooks"]
 
 [dependencies]
 axum = { version = "0.8", optional = true }
 clap.workspace = true
 crossterm = { workspace = true, optional = true }
+# `loadbench ui` HTTPS listener (M9 #148): rustls ring provider + tokio-rustls + hyper-util.
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"], optional = true }
 loadbench-cluster = { path = "../loadbench-cluster", optional = true }
 loadbench-core = { path = "../loadbench-core" }
 loadbench-mcp = { path = "../loadbench-mcp", optional = true }
 loadbench-report = { path = "../loadbench-report" }
 ratatui = { workspace = true, optional = true }
 rust-embed = { version = "8", optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
 subtle = { version = "2.6", optional = true }
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio-stream = { version = "0.1", features = ["sync"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 uuid = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true

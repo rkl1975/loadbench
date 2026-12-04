@@ -121,6 +121,8 @@ fn start_cmd(run_id: &str) -> StartRunCommand {
         max_estimated_cost_nano_usd: None,
         llm_operator_managed: false,
         llm_operator_pricing: Vec::new(),
+        feeder_shards: Vec::new(),
+        feeder_secrets: Vec::new(),
     }
 }
 

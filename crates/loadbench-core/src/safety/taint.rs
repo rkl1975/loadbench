@@ -47,10 +47,14 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "password",
     "sig",
     "signature",
+    "webidentitytoken",
     // AWS SigV4 presigned-URL parameters.
     "x-amz-signature",
     "x-amz-credential",
     "x-amz-security-token",
+    // GCS V4 signed-URL parameters.
+    "x-goog-signature",
+    "x-goog-credential",
 ];
 
 const SENSITIVE_FIELD_SUBSTRINGS: &[&str] =
@@ -80,11 +84,43 @@ pub fn is_sensitive_field_name(name: &str) -> bool {
         .any(|pat| lower.contains(pat))
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 struct TaintSet {
     /// Variants sorted by descending byte length (then lexicographically) so longest matches win.
     variants: Vec<String>,
     seen: BTreeSet<String>,
+}
+
+impl TaintSet {
+    /// Overwrite every stored secret variant in place before releasing it (ADR-0015).
+    fn wipe(&mut self) {
+        use zeroize::Zeroize as _;
+        for v in &mut self.variants {
+            v.zeroize();
+        }
+        self.variants.clear();
+        for mut v in std::mem::take(&mut self.seen) {
+            v.zeroize();
+        }
+    }
+}
+
+impl Drop for TaintSet {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl std::fmt::Debug for TaintSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaintSet")
+            .field(
+                "variants",
+                &format_args!("[REDACTED; {}]", self.variants.len()),
+            )
+            .field("seen", &format_args!("[REDACTED; {}]", self.seen.len()))
+            .finish()
+    }
 }
 
 impl TaintSet {
@@ -115,8 +151,7 @@ impl TaintSet {
     }
 
     fn clear(&mut self) {
-        self.variants.clear();
-        self.seen.clear();
+        self.wipe();
     }
 }
 
@@ -153,10 +188,32 @@ fn expand_variants(raw: &str) -> BTreeSet<String> {
 ///
 /// Cloning [`Redactor`] shares the underlying global taint set so coordinator `setup`/`auth`
 /// secret updates propagate to all sinks and workers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Redactor {
     public_env: Arc<HashSet<String>>,
     global: Arc<RwLock<TaintSet>>,
+}
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tainted = self.global.read().map_or(0, |g| g.seen.len());
+        f.debug_struct("Redactor")
+            .field("public_env", &self.public_env)
+            .field("global", &format_args!("[REDACTED; {tainted}]"))
+            .finish()
+    }
+}
+
+impl Drop for Redactor {
+    /// The last [`Redactor`] clone wipes the shared taint set eagerly; [`TaintSet`]'s own `Drop`
+    /// also zeroizes on release, so earlier clones never leave secrets behind.
+    fn drop(&mut self) {
+        if let Some(lock) = Arc::get_mut(&mut self.global)
+            && let Ok(set) = lock.get_mut()
+        {
+            set.wipe();
+        }
+    }
 }
 
 impl Default for Redactor {
@@ -726,6 +783,91 @@ fn scrub_json_with_variants(value: &Value, global: &[String], ephemeral: &[Strin
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn m9_150_hyphenated_s3_and_gcs_query_params_are_scrubbed() {
+        let r = Redactor::new();
+        let url = "https://bucket.s3.us-east-1.amazonaws.com/k.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                   &X-Amz-Credential=AKIDEXAMPLE%2F20240101%2Fus-east-1%2Fs3%2Faws4_request\
+                   &X-Amz-Security-Token=sts-session-not-real&X-Amz-Signature=deadbeefnotreal\
+                   &x-goog-signature=goog-sig-not-real&X-Goog-Credential=svc%40p.iam\
+                   &sig=az-sig-not-real&sv=2021-08-06";
+        let out = r.scrub_url(url);
+        for secret in [
+            "AKIDEXAMPLE%2F20240101",
+            "sts-session-not-real",
+            "deadbeefnotreal",
+            "goog-sig-not-real",
+            "svc%40p.iam",
+            "az-sig-not-real",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        // Non-sensitive parameters survive.
+        assert!(out.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), "{out}");
+        assert!(out.contains("sv=2021-08-06"), "{out}");
+        for name in [
+            "x-amz-signature",
+            "X-Amz-Credential",
+            "x-amz-security-token",
+            "x-goog-signature",
+            "X-Goog-Credential",
+            "sig",
+        ] {
+            assert!(is_sensitive_query_param(name), "{name}");
+        }
+        // Hyphenated header families stay sensitive.
+        for name in [
+            "x-amz-security-token",
+            "X-Amz-Date",
+            "x-ms-date",
+            "x-ms-version",
+        ] {
+            assert!(is_sensitive_header_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn m9_150_oauth_and_sts_secrets_are_tainted() {
+        let r = Redactor::new();
+        assert!(r.add_header_secret("Bearer ya29.gcs-token-not-real"));
+        assert!(r.add_global_secret("sts-secret-key-not-real"));
+        let out = r.scrub_str(
+            "token ya29.gcs-token-not-real and key sts-secret-key-not-real in an error message",
+        );
+        assert!(!out.contains("ya29.gcs-token-not-real"), "{out}");
+        assert!(!out.contains("sts-secret-key-not-real"), "{out}");
+    }
+
+    #[test]
+    fn redactor_and_taint_set_debug_never_print_secrets() {
+        let r = Redactor::new();
+        assert!(r.add_global_secret("oauth2-secret-not-real-value"));
+        let dbg = format!("{r:?} {r:#?}");
+        assert!(!dbg.contains("oauth2-secret-not-real-value"), "{dbg}");
+        assert!(dbg.contains("global: [REDACTED; "), "{dbg}");
+    }
+
+    #[test]
+    fn taint_set_wipe_clears_all_variants() {
+        let mut set = TaintSet::default();
+        set.variants.push("variant-not-real".to_string());
+        set.seen.insert("seen-not-real".to_string());
+        set.wipe();
+        assert!(set.variants.is_empty());
+        assert!(set.seen.is_empty());
+        // Dropping clones after a wipe is a no-op and must not panic.
+        let r = Redactor::new();
+        r.add_global_secret("clone-shared-secret-not-real");
+        let clone = r.clone();
+        drop(r);
+        assert_eq!(
+            clone.scrub_str("x clone-shared-secret-not-real y"),
+            format!("x {REDACTED} y"),
+            "earlier clone drops must not wipe the shared taint set"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -1281,5 +1423,56 @@ mod tests {
         assert_eq!(redactor.clear_global_secrets(), 0);
         // Re-adding after a clear works (seen-set was reset too).
         assert!(redactor.add_global_secret("another_secret_456"));
+    }
+
+    #[test]
+    fn h2_taint_set_clear_and_ephemeral_drop_wipe_variants() {
+        let mut set = TaintSet::default();
+        assert!(set.insert("ephemeral-secret-not-real"));
+        assert!(!set.variants().is_empty());
+        assert!(set.contains_raw("ephemeral-secret-not-real"));
+
+        // Verify TaintSet::clear() delegates to wipe() and leaves no variants/seen behind.
+        set.clear();
+        assert!(set.variants().is_empty());
+        assert_eq!(set.variants.len(), 0);
+        assert!(!set.contains_raw("ephemeral-secret-not-real"));
+        assert!(set.seen.is_empty());
+
+        // Verify EphemeralTaintGuard::drop() wipes ephemeral taints while leaving global taints.
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret("global-secret-not-real"));
+        {
+            let mut guard = redactor.ephemeral_guard();
+            assert!(guard.add_ephemeral_secret("iter-ephemeral-secret"));
+            assert_eq!(guard.scrub_str("iter-ephemeral-secret"), REDACTED);
+        }
+        assert_eq!(
+            redactor.scrub_str("iter-ephemeral-secret global-secret-not-real"),
+            format!("iter-ephemeral-secret {REDACTED}")
+        );
+
+        // Verify Redactor::clear_global_secrets() wipes all global variants cleanly.
+        assert!(redactor.clear_global_secrets() > 0);
+        assert_eq!(
+            redactor.scrub_str("global-secret-not-real"),
+            "global-secret-not-real"
+        );
+        assert!(!redactor.is_globally_tainted("global-secret-not-real"));
+    }
+
+    #[test]
+    fn h5_web_identity_token_query_param_is_scrubbed() {
+        assert!(is_sensitive_query_param("webidentitytoken"));
+        assert!(is_sensitive_query_param("WebIdentityToken"));
+        let r = Redactor::new();
+        let url = "https://sts.us-east-1.amazonaws.com/?Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fr&WebIdentityToken=eyJhbGciOiJSUzI1NiJ9.secret.sig&Version=2011-06-15";
+        let scrubbed = r.scrub_url(url);
+        assert!(!scrubbed.contains("eyJhbGciOiJSUzI1NiJ9"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("WebIdentityToken=[REDACTED]"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("Action=AssumeRoleWithWebIdentity"));
     }
 }

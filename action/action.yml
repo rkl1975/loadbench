@@ -46,7 +46,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: "Exit code returned by loadbench (0=pass, 1=threshold/regression, 2=safety violation, 3=config/input error, 4=runtime error)"
+    description: "Exit code returned by loadbench (frozen v1 contract: 0=pass, 1=threshold/check/regression, 2=circuit-breaker abort or cost cap, 3=config/schema/policy error, 4=internal/I/O/cluster error, 130=SIGINT/Ctrl-C)"
     value: ${{ steps.execute.outputs.exit_code }}
   json-output:
     description: "Path to the run JSON summary"

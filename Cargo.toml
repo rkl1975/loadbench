@@ -58,8 +58,14 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 url = "2.5"
 uuid = { version = "1.29", default-features = false, features = ["v4"] }
+# Pure-Rust interpreter (no JIT / PROT_EXEC, ADR-0008 / ADR-0015); optional behind `wasm-hooks`.
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }
+# Test-only WAT -> wasm compilation for hook fixtures (M9 #156).
+wat = { version = "1.264", default-features = false }
 webpki-roots = "1.0"
 x509-parser = { version = "0.18", default-features = false }
+# Pure-Rust secret zeroization (ADR-0015 / M9 #146, #177).
+zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.dev]
 debug = "line-tables-only"

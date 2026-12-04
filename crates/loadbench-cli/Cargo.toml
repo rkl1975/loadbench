@@ -15,7 +15,7 @@ path = "src/main.rs"
 default = []
 mcp = ["dep:loadbench-mcp"]
 cluster = ["dep:loadbench-cluster"]
-object-store = ["loadbench-core/object-store"]
+object-store = ["loadbench-core/object-store", "loadbench-mcp?/object-store", "loadbench-cluster?/object-store"]
 tui = ["loadbench-report/tui", "dep:ratatui", "dep:crossterm"]
 dashboard = [
     "loadbench-report/dashboard",
@@ -32,6 +32,7 @@ http3 = ["loadbench-core/http3", "loadbench-mcp?/http3", "loadbench-cluster?/htt
 telemetry = ["loadbench-core/telemetry", "loadbench-mcp?/telemetry", "loadbench-cluster?/telemetry"]
 scripting = ["loadbench-core/scripting", "loadbench-mcp?/scripting", "loadbench-cluster?/scripting"]
 llm = ["protocols", "loadbench-core/llm", "loadbench-mcp?/llm", "loadbench-cluster?/llm"]
+wasm-hooks = ["loadbench-core/wasm-hooks", "loadbench-mcp?/wasm-hooks", "loadbench-cluster?/wasm-hooks"]
 
 [dependencies]
 axum = { version = "0.8", optional = true }

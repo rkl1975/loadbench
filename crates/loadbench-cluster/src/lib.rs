@@ -17,6 +17,54 @@ pub use authz::{JwksFetchFn, OidcVerifier, transport_jwks_fetcher, validate_oidc
 #[allow(clippy::result_large_err, clippy::large_enum_variant)]
 pub mod pb {
     tonic::include_proto!("loadbench.cluster.v1");
+
+    impl std::fmt::Debug for SecretEntry {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let value: &dyn std::fmt::Debug = if self.is_secret {
+                &"[REDACTED]"
+            } else {
+                &self.value
+            };
+            f.debug_struct("SecretEntry")
+                .field("name", &self.name)
+                .field("value", value)
+                .field("is_secret", &self.is_secret)
+                .finish()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn secret_entries_are_redacted_in_debug_output() {
+            let cmd = StartRunCommand {
+                feeder_secrets: vec![
+                    SecretEntry {
+                        name: "feeders/users/object_store/credentials/secret_access_key".into(),
+                        value: "test-secret-not-real".into(),
+                        is_secret: true,
+                    },
+                    SecretEntry {
+                        name: "region".into(),
+                        value: "us-east-1".into(),
+                        is_secret: false,
+                    },
+                ],
+                ..StartRunCommand::default()
+            };
+            let dbg = format!("{cmd:?}");
+            assert!(!dbg.contains("test-secret-not-real"), "{dbg}");
+            assert!(dbg.contains("[REDACTED]"), "{dbg}");
+            assert!(dbg.contains("us-east-1"), "{dbg}");
+            let update = SecretSetUpdate {
+                entries: cmd.feeder_secrets.clone(),
+                ..SecretSetUpdate::default()
+            };
+            assert!(!format!("{update:?}").contains("test-secret-not-real"));
+        }
+    }
 }
 
 use std::sync::{Arc, Mutex};

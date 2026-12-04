@@ -119,6 +119,9 @@ pub enum RunnerError {
     #[cfg(feature = "wasm-hooks")]
     #[error(transparent)]
     WasmHook(#[from] WasmHookError),
+    /// `auth.aws_sigv4` / `auth.mtls_client_rotation` setup failed.
+    #[error(transparent)]
+    TransportAuth(#[from] crate::transport::TransportAuthError),
     #[error("scenario list must not be empty")]
     EmptyScenarios,
     #[error("histogram initialization error: {0}")]
@@ -1042,6 +1045,9 @@ struct RunnerRuntime {
     telemetry: Option<TelemetryRuntime>,
     allow_scripting: AtomicBool,
     allow_wasm: AtomicBool,
+    /// SigV4 signer / rotating mTLS identity; its background tasks stop when the runtime drops.
+    #[allow(dead_code)]
+    transport_auth: crate::transport::TransportAuth,
     #[cfg_attr(
         not(any(feature = "scripting", feature = "wasm-hooks")),
         allow(dead_code)
@@ -1686,6 +1692,24 @@ impl ScenarioRunner {
             &transport_config.tls,
         )?;
 
+        // Worker-side transport auth (`auth.aws_sigv4` signing, `auth.mtls_client_rotation`),
+        // built before `dns` / `transport_config` move into the teardown pool.
+        let transport_auth = crate::transport::build_transport_auth(
+            spec.auth.as_ref(),
+            &options.secret_files,
+            runtime_ssrf_policy.as_ref(),
+            crate::transport::TransportAuthOptions {
+                aws: crate::transport::AwsCredentialProviderOptions {
+                    redactor: Some(redactor.clone()),
+                    dns: Some(dns.clone()),
+                    transport: transport_config.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+
         let mut pool =
             TransportPool::new(transport_config.clone(), dns.clone(), workload_shutdown)?;
         let mut teardown_pool = TransportPool::new(transport_config, dns, teardown_shutdown)?;
@@ -1693,6 +1717,8 @@ impl ScenarioRunner {
             pool = pool.with_ssrf_policy(policy.clone());
             teardown_pool = teardown_pool.with_ssrf_policy(policy);
         }
+        pool = transport_auth.apply(pool)?;
+        teardown_pool = transport_auth.apply(teardown_pool)?;
 
         let abort_on = effective_policy
             .abort_on
@@ -1806,6 +1832,7 @@ impl ScenarioRunner {
             telemetry,
             allow_scripting: AtomicBool::new(allow_scripting),
             allow_wasm: AtomicBool::new(allow_wasm),
+            transport_auth,
             has_rhai_hooks,
             has_wasm_hooks,
             max_grpc_connections,

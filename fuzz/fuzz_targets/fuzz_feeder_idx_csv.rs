@@ -5,8 +5,9 @@
 //! * `csv::ReaderBuilder` over the raw bytes (the same reader the feeders use).
 //! * The public local-feeder path: `build_local_sidecar_index` (what `loadbench index` runs) and
 //!   `Feeder::open_std_file_with_options` + `next_row` for indexed and streaming modes. The input
-//!   is written to a per-process scratch file under the OS temp dir (created once), never
-//!   anywhere else; no network is touched (local paths only).
+//!   is written to a per-process scratch file under the OS temp dir (created once; stale dirs of
+//!   dead fuzz processes are swept then), never anywhere else; no network is touched (local
+//!   paths only).
 #![no_main]
 
 use std::path::{Path, PathBuf};
@@ -20,14 +21,12 @@ use loadbench_core::feeders::{Feeder, FeederFormat, FeederOptions, FeederOutcome
 const MAX_ROWS_PULLED: usize = 64;
 const MAX_CSV_RECORDS: usize = 1024;
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
 fn scratch_file() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir =
-            std::env::temp_dir().join(format!("loadbench-fuzz-feeder-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create fuzz scratch dir");
-        dir.join("input.data")
-    })
+    PATH.get_or_init(|| scratch::scratch_dir("loadbench-fuzz-feeder-").join("input.data"))
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {

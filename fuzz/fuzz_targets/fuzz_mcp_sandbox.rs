@@ -1,9 +1,10 @@
 //! Fuzz the MCP sandbox boundary (M10 #161).
 //!
 //! * `WorkspaceJail` path validation / `cap-std` opening against a scratch workspace created
-//!   once per process under the OS temp dir. The workspace contains an in-jail symlink, a
-//!   relative symlink escaping the jail and an absolute symlink escaping the jail; any path the
-//!   jail accepts must resolve inside the workspace root and must never read the outside file.
+//!   once per process under the OS temp dir (stale dirs of dead fuzz processes are swept
+//!   then). The workspace contains an in-jail symlink, a relative symlink escaping the jail
+//!   and an absolute symlink escaping the jail; any path the jail accepts must resolve inside
+//!   the workspace root and must never read the outside file.
 //! * `escape_untrusted_fence` / `frame_untrusted_response_body`: a payload can never close the
 //!   untrusted fence early.
 //! * `McpSandbox::validate_spec_yaml` with an allowlisted fake env (never the process env).
@@ -29,10 +30,13 @@ struct Fixture {
     sandbox: McpSandbox,
 }
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        let base = std::env::temp_dir().join(format!("loadbench-fuzz-mcp-{}", std::process::id()));
+        let base = scratch::scratch_dir("loadbench-fuzz-mcp-");
         let root = base.join("workspace");
         let outside = base.join("outside");
         std::fs::create_dir_all(root.join("data/nested")).expect("workspace dirs");

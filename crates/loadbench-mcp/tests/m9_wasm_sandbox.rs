@@ -187,7 +187,6 @@ fn forbidden_imports_and_path_escapes_are_rejected() {
 
     let err = sandbox
         .validate_spec_yaml(&spec("    wasm_path: \"../outside.wasm\""), false)
-        .err()
-        .expect("path escape must be rejected");
+        .expect_err("path escape must be rejected");
     assert!(matches!(err, SandboxError::PathTraversal { .. }), "{err}");
 }

@@ -37,6 +37,8 @@ verify:
     cargo clippy --workspace --exclude loadbench-operator --all-targets --features http3 -- -D warnings
     cargo clippy --workspace --exclude loadbench-operator --all-targets --features telemetry -- -D warnings
     cargo clippy --workspace --exclude loadbench-operator --all-targets --features scripting -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features wasm-hooks -- -D warnings
+    cargo clippy --workspace --exclude loadbench-operator --all-targets --features object-store -- -D warnings
     cargo clippy --workspace --exclude loadbench-operator --all-targets --features mcp -- -D warnings
     cargo clippy --workspace --exclude loadbench-operator --all-targets --features cluster -- -D warnings
     cargo clippy --workspace --exclude loadbench-operator --all-targets --features llm -- -D warnings
@@ -56,6 +58,10 @@ verify:
     cargo test --workspace --exclude loadbench-operator --features telemetry
     rm -f "${bin_path}"
     cargo test --workspace --exclude loadbench-operator --features scripting
+    rm -f "${bin_path}"
+    cargo test --workspace --exclude loadbench-operator --features wasm-hooks
+    rm -f "${bin_path}"
+    cargo test --workspace --exclude loadbench-operator --features object-store
     rm -f "${bin_path}"
     cargo test --workspace --exclude loadbench-operator --features mcp
     rm -f "${bin_path}"

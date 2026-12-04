@@ -15,6 +15,8 @@ use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
 };
 
+use crate::exit_codes::{self, SigintLatch};
+
 /// Arguments for `loadbench run`.
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
@@ -457,6 +459,10 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let mut runs: Vec<(DetailedRunSummary, f64)> = Vec::new();
     let mut run_error: Option<RunOutcomeError> = None;
     let mut stopped_by_max_duration = false;
+    // `SIGINT` (exit 130) is tracked through `ShutdownSignal::sigint_triggered()` only: each
+    // runner's own signal during a run, plus a process-wide latch covering `--repeat` cooldowns.
+    let sigint_latch = SigintLatch::spawn();
+    let mut sigint_seen = false;
 
     for index in 0..repeat {
         if index > 0 {
@@ -469,7 +475,13 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     stopped_by_max_duration = true;
                     break;
                 }
-                tokio::time::sleep(cooldown).await;
+                tokio::select! {
+                    () = tokio::time::sleep(cooldown) => {}
+                    () = sigint_latch.wait() => {
+                        sigint_seen = true;
+                        break;
+                    }
+                }
                 if repeat_ceiling_reached(loop_started, max_duration_secs) {
                     stopped_by_max_duration = true;
                     break;
@@ -487,12 +499,13 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             },
         };
         let started_at = std::time::Instant::now();
+        let run_signal = Arc::clone(this_runner.shutdown_signal());
         let result = run_once(Arc::new(this_runner), &spec, &redactor, use_tui, args.tui).await;
         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        sigint_seen |= run_signal.sigint_triggered() || sigint_latch.triggered();
         match result {
             Ok(detailed) => {
-                let aborted = detailed.summary.aborted_by_circuit_breaker
-                    || detailed.summary.aborted_by_sigint;
+                let aborted = detailed.summary.aborted_by_circuit_breaker || sigint_seen;
                 runs.push((detailed, elapsed));
                 if aborted {
                     break;
@@ -568,7 +581,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             }
             let any_aborted = runs
                 .iter()
-                .any(|(d, _)| d.summary.aborted_by_circuit_breaker || d.summary.aborted_by_sigint);
+                .any(|(d, _)| d.summary.aborted_by_circuit_breaker);
             let any_failed = runs
                 .iter()
                 .any(|(d, _)| d.summary.feeder_exhausted_error || !d.thresholds_passed);
@@ -641,24 +654,29 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 false
             };
 
-            if any_aborted {
-                ExitCode::from(2)
-            } else if let Some(code) = late_error_code {
-                ExitCode::from(code)
-            } else if any_failed || baseline_failed {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
+            exit_codes::exit(exit_codes::load_run_exit_code(
+                sigint_seen,
+                any_aborted,
+                late_error_code,
+                any_failed || baseline_failed,
+            ))
         }
         Err(RunOutcomeError::Runner(err)) => {
             let code = exit_code_for_runner_error(&err);
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-            code
+            if sigint_seen {
+                exit_codes::exit(exit_codes::SIGINT)
+            } else {
+                code
+            }
         }
         Err(RunOutcomeError::Other(err)) => {
             eprintln!("error: {}", redactor.scrub_str(&err));
-            ExitCode::from(4)
+            exit_codes::exit(if sigint_seen {
+                exit_codes::SIGINT
+            } else {
+                exit_codes::INTERNAL
+            })
         }
     }
 }

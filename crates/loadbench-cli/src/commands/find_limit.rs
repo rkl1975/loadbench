@@ -8,14 +8,16 @@
 //! `capacity` populated.
 //!
 //! Exit codes: `0` capacity found (any stop reason except `failed_at_start`/`aborted`),
-//! `1` the start rate already fails, `2` aborted (`SIGINT` / `abort_on`), `3` config/usage,
-//! `4` runtime error.
+//! `1` the start rate already fails, `2` aborted by a circuit breaker (`abort_on` / cost cap),
+//! `3` config/usage, `4` runtime error, `130` interrupted by `SIGINT` (during a probe or a
+//! cooldown; detected via `ShutdownSignal::sigint_triggered()`, never summary flags).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::exit_codes::{self, SigintLatch};
 use clap::Args;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec, parse_duration};
 use loadbench_core::engine::find_limit::{
@@ -188,13 +190,19 @@ fn search_config(args: &FindLimitArgs) -> Result<FindLimitConfig, String> {
     })
 }
 
-fn exit_code_for_outcome(outcome: &FindLimitOutcome) -> ExitCode {
-    match outcome.stop_reason {
-        FindLimitStopReason::FailedAtStart => ExitCode::from(1),
-        FindLimitStopReason::Aborted => ExitCode::from(2),
-        _ if outcome.max_sustainable_rps.is_none() => ExitCode::from(1),
-        _ => ExitCode::SUCCESS,
-    }
+/// Map a finished search to an exit code. `sigint` (from a [`SigintLatch`]) wins: core reports
+/// both `SIGINT` and circuit-breaker trips as [`FindLimitStopReason::Aborted`].
+fn exit_code_for_outcome(outcome: &FindLimitOutcome, sigint: bool) -> ExitCode {
+    exit_codes::exit(if sigint {
+        exit_codes::SIGINT
+    } else {
+        match outcome.stop_reason {
+            FindLimitStopReason::FailedAtStart => exit_codes::FAILED,
+            FindLimitStopReason::Aborted => exit_codes::ABORTED,
+            _ if outcome.max_sustainable_rps.is_none() => exit_codes::FAILED,
+            _ => exit_codes::SUCCESS,
+        }
+    })
 }
 
 async fn find_limit_async(
@@ -389,6 +397,9 @@ async fn find_limit_async(
         config.time_budget().as_secs_f64(),
     );
 
+    // Probe runners and cooldowns react to SIGINT inside loadbench-core; the latch records it
+    // so the exit code can tell an operator interrupt (130) from a breaker abort (2).
+    let sigint_latch = SigintLatch::spawn();
     let mut executor = RunnerProbeExecutor::new(spec.clone(), factory, true);
     let outcome = match run_find_limit(&config, &mut executor).await {
         Ok(o) => o,
@@ -402,9 +413,13 @@ async fn find_limit_async(
                 probes.len(),
                 redactor.scrub_str(&error.to_string())
             );
+            if sigint_latch.triggered() {
+                return exit_codes::exit(exit_codes::SIGINT);
+            }
             return exit_code_for_runner_error(&error);
         }
     };
+    let sigint = sigint_latch.triggered();
     let details = executor.into_details();
 
     for p in &outcome.probes {
@@ -498,7 +513,7 @@ async fn find_limit_async(
         }
     }
 
-    exit_code_for_outcome(&outcome)
+    exit_code_for_outcome(&outcome, sigint)
 }
 
 #[cfg(test)]
@@ -609,17 +624,35 @@ mod tests {
             S::SearchCeiling,
         ] {
             assert_eq!(
-                exit_code_for_outcome(&outcome(reason, Some(5))),
+                exit_code_for_outcome(&outcome(reason, Some(5)), false),
                 ExitCode::SUCCESS
+            );
+            // SIGINT always wins.
+            assert_eq!(
+                exit_code_for_outcome(&outcome(reason, Some(5)), true),
+                ExitCode::from(130)
             );
         }
         assert_eq!(
-            exit_code_for_outcome(&outcome(S::FailedAtStart, None)),
+            exit_code_for_outcome(&outcome(S::FailedAtStart, None), false),
             ExitCode::from(1)
         );
         assert_eq!(
-            exit_code_for_outcome(&outcome(S::Aborted, Some(5))),
+            exit_code_for_outcome(&outcome(S::MaxProbes, None), false),
+            ExitCode::from(1)
+        );
+        // Aborted without SIGINT = circuit breaker / cost cap -> 2; with SIGINT -> 130.
+        assert_eq!(
+            exit_code_for_outcome(&outcome(S::Aborted, Some(5)), false),
             ExitCode::from(2)
+        );
+        assert_eq!(
+            exit_code_for_outcome(&outcome(S::Aborted, Some(5)), true),
+            ExitCode::from(130)
+        );
+        assert_eq!(
+            exit_code_for_outcome(&outcome(S::FailedAtStart, None), true),
+            ExitCode::from(130)
         );
     }
 }

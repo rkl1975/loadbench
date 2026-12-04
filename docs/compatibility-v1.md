@@ -17,7 +17,7 @@ Contract tests enforce these surfaces in CI:
 | Spec schema | `$id: https://loadbench.dev/schemas/v1.json`, `version` enum `["1"]` | [`schemas/loadbench-spec.v1.json`](../schemas/loadbench-spec.v1.json) (embedded verbatim in the binary) |
 | Run report JSON | `RunReport` `schema_version: "1.0"` (`loadbench_report::SCHEMA_VERSION`) | `--output-json`, `--runs-dir`, `diff`, `compare`, `report` |
 | NDJSON time series | One JSON object per line with `timestamp_ms`, `timestamp`, `http_reqs`, `http_req_failed`, `rps`, `p50_ms`, `p95_ms`, `p99_ms`, `active_vus`, `dropped_iterations`, `worker_cpu_pct`, `error_snippet` | `loadbench_report::ndjson` |
-| JUnit XML | `<?xml version="1.0" encoding="UTF-8"?>` prolog and a `<testsuites name="loadbench…">` root (`loadbench` for run summaries, `loadbench-diff` with a `baseline_diff` suite for diffs) | `diff --format junit`, `run --baseline … --diff-format junit`, `compare --format junit`, `loadbench_report::junit` |
+| JUnit XML | `<?xml version="1.0" encoding="UTF-8"?>` prolog and a `<testsuites name="loadbench…">` root (`loadbench` for run summaries, `loadbench-diff` with a `baseline_diff` suite for diffs, `loadbench-compare` with a `statistical_compare` suite for `compare`) | `diff --format junit`, `run --baseline … --diff-format junit`, `compare --format junit`, `loadbench_report::junit` |
 | Markdown | `## Loadbench Run Summary` / `## Loadbench Baseline Diff: PASS\|FAIL` headers | `diff --format markdown` (default), `run --baseline`, `loadbench_report::markdown` |
 | CLI exit codes | `0`, `1`, `2`, `3`, `4`, `130` (see [§3](#3-cli-exit-codes)) | every subcommand |
 | `validate --strict` | rule ids `strict/plaintext-url`, `strict/plaintext-feeder`, `strict/deprecated-field`; output format (see [§4](#4-loadbench-validate---strict)) | `loadbench validate --strict` |
@@ -61,19 +61,20 @@ A field, value, or flag that will go away in `2.0` is first **deprecated** in a 
 | `2` | Run aborted by a safety stop: circuit breaker (`safety.abort_on`), LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), cluster `--on-worker-drop abort` |
 | `3` | Configuration, schema, policy, SSRF, preflight, unsupported Cargo feature, invalid CLI arguments, or `validate --strict` warnings |
 | `4` | Internal, I/O, or cluster error |
-| `130` | Interrupted by `SIGINT` / Ctrl-C (`128 + 2`), on every subcommand that runs load: `run`, `schedule`, `find-limit`, `replay`, `coordinator` |
+| `130` | Interrupted by `SIGINT` / Ctrl-C (`128 + 2`) on every subcommand that runs load: `run`, `schedule`, `find-limit`, `replay`, and `coordinator --spec`, including Ctrl+C pressed in the interactive TUI. Server modes differ (see the rules below) |
 
 Rules:
 
-- **`SIGINT` wins.** If a `SIGINT` arrives during a run that also tripped the circuit breaker, exited because a feeder was exhausted, or failed thresholds, the exit code is `130`. The report still records the breaker / threshold outcome.
-- The first `SIGINT` stops load gracefully: `teardown` runs and `--output-json` / `--runs-dir` reports are still written. A second `SIGINT` hard-stops.
+- **`SIGINT` wins.** If a `SIGINT` arrives during a run that also tripped the circuit breaker or the LLM cost cap, exited because a feeder was exhausted, or failed thresholds, the exit code is `130`. The `RunReport` has no field that records a breaker or cost-cap trip, so when a `2` is superseded `run`, `schedule`, and `find-limit` print one note on stderr: `note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)`.
+- On `run`, `schedule`, and `find-limit` the first `SIGINT` stops load gracefully: `teardown` runs and `--output-json` / `--runs-dir` reports are still written. A second `SIGINT` hard-stops. `coordinator --spec` stops the cluster run on the first `SIGINT` and still runs `teardown`. On `replay` the first `SIGINT` stops the replay gracefully and a second one has no extra effect.
 - `SIGINT` is detected from the run's shutdown signal (`ShutdownSignal::sigint_triggered()`), never from report flags. A circuit-breaker trip therefore stays `2` and feeder exhaustion stays `1`.
-- `run --repeat`: `SIGINT` during a run or a `--cooldown` exits `130`.
+- **Interactive TUI (`--tui`):** the TUI reads the keyboard in raw mode, so the Ctrl+C key is handled as a `SIGINT` (in `run --tui` the first press stops gracefully and the second hard-stops) and the run exits `130`. A `kill -INT` sent while the TUI is active is handled the same way. The `q` and `x` keys are operator stops: the run ends and exits by its results (`0`, `1`, or `2`).
+- `run --repeat`: `SIGINT` during a run or a `--cooldown` exits `130` without starting the next run.
 - `schedule`: `SIGINT` during a run or while waiting for the next cron trigger exits `130`. A genuine interrupt dispatches no webhook alert.
-- `find-limit`: `SIGINT` during a probe or a cooldown exits `130`. A circuit-breaker abort of a probe exits `2`.
+- `find-limit`: `SIGINT` during a probe or a cooldown exits `130` without starting another probe. A circuit-breaker abort of a probe exits `2`.
 - `replay`: `SIGINT` exits `130`. A stop at the operator `max_duration` exits `0`.
 - Invalid CLI arguments exit `3`. clap's default `2` is remapped, because `2` is reserved for safety aborts.
-- Long-running servers are outside the `130` rule: `ui` and `coordinator` without `--spec` treat Ctrl-C as their normal shutdown and exit `0`, and `mcp` and `worker` are terminated by the default `SIGINT` action (shells report `130`).
+- **Server modes are outside the `130` rule:** `ui`, `worker`, and `coordinator` without `--spec` treat Ctrl-C as a graceful shutdown and exit `0`. `mcp` installs no `SIGINT` handler, so Ctrl-C kills it with the default signal action (shells report `130`).
 
 The full per-subcommand detail is in the [CLI Reference](./cli-reference.md#exit-codes).
 
@@ -97,11 +98,12 @@ $ echo $?
 - An invalid spec fails exactly as plain `validate` does (exit `3`, no strict warnings).
 - Plain `validate` (without `--strict`) is unchanged: exit `0` when valid, `3` when invalid.
 - `--strict` composes with `--allow-unresolved-env`.
-- Messages print only the scheme and host, never userinfo, path, or query. Any part of the host that came from a resolved `${ENV}` value is shown as `<redacted>`.
+- Messages print only the scheme and host, never userinfo, port, path, or query. A host that came, wholly or partly, from a resolved `${ENV}` value is printed as `<redacted>` (matched case-insensitively, including when the variable held the whole URL).
+- Control characters in JSON-pointer segments (for example a newline in a feeder name) are printed escaped (`\n`), so each warning stays on one line.
 
 ### Rules
 
-**`strict/plaintext-url`:** an `http://` or `ws://` URL whose host is not loopback, in any of these fields:
+**`strict/plaintext-url`:** an `http://`, `ws://`, or `grpc://` URL whose host is not loopback, in any of these fields:
 
 | Field (JSON pointer) | Kind |
 | :--- | :--- |
@@ -115,7 +117,7 @@ $ echo $?
 | `/auth/oauth2_client_credentials/token_url`, `/auth/jwt_assertion/token_url` | token endpoint (client credentials and assertions are sent here) |
 | `/telemetry/otlp/endpoint`, `/telemetry/prometheus_remote_write/endpoint` | telemetry collector |
 
-`<step>` is any of `/setup/<i>`, `/teardown/<i>`, `/auth/step`, and `/scenarios/<i>/steps/<j>`. A plaintext gRPC target is `http://` (h2c), so it is covered by the same rule.
+`<step>` is any of `/setup/<i>`, `/teardown/<i>`, `/auth/step`, and `/scenarios/<i>/steps/<j>`. A plaintext gRPC target is covered whether it is written as `http://` (h2c) or `grpc://`; a `grpc://` URL is reported as `grpc://`.
 
 **`strict/plaintext-feeder`:** a **remote** feeder fetched over plaintext `http://` to a non-loopback host, in `/feeders/<name>/path` or `/feeders/<name>/object_store/endpoint_url` (for example a MinIO endpoint).
 
@@ -123,9 +125,9 @@ $ echo $?
 
 ### Exemptions and unknown hosts
 
-- **Loopback is exempt:** `127.0.0.0/8` (for example `127.0.0.5`), `::1` (`[::1]`), and `localhost` (case-insensitive). Local model servers and mocks like the `examples/llm-*.yaml` `http://127.0.0.1:…` targets pass. Only the exact name `localhost` is exempt, not `*.localhost` or `localhost.example.com`.
-- TLS schemes (`https://`, `wss://`), relative paths, local feeder files, and `s3://` / `gs://` / `az://` feeder URIs never warn.
-- **Unknown hosts are not warned about.** This covers a host that is still an unresolved `${ENV}` placeholder under `--allow-unresolved-env`, a host that contains a `{{template}}`, and a value whose scheme is itself a placeholder (for example `${TARGET_URL}`). A literal plaintext host with a placeholder only in the path (`http://api.example.com/${PATH}`) still warns. Resolved `${ENV}` values are linted like literals.
+- **Loopback is exempt:** `127.0.0.0/8` (for example `127.0.0.5`), `::1` (`[::1]`), IPv4-mapped loopback `::ffff:127.0.0.0/104` (for example `[::ffff:127.0.0.1]`), and `localhost` (case-insensitive, also with a trailing dot: `localhost.`). Local model servers and mocks like the `examples/llm-*.yaml` `http://127.0.0.1:…` targets pass. Only the names `localhost` and `localhost.` are exempt, not `*.localhost` or `localhost.example.com`.
+- TLS schemes (`https://`, `wss://`, `grpcs://`), relative paths, local feeder files, and `s3://` / `gs://` / `az://` feeder URIs never warn.
+- **Unknown hosts are not warned about.** Only a placeholder in the **host** makes a URL unknown: a host that is still an unresolved `${ENV}` placeholder under `--allow-unresolved-env`, a host that contains a `{{template}}`, or a value whose scheme is itself a placeholder (for example `${TARGET_URL}`). A placeholder only in the userinfo, port, or path does not: `http://${USER}@api.example.com/`, `http://api.example.com:${PORT}/`, and `http://api.example.com/${PATH}` all warn, because the host is a literal non-loopback name. Resolved `${ENV}` values are linted like literals (and redacted in the message).
 - Fields not listed above are not linted. This includes request headers and bodies, `telemetry.metrics_server.bind` (a listen address), and the URLs inside recorded `replay` traces (replay sends them to `--target` by default, and every final URL is checked by the SSRF policy).
 
 ### Not in v1: remote feeder integrity pinning

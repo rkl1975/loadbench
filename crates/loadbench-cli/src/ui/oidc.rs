@@ -76,16 +76,9 @@ impl UiOidcVerifier {
         Ok(Self::new(config, fetch))
     }
 
-    /// Verify `token` and resolve its role (errors never contain the token).
-    pub async fn verify(&self, token: &str) -> Result<VerifiedIdentity, OidcError> {
-        let fetch = Arc::clone(&self.fetch);
-        self.cache
-            .verify_and_authorize(token, &self.config, SystemTime::now(), move || fetch())
-            .await
-    }
-
-    /// [`Self::verify`] that also returns the token's `exp` (Unix seconds), so session
-    /// artefacts derived from it (the SSE ticket cookie) never outlive the bearer token.
+    /// Verify `token` and resolve its role (errors never contain the token); also returns the
+    /// token's `exp` (Unix seconds), so session artefacts derived from it (the SSE ticket
+    /// cookie) never outlive the bearer token.
     /// `exp` is `None` only if it is not representable as an integer number of seconds.
     pub async fn verify_with_expiry(
         &self,

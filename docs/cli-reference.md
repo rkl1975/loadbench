@@ -4,7 +4,7 @@
 Usage: loadbench <COMMAND>
 ```
 
-Every subcommand below is verified against `loadbench --help` (`v0.9.0`, built with `--all-features`); `validate --strict` and the `130` exit code were verified against the M10 (`v1.0.0`) development build. Feature-gated commands are noted alongside each command. Exit codes are frozen for `1.x`: see [Exit Codes](#exit-codes) and [v1 Compatibility Guarantee](./compatibility-v1.md).
+Every subcommand below is verified against `loadbench --help` (`v1.0.0`, built with `--all-features`). Feature-gated commands are noted alongside each command. Exit codes are frozen for `1.x`: see [Exit Codes](#exit-codes) and [v1 Compatibility Guarantee](./compatibility-v1.md).
 
 ---
 

@@ -47,6 +47,7 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "password",
     "sig",
     "signature",
+    "webidentitytoken",
     // AWS SigV4 presigned-URL parameters.
     "x-amz-signature",
     "x-amz-credential",
@@ -150,8 +151,7 @@ impl TaintSet {
     }
 
     fn clear(&mut self) {
-        self.variants.clear();
-        self.seen.clear();
+        self.wipe();
     }
 }
 
@@ -1423,5 +1423,56 @@ mod tests {
         assert_eq!(redactor.clear_global_secrets(), 0);
         // Re-adding after a clear works (seen-set was reset too).
         assert!(redactor.add_global_secret("another_secret_456"));
+    }
+
+    #[test]
+    fn h2_taint_set_clear_and_ephemeral_drop_wipe_variants() {
+        let mut set = TaintSet::default();
+        assert!(set.insert("ephemeral-secret-not-real"));
+        assert!(!set.variants().is_empty());
+        assert!(set.contains_raw("ephemeral-secret-not-real"));
+
+        // Verify TaintSet::clear() delegates to wipe() and leaves no variants/seen behind.
+        set.clear();
+        assert!(set.variants().is_empty());
+        assert_eq!(set.variants.len(), 0);
+        assert!(!set.contains_raw("ephemeral-secret-not-real"));
+        assert!(set.seen.is_empty());
+
+        // Verify EphemeralTaintGuard::drop() wipes ephemeral taints while leaving global taints.
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret("global-secret-not-real"));
+        {
+            let mut guard = redactor.ephemeral_guard();
+            assert!(guard.add_ephemeral_secret("iter-ephemeral-secret"));
+            assert_eq!(guard.scrub_str("iter-ephemeral-secret"), REDACTED);
+        }
+        assert_eq!(
+            redactor.scrub_str("iter-ephemeral-secret global-secret-not-real"),
+            format!("iter-ephemeral-secret {REDACTED}")
+        );
+
+        // Verify Redactor::clear_global_secrets() wipes all global variants cleanly.
+        assert!(redactor.clear_global_secrets() > 0);
+        assert_eq!(
+            redactor.scrub_str("global-secret-not-real"),
+            "global-secret-not-real"
+        );
+        assert!(!redactor.is_globally_tainted("global-secret-not-real"));
+    }
+
+    #[test]
+    fn h5_web_identity_token_query_param_is_scrubbed() {
+        assert!(is_sensitive_query_param("webidentitytoken"));
+        assert!(is_sensitive_query_param("WebIdentityToken"));
+        let r = Redactor::new();
+        let url = "https://sts.us-east-1.amazonaws.com/?Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fr&WebIdentityToken=eyJhbGciOiJSUzI1NiJ9.secret.sig&Version=2011-06-15";
+        let scrubbed = r.scrub_url(url);
+        assert!(!scrubbed.contains("eyJhbGciOiJSUzI1NiJ9"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("WebIdentityToken=[REDACTED]"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("Action=AssumeRoleWithWebIdentity"));
     }
 }

@@ -46,9 +46,11 @@ use crate::coordinator::{
 use crate::data_sync::verify_inline_proto_bundle;
 use crate::data_sync::{
     DEFAULT_MAX_BUNDLE_BYTES, DataSyncError, FeederBundle, FeederBundleAssembler,
-    MAX_WASM_BUNDLE_MODULE_BYTES, ProtoBundleAssembler, ProtoBundleData, SecretSet,
-    UniqueBatchLeaser, WasmBundle, WorkerSecretStore, assign_global_vu_offsets,
-    shard_cost_cap_nano, worker_spec_wasm_hashes,
+    MAX_WASM_BUNDLE_MODULE_BYTES, ProtoBundleAssembler, ProtoBundleData,
+    SECRET_KEY_AWS_ACCESS_KEY_ID, SECRET_KEY_AWS_SECRET_ACCESS_KEY, SECRET_KEY_AWS_SESSION_TOKEN,
+    SECRET_KEY_AWS_WEB_IDENTITY_TOKEN, SECRET_KEY_MTLS_CLIENT_CERT_PEM,
+    SECRET_KEY_MTLS_CLIENT_KEY_PEM, SecretSet, UniqueBatchLeaser, WasmBundle, WorkerSecretStore,
+    assign_global_vu_offsets, shard_cost_cap_nano, worker_spec_wasm_hashes,
 };
 use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
 use crate::pb::cluster_service_client::ClusterServiceClient;
@@ -570,11 +572,15 @@ impl CoordinatorState {
                 }
             }
         }
-        let proto = secret_set.to_proto();
-        {
+        let proto = {
             let mut guard = self.secret_set.write().await;
+            if secret_set.version < guard.version {
+                return 0;
+            }
+            let proto = secret_set.to_proto();
             *guard = secret_set;
-        }
+            proto
+        };
         self.broadcast_control(control_command::Payload::SecretSet(proto))
             .await
     }
@@ -1015,22 +1021,38 @@ impl CoordinatorState {
         let effective = self.operator_policy.intersect(&spec.safety);
         let ssrf = ssrf_policy_from_effective_policy(&effective);
         let redactor = loadbench_core::safety::Redactor::new();
-        let sources = crate::feeder_shard::load_feeder_shard_sources(
+        // M5: preload `object_store.credentials_file` bytes and taint all feeder credentials
+        // (all modes) BEFORE `load_feeder_shard_sources` / `load_index`, then strip into
+        // `cmd.feeder_secrets` afterward so coordinator uses real paths while workers never do.
+        let preloaded_files = crate::feeder_shard::preload_feeder_credentials_files(
             &spec,
-            &ssrf,
-            &redactor,
-            &self.feeder_auth,
+            &self.feeder_auth.secret_files,
         )
-        .await
         .map_err(ClusterError::DataSync)?;
-        let mut secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
-        secrets.extend(
-            crate::feeder_shard::strip_feeder_credentials_files(
-                &mut spec,
-                &self.feeder_auth.secret_files,
-            )
-            .map_err(ClusterError::DataSync)?,
+        let coord_auth = loadbench_core::feeders::ObjectStoreAuthOptions {
+            secret_files: preloaded_files,
+            ..self.feeder_auth.clone()
+        };
+        crate::feeder_shard::taint_all_feeder_credentials(
+            &spec,
+            &coord_auth.secret_files,
+            &redactor,
         );
+        let sources =
+            crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor, &coord_auth)
+                .await
+                .map_err(ClusterError::DataSync)?;
+        let mut secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
+        let stripped_files = crate::feeder_shard::strip_feeder_credentials_files(
+            &mut spec,
+            &coord_auth.secret_files,
+        )
+        .map_err(|e| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(
+                redactor.scrub_str(&e.to_string()),
+            ))
+        })?;
+        secrets.extend(stripped_files);
         if !secrets.is_empty() {
             cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {
                 ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
@@ -1593,6 +1615,7 @@ impl ClusterService for CoordinatorService {
                 llm: f.llm,
                 m5_spec: f.m5_spec,
                 wasm_hooks: f.wasm_hooks,
+                object_store: f.object_store,
             })
             .unwrap_or_default();
 
@@ -2248,6 +2271,13 @@ pub async fn spawn_coordinator_server(
     Ok((local_addr, handle))
 }
 
+/// Serialized worker-side mTLS client certificate reload state (`H1`).
+#[derive(Debug, Default)]
+pub struct ClientCertReloadState {
+    pub reloader: Option<Arc<loadbench_core::transport::RotatingClientCert>>,
+    pub last_applied_version: u64,
+}
+
 /// Live worker runtime state observable by callers and tests.
 pub struct WorkerRuntimeState {
     pub worker_id: String,
@@ -2266,6 +2296,8 @@ pub struct WorkerRuntimeState {
     pub stop_reason: std::sync::Mutex<Option<String>>,
     pub run_error: std::sync::Mutex<Option<String>>,
     pub active_runner: std::sync::Mutex<Option<Arc<ScenarioRunner>>>,
+    /// Active rotating mTLS client certificate resolver and applied `SecretSet.version` (`H1`).
+    pub active_client_cert: std::sync::Mutex<ClientCertReloadState>,
     pub secret_store: WorkerSecretStore,
     /// Pooled-credential session token returned by `RegisterWorker` (M8 #135).
     pub session_token: std::sync::Mutex<Option<String>>,
@@ -2349,6 +2381,7 @@ impl WorkerRuntimeState {
             stop_reason: std::sync::Mutex::new(None),
             run_error: std::sync::Mutex::new(None),
             active_runner: std::sync::Mutex::new(None),
+            active_client_cert: std::sync::Mutex::new(ClientCertReloadState::default()),
             secret_store: WorkerSecretStore::default(),
             session_token: std::sync::Mutex::new(None),
             pause_requested: AtomicBool::new(false),
@@ -2484,6 +2517,83 @@ impl WorkerRuntimeState {
         }
         if let Ok(mut guard) = self.stop_reason.lock() {
             *guard = Some(reason.into());
+        }
+    }
+
+    /// Install the active `RotatingClientCert` for `generation` with the `initial_version`
+    /// already loaded into `RunnerOptions`, then immediately reconcile against any newer
+    /// `SecretSet` that arrived while `ScenarioRunner` was initializing (`H1`).
+    pub fn install_client_cert_reloader(
+        &self,
+        generation: u64,
+        reloader: Arc<loadbench_core::transport::RotatingClientCert>,
+        initial_version: u64,
+    ) {
+        let mut state = self
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_current_run(generation) {
+            return;
+        }
+        state.reloader = Some(reloader);
+        state.last_applied_version = initial_version;
+        let latest = self.secret_store.current_secret_set();
+        Self::apply_client_cert_locked(&mut state, &latest, self.secret_store.redactor());
+    }
+
+    /// Apply mTLS PEMs from `secret_set` to the active `RotatingClientCert` if and only if
+    /// `secret_set.version > last_applied_version`, serialized under [`Self::active_client_cert`] (`H1`).
+    pub fn sync_client_cert_from_secret_set(&self, secret_set: &SecretSet) {
+        let mut state = self
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::apply_client_cert_locked(&mut state, secret_set, self.secret_store.redactor());
+    }
+
+    fn apply_client_cert_locked(
+        state: &mut ClientCertReloadState,
+        secret_set: &SecretSet,
+        redactor: &loadbench_core::safety::Redactor,
+    ) {
+        let Some(reloader) = state.reloader.as_ref() else {
+            return;
+        };
+        if secret_set.version <= state.last_applied_version {
+            return;
+        }
+        let cert_pem = secret_set
+            .entries
+            .iter()
+            .find(|e| e.name == SECRET_KEY_MTLS_CLIENT_CERT_PEM)
+            .map(|e| e.value.as_str());
+        let key_pem = secret_set
+            .entries
+            .iter()
+            .find(|e| e.name == SECRET_KEY_MTLS_CLIENT_KEY_PEM)
+            .map(|e| e.value.as_str());
+        let (Some(cert_pem), Some(key_pem)) = (cert_pem, key_pem) else {
+            return;
+        };
+        redactor.add_global_secret(key_pem);
+        let unchanged = reloader.current_pem().is_some_and(|(cur_cert, cur_key)| {
+            cur_cert == cert_pem.as_bytes() && cur_key.as_slice() == key_pem.as_bytes()
+        });
+        if unchanged {
+            state.last_applied_version = secret_set.version;
+            return;
+        }
+        match reloader.reload_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()) {
+            Ok(()) => {
+                state.last_applied_version = secret_set.version;
+            }
+            Err(err) => {
+                let scrubbed = redactor.scrub_str(&err.to_string());
+                eprintln!(
+                    "warning: worker failed to reload rotated mTLS client certificate: {scrubbed}"
+                );
+            }
         }
     }
 }
@@ -2796,6 +2906,7 @@ pub async fn run_worker_session_with_options(
             m5_spec: compiled.m5_spec,
             wasm_hooks: compiled.wasm_hooks,
             feeder_sharding: true,
+            object_store: compiled.object_store,
         }),
     });
     if !token.is_empty()
@@ -3027,9 +3138,18 @@ pub async fn run_worker_session_with_options(
                                 break;
                             }
                             Some(control_command::Payload::SecretSet(update)) => {
-                                runtime_state
+                                let has_mtls_update = update.entries.iter().any(|e| {
+                                    e.name == SECRET_KEY_MTLS_CLIENT_CERT_PEM
+                                        || e.name == SECRET_KEY_MTLS_CLIENT_KEY_PEM
+                                });
+                                if runtime_state
                                     .secret_store
-                                    .apply_secret_set(SecretSet::from_proto(&update));
+                                    .apply_secret_set(SecretSet::from_proto(&update))
+                                    && has_mtls_update
+                                {
+                                    let current = runtime_state.secret_store.current_secret_set();
+                                    runtime_state.sync_client_cert_from_secret_set(&current);
+                                }
                             }
                             Some(control_command::Payload::PauseRun(_)) => {
                                 runtime_state.set_paused(true);
@@ -3293,6 +3413,73 @@ async fn execute_worker_spec_run(
     let feeder_shards = crate::feeder_shard::shards_from_msgs(&start.feeder_shards)
         .map_err(ClusterError::DataSync)?;
 
+    // H1 / H4 / M8: rehydrate worker-side `aws_sigv4` static credentials, preloaded
+    // `web_identity_token_file` bytes, and `mtls_client_rotation` PEMs from `SecretSet`.
+    let worker_secrets = runtime_state.secret_store.current_secret_set();
+    let find_worker_secret = |name: &str| -> Option<String> {
+        worker_secrets
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.value.clone())
+    };
+    let mut preloaded_secret_files = feeder_secret_files.clone();
+    let mut deny_aws_env = false;
+    if let Some(aws) = worker_spec.auth.as_mut().and_then(|a| a.aws_sigv4.as_mut()) {
+        let redactor = runtime_state.secret_store.redactor();
+        if let Some(k) = find_worker_secret(SECRET_KEY_AWS_ACCESS_KEY_ID) {
+            redactor.add_global_secret(&k);
+            aws.access_key_id = Some(k);
+        }
+        if let Some(s) = find_worker_secret(SECRET_KEY_AWS_SECRET_ACCESS_KEY) {
+            redactor.add_global_secret(&s);
+            aws.secret_access_key = Some(s);
+        }
+        if let Some(t) = find_worker_secret(SECRET_KEY_AWS_SESSION_TOKEN) {
+            redactor.add_global_secret(&t);
+            aws.session_token = Some(t);
+        }
+        if let Some(tok) = find_worker_secret(SECRET_KEY_AWS_WEB_IDENTITY_TOKEN) {
+            redactor.add_global_secret(&tok);
+            preloaded_secret_files.insert(
+                loadbench_core::config::WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH.to_string(),
+                tok.into_bytes(),
+            );
+        }
+        deny_aws_env = matches!(
+            aws.credential_source(),
+            loadbench_core::config::AwsCredentialSource::Static
+                | loadbench_core::config::AwsCredentialSource::WebIdentity
+        );
+    }
+    let initial_mtls_version = worker_secrets.version;
+    let initial_mtls_pem = if worker_spec
+        .auth
+        .as_ref()
+        .is_some_and(|a| a.mtls_client_rotation.is_some())
+    {
+        let cert_pem = find_worker_secret(SECRET_KEY_MTLS_CLIENT_CERT_PEM).ok_or_else(|| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(
+                "worker missing mTLS client certificate PEM in SecretSet".to_string(),
+            ))
+        })?;
+        let key_pem = find_worker_secret(SECRET_KEY_MTLS_CLIENT_KEY_PEM).ok_or_else(|| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(
+                "worker missing mTLS client private key PEM in SecretSet".to_string(),
+            ))
+        })?;
+        runtime_state
+            .secret_store
+            .redactor()
+            .add_global_secret(&key_pem);
+        Some((
+            cert_pem.into_bytes(),
+            zeroize::Zeroizing::new(key_pem.into_bytes()),
+        ))
+    } else {
+        None
+    };
+
     apply_slice_to_worker_spec(
         &mut worker_spec,
         clamped_rate,
@@ -3389,11 +3576,19 @@ async fn execute_worker_spec_run(
         .with_allow_scripting(true)
         .with_preloaded_wasm_modules(preloaded_wasm)
         .with_feeder_shards(feeder_shards)
+        .with_preloaded_secret_files(preloaded_secret_files)
+        .with_disable_cert_watcher(true)
         // S3-6: feeder credential files come only from the coordinator, never this host's fs.
         .with_feeder_secret_files(
             loadbench_core::engine::secret_files::SecretFileSource::preloaded(feeder_secret_files),
         )
         .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
+    if deny_aws_env {
+        runner_options = runner_options.with_aws_env(Arc::new(|_| None));
+    }
+    if let Some((cert_pem, key_pem)) = initial_mtls_pem {
+        runner_options = runner_options.with_preloaded_client_cert_pem(cert_pem, key_pem);
+    }
     if let Some(max_ops) = policy_ceiling.policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
     }
@@ -3428,6 +3623,10 @@ async fn execute_worker_spec_run(
     if !runtime_state.install_runner(run_generation, Some(Arc::clone(&runner))) {
         // Superseded (session reset) before the runner was installed.
         return Ok(());
+    }
+
+    if let Some(reloader) = runner.client_cert_reloader() {
+        runtime_state.install_client_cert_reloader(run_generation, reloader, initial_mtls_version);
     }
 
     if *abort_rx.borrow() {
@@ -3526,6 +3725,12 @@ async fn execute_worker_spec_run(
     drop(metrics_tx);
     let _ = stream_handle.await;
 
+    if runtime_state.is_current_run(run_generation) {
+        *runtime_state
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ClientCertReloadState::default();
+    }
     runtime_state.complete_run(run_generation);
 
     run_res.map(|_| ()).map_err(ClusterError::Runner)
@@ -3697,7 +3902,7 @@ pub async fn fetch_verified_proto_bundle_with_session(
     }))
 }
 
-/// Download one `StreamWasmBundle` module by sha256 and verify its size (<= 1 MiB), chunk
+/// Download one `StreamWasmBundle` module by sha256 and verify its size (<= 4 MiB), chunk
 /// sequence, and content hash. Mismatched hashes are refused.
 ///
 /// # Errors

@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use loadbench_core::config::{FeederConfig, FeederMode, ObjectStoreCredentials, Spec};
+use loadbench_core::engine::secret_files::SecretFileSource;
 use loadbench_core::feeders::{
     Feeder, FeederOptions, FeederShard, FeederShardPlan, ObjectStoreAuthOptions,
 };
@@ -227,6 +228,55 @@ pub fn feeder_base_seed(run_id: &str) -> u64 {
     u64::from_be_bytes(b)
 }
 
+/// Preload every feeder `object_store.credentials_file` from `secret_files` into an atomic
+/// in-memory [`SecretFileSource::preloaded`] snapshot (`M5`).
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] naming the feeder if a `credentials_file` cannot be read
+/// or is not valid UTF-8.
+pub fn preload_feeder_credentials_files(
+    spec: &Spec,
+    secret_files: &SecretFileSource,
+) -> Result<SecretFileSource, DataSyncError> {
+    let mut preloaded = BTreeMap::new();
+    for (name, cfg) in &spec.feeders {
+        let Some(path) = cfg
+            .object_store
+            .as_ref()
+            .and_then(|o| o.credentials_file.as_deref())
+        else {
+            continue;
+        };
+        if preloaded.contains_key(path) {
+            continue;
+        }
+        let bytes = secret_files.read(path).map_err(|e| {
+            DataSyncError::InvalidConfig(format!(
+                "feeder '{name}' object_store.credentials_file could not be read by the coordinator: {e}"
+            ))
+        })?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "feeder '{name}' object_store.credentials_file is not UTF-8"
+            )));
+        }
+        preloaded.insert(path.to_string(), bytes.to_vec());
+    }
+    Ok(SecretFileSource::preloaded(preloaded))
+}
+
+/// Register inline `object_store.credentials` and `object_store.credentials_file` contents
+/// for every feeder in `spec` (all modes) with `redactor` (`M5`).
+pub fn taint_all_feeder_credentials(
+    spec: &Spec,
+    secret_files: &SecretFileSource,
+    redactor: &Redactor,
+) {
+    for cfg in spec.feeders.values() {
+        taint_feeder_credentials(cfg, secret_files, redactor);
+    }
+}
+
 /// Load the row index of every shardable feeder of `spec` (mode `unique` / `per_vu` / `zipf`).
 ///
 /// Remote (`s3://`, `gs://`, `az://`, `http(s)://`) feeders need the `object-store` feature and
@@ -236,23 +286,33 @@ pub fn feeder_base_seed(run_id: &str) -> u64 {
 ///
 /// # Errors
 /// [`DataSyncError::InvalidConfig`] naming the feeder when a `unique` / `per_vu` feeder cannot
-/// be indexed (missing or invalid `.idx`, fetch failure, unreadable local file): opening it in
-/// full on every worker would hand the same rows to several workers, so the run start fails
-/// closed. The message is scrubbed of the feeder's credentials. `zipf` feeders fall back to
-/// full-range sampling on every worker with a warning instead (sampling is with replacement,
-/// so no row is "consumed" twice; only the per-worker seed mixing is lost).
+/// be indexed (missing or invalid `.idx`, fetch failure, unreadable local file), when any sharded
+/// remote feeder is used without the `object-store` feature (`M4`), or when a `zipf` `.idx`
+/// probe fails with a non-404 error (401/403/5xx/TLS/SSRF/decode) (`L2`). `zipf` feeders fall
+/// back to full-range sampling on every worker with a warning only when the `.idx` sidecar is
+/// absent (HTTP 404).
 pub async fn load_feeder_shard_sources(
     spec: &Spec,
     ssrf_policy: &SsrfPolicy,
     redactor: &Redactor,
     auth: &ObjectStoreAuthOptions,
 ) -> Result<Vec<FeederShardSource>, DataSyncError> {
+    // M5: taint credentials (inline + credentials_file) across ALL feeder modes before any
+    // remote index probe can emit an error.
+    taint_all_feeder_credentials(spec, &auth.secret_files, redactor);
+
     let mut out = Vec::new();
     for (name, cfg) in &spec.feeders {
         if !FeederShardPlan::is_sharded_mode(cfg.mode) {
             continue;
         }
-        taint_feeder_credentials(cfg, redactor);
+        #[cfg(not(feature = "object-store"))]
+        if loadbench_core::feeders::is_remote_uri(&cfg.path) || cfg.object_store.is_some() {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "feeder '{name}' ({} mode) requires the 'object-store' (`object_store`) Cargo feature for remote object-store URIs",
+                mode_name(cfg.mode)
+            )));
+        }
         match load_index(name, cfg, ssrf_policy, redactor, auth).await {
             Ok(Some((offsets, file_len))) => out.push(FeederShardSource {
                 feeder_name: name.clone(),
@@ -261,7 +321,7 @@ pub async fn load_feeder_shard_sources(
                 file_len,
             }),
             Ok(None) => {}
-            Err(reason) => {
+            Err(ProbeError::NotFound(reason)) => {
                 let reason = redactor.scrub_str(&reason);
                 if cfg.mode == FeederMode::Zipf {
                     eprintln!(
@@ -274,33 +334,55 @@ pub async fn load_feeder_shard_sources(
                     mode_name(cfg.mode)
                 )));
             }
+            Err(ProbeError::Fatal(reason)) => {
+                let reason = redactor.scrub_str(&reason);
+                return Err(DataSyncError::InvalidConfig(format!(
+                    "feeder '{name}' ({} mode) cannot be sharded across workers: {reason}",
+                    mode_name(cfg.mode)
+                )));
+            }
         }
     }
     Ok(out)
 }
 
-fn taint_feeder_credentials(cfg: &FeederConfig, redactor: &Redactor) {
-    let Some(creds) = cfg
-        .object_store
-        .as_ref()
-        .and_then(|o| o.credentials.as_ref())
-    else {
+enum ProbeError {
+    #[cfg_attr(not(feature = "object-store"), allow(dead_code))]
+    NotFound(String),
+    Fatal(String),
+}
+
+fn taint_feeder_credentials(
+    cfg: &FeederConfig,
+    secret_files: &SecretFileSource,
+    redactor: &Redactor,
+) {
+    let Some(os) = cfg.object_store.as_ref() else {
         return;
     };
-    for value in [
-        &creds.access_key_id,
-        &creds.secret_access_key,
-        &creds.session_token,
-        &creds.access_token,
-        &creds.account_key,
-        &creds.sas_token,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !value.is_empty() {
-            redactor.add_global_secret(value);
+    if let Some(creds) = os.credentials.as_ref() {
+        for value in [
+            &creds.access_key_id,
+            &creds.secret_access_key,
+            &creds.session_token,
+            &creds.access_token,
+            &creds.account_key,
+            &creds.sas_token,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !value.is_empty() {
+                redactor.add_global_secret(value);
+            }
         }
+    }
+    if let Some(path) = os.credentials_file.as_deref()
+        && let Ok(bytes) = secret_files.read(path)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && !text.is_empty()
+    {
+        redactor.add_global_secret(text);
     }
 }
 
@@ -311,10 +393,12 @@ async fn load_index(
     ssrf_policy: &SsrfPolicy,
     redactor: &Redactor,
     auth: &ObjectStoreAuthOptions,
-) -> Result<Option<(Vec<u64>, u64)>, String> {
+) -> Result<Option<(Vec<u64>, u64)>, ProbeError> {
     #[cfg(feature = "object-store")]
-    if loadbench_core::feeders::object_store::is_remote_uri(&cfg.path) {
-        use loadbench_core::feeders::object_store::{HttpRangeStore, SidecarIndex};
+    if loadbench_core::feeders::is_remote_uri(&cfg.path) {
+        use loadbench_core::feeders::object_store::{
+            HttpRangeStore, SidecarIndex, default_remote_sidecar_uri,
+        };
         let auth = ObjectStoreAuthOptions {
             redactor: Some(redactor.clone()),
             ..auth.clone()
@@ -325,33 +409,41 @@ async fn load_index(
             cfg.object_store.as_ref(),
             &auth,
         )
-        .map_err(|e| format!("object store setup failed: {e}"))?;
-        let sidecar = format!("{}.idx", cfg.path);
-        let raw = store
+        .map_err(|e| ProbeError::Fatal(format!("object store setup failed: {e}")))?;
+        let sidecar = default_remote_sidecar_uri(&cfg.path);
+        let idx_store = store
             .sibling(&sidecar)
-            .map_err(|e| format!("invalid .idx sidecar URI: {e}"))?
-            .get_all()
-            .await
-            .map_err(|e| format!(".idx sidecar fetch failed: {e}"))?;
+            .map_err(|e| ProbeError::Fatal(format!("invalid .idx sidecar URI: {e}")))?;
+        let raw = match idx_store.get_all_if_found().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(ProbeError::NotFound(format!(
+                    ".idx sidecar '{sidecar}' returned HTTP 404"
+                )));
+            }
+            Err(e) => {
+                return Err(ProbeError::Fatal(format!(".idx sidecar fetch failed: {e}")));
+            }
+        };
         let index = SidecarIndex::decode(&raw, std::path::Path::new(&sidecar))
-            .map_err(|e| format!("invalid .idx sidecar: {e}"))?;
+            .map_err(|e| ProbeError::Fatal(format!("invalid .idx sidecar: {e}")))?;
         return Ok(Some((index.offsets, index.file_len)));
     }
     #[cfg(not(feature = "object-store"))]
     let _ = (ssrf_policy, redactor, auth);
     if cfg.path.contains("://") {
-        return Err(
+        return Err(ProbeError::Fatal(
             "remote feeders need a coordinator built with the object-store feature".to_string(),
-        );
+        ));
     }
     let file_len = std::fs::metadata(&cfg.path)
-        .map_err(|e| format!("local feeder file unreadable: {e}"))?
+        .map_err(|e| ProbeError::Fatal(format!("local feeder file unreadable: {e}")))?
         .len();
     let mut index_cfg = cfg.clone();
     index_cfg.mode = FeederMode::PerVu;
     let feeder = Feeder::open_with_options(name, index_cfg, FeederOptions::default())
         .await
-        .map_err(|e| format!("local feeder index failed: {e}"))?;
+        .map_err(|e| ProbeError::Fatal(format!("local feeder index failed: {e}")))?;
     Ok(feeder.row_offsets().map(|o| (o.to_vec(), file_len)))
 }
 
@@ -359,9 +451,14 @@ async fn load_index(
 /// [`assign_global_vu_offsets`](crate::data_sync::assign_global_vu_offsets)) and return each
 /// worker's `StartRunCommand.feeder_shards`.
 ///
+/// For `per_vu` feeders, uses `slice.vus.max(slice.max_in_flight)` so constant-VU phases
+/// (`vus > 0`), arrival-rate phases (`vus == 0, max_in_flight > 0`), and mixed-phase specs
+/// (`max_in_flight > vus`) all receive enough disjoint slots (`H7`).
+///
 /// # Errors
 /// [`DataSyncError::InvalidConfig`] when a plan cannot be built (e.g. more than
-/// [`MAX_SHARD_WORKERS`](loadbench_core::feeders::shard::MAX_SHARD_WORKERS) workers).
+/// [`MAX_SHARD_WORKERS`](loadbench_core::feeders::shard::MAX_SHARD_WORKERS) workers, or
+/// a `per_vu` feeder with `0` total VUs and `0` total `max_in_flight`).
 pub fn plan_feeder_shards(
     sources: &[FeederShardSource],
     slices: &[WorkerSlice],
@@ -374,22 +471,28 @@ pub fn plan_feeder_shards(
     let mut ordered: Vec<&WorkerSlice> = slices.iter().collect();
     ordered.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     let mut vu_split = Vec::with_capacity(ordered.len());
-    let mut running = 0u64;
+    let mut total_slots = 0u64;
     for slice in &ordered {
-        let end = running.saturating_add(slice.vus);
-        vu_split.push((running, end));
-        running = end;
+        let slots = slice.vus.max(slice.max_in_flight);
+        let end = total_slots.saturating_add(slots);
+        vu_split.push((total_slots, end));
+        total_slots = end;
     }
     let workers = u32::try_from(ordered.len()).map_err(|_| {
         DataSyncError::InvalidConfig("too many workers for feeder sharding".to_string())
     })?;
     for source in sources {
+        if source.mode == FeederMode::PerVu && total_slots == 0 {
+            return Err(DataSyncError::InvalidConfig(
+                "per_vu feeder requires non-zero worker vus or max_in_flight".to_string(),
+            ));
+        }
         let plan = FeederShardPlan::plan_offsets(
             &source.offsets,
             source.file_len,
             source.mode,
             workers,
-            running,
+            total_slots,
             &vu_split,
             base_seed,
         )
@@ -656,6 +759,110 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("feeder 'users'"), "{err}");
+    }
+
+    #[test]
+    fn per_vu_plan_uses_max_in_flight_for_arrival_rate_and_rejects_zero_slots() {
+        let offsets: Arc<[u64]> = (0..6u64).map(|i| i * 2).collect::<Vec<_>>().into();
+        let sources = vec![FeederShardSource {
+            feeder_name: "f".into(),
+            mode: FeederMode::PerVu,
+            offsets,
+            file_len: 12,
+        }];
+        let arrival_slices = vec![
+            WorkerSlice {
+                worker_id: "w-b".to_string(),
+                rate_per_sec: 10,
+                vus: 0,
+                max_in_flight: 4,
+                max_rps: 10,
+                connections: None,
+            },
+            WorkerSlice {
+                worker_id: "w-a".to_string(),
+                rate_per_sec: 10,
+                vus: 0,
+                max_in_flight: 2,
+                max_rps: 10,
+                connections: None,
+            },
+        ];
+        let plans = plan_feeder_shards(&sources, &arrival_slices, 0).unwrap();
+        let a = shards_from_msgs(&plans["w-a"]).unwrap()["f"];
+        let b = shards_from_msgs(&plans["w-b"]).unwrap()["f"];
+        assert_eq!((a.vu_start, a.row_start, a.row_end), (0, 0, 2));
+        assert_eq!((b.vu_start, b.row_start, b.row_end), (2, 2, 6));
+
+        let zero_slices = vec![slice("w-a", 0), slice("w-b", 0)];
+        let err = plan_feeder_shards(&sources, &zero_slices, 0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("per_vu feeder requires non-zero worker vus or max_in_flight"),
+            "{err}"
+        );
+
+        // Mixed-phase specs (e.g. constant-vus=1 and arrival-rate max_in_flight=3) use max(vus, max_in_flight).
+        let mixed_slices = vec![
+            WorkerSlice {
+                worker_id: "w-a".to_string(),
+                rate_per_sec: 10,
+                vus: 1,
+                max_in_flight: 3,
+                max_rps: 10,
+                connections: None,
+            },
+            WorkerSlice {
+                worker_id: "w-b".to_string(),
+                rate_per_sec: 10,
+                vus: 1,
+                max_in_flight: 3,
+                max_rps: 10,
+                connections: None,
+            },
+        ];
+        let mixed_plans = plan_feeder_shards(&sources, &mixed_slices, 0).unwrap();
+        let ma = shards_from_msgs(&mixed_plans["w-a"]).unwrap()["f"];
+        let mb = shards_from_msgs(&mixed_plans["w-b"]).unwrap()["f"];
+        assert_eq!((ma.vu_start, ma.row_start, ma.row_end), (0, 0, 3));
+        assert_eq!((mb.vu_start, mb.row_start, mb.row_end), (3, 3, 6));
+    }
+
+    #[cfg(not(feature = "object-store"))]
+    #[tokio::test]
+    async fn slim_build_fails_fast_for_remote_zipf_per_vu_and_unique_feeders() {
+        for mode in [FeederMode::Zipf, FeederMode::PerVu, FeederMode::Unique] {
+            let mut spec: Spec = serde_json::from_value(serde_json::json!({
+                "version": "1",
+                "kind": "http",
+                "target": "http://127.0.0.1:1",
+                "phases": [{"name": "p", "executor": "constant-vus", "vus": 1, "duration": "1s"}],
+                "scenarios": [{"name": "s", "steps": [{"name": "a", "get": "/"}]}],
+            }))
+            .unwrap();
+            spec.feeders.insert(
+                "users".into(),
+                FeederConfig {
+                    path: "s3://bucket/users.csv".into(),
+                    mode,
+                    on_exhausted: loadbench_core::config::OnExhausted::Stop,
+                    sensitive_columns: Vec::new(),
+                    object_store: None,
+                },
+            );
+            let err = load_feeder_shard_sources(
+                &spec,
+                &SsrfPolicy::default(),
+                &Redactor::new(),
+                &ObjectStoreAuthOptions::default(),
+            )
+            .await
+            .expect_err("remote sharded feeder must fail fast without object-store feature");
+            assert!(
+                err.to_string().contains("object-store"),
+                "{mode:?}: expected object-store error, got {err}"
+            );
+        }
     }
 
     #[test]

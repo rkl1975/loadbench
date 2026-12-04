@@ -188,6 +188,62 @@ async fn stream_wasm_bundle_round_trip_and_unknown_hash() {
 }
 
 #[tokio::test]
+async fn stream_wasm_bundle_supports_4mib_chunked_and_rejects_oversize() {
+    assert_eq!(MAX_WASM_BUNDLE_MODULE_BYTES, 4 * 1024 * 1024);
+
+    // > 1 MiB and <= 4 MiB (2 MiB) streams across multiple 256 KiB chunks with SHA-256 verification.
+    let two_mib = 2 * 1024 * 1024;
+    let mut module = Vec::with_capacity(two_mib);
+    module.extend_from_slice(b"\0asm\x01\0\0\0");
+    for i in module.len()..two_mib {
+        module.push((i % 251) as u8);
+    }
+
+    let mut bundle = WasmBundle::default();
+    let hash = bundle.insert(&module).expect("2 MiB fits within 4 MiB cap");
+    let chunks = bundle.to_chunks("run-wasm-4m", &hash).unwrap();
+    assert_eq!(chunks.len(), two_mib / WASM_BUNDLE_CHUNK_BYTES);
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c.data.len() <= WASM_BUNDLE_CHUNK_BYTES)
+    );
+
+    // > 4 MiB is rejected by WasmBundle::insert and WasmBundle::insert_verified.
+    let oversize = vec![0u8; MAX_WASM_BUNDLE_MODULE_BYTES + 1];
+    let err = bundle
+        .insert(&oversize)
+        .expect_err("4 MiB + 1 must fail bundle cap");
+    assert!(err.to_string().contains("exceeding"), "{err}");
+
+    let state = Arc::new(CoordinatorState::new(
+        "run-wasm-4m",
+        Duration::from_millis(100),
+        None,
+    ));
+    state.register_wasm_bundle(bundle).await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (addr, handle) =
+        spawn_coordinator_server("127.0.0.1:0".parse().unwrap(), state, None, stop_rx)
+            .await
+            .unwrap();
+    let mut client = ClusterServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    let fetched = fetch_wasm_module_with_session(&mut client, "w1", "run-wasm-4m", &hash, None)
+        .await
+        .expect("2 MiB StreamWasmBundle succeeds");
+    assert_eq!(fetched.len(), two_mib);
+    assert_eq!(wasm_sha256_hex(&fetched), hash);
+    assert_eq!(fetched, module);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
 async fn worker_reset_clears_wasm_bundle() {
     let state = WorkerRuntimeState::new("w-reset");
     state

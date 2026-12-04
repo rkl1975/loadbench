@@ -16,14 +16,17 @@ use loadbench_core::config::{
     self, ConfigError, EnvLookup, EnvOptions, HooksConfig, MAX_YAML_BYTES, RhaiScriptSource, Spec,
     ValidatedSpec,
 };
-use loadbench_core::feeders::{Feeder, FeederError};
+use loadbench_core::feeders::{
+    Feeder, FeederError, FeederOptions, ObjectStoreAuthOptions, is_remote_uri,
+};
 use loadbench_core::metrics::ErrorRecord;
 use loadbench_core::safety::cost::request_max_tokens;
 use loadbench_core::safety::{
     CostLedger, CostReservation, EffectivePolicy, LlmDialTarget, OperatorPolicy, Redactor,
     SafetyPolicyError, SsrfPolicy, is_loopback_url, llm_dial_targets, plan_llm_costs,
-    ssrf_policy_for_telemetry,
+    ssrf_policy_for_telemetry, ssrf_policy_from_effective,
 };
+use loadbench_core::transport::{AwsCredentialProviderOptions, DnsMode, DnsResolver};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -219,6 +222,14 @@ impl SandboxEnv {
             redactor.add_env_secrets(std::env::vars());
         }
         redactor
+    }
+
+    /// Return an allowlist-filtered [`loadbench_core::transport::aws_credentials::EnvLookup`]
+    /// backed by this sandbox environment (un-allowlisted process variables return `None`).
+    #[must_use]
+    pub fn env_lookup(&self) -> loadbench_core::transport::aws_credentials::EnvLookup {
+        let env = self.clone();
+        Arc::new(move |name| <Self as EnvLookup>::get(&env, name))
     }
 }
 
@@ -769,6 +780,13 @@ impl McpSandbox {
         &self.env
     }
 
+    /// Return an allowlist-filtered [`loadbench_core::transport::aws_credentials::EnvLookup`]
+    /// for AWS credential providers (`auth.aws_sigv4` and `object_store` feeders).
+    #[must_use]
+    pub fn env_lookup(&self) -> loadbench_core::transport::aws_credentials::EnvLookup {
+        self.env.env_lookup()
+    }
+
     /// Validate a `loadbench.yaml` string under all MCP sandbox rules.
     pub fn validate_spec_yaml(
         &self,
@@ -923,11 +941,9 @@ impl McpSandbox {
                     if modules.contains_key(raw) {
                         continue;
                     }
-                    let bytes = self.jail.read_bytes_capped(
-                        raw,
-                        self.config.allow_object_store,
-                        MAX_JAILED_WASM_BYTES,
-                    )?;
+                    let bytes = self
+                        .jail
+                        .read_bytes_capped(raw, false, MAX_JAILED_WASM_BYTES)?;
                     inspect_wasm_module(&bytes, &format!("{path}/wasm_path"))?;
                     modules.insert(raw.clone(), Arc::from(bytes));
                 } else if let Some(inline) = &src.wasm_inline {
@@ -1103,18 +1119,80 @@ impl McpSandbox {
         effective
     }
 
-    /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
+    /// Open all feeders declared in `spec` through the `cap-std` workspace jail (or via
+    /// SSRF-pinned `object_store` when `is_remote_uri(&cfg.path)` and `--allow-object-store`
+    /// is enabled). Any `object_store.credentials_file` is always preloaded through the jail.
     pub async fn open_jailed_feeders(
         &self,
         spec: &Spec,
     ) -> Result<Vec<(String, Arc<Feeder>)>, SandboxError> {
+        if spec.feeders.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let effective = self.config.operator_policy.intersect(&spec.safety);
+        let ssrf_policy = ssrf_policy_from_effective(&effective);
+        let redactor = self.env.build_redactor();
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).map_err(|e| {
+            SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                "DNS resolver init failed: {e}"
+            )))
+        })?);
+
+        let mut secret_files_map = BTreeMap::new();
+        for cfg in spec.feeders.values() {
+            if let Some(cred_path) = cfg
+                .object_store
+                .as_ref()
+                .and_then(|o| o.credentials_file.as_deref())
+                && !secret_files_map.contains_key(cred_path)
+            {
+                let bytes = self.jail.read_bytes_capped(
+                    cred_path,
+                    false,
+                    loadbench_core::engine::secret_files::MAX_SECRET_FILE_BYTES as usize,
+                )?;
+                secret_files_map.insert(cred_path.to_string(), bytes);
+            }
+        }
+        let secret_files =
+            loadbench_core::engine::secret_files::SecretFileSource::preloaded(secret_files_map);
+
+        let feeder_opts = FeederOptions {
+            ssrf_policy: Some(ssrf_policy),
+            object_store_auth: ObjectStoreAuthOptions {
+                secret_files,
+                redactor: Some(redactor.clone()),
+                dns: Some(Arc::clone(&dns)),
+                aws: AwsCredentialProviderOptions {
+                    env: self.env_lookup(),
+                    redactor: Some(redactor),
+                    dns: Some(dns),
+                    ..Default::default()
+                },
+                custom_ca_pem: None,
+            },
+            ..Default::default()
+        };
+
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
-            let cap_file = self
-                .jail
-                .open_file(&cfg.path, self.config.allow_object_store)?;
-            let std_file = cap_file.into_std();
-            let feeder = Feeder::open_std_file(name.clone(), cfg.clone(), std_file).await?;
+            let feeder = if is_remote_uri(&cfg.path) {
+                if !self.config.allow_object_store {
+                    return Err(SandboxError::ObjectStoreDisabled(cfg.path.clone()));
+                }
+                Feeder::open_with_options(name.clone(), cfg.clone(), feeder_opts.clone()).await?
+            } else {
+                let cap_file = self.jail.open_file(&cfg.path, false)?;
+                let std_file = cap_file.into_std();
+                Feeder::open_std_file_with_options(
+                    name.clone(),
+                    cfg.clone(),
+                    std_file,
+                    feeder_opts.clone(),
+                )
+                .await?
+            };
             feeders.push((name.clone(), Arc::new(feeder)));
         }
         Ok(feeders)
@@ -1220,9 +1298,38 @@ impl McpSandbox {
             self.validate_spec_hook_paths(spec)?;
         }
 
+        if self.config.allow_wasm {
+            self.validate_spec_wasm_modules(spec, has_unresolved_env)?;
+        }
+
+        let feeder_ssrf =
+            ssrf_policy_from_effective(&self.config.operator_policy.intersect(&spec.safety));
         for cfg in spec.feeders.values() {
-            self.jail
-                .validate_readable(&cfg.path, self.config.allow_object_store)?;
+            if is_remote_uri(&cfg.path) {
+                if !self.config.allow_object_store {
+                    return Err(SandboxError::ObjectStoreDisabled(cfg.path.clone()));
+                }
+                if has_http_scheme(&cfg.path) {
+                    validate_remote_feeder_url(&cfg.path, &feeder_ssrf, has_unresolved_env)?;
+                }
+                if let Some(endpoint) = cfg
+                    .object_store
+                    .as_ref()
+                    .and_then(|o| o.endpoint_url.as_deref())
+                {
+                    validate_remote_feeder_url(endpoint, &feeder_ssrf, has_unresolved_env)?;
+                }
+            } else {
+                self.jail.validate_readable(&cfg.path, false)?;
+            }
+            if let Some(cred) = cfg
+                .object_store
+                .as_ref()
+                .and_then(|o| o.credentials_file.as_deref())
+                && !(has_unresolved_env && cred.contains("${"))
+            {
+                self.jail.validate_readable(cred, false)?;
+            }
         }
 
         if let Some(grpc) = &spec.grpc {
@@ -1354,10 +1461,39 @@ impl McpSandbox {
         }
 
         if let Some(feeders) = doc.get("feeders").and_then(serde_json::Value::as_object) {
+            let doc_safety = safety_config_from_document(doc);
+            let doc_ssrf =
+                ssrf_policy_from_effective(&self.config.operator_policy.intersect(&doc_safety));
             for cfg in feeders.values() {
                 if let Some(path) = cfg.get("path").and_then(serde_json::Value::as_str) {
-                    self.jail
-                        .validate_readable(path, self.config.allow_object_store)?;
+                    if is_remote_uri(path) {
+                        if !self.config.allow_object_store {
+                            return Err(SandboxError::ObjectStoreDisabled(path.to_string()));
+                        }
+                        if has_http_scheme(path) {
+                            validate_remote_feeder_url(path, &doc_ssrf, has_unresolved_env)?;
+                        }
+                    } else {
+                        self.jail.validate_readable(path, false)?;
+                    }
+                }
+                if let Some(os) = cfg
+                    .get("object_store")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    if self.config.allow_object_store
+                        && let Some(endpoint) =
+                            os.get("endpoint_url").and_then(serde_json::Value::as_str)
+                    {
+                        validate_remote_feeder_url(endpoint, &doc_ssrf, has_unresolved_env)?;
+                    }
+                    if let Some(cred_path) = os
+                        .get("credentials_file")
+                        .and_then(serde_json::Value::as_str)
+                        && !(has_unresolved_env && cred_path.contains("${"))
+                    {
+                        self.jail.validate_readable(cred_path, false)?;
+                    }
                 }
             }
         }
@@ -1397,13 +1533,18 @@ impl McpSandbox {
             }
         }
 
-        self.scan_json_value_with_ctx(doc, HookScanCtx::None)
+        self.scan_json_value_with_ctx(doc, HookScanCtx::None, has_unresolved_env)?;
+        if self.config.allow_wasm {
+            self.validate_document_wasm_modules(doc, has_unresolved_env)?;
+        }
+        Ok(())
     }
 
     fn scan_json_value_with_ctx(
         &self,
         value: &serde_json::Value,
         hook_ctx: HookScanCtx,
+        has_unresolved_env: bool,
     ) -> Result<(), SandboxError> {
         match value {
             serde_json::Value::Object(map) => {
@@ -1419,7 +1560,9 @@ impl McpSandbox {
                         self.check_json_hook_value(v)?;
                     }
                     if JAILED_PATH_KEYS.contains(&key_lower.as_str()) {
-                        if matches!(key_lower.as_str(), "proto_files" | "descriptor_set") {
+                        if key_lower == "wasm_path" {
+                            self.validate_json_file_paths_capped_for_wasm(v, has_unresolved_env)?;
+                        } else if matches!(key_lower.as_str(), "proto_files" | "descriptor_set") {
                             self.validate_json_file_paths_capped(v, MAX_JAILED_READ_BYTES)?;
                         } else {
                             self.validate_json_file_paths(v)?;
@@ -1451,15 +1594,142 @@ impl McpSandbox {
                     } else {
                         HookScanCtx::None
                     };
-                    self.scan_json_value_with_ctx(v, next_ctx)?;
+                    self.scan_json_value_with_ctx(v, next_ctx, has_unresolved_env)?;
                 }
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    self.scan_json_value_with_ctx(item, HookScanCtx::None)?;
+                    self.scan_json_value_with_ctx(item, HookScanCtx::None, has_unresolved_env)?;
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn validate_json_file_paths_capped_for_wasm(
+        &self,
+        value: &serde_json::Value,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
+        let check = |path_val: &str| -> Result<(), SandboxError> {
+            if has_unresolved_env && path_val.contains("${") {
+                return Ok(());
+            }
+            self.jail
+                .validate_readable_capped(path_val, false, MAX_JAILED_WASM_BYTES)
+        };
+        match value {
+            serde_json::Value::String(path_val) => check(path_val),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(path_val) = item.as_str() {
+                        check(path_val)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_spec_wasm_modules(
+        &self,
+        spec: &Spec,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
+        let mut checked_paths: BTreeSet<String> = BTreeSet::new();
+        for (block_path, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+            for (field, src) in hooks.sources() {
+                let path = format!("{block_path}/{field}");
+                if let Some(raw) = &src.wasm_path {
+                    if has_unresolved_env && raw.contains("${") {
+                        continue;
+                    }
+                    if !checked_paths.insert(raw.clone()) {
+                        continue;
+                    }
+                    let bytes = self
+                        .jail
+                        .read_bytes_capped(raw, false, MAX_JAILED_WASM_BYTES)?;
+                    inspect_wasm_module(&bytes, &format!("{path}/wasm_path"))?;
+                } else if let Some(inline) = &src.wasm_inline {
+                    if has_unresolved_env && inline.contains("${") {
+                        continue;
+                    }
+                    inspect_inline_wasm_module(inline, &format!("{path}/wasm_inline"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_document_wasm_modules(
+        &self,
+        doc: &serde_json::Value,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
+        use serde_json::Value;
+        let mut blocks: Vec<(String, &Value)> = Vec::new();
+        if let Some(h) = doc.get("hooks").filter(|v| !v.is_null()) {
+            blocks.push(("/hooks".to_string(), h));
+        }
+        for section in ["setup", "teardown"] {
+            if let Some(steps) = doc.get(section).and_then(Value::as_array) {
+                for (idx, step) in steps.iter().enumerate() {
+                    if let Some(h) = step.get("hooks").filter(|v| !v.is_null()) {
+                        blocks.push((format!("/{section}/{idx}/hooks"), h));
+                    }
+                }
+            }
+        }
+        if let Some(h) = doc
+            .get("auth")
+            .and_then(|a| a.get("step"))
+            .and_then(|s| s.get("hooks"))
+            .filter(|v| !v.is_null())
+        {
+            blocks.push(("/auth/step/hooks".to_string(), h));
+        }
+        if let Some(scenarios) = doc.get("scenarios").and_then(Value::as_array) {
+            for (s_idx, scenario) in scenarios.iter().enumerate() {
+                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                    for (st_idx, step) in steps.iter().enumerate() {
+                        if let Some(h) = step.get("hooks").filter(|v| !v.is_null()) {
+                            blocks.push((format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"), h));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut checked_paths: BTreeSet<String> = BTreeSet::new();
+        for (block_path, hooks) in blocks {
+            for field in ["before_request", "after_response"] {
+                let Some(obj) = hooks.get(field).and_then(Value::as_object) else {
+                    continue;
+                };
+                if let Some(raw) = obj.get("wasm_path").and_then(Value::as_str) {
+                    if has_unresolved_env && raw.contains("${") {
+                        continue;
+                    }
+                    if !checked_paths.insert(raw.to_string()) {
+                        continue;
+                    }
+                    let bytes = self
+                        .jail
+                        .read_bytes_capped(raw, false, MAX_JAILED_WASM_BYTES)?;
+                    inspect_wasm_module(&bytes, &format!("{block_path}/{field}/wasm_path"))?;
+                } else if let Some(inline) = obj.get("wasm_inline").and_then(Value::as_str) {
+                    if has_unresolved_env && inline.contains("${") {
+                        continue;
+                    }
+                    inspect_inline_wasm_module(
+                        inline,
+                        &format!("{block_path}/{field}/wasm_inline"),
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -1923,6 +2193,56 @@ fn validate_telemetry_endpoint(
             .validate_url_pre_dns(&parsed)
             .map_err(|err| SandboxError::TelemetrySsrf(redactor.scrub_str(&err.to_string())))
     }
+}
+
+fn has_http_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn validate_remote_feeder_url(
+    raw_url: &str,
+    policy: &SsrfPolicy,
+    has_unresolved_env: bool,
+) -> Result<(), SandboxError> {
+    let trimmed = raw_url.trim();
+    let effective_url: Cow<'_, str> = if has_unresolved_env && trimmed.contains("${") {
+        match prepare_unresolved_telemetry_url(trimmed) {
+            Some(url) => url,
+            None => return Ok(()),
+        }
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let port_was_placeholder = matches!(effective_url, Cow::Owned(_));
+    let parsed = url::Url::parse(effective_url.as_ref()).map_err(|err| {
+        SandboxError::Feeder(FeederError::InvalidConfig(format!(
+            "invalid remote feeder URL '{raw_url}': {err}"
+        )))
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                "unsupported scheme '{other}' in remote feeder URL '{raw_url}' (expected http or https)"
+            ))));
+        }
+    }
+    if let Err(err) = policy.validate_url_pre_dns(&parsed) {
+        if port_was_placeholder
+            && matches!(
+                err,
+                loadbench_core::safety::SsrfError::BlockedIp {
+                    reason: loadbench_core::safety::SsrfBlockReason::LoopbackPortNotAllowed,
+                    ..
+                }
+            )
+        {
+            return Ok(());
+        }
+        return Err(SandboxError::Feeder(FeederError::Ssrf(err)));
+    }
+    Ok(())
 }
 
 /// JSON-document form of [`llm_dial_targets`], used when `validate_spec` runs with

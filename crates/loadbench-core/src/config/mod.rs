@@ -21,7 +21,9 @@ pub use env::{EnvLookup, EnvOptions, EnvViolation, ProcessEnv, resolve_and_coerc
 pub use lifecycle::{
     AuthConfig, AwsCredentialSource, AwsSigV4Config, DEFAULT_TOKEN_VAR, JwtAssertionConfig,
     MtlsClientRotationConfig, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, Setup,
-    Teardown, validate_hooks, validate_lifecycle, validate_step, validate_step_for_kind,
+    Teardown, WORKER_PRELOADED_MTLS_CERT_PATH, WORKER_PRELOADED_MTLS_KEY_PATH,
+    WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH, validate_hooks, validate_lifecycle, validate_step,
+    validate_step_for_kind,
 };
 pub use types::{
     AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
@@ -335,6 +337,8 @@ pub struct CompiledFeatures {
     pub m5_spec: bool,
     /// Built with the `wasm-hooks` feature (fuel-metered `wasmi` hook runtime, M9).
     pub wasm_hooks: bool,
+    /// Built with the `object-store` feature (SSRF-pinned remote object-store feeders, M9).
+    pub object_store: bool,
 }
 
 impl CompiledFeatures {
@@ -349,11 +353,12 @@ impl CompiledFeatures {
             llm: cfg!(feature = "llm"),
             m5_spec: true,
             wasm_hooks: cfg!(feature = "wasm-hooks"),
+            object_store: cfg!(feature = "object-store"),
         }
     }
 
     /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm" |
-    /// "m5-spec" | "wasm-hooks"`) is enabled.
+    /// "m5-spec" | "wasm-hooks" | "object-store" | "object_store"`) is enabled.
     #[must_use]
     pub fn supports(&self, feature: &str) -> bool {
         match feature {
@@ -364,8 +369,19 @@ impl CompiledFeatures {
             "llm" => self.llm,
             "m5-spec" => self.m5_spec,
             "wasm-hooks" => self.wasm_hooks,
+            "object-store" | "object_store" => self.object_store,
             _ => false,
         }
+    }
+
+    /// Return the subset of `required` feature names that this build does not support.
+    #[must_use]
+    pub fn missing_from(&self, required: &[&'static str]) -> Vec<&'static str> {
+        required
+            .iter()
+            .copied()
+            .filter(|feature| !self.supports(feature))
+            .collect()
     }
 }
 
@@ -498,7 +514,21 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         required.push(("wasm-hooks", "wasm_hooks", path));
     }
 
-    // 5. v0.5 spec fields, which older cluster workers would silently ignore.
+    // 5. object-store (remote feeder URIs or feeder `object_store` auth blocks)
+    if let Some((name, cfg)) = spec
+        .feeders
+        .iter()
+        .find(|(_, cfg)| crate::feeders::is_remote_uri(&cfg.path) || cfg.object_store.is_some())
+    {
+        let pointer = if crate::feeders::is_remote_uri(&cfg.path) {
+            format!("/feeders/{}/path", escape_json_pointer(name))
+        } else {
+            format!("/feeders/{}/object_store", escape_json_pointer(name))
+        };
+        required.push(("object-store", "object_store", pointer));
+    }
+
+    // 6. v0.5 spec fields, which older cluster workers would silently ignore.
     if let Some((capability, path)) = first_v05_field(spec) {
         required.push(("m5-spec", capability, path));
     }
@@ -965,8 +995,16 @@ pub fn required_run_features(
 /// Mirrors [`check_spec_features`] for documents that contain unresolved `${ENV_VAR}` placeholders
 /// in typed (`intOrEnv`/`numberOrEnv`/`boolOrEnv`) fields and cannot yet deserialize into [`Spec`].
 pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
+    check_value_features_against(value, CompiledFeatures::current())
+}
+
+/// [`check_value_features`] against an explicit feature set (e.g. a slim build's).
+pub fn check_value_features_against(
+    value: &Value,
+    compiled: CompiledFeatures,
+) -> Result<(), ConfigError> {
     // Checked before `protocols`: `llm` implies `protocols`, so naming `llm` is the actionable fix.
-    if !cfg!(feature = "llm") {
+    if !compiled.llm {
         if value.get("kind").and_then(Value::as_str) == Some("llm") {
             return Err(ConfigError::UnsupportedFeature {
                 feature: "llm",
@@ -1044,7 +1082,7 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    if !cfg!(feature = "protocols") {
+    if !compiled.protocols {
         if let Some(kind) = value.get("kind").and_then(Value::as_str) {
             match kind {
                 "grpc" => {
@@ -1111,14 +1149,14 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    if !cfg!(feature = "http3") && value.get("kind").and_then(Value::as_str) == Some("http3") {
+    if !compiled.http3 && value.get("kind").and_then(Value::as_str) == Some("http3") {
         return Err(ConfigError::UnsupportedFeature {
             feature: "http3",
             capability: "http3",
             path: "/kind".to_string(),
         });
     }
-    if !cfg!(feature = "http3")
+    if !compiled.http3
         && let Some(scenarios) = value.get("scenarios").and_then(Value::as_array)
     {
         for (s_idx, scenario) in scenarios.iter().enumerate() {
@@ -1135,7 +1173,7 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    if !cfg!(feature = "telemetry")
+    if !compiled.telemetry
         && let Some(tel) = value.get("telemetry").filter(|v| !v.is_null())
     {
         let (capability, path) = if tel
@@ -1160,23 +1198,53 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         });
     }
 
-    if !cfg!(feature = "scripting") || !cfg!(feature = "wasm-hooks") {
+    if !compiled.scripting || !compiled.wasm_hooks {
         for (path, hooks) in value_hooks_blocks(value) {
             let (needs_rhai, wasm_key) = classify_hooks_value(hooks);
-            if !cfg!(feature = "scripting") && needs_rhai {
+            if !compiled.scripting && needs_rhai {
                 return Err(ConfigError::UnsupportedFeature {
                     feature: "scripting",
                     capability: "hooks",
                     path,
                 });
             }
-            if !cfg!(feature = "wasm-hooks")
+            if !compiled.wasm_hooks
                 && let Some(suffix) = wasm_key
             {
                 return Err(ConfigError::UnsupportedFeature {
                     feature: "wasm-hooks",
                     capability: "wasm_hooks",
                     path: format!("{path}{suffix}"),
+                });
+            }
+        }
+    }
+
+    if !compiled.object_store
+        && let Some(feeders) = value.get("feeders").and_then(Value::as_object)
+    {
+        let mut names: Vec<&String> = feeders.keys().collect();
+        names.sort();
+        for name in names {
+            let Some(cfg) = feeders.get(name) else {
+                continue;
+            };
+            if cfg
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(crate::feeders::is_remote_uri)
+            {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "object-store",
+                    capability: "object_store",
+                    path: format!("/feeders/{}/path", escape_json_pointer(name)),
+                });
+            }
+            if cfg.get("object_store").is_some_and(|v| !v.is_null()) {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "object-store",
+                    capability: "object_store",
+                    path: format!("/feeders/{}/object_store", escape_json_pointer(name)),
                 });
             }
         }
@@ -4215,6 +4283,7 @@ replay:
             llm: false,
             m5_spec: true,
             wasm_hooks: false,
+            object_store: false,
         };
         assert!(matches!(
             check_spec_features_against(&s, slim),
@@ -4429,5 +4498,119 @@ phases:
             .collect();
         assert!(features.contains(&"scripting"));
         assert!(features.contains(&"wasm-hooks"));
+    }
+
+    #[test]
+    fn object_store_feature_parity_covers_specs_values_and_compiled_features() {
+        assert_eq!(
+            CompiledFeatures::current().object_store,
+            cfg!(feature = "object-store")
+        );
+        assert_eq!(
+            CompiledFeatures::current().supports("object-store"),
+            cfg!(feature = "object-store")
+        );
+        assert_eq!(
+            CompiledFeatures::current().supports("object_store"),
+            cfg!(feature = "object-store")
+        );
+        let no_obj = CompiledFeatures {
+            object_store: false,
+            ..CompiledFeatures::current()
+        };
+        assert_eq!(
+            no_obj.missing_from(&["object-store", "m5-spec"]),
+            vec!["object-store"]
+        );
+        let with_obj = CompiledFeatures {
+            object_store: true,
+            ..no_obj
+        };
+        assert!(
+            with_obj
+                .missing_from(&["object-store", "m5-spec"])
+                .is_empty()
+        );
+
+        let s3_yaml = format!(
+            "{BASE}feeders:\n  users:\n    path: \"s3://bucket/users.csv\"\n    mode: \"unique\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/{{{{users.id}}}}\"\n"
+        );
+        let s3_spec: Spec = serde_json::from_value(validate_str(&s3_yaml).unwrap().value).unwrap();
+        assert_eq!(
+            required_spec_features(&s3_spec),
+            vec![(
+                "object-store",
+                "object_store",
+                "/feeders/users/path".to_string()
+            )]
+        );
+        let err = check_spec_features_against(&s3_spec, no_obj).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("object-store") && msg.contains("object_store"),
+            "{msg}"
+        );
+        assert!(matches!(
+            err,
+            ConfigError::UnsupportedFeature {
+                feature: "object-store",
+                capability: "object_store",
+                ref path,
+            } if path == "/feeders/users/path"
+        ));
+        assert!(check_spec_features_against(&s3_spec, with_obj).is_ok());
+
+        // Remote https:// anonymous feeder also requires object-store.
+        let https_val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "https://api.example.com",
+            "feeders": { "u": { "path": "https://cdn.example.com/u.csv" } },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        let val_err = check_value_features_against(&https_val, no_obj).unwrap_err();
+        assert!(matches!(
+            val_err,
+            ConfigError::UnsupportedFeature {
+                feature: "object-store",
+                capability: "object_store",
+                ref path,
+            } if path == "/feeders/u/path"
+        ));
+        assert!(check_value_features_against(&https_val, with_obj).is_ok());
+
+        // Feeder with unresolved path + object_store block also requires object-store.
+        let unresolved_store_val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "https://api.example.com",
+            "feeders": {
+                "u": {
+                    "path": "${FEEDER_URI}",
+                    "object_store": { "region": "us-east-1" }
+                }
+            },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        let store_err = check_value_features_against(&unresolved_store_val, no_obj).unwrap_err();
+        assert!(matches!(
+            store_err,
+            ConfigError::UnsupportedFeature {
+                feature: "object-store",
+                capability: "object_store",
+                ref path,
+            } if path == "/feeders/u/object_store"
+        ));
+        assert!(check_value_features_against(&unresolved_store_val, with_obj).is_ok());
+
+        // Local file feeder does not require object-store.
+        let local_val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "https://api.example.com",
+            "feeders": { "u": { "path": "data/users.csv" } },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        assert!(check_value_features_against(&local_val, no_obj).is_ok());
     }
 }

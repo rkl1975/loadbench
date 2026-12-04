@@ -165,3 +165,126 @@ fn token_var_defaults_and_validation() {
         "{OAUTH}    token_var: \"bad-name\"\n"
     )));
 }
+
+#[test]
+fn h1_and_h4_worker_side_strips_secrets_and_coordinator_paths() {
+    // 1. Implicit Static (`credentials: None` + `access_key_id: Some(...)`) + mTLS paths.
+    let spec = parse(&yaml_with_auth(
+        "  aws_sigv4:\n    region: \"us-east-1\"\n    service: \"s3\"\n    access_key_id: \"AKIDEXAMPLE\"\n    secret_access_key: \"aws-secret-not-real\"\n    session_token: \"session-token-not-real\"\n  mtls_client_rotation:\n    client_cert: \"/host/coordinator/certs/client.pem\"\n    client_key: \"/host/coordinator/certs/client.key\"\n    refresh_interval: \"15s\"\n",
+    ));
+    let worker = spec.auth.as_ref().unwrap().worker_side().unwrap();
+    let aws = worker.aws_sigv4.as_ref().unwrap();
+    assert_eq!(aws.credentials, Some(AwsCredentialSource::Static));
+    assert_eq!(aws.credential_source(), AwsCredentialSource::Static);
+    assert!(aws.access_key_id.is_none());
+    assert!(aws.secret_access_key.is_none());
+    assert!(aws.session_token.is_none());
+    let mtls = worker.mtls_client_rotation.as_ref().unwrap();
+    assert_eq!(mtls.client_cert, lifecycle::WORKER_PRELOADED_MTLS_CERT_PATH);
+    assert_eq!(mtls.client_key, lifecycle::WORKER_PRELOADED_MTLS_KEY_PATH);
+    assert_eq!(mtls.refresh_interval.as_deref(), Some("15s"));
+
+    // 2. WebIdentity with explicit `web_identity_token_file` strips coordinator path to sentinel.
+    let wi_spec = parse(&yaml_with_auth(
+        "  aws_sigv4:\n    region: \"us-west-2\"\n    service: \"execute-api\"\n    credentials: \"web_identity\"\n    role_arn: \"arn:aws:iam::123456789012:role/test\"\n    web_identity_token_file: \"/var/run/secrets/eks.amazonaws.com/token\"\n",
+    ));
+    let wi_worker = wi_spec.auth.as_ref().unwrap().worker_side().unwrap();
+    let wi_aws = wi_worker.aws_sigv4.as_ref().unwrap();
+    assert_eq!(wi_aws.credentials, Some(AwsCredentialSource::WebIdentity));
+    assert_eq!(
+        wi_aws.role_arn.as_deref(),
+        Some("arn:aws:iam::123456789012:role/test")
+    );
+    assert_eq!(
+        wi_aws.web_identity_token_file.as_deref(),
+        Some(lifecycle::WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH)
+    );
+}
+
+#[test]
+fn m7_aws_sigv4_region_format_is_validated_and_allows_placeholders() {
+    for good in ["us-east-1", "eu-central-2", "us-gov-west-1", "cn-north-1"] {
+        let yaml = yaml_with_auth(&SIGV4.replace("us-east-1", good));
+        validate_spec_semantics(&parse(&yaml)).unwrap_or_else(|e| panic!("{good}: {e:?}"));
+    }
+
+    for bad in [
+        "../evil",
+        "us-east-1/foo",
+        "us-east-1.evil.com?",
+        "us east 1",
+        "us_east_1",
+        &"a".repeat(65),
+    ] {
+        let yaml = yaml_with_auth(&SIGV4.replace("us-east-1", bad));
+        match validate_spec_semantics(&parse(&yaml)) {
+            Err(ConfigError::SemanticValidation {
+                instance_path,
+                message,
+            }) => {
+                assert_eq!(instance_path, "/auth/aws_sigv4/region", "{bad}");
+                assert!(message.contains("region"), "{bad}: {message}");
+            }
+            other => panic!("expected semantic validation failure for '{bad}', got {other:?}"),
+        }
+    }
+
+    // Placeholders like `${AWS_REGION}` must remain allowed when `allow_unresolved` is set.
+    let placeholder_yaml = yaml_with_auth(&SIGV4.replace("us-east-1", "${AWS_REGION}"));
+    let empty_env = std::collections::HashMap::<String, String>::new();
+    let validated = validate_str_with_env(
+        &placeholder_yaml,
+        &empty_env,
+        EnvOptions {
+            allow_unresolved_env: true,
+        },
+    )
+    .expect("placeholder region must validate when allow_unresolved=true");
+    assert!(validated.has_unresolved_env);
+
+    // Without `allow_unresolved`, an unresolved placeholder fails env resolution (and literal
+    // `${AWS_REGION}` passed to `validate_spec_semantics` directly fails region format).
+    assert!(validate_spec_semantics(&parse(&placeholder_yaml)).is_err());
+}
+
+#[test]
+fn l4_role_arn_and_web_identity_token_file_rejected_outside_web_identity() {
+    for src in ["env", "imds"] {
+        let base = SIGV4.replace("\"env\"", &format!("\"{src}\""));
+        let with_role = yaml_with_auth(&format!(
+            "{base}    role_arn: \"arn:aws:iam::123456789012:role/test\"\n"
+        ));
+        match validate_spec_semantics(&parse(&with_role)) {
+            Err(ConfigError::SemanticValidation { instance_path, .. }) => {
+                assert_eq!(instance_path, "/auth/aws_sigv4/role_arn");
+            }
+            other => panic!("expected role_arn rejection for {src}, got {other:?}"),
+        }
+        let with_tok = yaml_with_auth(&format!(
+            "{base}    web_identity_token_file: \"/tmp/token\"\n"
+        ));
+        match validate_spec_semantics(&parse(&with_tok)) {
+            Err(ConfigError::SemanticValidation { instance_path, .. }) => {
+                assert_eq!(instance_path, "/auth/aws_sigv4/web_identity_token_file");
+            }
+            other => panic!("expected token_file rejection for {src}, got {other:?}"),
+        }
+    }
+
+    // Also check static credentials.
+    let static_with_role = yaml_with_auth(
+        "  aws_sigv4:\n    region: \"us-east-1\"\n    service: \"s3\"\n    credentials: \"static\"\n    access_key_id: \"AKIDEXAMPLE\"\n    secret_access_key: \"test-secret-not-real\"\n    role_arn: \"arn:aws:iam::123456789012:role/test\"\n",
+    );
+    match validate_spec_semantics(&parse(&static_with_role)) {
+        Err(ConfigError::SemanticValidation { instance_path, .. }) => {
+            assert_eq!(instance_path, "/auth/aws_sigv4/role_arn");
+        }
+        other => panic!("expected role_arn rejection for static, got {other:?}"),
+    }
+
+    // Valid web_identity accepts both.
+    let valid_wi = yaml_with_auth(
+        "  aws_sigv4:\n    region: \"us-east-1\"\n    service: \"sts\"\n    credentials: \"web_identity\"\n    role_arn: \"arn:aws:iam::123456789012:role/test\"\n    web_identity_token_file: \"/tmp/token\"\n",
+    );
+    validate_spec_semantics(&parse(&valid_wi)).expect("web_identity accepts both fields");
+}

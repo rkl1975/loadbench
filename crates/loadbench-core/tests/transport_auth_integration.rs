@@ -595,12 +595,15 @@ async fn imds_v2_flow_works_against_loopback_mock_when_explicitly_allowed() {
 fn sts_responder(calls: Arc<AtomicUsize>, expiry: &'static str) -> Responder {
     Arc::new(move |req| {
         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let q = req.target.split_once('?').map_or("", |(_, q)| q);
-        let ok = req.method == "GET"
-            && q.contains("Action=AssumeRoleWithWebIdentity")
-            && q.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Ftest")
-            && q.contains("WebIdentityToken=web-identity-token-not-real")
-            && q.contains("Version=2011-06-15");
+        let body_str = String::from_utf8_lossy(&req.body);
+        let ok = req.method == "POST"
+            && !req.target.contains('?')
+            && req.header("content-type")
+                == Some("application/x-www-form-urlencoded; charset=utf-8")
+            && body_str.contains("Action=AssumeRoleWithWebIdentity")
+            && body_str.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Ftest")
+            && body_str.contains("WebIdentityToken=web-identity-token-not-real")
+            && body_str.contains("Version=2011-06-15");
         if !ok {
             return (
                 400,
@@ -677,11 +680,10 @@ async fn web_identity_flow_against_mock_sts() {
     assert_eq!(creds.session_token.as_deref(), Some("sts-token-not-real-1"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let req = seen.lock().unwrap()[0].clone();
-    assert!(
-        req.target.contains("RoleSessionName=lb-test"),
-        "{}",
-        req.target
-    );
+    assert_eq!(req.method, "POST");
+    assert!(!req.target.contains('?'), "{}", req.target);
+    let body_str = String::from_utf8_lossy(&req.body);
+    assert!(body_str.contains("RoleSessionName=lb-test"), "{body_str}");
 }
 
 #[tokio::test]

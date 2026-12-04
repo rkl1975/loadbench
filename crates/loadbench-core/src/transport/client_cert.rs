@@ -57,6 +57,9 @@ pub enum ClientCertError {
     KeyMismatch(String),
 }
 
+/// Validated `(cert_pem, key_pem)` pair with zeroizing key bytes.
+pub type ClientCertPemPair = (Vec<u8>, Zeroizing<Vec<u8>>);
+
 /// Rotating mTLS client identity implementing [`ResolvesClientCert`].
 pub struct RotatingClientCert {
     current: ArcSwap<CertifiedKey>,
@@ -65,6 +68,8 @@ pub struct RotatingClientCert {
     secret_files: SecretFileSource,
     last_seen: Mutex<Option<(FileStamp, FileStamp)>>,
     last_error: Mutex<Option<String>>,
+    reload_lock: Mutex<()>,
+    cached_pem: Mutex<Option<ClientCertPemPair>>,
 }
 
 impl fmt::Debug for RotatingClientCert {
@@ -84,7 +89,10 @@ struct FileStamp {
     len: u64,
 }
 
-fn stamp(path: &str) -> Option<FileStamp> {
+fn stamp(path: &str, secret_files: &SecretFileSource) -> Option<FileStamp> {
+    if secret_files.forbids_filesystem() {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     Some(FileStamp {
         modified: meta.modified().ok(),
@@ -104,7 +112,11 @@ impl RotatingClientCert {
     ) -> Result<Self, ClientCertError> {
         let cert_path = cert_path.into();
         let key_path = key_path.into();
-        let stamps = stamp(&cert_path).zip(stamp(&key_path));
+        let stamps = if secret_files.forbids_filesystem() {
+            None
+        } else {
+            stamp(&cert_path, &secret_files).zip(stamp(&key_path, &secret_files))
+        };
         let cert_pem = secret_files.read(&cert_path)?;
         let key_pem = secret_files.read(&key_path)?;
         let key = certified_key_from_pem(&cert_pem, &key_pem)?;
@@ -115,6 +127,8 @@ impl RotatingClientCert {
             secret_files,
             last_seen: Mutex::new(stamps),
             last_error: Mutex::new(None),
+            reload_lock: Mutex::new(()),
+            cached_pem: Mutex::new(Some((cert_pem.to_vec(), key_pem))),
         })
     }
 
@@ -132,6 +146,8 @@ impl RotatingClientCert {
             secret_files: SecretFileSource::default(),
             last_seen: Mutex::new(None),
             last_error: Mutex::new(None),
+            reload_lock: Mutex::new(()),
+            cached_pem: Mutex::new(Some((cert_pem.to_vec(), Zeroizing::new(key_pem.to_vec())))),
         })
     }
 
@@ -153,6 +169,15 @@ impl RotatingClientCert {
         self.current().cert.first().map(|c| c.as_ref().to_vec())
     }
 
+    /// The last validated `(cert_pem, key_pem)` pair installed in this resolver.
+    #[must_use]
+    pub fn current_pem(&self) -> Option<ClientCertPemPair> {
+        self.cached_pem
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// The last reload error recorded by the background watcher, if the most recent attempt
     /// failed (`None` after a successful reload).
     #[must_use]
@@ -165,27 +190,38 @@ impl RotatingClientCert {
 
     /// Re-read the certificate and key files, validate the pair, and swap atomically.
     ///
-    /// Returns `Ok(false)` for PEM-only resolvers (no files to read).
+    /// Returns `Ok(false)` for PEM-only resolvers or jailed (`forbids_filesystem()`) sources
+    /// (no filesystem files to re-read).
     ///
     /// # Errors
-    /// Any [`ClientCertError`]; the previous identity is retained.
+    /// Any [`ClientCertError`]; the previous identity and `last_seen` stamp are retained so
+    /// subsequent polls retry after a torn write.
     pub fn reload(&self) -> Result<bool, ClientCertError> {
         let Some((cert_path, key_path)) = &self.paths else {
             return Ok(false);
         };
-        let stamps = stamp(cert_path).zip(stamp(key_path));
+        if self.secret_files.forbids_filesystem() {
+            return Ok(false);
+        }
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stamps = stamp(cert_path, &self.secret_files).zip(stamp(key_path, &self.secret_files));
         let result = (|| {
             let cert_pem = self.secret_files.read(cert_path)?;
             let key_pem = self.secret_files.read(key_path)?;
-            certified_key_from_pem(&cert_pem, &key_pem)
+            let key = certified_key_from_pem(&cert_pem, &key_pem)?;
+            Ok((key, (cert_pem.to_vec(), key_pem)))
         })();
-        // Record the stamps even on failure so a broken pair is not retried every tick;
-        // the next file change (or SIGHUP) triggers a new attempt.
+        self.install(result)?;
+        // Update `last_seen` ONLY after `certified_key_from_pem` + `install` succeed so a
+        // torn write mid-rotation is retried on the next poll / SIGHUP.
         *self
             .last_seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = stamps;
-        self.install(result).map(|()| true)
+        Ok(true)
     }
 
     /// Validate pre-loaded PEM bytes and swap atomically (worker `SecretSetUpdate` path).
@@ -193,20 +229,30 @@ impl RotatingClientCert {
     /// # Errors
     /// Any validation [`ClientCertError`]; the previous identity is retained.
     pub fn reload_from_pem(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), ClientCertError> {
-        self.install(certified_key_from_pem(cert_pem, key_pem))
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let result = certified_key_from_pem(cert_pem, key_pem)
+            .map(|key| (key, (cert_pem.to_vec(), Zeroizing::new(key_pem.to_vec()))));
+        self.install(result)
     }
 
     fn install(
         &self,
-        result: Result<CertifiedKey, ClientCertError>,
+        result: Result<(CertifiedKey, ClientCertPemPair), ClientCertError>,
     ) -> Result<(), ClientCertError> {
         let mut last_error = self
             .last_error
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match result {
-            Ok(key) => {
+            Ok((key, pem)) => {
                 self.current.store(Arc::new(key));
+                *self
+                    .cached_pem
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(pem);
                 self.generation.fetch_add(1, Ordering::AcqRel);
                 *last_error = None;
                 Ok(())
@@ -226,7 +272,7 @@ impl RotatingClientCert {
         if self.secret_files.forbids_filesystem() {
             return false;
         }
-        let now = stamp(cert_path).zip(stamp(key_path));
+        let now = stamp(cert_path, &self.secret_files).zip(stamp(key_path, &self.secret_files));
         now.is_some()
             && *self
                 .last_seen
@@ -403,5 +449,163 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
         assert!(!dbg.contains("PRIVATE"), "{dbg}");
         assert!(r.resolve(&[], &[]).is_some());
+    }
+
+    #[test]
+    fn h1_current_pem_is_cached_and_updated_on_reload() {
+        let (cert_a, key_a) = pair("a.test");
+        let (cert_b, key_b) = pair("b.test");
+        let r = RotatingClientCert::from_pem(cert_a.as_bytes(), key_a.as_bytes()).unwrap();
+        let (c, k) = r.current_pem().unwrap();
+        assert_eq!(c, cert_a.as_bytes());
+        assert_eq!(k.as_slice(), key_a.as_bytes());
+        assert_eq!(r.generation(), 0);
+
+        r.reload_from_pem(cert_b.as_bytes(), key_b.as_bytes())
+            .unwrap();
+        let (c2, k2) = r.current_pem().unwrap();
+        assert_eq!(c2, cert_b.as_bytes());
+        assert_eq!(k2.as_slice(), key_b.as_bytes());
+        assert_eq!(r.generation(), 1);
+    }
+
+    #[test]
+    fn h3_torn_write_does_not_advance_last_seen_and_retries_cleanly() {
+        let (cert_a, key_a) = pair("a.test");
+        let (cert_b, key_b) = pair("b.test");
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lb-cert-h3-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("client.pem");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, &cert_a).unwrap();
+        std::fs::write(&key_path, &key_a).unwrap();
+
+        let r = RotatingClientCert::from_files(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+            SecretFileSource::filesystem(),
+        )
+        .unwrap();
+        let leaf_a = r.current_leaf_der().unwrap();
+        assert!(!r.files_changed());
+
+        // Simulate torn write: new cert B written, key truncated/corrupt.
+        std::fs::write(&cert_path, &cert_b).unwrap();
+        std::fs::write(&key_path, b"-----BEGIN PRIVATE KEY-----\ntruncated").unwrap();
+        assert!(r.files_changed());
+        assert!(r.reload().is_err());
+        // last_seen must NOT have advanced so the next poll retries!
+        assert!(r.files_changed());
+        assert_eq!(r.generation(), 0);
+        assert_eq!(r.current_leaf_der().unwrap(), leaf_a);
+        assert_eq!(r.current_pem().unwrap().0, cert_a.as_bytes());
+
+        // Finish writing valid matching key B: next reload succeeds.
+        std::fs::write(&key_path, &key_b).unwrap();
+        assert!(r.files_changed());
+        assert!(r.reload().unwrap());
+        assert!(!r.files_changed());
+        assert_eq!(r.generation(), 1);
+        assert_ne!(r.current_leaf_der().unwrap(), leaf_a);
+        assert_eq!(r.current_pem().unwrap().0, cert_b.as_bytes());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn h3_concurrent_reload_and_reload_from_pem_are_serialized() {
+        let (cert_a, key_a) = pair("a.test");
+        let (cert_b, key_b) = pair("b.test");
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lb-cert-conc-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("client.pem");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, &cert_a).unwrap();
+        std::fs::write(&key_path, &key_a).unwrap();
+
+        let r = Arc::new(
+            RotatingClientCert::from_files(
+                cert_path.to_str().unwrap(),
+                key_path.to_str().unwrap(),
+                SecretFileSource::filesystem(),
+            )
+            .unwrap(),
+        );
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let r = Arc::clone(&r);
+            let (c, k) = if i % 2 == 0 {
+                (cert_a.clone(), key_a.clone())
+            } else {
+                (cert_b.clone(), key_b.clone())
+            };
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    r.reload_from_pem(c.as_bytes(), k.as_bytes()).unwrap();
+                    let _ = r.reload().unwrap();
+                    // Every observed state must be internally consistent.
+                    let (pem_c, pem_k) = r.current_pem().unwrap();
+                    assert!(certified_key_from_pem(&pem_c, &pem_k).is_ok());
+                    assert!(r.resolve(&[], &[]).is_some());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(r.generation(), 8 * 10 * 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn l5_preloaded_source_never_touches_filesystem_metadata() {
+        let (cert_a, key_a) = pair("a.test");
+        let (cert_b, key_b) = pair("b.test");
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lb-cert-l5-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk_cert = dir.join("client.pem");
+        let disk_key = dir.join("client.key");
+        std::fs::write(&disk_cert, &cert_b).unwrap();
+        std::fs::write(&disk_key, &key_b).unwrap();
+
+        let files = SecretFileSource::preloaded(std::collections::BTreeMap::from([
+            (
+                disk_cert.to_str().unwrap().to_owned(),
+                cert_a.as_bytes().to_vec(),
+            ),
+            (
+                disk_key.to_str().unwrap().to_owned(),
+                key_a.as_bytes().to_vec(),
+            ),
+        ]));
+        assert!(stamp(disk_cert.to_str().unwrap(), &files).is_none());
+
+        let r = RotatingClientCert::from_files(
+            disk_cert.to_str().unwrap(),
+            disk_key.to_str().unwrap(),
+            files,
+        )
+        .unwrap();
+        // Loaded preloaded A, not disk B.
+        assert_eq!(r.current_pem().unwrap().0, cert_a.as_bytes());
+        assert!(!r.files_changed());
+        assert!(!r.reload().unwrap());
+        assert_eq!(r.generation(), 0);
+        assert_eq!(r.current_pem().unwrap().0, cert_a.as_bytes());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

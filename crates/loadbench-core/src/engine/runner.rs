@@ -646,7 +646,7 @@ struct ScenarioMetricsRuntime {
 }
 
 /// Optional configuration overrides for constructing a [`ScenarioRunner`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunnerOptions {
     /// Pre-loaded gRPC [`DescriptorPool`](prost_reflect::DescriptorPool)
     /// (e.g. compiled via `cap_std` in MCP mode or `ProtoBundle` in cluster workers).
@@ -680,6 +680,13 @@ pub struct RunnerOptions {
     /// Source for auth secret files (JWT keys, mTLS PEMs, SA keys). MCP mode pre-loads jailed
     /// bytes and forbids filesystem reads (ADR-0015).
     pub secret_files: crate::engine::secret_files::SecretFileSource,
+    /// Pre-loaded mTLS client cert & key PEM bytes (cluster worker mode via `SecretSet`).
+    pub preloaded_client_cert_pem: Option<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>)>,
+    /// Skip spawning the mTLS file watcher / SIGHUP task (cluster worker mode).
+    pub disable_cert_watcher: bool,
+    /// Filtered environment lookup for AWS credential resolution (`auth.aws_sigv4` and
+    /// object-store feeders). `None` defaults to process environment.
+    pub aws_env: Option<crate::transport::aws_credentials::EnvLookup>,
     /// Cluster worker feeder shards keyed by feeder name (M9 #151). A feeder listed here is
     /// opened with [`Feeder::open_shard`] (only its `[byte_start, byte_end)` slice is read);
     /// every other feeder opens in full. Naming a feeder absent from the spec is an error.
@@ -693,6 +700,42 @@ pub struct RunnerOptions {
     /// `EffectivePolicy::max_estimated_cost_usd`.
     #[cfg(feature = "llm")]
     pub cost_ledger: Option<Arc<crate::safety::CostLedger>>,
+}
+
+impl std::fmt::Debug for RunnerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("RunnerOptions");
+        #[cfg(feature = "protocols")]
+        s.field(
+            "has_grpc_descriptor_pool",
+            &self.grpc_descriptor_pool.is_some(),
+        );
+        s.field("telemetry_ssrf_policy", &self.telemetry_ssrf_policy)
+            .field("allow_metrics_server", &self.allow_metrics_server)
+            .field("allow_telemetry_export", &self.allow_telemetry_export)
+            .field("allow_scripting", &self.allow_scripting)
+            .field("allow_wasm", &self.allow_wasm)
+            .field(
+                "preloaded_wasm_modules",
+                &self.preloaded_wasm_modules.as_ref().map(|m| m.len()),
+            )
+            .field("max_hook_operations", &self.max_hook_operations)
+            .field("max_grpc_connections", &self.max_grpc_connections)
+            .field("max_ws_connections", &self.max_ws_connections)
+            .field("has_shared_vars", &self.shared_vars.is_some())
+            .field("secret_files", &self.secret_files)
+            .field(
+                "has_preloaded_client_cert_pem",
+                &self.preloaded_client_cert_pem.is_some(),
+            )
+            .field("disable_cert_watcher", &self.disable_cert_watcher)
+            .field("has_aws_env", &self.aws_env.is_some())
+            .field("feeder_shards", &self.feeder_shards)
+            .field("feeder_secret_files", &self.feeder_secret_files);
+        #[cfg(feature = "llm")]
+        s.field("has_cost_ledger", &self.cost_ledger.is_some());
+        s.finish()
+    }
 }
 
 impl Default for RunnerOptions {
@@ -711,6 +754,9 @@ impl Default for RunnerOptions {
             max_ws_connections: None,
             shared_vars: None,
             secret_files: crate::engine::secret_files::SecretFileSource::filesystem(),
+            preloaded_client_cert_pem: None,
+            disable_cert_watcher: false,
+            aws_env: None,
             feeder_shards: BTreeMap::new(),
             feeder_secret_files: None,
             #[cfg(feature = "llm")]
@@ -828,6 +874,35 @@ impl RunnerOptions {
         files: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Self {
         self.secret_files = crate::engine::secret_files::SecretFileSource::preloaded(files);
+        self
+    }
+
+    /// Install pre-loaded mTLS client certificate & key PEM bytes (cluster worker mode via
+    /// `SecretSet`). Automatically disables the filesystem cert watcher.
+    #[must_use]
+    pub fn with_preloaded_client_cert_pem(
+        mut self,
+        cert_pem: Vec<u8>,
+        key_pem: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Self {
+        self.preloaded_client_cert_pem = Some((cert_pem, key_pem));
+        self.disable_cert_watcher = true;
+        self
+    }
+
+    /// Control whether the mTLS client-certificate file watcher is skipped.
+    #[must_use]
+    pub const fn with_disable_cert_watcher(mut self, disable: bool) -> Self {
+        self.disable_cert_watcher = disable;
+        self
+    }
+
+    /// Set a filtered environment lookup for AWS credential resolution (`auth.aws_sigv4` and
+    /// object-store feeders), preventing ambient process-env reads (e.g. MCP sandbox / cluster
+    /// workers).
+    #[must_use]
+    pub fn with_aws_env(mut self, env: crate::transport::aws_credentials::EnvLookup) -> Self {
+        self.aws_env = Some(env);
         self
     }
 }
@@ -1077,7 +1152,6 @@ struct RunnerRuntime {
     allow_scripting: AtomicBool,
     allow_wasm: AtomicBool,
     /// SigV4 signer / rotating mTLS identity; its background tasks stop when the runtime drops.
-    #[allow(dead_code)]
     transport_auth: crate::transport::TransportAuth,
     #[cfg_attr(
         not(any(feature = "scripting", feature = "wasm-hooks")),
@@ -1305,8 +1379,14 @@ impl ScenarioRunner {
                         .unwrap_or_else(|| options.secret_files.clone()),
                     redactor: Some(redactor.clone()),
                     dns: Some(dns.clone()),
+                    aws: crate::transport::AwsCredentialProviderOptions {
+                        env: options
+                            .aws_env
+                            .clone()
+                            .unwrap_or_else(crate::transport::aws_credentials::process_env),
+                        ..Default::default()
+                    },
                     custom_ca_pem: transport_config.tls.custom_ca_pem.clone(),
-                    ..Default::default()
                 },
                 ..crate::feeders::FeederOptions::default()
             };
@@ -1748,12 +1828,18 @@ impl ScenarioRunner {
             runtime_ssrf_policy.as_ref(),
             crate::transport::TransportAuthOptions {
                 aws: crate::transport::AwsCredentialProviderOptions {
+                    env: options
+                        .aws_env
+                        .clone()
+                        .unwrap_or_else(crate::transport::aws_credentials::process_env),
                     redactor: Some(redactor.clone()),
                     dns: Some(dns.clone()),
                     transport: transport_config.clone(),
                     ..Default::default()
                 },
-                ..Default::default()
+                disable_cert_watcher: options.disable_cert_watcher
+                    || options.preloaded_client_cert_pem.is_some(),
+                preloaded_client_cert_pem: options.preloaded_client_cert_pem.clone(),
             },
         )
         .await?;
@@ -1969,6 +2055,13 @@ impl ScenarioRunner {
     #[must_use]
     pub fn shutdown_signal(&self) -> &Arc<ShutdownSignal> {
         &self.runtime.shutdown_signal
+    }
+
+    /// Access the rotating mTLS client certificate resolver (`auth.mtls_client_rotation`),
+    /// if configured (e.g. for cluster worker `SecretSetUpdate` live reloads).
+    #[must_use]
+    pub fn client_cert_reloader(&self) -> Option<Arc<crate::transport::RotatingClientCert>> {
+        self.runtime.transport_auth.client_cert.clone()
     }
 
     /// Dynamically update the `max_rps` rate ceiling at runtime (e.g. via MCP `scale_load`).
@@ -11523,5 +11616,135 @@ scenarios:
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("mixed"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn h1_runner_exposes_client_cert_reloader_with_preloaded_pem_and_redacted_debug() {
+        use crate::config::{AuthConfig, MtlsClientRotationConfig};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let key_a = rcgen::KeyPair::generate().unwrap();
+        let cert_a = rcgen::CertificateParams::new(vec!["a.test".to_owned()])
+            .unwrap()
+            .self_signed(&key_a)
+            .unwrap();
+        let key_b = rcgen::KeyPair::generate().unwrap();
+        let cert_b = rcgen::CertificateParams::new(vec!["b.test".to_owned()])
+            .unwrap()
+            .self_signed(&key_b)
+            .unwrap();
+
+        let mut spec = base_runner_spec();
+        spec.auth = Some(AuthConfig {
+            mtls_client_rotation: Some(MtlsClientRotationConfig {
+                client_cert: "<preloaded:mtls_client_cert>".to_owned(),
+                client_key: "<preloaded:mtls_client_key>".to_owned(),
+                refresh_interval: Some("10ms".to_owned()),
+            }),
+            ..Default::default()
+        });
+
+        let opts = RunnerOptions::default().with_preloaded_client_cert_pem(
+            cert_a.pem().into_bytes(),
+            zeroize::Zeroizing::new(key_a.serialize_pem().into_bytes()),
+        );
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("has_preloaded_client_cert_pem: true"), "{dbg}");
+        assert!(!dbg.contains("PRIVATE KEY"), "{dbg}");
+
+        let policy = OperatorPolicy::default().intersect(&spec.safety);
+        let runner = ScenarioRunner::new_with_options(
+            spec,
+            policy,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        let reloader = runner.client_cert_reloader().expect("reloader exposed");
+        assert_eq!(reloader.generation(), 0);
+        reloader
+            .reload_from_pem(cert_b.pem().as_bytes(), key_b.serialize_pem().as_bytes())
+            .unwrap();
+        assert_eq!(reloader.generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn m8_runner_uses_filtered_aws_env_instead_of_ambient_process_env() {
+        use crate::config::{AuthConfig, AwsCredentialSource, AwsSigV4Config};
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.auth = Some(AuthConfig {
+            aws_sigv4: Some(AwsSigV4Config {
+                region: "us-east-1".to_owned(),
+                service: "s3".to_owned(),
+                credentials: Some(AwsCredentialSource::Env),
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                role_arn: None,
+                web_identity_token_file: None,
+            }),
+            ..Default::default()
+        });
+        let policy = OperatorPolicy::default().intersect(&spec.safety);
+
+        // 1. Empty filtered env fails credential resolution even if ambient env vars exist.
+        let empty_env: crate::transport::aws_credentials::EnvLookup = Arc::new(|_| None);
+        let err = match ScenarioRunner::new_with_options(
+            spec.clone(),
+            policy.clone(),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default().with_aws_env(empty_env),
+        )
+        .await
+        {
+            Ok(_) => panic!("empty filtered aws_env must reject env credentials"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, RunnerError::TransportAuth(_)),
+            "expected TransportAuth error, got {err:?}"
+        );
+
+        // 2. Allowlisted filtered env resolves credentials and signs requests with those values.
+        let filtered_env: crate::transport::aws_credentials::EnvLookup =
+            Arc::new(|name| match name {
+                "AWS_ACCESS_KEY_ID" => Some("AKIDFILTERED00000001".to_owned()),
+                "AWS_SECRET_ACCESS_KEY" => Some("filtered-secret-not-real".to_owned()),
+                _ => None,
+            });
+        let runner = ScenarioRunner::new_with_options(
+            spec,
+            policy,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default().with_aws_env(filtered_env),
+        )
+        .await
+        .unwrap();
+        let signer = runner
+            .runtime
+            .transport_auth
+            .signer
+            .as_ref()
+            .expect("signer constructed");
+        let creds = signer.credentials().await.unwrap();
+        assert_eq!(creds.access_key_id, "AKIDFILTERED00000001");
     }
 }

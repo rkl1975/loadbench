@@ -317,3 +317,55 @@ fn empty_hooks_block_keeps_historical_rhai_requirement() {
         Err(SandboxError::RhaiDisabled)
     ));
 }
+
+#[test]
+fn validate_spec_yaml_enforces_wasm_size_cap_start_fn_and_local_only_even_with_object_store() {
+    let dirs = Dirs::new("validate-l3");
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: dirs.workspace.clone(),
+        allow_wasm: true,
+        allow_object_store: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Oversized wasm_path (> MAX_JAILED_WASM_BYTES) fails directly inside validate_spec_yaml.
+    let mut big = padded_module(2 * 1024 * 1024);
+    big.extend(std::iter::repeat_n(
+        0u8,
+        MAX_JAILED_WASM_BYTES + 1 - big.len(),
+    ));
+    std::fs::write(dirs.workspace.join("hooks/big.wasm"), &big).unwrap();
+    let err = sandbox
+        .validate_spec_yaml(&spec("    wasm_path: \"hooks/big.wasm\""), false)
+        .expect_err("oversized wasm_path must fail in validate_spec_yaml");
+    assert!(
+        matches!(err, SandboxError::FileTooLarge { max_bytes, .. } if max_bytes == MAX_JAILED_WASM_BYTES),
+        "expected FileTooLarge, got {err:?}"
+    );
+
+    // 2. Module with a `start` function fails directly inside validate_spec_yaml.
+    const START_FN_MODULE: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60, 0x00, 0x00, 0x60,
+        0x00, 0x01, 0x7f, 0x03, 0x03, 0x02, 0x00, 0x01, 0x07, 0x12, 0x01, 0x0e, b'b', b'e', b'f',
+        b'o', b'r', b'e', b'_', b'r', b'e', b'q', b'u', b'e', b's', b't', 0x00, 0x01, 0x08, 0x01,
+        0x00, 0x0a, 0x09, 0x02, 0x02, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b,
+    ];
+    std::fs::write(dirs.workspace.join("hooks/start.wasm"), START_FN_MODULE).unwrap();
+    let err = sandbox
+        .validate_spec_yaml(&spec("    wasm_path: \"hooks/start.wasm\""), false)
+        .expect_err("start function module must fail in validate_spec_yaml");
+    assert!(
+        matches!(err, SandboxError::WasmModuleRejected { .. }),
+        "expected WasmModuleRejected, got {err:?}"
+    );
+
+    // 3. Remote URI in wasm_path is rejected even when allow_object_store=true.
+    let err = sandbox
+        .validate_spec_yaml(&spec("    wasm_path: \"s3://bucket/hook.wasm\""), false)
+        .expect_err("remote wasm_path must always be rejected");
+    assert!(
+        matches!(err, SandboxError::ObjectStoreDisabled(_)),
+        "expected ObjectStoreDisabled for remote wasm_path, got {err:?}"
+    );
+}

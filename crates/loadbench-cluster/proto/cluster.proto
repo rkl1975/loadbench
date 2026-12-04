@@ -25,7 +25,7 @@ service ClusterService {
   // Stream a pre-compiled gRPC FileDescriptorSet bundle in <= 1 MB chunks to a worker.
   rpc StreamProtoBundle(ProtoBundleRequest) returns (stream ProtoBundleChunk);
 
-  // Stream one WASM hook module (<= 1 MiB) by SHA-256 content hash (M9 #155). Worker specs
+  // Stream one WASM hook module (<= 4 MiB) by SHA-256 content hash (M9 #155). Worker specs
   // reference modules as `wasm_path: "sha256:<hex>"`; workers verify the hash before use.
   rpc StreamWasmBundle(WasmBundleRequest) returns (stream WasmBundleChunk);
 
@@ -58,6 +58,8 @@ message CompiledFeatures {
   // only its byte-range shard of indexed `unique` / `per_vu` / `zipf` feeders. Workers lacking
   // it are refused for runs with sharded feeders.
   bool feeder_sharding = 7;
+  // Worker built with the `object-store` Cargo feature (SSRF-pinned remote feeders, M9).
+  bool object_store = 8;
 }
 
 message RegisterWorkerRequest {

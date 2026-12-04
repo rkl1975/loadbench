@@ -38,13 +38,15 @@ const SIDE_CAR_MAGIC: &[u8; 8] = b"LBIDX01\0";
 const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_CACHE_CAPACITY: usize = 4096;
 
-/// Remote URI schemes supported by the `object-store` feeder.
-const REMOTE_SCHEMES: &[&str] = &["http://", "https://", "s3://", "gs://", "az://"];
+pub use super::is_remote_uri;
 
-/// Returns `true` if `raw` looks like a supported remote object-store URI.
-pub fn is_remote_uri(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    REMOTE_SCHEMES.iter().any(|s| lower.starts_with(s))
+/// Build the default `<uri>.idx` sidecar URI by inserting `.idx` before any `?query` or `#fragment`.
+#[must_use]
+pub fn default_remote_sidecar_uri(uri: &str) -> String {
+    let trimmed = uri.trim();
+    let split_at = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let (base, suffix) = trimmed.split_at(split_at);
+    format!("{base}.idx{suffix}")
 }
 
 /// Validate that a remote object URI is not compressed (`.gz`/`.zst`) and has a
@@ -474,21 +476,53 @@ impl HttpRangeStore {
         }
     }
 
-    /// Fetch the entire object at `self.uri` (used for small `.idx` sidecars).
-    pub async fn get_all(&self) -> Result<Bytes, FeederError> {
+    /// Fetch the entire object at `self.uri` (used for small `.idx` sidecars), returning
+    /// `Ok(None)` solely on HTTP 404 (`NOT_FOUND`) and `Err(...)` on `401`/`403`/`5xx` or
+    /// transport/TLS/SSRF errors.
+    pub async fn get_all_if_found(&self) -> Result<Option<Bytes>, FeederError> {
         let resp = self
             .execute_following_redirects(Method::GET, HeaderMap::new())
             .await?;
         if resp.status.is_success() {
-            Ok(resp.body)
+            Ok(Some(resp.body))
+        } else if resp.status == StatusCode::NOT_FOUND {
+            Ok(None)
         } else {
-            Err(FeederError::Io {
-                path: PathBuf::from(&self.raw_uri),
-                source: std::io::Error::other(format!(
+            let msg = format!(
+                "HTTP GET '{}' returned status {}",
+                self.redactor.scrub_url(&self.raw_uri),
+                resp.status
+            );
+            if self.auth.is_authenticated() {
+                Err(FeederError::ObjectStore(self.redactor.scrub_str(&msg)))
+            } else {
+                Err(FeederError::Io {
+                    path: PathBuf::from(&self.raw_uri),
+                    source: std::io::Error::other(msg),
+                })
+            }
+        }
+    }
+
+    /// Fetch the entire object at `self.uri` (used for small `.idx` sidecars).
+    pub async fn get_all(&self) -> Result<Bytes, FeederError> {
+        match self.get_all_if_found().await? {
+            Some(body) => Ok(body),
+            None => {
+                let msg = format!(
                     "HTTP GET '{}' returned status {}",
-                    self.raw_uri, resp.status
-                )),
-            })
+                    self.redactor.scrub_url(&self.raw_uri),
+                    StatusCode::NOT_FOUND
+                );
+                if self.auth.is_authenticated() {
+                    Err(FeederError::ObjectStore(self.redactor.scrub_str(&msg)))
+                } else {
+                    Err(FeederError::Io {
+                        path: PathBuf::from(&self.raw_uri),
+                        source: std::io::Error::other(msg),
+                    })
+                }
+            }
         }
     }
 }
@@ -1421,7 +1455,7 @@ async fn open_remote_indexed(
 }
 
 /// Load the `.idx` sidecar: `idx_path` (local or remote) when given, else probe `<uri>.idx`.
-/// Returns `Ok(None)` when no explicit path was given and the probe found no valid sidecar.
+/// Returns `Ok(None)` only when no explicit path was given and the probe returned HTTP 404.
 async fn load_remote_sidecar(
     uri: &str,
     store: &HttpRangeStore,
@@ -1439,14 +1473,12 @@ async fn load_remote_sidecar(
         };
         return SidecarIndex::decode(&raw, &idx_p).map(Some);
     }
-    let sidecar_uri = format!("{uri}.idx");
-    if let Ok(idx_store) = store.sibling(&sidecar_uri)
-        && let Ok(raw) = idx_store.get_all().await
-        && let Ok(decoded) = SidecarIndex::decode(&raw, Path::new(&sidecar_uri))
-    {
-        return Ok(Some(decoded));
-    }
-    Ok(None)
+    let sidecar_uri = default_remote_sidecar_uri(uri);
+    let idx_store = store.sibling(&sidecar_uri)?;
+    let Some(raw) = idx_store.get_all_if_found().await? else {
+        return Ok(None);
+    };
+    SidecarIndex::decode(&raw, Path::new(&sidecar_uri)).map(Some)
 }
 
 /// Open one worker's [`FeederShard`] of a remote indexed feeder. Requires a `.idx` sidecar
@@ -1974,5 +2006,194 @@ mod tests {
         assert!(total_len > 0);
 
         let _ = std::fs::remove_file(&idx_path);
+    }
+
+    #[test]
+    fn default_remote_sidecar_uri_inserts_idx_before_query_and_fragment() {
+        assert_eq!(
+            default_remote_sidecar_uri("https://host/a.csv?sig=1#frag"),
+            "https://host/a.csv.idx?sig=1#frag"
+        );
+        assert_eq!(
+            default_remote_sidecar_uri("https://host/a.csv#frag"),
+            "https://host/a.csv.idx#frag"
+        );
+        assert_eq!(
+            default_remote_sidecar_uri("s3://bucket/dir/data.jsonl?versionId=42"),
+            "s3://bucket/dir/data.jsonl.idx?versionId=42"
+        );
+        assert_eq!(
+            default_remote_sidecar_uri("  gs://bucket/data.csv  "),
+            "gs://bucket/data.csv.idx"
+        );
+    }
+
+    #[tokio::test]
+    async fn sidecar_probe_surfaces_non_404_and_corrupt_errors_while_404_falls_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let seen_uris: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_uris);
+        let csv_body = b"id,name\n1,alice\n2,bob\n".to_vec();
+        let csv_for_srv = csv_body.clone();
+
+        let _srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_clone = Arc::clone(&seen_clone);
+                let csv_for_srv = csv_for_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let seen_clone = Arc::clone(&seen_clone);
+                        let csv_for_srv = csv_for_srv.clone();
+                        async move {
+                            let uri_str = req.uri().to_string();
+                            seen_clone.lock().unwrap().push(uri_str.clone());
+                            let path = req.uri().path();
+                            if path == "/forbidden.csv.idx" {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::FORBIDDEN)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            if path == "/corrupt.csv.idx" {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"NOT_LBIDX")))
+                                    .unwrap());
+                            }
+                            if path.ends_with(".idx") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if req.method() == Method::HEAD {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_LENGTH, csv_for_srv.len().to_string())
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if let Some(range_val) = req.headers().get(RANGE)
+                                && let Ok(range_str) = range_val.to_str()
+                                && let Some(spec) = range_str.strip_prefix("bytes=")
+                                && let Some((s, e)) = spec.split_once('-')
+                                && let (Ok(start), Ok(end_inc)) =
+                                    (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                let end_exc = (end_inc + 1).min(csv_for_srv.len());
+                                let slice = Bytes::copy_from_slice(&csv_for_srv[start..end_exc]);
+                                let cr =
+                                    format!("bytes {start}-{}/{}", end_exc - 1, csv_for_srv.len());
+                                return Ok(Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(CONTENT_RANGE, cr)
+                                    .header(CONTENT_LENGTH, slice.len().to_string())
+                                    .body(Full::new(slice))
+                                    .unwrap());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(csv_for_srv)))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let policy = loopback_policy(addr.port());
+
+        // 1. get_all_if_found returns Ok(None) on 404, Err on 403.
+        let store_404 = HttpRangeStore::new(
+            format!("http://127.0.0.1:{}/missing.csv.idx", addr.port()),
+            policy.clone(),
+        )
+        .unwrap();
+        assert!(store_404.get_all_if_found().await.unwrap().is_none());
+
+        let store_403 = HttpRangeStore::new(
+            format!("http://127.0.0.1:{}/forbidden.csv.idx", addr.port()),
+            policy.clone(),
+        )
+        .unwrap();
+        let err_403 = store_403.get_all_if_found().await.unwrap_err();
+        assert!(err_403.to_string().contains("403"), "{err_403}");
+
+        // 2. 404 probe on signed query URL inserts .idx before ?query and falls back to Range GETs.
+        let fallback = Feeder::open_with_options(
+            "fallback",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/fallback.csv?sig=1#frag", addr.port()),
+                mode: FeederMode::PerVu,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(policy.clone()),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .expect("404 sidecar probe should fall back to Range GET indexing");
+        assert_eq!(fallback.row_count(), Some(2));
+        let recorded = seen_uris.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|u| u == "/fallback.csv.idx?sig=1"),
+            "sidecar probe must insert .idx before query: {recorded:?}"
+        );
+
+        // 3. 403 probe error must surface immediately (never swallowed by Range GET fallback).
+        let err_forbidden = Feeder::open_with_options(
+            "forbidden",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/forbidden.csv", addr.port()),
+                mode: FeederMode::PerVu,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(policy.clone()),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("403 sidecar probe must fail");
+        assert!(err_forbidden.to_string().contains("403"), "{err_forbidden}");
+
+        // 4. Corrupt .idx bytes must surface InvalidIndex (never swallowed).
+        let err_corrupt = Feeder::open_with_options(
+            "corrupt",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/corrupt.csv", addr.port()),
+                mode: FeederMode::PerVu,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(policy),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("corrupt sidecar must fail");
+        assert!(
+            matches!(err_corrupt, FeederError::InvalidIndex { .. }),
+            "expected InvalidIndex, got {err_corrupt:?}"
+        );
     }
 }

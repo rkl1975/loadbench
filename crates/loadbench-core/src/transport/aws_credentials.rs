@@ -6,8 +6,8 @@
 //! * `env` — `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`;
 //! * `imds` — EC2 IMDSv2 (`PUT /latest/api/token`, then the role list and role document).
 //!   **Fails closed** unless the effective [`SsrfPolicy`] has `allow_metadata == true`;
-//! * `web_identity` — STS `AssumeRoleWithWebIdentity` (GET) with the token read through
-//!   [`SecretFileSource`] on every refresh (projected tokens rotate).
+//! * `web_identity` — STS `AssumeRoleWithWebIdentity` (POST form body) with the token read
+//!   through [`SecretFileSource`] on every refresh (projected tokens rotate).
 //!
 //! Network sources go through a dedicated [`TransportPool`] whose SSRF policy is derived from
 //! the effective policy (same CIDR opt-ins, `allow_hosts` pinned to the credential endpoint
@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwapOption;
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -34,9 +35,10 @@ use super::pool::{
 use super::sigv4::{
     ENV_ROLE_ARN, ENV_ROLE_SESSION_NAME, ENV_WEB_IDENTITY_TOKEN_FILE, IMDS_CREDENTIALS_PATH,
     IMDS_ENDPOINT, IMDS_TOKEN_HEADER, IMDS_TOKEN_PATH, IMDS_TOKEN_TTL_HEADER, SigV4Credentials,
-    SigV4Error, build_assume_role_with_web_identity_query, credentials_from_env,
+    SigV4Error, build_assume_role_with_web_identity_form_body, credentials_from_env,
     parse_assume_role_with_web_identity_xml, parse_imds_credentials_json,
 };
+use crate::config::lifecycle::is_valid_aws_region;
 use crate::config::{AwsCredentialSource, AwsSigV4Config};
 use crate::engine::secret_files::{SecretFileError, SecretFileSource};
 use crate::safety::{Redactor, SsrfPolicy};
@@ -103,11 +105,14 @@ pub enum AwsCredentialError {
     Transport(String),
 }
 
-fn endpoint_err(endpoint: &'static str, err: &TransportError) -> AwsCredentialError {
-    AwsCredentialError::Endpoint {
-        endpoint,
-        detail: err.to_string(),
-    }
+fn endpoint_err(
+    endpoint: &'static str,
+    err: &TransportError,
+    redactor: Option<&Redactor>,
+) -> AwsCredentialError {
+    let raw = err.to_string();
+    let detail = redactor.map_or(raw.clone(), |r| r.scrub_str(&raw));
+    AwsCredentialError::Endpoint { endpoint, detail }
 }
 
 /// Injectable credential endpoints (defaults: real IMDS / STS).
@@ -220,6 +225,15 @@ impl AwsCredentialProvider {
         ssrf: Option<&SsrfPolicy>,
         options: AwsCredentialProviderOptions,
     ) -> Result<Self, AwsCredentialError> {
+        if !is_valid_aws_region(&cfg.region) {
+            let region = options
+                .redactor
+                .as_ref()
+                .map_or_else(|| cfg.region.clone(), |r| r.scrub_str(&cfg.region));
+            return Err(AwsCredentialError::Transport(format!(
+                "invalid AWS region '{region}'"
+            )));
+        }
         let kind = cfg.credential_source();
         let mut initial = None;
         let source = match kind {
@@ -247,8 +261,10 @@ impl AwsCredentialProvider {
                     Some(p) if p.allow_metadata => p,
                     _ => return Err(AwsCredentialError::MetadataNotAllowed),
                 };
-                let base =
-                    parse_endpoint(options.endpoints.imds.as_deref().unwrap_or(IMDS_ENDPOINT))?;
+                let base = parse_endpoint(
+                    options.endpoints.imds.as_deref().unwrap_or(IMDS_ENDPOINT),
+                    options.redactor.as_ref(),
+                )?;
                 let pool = credential_pool(&options, policy, &base)?;
                 Source::Imds { base, pool }
             }
@@ -283,7 +299,7 @@ impl AwsCredentialProvider {
                     }
                     None => format!("https://sts.{}.amazonaws.com/", cfg.region),
                 };
-                let sts = parse_endpoint(&sts_raw)?;
+                let sts = parse_endpoint(&sts_raw, options.redactor.as_ref())?;
                 let default_policy = SsrfPolicy::default();
                 let pool = credential_pool(&options, ssrf.unwrap_or(&default_policy), &sts)?;
                 Source::WebIdentity {
@@ -384,7 +400,9 @@ impl AwsCredentialProvider {
             Source::Imds { base, pool } => {
                 self.fetches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                fetch_imds(pool, base).await.map(Some)
+                fetch_imds(pool, base, self.redactor.as_ref())
+                    .await
+                    .map(Some)
             }
             Source::WebIdentity {
                 sts,
@@ -403,36 +421,52 @@ impl AwsCredentialProvider {
                         "a non-empty web identity token file",
                     ));
                 }
-                let query = Zeroizing::new(build_assume_role_with_web_identity_query(
-                    role_arn,
-                    session_name,
-                    &token,
-                ));
+                if let Some(r) = &self.redactor {
+                    r.add_global_secret(&token);
+                }
+                let form_body =
+                    build_assume_role_with_web_identity_form_body(role_arn, session_name, &token);
                 let mut url = sts.clone();
-                url.set_query(Some(&query));
+                url.set_query(None);
                 let uri: Uri = url
                     .as_str()
                     .parse()
                     .map_err(|_| AwsCredentialError::Transport("invalid STS URL".to_owned()))?;
                 let mut headers = HeaderMap::new();
                 headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-www-form-urlencoded; charset=utf-8"),
+                );
+                headers.insert(
                     http::header::ACCEPT,
                     HeaderValue::from_static("application/xml"),
                 );
-                let body = send(pool, Method::GET, uri, headers, "sts").await?;
+                let req_body = RequestBody::Bytes(Bytes::copy_from_slice(form_body.as_bytes()));
+                let body = send(
+                    pool,
+                    Method::POST,
+                    uri,
+                    headers,
+                    req_body,
+                    "sts",
+                    self.redactor.as_ref(),
+                )
+                .await?;
                 Ok(Some(parse_assume_role_with_web_identity_xml(&body)?))
             }
         }
     }
 }
 
-fn parse_endpoint(raw: &str) -> Result<Url, AwsCredentialError> {
+fn parse_endpoint(raw: &str, redactor: Option<&Redactor>) -> Result<Url, AwsCredentialError> {
+    let scrubbed = || redactor.map_or_else(|| raw.to_owned(), |r| r.scrub_str(raw));
     let url = Url::parse(raw).map_err(|_| {
-        AwsCredentialError::Transport(format!("invalid credential endpoint URL '{raw}'"))
+        AwsCredentialError::Transport(format!("invalid credential endpoint URL '{}'", scrubbed()))
     })?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(AwsCredentialError::Transport(format!(
-            "invalid credential endpoint URL '{raw}'"
+            "invalid credential endpoint URL '{}'",
+            scrubbed()
         )));
     }
     Ok(url)
@@ -478,7 +512,9 @@ async fn send(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    body: RequestBody,
     endpoint: &'static str,
+    redactor: Option<&Redactor>,
 ) -> Result<Zeroizing<Vec<u8>>, AwsCredentialError> {
     let resp = pool
         .execute(
@@ -488,12 +524,12 @@ async fn send(
                 method,
                 uri,
                 headers,
-                body: RequestBody::Empty,
+                body,
             },
             None,
         )
         .await
-        .map_err(|e| endpoint_err(endpoint, &e))?;
+        .map_err(|e| endpoint_err(endpoint, &e, redactor))?;
     let body = Zeroizing::new(resp.body.to_vec());
     if resp.status != StatusCode::OK {
         // STS error bodies carry only an error code; surface it, never the body.
@@ -524,6 +560,7 @@ fn join(base: &Url, path: &str) -> Result<Uri, AwsCredentialError> {
 async fn fetch_imds(
     pool: &TransportPool,
     base: &Url,
+    redactor: Option<&Redactor>,
 ) -> Result<SigV4Credentials, AwsCredentialError> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -535,7 +572,9 @@ async fn fetch_imds(
         Method::PUT,
         join(base, IMDS_TOKEN_PATH)?,
         headers,
+        RequestBody::Empty,
         "imds",
+        redactor,
     )
     .await?;
     let mut token_value =
@@ -552,7 +591,9 @@ async fn fetch_imds(
         Method::GET,
         join(base, IMDS_CREDENTIALS_PATH)?,
         auth.clone(),
+        RequestBody::Empty,
         "imds",
+        redactor,
     )
     .await?;
     let role = std::str::from_utf8(&roles)
@@ -572,7 +613,9 @@ async fn fetch_imds(
         Method::GET,
         join(base, &format!("{IMDS_CREDENTIALS_PATH}{role}"))?,
         auth,
+        RequestBody::Empty,
         "imds",
+        redactor,
     )
     .await?;
     Ok(parse_imds_credentials_json(&doc)?)
@@ -698,5 +741,208 @@ mod tests {
         assert_eq!(p.allow_hosts, vec!["169.254.169.254".to_owned()]);
         assert!(p.allow_metadata);
         assert_eq!(p.max_redirects, 0);
+    }
+
+    #[test]
+    fn m7_provider_rejects_malformed_region_and_accepts_valid() {
+        for bad in [
+            "",
+            "..",
+            "us-east-1/evil",
+            "us-east-1.evil.com?",
+            "us east 1",
+            &"a".repeat(65),
+        ] {
+            let mut c = cfg(AwsCredentialSource::Env);
+            c.region = bad.to_owned();
+            let err = AwsCredentialProvider::new(
+                &c,
+                &SecretFileSource::default(),
+                None,
+                AwsCredentialProviderOptions {
+                    env: Arc::new(|n| match n {
+                        "AWS_ACCESS_KEY_ID" => Some("AKIDEXAMPLE".to_owned()),
+                        "AWS_SECRET_ACCESS_KEY" => Some("secret-not-real".to_owned()),
+                        _ => None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AwsCredentialError::Transport(ref m) if m.contains("region")),
+                "{bad}: {err:?}"
+            );
+        }
+
+        for good in ["us-east-1", "eu-central-2", "us-gov-west-1"] {
+            let mut c = cfg(AwsCredentialSource::Env);
+            c.region = good.to_owned();
+            AwsCredentialProvider::new(
+                &c,
+                &SecretFileSource::default(),
+                None,
+                AwsCredentialProviderOptions {
+                    env: Arc::new(|n| match n {
+                        "AWS_ACCESS_KEY_ID" => Some("AKIDEXAMPLE".to_owned()),
+                        "AWS_SECRET_ACCESS_KEY" => Some("secret-not-real".to_owned()),
+                        _ => None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{good}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn l4_parse_endpoint_and_endpoint_err_scrub_secrets() {
+        let redactor = Redactor::new();
+        redactor.add_global_secret("super-secret-endpoint-tok");
+
+        let err = parse_endpoint(
+            "https://user:pass@bad host/super-secret-endpoint-tok",
+            Some(&redactor),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("super-secret-endpoint-tok"), "{msg}");
+        assert!(!msg.contains("user:pass"), "{msg}");
+        assert!(msg.contains("[REDACTED]"), "{msg}");
+
+        let terr = TransportError::InvalidUri(
+            "https://sts.example.com/?WebIdentityToken=super-secret-endpoint-tok".to_owned(),
+        );
+        let e = endpoint_err("sts", &terr, Some(&redactor));
+        let emsg = e.to_string();
+        assert!(!emsg.contains("super-secret-endpoint-tok"), "{emsg}");
+        assert!(emsg.contains("[REDACTED]"), "{emsg}");
+    }
+
+    #[tokio::test]
+    async fn h5_web_identity_sends_post_form_body_registers_token_and_scrubs_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos);
+                    }
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let Some(head_end) = head_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = buf[head_end + 4..].to_vec();
+                while body.len() < content_len {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                *captured_srv.lock().unwrap() =
+                    format!("{head}\r\n\r\n{}", String::from_utf8_lossy(&body));
+                let resp_body = b"<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>\
+                    <AccessKeyId>ASIAPOSTTEST</AccessKeyId><SecretAccessKey>sts-secret-not-real</SecretAccessKey>\
+                    <SessionToken>sts-token-not-real</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>\
+                    </Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(resp_body).await;
+            }
+        });
+
+        let secret_token = "eyJhbGciOiJSUzI1NiJ9.web-identity-secret-not-real.sig";
+        let files = SecretFileSource::preloaded(std::collections::BTreeMap::from([(
+            "/var/run/secrets/token".to_owned(),
+            secret_token.as_bytes().to_vec(),
+        )]));
+        let redactor = Redactor::new();
+        let mut c = cfg(AwsCredentialSource::WebIdentity);
+        c.role_arn = Some("arn:aws:iam::123456789012:role/test".to_owned());
+        c.web_identity_token_file = Some("/var/run/secrets/token".to_owned());
+
+        let policy = SsrfPolicy {
+            allow_loopback: Some(vec![port]),
+            ..Default::default()
+        };
+        let p = AwsCredentialProvider::new(
+            &c,
+            &files,
+            Some(&policy),
+            AwsCredentialProviderOptions {
+                env: Arc::new(|_| None),
+                endpoints: AwsCredentialEndpoints {
+                    imds: None,
+                    sts: Some(format!("http://127.0.0.1:{port}/sts")),
+                },
+                redactor: Some(redactor.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let creds = p.credentials().await.unwrap();
+        assert_eq!(creds.access_key_id, "ASIAPOSTTEST");
+        server.abort();
+
+        let raw_req = captured.lock().unwrap().clone();
+        let (head, body) = raw_req.split_once("\r\n\r\n").unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert!(
+            request_line.starts_with("POST /sts HTTP/1.1"),
+            "{request_line}"
+        );
+        assert!(
+            !request_line.contains('?'),
+            "query must be empty: {request_line}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: application/x-www-form-urlencoded; charset=utf-8"),
+            "{head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("accept: application/xml"),
+            "{head}"
+        );
+        assert!(body.contains("Action=AssumeRoleWithWebIdentity"), "{body}");
+        assert!(body.contains("WebIdentityToken="), "{body}");
+        assert!(body.contains("web-identity-secret-not-real"), "{body}");
+
+        // Loaded token is immediately registered with Redactor so errors mentioning it are scrubbed.
+        assert!(redactor.is_globally_tainted(secret_token));
+        let scrubbed_err = redactor.scrub_str(&format!("STS failed for token {secret_token}"));
+        assert!(
+            !scrubbed_err.contains("web-identity-secret-not-real"),
+            "{scrubbed_err}"
+        );
+        assert!(scrubbed_err.contains("[REDACTED]"), "{scrubbed_err}");
     }
 }

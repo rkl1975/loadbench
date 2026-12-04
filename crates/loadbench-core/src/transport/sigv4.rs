@@ -954,6 +954,23 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Build the form-encoded STS `AssumeRoleWithWebIdentity` body
+/// (`Action`, `RoleArn`, `RoleSessionName`, `Version=2011-06-15`, `WebIdentityToken`)
+/// wrapped in [`Zeroizing<String>`].
+#[must_use]
+pub fn build_assume_role_with_web_identity_form_body(
+    role_arn: &str,
+    session_name: &str,
+    web_identity_token: &str,
+) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "Action=AssumeRoleWithWebIdentity&RoleArn={}&RoleSessionName={}&Version={STS_API_VERSION}&WebIdentityToken={}",
+        uri_encode(role_arn.as_bytes(), true),
+        uri_encode(session_name.as_bytes(), true),
+        uri_encode(web_identity_token.as_bytes(), true),
+    ))
+}
+
 /// Build the form-encoded STS `AssumeRoleWithWebIdentity` query string
 /// (`Action`, `RoleArn`, `RoleSessionName`, `Version=2011-06-15`, `WebIdentityToken`),
 /// usable as a GET query or a POST `application/x-www-form-urlencoded` body.
@@ -965,12 +982,8 @@ pub fn build_assume_role_with_web_identity_query(
     session_name: &str,
     web_identity_token: &str,
 ) -> String {
-    format!(
-        "Action=AssumeRoleWithWebIdentity&RoleArn={}&RoleSessionName={}&Version={STS_API_VERSION}&WebIdentityToken={}",
-        uri_encode(role_arn.as_bytes(), true),
-        uri_encode(session_name.as_bytes(), true),
-        uri_encode(web_identity_token.as_bytes(), true),
-    )
+    build_assume_role_with_web_identity_form_body(role_arn, session_name, web_identity_token)
+        .to_string()
 }
 
 #[cfg(test)]

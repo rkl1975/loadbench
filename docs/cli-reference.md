@@ -4,7 +4,7 @@
 Usage: loadbench <COMMAND>
 ```
 
-Every subcommand below is verified against `loadbench --help` (`v0.8.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
+Every subcommand below is verified against `loadbench --help` (`v0.9.0`, built with `--all-features`). Feature-gated commands are noted alongside each command.
 
 ---
 
@@ -104,7 +104,7 @@ Usage: loadbench validate [OPTIONS] [SPEC]
 
 - `[SPEC]` defaults to `loadbench.yaml`.
 - `--allow-unresolved-env` permits `${ENV_VAR}` placeholders to remain unset during offline CI schema checks.
-- Also checks Cargo feature availability (`check_spec_features` / `check_value_features` for `protocols`, `http3`, `telemetry`, `scripting`, and `llm`) and validates Rhai hooks (`validate_spec_rhai_hooks`: `.rhai` path readability/size, AST compilation, and `jump_to` target step names), exiting `3` on disabled features or invalid hooks.
+- Also checks Cargo feature availability (`check_spec_features` / `check_value_features` for `object-store`, `protocols`, `http3`, `telemetry`, `scripting`, `wasm-hooks`, and `llm`) and validates Rhai (`validate_spec_rhai_hooks`: `.rhai` path readability/size, AST compilation, and `jump_to` target step names) and WASM (`validate_spec_wasm_hooks`: `.wasm` size `<= 4 MiB` / `wasm_inline <= 1 MiB` decoded, ABI v1 exports/imports, no `start` function) hooks, exiting `3` on disabled features or invalid hooks.
 
 ---
 
@@ -398,4 +398,4 @@ Usage: loadbench ui [OPTIONS]
 | `POD_NAMESPACE` / `POD_NAME` | `loadbench-operator` | Operator namespace / leader-election identity (downward API) |
 | `RUST_TEST_THREADS` | `cargo test` | Set to `1` locally to eliminate CPU contention on microsecond timer tests |
 
-**Exit Codes (`0–4`):** `0` Pass (and `compare` `inconclusive`), `1` Threshold/Regression fail (including a significant `compare` regression and `find-limit` `failed_at_start`), `2` `abort_on`, LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `protocols`/`http3`/`telemetry`/`scripting`/`llm`, unpriced non-loopback LLM models, a missing LLM `max_tokens` or a model without an operator price under an operator-policy cost cap, invalid CLI arguments (unknown flags, invalid values such as `--max-cost-usd nan`; clap's own exit `2` is remapped to `3`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, and cluster feature-parity mismatches), `4` Internal/Cluster error.
+**Exit Codes (`0–4`):** `0` Pass (and `compare` `inconclusive`), `1` Threshold/Regression fail (including a significant `compare` regression and `find-limit` `failed_at_start`), `2` `abort_on`, LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or `SIGINT` abort, `3` Config/Policy/Schema/Preflight error (including disabled Cargo features `object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`, unpriced non-loopback LLM models, a missing LLM `max_tokens` or a model without an operator price under an operator-policy cost cap, invalid CLI arguments (unknown flags, invalid values such as `--max-cost-usd nan`; clap's own exit `2` is remapped to `3`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, invalid or runtime-failing WASM hooks (`validate_spec_wasm_hooks`, `RunnerError::WasmHook`, `StreamWasmBundle` bundle errors), and cluster feature-parity mismatches), `4` Internal/Cluster error.

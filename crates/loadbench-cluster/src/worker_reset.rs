@@ -83,6 +83,11 @@ impl WorkerRuntimeState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // Secret set, taints, shared vars and the redactor's global taints.
         // ProtoBundle descriptor caches are session-local and die with the session.
+        *self
+            .active_client_cert
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::grpc::ClientCertReloadState::default();
         let secrets_cleared = self.secret_store.clear();
         let wasm_modules_cleared = self
             .wasm_bundle

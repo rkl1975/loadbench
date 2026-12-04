@@ -20,6 +20,7 @@ use http::{HeaderMap, Method, Uri};
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use super::aws_credentials::{
     AwsCredentialError, AwsCredentialProvider, AwsCredentialProviderOptions, Clock,
@@ -241,12 +242,27 @@ impl TransportAuth {
 }
 
 /// Options for [`build_transport_auth`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TransportAuthOptions {
     /// Credential provider options (env lookup, clock, endpoints, DNS, redactor).
     pub aws: AwsCredentialProviderOptions,
     /// Skip spawning the mTLS file watcher / SIGHUP task (worker mode with streamed PEMs).
     pub disable_cert_watcher: bool,
+    /// Pre-loaded mTLS client cert & key PEM bytes (worker mode via `SecretSet`).
+    pub preloaded_client_cert_pem: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
+}
+
+impl fmt::Debug for TransportAuthOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportAuthOptions")
+            .field("aws", &self.aws)
+            .field("disable_cert_watcher", &self.disable_cert_watcher)
+            .field(
+                "has_preloaded_client_cert_pem",
+                &self.preloaded_client_cert_pem.is_some(),
+            )
+            .finish()
+    }
 }
 
 /// Build the transport auth (SigV4 signer and/or rotating client cert) for `auth`.
@@ -289,12 +305,24 @@ pub async fn build_transport_auth(
     }
     if let Some(m) = &auth.mtls_client_rotation {
         let interval = m.refresh_interval_duration()?;
-        let cert = Arc::new(RotatingClientCert::from_files(
-            m.client_cert.clone(),
-            m.client_key.clone(),
-            secret_files.clone(),
-        )?);
-        if !options.disable_cert_watcher
+        let (cert, from_preloaded) =
+            if let Some((cert_pem, key_pem)) = &options.preloaded_client_cert_pem {
+                (
+                    Arc::new(RotatingClientCert::from_pem(cert_pem, key_pem)?),
+                    true,
+                )
+            } else {
+                (
+                    Arc::new(RotatingClientCert::from_files(
+                        m.client_cert.clone(),
+                        m.client_key.clone(),
+                        secret_files.clone(),
+                    )?),
+                    false,
+                )
+            };
+        if !from_preloaded
+            && !options.disable_cert_watcher
             && let Some(h) = cert.spawn_watcher(interval, out.tasks.stop.subscribe())
         {
             out.tasks.handles.push(h);
@@ -302,4 +330,46 @@ pub async fn build_transport_auth(
         out.client_cert = Some(cert);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MtlsClientRotationConfig;
+
+    #[tokio::test]
+    async fn h1_preloaded_client_cert_pem_skips_filesystem_and_watcher() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["worker.test".to_owned()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_pem = cert.pem().into_bytes();
+        let key_pem = Zeroizing::new(key.serialize_pem().into_bytes());
+
+        let auth_cfg = AuthConfig {
+            mtls_client_rotation: Some(MtlsClientRotationConfig {
+                client_cert: "<preloaded:mtls_client_cert>".to_owned(),
+                client_key: "<preloaded:mtls_client_key>".to_owned(),
+                refresh_interval: Some("50ms".to_owned()),
+            }),
+            ..Default::default()
+        };
+        let opts = TransportAuthOptions {
+            disable_cert_watcher: false,
+            preloaded_client_cert_pem: Some((cert_pem.clone(), key_pem)),
+            ..Default::default()
+        };
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("has_preloaded_client_cert_pem: true"), "{dbg}");
+        assert!(!dbg.contains("PRIVATE KEY"), "{dbg}");
+
+        let auth = build_transport_auth(Some(&auth_cfg), &SecretFileSource::default(), None, opts)
+            .await
+            .unwrap();
+        assert!(
+            auth.tasks.is_empty(),
+            "must not spawn watcher for preloaded PEM"
+        );
+        let reloader = auth.client_cert.as_ref().unwrap();
+        assert_eq!(reloader.current_pem().unwrap().0, cert_pem);
+    }
 }

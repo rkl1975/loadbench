@@ -810,3 +810,58 @@ fn object_store_config_validation_and_debug_redaction() {
     assert_eq!(ptr, "/feeders/u/object_store/credentials/secret_access_key");
     assert_no_secrets(&msg);
 }
+
+#[tokio::test]
+async fn s3_sidecar_probe_surfaces_403_and_falls_back_on_404() {
+    let responder: Responder = Arc::new(|req: &Captured| {
+        if req.path() == "/bkt/forbidden.csv.idx" {
+            return (403, Vec::new(), Vec::new());
+        }
+        if req.path().ends_with(".idx") {
+            return (404, Vec::new(), Vec::new());
+        }
+        range_reply(req)
+    });
+    let (port, _seen, _h) = spawn_mock(responder).await;
+    let redactor = Redactor::new();
+    let options = FeederOptions {
+        ssrf_policy: Some(policy(&[port], &[])),
+        object_store_auth: opts(&redactor),
+        ..FeederOptions::default()
+    };
+
+    // 403 on .idx probe surfaces FeederError::ObjectStore without falling back or leaking secrets.
+    let err = Feeder::open_with_options(
+        "s3_forbidden",
+        FeederConfig {
+            path: "s3://bkt/forbidden.csv".into(),
+            mode: FeederMode::PerVu,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: Vec::new(),
+            object_store: Some(s3_cfg(port)),
+        },
+        options.clone(),
+    )
+    .await
+    .err()
+    .expect("403 on s3 .idx probe must fail");
+    assert!(matches!(err, FeederError::ObjectStore(_)), "{err:?}");
+    assert!(err.to_string().contains("403"), "{err}");
+    assert_no_secrets(&err.to_string());
+
+    // 404 on .idx probe falls back cleanly to Range GET indexing.
+    let feeder = Feeder::open_with_options(
+        "s3_fallback",
+        FeederConfig {
+            path: "s3://bkt/users.csv".into(),
+            mode: FeederMode::PerVu,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: Vec::new(),
+            object_store: Some(s3_cfg(port)),
+        },
+        options,
+    )
+    .await
+    .expect("404 on s3 .idx probe should fall back");
+    assert_eq!(feeder.row_count(), Some(3));
+}

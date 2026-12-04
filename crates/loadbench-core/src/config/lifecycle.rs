@@ -36,6 +36,15 @@ pub const MAX_JWT_ASSERTION_TTL: Duration = Duration::from_secs(3600);
 /// Default `mtls_client_rotation.refresh_interval` when unset.
 pub const DEFAULT_MTLS_ROTATION_INTERVAL: &str = "60s";
 
+/// Virtual placeholder path for coordinator-streamed mTLS client certificates on workers.
+pub const WORKER_PRELOADED_MTLS_CERT_PATH: &str = "<preloaded:mtls_client_cert>";
+
+/// Virtual placeholder path for coordinator-streamed mTLS client private keys on workers.
+pub const WORKER_PRELOADED_MTLS_KEY_PATH: &str = "<preloaded:mtls_client_key>";
+
+/// Virtual placeholder path for coordinator-streamed AWS web-identity token files on workers.
+pub const WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH: &str = "<preloaded:aws_web_identity_token>";
+
 /// Target authentication configuration (`auth`).
 ///
 /// At most one *token strategy* (`step`, `oauth2_client_credentials`, `jwt_assertion`) may be set.
@@ -300,20 +309,58 @@ impl AuthConfig {
     /// Copy of this config keeping only the strategies workers execute themselves
     /// (`aws_sigv4`, `mtls_client_rotation`); coordinator-only token strategies are stripped.
     /// Returns `None` when nothing worker-side remains.
+    ///
+    /// Sensitive fields (`aws_sigv4` static keys/tokens) and coordinator filesystem paths
+    /// (`mtls_client_rotation` PEM paths, `aws_sigv4.web_identity_token_file`) are stripped or
+    /// replaced with virtual `<preloaded:...>` sentinels so they never travel in `StartRunCommand`
+    /// or leak coordinator paths to workers (ADR-0015, H1/H4).
     #[must_use]
     pub fn worker_side(&self) -> Option<Self> {
         if self.aws_sigv4.is_none() && self.mtls_client_rotation.is_none() {
             return None;
         }
+        let aws_sigv4 = self.aws_sigv4.as_ref().map(|aws| {
+            // Compute credential source BEFORE stripping `access_key_id` so an implicit
+            // `Static` config (`credentials: None` + `access_key_id: Some(_)`) stays `Static`.
+            let cred_src = aws.credential_source();
+            let mut stripped = aws.clone();
+            stripped.credentials = Some(cred_src);
+            stripped.access_key_id = None;
+            stripped.secret_access_key = None;
+            stripped.session_token = None;
+            if stripped.web_identity_token_file.is_some() {
+                stripped.web_identity_token_file =
+                    Some(WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH.to_string());
+            }
+            stripped
+        });
+        let mtls_client_rotation =
+            self.mtls_client_rotation
+                .as_ref()
+                .map(|m| MtlsClientRotationConfig {
+                    client_cert: WORKER_PRELOADED_MTLS_CERT_PATH.to_string(),
+                    client_key: WORKER_PRELOADED_MTLS_KEY_PATH.to_string(),
+                    refresh_interval: m.refresh_interval.clone(),
+                });
         Some(Self {
             refresh_interval: None,
             step: None,
             oauth2_client_credentials: None,
             jwt_assertion: None,
-            aws_sigv4: self.aws_sigv4.clone(),
-            mtls_client_rotation: self.mtls_client_rotation.clone(),
+            aws_sigv4,
+            mtls_client_rotation,
         })
     }
+}
+
+/// Validates an AWS region identifier (`1..=64` ASCII `[A-Za-z0-9-]`).
+#[must_use]
+pub(crate) fn is_valid_aws_region(region: &str) -> bool {
+    !region.is_empty()
+        && region.len() <= 64
+        && region
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn auth_err(path: &str, message: impl Into<String>) -> ConfigError {
@@ -443,8 +490,15 @@ fn validate_auth_config(auth: &AuthConfig, allow_placeholders: bool) -> Result<(
     if let Some(a) = &auth.aws_sigv4 {
         let base = "/auth/aws_sigv4";
         require_non_empty(&a.region, &format!("{base}/region"), "region")?;
+        if !(allow_placeholders && is_placeholder(&a.region)) && !is_valid_aws_region(&a.region) {
+            return Err(auth_err(
+                &format!("{base}/region"),
+                "aws_sigv4.region must be 1..=64 ASCII [A-Za-z0-9-] characters",
+            ));
+        }
         require_non_empty(&a.service, &format!("{base}/service"), "service")?;
-        match a.credential_source() {
+        let cred_src = a.credential_source();
+        match cred_src {
             AwsCredentialSource::Static => {
                 if a.access_key_id
                     .as_deref()
@@ -471,6 +525,20 @@ fn validate_auth_config(auth: &AuthConfig, allow_placeholders: bool) -> Result<(
                         "aws_sigv4 inline keys are only valid with credentials: static",
                     ));
                 }
+            }
+        }
+        if cred_src != AwsCredentialSource::WebIdentity {
+            if a.role_arn.is_some() {
+                return Err(auth_err(
+                    &format!("{base}/role_arn"),
+                    "aws_sigv4.role_arn is only valid with credentials: web_identity",
+                ));
+            }
+            if a.web_identity_token_file.is_some() {
+                return Err(auth_err(
+                    &format!("{base}/web_identity_token_file"),
+                    "aws_sigv4.web_identity_token_file is only valid with credentials: web_identity",
+                ));
             }
         }
     }

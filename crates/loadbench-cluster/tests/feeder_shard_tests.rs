@@ -669,3 +669,768 @@ async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
     let _ = coord_tx.send(true);
     let _ = coord_handle.await;
 }
+
+fn feeder_spec_with_mode(
+    target_port: u16,
+    s3_port: u16,
+    mode: &str,
+    phase_yaml: &str,
+    on_exhausted: &str,
+) -> loadbench_core::config::Spec {
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:{target_port}"
+phases:
+{phase_yaml}
+feeders:
+  users:
+    path: "s3://bucket/data.csv"
+    mode: "{mode}"
+    on_exhausted: "{on_exhausted}"
+    object_store:
+      endpoint_url: "https://127.0.0.1:{s3_port}"
+      region: "us-east-1"
+      credentials:
+        source: "static"
+        access_key_id: "${{FEEDER_AWS_ACCESS_KEY_ID}}"
+        secret_access_key: "${{FEEDER_AWS_SECRET_ACCESS_KEY}}"
+scenarios:
+  - name: "consume"
+    steps:
+      - name: "hit"
+        get: "/hit?id={{{{users.id}}}}"
+        checks:
+          - status: 200
+"#
+    );
+    let env = MapEnv(BTreeMap::from([
+        ("FEEDER_AWS_ACCESS_KEY_ID", ACCESS_KEY),
+        ("FEEDER_AWS_SECRET_ACCESS_KEY", SECRET_KEY),
+    ]));
+    validate_str_with_env(
+        &yaml,
+        &env,
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap()
+    .spec
+    .unwrap()
+}
+
+async fn run_three_worker_s3_cluster(
+    run_id: &str,
+    spec: &loadbench_core::config::Spec,
+    ca_pem: Vec<u8>,
+    vus: u64,
+    max_in_flight: u64,
+    rate_per_sec: u64,
+    duration_ms: u64,
+) -> (Vec<Arc<WorkerRuntimeState>>, Arc<CoordinatorState>) {
+    let spec_yaml = serde_json::to_string(&prepare_worker_spec(spec).unwrap()).unwrap();
+    let policy = OperatorPolicy {
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            ..CidrPermissions::default()
+        },
+        ..OperatorPolicy::default()
+    };
+    let coord_state = Arc::new(
+        CoordinatorState::new(run_id, Duration::from_millis(100), None)
+            .with_operator_policy(policy)
+            .with_feeder_tls_ca_pem(Some(ca_pem.clone())),
+    );
+    let (coord_tx, coord_rx) = watch::channel(false);
+    let (coord_addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        coord_rx,
+    )
+    .await
+    .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{coord_addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut states = Vec::new();
+    let mut handles = Vec::new();
+    for id in ["w1", "w2", "w3"] {
+        let st = Arc::new(WorkerRuntimeState::new(id));
+        states.push(Arc::clone(&st));
+        let s = sec.clone();
+        let c = ceiling.clone();
+        let (_tx, rx) = watch::channel(false);
+        let opts = WorkerSessionOptions {
+            tls_ca_pem: Some(ca_pem.clone()),
+            ..WorkerSessionOptions::default()
+        };
+        handles.push(tokio::spawn(async move {
+            run_worker_session_with_options(
+                &s,
+                id.to_string(),
+                c,
+                st,
+                rx,
+                ConnectRetryConfig::default(),
+                opts,
+            )
+            .await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while coord_state.connected_control_count().await < 3 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let template = StartRunCommand {
+        run_id: run_id.to_string(),
+        target_url: spec.target.clone(),
+        rate_per_sec,
+        vus,
+        max_in_flight,
+        max_rps: 0,
+        duration_ms,
+        start_at_unix_ms: 0,
+        global_vu_offset: 0,
+        spec_yaml,
+        proto_bundle: None,
+        connections: None,
+        max_estimated_cost_nano_usd: None,
+        llm_operator_managed: false,
+        llm_operator_pricing: Vec::new(),
+        feeder_shards: Vec::new(),
+        feeder_secrets: Vec::new(),
+    };
+    let (delivered, _) = coord_state
+        .try_broadcast_start_run_scheduled(template)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 3);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !coord_state.all_workers_finished().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let _ = coord_state.broadcast_stop(run_id, "done").await;
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    }
+    let _ = coord_tx.send(true);
+    let _ = coord_handle.await;
+    (states, coord_state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_zipf_s3_feeder_with_idx_shards_and_serves_valid_rows() {
+    let data = data();
+    let index = index_for(&data);
+    let (ca_pem, tls_cfg) = test_tls();
+    let (s3_port, log) = spawn_mock(data, index.encode().unwrap(), Some(tls_cfg));
+    let (target_port, hits_log) = spawn_mock(Vec::new(), Vec::new(), None);
+
+    let spec = feeder_spec_with_mode(
+        target_port,
+        s3_port,
+        "zipf",
+        "  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 3\n    duration: \"800ms\"",
+        "wrap",
+    );
+    let (states, _) = run_three_worker_s3_cluster("run-zipf-s3", &spec, ca_pem, 3, 3, 0, 800).await;
+
+    let seen = log.lock().unwrap().clone();
+    let target_seen = hits_log.lock().unwrap().clone();
+    let hit_ids: Vec<u64> = target_seen
+        .iter()
+        .filter(|s| s.path.starts_with("/hit"))
+        .map(|s| s.path.trim_start_matches("/hit?id=").parse().unwrap())
+        .collect();
+    assert!(!hit_ids.is_empty(), "workers must serve zipf requests");
+    assert!(hit_ids.iter().all(|&id| id < ROWS as u64), "{hit_ids:?}");
+
+    let plan = FeederShardPlan::plan_offsets(
+        &index.offsets,
+        index.file_len,
+        FeederMode::Zipf,
+        3,
+        3,
+        &[],
+        loadbench_cluster::feeder_shard::feeder_base_seed("run-zipf-s3"),
+    )
+    .unwrap();
+    let full_shard = &plan.shards[0];
+    let mut conns = BTreeSet::new();
+    for s in seen.iter().filter(|s| s.path == "/bucket/data.csv") {
+        assert_sigv4(s.authorization.as_deref(), &s.path);
+        let range = s
+            .range
+            .as_deref()
+            .and_then(|r| r.strip_prefix("bytes="))
+            .unwrap();
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1);
+        assert!(
+            full_shard.byte_start <= a && b <= full_shard.byte_end,
+            "range [{a},{b}) outside zipf shard [{},{})",
+            full_shard.byte_start,
+            full_shard.byte_end
+        );
+        conns.insert(s.conn);
+    }
+    assert!(
+        conns.len() >= 3,
+        "expected at least 3 distinct worker connections reading zipf feeder, got {conns:?}"
+    );
+    for st in &states {
+        assert!(st.secret_store.redactor().is_globally_tainted(SECRET_KEY));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_per_vu_constant_vus_s3_feeder_reads_disjoint_shards() {
+    let data = data();
+    let index = index_for(&data);
+    let (ca_pem, tls_cfg) = test_tls();
+    let (s3_port, log) = spawn_mock(data, index.encode().unwrap(), Some(tls_cfg));
+    let (target_port, hits_log) = spawn_mock(Vec::new(), Vec::new(), None);
+
+    let spec = feeder_spec_with_mode(
+        target_port,
+        s3_port,
+        "per_vu",
+        "  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 6\n    duration: \"700ms\"",
+        "wrap",
+    );
+    let (states, _) =
+        run_three_worker_s3_cluster("run-per-vu-cvus", &spec, ca_pem, 6, 6, 0, 700).await;
+
+    let target_seen = hits_log.lock().unwrap().clone();
+    let hit_ids: BTreeSet<u64> = target_seen
+        .iter()
+        .filter(|s| s.path.starts_with("/hit"))
+        .map(|s| s.path.trim_start_matches("/hit?id=").parse().unwrap())
+        .collect();
+    assert_eq!(
+        hit_ids,
+        (0..6u64).collect::<BTreeSet<_>>(),
+        "6 VUs across 3 workers must hit disjoint rows 0..6"
+    );
+
+    let plan = FeederShardPlan::plan_offsets(
+        &index.offsets,
+        index.file_len,
+        FeederMode::PerVu,
+        3,
+        6,
+        &[(0, 2), (2, 4), (4, 6)],
+        0,
+    )
+    .unwrap();
+    let seen = log.lock().unwrap().clone();
+    let mut touched = [false; 3];
+    let mut conn_owner: HashMap<u64, usize> = HashMap::new();
+    for s in seen.iter().filter(|s| s.path == "/bucket/data.csv") {
+        assert_sigv4(s.authorization.as_deref(), &s.path);
+        let range = s
+            .range
+            .as_deref()
+            .and_then(|r| r.strip_prefix("bytes="))
+            .unwrap();
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1);
+        let owner = plan
+            .shards
+            .iter()
+            .position(|sh| sh.byte_start <= a && b <= sh.byte_end)
+            .unwrap_or_else(|| panic!("range [{a},{b}) crosses per_vu shard boundaries"));
+        let first = *conn_owner.entry(s.conn).or_insert(owner);
+        assert_eq!(first, owner);
+        touched[owner] = true;
+    }
+    assert_eq!(touched, [true; 3], "all 3 workers read their per_vu shard");
+    for st in &states {
+        assert!(st.secret_store.redactor().is_globally_tainted(SECRET_KEY));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_per_vu_arrival_rate_s3_feeder_shards_by_max_in_flight() {
+    let data = data();
+    let index = index_for(&data);
+    let (ca_pem, tls_cfg) = test_tls();
+    let (s3_port, log) = spawn_mock(data, index.encode().unwrap(), Some(tls_cfg));
+    let (target_port, hits_log) = spawn_mock(Vec::new(), Vec::new(), None);
+
+    // H7: arrival-rate executor has `vus = 0` and shards `per_vu` by `max_in_flight = 6` (2 per worker).
+    let spec = feeder_spec_with_mode(
+        target_port,
+        s3_port,
+        "per_vu",
+        "  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 30\n    max_in_flight: 6\n    duration: \"700ms\"",
+        "wrap",
+    );
+    let (_states, _) =
+        run_three_worker_s3_cluster("run-per-vu-arrival", &spec, ca_pem, 0, 6, 30, 700).await;
+
+    let target_seen = hits_log.lock().unwrap().clone();
+    let hit_ids: BTreeSet<u64> = target_seen
+        .iter()
+        .filter(|s| s.path.starts_with("/hit"))
+        .map(|s| s.path.trim_start_matches("/hit?id=").parse().unwrap())
+        .collect();
+    assert!(!hit_ids.is_empty(), "arrival-rate workers must hit target");
+    assert!(
+        hit_ids.iter().all(|&id| id < 6),
+        "per_vu arrival-rate with max_in_flight=6 must only touch rows 0..6, got {hit_ids:?}"
+    );
+
+    let plan = FeederShardPlan::plan_offsets(
+        &index.offsets,
+        index.file_len,
+        FeederMode::PerVu,
+        3,
+        6,
+        &[(0, 2), (2, 4), (4, 6)],
+        0,
+    )
+    .unwrap();
+    let seen = log.lock().unwrap().clone();
+    let mut touched = [false; 3];
+    let mut conn_owner: HashMap<u64, usize> = HashMap::new();
+    for s in seen.iter().filter(|s| s.path == "/bucket/data.csv") {
+        assert_sigv4(s.authorization.as_deref(), &s.path);
+        let range = s
+            .range
+            .as_deref()
+            .and_then(|r| r.strip_prefix("bytes="))
+            .unwrap();
+        let (a, b) = range.split_once('-').unwrap();
+        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1);
+        let owner = plan
+            .shards
+            .iter()
+            .position(|sh| sh.byte_start <= a && b <= sh.byte_end)
+            .unwrap_or_else(|| panic!("range [{a},{b}) crosses arrival-rate per_vu shard"));
+        let first = *conn_owner.entry(s.conn).or_insert(owner);
+        assert_eq!(first, owner);
+        touched[owner] = true;
+    }
+    assert_eq!(
+        touched, [true; 3],
+        "all 3 workers read their arrival-rate shard"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_credentials_file_is_preloaded_and_tainted_before_load_index() {
+    use loadbench_cluster::feeder_shard::{
+        feeder_credentials_file_key, load_feeder_shard_sources, preload_feeder_credentials_files,
+        strip_feeder_credentials_files, taint_all_feeder_credentials,
+    };
+    use loadbench_core::config::{
+        AwsCredentialSource, FeederConfig, FeederObjectStoreConfig, ObjectStoreCredentials,
+        OnExhausted, Spec,
+    };
+    use loadbench_core::engine::secret_files::SecretFileSource;
+    use loadbench_core::feeders::ObjectStoreAuthOptions;
+    use loadbench_core::safety::{Redactor, SsrfPolicy};
+    use loadbench_core::transport::aws_credentials::{
+        AwsCredentialEndpoints, AwsCredentialProviderOptions,
+    };
+
+    const SECRET_SA: &str = r#"{"type":"service_account","client_email":"sa@test.iam.gserviceaccount.com","private_key":"sa-key-secret-not-real"}"#;
+    const SECRET_WI: &str = "web-identity-secret-token-not-real";
+    let dir = std::env::temp_dir().join(format!("lb_m5_creds_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let creds_path = dir.join("sa.json");
+    let wi_path = dir.join("wi.jwt");
+    std::fs::write(&creds_path, SECRET_SA).unwrap();
+    std::fs::write(&wi_path, SECRET_WI).unwrap();
+
+    let (ca_pem, tls_cfg) = test_tls();
+    let idx_bytes = index_for(&data()).encode().unwrap();
+    let (s3_port, _) = spawn_mock(data(), idx_bytes, Some(tls_cfg));
+
+    // Mock STS server for s3:// WebIdentity `credentials_file` load_index path.
+    let sts_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sts_port = sts_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in sts_listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let xml = format!(
+                    r#"<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{ACCESS_KEY}</AccessKeyId><SecretAccessKey>{SECRET_KEY}</SecretAccessKey><SessionToken>sts-tok</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                    xml.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut spec: Spec = serde_json::from_value(serde_json::json!({
+        "version": "1",
+        "kind": "http",
+        "target": "http://127.0.0.1:1",
+        "phases": [{"name": "p", "executor": "constant-vus", "vus": 1, "duration": "1s"}],
+        "scenarios": [{"name": "s", "steps": [{"name": "a", "get": "/"}]}],
+    }))
+    .unwrap();
+    spec.feeders.insert(
+        "shared_f".into(),
+        FeederConfig {
+            path: "gs://bucket/shared.csv".into(),
+            mode: FeederMode::Shared,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: Vec::new(),
+            object_store: Some({
+                let mut os = FeederObjectStoreConfig::default();
+                os.endpoint_url = Some(format!("https://127.0.0.1:{s3_port}"));
+                os.credentials_file = Some(creds_path.display().to_string());
+                os
+            }),
+        },
+    );
+    spec.feeders.insert(
+        "users".into(),
+        FeederConfig {
+            path: "s3://bucket/data.csv".into(),
+            mode: FeederMode::Unique,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: Vec::new(),
+            object_store: Some({
+                let mut os = FeederObjectStoreConfig::default();
+                os.endpoint_url = Some(format!("https://127.0.0.1:{s3_port}"));
+                os.region = Some("us-east-1".into());
+                os.credentials_file = Some(wi_path.display().to_string());
+                let mut creds = ObjectStoreCredentials::default();
+                creds.source = Some(AwsCredentialSource::WebIdentity);
+                os.credentials = Some(creds);
+                os
+            }),
+        },
+    );
+
+    // 1. Preload + taint credentials_file for ALL modes (including Shared) BEFORE load_index.
+    let preloaded =
+        preload_feeder_credentials_files(&spec, &SecretFileSource::filesystem()).unwrap();
+    let redactor = Redactor::new();
+    taint_all_feeder_credentials(&spec, &preloaded, &redactor);
+    assert!(redactor.is_globally_tainted(SECRET_SA));
+    assert!(redactor.is_globally_tainted(SECRET_WI));
+
+    let redactor2 = Redactor::new();
+    let ssrf = SsrfPolicy {
+        allow_loopback: Some(Vec::new()),
+        ..Default::default()
+    };
+    let auth = ObjectStoreAuthOptions {
+        secret_files: preloaded.clone(),
+        custom_ca_pem: Some(ca_pem.clone()),
+        aws: AwsCredentialProviderOptions {
+            env: Arc::new(|k| {
+                (k == "AWS_ROLE_ARN").then(|| "arn:aws:iam::123456789012:role/t".into())
+            }),
+            endpoints: AwsCredentialEndpoints {
+                sts: Some(format!("http://127.0.0.1:{sts_port}")),
+                imds: None,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sources = load_feeder_shard_sources(&spec, &ssrf, &redactor2, &auth)
+        .await
+        .unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].feeder_name, "users");
+    assert!(redactor2.is_globally_tainted(SECRET_SA));
+    assert!(redactor2.is_globally_tainted(SECRET_WI));
+
+    let mut stripped_only = spec.clone();
+    let entries = strip_feeder_credentials_files(&mut stripped_only, &preloaded).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        stripped_only.feeders["users"]
+            .object_store
+            .as_ref()
+            .unwrap()
+            .credentials_file
+            .as_deref(),
+        Some(feeder_credentials_file_key("users").as_str())
+    );
+
+    // 2. Even if load_index fails on a sharded feeder using credentials_file, credentials_file
+    // was already tainted in Redactor before load_index ran.
+    let mut fail_spec = spec.clone();
+    fail_spec.feeders.insert(
+        "bad_gs".into(),
+        FeederConfig {
+            path: "gs://bucket/bad.csv".into(),
+            mode: FeederMode::Unique,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: Vec::new(),
+            object_store: Some({
+                let mut os = FeederObjectStoreConfig::default();
+                os.endpoint_url = Some(format!("https://127.0.0.1:{s3_port}"));
+                os.credentials_file = Some(creds_path.display().to_string());
+                os
+            }),
+        },
+    );
+    let redactor3 = Redactor::new();
+    let err = load_feeder_shard_sources(&fail_spec, &ssrf, &redactor3, &auth)
+        .await
+        .expect_err("invalid SA private key fails load_index");
+    assert!(!err.to_string().contains("sa-key-secret-not-real"), "{err}");
+    assert!(redactor3.is_globally_tainted(SECRET_SA));
+
+    // 3. CoordinatorState::prepare_feeder_sharding preloads credentials_file, runs load_index,
+    // and replaces credentials_file with `feeder_credentials_file_key` in worker spec_yaml.
+    let mut coord_spec = spec;
+    coord_spec.feeders.get_mut("users").unwrap().object_store = Some({
+        let mut os = FeederObjectStoreConfig::default();
+        os.endpoint_url = Some(format!("https://127.0.0.1:{s3_port}"));
+        os.region = Some("us-east-1".into());
+        let mut creds = ObjectStoreCredentials::default();
+        creds.source = Some(AwsCredentialSource::Static);
+        creds.access_key_id = Some(ACCESS_KEY.into());
+        creds.secret_access_key = Some(SECRET_KEY.into());
+        os.credentials = Some(creds);
+        os
+    });
+    let coord = CoordinatorState::new("run-m5", Duration::from_millis(100), None)
+        .with_operator_policy(OperatorPolicy {
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                ..CidrPermissions::default()
+            },
+            ..OperatorPolicy::default()
+        })
+        .with_feeder_tls_ca_pem(Some(ca_pem));
+    let mut cmd = StartRunCommand {
+        run_id: "run-m5".to_string(),
+        spec_yaml: serde_json::to_string(&coord_spec).unwrap(),
+        ..StartRunCommand::default()
+    };
+    let sharded = coord.prepare_feeder_sharding(&mut cmd).await.unwrap();
+    assert_eq!(sharded.len(), 1);
+    assert!(!cmd.spec_yaml.contains(&creds_path.display().to_string()));
+    assert!(!cmd.spec_yaml.contains(SECRET_SA));
+    let stripped_spec: Spec = serde_json::from_str(&cmd.spec_yaml).unwrap();
+    assert_eq!(
+        stripped_spec.feeders["shared_f"]
+            .object_store
+            .as_ref()
+            .unwrap()
+            .credentials_file
+            .as_deref(),
+        Some(feeder_credentials_file_key("shared_f").as_str())
+    );
+    assert_eq!(
+        cmd.feeder_secrets
+            .iter()
+            .filter(|e| e.name.ends_with("/credentials_file"))
+            .count(),
+        1
+    );
+    assert!(
+        cmd.feeder_secrets
+            .iter()
+            .filter(|e| e.name.ends_with("/credentials_file"))
+            .all(|e| e.value == SECRET_SA)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l2_zipf_403_probe_error_surfaces_and_query_fragment_sidecar_uri_is_probed() {
+    use loadbench_core::config::{FeederConfig, OnExhausted, Spec};
+    use loadbench_core::safety::{CidrPermissions, OperatorPolicy};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_paths);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let log = Arc::clone(&seen_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let req_path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split(' ').nth(1))
+                    .unwrap_or_default()
+                    .to_string();
+                log.lock().unwrap().push(req_path.clone());
+                let status = if req_path.contains("missing") {
+                    "404 Not Found"
+                } else {
+                    "403 Forbidden"
+                };
+                let resp =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let policy = OperatorPolicy {
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            ..CidrPermissions::default()
+        },
+        ..OperatorPolicy::default()
+    };
+    let coord = CoordinatorState::new("run-l2", Duration::from_millis(100), None)
+        .with_operator_policy(policy);
+
+    let make_spec = |path: &str, mode: FeederMode| -> Spec {
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "http://127.0.0.1:1",
+            "phases": [{"name": "p", "executor": "constant-vus", "vus": 1, "duration": "1s"}],
+            "scenarios": [{"name": "s", "steps": [{"name": "a", "get": "/"}]}],
+        }))
+        .unwrap();
+        spec.feeders.insert(
+            "f".into(),
+            FeederConfig {
+                path: path.into(),
+                mode,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: Vec::new(),
+                object_store: None,
+            },
+        );
+        spec
+    };
+
+    // 1. 403 on Zipf with `?query#fragment` must probe `/bucket/data.csv.idx?sig=1` and surface Err.
+    let mut cmd_403 = StartRunCommand {
+        run_id: "run-l2".into(),
+        spec_yaml: serde_json::to_string(&make_spec(
+            &format!("http://127.0.0.1:{port}/bucket/data.csv?sig=1#frag"),
+            FeederMode::Zipf,
+        ))
+        .unwrap(),
+        ..StartRunCommand::default()
+    };
+    let err = coord
+        .prepare_feeder_sharding(&mut cmd_403)
+        .await
+        .expect_err("zipf 403 probe error must surface");
+    assert!(err.to_string().contains("403"), "{err}");
+    assert_eq!(
+        seen_paths.lock().unwrap().as_slice(),
+        &["/bucket/data.csv.idx?sig=1".to_string()]
+    );
+
+    // 2. 404 on Zipf falls back cleanly (Ok(empty)); 404 on PerVu fails closed.
+    let mut cmd_404_zipf = StartRunCommand {
+        run_id: "run-l2".into(),
+        spec_yaml: serde_json::to_string(&make_spec(
+            &format!("http://127.0.0.1:{port}/bucket/missing.csv?sig=2#frag"),
+            FeederMode::Zipf,
+        ))
+        .unwrap(),
+        ..StartRunCommand::default()
+    };
+    assert!(
+        coord
+            .prepare_feeder_sharding(&mut cmd_404_zipf)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut cmd_404_per_vu = StartRunCommand {
+        run_id: "run-l2".into(),
+        spec_yaml: serde_json::to_string(&make_spec(
+            &format!("http://127.0.0.1:{port}/bucket/missing.csv?sig=2#frag"),
+            FeederMode::PerVu,
+        ))
+        .unwrap(),
+        ..StartRunCommand::default()
+    };
+    let err_pv = coord
+        .prepare_feeder_sharding(&mut cmd_404_per_vu)
+        .await
+        .expect_err("per_vu 404 must fail closed");
+    assert!(err_pv.to_string().contains("404"), "{err_pv}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_per_vu_mixed_constant_vus_and_arrival_rate_uses_max_slots() {
+    let data = data();
+    let index = index_for(&data);
+    let (ca_pem, tls_cfg) = test_tls();
+    let (s3_port, _log) = spawn_mock(data, index.encode().unwrap(), Some(tls_cfg));
+    let (target_port, hits_log) = spawn_mock(Vec::new(), Vec::new(), None);
+
+    // Regression for H7 mixed-phase bug: Phase 1 has vus=2 (slices: w1=1, w2=1, w3=0),
+    // Phase 2 has arrival-rate max_in_flight=6 (slices: w1=2, w2=2, w3=2).
+    // `plan_feeder_shards` must size each worker's per_vu slice by `vus.max(max_in_flight)` (2 each)
+    // rather than `if use_vus { slice.vus } else { slice.max_in_flight }` so arrival-rate slots
+    // `vu_id >= slice.vus` do not fail out-of-shard and workers with `vus == 0` do not get empty shards.
+    let spec = feeder_spec_with_mode(
+        target_port,
+        s3_port,
+        "per_vu",
+        "  - name: \"warmup\"\n    executor: \"constant-vus\"\n    vus: 2\n    duration: \"150ms\"\n  - name: \"steady\"\n    executor: \"constant-arrival-rate\"\n    rate: 30\n    max_in_flight: 6\n    duration: \"500ms\"",
+        "wrap",
+    );
+    let (_states, _) =
+        run_three_worker_s3_cluster("run-per-vu-mixed", &spec, ca_pem, 2, 6, 30, 650).await;
+
+    let target_seen = hits_log.lock().unwrap().clone();
+    let hit_ids: BTreeSet<u64> = target_seen
+        .iter()
+        .filter(|s| s.path.starts_with("/hit"))
+        .map(|s| s.path.trim_start_matches("/hit?id=").parse().unwrap())
+        .collect();
+    assert!(
+        hit_ids.iter().any(|&id| id >= 2),
+        "mixed constant-vus + arrival-rate per_vu must reach arrival-rate VU slots >= 2 across workers, got {hit_ids:?}"
+    );
+    assert!(
+        hit_ids.iter().all(|&id| id < 6),
+        "per_vu mixed phases with max(vus, max_in_flight)=6 must stay within rows 0..6, got {hit_ids:?}"
+    );
+}

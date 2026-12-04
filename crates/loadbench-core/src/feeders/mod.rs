@@ -40,6 +40,30 @@ pub(crate) const MAX_EXACT_ZIPF_CDF: usize = 100_000;
 const DEFAULT_RANGE_CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_HOT_ROW_CACHE_CAPACITY: usize = 4096;
 
+/// Remote URI schemes supported by the `object-store` feeder.
+const REMOTE_SCHEMES: &[&str] = &["http://", "https://", "s3://", "gs://", "az://"];
+
+/// Returns `true` if `raw` looks like a supported remote object-store URI.
+///
+/// Unconditionally compiled (not gated on the `object-store` Cargo feature) so slim builds
+/// and sandbox validators classify `http://`, `https://`, `s3://`, `gs://`, and `az://` URIs
+/// identically.
+#[must_use]
+pub fn is_remote_uri(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    REMOTE_SCHEMES.iter().any(|s| lower.starts_with(s))
+}
+
+#[cfg(not(feature = "object-store"))]
+fn reject_remote_or_object_store(config: &FeederConfig) -> Result<(), FeederError> {
+    if is_remote_uri(&config.path) || config.object_store.is_some() {
+        return Err(FeederError::InvalidConfig(
+            "remote object-store feeders require the 'object-store' (`object_store`) Cargo feature; rebuild with '--features object-store' or '--all-features'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Supported local feeder file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeederFormat {
@@ -306,9 +330,11 @@ impl Feeder {
         }
 
         #[cfg(feature = "object-store")]
-        if object_store::is_remote_uri(&config.path) {
+        if is_remote_uri(&config.path) {
             return object_store::open_remote_feeder(name, config, options).await;
         }
+        #[cfg(not(feature = "object-store"))]
+        reject_remote_or_object_store(&config)?;
 
         let path = PathBuf::from(&config.path);
         let format = match options.format {
@@ -361,9 +387,11 @@ impl Feeder {
         }
 
         #[cfg(feature = "object-store")]
-        if object_store::is_remote_uri(&config.path) {
+        if is_remote_uri(&config.path) {
             return object_store::open_remote_feeder(name, config, options).await;
         }
+        #[cfg(not(feature = "object-store"))]
+        reject_remote_or_object_store(&config)?;
 
         let path = PathBuf::from(&config.path);
         let format = match options.format {
@@ -504,9 +532,11 @@ impl Feeder {
         }
 
         #[cfg(feature = "object-store")]
-        if object_store::is_remote_uri(&config.path) {
+        if is_remote_uri(&config.path) {
             return object_store::open_remote_shard(name, config, shard, options).await;
         }
+        #[cfg(not(feature = "object-store"))]
+        reject_remote_or_object_store(&config)?;
 
         let path = PathBuf::from(&config.path);
         let format = match options.format {
@@ -1801,5 +1831,110 @@ mod tests {
         .err()
         .expect("stale shard rejected");
         assert!(err.to_string().contains("planned for"), "{err}");
+    }
+
+    #[test]
+    fn is_remote_uri_classifies_schemes_consistently() {
+        for uri in [
+            "http://example.com/a.csv",
+            "https://example.com/a.csv?sig=1#frag",
+            "  S3://bucket/key.csv  ",
+            "gs://bucket/key.jsonl",
+            "AZ://account/container/blob.ndjson",
+        ] {
+            assert!(is_remote_uri(uri), "expected remote URI: {uri}");
+        }
+        for local in [
+            "data/users.csv",
+            "/tmp/users.csv",
+            "file:///tmp/users.csv",
+            "ftp://example.com/a.csv",
+            "abfs://container@account/blob.csv",
+            "",
+        ] {
+            assert!(!is_remote_uri(local), "expected non-remote path: {local}");
+        }
+    }
+
+    #[cfg(not(feature = "object-store"))]
+    #[tokio::test]
+    async fn slim_build_rejects_remote_feeder_and_object_store_fast() {
+        use crate::config::types::FeederObjectStoreConfig;
+
+        let dummy_file = TempFeederFile::new("csv", "id\n1\n");
+        let remote_cfg = FeederConfig {
+            path: "s3://bucket/users.csv".to_string(),
+            mode: FeederMode::Unique,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec![],
+            object_store: None,
+        };
+        let https_cfg = FeederConfig {
+            path: "https://example.com/users.csv".to_string(),
+            mode: FeederMode::Shared,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec![],
+            object_store: None,
+        };
+        let local_with_store_cfg = FeederConfig {
+            path: dummy_file.path_str(),
+            mode: FeederMode::Shared,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec![],
+            object_store: Some(FeederObjectStoreConfig::default()),
+        };
+
+        for cfg in [
+            remote_cfg.clone(),
+            https_cfg.clone(),
+            local_with_store_cfg.clone(),
+        ] {
+            let err = Feeder::open_with_options("u", cfg, FeederOptions::default())
+                .await
+                .err()
+                .expect("slim build must fail fast");
+            let msg = err.to_string();
+            assert!(
+                matches!(err, FeederError::InvalidConfig(_)),
+                "expected InvalidConfig, got {err:?}"
+            );
+            assert!(
+                msg.contains("object-store") && msg.contains("object_store"),
+                "{msg}"
+            );
+
+            let std_file = File::open(&dummy_file.path).unwrap();
+            let err_std = Feeder::open_std_file_with_options(
+                "u",
+                remote_cfg.clone(),
+                std_file,
+                FeederOptions::default(),
+            )
+            .await
+            .err()
+            .expect("open_std_file_with_options must fail fast");
+            assert!(matches!(err_std, FeederError::InvalidConfig(_)));
+            assert!(err_std.to_string().contains("object-store"));
+        }
+
+        let dummy_shard = FeederShard {
+            worker_index: 0,
+            worker_count: 1,
+            mode: FeederMode::Unique,
+            row_start: 0,
+            row_end: 1,
+            byte_start: 0,
+            byte_end: 5,
+            total_rows: 1,
+            file_len: 5,
+            vu_start: 0,
+            seed: 0,
+        };
+        let err_shard = Feeder::open_shard("u", remote_cfg, dummy_shard, FeederOptions::default())
+            .await
+            .err()
+            .expect("open_shard must fail fast");
+        assert!(matches!(err_shard, FeederError::InvalidConfig(_)));
+        assert!(err_shard.to_string().contains("object-store"));
     }
 }

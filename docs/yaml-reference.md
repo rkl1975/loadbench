@@ -27,7 +27,7 @@ pricing: ...                          # LLM token prices by model; required for 
 thresholds: ...                       # Optional SLO & baseline regression expressions
 ```
 
-*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Using `grpc`/`ws`/`sse` requires `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, and `hooks` requires `--features scripting`, and `kind: llm` / `sse.profile` / `sse.llm` / `sse.agentic_loop` require `--features llm`; disabled features fail fast with exit `3`.)*
+*(Schema enforces `additionalProperties: false` across all objects — unknown fields fail `loadbench validate` with exact `line:col` spans. Remote object-store feeder URIs / `feeders.*.object_store` require `--features object-store`, `grpc`/`ws`/`sse` require `--features protocols`, `http3` requires `--features http3`, `telemetry` requires `--features telemetry`, Rhai `hooks` (`script` / `path` / string) require `--features scripting`, WASM `hooks` (`wasm_path` / `wasm_inline`) require `--features wasm-hooks`, and `kind: llm` / `sse.profile` / `sse.llm` / `sse.agentic_loop` require `--features llm`; disabled features fail fast with exit `3`.)*
 
 ---
 

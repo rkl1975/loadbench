@@ -87,7 +87,19 @@ impl SecretFileSource {
             path: path.to_string(),
             detail: e.kind().to_string(),
         };
+        if !std::fs::metadata(path).map_err(io)?.is_file() {
+            return Err(SecretFileError::Io {
+                path: path.to_string(),
+                detail: "secret file must be a regular file".to_string(),
+            });
+        }
         let file = std::fs::File::open(path).map_err(io)?;
+        if !file.metadata().map_err(io)?.is_file() {
+            return Err(SecretFileError::Io {
+                path: path.to_string(),
+                detail: "secret file must be a regular file".to_string(),
+            });
+        }
         let mut buf = Zeroizing::new(Vec::new());
         file.take(MAX_SECRET_FILE_BYTES + 1)
             .read_to_end(&mut buf)
@@ -139,6 +151,49 @@ mod tests {
             src.read(dir.join("missing").to_str().unwrap()),
             Err(SecretFileError::Io { .. })
         ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m6_filesystem_source_rejects_fifo_and_directory_without_blocking() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("lb-secret-fifo-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run");
+        assert!(status.success(), "mkfifo failed");
+
+        let src = SecretFileSource::filesystem();
+        // Reading a FIFO with no writer must fail immediately without blocking.
+        let err = src.read(fifo.to_str().unwrap()).unwrap_err();
+        assert!(
+            matches!(err, SecretFileError::Io { ref detail, .. } if detail.contains("regular file")),
+            "expected regular-file rejection for FIFO, got {err:?}"
+        );
+        // Directories are also rejected before open.
+        let dir_err = src.read(dir.to_str().unwrap()).unwrap_err();
+        assert!(
+            matches!(dir_err, SecretFileError::Io { ref detail, .. } if detail.contains("regular file")),
+            "expected regular-file rejection for directory, got {dir_err:?}"
+        );
+        // Symlinks to regular files remain valid.
+        let regular = dir.join("real.pem");
+        let link = dir.join("link.pem");
+        std::fs::write(&regular, b"regular-pem").unwrap();
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(
+            src.read(link.to_str().unwrap()).unwrap().as_slice(),
+            b"regular-pem"
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

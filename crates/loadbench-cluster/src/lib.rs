@@ -12,6 +12,11 @@ pub mod observe;
 pub mod worker_reset;
 
 pub use authz::{JwksFetchFn, OidcVerifier, transport_jwks_fetcher, validate_oidc_config};
+pub use data_sync::{
+    SECRET_KEY_AWS_ACCESS_KEY_ID, SECRET_KEY_AWS_SECRET_ACCESS_KEY, SECRET_KEY_AWS_SESSION_TOKEN,
+    SECRET_KEY_AWS_WEB_IDENTITY_TOKEN, SECRET_KEY_MTLS_CLIENT_CERT_PEM,
+    SECRET_KEY_MTLS_CLIENT_KEY_PEM, collect_aws_sigv4_secret_entries,
+};
 
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.
 #[allow(clippy::result_large_err, clippy::large_enum_variant)]
@@ -33,6 +38,34 @@ pub mod pb {
         }
     }
 
+    impl std::fmt::Debug for StartRunCommand {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let redacted_spec = format!("[REDACTED; {} bytes]", self.spec_yaml.len());
+            f.debug_struct("StartRunCommand")
+                .field("run_id", &self.run_id)
+                .field("target_url", &self.target_url)
+                .field("rate_per_sec", &self.rate_per_sec)
+                .field("vus", &self.vus)
+                .field("max_in_flight", &self.max_in_flight)
+                .field("max_rps", &self.max_rps)
+                .field("duration_ms", &self.duration_ms)
+                .field("start_at_unix_ms", &self.start_at_unix_ms)
+                .field("global_vu_offset", &self.global_vu_offset)
+                .field("spec_yaml", &redacted_spec)
+                .field("proto_bundle", &self.proto_bundle)
+                .field("connections", &self.connections)
+                .field(
+                    "max_estimated_cost_nano_usd",
+                    &self.max_estimated_cost_nano_usd,
+                )
+                .field("llm_operator_managed", &self.llm_operator_managed)
+                .field("llm_operator_pricing", &self.llm_operator_pricing)
+                .field("feeder_shards", &self.feeder_shards)
+                .field("feeder_secrets", &self.feeder_secrets)
+                .finish()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -40,6 +73,7 @@ pub mod pb {
         #[test]
         fn secret_entries_are_redacted_in_debug_output() {
             let cmd = StartRunCommand {
+                spec_yaml: r#"{"secret":"do-not-print-spec-yaml"}"#.into(),
                 feeder_secrets: vec![
                     SecretEntry {
                         name: "feeders/users/object_store/credentials/secret_access_key".into(),
@@ -56,7 +90,12 @@ pub mod pb {
             };
             let dbg = format!("{cmd:?}");
             assert!(!dbg.contains("test-secret-not-real"), "{dbg}");
+            assert!(!dbg.contains("do-not-print-spec-yaml"), "{dbg}");
             assert!(dbg.contains("[REDACTED]"), "{dbg}");
+            assert!(
+                dbg.contains(&format!("[REDACTED; {} bytes]", cmd.spec_yaml.len())),
+                "{dbg}"
+            );
             assert!(dbg.contains("us-east-1"), "{dbg}");
             let update = SecretSetUpdate {
                 entries: cmd.feeder_secrets.clone(),

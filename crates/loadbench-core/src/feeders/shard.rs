@@ -306,6 +306,11 @@ fn validate_vu_split(
     workers: u32,
     total_vus: u64,
 ) -> Result<(), FeederError> {
+    if total_vus == 0 {
+        return Err(FeederError::InvalidConfig(
+            "per_vu shard plan requires non-zero total VUs/slots".to_string(),
+        ));
+    }
     if vu_split.len() != workers as usize {
         return Err(FeederError::InvalidConfig(format!(
             "per_vu shard plan needs one VU range per worker ({} ranges for {workers} workers)",
@@ -313,13 +318,20 @@ fn validate_vu_split(
         )));
     }
     let mut prev_end = 0u64;
+    let mut assigned_total = 0u64;
     for (w, &(a, b)) in vu_split.iter().enumerate() {
         if a > b || b > total_vus || a < prev_end {
             return Err(FeederError::InvalidConfig(format!(
                 "per_vu VU range [{a}, {b}) for worker {w} is invalid (total VUs {total_vus}; ranges must be ordered and disjoint)"
             )));
         }
+        assigned_total += b - a;
         prev_end = b;
+    }
+    if assigned_total == 0 {
+        return Err(FeederError::InvalidConfig(
+            "per_vu shard plan requires at least one worker with non-zero VUs/slots".to_string(),
+        ));
     }
     Ok(())
 }
@@ -747,6 +759,14 @@ mod tests {
         assert!(err(pv(&[(0, 2), (2, 5)])).contains("invalid"));
         assert!(pv(&[(0, 2), (2, 4)]).is_ok());
         assert!(p(&o, len, FeederMode::Unique, MAX_SHARD_WORKERS).is_ok());
+
+        // per_vu rejects all-zero VU/slot splits (total_vus == 0 or all-zero ranges).
+        let zero_total =
+            FeederShardPlan::plan_offsets(&o, len, FeederMode::PerVu, 2, 0, &[(0, 0), (0, 0)], 0);
+        assert!(err(zero_total).contains("non-zero"));
+        let all_empty_ranges =
+            FeederShardPlan::plan_offsets(&o, len, FeederMode::PerVu, 2, 4, &[(0, 0), (0, 0)], 0);
+        assert!(err(all_empty_ranges).contains("non-zero"));
     }
 
     #[test]

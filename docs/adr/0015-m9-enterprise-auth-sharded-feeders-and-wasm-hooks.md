@@ -1,6 +1,6 @@
 # ADR-0015: Adopt Enterprise Auth, Distributed `.idx` Range Sharding, and Fuel-Metered `wasmi` Hooks (`v0.9.0`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0001`, `ADR-0003`, `ADR-0004` (`OperatorPolicy` / `Redactor`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`ClusterService`), `ADR-0007` (`HttpRangeStore` / `LBIDX01\0`), `ADR-0008` (`rhai_hook.rs`), `ADR-0010` (`CompiledFeatures`), `ADR-0011` (`SpecKind::Mixed`), `ADR-0014` (`ClusterService` `OU`/`CN`, `WorkerRunState::reset()`)

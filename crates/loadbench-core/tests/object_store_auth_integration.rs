@@ -1,0 +1,701 @@
+//! Offline integration tests for authenticated object-store feeders (ADR-0015, #150 / #178):
+//! S3 SigV4, GCS service-account bearer tokens, Azure Shared Key / SAS, redirect stripping and
+//! re-signing, and secret-free error messages. All servers are plain-HTTP loopback mocks.
+#![cfg(feature = "object-store")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use loadbench_core::config::types::{
+    FeederObjectStoreConfig, ObjectStoreCredentials, find_literal_object_store_secret,
+};
+use loadbench_core::config::{AwsCredentialSource, FeederConfig, FeederMode, OnExhausted};
+use loadbench_core::engine::secret_files::SecretFileSource;
+use loadbench_core::feeders::object_store::HttpRangeStore;
+use loadbench_core::feeders::{Feeder, FeederError, FeederOptions, ObjectStoreAuthOptions};
+use loadbench_core::safety::{Redactor, SsrfPolicy};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const ACCESS_KEY: &str = "AKIDEXAMPLE";
+const SECRET_KEY: &str = "test-secret-not-real";
+const SESSION_TOKEN: &str = "test-session-token-not-real";
+/// `base64("test-key-not-real")`.
+const AZ_KEY_B64: &str = "dGVzdC1rZXktbm90LXJlYWw=";
+const SAS: &str = "sv=2021-08-06&sp=r&sig=test-sas-sig-not-real";
+const GCS_TOKEN: &str = "ya29.test-token-not-real";
+
+const DATA: &[u8] = b"id,name\n1,alice\n2,bob\n3,carol\n";
+
+#[derive(Debug, Clone)]
+struct Captured {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Captured {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or_default()
+    }
+}
+
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Captured> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split(' ');
+    let method = request_line.next()?.to_owned();
+    let target = request_line.next()?.to_owned();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let len: usize = headers
+        .iter()
+        .find(|(n, _)| n == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some(Captured {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+type Reply = (u16, Vec<(String, String)>, Vec<u8>);
+type Responder = Arc<dyn Fn(&Captured) -> Reply + Send + Sync>;
+type Seen = Arc<std::sync::Mutex<Vec<Captured>>>;
+
+async fn spawn_mock(responder: Responder) -> (u16, Seen, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = Arc::clone(&seen);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen2);
+            let responder = Arc::clone(&responder);
+            tokio::spawn(async move {
+                let Some(req) = read_request(&mut stream).await else {
+                    return;
+                };
+                let (status, headers, body) = responder(&req);
+                let is_head = req.method == "HEAD";
+                seen.lock().unwrap().push(req);
+                let mut out = format!(
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
+                    body.len()
+                );
+                for (n, v) in headers {
+                    out.push_str(&format!("{n}: {v}\r\n"));
+                }
+                out.push_str("\r\n");
+                let _ = stream.write_all(out.as_bytes()).await;
+                if !is_head {
+                    let _ = stream.write_all(&body).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (port, seen, handle)
+}
+
+/// Serve `DATA` with `Range` support.
+fn range_reply(req: &Captured) -> Reply {
+    if let Some(range) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) {
+        let (a, b) = range.split_once('-').unwrap();
+        let a: usize = a.parse().unwrap();
+        let b: usize = b.parse::<usize>().unwrap().min(DATA.len() - 1);
+        return (
+            206,
+            vec![(
+                "content-range".into(),
+                format!("bytes {a}-{b}/{}", DATA.len()),
+            )],
+            DATA[a..=b].to_vec(),
+        );
+    }
+    (200, Vec::new(), DATA.to_vec())
+}
+
+fn policy(ports: &[u16], allow_hosts: &[&str]) -> SsrfPolicy {
+    SsrfPolicy {
+        allow_loopback: Some(ports.to_vec()),
+        allow_hosts: allow_hosts.iter().map(|h| (*h).to_owned()).collect(),
+        ..SsrfPolicy::default()
+    }
+}
+
+fn s3_cfg(port: u16) -> FeederObjectStoreConfig {
+    store_cfg(|o| {
+        o.endpoint_url = Some(format!("http://127.0.0.1:{port}"));
+        o.region = Some("us-west-2".into());
+        o.credentials = Some(creds(|c| {
+            c.source = Some(AwsCredentialSource::Static);
+            c.access_key_id = Some(ACCESS_KEY.into());
+            c.secret_access_key = Some(SECRET_KEY.into());
+            c.session_token = Some(SESSION_TOKEN.into());
+        }));
+    })
+}
+
+fn az_cfg(port: u16, credentials: ObjectStoreCredentials) -> FeederObjectStoreConfig {
+    store_cfg(|o| {
+        o.endpoint_url = Some(format!("http://127.0.0.1:{port}/testaccount"));
+        o.credentials = Some(credentials);
+    })
+}
+
+fn creds(f: impl FnOnce(&mut ObjectStoreCredentials)) -> ObjectStoreCredentials {
+    let mut c = ObjectStoreCredentials::default();
+    f(&mut c);
+    c
+}
+
+fn store_cfg(f: impl FnOnce(&mut FeederObjectStoreConfig)) -> FeederObjectStoreConfig {
+    let mut o = FeederObjectStoreConfig::default();
+    f(&mut o);
+    o
+}
+
+fn opts(redactor: &Redactor) -> ObjectStoreAuthOptions {
+    ObjectStoreAuthOptions {
+        redactor: Some(redactor.clone()),
+        ..Default::default()
+    }
+}
+
+fn assert_no_secrets(msg: &str) {
+    for secret in [
+        SECRET_KEY,
+        SESSION_TOKEN,
+        AZ_KEY_B64,
+        "test-sas-sig-not-real",
+        GCS_TOKEN,
+    ] {
+        assert!(!msg.contains(secret), "secret leaked in: {msg}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S3 SigV4
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn s3_range_get_is_sigv4_signed_with_s3_specifics() {
+    let (port, seen, _h) = spawn_mock(Arc::new(range_reply)).await;
+    let redactor = Redactor::new();
+    let store = HttpRangeStore::with_object_store(
+        "s3://my-bucket/dir/data file.csv",
+        policy(&[port], &[]),
+        Some(&s3_cfg(port)),
+        &opts(&redactor),
+    )
+    .unwrap();
+    assert!(store.is_authenticated());
+    // Path-style is the default with endpoint_url; the key is single-encoded.
+    assert_eq!(store.uri().path(), "/my-bucket/dir/data%20file.csv");
+
+    let bytes = store.get_range(0, 7).await.unwrap();
+    assert_eq!(&bytes[..], b"id,name");
+
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    assert_eq!(req.method, "GET");
+    let auth = req.header("authorization").expect("authorization");
+    assert!(
+        auth.starts_with(&format!("AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/")),
+        "{auth}"
+    );
+    assert!(auth.contains("/us-west-2/s3/aws4_request"), "{auth}");
+    let signed = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    for h in [
+        "host",
+        "range",
+        "x-amz-content-sha256",
+        "x-amz-date",
+        "x-amz-security-token",
+    ] {
+        assert!(
+            signed.split(';').any(|s| s == h),
+            "{h} not signed: {signed}"
+        );
+    }
+    assert_eq!(req.header("x-amz-security-token"), Some(SESSION_TOKEN));
+    // GET with an empty body: x-amz-content-sha256 is the empty-payload hash.
+    assert_eq!(
+        req.header("x-amz-content-sha256"),
+        Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    );
+    assert!(!auth.contains(SECRET_KEY));
+}
+
+#[tokio::test]
+async fn s3_virtual_hosted_addressing_when_path_style_false() {
+    let mut cfg = s3_cfg(9);
+    cfg.endpoint_url = Some("https://minio.example.test:9000".into());
+    cfg.path_style = Some(false);
+    let store = HttpRangeStore::with_object_store(
+        "s3://bkt/k.csv",
+        SsrfPolicy::default(),
+        Some(&cfg),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.uri().to_string(),
+        "https://bkt.minio.example.test:9000/k.csv"
+    );
+
+    let mut aws = s3_cfg(9);
+    aws.endpoint_url = None;
+    let store = HttpRangeStore::with_object_store(
+        "s3://bkt/k.csv",
+        SsrfPolicy::default(),
+        Some(&aws),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.uri().to_string(),
+        "https://bkt.s3.us-west-2.amazonaws.com/k.csv"
+    );
+}
+
+#[tokio::test]
+async fn s3_imds_requires_allow_metadata() {
+    let cfg = store_cfg(|o| {
+        o.credentials = Some(creds(|c| {
+            c.source = Some(AwsCredentialSource::Imds);
+        }));
+    });
+    let err = HttpRangeStore::with_object_store(
+        "s3://bkt/k.csv",
+        SsrfPolicy::default(),
+        Some(&cfg),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("allow_metadata"), "{err}");
+}
+
+#[tokio::test]
+async fn s3_same_origin_redirect_is_resigned_for_the_new_path() {
+    let responder: Responder = Arc::new(|req: &Captured| {
+        if req.path() == "/bkt/a.csv" {
+            (
+                307,
+                vec![("location".into(), "/bkt/b.csv".into())],
+                Vec::new(),
+            )
+        } else {
+            range_reply(req)
+        }
+    });
+    let (port, seen, _h) = spawn_mock(responder).await;
+    let store = HttpRangeStore::with_object_store(
+        "s3://bkt/a.csv",
+        policy(&[port], &[]),
+        Some(&s3_cfg(port)),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    let a1 = reqs[0].header("authorization").unwrap().to_owned();
+    let a2 = reqs[1]
+        .header("authorization")
+        .expect("re-signed hop")
+        .to_owned();
+    assert_eq!(reqs[1].path(), "/bkt/b.csv");
+    let sig = |a: &str| a.rsplit("Signature=").next().unwrap().to_owned();
+    assert_ne!(sig(&a1), sig(&a2), "hop must be re-signed for the new path");
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_fails_closed_without_allow_hosts() {
+    let (other_port, other_seen, _h2) = spawn_mock(Arc::new(range_reply)).await;
+    let responder: Responder = Arc::new(move |_req: &Captured| {
+        (
+            302,
+            vec![(
+                "location".into(),
+                format!("http://127.0.0.1:{other_port}/elsewhere.csv"),
+            )],
+            Vec::new(),
+        )
+    });
+    let (port, _seen, _h) = spawn_mock(responder).await;
+    let store = HttpRangeStore::with_object_store(
+        "s3://bkt/a.csv",
+        policy(&[port, other_port], &[]),
+        Some(&s3_cfg(port)),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap();
+    let err = store.get_range(0, 2).await.unwrap_err();
+    assert!(matches!(err, FeederError::ObjectStore(_)), "{err:?}");
+    assert!(err.to_string().contains("cross-origin redirect"), "{err}");
+    assert_no_secrets(&err.to_string());
+    assert!(other_seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_credentials_when_allowed() {
+    let (other_port, other_seen, _h2) = spawn_mock(Arc::new(range_reply)).await;
+    let responder: Responder = Arc::new(move |_req: &Captured| {
+        (
+            302,
+            vec![(
+                "location".into(),
+                format!("http://127.0.0.1:{other_port}/elsewhere.csv"),
+            )],
+            Vec::new(),
+        )
+    });
+    let (port, _seen, _h) = spawn_mock(responder).await;
+    let store = HttpRangeStore::with_object_store(
+        "s3://bkt/a.csv",
+        policy(&[port, other_port], &["127.0.0.1"]),
+        Some(&s3_cfg(port)),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    let reqs = other_seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    for (name, _) in &reqs[0].headers {
+        assert!(
+            name != "authorization" && !name.starts_with("x-amz-"),
+            "credential header {name} forwarded cross-origin"
+        );
+    }
+    assert_eq!(reqs[0].header("range"), Some("bytes=0-1"));
+}
+
+// ---------------------------------------------------------------------------
+// GCS
+// ---------------------------------------------------------------------------
+
+/// ring's public 2048-bit RSA test key (`ring/tests/rsa_test_private_key_2048.p8`).
+const RING_TEST_RSA_PKCS8_B64: &str = concat!(
+    "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDIp4UApaJQ247T",
+    "bIW43Pg8S+GVMRT6qsdhbg6iSSL6a3qwH4VYLIFcw73rXtRnYrxTasyqi3JwWwDO",
+    "8xay7FCPuWlyQbnjQjhBnMz3M57riwYhR69PWTL2E9m8CucL9tVtRDLoPhN2dYdT",
+    "G/qd1WUxdBJEvnXovJImufpEtLihATWNfou3XQxySk8R7Od3diY/rv55YS6x1xZG",
+    "536JgoZr4UAOr8NYDTE5tBqqc4AYc3LyLjW9VbKISWFlyIHtFU1YESRcUtVswJ1J",
+    "FtTypQvPWuCiY39M+mv52q/BE9uoODtt19pt2Nsi2FEKjTEVmDMIkJoaAzJReqVe",
+    "iW4VQkmzAgMBAAECggEAI6TukZDa5rY6BwDOOGq4hi2Moy4W5fiUdpBQdS+80PNq",
+    "1gKjc2hkipATGs67uKnnfoIIXXtsFt1zpU+1ho9IOF/dhXh7hw1qZO1v07IN1xXZ",
+    "Puw3DkdwMBqSoT7mkE+G1mQ5DtyIJJD4OyFLQeJ4mXJfFGspEvD8nXiIJtBbw+3c",
+    "MzbUJRYwTWfTxIHfkq7uuXUs1zn3hGm1Ku3WIQo/e3+y1eiecSTqJqrGGWLtZjB6",
+    "689c59RI0leT6jM4tizOIQ3BkUXAetn/HRFbKZRcNFhh0e7+G6QIVTFX/wXHbLZs",
+    "JWkPzHxNX2USoWqgpnmgiGZSGTbAt/CJ492NeX0K8QKBgQD4W6jcKVAjlu6SKrhV",
+    "lhO8RdjYs4IC+Mi4/1eyhvCtgtPhrHxWb/5zHPrlYZrt3E5rdhvcshNkcOM9cS1M",
+    "xwPCnJshs+eWnjXwkl+tWy3ceroc21xAhu9XHrPqNLuyX04YHV/B0Rg23aC+/C8a",
+    "Qmikq30yeLxFpTiz0jQdSDgnFwKBgQDO1BfuiMQBoDRDYfUx3NfwJXcw5AX81U62",
+    "5OU5aOZc5WBC3I/F4W5S5r3D3CbsiunD+JGxxEuR+xFjSinxQkT9hQ/Vjp5PX53w",
+    "J1WmGQmM/VyBlSN6htfCR/Y8ra9nuUiV1qphlTrckdy1wY2VreK/RG3QZcFRlrlv",
+    "+mFWGXaTxQKBgQC/yYCHq3uQUDChPU4mAYPyAvomtdBzXQ0cF0rwuVXIl9vpTNqj",
+    "oU6cNEfntM0AW/1O7OEtN3LUQHyq6Ogzfwf/VBJUH2p6nGhJA6/Q3jV3Kmrod9kw",
+    "l0LiQvpqpRhA8WoMIzrcIA0T6WgFtBbnr1rBtxAyVpwFKEa2TmAiMK/0NwKBgDW7",
+    "gCQmP9W0Sx+eWVcE6symzxpSgwO2XubA/JQ3nnFP3fxA1NExybmb3Hz/utUFGcoh",
+    "z6gBOSjJszC6Wb8l2kqKwRxYGuTAEIYNkgC+zG5mfBvmJPt2AKOmkmAdN06ZIjRb",
+    "OpRzcoFPG6nUiPXz4M6T9nuHk/ugTri6sYLuxpGJAoGBALI0mlazlyncjdZYq8GN",
+    "nN8HaQu6uMahky1cgJjnN5LSq8jC03gEhHwyPlFSmjKVXD0En2YyQC5dEZAtFde7",
+    "6EJMAqtU3ZbEDADY/0H1ajcguEPUXBtey/xQ2y5tWgsXtaF0PeIfamGlgC2pAnH7",
+    "2m5MbRKuM5IiUql/qXNlOreq",
+);
+
+fn rsa_pem() -> String {
+    let der = STANDARD.decode(RING_TEST_RSA_PKCS8_B64).unwrap();
+    let b64 = STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
+    }
+    out.push_str("-----END PRIVATE KEY-----\n");
+    out
+}
+
+#[tokio::test]
+async fn gs_service_account_token_is_exchanged_cached_and_sent_as_bearer() {
+    let responder: Responder = Arc::new(|req: &Captured| {
+        if req.path() == "/token" {
+            let body = format!(r#"{{"access_token":"{GCS_TOKEN}","expires_in":3600}}"#);
+            (200, Vec::new(), body.into_bytes())
+        } else {
+            range_reply(req)
+        }
+    });
+    let (port, seen, _h) = spawn_mock(responder).await;
+    let sa = serde_json::json!({
+        "type": "service_account",
+        "client_email": "svc@demo.iam.gserviceaccount.com",
+        "private_key_id": "kid-1",
+        "private_key": rsa_pem(),
+        "token_uri": format!("http://127.0.0.1:{port}/token"),
+    });
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/jail/sa.json".to_string(),
+        serde_json::to_vec(&sa).unwrap(),
+    );
+    let redactor = Redactor::new();
+    let options = ObjectStoreAuthOptions {
+        secret_files: SecretFileSource::preloaded(files),
+        redactor: Some(redactor.clone()),
+        ..Default::default()
+    };
+    let cfg = store_cfg(|o| {
+        o.endpoint_url = Some(format!("http://127.0.0.1:{port}"));
+        o.credentials_file = Some("/jail/sa.json".into());
+    });
+    let store = HttpRangeStore::with_object_store(
+        "gs://bkt/obj.csv",
+        policy(&[port], &[]),
+        Some(&cfg),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    assert_eq!(&store.get_range(3, 7).await.unwrap()[..], b"name");
+
+    let reqs = seen.lock().unwrap().clone();
+    let token_reqs: Vec<_> = reqs.iter().filter(|r| r.path() == "/token").collect();
+    assert_eq!(token_reqs.len(), 1, "token must be cached");
+    let form = String::from_utf8(token_reqs[0].body.clone()).unwrap();
+    assert!(
+        form.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"),
+        "{form}"
+    );
+    assert!(form.contains("assertion="), "{form}");
+    let data_reqs: Vec<_> = reqs.iter().filter(|r| r.path() == "/bkt/obj.csv").collect();
+    assert_eq!(data_reqs.len(), 2);
+    for r in data_reqs {
+        assert_eq!(
+            r.header("authorization"),
+            Some(format!("Bearer {GCS_TOKEN}").as_str())
+        );
+    }
+    // The fetched token is tainted.
+    assert!(!redactor.scrub_str(GCS_TOKEN).contains(GCS_TOKEN));
+}
+
+#[tokio::test]
+async fn gs_service_account_not_preloaded_fails_without_fs_read() {
+    let options = ObjectStoreAuthOptions {
+        secret_files: SecretFileSource::preloaded(BTreeMap::new()),
+        ..Default::default()
+    };
+    let cfg = store_cfg(|o| {
+        o.credentials_file = Some("/etc/passwd".into());
+    });
+    let err = HttpRangeStore::with_object_store(
+        "gs://bkt/obj.csv",
+        SsrfPolicy::default(),
+        Some(&cfg),
+        &options,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not pre-loaded"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Azure
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn az_shared_key_signs_range_get() {
+    let (port, seen, _h) = spawn_mock(Arc::new(range_reply)).await;
+    let cfg = az_cfg(
+        port,
+        creds(|c| {
+            c.account_key = Some(AZ_KEY_B64.into());
+        }),
+    );
+    let store = HttpRangeStore::with_object_store(
+        "az://testaccount/data/f.csv",
+        policy(&[port], &[]),
+        Some(&cfg),
+        &ObjectStoreAuthOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs[0].path(), "/testaccount/data/f.csv");
+    let auth = reqs[0].header("authorization").unwrap();
+    assert!(auth.starts_with("SharedKey testaccount:"), "{auth}");
+    assert!(reqs[0].header("x-ms-date").is_some());
+    assert!(reqs[0].header("x-ms-version").is_some());
+    assert!(!auth.contains(AZ_KEY_B64));
+}
+
+#[tokio::test]
+async fn az_sas_is_appended_and_scrubbed_from_errors() {
+    let responder: Responder = Arc::new(|req: &Captured| {
+        if req.target.contains("sig=") {
+            (403, Vec::new(), Vec::new())
+        } else {
+            (400, Vec::new(), Vec::new())
+        }
+    });
+    let (port, seen, _h) = spawn_mock(responder).await;
+    let cfg = az_cfg(
+        port,
+        creds(|c| {
+            c.sas_token = Some(format!("?{SAS}"));
+        }),
+    );
+    let redactor = Redactor::new();
+    let store = HttpRangeStore::with_object_store(
+        "az://testaccount/data/f.csv",
+        policy(&[port], &[]),
+        Some(&cfg),
+        &opts(&redactor),
+    )
+    .unwrap();
+    let err = store.get_range(0, 2).await.unwrap_err();
+    assert_no_secrets(&err.to_string());
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs[0].target.ends_with(SAS), "{}", reqs[0].target);
+    assert!(reqs[0].header("authorization").is_none());
+    assert!(format!("{store:?}").contains("azure_sas"));
+    assert_no_secrets(&format!("{store:?}"));
+
+    // Transport failure (nothing listening) on an authenticated store is scrubbed too.
+    drop(_h);
+    let dead = HttpRangeStore::with_object_store(
+        "az://testaccount/data/f.csv",
+        policy(&[1], &[]),
+        Some(&az_cfg(
+            1,
+            creds(|c| {
+                c.sas_token = Some(SAS.into());
+            }),
+        )),
+        &opts(&redactor),
+    )
+    .unwrap();
+    let err = dead.get_range(0, 2).await.unwrap_err();
+    assert!(matches!(err, FeederError::ObjectStore(_)), "{err:?}");
+    assert_no_secrets(&err.to_string());
+}
+
+// ---------------------------------------------------------------------------
+// Feeder end-to-end + config
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn feeder_opens_authenticated_s3_object_and_streams_rows() {
+    let (port, seen, _h) = spawn_mock(Arc::new(range_reply)).await;
+    let config = FeederConfig {
+        path: "s3://bkt/users.csv".into(),
+        mode: FeederMode::Shared,
+        on_exhausted: OnExhausted::Stop,
+        sensitive_columns: Vec::new(),
+        object_store: Some(s3_cfg(port)),
+    };
+    let options = FeederOptions {
+        ssrf_policy: Some(policy(&[port], &[])),
+        ..FeederOptions::default()
+    };
+    let feeder = Feeder::open_with_options("users", config, options)
+        .await
+        .unwrap();
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        let row = feeder.next_row(0).await.unwrap();
+        let loadbench_core::feeders::FeederOutcome::Row(row) = row else {
+            panic!("expected a row");
+        };
+        names.push(row.get("name").unwrap().to_owned());
+    }
+    assert_eq!(names, ["alice", "bob", "carol"]);
+    let reqs = seen.lock().unwrap().clone();
+    assert!(!reqs.is_empty());
+    assert!(
+        reqs.iter().all(|r| r
+            .header("authorization")
+            .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256"))),
+        "every feeder request must be signed"
+    );
+}
+
+#[test]
+fn object_store_config_validation_and_debug_redaction() {
+    let cfg = s3_cfg(9000);
+    assert!(cfg.validate_for_path("s3://b/k.csv", false).is_ok());
+    let (field, msg) = cfg.validate_for_path("https://x/k.csv", false).unwrap_err();
+    assert!(field.is_empty() && msg.contains("only valid"), "{msg}");
+    let (field, _) = cfg.validate_for_path("az://a/c/b.csv", false).unwrap_err();
+    assert_eq!(field, "/credentials/source");
+    let both = store_cfg(|o| {
+        o.credentials = Some(creds(|c| {
+            c.account_key = Some("${K}".into());
+            c.sas_token = Some("${S}".into());
+        }));
+    });
+    assert!(both.validate_for_path("az://a/c/b.csv", false).is_err());
+
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    assert_no_secrets(&dbg);
+
+    let raw = serde_json::json!({
+        "feeders": {"u": {"path": "s3://b/k.csv", "object_store": {"credentials": {
+            "source": "static",
+            "access_key_id": "${AWS_ACCESS_KEY_ID}",
+            "secret_access_key": "${AWS_SECRET_ACCESS_KEY}"
+        }}}}
+    });
+    assert!(find_literal_object_store_secret(&raw).is_none());
+    let literal = serde_json::json!({
+        "feeders": {"u": {"path": "s3://b/k.csv", "object_store": {"credentials": {
+            "secret_access_key": SECRET_KEY
+        }}}}
+    });
+    let (ptr, msg) = find_literal_object_store_secret(&literal).unwrap();
+    assert_eq!(ptr, "/feeders/u/object_store/credentials/secret_access_key");
+    assert_no_secrets(&msg);
+}

@@ -1206,6 +1206,12 @@ impl ScenarioRunner {
         for (name, cfg) in &spec.feeders {
             let opts = crate::feeders::FeederOptions {
                 ssrf_policy: Some(feeder_ssrf.clone()),
+                object_store_auth: crate::feeders::ObjectStoreAuthOptions {
+                    secret_files: options.secret_files.clone(),
+                    redactor: Some(redactor.clone()),
+                    dns: Some(dns.clone()),
+                    ..Default::default()
+                },
                 ..crate::feeders::FeederOptions::default()
             };
             let feeder = Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?;
@@ -10640,6 +10646,7 @@ mod tests {
                         mode: Default::default(),
                         on_exhausted: Default::default(),
                         sensitive_columns: Vec::new(),
+                        object_store: None,
                     },
                 );
 
@@ -10706,6 +10713,7 @@ mod tests {
                     mode: Default::default(),
                     on_exhausted: Default::default(),
                     sensitive_columns: Vec::new(),
+                    object_store: None,
                 },
             );
             let err = match ScenarioRunner::new(

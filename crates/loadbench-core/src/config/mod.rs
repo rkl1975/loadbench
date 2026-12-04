@@ -26,16 +26,17 @@ pub use lifecycle::{
 pub use types::{
     AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
-    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode,
-    GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig, HooksConfig, HttpToolHandlerConfig,
-    LlmCustomPaths, LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS,
-    MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED,
-    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED,
-    McpToolHandlerConfig, MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted,
-    OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig,
-    RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig,
-    StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig,
-    WsStepConfig, WsSubprotocol, parse_duration,
+    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, FeederObjectStoreConfig,
+    GraphQlRequestConfig, GrpcMode, GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig,
+    HooksConfig, HttpToolHandlerConfig, LlmCustomPaths, LlmProfile, LlmRequestConfig,
+    LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE,
+    MAX_LLM_TOOLS, MAX_REPLAY_SPEED, MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS,
+    MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED, McpToolHandlerConfig, MetricsServerSpecConfig,
+    MockToolHandlerConfig, OBJECT_STORE_SECRET_CREDENTIAL_KEYS, ObjectStoreCredentials,
+    ObjectStoreScheme, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
+    ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
+    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD,
+    TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig, WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -266,6 +267,14 @@ pub fn validate_str_with_options(
     let value = marked_to_json(&docs[0], "", 0, &mut node_count, &mut spans)?;
 
     validate_against_schema(&value, &spans, &[])?;
+    // Raw (pre-`${ENV}`) check: feeder object-store credentials must be env placeholders.
+    if let Some((instance_path, message)) = types::find_literal_object_store_secret(&value) {
+        return Err(ConfigError::SchemaValidation(vec![SchemaViolation {
+            span: spans.get(&instance_path).copied(),
+            instance_path,
+            message,
+        }]));
+    }
     crate::metrics::validate_spec_json_cardinality(
         &value,
         include_phase_timings,
@@ -1361,6 +1370,21 @@ fn validate_spec_semantics_inner(
 ) -> Result<(), ConfigError> {
     if !(allow_unresolved_placeholders && spec.target.contains("${")) {
         validate_target_url(spec.kind, &spec.target, "/target")?;
+    }
+
+    for (name, feeder) in &spec.feeders {
+        if let Some(os) = &feeder.object_store
+            && let Err((field, message)) =
+                os.validate_for_path(&feeder.path, allow_unresolved_placeholders)
+        {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: format!(
+                    "/feeders/{}/object_store{field}",
+                    escape_json_pointer(name)
+                ),
+                message,
+            });
+        }
     }
 
     if spec.kind == SpecKind::Replay {

@@ -1,9 +1,11 @@
 //! Instrumented `hyper` 1.x HTTP/1.1 + H2 transport with `tokio-rustls` (`ring`),
 //! `hickory-resolver`, `cookie_store`, cold-handshake-only timings, and timeouts.
 
+pub mod azure;
 pub mod dns;
 pub mod pool;
 pub mod redirect;
+pub mod sigv4;
 pub mod trace;
 
 pub use dns::{DnsError, DnsMode, DnsResolver, ResolvedAddress, SharedDnsResolver};

@@ -1022,6 +1022,18 @@ impl ObjectStoreIndexedFeeder {
         self.cache.stats()
     }
 
+    /// Preview the row [`Self::next_row`] would return without advancing a shard's `unique`
+    /// cursor or `zipf` RNG (unsharded indexed modes keep no cursor).
+    pub async fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        match &self.shard {
+            Some(shard) => match shard.peek(vu_id, self.on_exhausted)? {
+                ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.fetch_row(idx).await?)),
+                ShardPick::Outcome(outcome) => Ok(outcome),
+            },
+            None => self.next_row(vu_id).await,
+        }
+    }
+
     /// Fetch the next row for `vu_id`, serving from [`HotRowCache`] on hit or issuing a
     /// single HTTP Range GET on miss.
     pub async fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {

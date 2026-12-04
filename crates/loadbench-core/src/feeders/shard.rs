@@ -383,6 +383,27 @@ impl ShardRuntime {
         zipf_exponent: f64,
         zipf_cdf: Option<&[f64]>,
     ) -> Result<ShardPick, FeederError> {
+        self.select(vu_id, on_exhausted, zipf_exponent, zipf_cdf, true)
+    }
+
+    /// Like [`Self::pick`] but without consuming anything: the `unique` cursor and the `zipf`
+    /// RNG are left untouched (`zipf` previews the most popular row, local index 0).
+    pub(crate) fn peek(
+        &self,
+        vu_id: usize,
+        on_exhausted: OnExhausted,
+    ) -> Result<ShardPick, FeederError> {
+        self.select(vu_id, on_exhausted, 1.0, None, false)
+    }
+
+    fn select(
+        &self,
+        vu_id: usize,
+        on_exhausted: OnExhausted,
+        zipf_exponent: f64,
+        zipf_cdf: Option<&[f64]>,
+        advance: bool,
+    ) -> Result<ShardPick, FeederError> {
         let s = &self.shard;
         let n = s.row_count();
         match s.mode {
@@ -390,7 +411,11 @@ impl ShardRuntime {
                 if n == 0 {
                     return Ok(ShardPick::Outcome(exhausted_outcome(on_exhausted)));
                 }
-                let i = self.cursor.fetch_add(1, Ordering::Relaxed);
+                let i = if advance {
+                    self.cursor.fetch_add(1, Ordering::Relaxed)
+                } else {
+                    self.cursor.load(Ordering::Relaxed)
+                };
                 if i < n {
                     return Ok(ShardPick::Local(i as usize));
                 }
@@ -401,7 +426,9 @@ impl ShardRuntime {
                 })
             }
             FeederMode::PerVu => {
-                if s.total_rows == 0 {
+                // An empty shard (e.g. a worker with zero VUs) has no row for any VU: report
+                // exhaustion instead of an out-of-shard error.
+                if s.total_rows == 0 || n == 0 {
                     return Ok(ShardPick::Outcome(exhausted_outcome(on_exhausted)));
                 }
                 let g = s.vu_start.saturating_add(vu_id as u64);
@@ -429,6 +456,9 @@ impl ShardRuntime {
             FeederMode::Zipf => {
                 if n == 0 {
                     return Ok(ShardPick::Outcome(exhausted_outcome(on_exhausted)));
+                }
+                if !advance {
+                    return Ok(ShardPick::Local(0));
                 }
                 let mut rng = self
                     .rng
@@ -630,6 +660,66 @@ mod tests {
             rt.pick(0, OnExhausted::Stop, 1.0, None).unwrap(),
             ShardPick::Outcome(FeederOutcome::ExhaustedStop)
         ));
+    }
+
+    #[test]
+    fn per_vu_zero_vu_shard_reports_exhaustion_not_error() {
+        let (o, len) = offsets(10, 8, 10);
+        // Worker 1 owns no VUs -> empty shard [4, 4).
+        let split = [(0, 4), (4, 4), (4, 6)];
+        let p = FeederShardPlan::plan_offsets(&o, len, FeederMode::PerVu, 3, 6, &split, 0).unwrap();
+        assert_eq!(p.shards[1].row_count(), 0);
+        let rt = ShardRuntime::new(p.shards[1]);
+        for (oe, want) in [
+            (OnExhausted::Stop, FeederOutcome::ExhaustedStop),
+            (OnExhausted::Error, FeederOutcome::ExhaustedError),
+            (OnExhausted::Wrap, FeederOutcome::ExhaustedStop),
+        ] {
+            match rt.pick(0, oe, 1.0, None).unwrap() {
+                ShardPick::Outcome(got) => assert_eq!(got, want),
+                ShardPick::Local(i) => panic!("empty shard returned row {i}"),
+            }
+            assert!(matches!(rt.peek(0, oe).unwrap(), ShardPick::Outcome(_)));
+        }
+    }
+
+    #[test]
+    fn peek_does_not_consume_unique_rows_or_zipf_rng() {
+        let p = plan(FeederMode::Unique, 6, 2);
+        let rt = ShardRuntime::new(p.shards[1]);
+        for _ in 0..3 {
+            assert!(matches!(
+                rt.peek(0, OnExhausted::Stop).unwrap(),
+                ShardPick::Local(0)
+            ));
+        }
+        assert!(matches!(
+            rt.pick(0, OnExhausted::Stop, 1.0, None).unwrap(),
+            ShardPick::Local(0)
+        ));
+        assert!(matches!(
+            rt.peek(0, OnExhausted::Stop).unwrap(),
+            ShardPick::Local(1)
+        ));
+
+        let p = plan(FeederMode::Zipf, 50, 2);
+        let a = ShardRuntime::new(p.shards[0]);
+        let b = ShardRuntime::new(p.shards[0]);
+        assert!(matches!(
+            a.peek(0, OnExhausted::Wrap).unwrap(),
+            ShardPick::Local(0)
+        ));
+        let draw = |rt: &ShardRuntime| -> Vec<usize> {
+            (0..20)
+                .map(
+                    |_| match rt.pick(0, OnExhausted::Wrap, 1.0, None).unwrap() {
+                        ShardPick::Local(i) => i,
+                        ShardPick::Outcome(_) => panic!(),
+                    },
+                )
+                .collect()
+        };
+        assert_eq!(draw(&a), draw(&b), "peek must not advance the seeded RNG");
     }
 
     #[test]

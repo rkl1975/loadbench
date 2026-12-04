@@ -2469,7 +2469,7 @@ impl ScenarioRunner {
         let mut feeder_cols = BTreeMap::new();
         for (name, feeder) in &self.runtime.feeders {
             feeder_cols.insert(name.clone(), feeder.headers().len());
-            if let FeederOutcome::Row(row) = feeder.next_row(0).await? {
+            if let FeederOutcome::Row(row) = feeder.peek_row(0).await? {
                 for val in row.sensitive_values() {
                     taint_guard.add_ephemeral_secret(val);
                 }
@@ -2603,7 +2603,7 @@ impl ScenarioRunner {
             let mut taint_guard = self.runtime.redactor.ephemeral_guard();
             let mut ctx = (**self.runtime.shared_vars.load()).clone();
             for (name, feeder) in &self.runtime.feeders {
-                if let FeederOutcome::Row(row) = feeder.next_row(0).await? {
+                if let FeederOutcome::Row(row) = feeder.peek_row(0).await? {
                     for val in row.sensitive_values() {
                         taint_guard.add_ephemeral_secret(val);
                     }

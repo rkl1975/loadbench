@@ -563,6 +563,25 @@ impl Feeder {
         }
     }
 
+    /// Preview the row [`Self::next_row`] would return for `vu_id`, without consuming it where
+    /// the backend allows: indexed and object-store feeders (including cluster shards) leave the
+    /// `unique` cursor and the shard `zipf` RNG untouched (a sharded `zipf` preview returns the
+    /// most popular row). Streaming (`shared` / non-indexed `unique`) feeders cannot peek and
+    /// consume one row, as before. An empty shard yields an exhaustion outcome, never an error.
+    pub async fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        match &self.backend {
+            FeederBackend::Stream(stream) => stream.next_row(self.config.on_exhausted).await,
+            FeederBackend::Indexed(indexed) => {
+                let indexed = Arc::clone(indexed);
+                tokio::task::spawn_blocking(move || indexed.peek_row(vu_id))
+                    .await
+                    .map_err(|e| FeederError::TaskJoin(e.to_string()))?
+            }
+            #[cfg(feature = "object-store")]
+            FeederBackend::ObjectStoreIndexed(indexed) => indexed.peek_row(vu_id).await,
+        }
+    }
+
     /// Feeder name.
     pub fn name(&self) -> &str {
         &self.name
@@ -675,6 +694,17 @@ impl IndexedFeeder {
         };
         self.shard = Some(shard::ShardRuntime::new(shard));
         Ok(())
+    }
+
+    fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        match &self.shard {
+            Some(shard) => match shard.peek(vu_id, self.on_exhausted)? {
+                shard::ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.read_row_at(idx)?)),
+                shard::ShardPick::Outcome(outcome) => Ok(outcome),
+            },
+            // Unsharded indexed modes (`per_vu` / `random` / `zipf`) keep no cursor.
+            None => self.next_row(vu_id),
+        }
     }
 
     fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {

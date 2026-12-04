@@ -33,7 +33,7 @@ Requires a nightly toolchain and `cargo-fuzz` (AddressSanitizer is the default s
 
 ```sh
 rustup toolchain install nightly --profile minimal
-cargo install cargo-fuzz --locked
+cargo install cargo-fuzz --locked --version 0.13.2   # the version CI pins
 
 # List / build / run (from the repository root)
 cargo +nightly fuzz list
@@ -64,9 +64,31 @@ cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 * `.github/workflows/ci.yml` job `fuzz-check` runs the `cargo check` above on stable.
 * `.github/workflows/fuzz.yml` runs all 9 targets as a parallel nightly-toolchain matrix
   (`workflow_dispatch` only while the repository is private, ADR-0017; `max_total_time` input,
-  default 300 s, 900 s for the public nightly schedule). Crash reports are redacted: only the
+  default 300 s and at most 1200 s, 900 s for the public nightly schedule). The cached corpus is
+  capped at 5 MiB per target (at most 50 MiB across all 9). Crash reports are redacted: only the
   target name, the crash file's sha256 and a truncated, sanitized stack trace are uploaded or put
-  into issues; raw crash inputs are uploaded only on explicit opt-in for private triage.
+  into issues. Raw crash inputs are never uploaded; to reproduce a crash, run the reported target
+  locally (see above). Scheduled runs open at most one issue per target and
+  crash site (panic location / top stack frames) and comment on it for repeats.
+
+## Findings
+
+### `wasmi` debug assertion on trailing opcodes after a function's final `end`
+
+`fuzz_wasm_hook` found an input class that makes `wasmi` (2.0.5) panic on an internal debug
+assertion instead of returning an error: a function body that has more opcodes **after** the
+`end` that closes the function, for example a body of `i32.const 0; end; nop`. Such a module is
+invalid WebAssembly, but `Module::new` hits the assertion while compiling it instead of
+returning a validation error. `cargo fuzz` builds with debug assertions on, so the fuzzer
+sees a crash.
+
+Mitigation in loadbench: `WasmHook::compile` first runs `wasmi::Module::validate` on the bytes and
+only calls `Module::new` for a module that validated, so these inputs are rejected with
+`WasmHookError::Compile` (a regression test in `crates/loadbench-core/src/scripting/wasm_hook.rs`
+covers the body above). No dependency was added.
+
+This should also be reported upstream to [`wasmi`](https://github.com/wasmi-labs/wasmi) with a
+minimal module, so `Module::new` returns a validation error for it without the pre-check.
 
 ## Dependencies
 

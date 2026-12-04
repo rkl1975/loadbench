@@ -31,7 +31,7 @@
 <main id="main" tabindex="-1">
 <div class="wrap">
 <h1>Verify releases</h1>
-<p class="lead">Every release can be checked at four levels: checksums, Sigstore signatures, build provenance, and software bills of materials (SBOMs).</p>
+<p class="lead">Every release can be checked in five ways: checksums, Sigstore signatures on the release files, container image signatures, build provenance, and software bills of materials (SBOMs).</p>
 
 <h2 id="availability">When signatures and attestations are available</h2>
 <div class="warn">
@@ -50,17 +50,17 @@ sha256sum --ignore-missing -c SHA256SUMS.txt          # Linux
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt      # macOS</code></pre>
 
 <h2 id="cosign-blob">2. Sigstore signature on the checksums</h2>
-<p>Releases are signed keylessly with <a href="https://docs.sigstore.dev/">Sigstore</a> <code>cosign</code>, using the GitHub Actions OIDC identity of the release workflow on <code>main</code>. Verify <code>SHA256SUMS.txt</code> against its bundle, pinning both the issuer and the exact workflow identity:</p>
+<p>Releases are signed keylessly with <a href="https://docs.sigstore.dev/">Sigstore</a> <code>cosign</code>, using the GitHub Actions OIDC identity of the release workflow on <code>main</code>. Use cosign v3.x; v2.4 is the minimum that can verify these bundles, so upgrade an older cosign before treating a failure as a bad signature. Verify <code>SHA256SUMS.txt</code> against its bundle, pinning both the issuer and the exact workflow identity:</p>
 <pre><code>cosign verify-blob \
   --bundle SHA256SUMS.txt.bundle \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$' \
   SHA256SUMS.txt</code></pre>
-<p>A passing check, followed by a passing checksum check, means the archive is the one the release workflow published. Each archive also has its own bundle (<code>&lt;archive&gt;.tar.gz.bundle</code>), verified the same way with the archive as the last argument. <code>install.sh --require-cosign</code> runs this check for you.</p>
+<p>A passing check, followed by a passing checksum check, means the archive is the one the release workflow published. Each archive also has its own bundle (<code>&lt;archive&gt;.tar.gz.bundle</code>), and so do the release copy of <code>install.sh</code> (<code>install.sh.bundle</code>) and every SBOM file (<code>&lt;sbom&gt;.json.bundle</code>). Verify them the same way, with the file as the last argument. <code>install.sh --require-cosign</code> runs the <code>SHA256SUMS.txt</code> check for you.</p>
 <p>Do not loosen the identity pin to a prefix or wildcard: a signature from any other workflow, branch or repository must fail.</p>
 
 <h2 id="images">3. Container image signatures</h2>
-<p>The <code>loadbench</code> and <code>loadbench-operator</code> images are signed by digest. Resolve the digest of the tag you intend to run, verify that digest, and deploy by digest rather than by tag:</p>
+<p>The <code>loadbench</code> and <code>loadbench-operator</code> images are signed by digest. Image signatures are OCI signatures stored in GHCR next to the image, not <code>.bundle</code> files, so they are checked with <code>cosign verify</code> instead of <code>verify-blob</code>. Resolve the digest of the tag you intend to run, verify that digest, and deploy by digest rather than by tag:</p>
 <pre><code>DIGEST=$(crane digest ghcr.io/rkl1975/loadbench:v1.0.0)
 
 cosign verify "ghcr.io/rkl1975/loadbench@$DIGEST" \
@@ -87,8 +87,8 @@ gh attestation verify "oci://ghcr.io/rkl1975/loadbench@$DIGEST" \
 <li>CycloneDX (<code>*.cdx.json</code>) for the Rust dependency graph, generated with <code>cargo-cyclonedx</code>.</li>
 <li>SPDX (<code>*.spdx.json</code>) for the binaries and archives, and for the <code>loadbench</code> and <code>loadbench-operator</code> container images.</li>
 </ul>
-<pre><code>gh release download "$TAG" --repo rkl1975/loadbench --pattern '*.cdx.json' --pattern '*.spdx.json'</code></pre>
-<p>Feed them to your vulnerability scanner or licence tooling.</p>
+<pre><code>gh release download "$TAG" --repo rkl1975/loadbench --pattern '*.cdx.json*' --pattern '*.spdx.json*'</code></pre>
+<p>Each SBOM has a Sigstore bundle; verify it as in <a href="#cosign-blob">section 2</a> before you rely on it. Then feed the SBOMs to your vulnerability scanner or licence tooling.</p>
 
 <h2 id="report">Reporting a problem</h2>
 <p>If a check fails for an official release, do not run the binary. Report it privately as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>

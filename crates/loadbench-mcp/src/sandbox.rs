@@ -16,14 +16,17 @@ use loadbench_core::config::{
     self, ConfigError, EnvLookup, EnvOptions, HooksConfig, MAX_YAML_BYTES, RhaiScriptSource, Spec,
     ValidatedSpec,
 };
-use loadbench_core::feeders::{Feeder, FeederError};
+use loadbench_core::feeders::{
+    Feeder, FeederError, FeederOptions, ObjectStoreAuthOptions, is_remote_uri,
+};
 use loadbench_core::metrics::ErrorRecord;
 use loadbench_core::safety::cost::request_max_tokens;
 use loadbench_core::safety::{
     CostLedger, CostReservation, EffectivePolicy, LlmDialTarget, OperatorPolicy, Redactor,
     SafetyPolicyError, SsrfPolicy, is_loopback_url, llm_dial_targets, plan_llm_costs,
-    ssrf_policy_for_telemetry,
+    ssrf_policy_for_telemetry, ssrf_policy_from_effective,
 };
+use loadbench_core::transport::{AwsCredentialProviderOptions, DnsMode, DnsResolver};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -49,7 +52,19 @@ const JAILED_PATH_KEYS: &[&str] = &[
     "file_path",
     "proto_files",
     "descriptor_set",
+    // M9 (ADR-0015): auth / object-store credential files, read only via the jail.
+    "private_key_path",
+    "web_identity_token_file",
+    "credentials_file",
+    // M9 #155: `.wasm` hook modules, pre-loaded via the jail (`--allow-wasm` only).
+    "wasm_path",
 ];
+
+/// Hook keys that select the WASM runtime; rejected unless `--allow-wasm`.
+const WASM_HOOK_KEYS: &[&str] = &["wasm_path", "wasm_inline"];
+
+/// Maximum size of a jailed `.wasm` hook module read in MCP mode (4 MiB, the runtime cap).
+pub const MAX_JAILED_WASM_BYTES: usize = 4 * 1024 * 1024;
 
 const JAILED_DIR_KEYS: &[&str] = &["include_paths"];
 
@@ -70,6 +85,18 @@ pub enum SandboxError {
     ObjectStoreDisabled(String),
     #[error("rhai scripting hooks are rejected in MCP mode")]
     RhaiDisabled,
+    /// Hooks need both runtimes and neither `--allow-rhai` nor `--allow-wasm` is set.
+    #[error(
+        "rhai and wasm hooks are both rejected in MCP mode; enable with --allow-rhai and --allow-wasm"
+    )]
+    RhaiAndWasmDisabled,
+    /// WASM hook values (`wasm_path` / `wasm_inline`) without `--allow-wasm`.
+    #[error("wasm hooks are rejected in MCP mode (McpSandboxRejected); enable with --allow-wasm")]
+    WasmDisabled,
+    /// A WASM hook module failed structural inspection (start fn, non-`loadbench` imports,
+    /// memory / table limits, size). Never contains module bytes.
+    #[error("wasm hook module rejected by MCP sandbox at {path}: {reason}")]
+    WasmModuleRejected { path: String, reason: String },
     #[error("setup and teardown blocks are disabled in MCP mode unless explicitly allowlisted")]
     SetupTeardownDisabled,
     #[error("telemetry.metrics_server is disabled in MCP mode unless explicitly allowlisted")]
@@ -119,6 +146,10 @@ pub struct McpSandboxConfig {
     pub allow_setup_teardown: bool,
     /// Allow `rhai` scripting hooks in MCP specs (default `false`).
     pub allow_rhai: bool,
+    /// Allow WASM hooks (`wasm_path` / `wasm_inline`) in MCP specs (default `false`,
+    /// `--allow-wasm`). Independent of `allow_rhai`: with only `allow_wasm`, Rhai hook values
+    /// (bare strings, `script`, `path`) are still rejected.
+    pub allow_wasm: bool,
     /// Allow remote `object_store` URIs in MCP specs (default `false`).
     pub allow_object_store: bool,
     /// Allow `telemetry.metrics_server` in MCP specs (default `false`).
@@ -138,6 +169,7 @@ impl Default for McpSandboxConfig {
             env_allow: BTreeSet::new(),
             allow_setup_teardown: false,
             allow_rhai: false,
+            allow_wasm: false,
             allow_object_store: false,
             allow_metrics_server: false,
             allow_external_llm: false,
@@ -190,6 +222,14 @@ impl SandboxEnv {
             redactor.add_env_secrets(std::env::vars());
         }
         redactor
+    }
+
+    /// Return an allowlist-filtered [`loadbench_core::transport::aws_credentials::EnvLookup`]
+    /// backed by this sandbox environment (un-allowlisted process variables return `None`).
+    #[must_use]
+    pub fn env_lookup(&self) -> loadbench_core::transport::aws_credentials::EnvLookup {
+        let env = self.clone();
+        Arc::new(move |name| <Self as EnvLookup>::get(&env, name))
     }
 }
 
@@ -740,6 +780,13 @@ impl McpSandbox {
         &self.env
     }
 
+    /// Return an allowlist-filtered [`loadbench_core::transport::aws_credentials::EnvLookup`]
+    /// for AWS credential providers (`auth.aws_sigv4` and `object_store` feeders).
+    #[must_use]
+    pub fn env_lookup(&self) -> loadbench_core::transport::aws_credentials::EnvLookup {
+        self.env.env_lookup()
+    }
+
     /// Validate a `loadbench.yaml` string under all MCP sandbox rules.
     pub fn validate_spec_yaml(
         &self,
@@ -784,10 +831,8 @@ impl McpSandbox {
     /// inline them into `RhaiScriptSource::script` so `ScenarioRunner` never opens `.rhai` paths
     /// with `std::fs`.
     pub fn resolve_jailed_hooks(&self, spec: &mut Spec) -> Result<(), SandboxError> {
+        self.check_hook_runtimes(spec)?;
         if !self.config.allow_rhai {
-            if spec_has_hooks(spec) {
-                return Err(SandboxError::RhaiDisabled);
-            }
             return Ok(());
         }
 
@@ -805,7 +850,7 @@ impl McpSandbox {
             }
         }
         if let Some(auth) = spec.auth.as_mut()
-            && let Some(hooks) = auth.step.hooks.as_mut()
+            && let Some(hooks) = auth.step.as_mut().and_then(|st| st.hooks.as_mut())
         {
             self.resolve_hooks_config(hooks, "/auth/step/hooks")?;
         }
@@ -833,6 +878,7 @@ impl McpSandbox {
             ("after_response", &mut hooks.after_response),
         ] {
             if let Some(src) = slot
+                && !src.is_wasm()
                 && let Some(path) = src.path.as_deref()
             {
                 let script = self.jail.read_to_string_capped(
@@ -849,9 +895,114 @@ impl McpSandbox {
                 *src = RhaiScriptSource {
                     script: Some(script),
                     path: None,
+                    ..Default::default()
                 };
             }
         }
+        Ok(())
+    }
+
+    /// Structural Rhai-vs-WASM hook gate (ADR-0015): Rhai values (bare string, `script`,
+    /// `path`, or a block without any WASM value) need `allow_rhai`; `wasm_path` /
+    /// `wasm_inline` values need `allow_wasm`. The two switches are independent.
+    ///
+    /// # Errors
+    /// [`SandboxError::RhaiDisabled`] / [`SandboxError::WasmDisabled`].
+    pub fn check_hook_runtimes(&self, spec: &Spec) -> Result<(), SandboxError> {
+        let (mut rhai, mut wasm) = (false, false);
+        for (_, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+            rhai |= hooks.needs_rhai();
+            wasm |= hooks.has_wasm();
+        }
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    /// Load every WASM hook module referenced by `spec` strictly through the [`WorkspaceJail`]
+    /// (`read_bytes_capped`, <= [`MAX_JAILED_WASM_BYTES`]), structurally inspect each module
+    /// (no `start` function, only `loadbench` ABI imports, memory / table limits) and install
+    /// them as the runner's only WASM source, so `wasm_path` never touches `std::fs`. Also sets
+    /// `RunnerOptions::allow_wasm` from `--allow-wasm`. Always forbids filesystem module reads,
+    /// even when no modules are referenced.
+    ///
+    /// # Errors
+    /// [`SandboxError::WasmDisabled`], jail errors, or [`SandboxError::WasmModuleRejected`].
+    pub fn attach_jailed_wasm_modules(
+        &self,
+        spec: &Spec,
+        options: &mut loadbench_core::engine::RunnerOptions,
+    ) -> Result<(), SandboxError> {
+        self.check_hook_runtimes(spec)?;
+        options.allow_wasm = self.config.allow_wasm;
+        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for (block_path, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+            for (field, src) in hooks.sources() {
+                let path = format!("{block_path}/{field}");
+                if let Some(raw) = &src.wasm_path {
+                    if modules.contains_key(raw) {
+                        continue;
+                    }
+                    let bytes = self
+                        .jail
+                        .read_bytes_capped(raw, false, MAX_JAILED_WASM_BYTES)?;
+                    inspect_wasm_module(&bytes, &format!("{path}/wasm_path"))?;
+                    modules.insert(raw.clone(), Arc::from(bytes));
+                } else if let Some(inline) = &src.wasm_inline {
+                    inspect_inline_wasm_module(inline, &format!("{path}/wasm_inline"))?;
+                }
+            }
+        }
+        options.preloaded_wasm_modules = Some(Arc::new(modules));
+        Ok(())
+    }
+
+    /// Collect every M9 auth secret file referenced by `spec` (`auth.jwt_assertion.private_key_path`,
+    /// `auth.mtls_client_rotation.client_cert` / `client_key`, `auth.aws_sigv4.web_identity_token_file`)
+    /// plus `extra_paths`, read each strictly through the [`WorkspaceJail`] (`read_bytes_capped`),
+    /// and install them as the runner's only secret-file source so it never calls `std::fs`
+    /// (ADR-0015). Always forbids filesystem secret reads, even when no paths are referenced.
+    pub fn attach_jailed_secret_files(
+        &self,
+        spec: &Spec,
+        extra_paths: &[String],
+        options: &mut loadbench_core::engine::RunnerOptions,
+    ) -> Result<(), SandboxError> {
+        let mut paths: BTreeSet<String> = extra_paths.iter().cloned().collect();
+        if let Some(auth) = &spec.auth {
+            if let Some(j) = &auth.jwt_assertion {
+                paths.insert(j.private_key_path.clone());
+            }
+            if let Some(m) = &auth.mtls_client_rotation {
+                paths.insert(m.client_cert.clone());
+                paths.insert(m.client_key.clone());
+            }
+            if let Some(a) = &auth.aws_sigv4
+                && let Some(p) = &a.web_identity_token_file
+            {
+                paths.insert(p.clone());
+            }
+        }
+        // Feeder `object_store.credentials_file` (GCP service-account JSON / S3 web-identity
+        // token) is read by the feeder through `SecretFileSource`, never `std::fs`.
+        for feeder in spec.feeders.values() {
+            if let Some(p) = feeder
+                .object_store
+                .as_ref()
+                .and_then(|o| o.credentials_file.as_ref())
+            {
+                paths.insert(p.clone());
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        for path in paths {
+            let bytes = self.jail.read_bytes_capped(
+                &path,
+                false,
+                loadbench_core::engine::secret_files::MAX_SECRET_FILE_BYTES as usize,
+            )?;
+            files.insert(path, bytes);
+        }
+        let taken = std::mem::take(options);
+        *options = taken.with_preloaded_secret_files(files);
         Ok(())
     }
 
@@ -968,18 +1119,80 @@ impl McpSandbox {
         effective
     }
 
-    /// Open all feeders declared in `spec` through the `cap-std` workspace jail.
+    /// Open all feeders declared in `spec` through the `cap-std` workspace jail (or via
+    /// SSRF-pinned `object_store` when `is_remote_uri(&cfg.path)` and `--allow-object-store`
+    /// is enabled). Any `object_store.credentials_file` is always preloaded through the jail.
     pub async fn open_jailed_feeders(
         &self,
         spec: &Spec,
     ) -> Result<Vec<(String, Arc<Feeder>)>, SandboxError> {
+        if spec.feeders.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let effective = self.config.operator_policy.intersect(&spec.safety);
+        let ssrf_policy = ssrf_policy_from_effective(&effective);
+        let redactor = self.env.build_redactor();
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).map_err(|e| {
+            SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                "DNS resolver init failed: {e}"
+            )))
+        })?);
+
+        let mut secret_files_map = BTreeMap::new();
+        for cfg in spec.feeders.values() {
+            if let Some(cred_path) = cfg
+                .object_store
+                .as_ref()
+                .and_then(|o| o.credentials_file.as_deref())
+                && !secret_files_map.contains_key(cred_path)
+            {
+                let bytes = self.jail.read_bytes_capped(
+                    cred_path,
+                    false,
+                    loadbench_core::engine::secret_files::MAX_SECRET_FILE_BYTES as usize,
+                )?;
+                secret_files_map.insert(cred_path.to_string(), bytes);
+            }
+        }
+        let secret_files =
+            loadbench_core::engine::secret_files::SecretFileSource::preloaded(secret_files_map);
+
+        let feeder_opts = FeederOptions {
+            ssrf_policy: Some(ssrf_policy),
+            object_store_auth: ObjectStoreAuthOptions {
+                secret_files,
+                redactor: Some(redactor.clone()),
+                dns: Some(Arc::clone(&dns)),
+                aws: AwsCredentialProviderOptions {
+                    env: self.env_lookup(),
+                    redactor: Some(redactor),
+                    dns: Some(dns),
+                    ..Default::default()
+                },
+                custom_ca_pem: None,
+            },
+            ..Default::default()
+        };
+
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
-            let cap_file = self
-                .jail
-                .open_file(&cfg.path, self.config.allow_object_store)?;
-            let std_file = cap_file.into_std();
-            let feeder = Feeder::open_std_file(name.clone(), cfg.clone(), std_file).await?;
+            let feeder = if is_remote_uri(&cfg.path) {
+                if !self.config.allow_object_store {
+                    return Err(SandboxError::ObjectStoreDisabled(cfg.path.clone()));
+                }
+                Feeder::open_with_options(name.clone(), cfg.clone(), feeder_opts.clone()).await?
+            } else {
+                let cap_file = self.jail.open_file(&cfg.path, false)?;
+                let std_file = cap_file.into_std();
+                Feeder::open_std_file_with_options(
+                    name.clone(),
+                    cfg.clone(),
+                    std_file,
+                    feeder_opts.clone(),
+                )
+                .await?
+            };
             feeders.push((name.clone(), Arc::new(feeder)));
         }
         Ok(feeders)
@@ -1079,17 +1292,44 @@ impl McpSandbox {
             return Err(SandboxError::SetupTeardownDisabled);
         }
 
-        if !self.config.allow_rhai && spec_has_hooks(spec) {
-            return Err(SandboxError::RhaiDisabled);
-        }
+        self.check_hook_runtimes(spec)?;
 
         if self.config.allow_rhai {
             self.validate_spec_hook_paths(spec)?;
         }
 
+        if self.config.allow_wasm {
+            self.validate_spec_wasm_modules(spec, has_unresolved_env)?;
+        }
+
+        let feeder_ssrf =
+            ssrf_policy_from_effective(&self.config.operator_policy.intersect(&spec.safety));
         for cfg in spec.feeders.values() {
-            self.jail
-                .validate_readable(&cfg.path, self.config.allow_object_store)?;
+            if is_remote_uri(&cfg.path) {
+                if !self.config.allow_object_store {
+                    return Err(SandboxError::ObjectStoreDisabled(cfg.path.clone()));
+                }
+                if has_http_scheme(&cfg.path) {
+                    validate_remote_feeder_url(&cfg.path, &feeder_ssrf, has_unresolved_env)?;
+                }
+                if let Some(endpoint) = cfg
+                    .object_store
+                    .as_ref()
+                    .and_then(|o| o.endpoint_url.as_deref())
+                {
+                    validate_remote_feeder_url(endpoint, &feeder_ssrf, has_unresolved_env)?;
+                }
+            } else {
+                self.jail.validate_readable(&cfg.path, false)?;
+            }
+            if let Some(cred) = cfg
+                .object_store
+                .as_ref()
+                .and_then(|o| o.credentials_file.as_deref())
+                && !(has_unresolved_env && cred.contains("${"))
+            {
+                self.jail.validate_readable(cred, false)?;
+            }
         }
 
         if let Some(grpc) = &spec.grpc {
@@ -1174,8 +1414,8 @@ impl McpSandbox {
         for step in &spec.teardown {
             check_hooks(step.hooks.as_ref())?;
         }
-        if let Some(auth) = &spec.auth {
-            check_hooks(auth.step.hooks.as_ref())?;
+        if let Some(step) = spec.auth.as_ref().and_then(|a| a.step.as_ref()) {
+            check_hooks(step.hooks.as_ref())?;
         }
         for scenario in &spec.scenarios {
             for step in &scenario.steps {
@@ -1221,10 +1461,39 @@ impl McpSandbox {
         }
 
         if let Some(feeders) = doc.get("feeders").and_then(serde_json::Value::as_object) {
+            let doc_safety = safety_config_from_document(doc);
+            let doc_ssrf =
+                ssrf_policy_from_effective(&self.config.operator_policy.intersect(&doc_safety));
             for cfg in feeders.values() {
                 if let Some(path) = cfg.get("path").and_then(serde_json::Value::as_str) {
-                    self.jail
-                        .validate_readable(path, self.config.allow_object_store)?;
+                    if is_remote_uri(path) {
+                        if !self.config.allow_object_store {
+                            return Err(SandboxError::ObjectStoreDisabled(path.to_string()));
+                        }
+                        if has_http_scheme(path) {
+                            validate_remote_feeder_url(path, &doc_ssrf, has_unresolved_env)?;
+                        }
+                    } else {
+                        self.jail.validate_readable(path, false)?;
+                    }
+                }
+                if let Some(os) = cfg
+                    .get("object_store")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    if self.config.allow_object_store
+                        && let Some(endpoint) =
+                            os.get("endpoint_url").and_then(serde_json::Value::as_str)
+                    {
+                        validate_remote_feeder_url(endpoint, &doc_ssrf, has_unresolved_env)?;
+                    }
+                    if let Some(cred_path) = os
+                        .get("credentials_file")
+                        .and_then(serde_json::Value::as_str)
+                        && !(has_unresolved_env && cred_path.contains("${"))
+                    {
+                        self.jail.validate_readable(cred_path, false)?;
+                    }
                 }
             }
         }
@@ -1264,24 +1533,36 @@ impl McpSandbox {
             }
         }
 
-        self.scan_json_value_with_ctx(doc, HookScanCtx::None)
+        self.scan_json_value_with_ctx(doc, HookScanCtx::None, has_unresolved_env)?;
+        if self.config.allow_wasm {
+            self.validate_document_wasm_modules(doc, has_unresolved_env)?;
+        }
+        Ok(())
     }
 
     fn scan_json_value_with_ctx(
         &self,
         value: &serde_json::Value,
         hook_ctx: HookScanCtx,
+        has_unresolved_env: bool,
     ) -> Result<(), SandboxError> {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, v) in map {
                     let key_lower = key.to_ascii_lowercase();
-                    if !self.config.allow_rhai && RHAI_FORBIDDEN_KEYS.contains(&key_lower.as_str())
+                    if key_lower == "hooks" {
+                        self.check_json_hooks_block(v)?;
+                    }
+                    self.check_hook_key(&key_lower, hook_ctx)?;
+                    if hook_ctx == HookScanCtx::InHooksObject
+                        && (key_lower == "before_request" || key_lower == "after_response")
                     {
-                        return Err(SandboxError::RhaiDisabled);
+                        self.check_json_hook_value(v)?;
                     }
                     if JAILED_PATH_KEYS.contains(&key_lower.as_str()) {
-                        if matches!(key_lower.as_str(), "proto_files" | "descriptor_set") {
+                        if key_lower == "wasm_path" {
+                            self.validate_json_file_paths_capped_for_wasm(v, has_unresolved_env)?;
+                        } else if matches!(key_lower.as_str(), "proto_files" | "descriptor_set") {
                             self.validate_json_file_paths_capped(v, MAX_JAILED_READ_BYTES)?;
                         } else {
                             self.validate_json_file_paths(v)?;
@@ -1313,15 +1594,142 @@ impl McpSandbox {
                     } else {
                         HookScanCtx::None
                     };
-                    self.scan_json_value_with_ctx(v, next_ctx)?;
+                    self.scan_json_value_with_ctx(v, next_ctx, has_unresolved_env)?;
                 }
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    self.scan_json_value_with_ctx(item, HookScanCtx::None)?;
+                    self.scan_json_value_with_ctx(item, HookScanCtx::None, has_unresolved_env)?;
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn validate_json_file_paths_capped_for_wasm(
+        &self,
+        value: &serde_json::Value,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
+        let check = |path_val: &str| -> Result<(), SandboxError> {
+            if has_unresolved_env && path_val.contains("${") {
+                return Ok(());
+            }
+            self.jail
+                .validate_readable_capped(path_val, false, MAX_JAILED_WASM_BYTES)
+        };
+        match value {
+            serde_json::Value::String(path_val) => check(path_val),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(path_val) = item.as_str() {
+                        check(path_val)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_spec_wasm_modules(
+        &self,
+        spec: &Spec,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
+        let mut checked_paths: BTreeSet<String> = BTreeSet::new();
+        for (block_path, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+            for (field, src) in hooks.sources() {
+                let path = format!("{block_path}/{field}");
+                if let Some(raw) = &src.wasm_path {
+                    if has_unresolved_env && raw.contains("${") {
+                        continue;
+                    }
+                    if !checked_paths.insert(raw.clone()) {
+                        continue;
+                    }
+                    let bytes = self
+                        .jail
+                        .read_bytes_capped(raw, false, MAX_JAILED_WASM_BYTES)?;
+                    inspect_wasm_module(&bytes, &format!("{path}/wasm_path"))?;
+                } else if let Some(inline) = &src.wasm_inline {
+                    if has_unresolved_env && inline.contains("${") {
+                        continue;
+                    }
+                    inspect_inline_wasm_module(inline, &format!("{path}/wasm_inline"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_document_wasm_modules(
+        &self,
+        doc: &serde_json::Value,
+        has_unresolved_env: bool,
+    ) -> Result<(), SandboxError> {
+        use serde_json::Value;
+        let mut blocks: Vec<(String, &Value)> = Vec::new();
+        if let Some(h) = doc.get("hooks").filter(|v| !v.is_null()) {
+            blocks.push(("/hooks".to_string(), h));
+        }
+        for section in ["setup", "teardown"] {
+            if let Some(steps) = doc.get(section).and_then(Value::as_array) {
+                for (idx, step) in steps.iter().enumerate() {
+                    if let Some(h) = step.get("hooks").filter(|v| !v.is_null()) {
+                        blocks.push((format!("/{section}/{idx}/hooks"), h));
+                    }
+                }
+            }
+        }
+        if let Some(h) = doc
+            .get("auth")
+            .and_then(|a| a.get("step"))
+            .and_then(|s| s.get("hooks"))
+            .filter(|v| !v.is_null())
+        {
+            blocks.push(("/auth/step/hooks".to_string(), h));
+        }
+        if let Some(scenarios) = doc.get("scenarios").and_then(Value::as_array) {
+            for (s_idx, scenario) in scenarios.iter().enumerate() {
+                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                    for (st_idx, step) in steps.iter().enumerate() {
+                        if let Some(h) = step.get("hooks").filter(|v| !v.is_null()) {
+                            blocks.push((format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"), h));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut checked_paths: BTreeSet<String> = BTreeSet::new();
+        for (block_path, hooks) in blocks {
+            for field in ["before_request", "after_response"] {
+                let Some(obj) = hooks.get(field).and_then(Value::as_object) else {
+                    continue;
+                };
+                if let Some(raw) = obj.get("wasm_path").and_then(Value::as_str) {
+                    if has_unresolved_env && raw.contains("${") {
+                        continue;
+                    }
+                    if !checked_paths.insert(raw.to_string()) {
+                        continue;
+                    }
+                    let bytes = self
+                        .jail
+                        .read_bytes_capped(raw, false, MAX_JAILED_WASM_BYTES)?;
+                    inspect_wasm_module(&bytes, &format!("{block_path}/{field}/wasm_path"))?;
+                } else if let Some(inline) = obj.get("wasm_inline").and_then(Value::as_str) {
+                    if has_unresolved_env && inline.contains("${") {
+                        continue;
+                    }
+                    inspect_inline_wasm_module(
+                        inline,
+                        &format!("{block_path}/{field}/wasm_inline"),
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -1407,28 +1815,164 @@ impl McpSandbox {
     }
 
     fn scan_yaml_node(&self, node: &MarkedYaml<'_>) -> Result<(), SandboxError> {
+        self.scan_yaml_node_ctx(node, HookScanCtx::None)
+    }
+
+    fn scan_yaml_node_ctx(
+        &self,
+        node: &MarkedYaml<'_>,
+        hook_ctx: HookScanCtx,
+    ) -> Result<(), SandboxError> {
         match &node.data {
             YamlData::Mapping(map) => {
                 for (k, v) in map {
+                    let mut next_ctx = HookScanCtx::None;
                     if let YamlData::Value(Scalar::String(key)) = &k.data {
                         let key_lower = key.to_ascii_lowercase();
-                        if !self.config.allow_rhai
-                            && RHAI_FORBIDDEN_KEYS.contains(&key_lower.as_str())
+                        if key_lower == "hooks" {
+                            self.check_yaml_hooks_block(v)?;
+                        }
+                        self.check_hook_key(&key_lower, hook_ctx)?;
+                        if key_lower == "hooks" {
+                            next_ctx = HookScanCtx::InHooksObject;
+                        } else if hook_ctx == HookScanCtx::InHooksObject
+                            && (key_lower == "before_request" || key_lower == "after_response")
                         {
-                            return Err(SandboxError::RhaiDisabled);
+                            self.check_yaml_hook_value(v)?;
+                            next_ctx = HookScanCtx::InHookSourceObject;
                         }
                     }
-                    self.scan_yaml_node(v)?;
+                    self.scan_yaml_node_ctx(v, next_ctx)?;
                 }
             }
             YamlData::Sequence(items) => {
                 for item in items {
-                    self.scan_yaml_node(item)?;
+                    self.scan_yaml_node_ctx(item, HookScanCtx::None)?;
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Key-level hook gate shared by the YAML pre-flight and JSON scans.
+    fn check_hook_key(&self, key_lower: &str, hook_ctx: HookScanCtx) -> Result<(), SandboxError> {
+        if WASM_HOOK_KEYS.contains(&key_lower) {
+            if !self.config.allow_wasm {
+                return Err(SandboxError::WasmDisabled);
+            }
+            return Ok(());
+        }
+        if self.config.allow_rhai {
+            return Ok(());
+        }
+        if key_lower == "rhai" {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        if RHAI_FORBIDDEN_KEYS.contains(&key_lower) && !self.config.allow_wasm {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        // `--allow-wasm` without `--allow-rhai`: Rhai source keys inside a hook value.
+        if hook_ctx == HookScanCtx::InHookSourceObject
+            && (key_lower == "script" || key_lower == "path")
+        {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        Ok(())
+    }
+
+    /// Structural hook value check: a bare string or `{script|path}` is Rhai.
+    fn check_json_hook_value(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
+        let (rhai, wasm) = json_hook_kinds(value);
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    fn check_yaml_hook_value(&self, node: &MarkedYaml<'_>) -> Result<(), SandboxError> {
+        let (rhai, wasm) = yaml_hook_kinds(node);
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    fn check_hook_value_kinds(&self, rhai: bool, wasm: bool) -> Result<(), SandboxError> {
+        match (
+            rhai && !self.config.allow_rhai,
+            wasm && !self.config.allow_wasm,
+        ) {
+            (true, true) => Err(SandboxError::RhaiAndWasmDisabled),
+            (true, false) => Err(SandboxError::RhaiDisabled),
+            (false, true) => Err(SandboxError::WasmDisabled),
+            (false, false) => Ok(()),
+        }
+    }
+
+    /// Classify a whole `hooks` block before any key-level scan so the error names the
+    /// disallowed runtime(s) regardless of key order.
+    fn check_json_hooks_block(&self, block: &serde_json::Value) -> Result<(), SandboxError> {
+        let (mut rhai, mut wasm) = (false, false);
+        if let serde_json::Value::Object(map) = block {
+            for (k, v) in map {
+                let k = k.to_ascii_lowercase();
+                if k == "before_request" || k == "after_response" {
+                    let (r, w) = json_hook_kinds(v);
+                    rhai |= r;
+                    wasm |= w;
+                }
+            }
+        }
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    fn check_yaml_hooks_block(&self, block: &MarkedYaml<'_>) -> Result<(), SandboxError> {
+        let (mut rhai, mut wasm) = (false, false);
+        if let YamlData::Mapping(map) = &block.data {
+            for (k, v) in map {
+                if let YamlData::Value(Scalar::String(key)) = &k.data {
+                    let key = key.to_ascii_lowercase();
+                    if key == "before_request" || key == "after_response" {
+                        let (r, w) = yaml_hook_kinds(v);
+                        rhai |= r;
+                        wasm |= w;
+                    }
+                }
+            }
+        }
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+}
+
+/// `(needs_rhai, has_wasm)` for one hook value (JSON).
+fn json_hook_kinds(value: &serde_json::Value) -> (bool, bool) {
+    match value {
+        serde_json::Value::Object(map) => (
+            map.keys().any(|k| {
+                let k = k.to_ascii_lowercase();
+                k == "script" || k == "path"
+            }),
+            map.keys()
+                .any(|k| WASM_HOOK_KEYS.contains(&k.to_ascii_lowercase().as_str())),
+        ),
+        serde_json::Value::Null => (false, false),
+        _ => (true, false),
+    }
+}
+
+/// `(needs_rhai, has_wasm)` for one hook value (YAML).
+fn yaml_hook_kinds(node: &MarkedYaml<'_>) -> (bool, bool) {
+    match &node.data {
+        YamlData::Mapping(map) => {
+            let keys: Vec<String> = map
+                .keys()
+                .filter_map(|k| match &k.data {
+                    YamlData::Value(Scalar::String(key)) => Some(key.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            (
+                keys.iter().any(|k| k == "script" || k == "path"),
+                keys.iter().any(|k| WASM_HOOK_KEYS.contains(&k.as_str())),
+            )
+        }
+        YamlData::Value(Scalar::Null) => (false, false),
+        _ => (true, false),
     }
 }
 
@@ -1439,11 +1983,52 @@ enum HookScanCtx {
     InHookSourceObject,
 }
 
+/// Structurally inspect a WASM hook module with the ABI v1 compiler (no `start` function,
+/// only `loadbench` imports, memory / table limits). Errors never contain module bytes.
+#[cfg(feature = "wasm-hooks")]
+fn inspect_wasm_module(bytes: &[u8], path: &str) -> Result<(), SandboxError> {
+    loadbench_core::scripting::WasmHook::compile(
+        bytes,
+        loadbench_core::scripting::WasmHookConfig::default(),
+    )
+    .map(|_| ())
+    .map_err(|err| SandboxError::WasmModuleRejected {
+        path: path.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+#[cfg(not(feature = "wasm-hooks"))]
+fn inspect_wasm_module(_bytes: &[u8], _path: &str) -> Result<(), SandboxError> {
+    Err(SandboxError::WasmDisabled)
+}
+
+#[cfg(feature = "wasm-hooks")]
+fn inspect_inline_wasm_module(b64: &str, path: &str) -> Result<(), SandboxError> {
+    let bytes = loadbench_core::scripting::WasmHook::decode_inline(b64).map_err(|err| {
+        SandboxError::WasmModuleRejected {
+            path: path.to_string(),
+            reason: err.to_string(),
+        }
+    })?;
+    inspect_wasm_module(&bytes, path)
+}
+
+#[cfg(not(feature = "wasm-hooks"))]
+fn inspect_inline_wasm_module(_b64: &str, _path: &str) -> Result<(), SandboxError> {
+    Err(SandboxError::WasmDisabled)
+}
+
+#[allow(dead_code)]
 fn spec_has_hooks(spec: &Spec) -> bool {
     spec.hooks.is_some()
         || spec.setup.iter().any(|s| s.hooks.is_some())
         || spec.teardown.iter().any(|s| s.hooks.is_some())
-        || spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some())
+        || spec
+            .auth
+            .as_ref()
+            .and_then(|a| a.step.as_ref())
+            .is_some_and(|st| st.hooks.is_some())
         || spec
             .scenarios
             .iter()
@@ -1608,6 +2193,56 @@ fn validate_telemetry_endpoint(
             .validate_url_pre_dns(&parsed)
             .map_err(|err| SandboxError::TelemetrySsrf(redactor.scrub_str(&err.to_string())))
     }
+}
+
+fn has_http_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn validate_remote_feeder_url(
+    raw_url: &str,
+    policy: &SsrfPolicy,
+    has_unresolved_env: bool,
+) -> Result<(), SandboxError> {
+    let trimmed = raw_url.trim();
+    let effective_url: Cow<'_, str> = if has_unresolved_env && trimmed.contains("${") {
+        match prepare_unresolved_telemetry_url(trimmed) {
+            Some(url) => url,
+            None => return Ok(()),
+        }
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let port_was_placeholder = matches!(effective_url, Cow::Owned(_));
+    let parsed = url::Url::parse(effective_url.as_ref()).map_err(|err| {
+        SandboxError::Feeder(FeederError::InvalidConfig(format!(
+            "invalid remote feeder URL '{raw_url}': {err}"
+        )))
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                "unsupported scheme '{other}' in remote feeder URL '{raw_url}' (expected http or https)"
+            ))));
+        }
+    }
+    if let Err(err) = policy.validate_url_pre_dns(&parsed) {
+        if port_was_placeholder
+            && matches!(
+                err,
+                loadbench_core::safety::SsrfError::BlockedIp {
+                    reason: loadbench_core::safety::SsrfBlockReason::LoopbackPortNotAllowed,
+                    ..
+                }
+            )
+        {
+            return Ok(());
+        }
+        return Err(SandboxError::Feeder(FeederError::Ssrf(err)));
+    }
+    Ok(())
 }
 
 /// JSON-document form of [`llm_dial_targets`], used when `validate_spec` runs with

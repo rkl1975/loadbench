@@ -1,0 +1,42 @@
+# Signed JWT assertion (RFC 7523 jwt-bearer grant).
+#
+# With `token_url` the signed assertion is exchanged for an access token
+# (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Without `token_url` the
+# self-signed JWT itself is published as the bearer token. Keys: PKCS#8 PEM (RSA, EC P-256,
+# Ed25519) or PKCS#1 RSA PEM; SEC1 "BEGIN EC PRIVATE KEY" is rejected.
+#
+# `private_key_path` is read at run time (jailed + pre-loaded in MCP mode); `validate` does
+# not read it. No environment variables are needed for `loadbench validate`.
+version: "1"
+kind: "http"
+target: "https://api.staging.example.com"
+
+auth:
+  jwt_assertion:
+    private_key_path: "./secrets/service-key.pem"
+    alg: "ES256"            # RS256 | ES256 | EdDSA
+    kid: "key-2026-01"
+    issuer: "loadbench@staging.example.com"
+    # subject: defaults to issuer
+    audience: "https://idp.staging.example.com/oauth2/token"
+    ttl: "5m"               # 1s..=1h, default 5m
+    token_url: "https://idp.staging.example.com/oauth2/token"
+    scope: "orders.read"
+    # token_var: "access_token"
+
+phases:
+  - name: "steady"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "30s"
+    max_in_flight: 40
+
+scenarios:
+  - name: "service_account_read"
+    steps:
+      - name: "list_orders"
+        get: "/api/v1/orders"
+        headers:
+          Authorization: "Bearer {{access_token}}"
+        checks:
+          - status: 200

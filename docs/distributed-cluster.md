@@ -95,7 +95,7 @@ Certificates without an `OU`, or with the wrong role, are rejected. The join tok
 
 ## 3. Protocol, Feature-Parity & Pacing Guarantees
 
-- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`, `llm`, `m5_spec`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol, scripting, `llm` (`kind: llm` or `sse.profile`), or v0.5 (`m5_spec`) capability fail fast (exit `3`) rather than mis-executing work.
+- **Compiled Feature Parity (`CompiledFeatures`):** Workers report their compiled Cargo features (`protocols`, `http3`, `telemetry`, `scripting`, `llm`, `m5_spec`, `wasm_hooks`, `feeder_sharding`, `object_store`) in `RegisterWorkerRequest`. `check_and_bind_feature_parity` enforces atomic pre-flight parity with the active `--spec` so workers missing a required protocol, scripting, `wasm-hooks`, `object-store`, `feeder_sharding`, `llm` (`kind: llm` or `sse.profile`), or v0.5 (`m5_spec`) capability fail fast (exit `3`) rather than mis-executing work.
 - **3x Heartbeat Dead-Man Lease:** Default `--heartbeat-interval` is `5s` (`15s` lease). Workers automatically abort and clean up if coordinator heartbeats expire, preventing orphaned traffic floods during network splits.
 - **RTT-Compensated Synchronized Start:** Before traffic begins, the coordinator runs 3 RTT probes per worker and sets $T_{\text{lead}} = \max(500\text{ ms}, \text{max\_rtt}/2 + 100\text{ ms})$ using saturating subtraction so all workers fire at the same wall-clock boundary.
 - **Work & Connection Sharding & Rebalancing (`--on-worker-drop`, `--connections`):**
@@ -148,6 +148,25 @@ For massive remote CSV/JSONL datasets ([`object_store.rs`](../crates/loadbench-c
   ```bash
   loadbench index https://data.staging.internal/users.jsonl -o users.jsonl.idx
   ```
+
+### Feeder Sharding (`v0.9.0`)
+
+For feeders with an `.idx` index, the coordinator computes a shard plan (contiguous row ranges mapped to byte ranges via the `.idx` offsets) and sends each worker its own slice in `StartRunCommand`; the worker opens only that range (`Feeder::open_shard`) and never receives the other workers' rows.
+
+- `unique` — contiguous row ranges, one per worker (first `rows % workers` get one extra row); replaces `LeaseUniqueBatch` for that feeder. A worker with an empty shard (fewer rows than workers) reports exhaustion immediately, per `on_exhausted`.
+- `per_vu` — each worker's global VU slice maps to its rows.
+- `zipf` — full range per worker with a distinct deterministic seed (base seed mixed with worker index).
+- `shared` / `random` — **not sharded**; the coordinator relay keeps serving them. Feeders without an `.idx` keep the relay / `UniqueBatchLeaser` behavior.
+- Shards always align to row boundaries; plans reject `workers == 0`, non-monotonic offsets and ranges beyond the object length.
+- Authenticated `object_store` feeders: resolved credentials are not included in the worker `spec_yaml`; they are delivered over the secret channel so the worker `Redactor` taints them.
+- `CompiledFeatures.feeder_sharding`: workers lacking it are refused for specs with sharded feeders.
+
+See [YAML Reference §4b](./yaml-reference.md#4b-feeder-sharding-in-cluster-mode-v090).
+
+### WASM Hook Distribution & Coordinator OIDC (`v0.9.0`)
+
+- `StreamWasmBundle` ships WASM hook modules to workers by SHA-256 content hash (`<= 4 MiB` per `wasm_path` module, streamed in `256 KiB` chunks; `wasm_inline` base64 remains capped at `<= 1 MiB` decoded), matching the single-node `loadbench validate`, `loadbench run`, and MCP limits (see [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090)). Workers verify the SHA-256 hash, hold the bundle for the run, reset it between warm runs, and refuse a mismatch. Workers built without `wasm-hooks` are refused for specs using WASM hooks (`CompiledFeatures.wasm_hooks`).
+- The coordinator accepts OIDC bearer tokens on control RPCs (`authorization: Bearer <jwt>` gRPC metadata) when started with `--oidc-issuer`, `--jwks-url` and `--oidc-audience` (`--oidc-role-claim`, default `roles`): `ObserveCluster` needs `viewer`, `ScaleRate` / `Pause` / `Resume` / `Stop` need `operator`. Operator mTLS certificates remain `admin`; worker certificates never authorize control RPCs. The same verifier protects `--ui-bind` (TLS via `--ui-tls-cert` / `--ui-tls-key`). See [Security & Safety](./security-and-safety.md).
 
 ---
 

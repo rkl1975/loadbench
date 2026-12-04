@@ -19,22 +19,27 @@ pub use checks::{
 };
 pub use env::{EnvLookup, EnvOptions, EnvViolation, ProcessEnv, resolve_and_coerce};
 pub use lifecycle::{
-    AuthConfig, Setup, Teardown, validate_hooks, validate_lifecycle, validate_step,
+    AuthConfig, AwsCredentialSource, AwsSigV4Config, DEFAULT_TOKEN_VAR, JwtAssertionConfig,
+    MtlsClientRotationConfig, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, Setup,
+    Teardown, WORKER_PRELOADED_MTLS_CERT_PATH, WORKER_PRELOADED_MTLS_KEY_PATH,
+    WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH, validate_hooks, validate_lifecycle, validate_step,
     validate_step_for_kind,
 };
 pub use types::{
     AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
-    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, GraphQlRequestConfig, GrpcMode,
-    GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig, HooksConfig, HttpToolHandlerConfig,
-    LlmCustomPaths, LlmProfile, LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS,
-    MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED,
-    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED,
-    McpToolHandlerConfig, MetricsServerSpecConfig, MockToolHandlerConfig, OnExhausted,
-    OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig,
-    RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig,
-    StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig,
-    WsStepConfig, WsSubprotocol, parse_duration,
+    ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, FeederObjectStoreConfig,
+    GraphQlRequestConfig, GrpcMode, GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig,
+    HookSource, HookSourceKind, HooksConfig, HttpToolHandlerConfig, LlmCustomPaths, LlmProfile,
+    LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS,
+    MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED, McpToolHandlerConfig,
+    MetricsServerSpecConfig, MockToolHandlerConfig, OBJECT_STORE_SECRET_CREDENTIAL_KEYS,
+    ObjectStoreCredentials, ObjectStoreScheme, OnExhausted, OtlpSpecConfig, PhaseConfig,
+    RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
+    ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
+    TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig,
+    WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -265,6 +270,14 @@ pub fn validate_str_with_options(
     let value = marked_to_json(&docs[0], "", 0, &mut node_count, &mut spans)?;
 
     validate_against_schema(&value, &spans, &[])?;
+    // Raw (pre-`${ENV}`) check: feeder object-store credentials must be env placeholders.
+    if let Some((instance_path, message)) = types::find_literal_object_store_secret(&value) {
+        return Err(ConfigError::SchemaValidation(vec![SchemaViolation {
+            span: spans.get(&instance_path).copied(),
+            instance_path,
+            message,
+        }]));
+    }
     crate::metrics::validate_spec_json_cardinality(
         &value,
         include_phase_timings,
@@ -322,6 +335,10 @@ pub struct CompiledFeatures {
     /// Understands v0.5 spec fields; always `true` in this build. Cluster workers older than
     /// v0.5 report `false` and are refused for specs that need it.
     pub m5_spec: bool,
+    /// Built with the `wasm-hooks` feature (fuel-metered `wasmi` hook runtime, M9).
+    pub wasm_hooks: bool,
+    /// Built with the `object-store` feature (SSRF-pinned remote object-store feeders, M9).
+    pub object_store: bool,
 }
 
 impl CompiledFeatures {
@@ -335,10 +352,13 @@ impl CompiledFeatures {
             scripting: cfg!(feature = "scripting"),
             llm: cfg!(feature = "llm"),
             m5_spec: true,
+            wasm_hooks: cfg!(feature = "wasm-hooks"),
+            object_store: cfg!(feature = "object-store"),
         }
     }
 
-    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm"`) is enabled.
+    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm" |
+    /// "m5-spec" | "wasm-hooks" | "object-store" | "object_store"`) is enabled.
     #[must_use]
     pub fn supports(&self, feature: &str) -> bool {
         match feature {
@@ -348,8 +368,20 @@ impl CompiledFeatures {
             "scripting" => self.scripting,
             "llm" => self.llm,
             "m5-spec" => self.m5_spec,
+            "wasm-hooks" => self.wasm_hooks,
+            "object-store" | "object_store" => self.object_store,
             _ => false,
         }
+    }
+
+    /// Return the subset of `required` feature names that this build does not support.
+    #[must_use]
+    pub fn missing_from(&self, required: &[&'static str]) -> Vec<&'static str> {
+        required
+            .iter()
+            .copied()
+            .filter(|feature| !self.supports(feature))
+            .collect()
     }
 }
 
@@ -387,9 +419,9 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         }
     }
     if proto_req.is_none()
-        && let Some(auth) = &spec.auth
+        && let Some(step) = spec.auth.as_ref().and_then(|a| a.step.as_ref())
     {
-        proto_req = first_step_protocol_feature(&auth.step, "/auth/step");
+        proto_req = first_step_protocol_feature(step, "/auth/step");
     }
     if proto_req.is_none() {
         'scenarios_proto: for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
@@ -461,51 +493,89 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         required.push(("telemetry", capability, path.to_string()));
     }
 
-    // 4. scripting
-    let mut script_path: Option<String> = if spec.hooks.is_some() {
-        Some("/hooks".to_string())
-    } else {
-        None
-    };
-    if script_path.is_none() {
-        for (idx, step) in spec.setup.iter().enumerate() {
-            if step.hooks.is_some() {
-                script_path = Some(format!("/setup/{idx}/hooks"));
-                break;
-            }
-        }
+    // 4. scripting (Rhai hook values) and wasm-hooks (WASM hook values)
+    let blocks = spec_hooks_blocks(spec);
+    if let Some((path, _)) = blocks.iter().find(|(_, hooks)| hooks.needs_rhai()) {
+        required.push(("scripting", "hooks", path.clone()));
     }
-    if script_path.is_none() {
-        for (idx, step) in spec.teardown.iter().enumerate() {
-            if step.hooks.is_some() {
-                script_path = Some(format!("/teardown/{idx}/hooks"));
-                break;
-            }
-        }
-    }
-    if script_path.is_none() && spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some()) {
-        script_path = Some("/auth/step/hooks".to_string());
-    }
-    if script_path.is_none() {
-        'scenarios_script: for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
-            for (st_idx, step) in scenario.steps.iter().enumerate() {
-                if step.hooks.is_some() {
-                    script_path = Some(format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"));
-                    break 'scenarios_script;
-                }
-            }
-        }
-    }
-    if let Some(path) = script_path {
-        required.push(("scripting", "hooks", path));
+    if let Some(path) = blocks.iter().find_map(|(path, hooks)| {
+        hooks
+            .sources()
+            .find(|(_, src)| src.is_wasm())
+            .map(|(field, src)| {
+                let key = if src.wasm_path.is_some() {
+                    "wasm_path"
+                } else {
+                    "wasm_inline"
+                };
+                format!("{path}/{field}/{key}")
+            })
+    }) {
+        required.push(("wasm-hooks", "wasm_hooks", path));
     }
 
-    // 5. v0.5 spec fields, which older cluster workers would silently ignore.
+    // 5. object-store (remote feeder URIs or feeder `object_store` auth blocks)
+    if let Some((name, cfg)) = spec
+        .feeders
+        .iter()
+        .find(|(_, cfg)| crate::feeders::is_remote_uri(&cfg.path) || cfg.object_store.is_some())
+    {
+        let pointer = if crate::feeders::is_remote_uri(&cfg.path) {
+            format!("/feeders/{}/path", escape_json_pointer(name))
+        } else {
+            format!("/feeders/{}/object_store", escape_json_pointer(name))
+        };
+        required.push(("object-store", "object_store", pointer));
+    }
+
+    // 6. v0.5 spec fields, which older cluster workers would silently ignore.
     if let Some((capability, path)) = first_v05_field(spec) {
         required.push(("m5-spec", capability, path));
     }
 
     required
+}
+
+/// Every `hooks` block in `spec` with its JSON pointer, in document order (spec-wide, setup,
+/// teardown, auth step, scenario steps).
+#[must_use]
+pub fn spec_hooks_blocks(spec: &Spec) -> Vec<(String, &HooksConfig)> {
+    let mut out = Vec::new();
+    if let Some(hooks) = &spec.hooks {
+        out.push(("/hooks".to_string(), hooks));
+    }
+    for (idx, step) in spec.setup.iter().enumerate() {
+        if let Some(hooks) = &step.hooks {
+            out.push((format!("/setup/{idx}/hooks"), hooks));
+        }
+    }
+    for (idx, step) in spec.teardown.iter().enumerate() {
+        if let Some(hooks) = &step.hooks {
+            out.push((format!("/teardown/{idx}/hooks"), hooks));
+        }
+    }
+    if let Some(hooks) = spec
+        .auth
+        .as_ref()
+        .and_then(|a| a.step.as_ref())
+        .and_then(|st| st.hooks.as_ref())
+    {
+        out.push(("/auth/step/hooks".to_string(), hooks));
+    }
+    for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+        for (st_idx, step) in scenario.steps.iter().enumerate() {
+            if let Some(hooks) = &step.hooks {
+                out.push((format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"), hooks));
+            }
+        }
+    }
+    out
+}
+
+/// Whether any hook value in `spec` is a WASM module (`wasm_path` / `wasm_inline`).
+#[must_use]
+pub fn spec_has_wasm_hooks(spec: &Spec) -> bool {
+    spec_hooks_blocks(spec).iter().any(|(_, h)| h.has_wasm())
 }
 
 /// First v0.5-only construct in `spec`, as `(capability, json_pointer)`.
@@ -527,7 +597,8 @@ fn first_v05_field(spec: &Spec) -> Option<(&'static str, String)> {
         .chain(
             spec.auth
                 .iter()
-                .map(|a| ("/auth/step".to_string(), &a.step)),
+                .filter_map(|a| a.step.as_ref())
+                .map(|st| ("/auth/step".to_string(), st)),
         );
     for (path, step) in scenario_steps(spec).chain(lifecycle) {
         if let Some(found) = step_v05_field(step) {
@@ -675,7 +746,8 @@ pub(crate) fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &Step
         .chain(
             spec.auth
                 .iter()
-                .map(|a| ("/auth/step".to_string(), &a.step)),
+                .filter_map(|a| a.step.as_ref())
+                .map(|st| ("/auth/step".to_string(), st)),
         )
         .chain(scenario_steps(spec))
 }
@@ -923,8 +995,16 @@ pub fn required_run_features(
 /// Mirrors [`check_spec_features`] for documents that contain unresolved `${ENV_VAR}` placeholders
 /// in typed (`intOrEnv`/`numberOrEnv`/`boolOrEnv`) fields and cannot yet deserialize into [`Spec`].
 pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
+    check_value_features_against(value, CompiledFeatures::current())
+}
+
+/// [`check_value_features`] against an explicit feature set (e.g. a slim build's).
+pub fn check_value_features_against(
+    value: &Value,
+    compiled: CompiledFeatures,
+) -> Result<(), ConfigError> {
     // Checked before `protocols`: `llm` implies `protocols`, so naming `llm` is the actionable fix.
-    if !cfg!(feature = "llm") {
+    if !compiled.llm {
         if value.get("kind").and_then(Value::as_str) == Some("llm") {
             return Err(ConfigError::UnsupportedFeature {
                 feature: "llm",
@@ -1002,7 +1082,7 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    if !cfg!(feature = "protocols") {
+    if !compiled.protocols {
         if let Some(kind) = value.get("kind").and_then(Value::as_str) {
             match kind {
                 "grpc" => {
@@ -1069,14 +1149,14 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    if !cfg!(feature = "http3") && value.get("kind").and_then(Value::as_str) == Some("http3") {
+    if !compiled.http3 && value.get("kind").and_then(Value::as_str) == Some("http3") {
         return Err(ConfigError::UnsupportedFeature {
             feature: "http3",
             capability: "http3",
             path: "/kind".to_string(),
         });
     }
-    if !cfg!(feature = "http3")
+    if !compiled.http3
         && let Some(scenarios) = value.get("scenarios").and_then(Value::as_array)
     {
         for (s_idx, scenario) in scenarios.iter().enumerate() {
@@ -1093,7 +1173,7 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    if !cfg!(feature = "telemetry")
+    if !compiled.telemetry
         && let Some(tel) = value.get("telemetry").filter(|v| !v.is_null())
     {
         let (capability, path) = if tel
@@ -1118,66 +1198,127 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         });
     }
 
-    if !cfg!(feature = "scripting") {
-        if value.get("hooks").is_some_and(|v| !v.is_null()) {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: "/hooks".to_string(),
-            });
-        }
-        if let Some(setup) = value.get("setup").and_then(Value::as_array) {
-            for (idx, step) in setup.iter().enumerate() {
-                if step.get("hooks").is_some_and(|v| !v.is_null()) {
-                    return Err(ConfigError::UnsupportedFeature {
-                        feature: "scripting",
-                        capability: "hooks",
-                        path: format!("/setup/{idx}/hooks"),
-                    });
-                }
+    if !compiled.scripting || !compiled.wasm_hooks {
+        for (path, hooks) in value_hooks_blocks(value) {
+            let (needs_rhai, wasm_key) = classify_hooks_value(hooks);
+            if !compiled.scripting && needs_rhai {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "scripting",
+                    capability: "hooks",
+                    path,
+                });
+            }
+            if !compiled.wasm_hooks
+                && let Some(suffix) = wasm_key
+            {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "wasm-hooks",
+                    capability: "wasm_hooks",
+                    path: format!("{path}{suffix}"),
+                });
             }
         }
-        if let Some(teardown) = value.get("teardown").and_then(Value::as_array) {
-            for (idx, step) in teardown.iter().enumerate() {
-                if step.get("hooks").is_some_and(|v| !v.is_null()) {
-                    return Err(ConfigError::UnsupportedFeature {
-                        feature: "scripting",
-                        capability: "hooks",
-                        path: format!("/teardown/{idx}/hooks"),
-                    });
-                }
+    }
+
+    if !compiled.object_store
+        && let Some(feeders) = value.get("feeders").and_then(Value::as_object)
+    {
+        let mut names: Vec<&String> = feeders.keys().collect();
+        names.sort();
+        for name in names {
+            let Some(cfg) = feeders.get(name) else {
+                continue;
+            };
+            if cfg
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(crate::feeders::is_remote_uri)
+            {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "object-store",
+                    capability: "object_store",
+                    path: format!("/feeders/{}/path", escape_json_pointer(name)),
+                });
             }
-        }
-        if value
-            .get("auth")
-            .and_then(|a| a.get("step"))
-            .and_then(|s| s.get("hooks"))
-            .is_some_and(|v| !v.is_null())
-        {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: "/auth/step/hooks".to_string(),
-            });
-        }
-        if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
-            for (s_idx, scenario) in scenarios.iter().enumerate() {
-                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
-                    for (st_idx, step) in steps.iter().enumerate() {
-                        if step.get("hooks").is_some_and(|v| !v.is_null()) {
-                            return Err(ConfigError::UnsupportedFeature {
-                                feature: "scripting",
-                                capability: "hooks",
-                                path: format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"),
-                            });
-                        }
-                    }
-                }
+            if cfg.get("object_store").is_some_and(|v| !v.is_null()) {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "object-store",
+                    capability: "object_store",
+                    path: format!("/feeders/{}/object_store", escape_json_pointer(name)),
+                });
             }
         }
     }
 
     Ok(())
+}
+
+/// Every non-null raw `hooks` value with its JSON pointer, in document order.
+fn value_hooks_blocks(value: &Value) -> Vec<(String, &Value)> {
+    let mut out = Vec::new();
+    fn non_null(v: Option<&Value>) -> Option<&Value> {
+        v.filter(|v| !v.is_null())
+    }
+    if let Some(h) = non_null(value.get("hooks")) {
+        out.push(("/hooks".to_string(), h));
+    }
+    for section in ["setup", "teardown"] {
+        if let Some(steps) = value.get(section).and_then(Value::as_array) {
+            for (idx, step) in steps.iter().enumerate() {
+                if let Some(h) = non_null(step.get("hooks")) {
+                    out.push((format!("/{section}/{idx}/hooks"), h));
+                }
+            }
+        }
+    }
+    if let Some(h) = non_null(
+        value
+            .get("auth")
+            .and_then(|a| a.get("step"))
+            .and_then(|s| s.get("hooks")),
+    ) {
+        out.push(("/auth/step/hooks".to_string(), h));
+    }
+    if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
+        for (s_idx, scenario) in scenarios.iter().enumerate() {
+            if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                for (st_idx, step) in steps.iter().enumerate() {
+                    if let Some(h) = non_null(step.get("hooks")) {
+                        out.push((format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"), h));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Structurally classify a raw `hooks` block: `(needs_rhai, first_wasm_key_suffix)`.
+///
+/// A bare string or `{script|path}` value is Rhai; `{wasm_path|wasm_inline}` is WASM. A block
+/// without any WASM value keeps the historical `scripting` requirement.
+fn classify_hooks_value(hooks: &Value) -> (bool, Option<String>) {
+    let mut has_rhai = false;
+    let mut wasm_key = None;
+    for field in ["before_request", "after_response"] {
+        let Some(v) = hooks.get(field).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match v {
+            Value::Object(map) => {
+                if map.contains_key("script") || map.contains_key("path") {
+                    has_rhai = true;
+                }
+                for key in ["wasm_path", "wasm_inline"] {
+                    if map.contains_key(key) && wasm_key.is_none() {
+                        wasm_key = Some(format!("/{field}/{key}"));
+                    }
+                }
+            }
+            _ => has_rhai = true,
+        }
+    }
+    (has_rhai || wasm_key.is_none(), wasm_key)
 }
 
 fn check_value_step_protocol_features(step: &Value, step_path: &str) -> Result<(), ConfigError> {
@@ -1352,6 +1493,21 @@ fn validate_spec_semantics_inner(
 ) -> Result<(), ConfigError> {
     if !(allow_unresolved_placeholders && spec.target.contains("${")) {
         validate_target_url(spec.kind, &spec.target, "/target")?;
+    }
+
+    for (name, feeder) in &spec.feeders {
+        if let Some(os) = &feeder.object_store
+            && let Err((field, message)) =
+                os.validate_for_path(&feeder.path, allow_unresolved_placeholders)
+        {
+            return Err(ConfigError::SemanticValidation {
+                instance_path: format!(
+                    "/feeders/{}/object_store{field}",
+                    escape_json_pointer(name)
+                ),
+                message,
+            });
+        }
     }
 
     if spec.kind == SpecKind::Replay {
@@ -1753,7 +1909,8 @@ fn validate_stream_feeder_references(spec: &Spec) -> Result<(), ConfigError> {
         .chain(
             spec.auth
                 .iter()
-                .map(|a| ("/auth/step".to_string(), &a.step)),
+                .filter_map(|a| a.step.as_ref())
+                .map(|st| ("/auth/step".to_string(), st)),
         );
     for (path, step) in scenario_steps(spec).chain(lifecycle) {
         let mut visible = step.clone();
@@ -2023,6 +2180,8 @@ fn marked_to_json(
 
 #[cfg(test)]
 mod agentic_loop_tests;
+#[cfg(test)]
+mod auth_tests;
 #[cfg(test)]
 mod grpc_streaming_tests;
 #[cfg(test)]
@@ -2434,9 +2593,9 @@ scenarios:
         let auth = spec.auth.as_ref().expect("auth must be present");
         assert_eq!(
             auth.refresh_interval_duration().unwrap(),
-            std::time::Duration::from_secs(600)
+            Some(std::time::Duration::from_secs(600))
         );
-        assert!(auth.step.extract["service_jwt"].secret);
+        assert!(auth.step.as_ref().unwrap().extract["service_jwt"].secret);
         assert!(!spec.scenarios[0].steps[0].extract["cart_id"].secret);
         assert_eq!(
             spec.scenarios[0].steps[0].extract["cart_id"].source,
@@ -2584,6 +2743,7 @@ scenarios:
             Some(RhaiScriptSource {
                 script: Some("fn before_request(req) {}".to_string()),
                 path: None,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -2591,6 +2751,7 @@ scenarios:
             Some(RhaiScriptSource {
                 script: None,
                 path: Some("scripts/after.rhai".to_string()),
+                ..Default::default()
             })
         );
 
@@ -3535,12 +3696,13 @@ scenarios:
 
         let mut s_auth = minimal_http_spec();
         s_auth.auth = Some(AuthConfig {
-            refresh_interval: "5m".to_string(),
-            step: StepConfig {
+            refresh_interval: Some("5m".to_string()),
+            step: Some(StepConfig {
                 post: Some("/auth".to_string()),
                 hooks: Some(HooksConfig::default()),
                 ..Default::default()
-            },
+            }),
+            ..Default::default()
         });
         assert!(matches!(
             check_spec_features(&s_auth),
@@ -4120,6 +4282,8 @@ replay:
             scripting: true,
             llm: false,
             m5_spec: true,
+            wasm_hooks: false,
+            object_store: false,
         };
         assert!(matches!(
             check_spec_features_against(&s, slim),
@@ -4217,5 +4381,236 @@ replay:
             1,
             "{merged:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wasm_hook_config_tests {
+    use super::*;
+
+    const BASE: &str = "\
+version: \"1\"
+kind: \"http\"
+target: \"https://api.example.com\"
+phases:
+  - name: \"p\"
+    executor: \"constant-arrival-rate\"
+    rate: 1
+    duration: \"1s\"
+";
+
+    fn spec_with_hooks(hooks: &str) -> String {
+        format!("{BASE}{hooks}scenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/\"\n")
+    }
+
+    #[test]
+    fn wasm_hook_values_pass_schema_and_deserialize() {
+        for hooks in [
+            "hooks:\n  before_request:\n    wasm_path: \"hooks/sign.wasm\"\n",
+            "hooks:\n  after_response:\n    wasm_inline: \"AGFzbQEAAAA=\"\n",
+        ] {
+            let yaml = spec_with_hooks(hooks);
+            let doc = validate_str(&yaml).expect("wasm hook value must pass schema");
+            let spec: Spec = serde_json::from_value(doc.value).expect("deserialize");
+            let blocks = spec_hooks_blocks(&spec);
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks[0].1.has_wasm());
+            assert!(!blocks[0].1.needs_rhai());
+            assert!(spec_has_wasm_hooks(&spec));
+            let required = required_spec_features(&spec);
+            assert!(
+                required.iter().any(|(f, c, p)| *f == "wasm-hooks"
+                    && *c == "wasm_hooks"
+                    && p.starts_with("/hooks/")),
+                "{required:?}"
+            );
+            assert!(!required.iter().any(|(f, _, _)| *f == "scripting"));
+            let no_wasm = CompiledFeatures {
+                wasm_hooks: false,
+                ..CompiledFeatures::current()
+            };
+            assert!(matches!(
+                check_spec_features_against(&spec, no_wasm),
+                Err(ConfigError::UnsupportedFeature {
+                    feature: "wasm-hooks",
+                    ..
+                })
+            ));
+            let with_wasm = CompiledFeatures {
+                wasm_hooks: true,
+                ..CompiledFeatures::current()
+            };
+            assert!(with_wasm.supports("wasm-hooks"));
+        }
+    }
+
+    #[test]
+    fn hybrid_and_double_wasm_values_are_rejected() {
+        for hooks in [
+            "hooks:\n  before_request:\n    script: \"x\"\n    wasm_path: \"a.wasm\"\n",
+            "hooks:\n  before_request:\n    path: \"a.rhai\"\n    wasm_inline: \"AGFzbQEAAAA=\"\n",
+            "hooks:\n  before_request:\n    wasm_path: \"a.wasm\"\n    wasm_inline: \"AGFzbQEAAAA=\"\n",
+            "hooks:\n  before_request:\n    wasm_path: \"\"\n",
+        ] {
+            let yaml = spec_with_hooks(hooks);
+            assert!(
+                matches!(validate_str(&yaml), Err(ConfigError::SchemaValidation(_))),
+                "schema must reject {hooks}"
+            );
+        }
+        for value in [
+            serde_json::json!({"script": "x", "wasm_path": "a.wasm"}),
+            serde_json::json!({"path": "a.rhai", "wasm_inline": "AGFz"}),
+            serde_json::json!({"wasm_path": "a.wasm", "wasm_inline": "AGFz"}),
+            serde_json::json!({"wasm_inline": ""}),
+        ] {
+            assert!(
+                serde_json::from_value::<RhaiScriptSource>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+        let hybrid = RhaiScriptSource {
+            script: Some("x".into()),
+            wasm_path: Some("a.wasm".into()),
+            ..Default::default()
+        };
+        let hooks = HooksConfig {
+            before_request: Some(hybrid),
+            ..Default::default()
+        };
+        assert!(matches!(
+            lifecycle::validate_hooks(&hooks, "/hooks"),
+            Err(ConfigError::SemanticValidation { ref instance_path, ref message })
+                if instance_path == "/hooks/before_request" && message.contains("cannot mix")
+        ));
+    }
+
+    #[test]
+    fn mixed_rhai_and_wasm_blocks_require_both_features() {
+        let yaml = spec_with_hooks(
+            "hooks:\n  before_request: \"fn before_request(req) {}\"\n  after_response:\n    wasm_path: \"a.wasm\"\n",
+        );
+        let doc = validate_str(&yaml).expect("schema");
+        let spec: Spec = serde_json::from_value(doc.value).expect("deserialize");
+        let features: Vec<&str> = required_spec_features(&spec)
+            .into_iter()
+            .map(|(f, _, _)| f)
+            .collect();
+        assert!(features.contains(&"scripting"));
+        assert!(features.contains(&"wasm-hooks"));
+    }
+
+    #[test]
+    fn object_store_feature_parity_covers_specs_values_and_compiled_features() {
+        assert_eq!(
+            CompiledFeatures::current().object_store,
+            cfg!(feature = "object-store")
+        );
+        assert_eq!(
+            CompiledFeatures::current().supports("object-store"),
+            cfg!(feature = "object-store")
+        );
+        assert_eq!(
+            CompiledFeatures::current().supports("object_store"),
+            cfg!(feature = "object-store")
+        );
+        let no_obj = CompiledFeatures {
+            object_store: false,
+            ..CompiledFeatures::current()
+        };
+        assert_eq!(
+            no_obj.missing_from(&["object-store", "m5-spec"]),
+            vec!["object-store"]
+        );
+        let with_obj = CompiledFeatures {
+            object_store: true,
+            ..no_obj
+        };
+        assert!(
+            with_obj
+                .missing_from(&["object-store", "m5-spec"])
+                .is_empty()
+        );
+
+        let s3_yaml = format!(
+            "{BASE}feeders:\n  users:\n    path: \"s3://bucket/users.csv\"\n    mode: \"unique\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/{{{{users.id}}}}\"\n"
+        );
+        let s3_spec: Spec = serde_json::from_value(validate_str(&s3_yaml).unwrap().value).unwrap();
+        assert_eq!(
+            required_spec_features(&s3_spec),
+            vec![(
+                "object-store",
+                "object_store",
+                "/feeders/users/path".to_string()
+            )]
+        );
+        let err = check_spec_features_against(&s3_spec, no_obj).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("object-store") && msg.contains("object_store"),
+            "{msg}"
+        );
+        assert!(matches!(
+            err,
+            ConfigError::UnsupportedFeature {
+                feature: "object-store",
+                capability: "object_store",
+                ref path,
+            } if path == "/feeders/users/path"
+        ));
+        assert!(check_spec_features_against(&s3_spec, with_obj).is_ok());
+
+        // Remote https:// anonymous feeder also requires object-store.
+        let https_val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "https://api.example.com",
+            "feeders": { "u": { "path": "https://cdn.example.com/u.csv" } },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        let val_err = check_value_features_against(&https_val, no_obj).unwrap_err();
+        assert!(matches!(
+            val_err,
+            ConfigError::UnsupportedFeature {
+                feature: "object-store",
+                capability: "object_store",
+                ref path,
+            } if path == "/feeders/u/path"
+        ));
+        assert!(check_value_features_against(&https_val, with_obj).is_ok());
+
+        // Feeder with unresolved path + object_store block also requires object-store.
+        let unresolved_store_val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "https://api.example.com",
+            "feeders": {
+                "u": {
+                    "path": "${FEEDER_URI}",
+                    "object_store": { "region": "us-east-1" }
+                }
+            },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        let store_err = check_value_features_against(&unresolved_store_val, no_obj).unwrap_err();
+        assert!(matches!(
+            store_err,
+            ConfigError::UnsupportedFeature {
+                feature: "object-store",
+                capability: "object_store",
+                ref path,
+            } if path == "/feeders/u/object_store"
+        ));
+        assert!(check_value_features_against(&unresolved_store_val, with_obj).is_ok());
+
+        // Local file feeder does not require object-store.
+        let local_val = serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "https://api.example.com",
+            "feeders": { "u": { "path": "data/users.csv" } },
+            "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
+        });
+        assert!(check_value_features_against(&local_val, no_obj).is_ok());
     }
 }

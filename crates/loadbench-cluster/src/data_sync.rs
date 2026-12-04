@@ -6,7 +6,7 @@
 //! - `per_vu` `global_vu_offset` assignment across workers.
 //! - `unique` dynamic batch leasing with crashed-lease quarantine.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -44,6 +44,19 @@ pub const MAX_PROTO_INLINE_BYTES: usize = MAX_FEEDER_CHUNK_BYTES;
 
 /// Deterministic CLI exit code for pre-flight rejections (e.g. `> 50 MB` local feeder).
 pub const EXIT_CODE_PREFLIGHT_REJECTED: u8 = 3;
+
+/// Internal `SecretSet` key carrying the coordinator-streamed mTLS client certificate chain PEM (`H1`).
+pub const SECRET_KEY_MTLS_CLIENT_CERT_PEM: &str = "__loadbench_mtls_client_cert_pem";
+/// Internal `SecretSet` key carrying the coordinator-streamed mTLS client private key PEM (`H1`).
+pub const SECRET_KEY_MTLS_CLIENT_KEY_PEM: &str = "__loadbench_mtls_client_key_pem";
+/// Internal `SecretSet` key carrying static AWS SigV4 `access_key_id` (`H4`).
+pub const SECRET_KEY_AWS_ACCESS_KEY_ID: &str = "__loadbench_aws_access_key_id";
+/// Internal `SecretSet` key carrying static AWS SigV4 `secret_access_key` (`H4`).
+pub const SECRET_KEY_AWS_SECRET_ACCESS_KEY: &str = "__loadbench_aws_secret_access_key";
+/// Internal `SecretSet` key carrying static AWS SigV4 `session_token` (`H4`).
+pub const SECRET_KEY_AWS_SESSION_TOKEN: &str = "__loadbench_aws_session_token";
+/// Internal `SecretSet` key carrying preloaded AWS `web_identity_token_file` contents (`H4`).
+pub const SECRET_KEY_AWS_WEB_IDENTITY_TOKEN: &str = "__loadbench_aws_web_identity_token";
 
 /// Errors raised during cluster data synchronization, bundle streaming, or lifecycle orchestration.
 #[derive(Debug, Error)]
@@ -257,6 +270,80 @@ fn json_contains_secret(val: &serde_json::Value, secret: &str) -> bool {
     }
 }
 
+/// Collect worker-side `auth.aws_sigv4` static credentials and preloaded
+/// `web_identity_token_file` contents from the original unstripped [`AuthConfig`] on the
+/// coordinator, registering every secret with `redactor`.
+///
+/// Returns [`SecretEntry`] items (`is_secret: true`) ready to seed a [`SecretSet`] before
+/// `AuthConfig::worker_side` strips them from `worker_spec` (`H4`).
+pub fn collect_aws_sigv4_secret_entries(
+    auth: &AuthConfig,
+    secret_files: &loadbench_core::engine::secret_files::SecretFileSource,
+    redactor: &Redactor,
+) -> Result<Vec<SecretEntry>, DataSyncError> {
+    let mut entries = Vec::new();
+    let Some(aws) = &auth.aws_sigv4 else {
+        return Ok(entries);
+    };
+    if let Some(k) = aws.access_key_id.as_deref()
+        && !k.is_empty()
+    {
+        redactor.add_global_secret(k);
+        entries.push(SecretEntry {
+            name: SECRET_KEY_AWS_ACCESS_KEY_ID.to_string(),
+            value: k.to_string(),
+            is_secret: true,
+        });
+    }
+    if let Some(s) = aws.secret_access_key.as_deref()
+        && !s.is_empty()
+    {
+        redactor.add_global_secret(s);
+        entries.push(SecretEntry {
+            name: SECRET_KEY_AWS_SECRET_ACCESS_KEY.to_string(),
+            value: s.to_string(),
+            is_secret: true,
+        });
+    }
+    if let Some(t) = aws.session_token.as_deref()
+        && !t.is_empty()
+    {
+        redactor.add_global_secret(t);
+        entries.push(SecretEntry {
+            name: SECRET_KEY_AWS_SESSION_TOKEN.to_string(),
+            value: t.to_string(),
+            is_secret: true,
+        });
+    }
+    if let Some(path) = aws.web_identity_token_file.as_deref()
+        && path != loadbench_core::config::WORKER_PRELOADED_WEB_IDENTITY_TOKEN_PATH
+    {
+        let bytes = secret_files.read(path).map_err(|e| {
+            DataSyncError::InvalidConfig(format!(
+                "auth.aws_sigv4.web_identity_token_file '{path}' could not be read by coordinator: {e}"
+            ))
+        })?;
+        let token = std::str::from_utf8(&bytes).map_err(|_| {
+            DataSyncError::InvalidConfig(format!(
+                "auth.aws_sigv4.web_identity_token_file '{path}' is not valid UTF-8"
+            ))
+        })?;
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            redactor.add_global_secret(token);
+            if trimmed != token {
+                redactor.add_global_secret(trimmed);
+            }
+        }
+        entries.push(SecretEntry {
+            name: SECRET_KEY_AWS_WEB_IDENTITY_TOKEN.to_string(),
+            value: token.to_string(),
+            is_secret: true,
+        });
+    }
+    Ok(entries)
+}
+
 /// Filter coordinator-resolved `${ENV_VAR}` secrets strictly to those (`>= MIN_TAINT_LEN`)
 /// whose values appear inside the sanitized `worker_spec`, keeping coordinator-only
 /// `telemetry`, `setup`, `teardown`, and `auth` credentials off workers.
@@ -372,18 +459,22 @@ impl WorkerSecretStore {
     }
 }
 
-/// Handle to the coordinator's background `auth.refresh_interval` propagation task.
+/// Handle to the coordinator's background `auth.refresh_interval` and mTLS rotation propagation tasks.
 pub struct CoordinatorAuthHandle {
     refresher: AuthRefresher,
     stop_tx: watch::Sender<bool>,
     watcher_handle: JoinHandle<()>,
+    cert_watcher_handle: Option<JoinHandle<()>>,
 }
 
 impl CoordinatorAuthHandle {
-    /// Stop both the underlying `auth.refresh_interval` refresher and the propagation watcher.
+    /// Stop the underlying `auth.refresh_interval` refresher, cert watcher, and propagation task.
     pub async fn stop(self) {
         let _ = self.stop_tx.send(true);
         let _ = self.watcher_handle.await;
+        if let Some(h) = self.cert_watcher_handle {
+            let _ = h.await;
+        }
         self.refresher.stop().await;
     }
 }
@@ -399,6 +490,7 @@ pub struct CoordinatorLifecycleOrchestrator {
     shared_vars: SharedVars,
     redactor: Redactor,
     secret_keys: Arc<Mutex<BTreeSet<String>>>,
+    internal_secrets: Arc<Mutex<BTreeMap<String, String>>>,
     version: Arc<AtomicU64>,
 }
 
@@ -418,6 +510,7 @@ impl CoordinatorLifecycleOrchestrator {
             shared_vars: new_shared_vars(Default::default()),
             redactor,
             secret_keys: Arc::new(Mutex::new(BTreeSet::new())),
+            internal_secrets: Arc::new(Mutex::new(BTreeMap::new())),
             version: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -439,8 +532,9 @@ impl CoordinatorLifecycleOrchestrator {
         Ok(self.build_next_secret_set().await)
     }
 
-    /// Start coordinator-side `auth.refresh_interval` execution and invoke `on_update`
-    /// immediately after the initial auth step and whenever `SharedVars` refreshes.
+    /// Start coordinator-side `auth.refresh_interval` / `mtls_client_rotation` / `aws_sigv4`
+    /// secret preparation and invoke `on_update` immediately after the initial auth step and
+    /// whenever `SharedVars` or mTLS client certificates refresh.
     pub async fn start_auth_refresh<F>(
         &self,
         auth: &AuthConfig,
@@ -449,8 +543,78 @@ impl CoordinatorLifecycleOrchestrator {
     where
         F: Fn(SecretSet) + Send + Sync + 'static,
     {
-        self.record_secret_keys_from_steps(std::slice::from_ref(&auth.step))
-            .await;
+        if let Some(step) = &auth.step {
+            self.record_secret_keys_from_steps(std::slice::from_ref(step))
+                .await;
+        }
+        // OAuth2 / JWT access tokens are always secrets and stream to workers via SecretSet.
+        {
+            let mut keys = self.secret_keys.lock().await;
+            if let Some(o) = &auth.oauth2_client_credentials {
+                keys.insert(o.token_var().to_string());
+            }
+            if let Some(j) = &auth.jwt_assertion {
+                keys.insert(j.token_var().to_string());
+            }
+        }
+
+        let fs_sources = loadbench_core::engine::secret_files::SecretFileSource::filesystem();
+
+        // H4: preload aws_sigv4 static credentials and web_identity_token_file bytes on the
+        // coordinator so workers receive them via SecretSet instead of spec_yaml or host files.
+        let aws_entries = collect_aws_sigv4_secret_entries(auth, &fs_sources, &self.redactor)?;
+        if !aws_entries.is_empty() {
+            let mut internal = self.internal_secrets.lock().await;
+            for entry in aws_entries {
+                internal.insert(entry.name, entry.value);
+            }
+        }
+
+        // H1: preload and watch mtls_client_rotation PEMs on the coordinator so workers never
+        // touch coordinator certificate paths and receive live updates via SecretSetUpdate.
+        let cert_reloader_and_interval = if let Some(mtls_cfg) = &auth.mtls_client_rotation {
+            let mtls_interval = mtls_cfg.refresh_interval_duration()?;
+            let reloader = Arc::new(
+                loadbench_core::transport::RotatingClientCert::from_files(
+                    &mtls_cfg.client_cert,
+                    &mtls_cfg.client_key,
+                    fs_sources.clone(),
+                )
+                .map_err(|e| {
+                    DataSyncError::InvalidConfig(self.redactor.scrub_str(&e.to_string()))
+                })?,
+            );
+            let (cert_pem, key_pem) = reloader.current_pem().ok_or_else(|| {
+                DataSyncError::InvalidConfig(
+                    "mtls_client_rotation did not retain initial PEM bytes".to_string(),
+                )
+            })?;
+            let cert_str = std::str::from_utf8(&cert_pem).map_err(|_| {
+                DataSyncError::InvalidConfig(
+                    "auth.mtls_client_rotation.client_cert is not valid UTF-8 PEM".to_string(),
+                )
+            })?;
+            let key_str = std::str::from_utf8(&key_pem).map_err(|_| {
+                DataSyncError::InvalidConfig(
+                    "auth.mtls_client_rotation.client_key is not valid UTF-8 PEM".to_string(),
+                )
+            })?;
+            self.redactor.add_global_secret(key_str);
+            {
+                let mut internal = self.internal_secrets.lock().await;
+                internal.insert(
+                    SECRET_KEY_MTLS_CLIENT_CERT_PEM.to_string(),
+                    cert_str.to_string(),
+                );
+                internal.insert(
+                    SECRET_KEY_MTLS_CLIENT_KEY_PEM.to_string(),
+                    key_str.to_string(),
+                );
+            }
+            Some((reloader, mtls_interval))
+        } else {
+            None
+        };
 
         let refresher = start_auth_refresh(
             auth,
@@ -459,6 +623,7 @@ impl CoordinatorLifecycleOrchestrator {
             self.ssrf_policy.clone(),
             Arc::clone(&self.shared_vars),
             self.redactor.clone(),
+            &fs_sources,
         )
         .await?;
 
@@ -466,14 +631,30 @@ impl CoordinatorLifecycleOrchestrator {
         let on_update = Arc::new(on_update);
         on_update(initial.clone());
 
-        let interval = auth.refresh_interval_duration()?;
+        let mut interval = auth
+            .refresh_interval_duration()?
+            .unwrap_or(Duration::from_secs(1));
+        if let Some((_, mtls_interval)) = &cert_reloader_and_interval {
+            interval = interval.min(*mtls_interval);
+        }
         let poll_interval = (interval / 4)
             .max(Duration::from_millis(10))
             .min(Duration::from_millis(250));
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let cert_watcher_handle =
+            cert_reloader_and_interval
+                .as_ref()
+                .and_then(|(reloader, mtls_interval)| {
+                    reloader.spawn_watcher(*mtls_interval, stop_rx.clone())
+                });
+        let cert_reloader = cert_reloader_and_interval.map(|(r, _)| r);
+        let mut last_cert_gen = cert_reloader.as_ref().map_or(0, |r| r.generation());
+
         let shared_vars = Arc::clone(&self.shared_vars);
         let secret_keys = Arc::clone(&self.secret_keys);
+        let internal_secrets = Arc::clone(&self.internal_secrets);
+        let redactor = self.redactor.clone();
         let version = Arc::clone(&self.version);
         let mut last_ctx = (*shared_vars.load_full()).clone();
 
@@ -490,11 +671,43 @@ impl CoordinatorLifecycleOrchestrator {
                     }
                     _ = ticker.tick() => {
                         let current_ctx = (*shared_vars.load_full()).clone();
-                        if current_ctx != last_ctx {
-                            last_ctx = current_ctx.clone();
+                        let ctx_changed = current_ctx != last_ctx;
+                        let cert_changed = cert_reloader.as_ref().and_then(|r| {
+                            let cur_gen = r.generation();
+                            (cur_gen != last_cert_gen).then(|| (cur_gen, r.current_pem()))
+                        });
+                        if ctx_changed || cert_changed.is_some() {
+                            if ctx_changed {
+                                last_ctx = current_ctx.clone();
+                            }
+                            if let Some((next_gen, Some((cert_pem, key_pem)))) = cert_changed {
+                                last_cert_gen = next_gen;
+                                if let (Ok(cert_str), Ok(key_str)) =
+                                    (std::str::from_utf8(&cert_pem), std::str::from_utf8(&key_pem))
+                                {
+                                    redactor.add_global_secret(key_str);
+                                    let mut internal = internal_secrets.lock().await;
+                                    internal.insert(
+                                        SECRET_KEY_MTLS_CLIENT_CERT_PEM.to_string(),
+                                        cert_str.to_string(),
+                                    );
+                                    internal.insert(
+                                        SECRET_KEY_MTLS_CLIENT_KEY_PEM.to_string(),
+                                        key_str.to_string(),
+                                    );
+                                }
+                            } else if let Some((next_gen, None)) = cert_changed {
+                                last_cert_gen = next_gen;
+                            }
                             let keys = secret_keys.lock().await;
+                            let internal = internal_secrets.lock().await;
                             let next_ver = version.fetch_add(1, Ordering::SeqCst) + 1;
-                            let set = SecretSet::from_template_context(next_ver, &current_ctx, &keys);
+                            let set = Self::build_secret_set_from_parts(
+                                next_ver,
+                                &current_ctx,
+                                &keys,
+                                &internal,
+                            );
                             on_update(set);
                         }
                     }
@@ -506,6 +719,7 @@ impl CoordinatorLifecycleOrchestrator {
             refresher,
             stop_tx,
             watcher_handle,
+            cert_watcher_handle,
         })
     }
 
@@ -532,8 +746,14 @@ impl CoordinatorLifecycleOrchestrator {
     /// Snapshot the current [`SecretSet`] without incrementing the version.
     pub async fn current_secret_set(&self) -> SecretSet {
         let keys = self.secret_keys.lock().await;
+        let internal = self.internal_secrets.lock().await;
         let ctx = self.shared_vars.load_full();
-        SecretSet::from_template_context(self.version.load(Ordering::SeqCst), &ctx, &keys)
+        Self::build_secret_set_from_parts(
+            self.version.load(Ordering::SeqCst),
+            &ctx,
+            &keys,
+            &internal,
+        )
     }
 
     async fn record_secret_keys_from_steps(&self, steps: &[StepConfig]) {
@@ -549,9 +769,27 @@ impl CoordinatorLifecycleOrchestrator {
 
     async fn build_next_secret_set(&self) -> SecretSet {
         let keys = self.secret_keys.lock().await;
+        let internal = self.internal_secrets.lock().await;
         let ctx = self.shared_vars.load_full();
         let next_ver = self.version.fetch_add(1, Ordering::SeqCst) + 1;
-        SecretSet::from_template_context(next_ver, &ctx, &keys)
+        Self::build_secret_set_from_parts(next_ver, &ctx, &keys, &internal)
+    }
+
+    fn build_secret_set_from_parts(
+        version: u64,
+        ctx: &TemplateContext,
+        keys: &BTreeSet<String>,
+        internal: &BTreeMap<String, String>,
+    ) -> SecretSet {
+        let mut set = SecretSet::from_template_context(version, ctx, keys);
+        for (name, value) in internal {
+            set.entries.push(SecretEntry {
+                name: name.clone(),
+                value: value.clone(),
+                is_secret: true,
+            });
+        }
+        set
     }
 }
 
@@ -1122,15 +1360,18 @@ fn inline_hooks_config(hooks: &mut HooksConfig) -> Result<(), DataSyncError> {
 }
 
 /// Sanitize and prepare a validated [`Spec`] for distribution to cluster workers:
-/// - Strips coordinator-only `setup`, `teardown`, `auth`, and `telemetry` (so collector
-///   credentials are never transmitted and workers never bind `/metrics` or push directly).
+/// - Strips coordinator-only `setup`, `teardown`, `telemetry`, and the coordinator-only `auth`
+///   token strategies (`step`, `oauth2_client_credentials`, `jwt_assertion`) so collector and IdP
+///   credentials are never transmitted and workers never bind `/metrics` or push directly.
+///   Worker-side `auth.aws_sigv4` (per-request signing) and `auth.mtls_client_rotation` survive
+///   (M9 / ADR-0015); see [`AuthConfig::worker_side`].
 /// - Inlines any `hooks.*.path` Rhai script files into `RhaiScriptSource { script: Some(..), path: None }`
 ///   so remote workers do not require shared filesystem access to `.rhai` files.
 pub fn prepare_worker_spec(spec: &Spec) -> Result<Spec, DataSyncError> {
     let mut worker_spec = spec.clone();
     worker_spec.setup.clear();
     worker_spec.teardown.clear();
-    worker_spec.auth = None;
+    worker_spec.auth = spec.auth.as_ref().and_then(AuthConfig::worker_side);
     worker_spec.telemetry = None;
 
     if let Some(hooks) = &mut worker_spec.hooks {
@@ -1547,6 +1788,239 @@ impl UniqueBatchLeaser {
             && self.re_leasable.is_empty()
             && self.active_leases.is_empty()
     }
+}
+
+/// Maximum size of one WASM hook module distributed through `StreamWasmBundle` (4 MiB).
+pub const MAX_WASM_BUNDLE_MODULE_BYTES: usize = 4 * 1024 * 1024;
+/// Chunk size used when streaming WASM modules to workers.
+pub const WASM_BUNDLE_CHUNK_BYTES: usize = 256 * 1024;
+/// Prefix of a content-addressed worker-spec `wasm_path` (`sha256:<64 lowercase hex>`).
+pub const WASM_CONTENT_REF_PREFIX: &str = "sha256:";
+
+/// Content-addressed WASM hook modules for a run (`sha256 hex -> bytes`).
+///
+/// Built on the coordinator by [`prepare_worker_spec_with_wasm`], served to workers by
+/// `StreamWasmBundle`, and held per run on workers (cleared by `WorkerRuntimeState::reset`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WasmBundle {
+    modules: std::collections::BTreeMap<String, Arc<[u8]>>,
+}
+
+impl fmt::Debug for WasmBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print module bytes.
+        f.debug_struct("WasmBundle")
+            .field("modules", &self.modules.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl WasmBundle {
+    /// Insert `bytes` after enforcing [`MAX_WASM_BUNDLE_MODULE_BYTES`]; returns the sha256 hex.
+    ///
+    /// # Errors
+    /// [`DataSyncError::InvalidConfig`] when the module exceeds the cap.
+    pub fn insert(&mut self, bytes: &[u8]) -> Result<String, DataSyncError> {
+        if bytes.len() > MAX_WASM_BUNDLE_MODULE_BYTES {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "wasm hook module is {} bytes, exceeding the {MAX_WASM_BUNDLE_MODULE_BYTES} byte cluster bundle limit",
+                bytes.len()
+            )));
+        }
+        let hash = wasm_sha256_hex(bytes);
+        self.modules
+            .entry(hash.clone())
+            .or_insert_with(|| Arc::from(bytes));
+        Ok(hash)
+    }
+
+    /// Insert bytes that must hash to `expected` (worker side).
+    ///
+    /// # Errors
+    /// [`DataSyncError::InvalidConfig`] on size-cap violation or hash mismatch.
+    pub fn insert_verified(&mut self, expected: &str, bytes: &[u8]) -> Result<(), DataSyncError> {
+        if bytes.len() > MAX_WASM_BUNDLE_MODULE_BYTES {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "wasm bundle module is {} bytes, exceeding the {MAX_WASM_BUNDLE_MODULE_BYTES} byte limit",
+                bytes.len()
+            )));
+        }
+        let actual = wasm_sha256_hex(bytes);
+        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "wasm bundle module hash mismatch (expected sha256 {expected})"
+            )));
+        }
+        self.modules.insert(actual, Arc::from(bytes));
+        Ok(())
+    }
+
+    /// Module bytes by sha256 hex.
+    #[must_use]
+    pub fn get(&self, sha256: &str) -> Option<Arc<[u8]>> {
+        self.modules.get(sha256).cloned()
+    }
+
+    /// Number of modules.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// `true` when no modules are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// Remove every module, returning how many were held.
+    pub fn clear(&mut self) -> usize {
+        let n = self.modules.len();
+        self.modules.clear();
+        n
+    }
+
+    /// Runner pre-load map keyed by the worker-spec `wasm_path` (`sha256:<hex>`).
+    #[must_use]
+    pub fn to_preloaded_modules(&self) -> std::collections::BTreeMap<String, Arc<[u8]>> {
+        self.modules
+            .iter()
+            .map(|(h, b)| (format!("{WASM_CONTENT_REF_PREFIX}{h}"), Arc::clone(b)))
+            .collect()
+    }
+
+    /// Split one module into `StreamWasmBundle` chunks.
+    #[must_use]
+    pub fn to_chunks(&self, run_id: &str, sha256: &str) -> Option<Vec<pb::WasmBundleChunk>> {
+        let bytes = self.modules.get(sha256)?;
+        let total_bytes = bytes.len() as u64;
+        let parts: Vec<&[u8]> = if bytes.is_empty() {
+            vec![&[][..]]
+        } else {
+            bytes.chunks(WASM_BUNDLE_CHUNK_BYTES).collect()
+        };
+        let total_chunks = parts.len() as u64;
+        Some(
+            parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| pb::WasmBundleChunk {
+                    run_id: run_id.to_string(),
+                    sha256: sha256.to_string(),
+                    chunk_index: i as u64,
+                    total_chunks,
+                    total_bytes,
+                    data: data.to_vec(),
+                    is_last: i as u64 + 1 == total_chunks,
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+#[must_use]
+pub fn wasm_sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&SHA256, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Parse a worker-spec `wasm_path` of the form `sha256:<64 lowercase hex>`.
+#[must_use]
+pub fn parse_wasm_content_ref(path: &str) -> Option<&str> {
+    let hex = path.strip_prefix(WASM_CONTENT_REF_PREFIX)?;
+    (hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(hex)
+}
+
+fn content_address_wasm_source(
+    src: &mut RhaiScriptSource,
+    bundle: &mut WasmBundle,
+) -> Result<(), DataSyncError> {
+    let Some(path) = src.wasm_path.clone() else {
+        return Ok(());
+    };
+    if path.trim().is_empty() {
+        return Err(DataSyncError::InvalidConfig(
+            "wasm hook path must not be empty".to_string(),
+        ));
+    }
+    let meta = std::fs::metadata(&path)?;
+    if meta.len() > MAX_WASM_BUNDLE_MODULE_BYTES as u64 {
+        return Err(DataSyncError::InvalidConfig(format!(
+            "wasm hook module '{path}' exceeds the {MAX_WASM_BUNDLE_MODULE_BYTES} byte cluster bundle limit"
+        )));
+    }
+    let bytes = std::fs::read(&path)?;
+    let hash = bundle.insert(&bytes)?;
+    src.wasm_path = Some(format!("{WASM_CONTENT_REF_PREFIX}{hash}"));
+    Ok(())
+}
+
+fn content_address_hooks(
+    hooks: &mut HooksConfig,
+    bundle: &mut WasmBundle,
+) -> Result<(), DataSyncError> {
+    for src in [&mut hooks.before_request, &mut hooks.after_response]
+        .into_iter()
+        .flatten()
+    {
+        content_address_wasm_source(src, bundle)?;
+    }
+    Ok(())
+}
+
+/// [`prepare_worker_spec`] plus WASM distribution (M9 #155): every `hooks.*.wasm_path` is read
+/// on the coordinator (<= [`MAX_WASM_BUNDLE_MODULE_BYTES`]), stored in the returned
+/// [`WasmBundle`], and rewritten to `sha256:<hex>` so workers fetch module bytes by content
+/// hash through `StreamWasmBundle` instead of opening paths. Register the bundle with
+/// `CoordinatorState::register_wasm_bundle` before broadcasting the run.
+///
+/// # Errors
+/// [`DataSyncError`] for unreadable / oversized modules or Rhai inlining failures.
+pub fn prepare_worker_spec_with_wasm(spec: &Spec) -> Result<(Spec, WasmBundle), DataSyncError> {
+    let mut worker_spec = prepare_worker_spec(spec)?;
+    let mut bundle = WasmBundle::default();
+    if let Some(hooks) = &mut worker_spec.hooks {
+        content_address_hooks(hooks, &mut bundle)?;
+    }
+    for scenario in &mut worker_spec.scenarios {
+        for step in &mut scenario.steps {
+            if let Some(hooks) = &mut step.hooks {
+                content_address_hooks(hooks, &mut bundle)?;
+            }
+        }
+    }
+    Ok((worker_spec, bundle))
+}
+
+/// Every content-addressed (`sha256:<hex>`) WASM hook hash referenced by a worker spec.
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] when a worker spec still carries a plain `wasm_path`
+/// (workers never read module paths).
+pub fn worker_spec_wasm_hashes(spec: &Spec) -> Result<BTreeSet<String>, DataSyncError> {
+    let mut out = BTreeSet::new();
+    for (path, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+        for (field, src) in hooks.sources() {
+            if let Some(wasm_path) = &src.wasm_path {
+                let Some(hash) = parse_wasm_content_ref(wasm_path) else {
+                    return Err(DataSyncError::InvalidConfig(format!(
+                        "{path}/{field}/wasm_path must be a content-addressed 'sha256:<hex>' reference on workers"
+                    )));
+                };
+                out.insert(hash.to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

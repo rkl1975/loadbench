@@ -1,6 +1,8 @@
 //! Safety policy, canonical SSRF filtering, redirect IP pinning, and secret-value taint redaction.
 
 pub mod cost;
+pub mod jwt;
+pub mod oidc;
 pub mod policy;
 pub mod preflight;
 pub mod ssrf;
@@ -12,10 +14,21 @@ pub use cost::{
     llm_dial_targets, merge_pricing_floors, nano_to_usd, parse_max_cost_usd, plan_llm_costs,
     usd_to_nano,
 };
+pub use jwt::{
+    GCP_DEFAULT_TOKEN_URI, GcpServiceAccountKey, JWT_BEARER_GRANT_TYPE, Jwk, JwkSet, JwsHeader,
+    JwtAlg, JwtError, JwtSigningKey, MAX_JWT_BYTES, OAuthToken, build_assertion_claims,
+    client_credentials_form, decode_unverified_header, jwt_bearer_form, parse_token_response,
+    sign_jwt, verify_jws,
+};
+pub use oidc::{
+    DEFAULT_ROLE_CLAIM, JwksCache, MAX_JWKS_BYTES, MAX_OIDC_LEEWAY, MIN_JWKS_REFRESH_COOLDOWN,
+    OidcConfig, OidcError, Role, VerifiedIdentity, extract_role, validate_claims,
+};
 pub use policy::{
-    CidrPermissions, EffectivePolicy, MaxRpsLimiter, OperatorCliOverrides, OperatorPolicy,
-    PolicyThrottled, SafetyPolicyError, evaluate_policy_throttled_threshold,
-    ssrf_policy_for_telemetry, ssrf_policy_from_effective,
+    CidrPermissions, EffectivePolicy, IDP_DENY_ALL_SENTINEL_HOST, MaxRpsLimiter,
+    OperatorCliOverrides, OperatorPolicy, PolicyThrottled, SafetyPolicyError,
+    evaluate_policy_throttled_threshold, ssrf_policy_for_idp, ssrf_policy_for_telemetry,
+    ssrf_policy_from_effective,
 };
 pub use preflight::{
     DEFAULT_EPHEMERAL_PORT_SPAN, NOFILE_HEADROOM, PreflightConfig, PreflightError, PreflightReport,

@@ -18,29 +18,35 @@ use rand::Rng;
 use tokio::sync::{Mutex, mpsc};
 use url::Url;
 
+use super::ObjectStoreAuthOptions;
+use super::object_store_auth::{StoreAuth, build_store_auth, resolve_object_store_uri, store_dns};
+use super::shard::{FeederShard, ShardPick, ShardRuntime};
 use super::{
     Feeder, FeederBackend, FeederError, FeederFormat, FeederOptions, FeederOutcome, FeederRow,
     MAX_EXACT_ZIPF_CDF, STREAM_OPEN, StreamFeeder, build_feeder_row, build_zipf_cdf,
     exhausted_outcome, parse_csv_row_bytes, parse_jsonl_line_bytes, sample_zipf,
 };
+use crate::config::types::{FeederObjectStoreConfig, ObjectStoreScheme};
 use crate::config::{FeederConfig, FeederMode, OnExhausted};
-use crate::safety::SsrfPolicy;
+use crate::safety::{Redactor, SsrfPolicy};
 use crate::transport::{
-    DnsMode, DnsResolver, PoolMode, RequestBody, ShutdownController, TransportConfig,
-    TransportPool, TransportRequest, TransportResponse,
+    PoolMode, RedirectHop, RequestBody, ShutdownController, TransportConfig, TransportError,
+    TransportPool, TransportRequest, TransportResponse, prepare_redirect_hop,
 };
 
 const SIDE_CAR_MAGIC: &[u8; 8] = b"LBIDX01\0";
 const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_CACHE_CAPACITY: usize = 4096;
 
-/// Remote URI schemes supported by the `object-store` feeder.
-const REMOTE_SCHEMES: &[&str] = &["http://", "https://", "s3://", "gs://", "az://"];
+pub use super::is_remote_uri;
 
-/// Returns `true` if `raw` looks like a supported remote object-store URI.
-pub fn is_remote_uri(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    REMOTE_SCHEMES.iter().any(|s| lower.starts_with(s))
+/// Build the default `<uri>.idx` sidecar URI by inserting `.idx` before any `?query` or `#fragment`.
+#[must_use]
+pub fn default_remote_sidecar_uri(uri: &str) -> String {
+    let trimmed = uri.trim();
+    let split_at = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let (base, suffix) = trimmed.split_at(split_at);
+    format!("{base}.idx{suffix}")
 }
 
 /// Validate that a remote object URI is not compressed (`.gz`/`.zst`) and has a
@@ -128,39 +134,136 @@ pub fn resolve_object_uri(raw: &str) -> Result<Uri, FeederError> {
 }
 
 /// Pure-Rust HTTP Range client backed by `loadbench-core`'s SSRF-pinned [`TransportPool`].
+///
+/// With an `object_store` block, requests are authenticated (S3 SigV4, GCS bearer token,
+/// Azure Shared Key / SAS); see [`super::object_store_auth`].
 #[derive(Clone)]
 pub struct HttpRangeStore {
     raw_uri: String,
     uri: Uri,
     pool: Arc<TransportPool>,
     ssrf_policy: SsrfPolicy,
+    auth: StoreAuth,
+    object_store: Option<Arc<FeederObjectStoreConfig>>,
+    redactor: Redactor,
+}
+
+impl std::fmt::Debug for HttpRangeStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRangeStore")
+            .field("raw_uri", &self.raw_uri)
+            .field("uri", &self.redactor.scrub_url(&self.uri.to_string()))
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpRangeStore {
-    /// Construct a new [`HttpRangeStore`] for `raw_uri` enforcing `ssrf_policy`.
+    /// Construct a new anonymous [`HttpRangeStore`] for `raw_uri` enforcing `ssrf_policy`.
     pub fn new(raw_uri: impl Into<String>, ssrf_policy: SsrfPolicy) -> Result<Self, FeederError> {
+        Self::with_object_store(
+            raw_uri,
+            ssrf_policy,
+            None,
+            &ObjectStoreAuthOptions::default(),
+        )
+    }
+
+    /// Construct a store for `raw_uri`, authenticated per `object_store` when present
+    /// (`None` = anonymous, pre-M9 behaviour).
+    ///
+    /// Static credentials are resolved immediately; network credentials (IMDS, STS, GCP
+    /// token endpoint) are fetched lazily on the first request.
+    ///
+    /// # Errors
+    /// [`FeederError::InvalidConfig`] for invalid URIs / `object_store` blocks,
+    /// [`FeederError::Ssrf`] when the (endpoint) URL is blocked by `ssrf_policy`, or
+    /// [`FeederError::ObjectStore`] when credentials cannot be loaded.
+    pub fn with_object_store(
+        raw_uri: impl Into<String>,
+        ssrf_policy: SsrfPolicy,
+        object_store: Option<&FeederObjectStoreConfig>,
+        options: &ObjectStoreAuthOptions,
+    ) -> Result<Self, FeederError> {
         let raw_uri = raw_uri.into();
-        let uri = resolve_object_uri(&raw_uri)?;
-        let dns = Arc::new(
-            DnsResolver::new(DnsMode::Cache)
-                .map_err(|e| FeederError::InvalidConfig(format!("DNS init failed: {e}")))?,
-        );
-        let config = TransportConfig {
+        let redactor = options.redactor.clone().unwrap_or_default();
+        let dns = store_dns(options)?;
+        let mut config = TransportConfig {
             pool_mode: PoolMode::Pooled {
                 h2_connections_per_host: 4,
             },
             ..TransportConfig::default()
         };
-        let shutdown = ShutdownController::new();
-        let pool = Arc::new(
-            TransportPool::new(config, dns, shutdown)?.with_ssrf_policy(ssrf_policy.clone()),
-        );
+        config.tls.custom_ca_pem = options.custom_ca_pem.clone();
+        let mut pool = TransportPool::new(config, Arc::clone(&dns), ShutdownController::new())?
+            .with_ssrf_policy(ssrf_policy.clone());
+
+        let (uri, auth) = match object_store {
+            None => (resolve_object_uri(&raw_uri)?, StoreAuth::Anonymous),
+            Some(cfg) => {
+                cfg.validate_for_path(&raw_uri, false)
+                    .map_err(|(field, msg)| {
+                        FeederError::InvalidConfig(format!("object_store{field}: {msg}"))
+                    })?;
+                let scheme = ObjectStoreScheme::from_path(&raw_uri).ok_or_else(|| {
+                    FeederError::InvalidConfig(
+                        "object_store is only valid for s3://, gs:// and az:// feeder paths"
+                            .to_string(),
+                    )
+                })?;
+                let uri = resolve_object_store_uri(&raw_uri, cfg)?;
+                let url = Url::parse(&uri.to_string()).map_err(|e| {
+                    FeederError::InvalidConfig(format!("invalid object-store URL: {e}"))
+                })?;
+                ssrf_policy.validate_url_pre_dns(&url)?;
+                let auth = build_store_auth(
+                    scheme,
+                    cfg,
+                    &raw_uri,
+                    &ssrf_policy,
+                    options,
+                    &redactor,
+                    &dns,
+                )?;
+                if let StoreAuth::SigV4(signer) = &auth {
+                    pool.set_request_signer(Arc::clone(signer));
+                }
+                (uri, auth)
+            }
+        };
 
         Ok(Self {
             raw_uri,
             uri,
-            pool,
+            pool: Arc::new(pool),
             ssrf_policy,
+            auth,
+            object_store: object_store.map(|c| Arc::new(c.clone())),
+            redactor,
+        })
+    }
+
+    /// A store for a sibling object (e.g. the `<path>.idx` sidecar) that shares this store's
+    /// pool and credentials when it uses the same scheme (and, for `az://`, the same account);
+    /// otherwise an anonymous store with the same SSRF policy.
+    ///
+    /// # Errors
+    /// Same as [`Self::with_object_store`].
+    pub fn sibling(&self, raw_uri: &str) -> Result<Self, FeederError> {
+        let Some(cfg) = self.object_store.as_deref() else {
+            return Self::new(raw_uri, self.ssrf_policy.clone());
+        };
+        if !same_credential_scope(&self.raw_uri, raw_uri) {
+            return Self::new(raw_uri, self.ssrf_policy.clone());
+        }
+        let uri = resolve_object_store_uri(raw_uri, cfg)?;
+        let url = Url::parse(&uri.to_string())
+            .map_err(|e| FeederError::InvalidConfig(format!("invalid object-store URL: {e}")))?;
+        self.ssrf_policy.validate_url_pre_dns(&url)?;
+        Ok(Self {
+            raw_uri: raw_uri.to_string(),
+            uri,
+            ..self.clone()
         })
     }
 
@@ -169,22 +272,73 @@ impl HttpRangeStore {
         &self.uri
     }
 
+    /// `true` when requests carry credentials (an `object_store` block resolved to SigV4,
+    /// a bearer token, Shared Key or SAS).
+    #[must_use]
+    pub fn is_authenticated(&self) -> bool {
+        self.auth.is_authenticated()
+    }
+
+    fn transport_err(&self, err: TransportError) -> FeederError {
+        if self.auth.is_authenticated() {
+            FeederError::ObjectStore(self.redactor.scrub_str(&err.to_string()))
+        } else {
+            FeederError::Transport(err)
+        }
+    }
+
+    fn ssrf_err(&self, err: crate::safety::SsrfError) -> FeederError {
+        if self.auth.is_authenticated() {
+            FeederError::ObjectStore(format!(
+                "SSRF policy blocked remote feeder: {}",
+                self.redactor.scrub_str(&err.to_string())
+            ))
+        } else {
+            FeederError::Ssrf(err)
+        }
+    }
+
+    /// Execute `method` against the store URI, following 3xx redirects.
+    ///
+    /// Every hop is SSRF-validated. Credentials are (re-)applied per hop against the hop's
+    /// URI while the chain stays on the original origin (SigV4 re-signed by the pool,
+    /// Bearer / Shared Key / SAS by [`StoreAuth::authorize`]). On a cross-origin hop,
+    /// [`prepare_redirect_hop`] strips every sensitive header and no later hop is signed;
+    /// authenticated stores additionally fail closed unless `allow_hosts` is non-empty
+    /// (and therefore explicitly permitted the target host).
     async fn execute_following_redirects(
         &self,
         method: Method,
         headers: HeaderMap,
     ) -> Result<TransportResponse, FeederError> {
         let mut current_uri = self.uri.clone();
+        let mut current_url = Url::parse(&current_uri.to_string()).map_err(|e| {
+            FeederError::InvalidConfig(format!("invalid URL '{}': {e}", self.raw_uri))
+        })?;
+        let mut base_headers = headers;
         let mut hops = 0usize;
+        let mut sign = true;
 
         loop {
+            let mut hop_headers = base_headers.clone();
+            let target = if sign {
+                self.auth
+                    .authorize(&method, &current_uri, &mut hop_headers, &self.redactor)
+                    .await?
+            } else {
+                current_uri.clone()
+            };
             let req = TransportRequest {
                 method: method.clone(),
-                uri: current_uri.clone(),
-                headers: headers.clone(),
+                uri: target,
+                headers: hop_headers,
                 body: RequestBody::Empty,
             };
-            let resp = self.pool.execute(0, 0, req, None).await?;
+            let resp = self
+                .pool
+                .execute_hop(0, 0, req, None, Some(&self.ssrf_policy), sign)
+                .await
+                .map_err(|e| self.transport_err(e))?;
             if resp.status.is_redirection() {
                 let loc = resp
                     .headers
@@ -196,14 +350,38 @@ impl HttpRangeStore {
                             resp.status, self.raw_uri
                         ))
                     })?;
-                let base = Url::parse(&current_uri.to_string()).map_err(|e| {
-                    FeederError::InvalidConfig(format!("invalid URL '{current_uri}': {e}"))
-                })?;
                 hops += 1;
-                let next_url = self.ssrf_policy.validate_redirect_url(&base, loc, hops)?;
+                let next_url = self
+                    .ssrf_policy
+                    .validate_redirect_url(&current_url, loc, hops)
+                    .map_err(|e| self.ssrf_err(e))?;
+                let hop = prepare_redirect_hop(
+                    &mut base_headers,
+                    &method,
+                    &current_url,
+                    &next_url,
+                    &[],
+                    None,
+                )
+                .await
+                .map_err(|e| self.transport_err(e))?;
+                if hop == RedirectHop::CrossOrigin && sign {
+                    if self.auth.is_authenticated() && self.ssrf_policy.allow_hosts.is_empty() {
+                        return Err(FeederError::ObjectStore(format!(
+                            "cross-origin redirect to host '{}' refused for authenticated feeder '{}' (add it to allow_hosts to permit an unsigned hop)",
+                            next_url.host_str().unwrap_or_default(),
+                            self.raw_uri
+                        )));
+                    }
+                    sign = false;
+                }
                 current_uri = next_url.as_str().parse::<Uri>().map_err(|e| {
-                    FeederError::InvalidConfig(format!("invalid redirect URL '{next_url}': {e}"))
+                    FeederError::InvalidConfig(format!(
+                        "invalid redirect URL '{}': {e}",
+                        self.redactor.scrub_url(next_url.as_str())
+                    ))
                 })?;
+                current_url = next_url;
                 continue;
             }
             return Ok(resp);
@@ -298,23 +476,80 @@ impl HttpRangeStore {
         }
     }
 
-    /// Fetch the entire object at `self.uri` (used for small `.idx` sidecars).
-    pub async fn get_all(&self) -> Result<Bytes, FeederError> {
+    /// Fetch the entire object at `self.uri` (used for small `.idx` sidecars), returning
+    /// `Ok(None)` solely on HTTP 404 (`NOT_FOUND`) and `Err(...)` on `401`/`403`/`5xx` or
+    /// transport/TLS/SSRF errors.
+    pub async fn get_all_if_found(&self) -> Result<Option<Bytes>, FeederError> {
         let resp = self
             .execute_following_redirects(Method::GET, HeaderMap::new())
             .await?;
         if resp.status.is_success() {
-            Ok(resp.body)
+            Ok(Some(resp.body))
+        } else if resp.status == StatusCode::NOT_FOUND {
+            Ok(None)
         } else {
-            Err(FeederError::Io {
-                path: PathBuf::from(&self.raw_uri),
-                source: std::io::Error::other(format!(
-                    "HTTP GET '{}' returned status {}",
-                    self.raw_uri, resp.status
-                )),
-            })
+            let msg = format!(
+                "HTTP GET '{}' returned status {}",
+                self.redactor.scrub_url(&self.raw_uri),
+                resp.status
+            );
+            if self.auth.is_authenticated() {
+                Err(FeederError::ObjectStore(self.redactor.scrub_str(&msg)))
+            } else {
+                Err(FeederError::Io {
+                    path: PathBuf::from(&self.raw_uri),
+                    source: std::io::Error::other(msg),
+                })
+            }
         }
     }
+
+    /// Fetch the entire object at `self.uri` (used for small `.idx` sidecars).
+    pub async fn get_all(&self) -> Result<Bytes, FeederError> {
+        match self.get_all_if_found().await? {
+            Some(body) => Ok(body),
+            None => {
+                let msg = format!(
+                    "HTTP GET '{}' returned status {}",
+                    self.redactor.scrub_url(&self.raw_uri),
+                    StatusCode::NOT_FOUND
+                );
+                if self.auth.is_authenticated() {
+                    Err(FeederError::ObjectStore(self.redactor.scrub_str(&msg)))
+                } else {
+                    Err(FeederError::Io {
+                        path: PathBuf::from(&self.raw_uri),
+                        source: std::io::Error::other(msg),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// `true` when `a` and `b` share a scheme (and, for `az://`, the storage account), so they can
+/// share credentials.
+fn same_credential_scope(a: &str, b: &str) -> bool {
+    let (Some(sa), Some(sb)) = (
+        ObjectStoreScheme::from_path(a),
+        ObjectStoreScheme::from_path(b),
+    ) else {
+        return false;
+    };
+    if sa != sb {
+        return false;
+    }
+    if sa == ObjectStoreScheme::Az {
+        let account = |p: &str| {
+            p.trim()[5..]
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        return account(a) == account(b);
+    }
+    true
 }
 
 /// Align an arbitrary `[slice_start, slice_end)` byte range in a remote object to `\n`
@@ -590,8 +825,19 @@ pub async fn build_remote_sidecar_index(
     ssrf_policy: SsrfPolicy,
     chunk_size: usize,
 ) -> Result<SidecarIndex, FeederError> {
-    let format = validate_remote_format(uri, explicit_format)?;
     let store = HttpRangeStore::new(uri, ssrf_policy)?;
+    build_remote_sidecar_index_with_store(&store, explicit_format, chunk_size).await
+}
+
+/// Like [`build_remote_sidecar_index`], but reuses an existing (possibly authenticated)
+/// [`HttpRangeStore`].
+pub async fn build_remote_sidecar_index_with_store(
+    store: &HttpRangeStore,
+    explicit_format: Option<FeederFormat>,
+    chunk_size: usize,
+) -> Result<SidecarIndex, FeederError> {
+    let uri = store.raw_uri.as_str();
+    let format = validate_remote_format(uri, explicit_format)?;
     let file_len = store.head_len().await?;
     let chunk = chunk_size.max(64) as u64;
     let path_buf = PathBuf::from(uri);
@@ -785,9 +1031,22 @@ pub struct ObjectStoreIndexedFeeder {
     zipf_cdf: Option<Vec<f64>>,
     zipf_exponent: f64,
     cache: HotRowCache,
+    /// Global row index of `index.offsets[0]` (non-zero only for shards).
+    row_base: u64,
+    /// Exclusive end byte of the readable window (`file_len`, or the shard's `byte_end`).
+    end_byte: u64,
+    /// Worker shard state when opened via [`Feeder::open_shard`].
+    shard: Option<ShardRuntime>,
+    /// Read-ahead window (bytes) for sequential `unique` shards.
+    readahead_bytes: u64,
 }
 
 impl ObjectStoreIndexedFeeder {
+    /// The worker shard this feeder was opened with, if any.
+    pub fn shard(&self) -> Option<&FeederShard> {
+        self.shard.as_ref().map(|s| &s.shard)
+    }
+
     /// Return the row byte offsets from the loaded `.idx` sidecar.
     pub fn offsets(&self) -> &[u64] {
         &self.index.offsets
@@ -798,9 +1057,32 @@ impl ObjectStoreIndexedFeeder {
         self.cache.stats()
     }
 
+    /// Preview the row [`Self::next_row`] would return without advancing a shard's `unique`
+    /// cursor or `zipf` RNG (unsharded indexed modes keep no cursor).
+    pub async fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        match &self.shard {
+            Some(shard) => match shard.peek(vu_id, self.on_exhausted)? {
+                ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.fetch_row(idx).await?)),
+                ShardPick::Outcome(outcome) => Ok(outcome),
+            },
+            None => self.next_row(vu_id).await,
+        }
+    }
+
     /// Fetch the next row for `vu_id`, serving from [`HotRowCache`] on hit or issuing a
     /// single HTTP Range GET on miss.
     pub async fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        if let Some(shard) = &self.shard {
+            return match shard.pick(
+                vu_id,
+                self.on_exhausted,
+                self.zipf_exponent,
+                self.zipf_cdf.as_deref(),
+            )? {
+                ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.fetch_row(idx).await?)),
+                ShardPick::Outcome(outcome) => Ok(outcome),
+            };
+        }
         if self.index.offsets.is_empty() {
             return Ok(exhausted_outcome(self.on_exhausted));
         }
@@ -833,30 +1115,76 @@ impl ObjectStoreIndexedFeeder {
             FeederMode::Shared | FeederMode::Unique => unreachable!(),
         };
 
-        if let Some(cached) = self.cache.get(idx as u64) {
-            return Ok(FeederOutcome::Row(cached));
-        }
+        Ok(FeederOutcome::Row(self.fetch_row(idx).await?))
+    }
 
-        let start = self.index.offsets[idx];
-        let end = self
-            .index
+    /// End byte (exclusive) of local row `idx`.
+    fn row_end_byte(&self, idx: usize) -> u64 {
+        self.index
             .offsets
             .get(idx + 1)
             .copied()
-            .unwrap_or(self.index.file_len);
+            .unwrap_or(self.end_byte)
+    }
+
+    /// Fetch local row `idx` (cache first). Sequential `unique` shards read ahead whole rows
+    /// up to `readahead_bytes`, never past the shard's `byte_end`.
+    async fn fetch_row(&self, idx: usize) -> Result<FeederRow, FeederError> {
+        if let Some(cached) = self.cache.get(idx as u64) {
+            return Ok(cached);
+        }
+
+        let n = self.index.offsets.len();
+        let start = self.index.offsets[idx];
+        let mut last = idx + 1;
+        if self
+            .shard
+            .as_ref()
+            .is_some_and(|s| s.shard.mode == FeederMode::Unique)
+        {
+            let max_rows = (self.cache.stats().capacity / 4).max(1);
+            while last < n
+                && last - idx < max_rows
+                && self.row_end_byte(last) - start <= self.readahead_bytes
+            {
+                last += 1;
+            }
+        }
+        let end = self.row_end_byte(last - 1);
+        if start >= end || end > self.end_byte {
+            return Err(FeederError::InvalidIndex {
+                path: self.path.clone(),
+                detail: format!(
+                    "row {} byte range [{start}, {end}) is outside the readable window",
+                    self.row_base + idx as u64
+                ),
+            });
+        }
         let bytes = self.store.get_range(start, end).await?;
 
-        let values = match self.index.format {
-            FeederFormat::Csv => parse_csv_row_bytes(&self.path, &self.index.headers, &bytes)?,
-            FeederFormat::Jsonl => {
-                let line = bytes.split(|&b| b == b'\n').next().unwrap_or(&bytes);
-                parse_jsonl_line_bytes(&self.path, idx + 1, line)?
+        let mut wanted = None;
+        for k in idx..last {
+            let a = usize::try_from(self.index.offsets[k] - start).unwrap_or(usize::MAX);
+            let b = usize::try_from(self.row_end_byte(k) - start).unwrap_or(usize::MAX);
+            let slice = &bytes[a.min(bytes.len())..b.min(bytes.len())];
+            let global = self.row_base + k as u64;
+            let values = match self.index.format {
+                FeederFormat::Csv => parse_csv_row_bytes(&self.path, &self.index.headers, slice)?,
+                FeederFormat::Jsonl => {
+                    let line = slice.split(|&b| b == b'\n').next().unwrap_or(slice);
+                    parse_jsonl_line_bytes(&self.path, global as usize + 1, line)?
+                }
+            };
+            let row = build_feeder_row(global, values, &self.sensitive_columns);
+            self.cache.insert(k as u64, row.clone());
+            if k == idx {
+                wanted = Some(row);
             }
-        };
-
-        let row = build_feeder_row(idx as u64, values, &self.sensitive_columns);
-        self.cache.insert(idx as u64, row.clone());
-        Ok(FeederOutcome::Row(row))
+        }
+        wanted.ok_or_else(|| FeederError::InvalidIndex {
+            path: self.path.clone(),
+            detail: "row fetch produced no row".to_string(),
+        })
     }
 }
 
@@ -868,7 +1196,12 @@ pub(crate) async fn open_remote_feeder(
 ) -> Result<Feeder, FeederError> {
     let format = validate_remote_format(&config.path, options.format)?;
     let ssrf_policy = options.ssrf_policy.clone().unwrap_or_default();
-    let store = HttpRangeStore::new(&config.path, ssrf_policy.clone())?;
+    let store = HttpRangeStore::with_object_store(
+        &config.path,
+        ssrf_policy,
+        config.object_store.as_ref(),
+        &options.object_store_auth,
+    )?;
     let chunk_size = if options.range_chunk_size == 0 {
         DEFAULT_CHUNK_SIZE
     } else {
@@ -893,7 +1226,6 @@ pub(crate) async fn open_remote_feeder(
                 config,
                 format,
                 store,
-                ssrf_policy,
                 options.idx_path,
                 chunk_size,
                 options.hot_row_cache_capacity,
@@ -1071,37 +1403,16 @@ async fn open_remote_indexed(
     config: FeederConfig,
     format: FeederFormat,
     store: HttpRangeStore,
-    ssrf_policy: SsrfPolicy,
     idx_path: Option<PathBuf>,
     chunk_size: usize,
     cache_capacity: usize,
     zipf_exponent: f64,
 ) -> Result<Feeder, FeederError> {
     let path_buf = PathBuf::from(&config.path);
-    let index = if let Some(idx_p) = idx_path {
-        let idx_str = idx_p.to_string_lossy();
-        if is_remote_uri(&idx_str) {
-            let idx_store = HttpRangeStore::new(idx_str.as_ref(), ssrf_policy)?;
-            let raw = idx_store.get_all().await?;
-            SidecarIndex::decode(&raw, &idx_p)?
-        } else {
-            let raw = std::fs::read(&idx_p).map_err(|source| FeederError::Io {
-                path: idx_p.clone(),
-                source,
-            })?;
-            SidecarIndex::decode(&raw, &idx_p)?
-        }
-    } else {
-        // Probe `<uri>.idx` first; if absent, build index via streaming Range GETs.
-        let sidecar_uri = format!("{}.idx", config.path);
-        if let Ok(idx_store) = HttpRangeStore::new(&sidecar_uri, ssrf_policy.clone())
-            && let Ok(raw) = idx_store.get_all().await
-            && let Ok(decoded) = SidecarIndex::decode(&raw, Path::new(&sidecar_uri))
-        {
-            decoded
-        } else {
-            build_remote_sidecar_index(&config.path, Some(format), ssrf_policy, chunk_size).await?
-        }
+    // Probe `<uri>.idx` (or the explicit idx_path); if absent, build via streaming Range GETs.
+    let index = match load_remote_sidecar(&config.path, &store, idx_path).await? {
+        Some(index) => index,
+        None => build_remote_sidecar_index_with_store(&store, Some(format), chunk_size).await?,
     };
 
     let zipf_cdf = if config.mode == FeederMode::Zipf && index.offsets.len() <= MAX_EXACT_ZIPF_CDF {
@@ -1111,6 +1422,7 @@ async fn open_remote_indexed(
     };
 
     let headers = index.headers.clone();
+    let file_len = index.file_len;
     let cap = if cache_capacity == 0 {
         DEFAULT_CACHE_CAPACITY
     } else {
@@ -1127,6 +1439,112 @@ async fn open_remote_indexed(
         zipf_cdf,
         zipf_exponent,
         cache: HotRowCache::new(cap),
+        row_base: 0,
+        end_byte: file_len,
+        shard: None,
+        readahead_bytes: chunk_size as u64,
+    };
+
+    Ok(Feeder {
+        name,
+        config,
+        format,
+        headers,
+        backend: FeederBackend::ObjectStoreIndexed(Arc::new(indexed)),
+    })
+}
+
+/// Load the `.idx` sidecar: `idx_path` (local or remote) when given, else probe `<uri>.idx`.
+/// Returns `Ok(None)` only when no explicit path was given and the probe returned HTTP 404.
+async fn load_remote_sidecar(
+    uri: &str,
+    store: &HttpRangeStore,
+    idx_path: Option<PathBuf>,
+) -> Result<Option<SidecarIndex>, FeederError> {
+    if let Some(idx_p) = idx_path {
+        let idx_str = idx_p.to_string_lossy();
+        let raw = if is_remote_uri(&idx_str) {
+            store.sibling(idx_str.as_ref())?.get_all().await?.to_vec()
+        } else {
+            std::fs::read(&idx_p).map_err(|source| FeederError::Io {
+                path: idx_p.clone(),
+                source,
+            })?
+        };
+        return SidecarIndex::decode(&raw, &idx_p).map(Some);
+    }
+    let sidecar_uri = default_remote_sidecar_uri(uri);
+    let idx_store = store.sibling(&sidecar_uri)?;
+    let Some(raw) = idx_store.get_all_if_found().await? else {
+        return Ok(None);
+    };
+    SidecarIndex::decode(&raw, Path::new(&sidecar_uri)).map(Some)
+}
+
+/// Open one worker's [`FeederShard`] of a remote indexed feeder. Requires a `.idx` sidecar
+/// (never scans the whole object) and only issues Range GETs inside
+/// `[shard.byte_start, shard.byte_end)`.
+pub(crate) async fn open_remote_shard(
+    name: String,
+    config: FeederConfig,
+    shard: FeederShard,
+    options: FeederOptions,
+) -> Result<Feeder, FeederError> {
+    let format = validate_remote_format(&config.path, options.format)?;
+    let ssrf_policy = options.ssrf_policy.clone().unwrap_or_default();
+    let store = HttpRangeStore::with_object_store(
+        &config.path,
+        ssrf_policy,
+        config.object_store.as_ref(),
+        &options.object_store_auth,
+    )?;
+    let chunk_size = if options.range_chunk_size == 0 {
+        DEFAULT_CHUNK_SIZE
+    } else {
+        options.range_chunk_size
+    };
+    let mut index = load_remote_sidecar(&config.path, &store, options.idx_path.clone())
+        .await?
+        .ok_or_else(|| {
+            FeederError::InvalidConfig(format!(
+                "sharded feeder '{name}' requires a .idx sidecar (idx_path or '<uri>.idx')"
+            ))
+        })?;
+    if index.format != format {
+        return Err(FeederError::InvalidIndex {
+            path: PathBuf::from(&config.path),
+            detail: "sidecar format does not match the feeder format".to_string(),
+        });
+    }
+    shard.validate_against(&index.offsets, index.file_len)?;
+    index.offsets = index.offsets[shard.row_start as usize..shard.row_end as usize].to_vec();
+
+    let rows = index.offsets.len();
+    let zipf_cdf = if config.mode == FeederMode::Zipf && rows > 1 && rows <= MAX_EXACT_ZIPF_CDF {
+        Some(build_zipf_cdf(rows, options.zipf_exponent))
+    } else {
+        None
+    };
+    let cap = if options.hot_row_cache_capacity == 0 {
+        DEFAULT_CACHE_CAPACITY
+    } else {
+        options.hot_row_cache_capacity
+    };
+    let headers = index.headers.clone();
+    let indexed = ObjectStoreIndexedFeeder {
+        path: PathBuf::from(&config.path),
+        store,
+        index,
+        mode: config.mode,
+        on_exhausted: config.on_exhausted,
+        sensitive_columns: config.sensitive_columns.clone(),
+        zipf_cdf,
+        zipf_exponent: options.zipf_exponent,
+        cache: HotRowCache::new(cap),
+        row_base: shard.row_start,
+        end_byte: shard.byte_end,
+        shard: Some(ShardRuntime::new(shard)),
+        readahead_bytes: chunk_size as u64,
     };
 
     Ok(Feeder {
@@ -1323,6 +1741,7 @@ mod tests {
                     mode: FeederMode::Shared,
                     on_exhausted: OnExhausted::Stop,
                     sensitive_columns: vec![],
+                    object_store: None,
                 },
             )
             .await
@@ -1351,6 +1770,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
             FeederOptions::default(),
         )
@@ -1367,6 +1787,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
             FeederOptions::default(),
         )
@@ -1398,6 +1819,7 @@ mod tests {
                 mode: FeederMode::Unique,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
             opts.clone(),
         )
@@ -1423,6 +1845,7 @@ mod tests {
                 mode: FeederMode::Shared,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
             opts,
         )
@@ -1498,6 +1921,7 @@ mod tests {
                 mode: FeederMode::Zipf,
                 on_exhausted: OnExhausted::Wrap,
                 sensitive_columns: vec!["token".to_string()],
+                object_store: None,
             },
             FeederOptions {
                 ssrf_policy: Some(policy.clone()),
@@ -1535,6 +1959,7 @@ mod tests {
                 mode: FeederMode::PerVu,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
             FeederOptions {
                 ssrf_policy: Some(policy.clone()),
@@ -1563,6 +1988,7 @@ mod tests {
                 mode: FeederMode::Random,
                 on_exhausted: OnExhausted::Stop,
                 sensitive_columns: vec![],
+                object_store: None,
             },
             FeederOptions {
                 ssrf_policy: Some(policy),
@@ -1580,5 +2006,194 @@ mod tests {
         assert!(total_len > 0);
 
         let _ = std::fs::remove_file(&idx_path);
+    }
+
+    #[test]
+    fn default_remote_sidecar_uri_inserts_idx_before_query_and_fragment() {
+        assert_eq!(
+            default_remote_sidecar_uri("https://host/a.csv?sig=1#frag"),
+            "https://host/a.csv.idx?sig=1#frag"
+        );
+        assert_eq!(
+            default_remote_sidecar_uri("https://host/a.csv#frag"),
+            "https://host/a.csv.idx#frag"
+        );
+        assert_eq!(
+            default_remote_sidecar_uri("s3://bucket/dir/data.jsonl?versionId=42"),
+            "s3://bucket/dir/data.jsonl.idx?versionId=42"
+        );
+        assert_eq!(
+            default_remote_sidecar_uri("  gs://bucket/data.csv  "),
+            "gs://bucket/data.csv.idx"
+        );
+    }
+
+    #[tokio::test]
+    async fn sidecar_probe_surfaces_non_404_and_corrupt_errors_while_404_falls_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let seen_uris: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_uris);
+        let csv_body = b"id,name\n1,alice\n2,bob\n".to_vec();
+        let csv_for_srv = csv_body.clone();
+
+        let _srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_clone = Arc::clone(&seen_clone);
+                let csv_for_srv = csv_for_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let seen_clone = Arc::clone(&seen_clone);
+                        let csv_for_srv = csv_for_srv.clone();
+                        async move {
+                            let uri_str = req.uri().to_string();
+                            seen_clone.lock().unwrap().push(uri_str.clone());
+                            let path = req.uri().path();
+                            if path == "/forbidden.csv.idx" {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::FORBIDDEN)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            if path == "/corrupt.csv.idx" {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"NOT_LBIDX")))
+                                    .unwrap());
+                            }
+                            if path.ends_with(".idx") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if req.method() == Method::HEAD {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_LENGTH, csv_for_srv.len().to_string())
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if let Some(range_val) = req.headers().get(RANGE)
+                                && let Ok(range_str) = range_val.to_str()
+                                && let Some(spec) = range_str.strip_prefix("bytes=")
+                                && let Some((s, e)) = spec.split_once('-')
+                                && let (Ok(start), Ok(end_inc)) =
+                                    (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                let end_exc = (end_inc + 1).min(csv_for_srv.len());
+                                let slice = Bytes::copy_from_slice(&csv_for_srv[start..end_exc]);
+                                let cr =
+                                    format!("bytes {start}-{}/{}", end_exc - 1, csv_for_srv.len());
+                                return Ok(Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(CONTENT_RANGE, cr)
+                                    .header(CONTENT_LENGTH, slice.len().to_string())
+                                    .body(Full::new(slice))
+                                    .unwrap());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(csv_for_srv)))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let policy = loopback_policy(addr.port());
+
+        // 1. get_all_if_found returns Ok(None) on 404, Err on 403.
+        let store_404 = HttpRangeStore::new(
+            format!("http://127.0.0.1:{}/missing.csv.idx", addr.port()),
+            policy.clone(),
+        )
+        .unwrap();
+        assert!(store_404.get_all_if_found().await.unwrap().is_none());
+
+        let store_403 = HttpRangeStore::new(
+            format!("http://127.0.0.1:{}/forbidden.csv.idx", addr.port()),
+            policy.clone(),
+        )
+        .unwrap();
+        let err_403 = store_403.get_all_if_found().await.unwrap_err();
+        assert!(err_403.to_string().contains("403"), "{err_403}");
+
+        // 2. 404 probe on signed query URL inserts .idx before ?query and falls back to Range GETs.
+        let fallback = Feeder::open_with_options(
+            "fallback",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/fallback.csv?sig=1#frag", addr.port()),
+                mode: FeederMode::PerVu,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(policy.clone()),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .expect("404 sidecar probe should fall back to Range GET indexing");
+        assert_eq!(fallback.row_count(), Some(2));
+        let recorded = seen_uris.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|u| u == "/fallback.csv.idx?sig=1"),
+            "sidecar probe must insert .idx before query: {recorded:?}"
+        );
+
+        // 3. 403 probe error must surface immediately (never swallowed by Range GET fallback).
+        let err_forbidden = Feeder::open_with_options(
+            "forbidden",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/forbidden.csv", addr.port()),
+                mode: FeederMode::PerVu,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(policy.clone()),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("403 sidecar probe must fail");
+        assert!(err_forbidden.to_string().contains("403"), "{err_forbidden}");
+
+        // 4. Corrupt .idx bytes must surface InvalidIndex (never swallowed).
+        let err_corrupt = Feeder::open_with_options(
+            "corrupt",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/corrupt.csv", addr.port()),
+                mode: FeederMode::PerVu,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(policy),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("corrupt sidecar must fail");
+        assert!(
+            matches!(err_corrupt, FeederError::InvalidIndex { .. }),
+            "expected InvalidIndex, got {err_corrupt:?}"
+        );
     }
 }

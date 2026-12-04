@@ -113,6 +113,11 @@ pub struct OperatorCliOverrides {
 pub struct OperatorPolicy {
     #[serde(default)]
     pub allow_hosts: Option<Vec<String>>,
+    /// Extra identity-provider hosts (exact or `*.domain`) that OIDC/JWKS fetches may reach in
+    /// addition to the `--oidc-issuer` and `--jwks-url` hosts (see [`ssrf_policy_for_idp`]).
+    /// Independent of target `allow_hosts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_idp_hosts: Option<Vec<String>>,
     #[serde(default)]
     pub max_rps: Option<u64>,
     #[serde(default)]
@@ -176,6 +181,9 @@ impl OperatorPolicy {
         if let Some(hosts) = &mut policy.allow_hosts {
             *hosts = normalize_host_list(hosts);
         }
+        if let Some(hosts) = &mut policy.allow_idp_hosts {
+            *hosts = normalize_host_list(hosts);
+        }
         if policy.pricing.keys().any(|k| k.trim().is_empty()) {
             return Err(SafetyPolicyError::Deserialize(
                 "pricing model names must not be empty".to_string(),
@@ -199,6 +207,7 @@ impl OperatorPolicy {
     pub fn from_cli(cli: &OperatorCliOverrides) -> Self {
         Self {
             allow_hosts: cli.allow_hosts.as_deref().map(normalize_host_list),
+            allow_idp_hosts: None,
             max_rps: cli.max_rps,
             max_in_flight: cli.max_in_flight,
             max_hook_operations: None,
@@ -251,6 +260,7 @@ impl OperatorPolicy {
 
         Self {
             allow_hosts,
+            allow_idp_hosts: self.allow_idp_hosts.clone(),
             max_rps: min_option(self.max_rps, cli.max_rps),
             max_in_flight: min_option(self.max_in_flight, cli.max_in_flight),
             max_hook_operations: self.max_hook_operations,
@@ -324,6 +334,43 @@ pub fn ssrf_policy_for_telemetry(op_policy: &OperatorPolicy) -> SsrfPolicy {
         allow_metadata: op_policy.cidrs.allow_metadata,
         respect_proxy_env: op_policy.cidrs.allow_proxy_env,
         ..SsrfPolicy::default()
+    }
+}
+
+/// Host placed in an IdP allow-list that would otherwise be empty. `.invalid` is reserved
+/// (RFC 6761) and never resolves, so an empty IdP host set fails closed instead of degrading to
+/// [`SsrfPolicy`]'s "empty allow-list permits every host" semantics.
+pub const IDP_DENY_ALL_SENTINEL_HOST: &str = "no-idp-hosts-configured.invalid";
+
+/// Build the [`SsrfPolicy`] for OIDC issuer / JWKS fetches (ADR-0015 Driver 1).
+///
+/// - `allow_hosts` = `idp_hosts` (the `--oidc-issuer` and `--jwks-url` hosts, supplied by the
+///   caller) ∪ `OperatorPolicy.allow_idp_hosts`, normalized; never the target `allow_hosts`.
+///   An empty union fails closed ([`IDP_DENY_ALL_SENTINEL_HOST`]).
+/// - `max_redirects: 0` (redirects are never followed).
+/// - Loopback / private / metadata CIDR permissions come from `OperatorPolicy.cidrs` only.
+/// - Proxy environment variables are never honored.
+#[must_use]
+pub fn ssrf_policy_for_idp(op_policy: &OperatorPolicy, idp_hosts: &[String]) -> SsrfPolicy {
+    let mut hosts: Vec<String> = idp_hosts.to_vec();
+    if let Some(extra) = &op_policy.allow_idp_hosts {
+        hosts.extend(extra.iter().cloned());
+    }
+    let mut allow_hosts = normalize_host_list(&hosts);
+    if allow_hosts.is_empty() {
+        allow_hosts.push(IDP_DENY_ALL_SENTINEL_HOST.to_string());
+    }
+    SsrfPolicy {
+        allow_hosts,
+        allow_loopback: if op_policy.cidrs.allow_loopback {
+            Some(op_policy.cidrs.allow_loopback_ports.clone())
+        } else {
+            None
+        },
+        allow_private_cidrs: op_policy.cidrs.allow_private_cidrs,
+        allow_metadata: op_policy.cidrs.allow_metadata,
+        respect_proxy_env: false,
+        max_redirects: 0,
     }
 }
 
@@ -860,6 +907,99 @@ cidrs:
                 .validate_host("any.collector.example.com")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn allow_idp_hosts_parses_normalizes_and_survives_cli_intersection() {
+        let op = OperatorPolicy::from_yaml_str(
+            "allow_hosts: [\"api.example.com\"]\nallow_idp_hosts:\n  - \" Login.Example.COM \"\n  - \"*.okta.example\"\n  - \"login.example.com\"\n",
+        )
+        .expect("valid allow_idp_hosts");
+        assert_eq!(
+            op.allow_idp_hosts,
+            Some(vec![
+                "login.example.com".to_string(),
+                "*.okta.example".to_string()
+            ])
+        );
+        let narrowed = op.intersect_cli(&OperatorCliOverrides {
+            allow_hosts: Some(vec!["api.example.com".to_string()]),
+            ..Default::default()
+        });
+        assert_eq!(narrowed.allow_idp_hosts, op.allow_idp_hosts);
+        assert_eq!(
+            OperatorPolicy::from_cli(&OperatorCliOverrides::default()).allow_idp_hosts,
+            None
+        );
+        assert!(OperatorPolicy::from_yaml_str("allow_idp_hosts: 5\n").is_err());
+        assert!(OperatorPolicy::from_yaml_str("allow_idp_host: [\"x\"]\n").is_err());
+    }
+
+    #[test]
+    fn ssrf_policy_for_idp_pins_hosts_disables_redirects_and_proxy() {
+        let op = OperatorPolicy {
+            allow_hosts: Some(vec!["target.example.com".to_string()]),
+            allow_idp_hosts: Some(vec!["*.okta.example".to_string()]),
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![8443],
+                allow_private_cidrs: true,
+                allow_metadata: false,
+                allow_proxy_env: true,
+            },
+            ..Default::default()
+        };
+        let idp = ssrf_policy_for_idp(
+            &op,
+            &[
+                "IdP.Example.com".to_string(),
+                "keys.example.com".to_string(),
+                "idp.example.com".to_string(),
+            ],
+        );
+        assert_eq!(
+            idp.allow_hosts,
+            vec![
+                "idp.example.com".to_string(),
+                "keys.example.com".to_string(),
+                "*.okta.example".to_string(),
+            ]
+        );
+        assert_eq!(idp.max_redirects, 0);
+        assert!(!idp.respect_proxy_env);
+        assert_eq!(idp.allow_loopback, Some(vec![8443]));
+        assert!(idp.allow_private_cidrs);
+        assert!(!idp.allow_metadata);
+        assert!(idp.validate_host("idp.example.com").is_ok());
+        assert!(idp.validate_host("tenant.okta.example").is_ok());
+        // Target allow_hosts never leak into the IdP policy.
+        assert!(idp.validate_host("target.example.com").is_err());
+        assert!(idp.validate_host("evil.example.net").is_err());
+        assert!(
+            idp.validate_ip("169.254.169.254".parse().unwrap(), 80)
+                .is_err()
+        );
+
+        // Default policy: CIDRs default-deny, metadata never widened.
+        let strict =
+            ssrf_policy_for_idp(&OperatorPolicy::default(), &["idp.example.com".to_string()]);
+        assert_eq!(strict.allow_loopback, None);
+        assert!(!strict.allow_private_cidrs);
+        assert!(!strict.allow_metadata);
+        assert!(
+            strict
+                .validate_ip("127.0.0.1".parse().unwrap(), 443)
+                .is_err()
+        );
+
+        // Empty union fails closed rather than allowing every host.
+        let empty = ssrf_policy_for_idp(&OperatorPolicy::default(), &[]);
+        assert_eq!(
+            empty.allow_hosts,
+            vec![IDP_DENY_ALL_SENTINEL_HOST.to_string()]
+        );
+        assert!(empty.validate_host("idp.example.com").is_err());
+        assert!(empty.validate_host("anything.example").is_err());
     }
 
     #[test]

@@ -470,6 +470,10 @@ fn validate_error_to_payload(err: SandboxError, redactor: &Redactor) -> serde_js
                 .collect();
             serde_json::json!({ "valid": false, "violations": items })
         }
+        err @ SandboxError::WasmModuleRejected { .. } => serde_json::json!({
+            "valid": false,
+            "error": redactor.scrub_str(&err.to_string()),
+        }),
         other => serde_json::json!({
             "valid": false,
             "error": redactor.scrub_str(&other.to_string()),
@@ -562,7 +566,8 @@ async fn handle_run_test(
     let mut runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&sandbox.config().operator_policy))
         .with_allow_metrics_server(sandbox.config().allow_metrics_server)
-        .with_allow_scripting(sandbox.config().allow_rhai);
+        .with_allow_scripting(sandbox.config().allow_rhai)
+        .with_aws_env(sandbox.env_lookup());
     if let Some(max_ops) = sandbox.config().operator_policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
     }
@@ -570,6 +575,22 @@ async fn handle_run_test(
     if let Some(budget) = &llm_budget {
         runner_options = runner_options.with_cost_ledger(Arc::clone(budget.ledger()));
     }
+    sandbox
+        .attach_jailed_secret_files(&spec, &[], &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("auth secret file load failed: {e}")),
+                None,
+            )
+        })?;
+    sandbox
+        .attach_jailed_wasm_modules(&spec, &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("wasm hook rejected by MCP sandbox: {e}")),
+                None,
+            )
+        })?;
     #[cfg(feature = "protocols")]
     {
         sandbox
@@ -1075,7 +1096,8 @@ async fn handle_find_limit(
     let mut runner_options = RunnerOptions::default()
         .with_telemetry_ssrf_policy(ssrf_policy_for_telemetry(&sandbox.config().operator_policy))
         .with_allow_metrics_server(sandbox.config().allow_metrics_server)
-        .with_allow_scripting(sandbox.config().allow_rhai);
+        .with_allow_scripting(sandbox.config().allow_rhai)
+        .with_aws_env(sandbox.env_lookup());
     if let Some(max_ops) = sandbox.config().operator_policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
     }
@@ -1083,6 +1105,22 @@ async fn handle_find_limit(
     if let Some(budget) = &llm_budget {
         runner_options = runner_options.with_cost_ledger(Arc::clone(budget.ledger()));
     }
+    sandbox
+        .attach_jailed_secret_files(&spec, &[], &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("auth secret file load failed: {e}")),
+                None,
+            )
+        })?;
+    sandbox
+        .attach_jailed_wasm_modules(&spec, &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("wasm hook rejected by MCP sandbox: {e}")),
+                None,
+            )
+        })?;
     #[cfg(feature = "protocols")]
     {
         sandbox

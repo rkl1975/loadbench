@@ -46,6 +46,8 @@ fn start_cmd(run_id: &str, cap: Option<u64>) -> StartRunCommand {
         max_estimated_cost_nano_usd: cap,
         llm_operator_managed: false,
         llm_operator_pricing: Vec::new(),
+        feeder_shards: Vec::new(),
+        feeder_secrets: Vec::new(),
     }
 }
 
@@ -499,6 +501,8 @@ scenarios:
             max_estimated_cost_nano_usd: Some(CAP_NANO),
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);

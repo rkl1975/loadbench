@@ -10,7 +10,7 @@ use loadbench_cluster::coordinator::{OnWorkerDrop, WorkerDropAction};
 use loadbench_cluster::data_sync::ProtoBundleData;
 use loadbench_cluster::data_sync::{
     CoordinatorLifecycleOrchestrator, DEFAULT_MAX_BUNDLE_BYTES, collect_worker_spec_secrets,
-    prepare_worker_spec,
+    prepare_worker_spec_with_wasm,
 };
 #[cfg(feature = "protocols")]
 use loadbench_cluster::grpc::resolve_spec_proto_bundle;
@@ -137,6 +137,28 @@ pub struct CoordinatorUiArgs {
     /// Run history directory shown by the dashboard (default: ~/.loadbench/runs)
     #[arg(long, value_name = "PATH", requires = "ui_bind")]
     pub ui_runs_dir: Option<PathBuf>,
+    /// PEM certificate chain to serve the dashboard over HTTPS (with --ui-tls-key)
+    #[arg(long, value_name = "PATH", requires = "ui_bind")]
+    pub ui_tls_cert: Option<PathBuf>,
+    /// PEM private key for --ui-tls-cert
+    #[arg(long, value_name = "PATH", requires = "ui_bind")]
+    pub ui_tls_key: Option<PathBuf>,
+    /// Explicitly allow a plain-HTTP dashboard on a non-loopback --ui-bind (unsafe)
+    #[arg(long, requires = "ui_bind")]
+    pub ui_allow_insecure_http: bool,
+    /// OIDC issuer (`iss`) accepted for control-RPC and dashboard bearer tokens (requires
+    /// --jwks-url and --oidc-audience; the dashboard then requires TLS unless loopback)
+    #[arg(long, value_name = "URL")]
+    pub oidc_issuer: Option<String>,
+    /// JWKS URL used to verify OIDC tokens (mandatory with OIDC; no discovery)
+    #[arg(long, value_name = "URL")]
+    pub jwks_url: Option<String>,
+    /// Required OIDC audience (`aud`)
+    #[arg(long, value_name = "AUD")]
+    pub oidc_audience: Option<String>,
+    /// Dotted claim path holding the viewer/operator/admin role(s)
+    #[arg(long, value_name = "PATH", default_value = loadbench_core::safety::DEFAULT_ROLE_CLAIM)]
+    pub oidc_role_claim: String,
     /// Interactive terminal console with live cluster controls (requires the `tui` feature)
     #[arg(long)]
     pub tui: bool,
@@ -230,6 +252,8 @@ fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
         ClusterError::Runner(loadbench_core::engine::RunnerError::Scripting(_)) => {
             ExitCode::from(3)
         }
+        #[cfg(feature = "wasm-hooks")]
+        ClusterError::Runner(loadbench_core::engine::RunnerError::WasmHook(_)) => ExitCode::from(3),
         #[cfg(any(feature = "protocols", feature = "http3"))]
         ClusterError::Runner(loadbench_core::engine::RunnerError::Protocol(
             loadbench_core::protocols::ProtocolError::Proto(_)
@@ -324,7 +348,25 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         eprintln!("error: --connections must be at least 1");
         return ExitCode::from(3);
     }
-    let ui_config = match prepare_coordinator_ui(&args.ui) {
+    // Policy used only to pin the IdP fetch allow-list (`allow_idp_hosts`).
+    let idp_policy = match &args.policy {
+        Some(path) => match OperatorPolicy::from_file(path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        },
+        None => OperatorPolicy::default(),
+    };
+    let oidc_verifier = match coordinator_oidc_verifier(&args.ui, &idp_policy) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(3);
+        }
+    };
+    let ui_config = match prepare_coordinator_ui(&args.ui, &idp_policy) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -458,14 +500,27 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             eprintln!("error: {msg}");
             return ExitCode::from(3);
         }
-        #[cfg(feature = "scripting")]
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
         {
             let redactor = Redactor::new();
             redactor.add_env_secrets(std::env::vars());
             for secret in &validated.resolved_secrets {
                 redactor.add_global_secret(secret);
             }
+            #[cfg(feature = "scripting")]
             if let Err(err) = loadbench_core::engine::validate_spec_rhai_hooks(&spec, &redactor) {
+                match err {
+                    loadbench_core::engine::RunnerError::Config(cfg_err) => {
+                        print_config_error(spec_path, &cfg_err);
+                    }
+                    other => {
+                        eprintln!("error: {}", redactor.scrub_str(&other.to_string()));
+                    }
+                }
+                return ExitCode::from(3);
+            }
+            #[cfg(feature = "wasm-hooks")]
+            if let Err(err) = loadbench_core::engine::validate_spec_wasm_hooks(&spec, &redactor) {
                 match err {
                     loadbench_core::engine::RunnerError::Config(cfg_err) => {
                         print_config_error(spec_path, &cfg_err);
@@ -504,6 +559,7 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             on_worker_drop,
             custom_ca_pem,
             ui_config,
+            oidc_verifier,
         ));
     }
 
@@ -524,10 +580,13 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             .run_id
             .clone()
             .unwrap_or_else(loadbench_cluster::new_id);
-        let state = Arc::new(
+        let mut standalone_state =
             CoordinatorState::with_options(run_id, hb_interval, token_secret, on_worker_drop, None)
-                .with_operator_policy(standalone_policy),
-        );
+                .with_operator_policy(standalone_policy);
+        if let Some(v) = oidc_verifier {
+            standalone_state = standalone_state.with_oidc_verifier(v);
+        }
+        let state = Arc::new(standalone_state);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let (bound_addr, handle) = match spawn_coordinator_server(
@@ -611,7 +670,10 @@ type CoordinatorUiConfig = Option<std::convert::Infallible>;
 
 /// Validate `--ui-bind` / `--tui` before any listener starts (exit `3` when the needed
 /// feature is compiled out or the dashboard bind/auth config is unsafe).
-fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig, ExitCode> {
+fn prepare_coordinator_ui(
+    ui: &CoordinatorUiArgs,
+    idp_policy: &OperatorPolicy,
+) -> Result<CoordinatorUiConfig, ExitCode> {
     if ui.tui && !cfg!(feature = "tui") {
         eprintln!(
             "error: --tui requires a loadbench build with the 'tui' feature (rebuild with --features tui)"
@@ -628,7 +690,22 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
                 ui.ui_bearer_token.clone(),
                 &ui.ui_allow_hosts,
                 &ui.ui_allow_origins,
-                OperatorPolicy::default(),
+                idp_policy.clone(),
+                crate::ui::DashboardSecurityOptions {
+                    tls: crate::ui::UiTlsConfig::from_flags(
+                        ui.ui_tls_cert.as_deref(),
+                        ui.ui_tls_key.as_deref(),
+                    )
+                    .map_err(|msg| {
+                        eprintln!("error: {msg}");
+                        ExitCode::from(3)
+                    })?,
+                    allow_insecure_http: ui.ui_allow_insecure_http,
+                    oidc: coordinator_oidc_config(ui).map_err(|msg| {
+                        eprintln!("error: {msg}");
+                        ExitCode::from(3)
+                    })?,
+                },
             )
             .map(Some)
             .map_err(|msg| {
@@ -639,6 +716,7 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
     }
     #[cfg(not(feature = "dashboard"))]
     {
+        let _ = idp_policy;
         if ui.ui_bind.is_some() {
             eprintln!(
                 "error: --ui-bind requires a loadbench build with the 'dashboard' feature (rebuild with --features cluster,dashboard)"
@@ -646,6 +724,50 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
             return Err(ExitCode::from(3));
         }
         Ok(None)
+    }
+}
+
+/// Build the OIDC config from the coordinator `--oidc-*` / `--jwks-url` flags (all three of
+/// issuer, JWKS URL and audience are required together; no discovery).
+fn coordinator_oidc_config(
+    ui: &CoordinatorUiArgs,
+) -> Result<Option<loadbench_core::safety::OidcConfig>, String> {
+    fn given(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let issuer = given(ui.oidc_issuer.as_deref());
+    let jwks = given(ui.jwks_url.as_deref());
+    let aud = given(ui.oidc_audience.as_deref());
+    match (issuer, jwks, aud) {
+        (None, None, None) => Ok(None),
+        (Some(i), Some(j), Some(a)) => {
+            let claim = ui.oidc_role_claim.trim();
+            let claim = if claim.is_empty() {
+                loadbench_core::safety::DEFAULT_ROLE_CLAIM
+            } else {
+                claim
+            };
+            let cfg = loadbench_core::safety::OidcConfig::new(i, j, a).with_role_claim(claim);
+            loadbench_cluster::validate_oidc_config(&cfg)?;
+            Ok(Some(cfg))
+        }
+        _ => Err(
+            "OIDC requires --oidc-issuer, --jwks-url, and --oidc-audience together (no discovery)"
+                .to_string(),
+        ),
+    }
+}
+
+/// Load the OIDC verifier for the coordinator control RPCs and dashboard from `policy`.
+fn coordinator_oidc_verifier(
+    ui: &CoordinatorUiArgs,
+    policy: &OperatorPolicy,
+) -> Result<Option<Arc<loadbench_cluster::OidcVerifier>>, String> {
+    match coordinator_oidc_config(ui)? {
+        None => Ok(None),
+        Some(cfg) => {
+            loadbench_cluster::OidcVerifier::for_idp(cfg, policy).map(|v| Some(Arc::new(v)))
+        }
     }
 }
 
@@ -768,6 +890,7 @@ async fn execute_coordinator_with_spec(
     on_worker_drop: OnWorkerDrop,
     custom_ca_pem: Option<Vec<u8>>,
     ui_config: CoordinatorUiConfig,
+    oidc_verifier: Option<Arc<loadbench_cluster::OidcVerifier>>,
 ) -> ExitCode {
     let base_policy = if let Some(policy_path) = &args.policy {
         match OperatorPolicy::from_file(policy_path) {
@@ -822,6 +945,19 @@ async fn execute_coordinator_with_spec(
                 return ExitCode::from(3);
             }
         };
+    let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
+        derive_cluster_workload(&spec, &effective, args.connections);
+    if spec
+        .feeders
+        .values()
+        .any(|f| f.mode == loadbench_core::config::FeederMode::PerVu)
+        && vus == 0
+        && max_in_flight == 0
+    {
+        eprintln!("error: per_vu feeder requires non-zero worker vus or max_in_flight");
+        return ExitCode::from(3);
+    }
+
     let ssrf_policy = build_ssrf_policy_from_effective(&effective);
 
     let timeouts = match (
@@ -847,7 +983,7 @@ async fn execute_coordinator_with_spec(
         timeouts,
         ..TransportConfig::default()
     };
-    transport_config.tls.custom_ca_pem = custom_ca_pem;
+    transport_config.tls.custom_ca_pem = custom_ca_pem.clone();
 
     let dns = match DnsResolver::new(DnsMode::Cache) {
         Ok(d) => Arc::new(d),
@@ -859,6 +995,9 @@ async fn execute_coordinator_with_spec(
 
     let redactor = Redactor::new();
     redactor.add_env_secrets(std::env::vars());
+    for secret in resolved_secrets {
+        redactor.add_global_secret(secret);
+    }
 
     #[cfg(feature = "telemetry")]
     let compiled_telemetry = if let Some(tel_cfg) = &spec.telemetry {
@@ -880,7 +1019,48 @@ async fn execute_coordinator_with_spec(
         None
     };
 
-    let worker_spec = match prepare_worker_spec(&spec) {
+    // H1 + H4: preload and validate `auth.aws_sigv4` and `auth.mtls_client_rotation` on the
+    // original `&spec` before `prepare_worker_spec_with_wasm` strips host paths and static keys,
+    // failing fast with exit 3 before binding coordinator sockets or waiting for workers.
+    if let Some(auth_cfg) = &spec.auth {
+        let fs_sources = loadbench_core::engine::secret_files::SecretFileSource::filesystem();
+        if let Err(err) =
+            loadbench_cluster::collect_aws_sigv4_secret_entries(auth_cfg, &fs_sources, &redactor)
+        {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return ExitCode::from(err.exit_code());
+        }
+        if let Some(mtls_cfg) = &auth_cfg.mtls_client_rotation {
+            let reloader = match loadbench_core::transport::RotatingClientCert::from_files(
+                &mtls_cfg.client_cert,
+                &mtls_cfg.client_key,
+                fs_sources,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                    return ExitCode::from(3);
+                }
+            };
+            if let Some((cert_pem, key_pem)) = reloader.current_pem() {
+                if std::str::from_utf8(&cert_pem).is_err() {
+                    eprintln!(
+                        "error: auth.mtls_client_rotation.client_cert is not valid UTF-8 PEM"
+                    );
+                    return ExitCode::from(3);
+                }
+                let Ok(key_str) = std::str::from_utf8(&key_pem) else {
+                    eprintln!("error: auth.mtls_client_rotation.client_key is not valid UTF-8 PEM");
+                    return ExitCode::from(3);
+                };
+                redactor.add_global_secret(key_str);
+            }
+        }
+    }
+
+    // WASM hook modules are content-addressed into a bundle streamed to workers via
+    // `StreamWasmBundle`; workers never receive host paths.
+    let (worker_spec, wasm_bundle) = match prepare_worker_spec_with_wasm(&spec) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
@@ -939,14 +1119,20 @@ async fn execute_coordinator_with_spec(
         on_worker_drop,
         abort_on_eval,
     )
-    .with_operator_policy(op_policy.clone());
+    .with_operator_policy(op_policy.clone())
+    // `--tls-ca` also covers the coordinator's own feeder `.idx` / token fetches (M9 #151).
+    .with_feeder_tls_ca_pem(custom_ca_pem);
     if let Some(cfg) = &spec.safety.abort_on {
         coordinator_state = coordinator_state.with_abort_on_limit(cfg.error_rate);
+    }
+    if let Some(v) = oidc_verifier {
+        coordinator_state = coordinator_state.with_oidc_verifier(v);
     }
     let state = Arc::new(coordinator_state);
     if !worker_env_secrets.is_empty() {
         state.set_env_taint_secrets(worker_env_secrets).await;
     }
+    state.register_wasm_bundle(wasm_bundle).await;
 
     #[cfg(feature = "protocols")]
     let proto_bundle_proto = if let Some(bundle) = proto_bundle_data {
@@ -1079,7 +1265,14 @@ async fn execute_coordinator_with_spec(
             })
             .await
         {
-            Ok(h) => Some(h),
+            Ok(h) => {
+                // H1 + H4: synchronously store and broadcast the initial `SecretSet` before
+                // `try_broadcast_start_run_scheduled` so workers never race `rt_handle.spawn`.
+                state
+                    .broadcast_secret_set(orchestrator.current_secret_set().await)
+                    .await;
+                Some(h)
+            }
             Err(err) => {
                 eprintln!(
                     "error: coordinator auth failed: {}",
@@ -1091,7 +1284,7 @@ async fn execute_coordinator_with_spec(
                     h.finish(&state, timeouts.graceful_stop).await;
                 }
                 shutdown_coordinator_server(shutdown_tx, server_handle).await;
-                return ExitCode::from(4);
+                return ExitCode::from(err.exit_code());
             }
         }
     } else {
@@ -1164,9 +1357,6 @@ async fn execute_coordinator_with_spec(
         }
     }
 
-    let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
-        derive_cluster_workload(&spec, &effective, args.connections);
-
     if let Err(err) = state
         .try_broadcast_start_run_scheduled(StartRunCommand {
             run_id: run_id.clone(),
@@ -1185,6 +1375,8 @@ async fn execute_coordinator_with_spec(
             max_estimated_cost_nano_usd: effective.max_estimated_cost_usd,
             llm_operator_managed,
             llm_operator_pricing,
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await
     {
@@ -1698,6 +1890,7 @@ scenarios:
                             http3: false,
                             telemetry: false,
                             scripting: false,
+                            object_store: false,
                             ..Default::default()
                         }),
                     })
@@ -1946,6 +2139,8 @@ scenarios:
                     max_estimated_cost_nano_usd: None,
                     llm_operator_managed: false,
                     llm_operator_pricing: Vec::new(),
+                    feeder_shards: Vec::new(),
+                    feeder_secrets: Vec::new(),
                 })
                 .await;
 
@@ -2001,5 +2196,240 @@ scenarios:
             server_handle.abort();
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn derive_cluster_workload_arrival_rate_computes_non_zero_max_in_flight() {
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "const_arr"
+    executor: "constant-arrival-rate"
+    rate: 12
+    duration: "1s"
+  - name: "ramp_arr"
+    executor: "ramping-arrival-rate"
+    start_rate: 5
+    end_rate: 25
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+        let doc = config::validate_str(yaml).unwrap();
+        let spec: Spec = serde_json::from_value(doc.value).unwrap();
+        let effective = OperatorPolicy::default().intersect(&spec.safety);
+        let (rate, vus, max_in_flight, _, _, _) = derive_cluster_workload(&spec, &effective, None);
+        assert_eq!(rate, 25);
+        assert_eq!(vus, 0);
+        assert_eq!(max_in_flight, 64);
+    }
+
+    #[test]
+    fn cli_coordinator_arrival_rate_per_vu_zero_max_in_flight_exits_3() {
+        let dir = std::env::temp_dir().join(format!("lb_cli_h7_zero_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("users.csv");
+        std::fs::write(&csv_path, "id\n1\n2\n3\n").unwrap();
+        let spec_path = dir.join("arr_zero.yaml");
+        std::fs::write(
+            &spec_path,
+            format!(
+                r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+feeders:
+  users:
+    path: "{}"
+    mode: "per_vu"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 5
+    max_in_flight: 0
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/{{{{users.id}}}}"
+"#,
+                csv_path.display()
+            ),
+        )
+        .unwrap();
+
+        // Bind a port first; upfront validation must fail with exit 3 before binding.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let args = base_coordinator_args(occupied_addr, Some(spec_path));
+        assert_eq!(execute_coordinator(&args), ExitCode::from(3));
+
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "wasm-hooks")]
+    #[test]
+    fn cli_coordinator_invalid_wasm_hook_exits_3_without_binding_socket() {
+        let dir = std::env::temp_dir().join(format!("lb_cli_h8_wasm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: missing .wasm file
+        let missing_spec = dir.join("missing_wasm.yaml");
+        std::fs::write(
+            &missing_spec,
+            r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+hooks:
+  before_request:
+    wasm_path: "/nonexistent/loadbench_missing_hook.wasm"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        )
+        .unwrap();
+
+        // Keep the target socket bound: coordinator must exit 3 before attempting bind.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let args_missing = base_coordinator_args(occupied_addr, Some(missing_spec));
+        assert_eq!(execute_coordinator(&args_missing), ExitCode::from(3));
+
+        // Case 2: invalid / non-module .wasm bytes
+        let bad_wasm = dir.join("bad.wasm");
+        std::fs::write(&bad_wasm, b"not-a-valid-wasm-binary").unwrap();
+        let bad_spec = dir.join("bad_wasm.yaml");
+        std::fs::write(
+            &bad_spec,
+            format!(
+                r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+hooks:
+  before_request:
+    wasm_path: "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+                bad_wasm.display()
+            ),
+        )
+        .unwrap();
+        let args_bad = base_coordinator_args(occupied_addr, Some(bad_spec));
+        assert_eq!(execute_coordinator(&args_bad), ExitCode::from(3));
+
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_code_for_cluster_error_maps_wasm_hook_and_invalid_config_to_3() {
+        let ds_err =
+            ClusterError::DataSync(loadbench_cluster::data_sync::DataSyncError::InvalidConfig(
+                "bad wasm bundle".to_string(),
+            ));
+        assert_eq!(exit_code_for_cluster_error(&ds_err), ExitCode::from(3));
+
+        #[cfg(feature = "wasm-hooks")]
+        {
+            let wasm_err = ClusterError::Runner(loadbench_core::engine::RunnerError::WasmHook(
+                loadbench_core::scripting::WasmHookError::Trap("trap".to_string()),
+            ));
+            assert_eq!(exit_code_for_cluster_error(&wasm_err), ExitCode::from(3));
+        }
+    }
+
+    #[test]
+    fn cli_coordinator_unreadable_auth_secret_files_exit_3_before_binding() {
+        let dir = std::env::temp_dir().join(format!("lb_cli_h1_h4_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+
+        // H4: unreadable web_identity_token_file fails fast with exit 3 before binding.
+        let web_id_spec = dir.join("web_id.yaml");
+        std::fs::write(
+            &web_id_spec,
+            r#"
+version: "1"
+kind: "http"
+target: "https://s3.us-east-1.amazonaws.com"
+auth:
+  aws_sigv4:
+    service: "s3"
+    region: "us-east-1"
+    credentials: "web_identity"
+    role_arn: "arn:aws:iam::123456789012:role/test"
+    web_identity_token_file: "/nonexistent/loadbench_web_id_token"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            execute_coordinator(&base_coordinator_args(occupied_addr, Some(web_id_spec))),
+            ExitCode::from(3)
+        );
+
+        // H1: unreadable mtls_client_rotation files fail fast with exit 3 before binding.
+        let mtls_spec = dir.join("mtls.yaml");
+        std::fs::write(
+            &mtls_spec,
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+auth:
+  mtls_client_rotation:
+    client_cert: "/nonexistent/loadbench_client.crt"
+    client_key: "/nonexistent/loadbench_client.key"
+    refresh_interval: "1s"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            execute_coordinator(&base_coordinator_args(occupied_addr, Some(mtls_spec))),
+            ExitCode::from(3)
+        );
+
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

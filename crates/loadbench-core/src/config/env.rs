@@ -427,6 +427,8 @@ fn coercion_kind_for_pointer(pointer: &str) -> ScalarCoercionKind {
         ["safety", "abort_on", "window"] => ScalarCoercionKind::Duration,
         ["safety", "abort_on", "min_samples"] => ScalarCoercionKind::Integer,
         ["auth", "refresh_interval"] => ScalarCoercionKind::Duration,
+        ["auth", "jwt_assertion", "ttl"] => ScalarCoercionKind::Duration,
+        ["auth", "mtls_client_rotation", "refresh_interval"] => ScalarCoercionKind::Duration,
         ["grpc", "reflection"] => ScalarCoercionKind::Boolean,
         [
             "telemetry",

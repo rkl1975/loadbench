@@ -96,11 +96,82 @@
     "auth": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["refresh_interval", "step"],
+      "description": "Target authentication. At most one token strategy (step | oauth2_client_credentials | jwt_assertion); aws_sigv4 and mtls_client_rotation compose with any. refresh_interval is required with step.",
       "properties": {
         "refresh_interval": { "$ref": "#/$defs/durationOrEnv" },
-        "step": { "$ref": "#/$defs/step" }
-      }
+        "step": { "$ref": "#/$defs/step" },
+        "oauth2_client_credentials": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["token_url", "client_id", "client_secret"],
+          "properties": {
+            "token_url": { "$ref": "#/$defs/stringOrEnv" },
+            "client_id": { "$ref": "#/$defs/stringOrEnv" },
+            "client_secret": { "$ref": "#/$defs/stringOrEnv" },
+            "scope": { "$ref": "#/$defs/stringOrEnv" },
+            "audience": { "$ref": "#/$defs/stringOrEnv" },
+            "auth_method": { "enum": ["client_secret_post", "client_secret_basic"] },
+            "token_var": { "type": "string", "pattern": "^[A-Za-z0-9_]+$" }
+          }
+        },
+        "jwt_assertion": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["private_key_path", "alg", "issuer", "audience"],
+          "properties": {
+            "private_key_path": { "$ref": "#/$defs/stringOrEnv" },
+            "alg": { "enum": ["RS256", "ES256", "EdDSA"] },
+            "kid": { "$ref": "#/$defs/stringOrEnv" },
+            "issuer": { "$ref": "#/$defs/stringOrEnv" },
+            "subject": { "$ref": "#/$defs/stringOrEnv" },
+            "audience": { "$ref": "#/$defs/stringOrEnv" },
+            "ttl": { "$ref": "#/$defs/durationOrEnv" },
+            "token_url": { "$ref": "#/$defs/stringOrEnv" },
+            "scope": { "$ref": "#/$defs/stringOrEnv" },
+            "token_var": { "type": "string", "pattern": "^[A-Za-z0-9_]+$" }
+          }
+        },
+        "aws_sigv4": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["region", "service"],
+          "properties": {
+            "region": { "$ref": "#/$defs/stringOrEnv" },
+            "service": { "$ref": "#/$defs/stringOrEnv" },
+            "credentials": { "enum": ["static", "env", "imds", "web_identity"] },
+            "access_key_id": { "$ref": "#/$defs/stringOrEnv" },
+            "secret_access_key": { "$ref": "#/$defs/stringOrEnv" },
+            "session_token": { "$ref": "#/$defs/stringOrEnv" },
+            "role_arn": { "$ref": "#/$defs/stringOrEnv" },
+            "web_identity_token_file": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        },
+        "mtls_client_rotation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["client_cert", "client_key"],
+          "properties": {
+            "client_cert": { "$ref": "#/$defs/stringOrEnv" },
+            "client_key": { "$ref": "#/$defs/stringOrEnv" },
+            "refresh_interval": { "$ref": "#/$defs/durationOrEnv" }
+          }
+        }
+      },
+      "anyOf": [
+        { "required": ["step"] },
+        { "required": ["oauth2_client_credentials"] },
+        { "required": ["jwt_assertion"] },
+        { "required": ["aws_sigv4"] },
+        { "required": ["mtls_client_rotation"] }
+      ],
+      "not": {
+        "anyOf": [
+          { "required": ["step", "oauth2_client_credentials"] },
+          { "required": ["step", "jwt_assertion"] },
+          { "required": ["oauth2_client_credentials", "jwt_assertion"] }
+        ]
+      },
+      "dependentRequired": { "step": ["refresh_interval"] }
     },
     "grpc": {
       "type": "object",
@@ -206,6 +277,29 @@
           "sensitive_columns": {
             "type": "array",
             "items": { "type": "string", "minLength": 1 }
+          },
+          "object_store": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "endpoint_url": { "$ref": "#/$defs/stringOrEnv" },
+              "region": { "$ref": "#/$defs/stringOrEnv" },
+              "path_style": { "type": "boolean" },
+              "credentials_file": { "$ref": "#/$defs/stringOrEnv" },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "source": { "enum": ["static", "env", "imds", "web_identity"] },
+                  "access_key_id": { "$ref": "#/$defs/stringOrEnv" },
+                  "secret_access_key": { "$ref": "#/$defs/stringOrEnv" },
+                  "session_token": { "$ref": "#/$defs/stringOrEnv" },
+                  "access_token": { "$ref": "#/$defs/stringOrEnv" },
+                  "account_key": { "$ref": "#/$defs/stringOrEnv" },
+                  "sas_token": { "$ref": "#/$defs/stringOrEnv" }
+                }
+              }
+            }
           }
         }
       }
@@ -329,6 +423,28 @@
           "required": ["path"],
           "properties": {
             "path": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "WASM hook module (ABI v1) loaded from a .wasm file; requires the wasm-hooks feature.",
+          "additionalProperties": false,
+          "required": ["wasm_path"],
+          "properties": {
+            "wasm_path": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Standard-base64 WASM hook module (ABI v1, at most 1 MiB decoded); requires the wasm-hooks feature.",
+          "additionalProperties": false,
+          "required": ["wasm_inline"],
+          "properties": {
+            "wasm_inline": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9+/=\\s]+$"
+            }
           }
         }
       ]

@@ -27,7 +27,10 @@ use tokio::sync::{Mutex, Notify, watch};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use super::client_cert::RotatingClientCert;
 use super::dns::{DnsError, SharedDnsResolver};
+use super::sigv4::SigV4Credentials;
+use super::transport_auth::SigV4RequestSigner;
 use crate::safety::{SsrfError, SsrfPolicy};
 
 /// Maximum buffered HTTP response body size (16 MiB).
@@ -423,6 +426,9 @@ pub enum TransportError {
     Interrupted,
     #[error("SSRF policy violation: {0}")]
     Ssrf(#[from] SsrfError),
+    /// Per-request signing (e.g. AWS SigV4) failed; never contains secret material.
+    #[error("request signing error: {0}")]
+    RequestSigning(String),
 }
 
 struct ResponseMeta {
@@ -452,11 +458,21 @@ impl ConnSender {
     }
 }
 
+/// Per-origin `(host, port)` TLS configs, tagged with the client-cert generation they were
+/// built for.
+type OriginTlsConfigs = HashMap<(String, u16), (u64, Arc<ClientConfig>)>;
+
+/// Output of `TransportPool::prepare_request`.
+type PreparedRequest = (Request<Full<Bytes>>, HttpProtocol, bool, HandshakeTimings);
+
 /// Explicit `hyper::client::conn::{http1, http2}` connection pool.
 pub struct TransportPool {
     config: TransportConfig,
     tls_config: Arc<ClientConfig>,
-    origin_tls_configs: std::sync::RwLock<HashMap<(String, u16), Arc<ClientConfig>>>,
+    /// Per-origin configs tagged with the client-cert generation they were built for.
+    origin_tls_configs: std::sync::RwLock<OriginTlsConfigs>,
+    client_cert_resolver: Option<Arc<RotatingClientCert>>,
+    request_signer: Option<Arc<SigV4RequestSigner>>,
     dns: SharedDnsResolver,
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Option<ConnSender>>>>>,
     local_ip_rr: AtomicUsize,
@@ -485,7 +501,59 @@ impl TransportPool {
             shutdown,
             ssrf_policy: None,
             max_response_bytes: MAX_RESPONSE_BODY_BYTES,
+            client_cert_resolver: None,
+            request_signer: None,
         })
+    }
+
+    /// Present the client identity from a [`RotatingClientCert`] on every new TLS handshake
+    /// (`ClientConfig::with_client_cert_resolver`). Rotation never drops pooled connections;
+    /// per-origin configs (and their session-resumption caches) are rebuilt lazily after each
+    /// rotation so resumed sessions cannot keep the old identity.
+    ///
+    /// # Errors
+    /// [`TransportError::TlsConfig`] when [`TlsOptions`] already carries a static client
+    /// certificate / key (the two are mutually exclusive) or the config cannot be built.
+    pub fn with_client_cert_resolver(
+        mut self,
+        resolver: Arc<RotatingClientCert>,
+    ) -> Result<Self, TransportError> {
+        self.tls_config = Arc::new(build_client_config_with_resolver(
+            &self.config.tls,
+            Some(Arc::clone(&resolver)),
+        )?);
+        self.origin_tls_configs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.client_cert_resolver = Some(resolver);
+        Ok(self)
+    }
+
+    /// Sign every request with `signer` (AWS SigV4) inside `prepare_request`, after
+    /// `before_request` hook mutations (applied by the caller before `execute`) and after
+    /// `Host` / cookie / multipart `Content-Type` insertion.
+    pub fn set_request_signer(&mut self, signer: Arc<SigV4RequestSigner>) {
+        self.request_signer = Some(signer);
+    }
+
+    /// Builder form of [`Self::set_request_signer`].
+    #[must_use]
+    pub fn with_request_signer(mut self, signer: Arc<SigV4RequestSigner>) -> Self {
+        self.set_request_signer(signer);
+        self
+    }
+
+    /// The configured per-request signer, if any.
+    #[must_use]
+    pub fn request_signer(&self) -> Option<&Arc<SigV4RequestSigner>> {
+        self.request_signer.as_ref()
+    }
+
+    /// The configured rotating client-certificate resolver, if any.
+    #[must_use]
+    pub fn client_cert_resolver(&self) -> Option<&Arc<RotatingClientCert>> {
+        self.client_cert_resolver.as_ref()
     }
 
     /// Attach an [`SsrfPolicy`] to enforce pre-connect canonical CIDR filtering and IP pinning.
@@ -519,20 +587,34 @@ impl TransportPool {
         port: u16,
     ) -> Result<Arc<ClientConfig>, TransportError> {
         let key = (host.to_ascii_lowercase(), port);
-        if let Some(existing) = self
+        let generation = self
+            .client_cert_resolver
+            .as_ref()
+            .map_or(0, |r| r.generation());
+        if let Some((built_for, existing)) = self
             .origin_tls_configs
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(&key)
+            && *built_for == generation
         {
             return Ok(Arc::clone(existing));
         }
-        let built = Arc::new(build_client_config(&self.config.tls)?);
+        let built = Arc::new(build_client_config_with_resolver(
+            &self.config.tls,
+            self.client_cert_resolver.clone(),
+        )?);
         let mut guard = self
             .origin_tls_configs
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        Ok(Arc::clone(guard.entry(key).or_insert(built)))
+        let entry = guard
+            .entry(key)
+            .or_insert_with(|| (generation, Arc::clone(&built)));
+        if entry.0 != generation {
+            *entry = (generation, built);
+        }
+        Ok(Arc::clone(&entry.1))
     }
 
     /// Return the [`ShutdownController`] attached to this pool.
@@ -581,6 +663,21 @@ impl TransportPool {
         cookies: Option<&VuCookieJar>,
         ssrf_policy: Option<&SsrfPolicy>,
     ) -> Result<TransportResponse, TransportError> {
+        self.execute_hop(vu_id, slot, req, cookies, ssrf_policy, true)
+            .await
+    }
+
+    /// Like [`Self::execute_with_policy`], with per-request signing controlled by `sign`
+    /// (redirect hops that left the original origin are never signed).
+    pub(crate) async fn execute_hop(
+        &self,
+        vu_id: u64,
+        slot: usize,
+        req: TransportRequest,
+        cookies: Option<&VuCookieJar>,
+        ssrf_policy: Option<&SsrfPolicy>,
+        sign: bool,
+    ) -> Result<TransportResponse, TransportError> {
         if self.shutdown.is_shutting_down() {
             self.shutdown.record_interrupted();
             return Err(TransportError::Interrupted);
@@ -591,7 +688,7 @@ impl TransportPool {
         let req_timeout = self.config.timeouts.request;
         let overall_start = Instant::now();
 
-        let fut = self.execute_inner(vu_id, slot, req, cookies, ssrf_policy, overall_start);
+        let fut = self.execute_inner(vu_id, slot, req, cookies, ssrf_policy, overall_start, sign);
 
         tokio::select! {
             biased;
@@ -611,6 +708,7 @@ impl TransportPool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_inner(
         &self,
         vu_id: u64,
@@ -619,6 +717,7 @@ impl TransportPool {
         cookies: Option<&VuCookieJar>,
         ssrf_policy: Option<&SsrfPolicy>,
         overall_start: Instant,
+        sign: bool,
     ) -> Result<TransportResponse, TransportError> {
         let scheme = req
             .uri
@@ -669,9 +768,25 @@ impl TransportPool {
             Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(None))))
         };
 
+        let signing = match (&self.request_signer, sign) {
+            (Some(signer), true) => {
+                let creds = signer
+                    .credentials()
+                    .await
+                    .map_err(|e| TransportError::RequestSigning(e.to_string()))?;
+                Some((Arc::clone(signer), creds))
+            }
+            _ => None,
+        };
+
         let url = Url::parse(&req.uri.to_string()).ok();
-        let (hyper_req, protocol, conn_reused, handshake) =
-            self.prepare_request(&req, &authority, url.as_ref(), cookies);
+        let (hyper_req, protocol, conn_reused, handshake) = self.prepare_request(
+            &req,
+            &authority,
+            url.as_ref(),
+            cookies,
+            signing.as_ref().map(|(s, c)| (s.as_ref(), c.as_ref())),
+        )?;
         let _ = (protocol, conn_reused, handshake);
 
         let mut conn_guard = slot_lock.lock().await;
@@ -759,7 +874,8 @@ impl TransportPool {
         authority: &str,
         url: Option<&Url>,
         cookies: Option<&VuCookieJar>,
-    ) -> (Request<Full<Bytes>>, HttpProtocol, bool, HandshakeTimings) {
+        signing: Option<(&SigV4RequestSigner, &SigV4Credentials)>,
+    ) -> Result<PreparedRequest, TransportError> {
         let mut headers = req.headers.clone();
         if !headers.contains_key(HOST)
             && let Ok(val) = HeaderValue::from_str(authority)
@@ -783,6 +899,14 @@ impl TransportPool {
             }
         };
 
+        // SigV4 runs last: after hook mutations (already in `req.headers`), Host, cookies and
+        // multipart Content-Type, so every header on the wire is covered by SignedHeaders.
+        if let Some((signer, creds)) = signing {
+            signer
+                .sign_with(&req.method, &req.uri, &mut headers, &body_bytes, creds)
+                .map_err(|e| TransportError::RequestSigning(e.to_string()))?;
+        }
+
         let path_and_query = req
             .uri
             .path_and_query()
@@ -798,12 +922,12 @@ impl TransportPool {
             .body(Full::new(body_bytes))
             .expect("valid hyper request");
 
-        (
+        Ok((
             hyper_req,
             HttpProtocol::Http1,
             false,
             HandshakeTimings::default(),
-        )
+        ))
     }
 
     async fn collect_response(
@@ -1012,6 +1136,15 @@ pub fn validate_tls_options(opts: &TlsOptions) -> Result<(), TransportError> {
 }
 
 pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, TransportError> {
+    build_client_config_with_resolver(opts, None)
+}
+
+/// Build a `ClientConfig`; when `resolver` is set the client identity comes from it
+/// (`with_client_cert_resolver`) and `opts` must not carry a static client cert / key.
+pub(crate) fn build_client_config_with_resolver(
+    opts: &TlsOptions,
+    resolver: Option<Arc<RotatingClientCert>>,
+) -> Result<ClientConfig, TransportError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -1032,8 +1165,15 @@ pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, Tra
     }
 
     let builder = ClientConfig::builder().with_root_certificates(roots);
-    let mut cfg = match (&opts.client_cert_pem, &opts.client_key_pem) {
-        (Some(cert_pem), Some(key_pem)) => {
+    let mut cfg = match (resolver, &opts.client_cert_pem, &opts.client_key_pem) {
+        (Some(resolver), None, None) => builder.with_client_cert_resolver(resolver),
+        (Some(_), _, _) => {
+            return Err(TransportError::TlsConfig(
+                "mtls_client_rotation cannot be combined with a static client certificate"
+                    .to_owned(),
+            ));
+        }
+        (None, Some(cert_pem), Some(key_pem)) => {
             let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
@@ -1043,7 +1183,7 @@ pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, Tra
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| TransportError::TlsConfig(e.to_string()))?
         }
-        (None, None) => builder.with_no_client_auth(),
+        (None, None, None) => builder.with_no_client_auth(),
         _ => {
             return Err(TransportError::TlsConfig(
                 "both client_cert_pem and client_key_pem must be provided for mTLS".to_owned(),

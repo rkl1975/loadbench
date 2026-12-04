@@ -775,6 +775,8 @@ fn coordinator_oidc_verifier(
 /// Running coordinator consoles (embedded dashboard and/or interactive TUI).
 #[derive(Default)]
 struct CoordinatorConsole {
+    /// Set when the TUI's Ctrl+C key was pressed: treated as `SIGINT` (exit `130`).
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "tui")]
     tui: Option<(
         watch::Sender<bool>,
@@ -816,8 +818,11 @@ impl CoordinatorConsole {
         #[cfg(feature = "tui")]
         if ui.tui {
             if crate::tui::is_interactive_tty() {
-                let (controller, feeder) =
-                    crate::tui::spawn_coordinator_tui_controller(Arc::clone(state), label);
+                let (controller, feeder) = crate::tui::spawn_coordinator_tui_controller(
+                    Arc::clone(state),
+                    label,
+                    Arc::clone(&console.interrupted),
+                );
                 let (finished_tx, finished_rx) = watch::channel(false);
                 let handle = tokio::spawn(async move {
                     let _ = crate::tui::run_controlled_tui(controller, finished_rx).await;
@@ -830,6 +835,11 @@ impl CoordinatorConsole {
         #[cfg(not(feature = "tui"))]
         let _ = (ui, state, label);
         Ok(console)
+    }
+
+    /// Whether the TUI's Ctrl+C key was pressed (a `SIGINT` for the exit code).
+    fn interrupted(&self) -> bool {
+        self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Resolves when the user leaves the TUI; never resolves without a TUI.
@@ -1447,6 +1457,8 @@ async fn execute_coordinator_with_spec(
     if let Some(auth) = auth_handle {
         auth.stop().await;
     }
+    // The TUI's Ctrl+C key is a SIGINT (D1): it stops the run and exits 130, not 2.
+    ctrl_c_aborted |= console.interrupted();
     console.finish().await;
 
     if !spec.teardown.is_empty() {

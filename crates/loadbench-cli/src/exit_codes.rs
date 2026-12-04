@@ -69,6 +69,24 @@ pub(crate) fn load_run_exit_code(
     }
 }
 
+/// Stderr note printed when a `SIGINT` (`130`) supersedes a circuit-breaker / cost-cap abort
+/// (`2`) in the same run: the exit code alone would hide that the breaker also tripped.
+pub(crate) const SIGINT_SUPERSEDES_ABORT_NOTE: &str =
+    "note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)";
+
+/// The [`SIGINT_SUPERSEDES_ABORT_NOTE`] when both a `SIGINT` and an abort happened, else `None`.
+#[must_use]
+pub(crate) fn sigint_supersedes_abort_note(sigint: bool, aborted: bool) -> Option<&'static str> {
+    (sigint && aborted).then_some(SIGINT_SUPERSEDES_ABORT_NOTE)
+}
+
+/// Print [`SIGINT_SUPERSEDES_ABORT_NOTE`] to stderr when both a `SIGINT` and an abort happened.
+pub(crate) fn print_sigint_supersedes_abort_note(sigint: bool, aborted: bool) {
+    if let Some(note) = sigint_supersedes_abort_note(sigint, aborted) {
+        eprintln!("{note}");
+    }
+}
+
 /// Process-wide `SIGINT` latch for commands whose runners are owned by `loadbench-core`
 /// (`find-limit` probes and cooldowns, `replay`, `run --repeat` cooldowns, `schedule` cron waits).
 ///
@@ -94,25 +112,27 @@ impl SigintLatch {
         let signal = ShutdownSignal::new(workload, ShutdownController::new());
         let listener_signal = Arc::clone(&signal);
         #[cfg(unix)]
-        let task = {
-            let stream =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-            tokio::spawn(async move {
-                let Some(mut stream) = stream else {
-                    return;
-                };
-                while stream.recv().await.is_some() {
-                    listener_signal.handle_sigint();
-                }
-            })
-        };
+        let task = spawn_sigint_listener(
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()),
+            listener_signal,
+        );
         #[cfg(not(unix))]
-        let task = tokio::spawn(async move {
-            while tokio::signal::ctrl_c().await.is_ok() {
-                listener_signal.handle_sigint();
-            }
-        });
+        let task = tokio::spawn(ctrl_c_loop(listener_signal));
         Self { signal, task }
+    }
+
+    /// Forward every `SIGINT` this latch has seen or will see (1st = graceful stop, 2nd = hard
+    /// stop) to `target`, e.g. a runner whose own listener is not installed (`run(false)` under
+    /// the TUI, `schedule` iterations, `find-limit` probes). Use it only where `target` has no
+    /// listener of its own, or every `SIGINT` is counted twice. Stops when the guard is dropped.
+    pub(crate) fn forward_to(&self, target: Arc<ShutdownSignal>) -> SigintForwarder {
+        forward_sigints(Arc::clone(&self.signal), target)
+    }
+
+    /// A cloneable handle for forwarding from `'static` contexts (e.g. a runner factory).
+    #[must_use]
+    pub(crate) fn source(&self) -> Arc<ShutdownSignal> {
+        Arc::clone(&self.signal)
     }
 
     /// Whether a `SIGINT` has been received since the latch was installed.
@@ -146,9 +166,78 @@ impl Drop for SigintLatch {
     }
 }
 
+/// Listen on a registered `SIGINT` stream; if registration failed, warn and fall back to
+/// [`tokio::signal::ctrl_c`] so `SIGINT` is still observed (and exit `130` still reported).
+#[cfg(unix)]
+fn spawn_sigint_listener(
+    registration: std::io::Result<tokio::signal::unix::Signal>,
+    signal: Arc<ShutdownSignal>,
+) -> tokio::task::JoinHandle<()> {
+    match registration {
+        Ok(mut stream) => tokio::spawn(async move {
+            while stream.recv().await.is_some() {
+                signal.handle_sigint();
+            }
+        }),
+        Err(err) => {
+            eprintln!(
+                "warning: failed to register a SIGINT handler ({err}); falling back to tokio::signal::ctrl_c()"
+            );
+            tokio::spawn(ctrl_c_loop(signal))
+        }
+    }
+}
+
+async fn ctrl_c_loop(signal: Arc<ShutdownSignal>) {
+    while tokio::signal::ctrl_c().await.is_ok() {
+        signal.handle_sigint();
+    }
+}
+
+/// Guard of a [`SigintLatch::forward_to`] task; aborts forwarding on drop.
+pub(crate) struct SigintForwarder(tokio::task::JoinHandle<()>);
+
+impl Drop for SigintForwarder {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Forward `source`'s `SIGINT`s (one `handle_sigint` per stage it reached through a genuine
+/// `SIGINT`) to `target`. `SIGINT`s already received are forwarded synchronously, before this
+/// returns, so a caller that forwards and then starts a run never misses one.
+pub(crate) fn forward_sigints(
+    source: Arc<ShutdownSignal>,
+    target: Arc<ShutdownSignal>,
+) -> SigintForwarder {
+    let mut rx = source.subscribe();
+    let mut forwarded = 0u8;
+    let mut catch_up = move |rx: &mut tokio::sync::watch::Receiver<u8>| {
+        let stage = *rx.borrow_and_update();
+        let reached = if source.sigint_triggered() { stage } else { 0 };
+        while forwarded < reached {
+            target.handle_sigint();
+            forwarded += 1;
+        }
+        forwarded >= 2
+    };
+    let done = catch_up(&mut rx);
+    SigintForwarder(tokio::spawn(async move {
+        if done {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if catch_up(&mut rx) {
+                break;
+            }
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn frozen_v1_exit_codes_are_0_1_2_3_4_130() {
@@ -180,6 +269,82 @@ mod tests {
         assert_eq!(load_run_exit_code(true, false, Some(4), true), 130);
         // SIGINT + breaker: SIGINT wins.
         assert_eq!(load_run_exit_code(true, true, None, true), 130);
+    }
+
+    #[test]
+    fn sigint_supersedes_abort_note_only_when_both_happened() {
+        assert_eq!(
+            sigint_supersedes_abort_note(true, true),
+            Some("note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)")
+        );
+        assert_eq!(sigint_supersedes_abort_note(true, false), None);
+        assert_eq!(sigint_supersedes_abort_note(false, true), None);
+        assert_eq!(sigint_supersedes_abort_note(false, false), None);
+    }
+
+    fn fresh_signal() -> Arc<ShutdownSignal> {
+        ShutdownSignal::new(ShutdownController::new(), ShutdownController::new())
+    }
+
+    #[tokio::test]
+    async fn forwarder_relays_first_and_second_sigint_but_not_internal_stops() {
+        let latch = SigintLatch::spawn();
+        let target = fresh_signal();
+        let _fwd = latch.forward_to(Arc::clone(&target));
+        // An internal (non-SIGINT) stop of the latch is never forwarded.
+        latch.signal().trigger_graceful_stop();
+        tokio::task::yield_now().await;
+        assert_eq!(target.stage(), 0);
+        assert!(!target.sigint_triggered());
+
+        let latch = SigintLatch::spawn();
+        let mut rx = target.subscribe();
+        let _fwd = latch.forward_to(Arc::clone(&target));
+        latch.signal().handle_sigint();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| *s == 1))
+            .await
+            .expect("first SIGINT forwarded")
+            .expect("watch open");
+        assert!(target.sigint_triggered());
+        latch.signal().handle_sigint();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| *s == 2))
+            .await
+            .expect("second SIGINT forwarded as a hard stop")
+            .expect("watch open");
+    }
+
+    #[tokio::test]
+    async fn forwarder_replays_an_already_received_sigint_synchronously() {
+        let latch = SigintLatch::spawn();
+        latch.signal().handle_sigint();
+        let target = fresh_signal();
+        let _fwd = latch.forward_to(Arc::clone(&target));
+        // No await needed: the pending SIGINT reached the target before forward_to returned.
+        assert!(target.sigint_triggered());
+        assert_eq!(target.stage(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_forwarder_stops_forwarding() {
+        let latch = SigintLatch::spawn();
+        let target = fresh_signal();
+        drop(latch.forward_to(Arc::clone(&target)));
+        latch.signal().handle_sigint();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!target.sigint_triggered());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_sigint_registration_falls_back_to_a_ctrl_c_listener() {
+        let signal = fresh_signal();
+        let task = spawn_sigint_listener(Err(std::io::Error::other("injected")), signal);
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "fallback ctrl_c listener keeps running"
+        );
+        task.abort();
     }
 
     #[tokio::test]

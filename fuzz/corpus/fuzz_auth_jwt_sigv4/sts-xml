@@ -1,0 +1,4 @@
+<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>
+<AccessKeyId>AKIATESTNOTREAL00000</AccessKeyId><SecretAccessKey>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</SecretAccessKey>
+<SessionToken>dummy-session</SessionToken><Expiration>2026-01-01T00:00:00Z</Expiration>
+</Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>

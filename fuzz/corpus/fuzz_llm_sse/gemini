@@ -1,0 +1,2 @@
+ûdata: {"candidates":[{"content":{"parts":[{"text":"Hi"},{"functionCall":{"name":"get_weather","args":{"city":"Oslo"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}
+

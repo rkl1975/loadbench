@@ -1,0 +1,237 @@
+name: Fuzz
+
+# Bounded continuous fuzzing of the 9 cargo-fuzz (libFuzzer) targets in the isolated fuzz/
+# workspace (ADR-0016 Driver 2/3, M10 #160 / #161 / #182 / #162).
+#
+# Triggers: manual `workflow_dispatch` only while the repository is private (ADR-0017).
+# Budget: each matrix leg runs one target for `max_total_time` seconds after an ASan build.
+#   * 300 s (default) is the private-safe setting for ad-hoc runs.
+#   * 900 s is the public-repo nightly setting: 9 targets x (900 s + nightly ASan compile)
+#     ~= 4,860-5,400 runner-min/month, which assumes $0 public-repo runner billing and exceeds
+#     private-repo quotas.
+on:
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "libFuzzer -max_total_time per target, seconds (300 private-safe; 900 public nightly)"
+        type: number
+        default: 300
+      upload_raw_crash_inputs:
+        description: "Also upload raw crash inputs (private triage only; reports are always redacted)"
+        type: boolean
+        default: false
+  # Enable when repo is public (ADR-0017): nightly run of all 9 targets at 900 s each. Scheduled
+  # runs carry no inputs, so MAX_TOTAL_TIME below falls back to 900 and raw crash inputs are
+  # never uploaded.
+  # schedule:
+  #   - cron: "17 3 * * *"
+
+permissions: {}
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # `inputs` is empty on `schedule`, so scheduled (public) runs use the 900 s budget.
+  MAX_TOTAL_TIME: ${{ inputs.max_total_time || 900 }}
+  # Cap on the cached, fuzzer-grown corpus per target.
+  CORPUS_CAP_BYTES: "52428800" # 50 MiB
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_yaml_spec
+          - fuzz_ssrf_ip
+          - fuzz_feeder_idx_csv
+          - fuzz_cluster_proto
+          - fuzz_wasm_hook
+          - fuzz_mcp_sandbox
+          - fuzz_auth_jwt_sigv4
+          - fuzz_llm_sse
+          - fuzz_replay_and_http_auth
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: nightly
+
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-fuzz
+
+      - name: Verify cargo-fuzz (fallback install)
+        run: |
+          if ! cargo +nightly fuzz --version; then
+            cargo install cargo-fuzz --locked
+            cargo +nightly fuzz --version
+          fi
+
+      # Fuzzer-grown corpus, merged over the committed seeds in fuzz/corpus/<target>/ and pruned
+      # to CORPUS_CAP_BYTES before it is saved.
+      - name: Restore corpus cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      # AddressSanitizer is cargo-fuzz's default sanitizer; it is passed explicitly for clarity.
+      - name: Build target (nightly, ASan)
+        run: cargo +nightly fuzz build --sanitizer address "$TARGET"
+
+      - name: Run libFuzzer
+        id: run
+        run: |
+          case "$MAX_TOTAL_TIME" in
+            ''|*[!0-9]*) echo "max_total_time must be a positive integer" >&2; exit 2 ;;
+          esac
+          mkdir -p "fuzz/artifacts/$TARGET"
+          set +e
+          cargo +nightly fuzz run --sanitizer address "$TARGET" -- \
+            -max_total_time="$MAX_TOTAL_TIME" \
+            -rss_limit_mb=2048 \
+            -timeout=60 \
+            -print_final_stats=1 > fuzz-run.log 2>&1
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          # Never echo the raw log: libFuzzer prints crash inputs (hex / Base64) and assertion
+          # messages can embed input bytes. Only the final stats are safe to show.
+          grep -E '^stat::' fuzz-run.log || true
+          echo "libFuzzer exit status: $status"
+
+      - name: Redact crash reports
+        if: always()
+        run: |
+          mkdir -p crash-report
+          shopt -s nullglob
+          files=(fuzz/artifacts/"$TARGET"/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No crash artifacts for $TARGET."
+            exit 0
+          fi
+          # Sanitized, truncated stack trace: stack frames, the panic location (message dropped,
+          # since it may embed input bytes) and sanitizer SUMMARY lines only. Hex dumps, Base64
+          # inputs and assertion messages are never kept.
+          {
+            grep -E '^[[:space:]]*#[0-9]+ ' fuzz-run.log \
+              | sed -E 's/[^[:print:]]//g' | cut -c1-200 | head -n 40 || true
+            grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log | head -n 1 || true
+            grep -E '^SUMMARY: ' fuzz-run.log | sed -E 's/[^[:print:]]//g' | cut -c1-200 | head -n 3 || true
+          } > crash-report/trace.txt
+          for f in "${files[@]}"; do
+            sha=$(sha256sum "$f" | cut -d' ' -f1)
+            kind=$(basename "$f" | cut -d- -f1)
+            size=$(stat -c %s "$f")
+            jq -n --arg target "$TARGET" --arg sha256 "$sha" --arg kind "$kind" \
+              --argjson size "$size" --rawfile trace crash-report/trace.txt \
+              --arg run_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              '{target: $target, kind: $kind, sha256: $sha256, size_bytes: $size, run_url: $run_url, trace: $trace}' \
+              > "crash-report/${kind}-${sha}.json"
+          done
+          ls -1 crash-report
+
+      - name: Upload redacted crash report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash-report-${{ matrix.target }}
+          path: crash-report/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload raw crash inputs (opt-in, private triage)
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_raw_crash_inputs }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash-inputs-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Prune corpus to cap
+        if: always()
+        run: |
+          dir="fuzz/corpus/$TARGET"
+          [ -d "$dir" ] || exit 0
+          size() { du -sb "$dir" | cut -f1; }
+          if [ "$(size)" -gt "$CORPUS_CAP_BYTES" ]; then
+            # Minimize first (bounded), then drop the largest inputs until under the cap.
+            timeout 300 cargo +nightly fuzz cmin --sanitizer address "$TARGET" > /dev/null 2>&1 || true
+            while [ "$(size)" -gt "$CORPUS_CAP_BYTES" ]; do
+              largest=$(find "$dir" -type f -printf '%s %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
+              [ -n "$largest" ] || break
+              rm -f -- "$largest"
+            done
+          fi
+          echo "corpus: $(find "$dir" -type f | wc -l) files, $(size) bytes"
+
+      - name: Fail on crash
+        if: ${{ steps.run.outputs.status != '' && steps.run.outputs.status != '0' }}
+        run: |
+          echo "::error::$TARGET found a crash / leak / timeout (see the redacted report artifact)."
+          exit 1
+
+  # Files deduplicated GitHub issues for scheduled crashes on main. Dormant while the repository
+  # is private: `schedule` is commented out above, so this job never runs on manual dispatches.
+  report:
+    name: Report crashes
+    needs: fuzz
+    if: ${{ always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Download redacted crash reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: fuzz-crash-report-*
+          path: reports
+          merge-multiple: true
+
+      - name: Create or deduplicate issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          reports=(reports/*.json)
+          if [ "${#reports[@]}" -eq 0 ]; then
+            echo "No crash reports."
+            exit 0
+          fi
+          gh label create fuzz --color B60205 --description "cargo-fuzz crash" --force > /dev/null
+          for r in "${reports[@]}"; do
+            target=$(jq -r .target "$r")
+            sha=$(jq -r .sha256 "$r")
+            kind=$(jq -r .kind "$r")
+            short=${sha:0:12}
+            title="fuzz: ${kind} in ${target} (${short})"
+            # Deduplicate on the crash-input digest among open fuzz issues.
+            existing=$(gh issue list --state open --label fuzz --search "${sha} in:body" --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              echo "Crash ${short} already tracked in #${existing}; skipping."
+              continue
+            fi
+            # Body: target, digest, size, run link and the sanitized trace only; never raw input.
+            jq -r '"Target: `\(.target)`\nKind: `\(.kind)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nReproduce locally with the corpus and `cargo +nightly fuzz run \(.target)`; see fuzz/README.md."' \
+              "$r" > body.md
+            gh issue create --title "$title" --label fuzz --body-file body.md
+          done

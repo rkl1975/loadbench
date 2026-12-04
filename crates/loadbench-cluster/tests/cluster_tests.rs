@@ -235,6 +235,8 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -512,6 +514,8 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 3);
@@ -1466,6 +1470,8 @@ scenarios:
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -1804,6 +1810,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -1938,6 +1946,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -2097,6 +2107,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -2452,6 +2464,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -2617,6 +2631,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -2720,6 +2736,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2966,6 +2984,8 @@ scenarios:
                     max_estimated_cost_nano_usd: None,
                     llm_operator_managed: false,
                     llm_operator_pricing: Vec::new(),
+                    feeder_shards: Vec::new(),
+                    feeder_secrets: Vec::new(),
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3040,6 +3060,8 @@ scenarios:
                     max_estimated_cost_nano_usd: None,
                     llm_operator_managed: false,
                     llm_operator_pricing: Vec::new(),
+                    feeder_shards: Vec::new(),
+                    feeder_secrets: Vec::new(),
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3189,6 +3211,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -3330,6 +3354,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -3589,6 +3615,8 @@ scenarios:
                 max_estimated_cost_nano_usd: None,
                 llm_operator_managed: false,
                 llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
             })
             .await;
 
@@ -3846,6 +3874,8 @@ scenarios:
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4308,6 +4338,8 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 3);
@@ -4679,6 +4711,8 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -4814,6 +4848,8 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4983,6 +5019,8 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 1);
@@ -5201,6 +5239,8 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);
@@ -5401,6 +5441,7 @@ async fn workers_without_llm_are_refused_for_llm_specs() {
                 m5_spec: true,
                 wasm_hooks: false,
                 llm: false,
+                feeder_sharding: true,
             }),
         })
         .await
@@ -5502,6 +5543,7 @@ async fn required_spec_features_and_policy_parity_enforce_llm_for_cost_controls(
                 m5_spec: true,
                 wasm_hooks: false,
                 llm: false,
+                feeder_sharding: true,
             }),
         })
         .await

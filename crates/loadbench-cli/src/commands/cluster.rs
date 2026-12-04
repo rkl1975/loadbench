@@ -1299,6 +1299,8 @@ async fn execute_coordinator_with_spec(
             max_estimated_cost_nano_usd: effective.max_estimated_cost_usd,
             llm_operator_managed,
             llm_operator_pricing,
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await
     {
@@ -2060,6 +2062,8 @@ scenarios:
                     max_estimated_cost_nano_usd: None,
                     llm_operator_managed: false,
                     llm_operator_pricing: Vec::new(),
+                    feeder_shards: Vec::new(),
+                    feeder_secrets: Vec::new(),
                 })
                 .await;
 

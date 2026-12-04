@@ -103,6 +103,8 @@ struct RegisteredWorker {
     active_vus: u64,
     sent_requests: u64,
     features: CompiledFeatures,
+    /// Worker reported `CompiledFeatures.feeder_sharding` (M9 #151).
+    feeder_sharding: bool,
 }
 
 /// Shared coordinator state.
@@ -848,6 +850,7 @@ impl CoordinatorState {
         template: &StartRunCommand,
         workload: ClusterWorkload,
         now_ms: u64,
+        require_feeder_sharding: bool,
     ) -> Result<
         (
             Vec<(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)>,
@@ -901,6 +904,22 @@ impl CoordinatorState {
             }
         }
 
+        if require_feeder_sharding {
+            let mut lacking: Vec<&String> = workers
+                .iter()
+                .filter(|(_, w)| !w.feeder_sharding)
+                .map(|(id, _)| id)
+                .collect();
+            lacking.sort();
+            if let Some(worker_id) = lacking.first() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id: (*worker_id).clone(),
+                    feature: "feeder-sharding".to_string(),
+                    capability: "feeder_shards".to_string(),
+                });
+            }
+        }
+
         planner.set_workload(workload);
         let slices = planner.compute_slices();
         let schedule = planner.compute_start_schedule(now_ms);
@@ -926,7 +945,12 @@ impl CoordinatorState {
     ///
     /// Fails closed before mutating `run_dispatched` or `llm_cost_cap_nano_usd` or sending any
     /// command when the coordinator or any worker lacks required capabilities.
-    pub async fn try_broadcast_start_run(&self, cmd: StartRunCommand) -> Result<u32, ClusterError> {
+    pub async fn try_broadcast_start_run(
+        &self,
+        mut cmd: StartRunCommand,
+    ) -> Result<u32, ClusterError> {
+        let sources = self.prepare_feeder_sharding(&mut cmd).await?;
+        let require_sharding = !sources.is_empty() || !cmd.feeder_secrets.is_empty();
         let (targets, slices, _) = self
             .prepare_start_run_slices_checked(
                 &cmd,
@@ -938,11 +962,56 @@ impl CoordinatorState {
                     connections: cmd.connections,
                 },
                 unix_ms_now(),
+                require_sharding,
             )
             .await?;
+        let shards = crate::feeder_shard::plan_feeder_shards(
+            &sources,
+            &slices,
+            crate::feeder_shard::feeder_base_seed(&cmd.run_id),
+        )?;
         Ok(self
-            .send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms)
+            .send_sharded_start_targets(&cmd, &targets, &slices, cmd.start_at_unix_ms, &shards)
             .await)
+    }
+
+    /// M9 #151: strip feeder `object_store` credentials out of `cmd.spec_yaml` into
+    /// `cmd.feeder_secrets`, and load the row index of every shardable indexed feeder (using
+    /// the credentials before they are stripped, through `operator_policy ∩ spec.safety`).
+    ///
+    /// Called by the `try_broadcast_start_run*` entry points; public for inspection/tests.
+    ///
+    /// # Errors
+    /// [`ClusterError::DataSync`] when `spec_yaml` is not a valid serialized worker spec.
+    pub async fn prepare_feeder_sharding(
+        &self,
+        cmd: &mut StartRunCommand,
+    ) -> Result<Vec<crate::feeder_shard::FeederShardSource>, ClusterError> {
+        if cmd.spec_yaml.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut spec: Spec = serde_json::from_str(&cmd.spec_yaml).map_err(|e| {
+            ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
+                "invalid serialized worker spec: {e}"
+            )))
+        })?;
+        if spec.feeders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let effective = self.operator_policy.intersect(&spec.safety);
+        let ssrf = ssrf_policy_from_effective_policy(&effective);
+        let redactor = loadbench_core::safety::Redactor::new();
+        let sources = crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor).await;
+        let secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
+        if !secrets.is_empty() {
+            cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {
+                ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
+                    "failed to serialize worker spec: {e}"
+                )))
+            })?;
+            cmd.feeder_secrets.extend(secrets);
+        }
+        Ok(sources)
     }
 
     /// Validate coordinator and every target worker's capabilities against `cmd`, then shard and
@@ -952,8 +1021,10 @@ impl CoordinatorState {
     /// command when the coordinator or any worker lacks required capabilities.
     pub async fn try_broadcast_start_run_scheduled(
         &self,
-        cmd: StartRunCommand,
+        mut cmd: StartRunCommand,
     ) -> Result<(u32, StartSchedule), ClusterError> {
+        let sources = self.prepare_feeder_sharding(&mut cmd).await?;
+        let require_sharding = !sources.is_empty() || !cmd.feeder_secrets.is_empty();
         let now_ms = unix_ms_now();
         let (targets, slices, schedule) = self
             .prepare_start_run_slices_checked(
@@ -966,10 +1037,16 @@ impl CoordinatorState {
                     connections: cmd.connections,
                 },
                 now_ms,
+                require_sharding,
             )
             .await?;
+        let shards = crate::feeder_shard::plan_feeder_shards(
+            &sources,
+            &slices,
+            crate::feeder_shard::feeder_base_seed(&cmd.run_id),
+        )?;
         let delivered = self
-            .send_sharded_start_targets(&cmd, &targets, &slices, schedule.start_at_unix_ms)
+            .send_sharded_start_targets(&cmd, &targets, &slices, schedule.start_at_unix_ms, &shards)
             .await;
         Ok((delivered, schedule))
     }
@@ -1015,6 +1092,7 @@ impl CoordinatorState {
         targets: &[(mpsc::Sender<Result<ControlCommand, Status>>, WorkerSlice)],
         slices: &[WorkerSlice],
         start_at_unix_ms: u64,
+        feeder_shards: &HashMap<String, Vec<crate::pb::FeederShardMsg>>,
     ) -> u32 {
         let vu_offsets = assign_global_vu_offsets(slices);
         // #181: shard the global nano-USD LLM budget deterministically as `floor(cap / W)` so the
@@ -1046,6 +1124,11 @@ impl CoordinatorState {
                     max_estimated_cost_nano_usd: worker_cost_cap,
                     llm_operator_managed: template.llm_operator_managed,
                     llm_operator_pricing: template.llm_operator_pricing.clone(),
+                    feeder_shards: feeder_shards
+                        .get(&slice.worker_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    feeder_secrets: template.feeder_secrets.clone(),
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -1471,6 +1554,7 @@ impl ClusterService for CoordinatorService {
 
         let hb_ms = u64::try_from(self.state.heartbeat_interval.as_millis()).unwrap_or(5_000);
         let lease_ms = hb_ms.saturating_mul(3);
+        let feeder_sharding = req.features.as_ref().is_some_and(|f| f.feeder_sharding);
         let features = req
             .features
             .map(|f| CompiledFeatures {
@@ -1551,6 +1635,7 @@ impl ClusterService for CoordinatorService {
                 }
                 w.last_heartbeat_unix_ms = unix_ms_now();
                 w.features = features;
+                w.feeder_sharding = feeder_sharding;
             })
             .or_insert(RegisteredWorker {
                 control_tx: None,
@@ -1558,6 +1643,7 @@ impl ClusterService for CoordinatorService {
                 active_vus: 0,
                 sent_requests: 0,
                 features,
+                feeder_sharding,
             });
         drop(workers);
         drop(bound);
@@ -2681,6 +2767,7 @@ pub async fn run_worker_session_with_options(
             llm: compiled.llm,
             m5_spec: compiled.m5_spec,
             wasm_hooks: compiled.wasm_hooks,
+            feeder_sharding: true,
         }),
     });
     if !token.is_empty()
@@ -3168,6 +3255,16 @@ async fn execute_worker_spec_run(
         .and_then(loadbench_core::config::AuthConfig::worker_side);
     worker_spec.telemetry = None;
 
+    // M9 #151: feeder object-store credentials arrive outside `spec_yaml`; taint + re-inject.
+    crate::feeder_shard::inject_feeder_object_store_secrets(
+        &mut worker_spec,
+        &start.feeder_secrets,
+        runtime_state.secret_store.redactor(),
+    )
+    .map_err(ClusterError::DataSync)?;
+    let feeder_shards = crate::feeder_shard::shards_from_msgs(&start.feeder_shards)
+        .map_err(ClusterError::DataSync)?;
+
     apply_slice_to_worker_spec(
         &mut worker_spec,
         clamped_rate,
@@ -3263,6 +3360,7 @@ async fn execute_worker_spec_run(
         .with_allow_metrics_server(false)
         .with_allow_scripting(true)
         .with_preloaded_wasm_modules(preloaded_wasm)
+        .with_feeder_shards(feeder_shards)
         .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
     if let Some(max_ops) = policy_ceiling.policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
@@ -4153,6 +4251,8 @@ scenarios:
                     max_estimated_cost_nano_usd: cap,
                     llm_operator_managed: managed,
                     llm_operator_pricing: pricing,
+                    feeder_shards: Vec::new(),
+                    feeder_secrets: Vec::new(),
                 },
                 1,
                 1,

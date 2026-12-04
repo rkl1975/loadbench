@@ -5,6 +5,7 @@ pub mod authz;
 pub mod certs;
 pub mod coordinator;
 pub mod data_sync;
+pub mod feeder_shard;
 pub mod grpc;
 pub mod merge;
 pub mod observe;

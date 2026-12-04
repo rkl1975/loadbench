@@ -680,6 +680,10 @@ pub struct RunnerOptions {
     /// Source for auth secret files (JWT keys, mTLS PEMs, SA keys). MCP mode pre-loads jailed
     /// bytes and forbids filesystem reads (ADR-0015).
     pub secret_files: crate::engine::secret_files::SecretFileSource,
+    /// Cluster worker feeder shards keyed by feeder name (M9 #151). A feeder listed here is
+    /// opened with [`Feeder::open_shard`] (only its `[byte_start, byte_end)` slice is read);
+    /// every other feeder opens in full. Naming a feeder absent from the spec is an error.
+    pub feeder_shards: BTreeMap<String, crate::feeders::FeederShard>,
     /// Shared LLM cost ledger (#120), e.g. one ledger across every `run --repeat` iteration so the
     /// `--max-cost-usd` budget is cumulative. When `None` the runner creates its own ledger from
     /// `EffectivePolicy::max_estimated_cost_usd`.
@@ -703,6 +707,7 @@ impl Default for RunnerOptions {
             max_ws_connections: None,
             shared_vars: None,
             secret_files: crate::engine::secret_files::SecretFileSource::filesystem(),
+            feeder_shards: BTreeMap::new(),
             #[cfg(feature = "llm")]
             cost_ledger: None,
         }
@@ -750,6 +755,17 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_preloaded_wasm_modules(mut self, modules: BTreeMap<String, Arc<[u8]>>) -> Self {
         self.preloaded_wasm_modules = Some(Arc::new(modules));
+        self
+    }
+
+    /// Install cluster worker feeder shards keyed by feeder name (M9 #151); see
+    /// [`RunnerOptions::feeder_shards`].
+    #[must_use]
+    pub fn with_feeder_shards(
+        mut self,
+        shards: BTreeMap<String, crate::feeders::FeederShard>,
+    ) -> Self {
+        self.feeder_shards = shards;
         self
     }
 
@@ -1253,6 +1269,16 @@ impl ScenarioRunner {
         let feeder_ssrf = ssrf_policy
             .clone()
             .unwrap_or_else(|| ssrf_policy_from_effective(&effective_policy));
+        if let Some(unknown) = options
+            .feeder_shards
+            .keys()
+            .find(|name| !spec.feeders.contains_key(*name))
+        {
+            return Err(FeederError::InvalidConfig(format!(
+                "feeder shard names unknown feeder '{unknown}'"
+            ))
+            .into());
+        }
         let mut feeders = Vec::with_capacity(spec.feeders.len());
         for (name, cfg) in &spec.feeders {
             let opts = crate::feeders::FeederOptions {
@@ -1265,7 +1291,10 @@ impl ScenarioRunner {
                 },
                 ..crate::feeders::FeederOptions::default()
             };
-            let feeder = Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?;
+            let feeder = match options.feeder_shards.get(name) {
+                Some(shard) => Feeder::open_shard(name.clone(), cfg.clone(), *shard, opts).await?,
+                None => Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?,
+            };
             feeders.push((name.clone(), Arc::new(feeder)));
         }
         Self::new_with_feeders_and_options(

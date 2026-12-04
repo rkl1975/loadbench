@@ -266,6 +266,8 @@ async fn coordinator_setup_auth_teardown_and_secret_set_propagate_to_workers() {
             max_estimated_cost_nano_usd: None,
             llm_operator_managed: false,
             llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
         })
         .await;
 

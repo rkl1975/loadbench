@@ -1,0 +1,446 @@
+//! Cluster feeder sharding and feeder credential distribution (M9 #151 phase 2).
+//!
+//! The coordinator loads the row-offset index of every indexed `unique` / `per_vu` / `zipf`
+//! feeder once (the `<uri>.idx` sidecar for object-store feeders, or the startup offset index of
+//! a local file), plans one [`FeederShard`] per worker with [`FeederShardPlan`], and ships each
+//! worker its slice inside `StartRunCommand.feeder_shards`. `shared` / `random` feeders and
+//! feeders without an index keep today's behaviour (opened in full by every worker).
+//!
+//! Feeder `object_store.credentials` values never travel inside `spec_yaml`: the coordinator
+//! strips them ([`strip_feeder_object_store_secrets`]) and sends them as
+//! `StartRunCommand.feeder_secrets` [`pb::SecretEntry`] values; the worker re-injects them
+//! ([`inject_feeder_object_store_secrets`]) and taints them in its `Redactor` before opening
+//! feeders.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use loadbench_core::config::{FeederConfig, FeederMode, ObjectStoreCredentials, Spec};
+use loadbench_core::feeders::{Feeder, FeederOptions, FeederShard, FeederShardPlan};
+use loadbench_core::safety::{Redactor, SsrfPolicy};
+use ring::digest::{SHA256, digest};
+
+use crate::coordinator::WorkerSlice;
+use crate::data_sync::DataSyncError;
+use crate::pb;
+
+/// Prefix of every `StartRunCommand.feeder_secrets` entry name.
+pub const FEEDER_SECRET_PREFIX: &str = "feeders/";
+
+const FEEDER_SECRET_INFIX: &str = "/object_store/credentials/";
+
+/// `feeders/<feeder>/object_store/credentials/<key>`: the name of one stripped credential.
+#[must_use]
+pub fn feeder_secret_name(feeder: &str, key: &str) -> String {
+    format!("{FEEDER_SECRET_PREFIX}{feeder}{FEEDER_SECRET_INFIX}{key}")
+}
+
+fn credential_slot<'a>(
+    creds: &'a mut ObjectStoreCredentials,
+    key: &str,
+) -> Option<&'a mut Option<String>> {
+    match key {
+        "access_key_id" => Some(&mut creds.access_key_id),
+        "secret_access_key" => Some(&mut creds.secret_access_key),
+        "session_token" => Some(&mut creds.session_token),
+        "access_token" => Some(&mut creds.access_token),
+        "account_key" => Some(&mut creds.account_key),
+        "sas_token" => Some(&mut creds.sas_token),
+        _ => None,
+    }
+}
+
+/// Remove every resolved feeder `object_store.credentials` secret value
+/// ([`OBJECT_STORE_SECRET_CREDENTIAL_KEYS`](loadbench_core::config::OBJECT_STORE_SECRET_CREDENTIAL_KEYS))
+/// from `spec`, returning them as `is_secret` entries for `StartRunCommand.feeder_secrets`.
+#[must_use]
+pub fn strip_feeder_object_store_secrets(spec: &mut Spec) -> Vec<pb::SecretEntry> {
+    let mut out = Vec::new();
+    for (name, feeder) in &mut spec.feeders {
+        let Some(creds) = feeder
+            .object_store
+            .as_mut()
+            .and_then(|o| o.credentials.as_mut())
+        else {
+            continue;
+        };
+        for key in loadbench_core::config::OBJECT_STORE_SECRET_CREDENTIAL_KEYS {
+            let Some(slot) = credential_slot(creds, key) else {
+                continue;
+            };
+            if let Some(value) = slot.take() {
+                out.push(pb::SecretEntry {
+                    name: feeder_secret_name(name, key),
+                    value,
+                    is_secret: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Worker side: re-inject `StartRunCommand.feeder_secrets` into `spec` and taint every value in
+/// `redactor` (so later errors / logs never echo them).
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] for a malformed entry name, an unknown feeder, a feeder
+/// without an `object_store` block, or an unknown credential key. Messages never contain values.
+pub fn inject_feeder_object_store_secrets(
+    spec: &mut Spec,
+    entries: &[pb::SecretEntry],
+    redactor: &Redactor,
+) -> Result<(), DataSyncError> {
+    for entry in entries {
+        if !entry.value.is_empty() {
+            redactor.add_global_secret(&entry.value);
+        }
+    }
+    for entry in entries {
+        let (feeder, key) = entry
+            .name
+            .strip_prefix(FEEDER_SECRET_PREFIX)
+            .and_then(|rest| rest.rsplit_once(FEEDER_SECRET_INFIX))
+            .ok_or_else(|| {
+                DataSyncError::InvalidConfig(format!(
+                    "malformed feeder secret name '{}'",
+                    entry.name
+                ))
+            })?;
+        let creds = spec
+            .feeders
+            .get_mut(feeder)
+            .and_then(|f| f.object_store.as_mut())
+            .ok_or_else(|| {
+                DataSyncError::InvalidConfig(format!(
+                    "feeder secret targets feeder '{feeder}' without an object_store block"
+                ))
+            })?
+            .credentials
+            .get_or_insert_with(ObjectStoreCredentials::default);
+        let slot = credential_slot(creds, key).ok_or_else(|| {
+            DataSyncError::InvalidConfig(format!(
+                "feeder secret for '{feeder}' names unknown credential key '{key}'"
+            ))
+        })?;
+        *slot = Some(entry.value.clone());
+    }
+    Ok(())
+}
+
+/// Coordinator-loaded row index of one shardable feeder.
+#[derive(Debug, Clone)]
+pub struct FeederShardSource {
+    /// Feeder name (key under `feeders:`).
+    pub feeder_name: String,
+    /// Distribution mode (`unique` | `per_vu` | `zipf`).
+    pub mode: FeederMode,
+    /// Global row start offsets.
+    pub offsets: Arc<[u64]>,
+    /// Data object length in bytes.
+    pub file_len: u64,
+}
+
+/// Deterministic per-run base seed for `zipf` shards: the first 8 bytes of `sha256(run_id)`.
+#[must_use]
+pub fn feeder_base_seed(run_id: &str) -> u64 {
+    let d = digest(&SHA256, run_id.as_bytes());
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&d.as_ref()[..8]);
+    u64::from_be_bytes(b)
+}
+
+/// Load the row index of every shardable feeder of `spec` (mode `unique` / `per_vu` / `zipf`).
+///
+/// Remote (`s3://`, `gs://`, `az://`, `http(s)://`) feeders need the `object-store` feature and
+/// a `<uri>.idx` sidecar, fetched with the feeder's own `object_store` credentials through
+/// `ssrf_policy`. Local feeders are indexed from the file. Feeders whose index cannot be loaded
+/// are skipped: every worker then opens them in full (pre-M9 behaviour).
+pub async fn load_feeder_shard_sources(
+    spec: &Spec,
+    ssrf_policy: &SsrfPolicy,
+    redactor: &Redactor,
+) -> Vec<FeederShardSource> {
+    let mut out = Vec::new();
+    for (name, cfg) in &spec.feeders {
+        if !FeederShardPlan::is_sharded_mode(cfg.mode) {
+            continue;
+        }
+        if let Some((offsets, file_len)) = load_index(name, cfg, ssrf_policy, redactor).await {
+            out.push(FeederShardSource {
+                feeder_name: name.clone(),
+                mode: cfg.mode,
+                offsets: offsets.into(),
+                file_len,
+            });
+        }
+    }
+    out
+}
+
+async fn load_index(
+    name: &str,
+    cfg: &FeederConfig,
+    ssrf_policy: &SsrfPolicy,
+    redactor: &Redactor,
+) -> Option<(Vec<u64>, u64)> {
+    #[cfg(feature = "object-store")]
+    if loadbench_core::feeders::object_store::is_remote_uri(&cfg.path) {
+        use loadbench_core::feeders::object_store::{HttpRangeStore, SidecarIndex};
+        let auth = loadbench_core::feeders::ObjectStoreAuthOptions {
+            redactor: Some(redactor.clone()),
+            ..Default::default()
+        };
+        let store = HttpRangeStore::with_object_store(
+            &cfg.path,
+            ssrf_policy.clone(),
+            cfg.object_store.as_ref(),
+            &auth,
+        )
+        .ok()?;
+        let sidecar = format!("{}.idx", cfg.path);
+        let raw = store.sibling(&sidecar).ok()?.get_all().await.ok()?;
+        let index = SidecarIndex::decode(&raw, std::path::Path::new(&sidecar)).ok()?;
+        return Some((index.offsets, index.file_len));
+    }
+    #[cfg(not(feature = "object-store"))]
+    let _ = (ssrf_policy, redactor);
+    if cfg.path.contains("://") {
+        return None;
+    }
+    let file_len = std::fs::metadata(&cfg.path).ok()?.len();
+    let mut index_cfg = cfg.clone();
+    index_cfg.mode = FeederMode::PerVu;
+    let feeder = Feeder::open_with_options(name, index_cfg, FeederOptions::default())
+        .await
+        .ok()?;
+    Some((feeder.row_offsets()?.to_vec(), file_len))
+}
+
+/// Plan every source across `slices` (workers ordered by `worker_id`, like
+/// [`assign_global_vu_offsets`](crate::data_sync::assign_global_vu_offsets)) and return each
+/// worker's `StartRunCommand.feeder_shards`.
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] when a plan cannot be built (e.g. more than
+/// [`MAX_SHARD_WORKERS`](loadbench_core::feeders::shard::MAX_SHARD_WORKERS) workers).
+pub fn plan_feeder_shards(
+    sources: &[FeederShardSource],
+    slices: &[WorkerSlice],
+    base_seed: u64,
+) -> Result<HashMap<String, Vec<pb::FeederShardMsg>>, DataSyncError> {
+    let mut out: HashMap<String, Vec<pb::FeederShardMsg>> = HashMap::new();
+    if sources.is_empty() || slices.is_empty() {
+        return Ok(out);
+    }
+    let mut ordered: Vec<&WorkerSlice> = slices.iter().collect();
+    ordered.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+    let mut vu_split = Vec::with_capacity(ordered.len());
+    let mut running = 0u64;
+    for slice in &ordered {
+        let end = running.saturating_add(slice.vus);
+        vu_split.push((running, end));
+        running = end;
+    }
+    let workers = u32::try_from(ordered.len()).map_err(|_| {
+        DataSyncError::InvalidConfig("too many workers for feeder sharding".to_string())
+    })?;
+    for source in sources {
+        let plan = FeederShardPlan::plan_offsets(
+            &source.offsets,
+            source.file_len,
+            source.mode,
+            workers,
+            running,
+            &vu_split,
+            base_seed,
+        )
+        .map_err(|e| {
+            DataSyncError::InvalidConfig(format!(
+                "feeder '{}' shard plan failed: {e}",
+                source.feeder_name
+            ))
+        })?;
+        for (slice, shard) in ordered.iter().zip(&plan.shards) {
+            out.entry(slice.worker_id.clone())
+                .or_default()
+                .push(shard_to_msg(&source.feeder_name, shard));
+        }
+    }
+    Ok(out)
+}
+
+fn mode_name(mode: FeederMode) -> &'static str {
+    match mode {
+        FeederMode::Shared => "shared",
+        FeederMode::Unique => "unique",
+        FeederMode::PerVu => "per_vu",
+        FeederMode::Random => "random",
+        FeederMode::Zipf => "zipf",
+    }
+}
+
+/// Encode one [`FeederShard`] for the wire.
+#[must_use]
+pub fn shard_to_msg(feeder_name: &str, shard: &FeederShard) -> pb::FeederShardMsg {
+    pb::FeederShardMsg {
+        feeder_name: feeder_name.to_string(),
+        worker_index: shard.worker_index,
+        worker_count: shard.worker_count,
+        mode: mode_name(shard.mode).to_string(),
+        row_start: shard.row_start,
+        row_end: shard.row_end,
+        byte_start: shard.byte_start,
+        byte_end: shard.byte_end,
+        total_rows: shard.total_rows,
+        file_len: shard.file_len,
+        vu_start: shard.vu_start,
+        seed: shard.seed,
+    }
+}
+
+/// Decode wire shards into the runner's per-feeder map.
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] for an unknown / non-sharded mode, inconsistent bounds, or
+/// a duplicate feeder name. Row alignment against the worker's own index is checked again when
+/// the feeder is opened.
+pub fn shards_from_msgs(
+    msgs: &[pb::FeederShardMsg],
+) -> Result<BTreeMap<String, FeederShard>, DataSyncError> {
+    let mut out = BTreeMap::new();
+    for m in msgs {
+        let mode = match m.mode.as_str() {
+            "unique" => FeederMode::Unique,
+            "per_vu" => FeederMode::PerVu,
+            "zipf" => FeederMode::Zipf,
+            other => {
+                return Err(DataSyncError::InvalidConfig(format!(
+                    "feeder '{}' shard has unsupported mode '{other}'",
+                    m.feeder_name
+                )));
+            }
+        };
+        if m.worker_count == 0
+            || m.worker_index >= m.worker_count
+            || m.row_start > m.row_end
+            || m.row_end > m.total_rows
+            || m.byte_start > m.byte_end
+            || m.byte_end > m.file_len
+        {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "feeder '{}' shard has inconsistent bounds",
+                m.feeder_name
+            )));
+        }
+        let shard = FeederShard {
+            worker_index: m.worker_index,
+            worker_count: m.worker_count,
+            mode,
+            row_start: m.row_start,
+            row_end: m.row_end,
+            byte_start: m.byte_start,
+            byte_end: m.byte_end,
+            total_rows: m.total_rows,
+            file_len: m.file_len,
+            vu_start: m.vu_start,
+            seed: m.seed,
+        };
+        if out.insert(m.feeder_name.clone(), shard).is_some() {
+            return Err(DataSyncError::InvalidConfig(format!(
+                "duplicate shard for feeder '{}'",
+                m.feeder_name
+            )));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slice(id: &str, vus: u64) -> WorkerSlice {
+        WorkerSlice {
+            worker_id: id.to_string(),
+            rate_per_sec: 0,
+            vus,
+            max_in_flight: 0,
+            max_rps: 0,
+            connections: None,
+        }
+    }
+
+    #[test]
+    fn plan_orders_workers_by_id_and_round_trips() {
+        let offsets: Arc<[u64]> = (0..10u64).map(|i| i * 10).collect::<Vec<_>>().into();
+        let sources = vec![FeederShardSource {
+            feeder_name: "users".into(),
+            mode: FeederMode::Unique,
+            offsets,
+            file_len: 100,
+        }];
+        let slices = vec![slice("w-c", 1), slice("w-a", 1), slice("w-b", 1)];
+        let plans = plan_feeder_shards(&sources, &slices, 7).unwrap();
+        let a = shards_from_msgs(&plans["w-a"]).unwrap()["users"];
+        let b = shards_from_msgs(&plans["w-b"]).unwrap()["users"];
+        let c = shards_from_msgs(&plans["w-c"]).unwrap()["users"];
+        assert_eq!((a.worker_index, a.row_start, a.row_end), (0, 0, 4));
+        assert_eq!((b.worker_index, b.row_start, b.row_end), (1, 4, 7));
+        assert_eq!((c.worker_index, c.row_start, c.row_end), (2, 7, 10));
+        assert_eq!((a.byte_start, a.byte_end), (0, 40));
+        assert_eq!((c.byte_start, c.byte_end), (70, 100));
+    }
+
+    #[test]
+    fn per_vu_plan_uses_sorted_vu_split() {
+        let offsets: Arc<[u64]> = (0..6u64).map(|i| i * 2).collect::<Vec<_>>().into();
+        let sources = vec![FeederShardSource {
+            feeder_name: "f".into(),
+            mode: FeederMode::PerVu,
+            offsets,
+            file_len: 12,
+        }];
+        let slices = vec![slice("b", 4), slice("a", 2)];
+        let plans = plan_feeder_shards(&sources, &slices, 0).unwrap();
+        let a = shards_from_msgs(&plans["a"]).unwrap()["f"];
+        let b = shards_from_msgs(&plans["b"]).unwrap()["f"];
+        assert_eq!((a.vu_start, a.row_start, a.row_end), (0, 0, 2));
+        assert_eq!((b.vu_start, b.row_start, b.row_end), (2, 2, 6));
+    }
+
+    #[test]
+    fn shards_from_msgs_rejects_bad_input() {
+        let ok = pb::FeederShardMsg {
+            feeder_name: "f".into(),
+            worker_index: 0,
+            worker_count: 1,
+            mode: "unique".into(),
+            row_start: 0,
+            row_end: 1,
+            byte_start: 0,
+            byte_end: 4,
+            total_rows: 1,
+            file_len: 4,
+            vu_start: 0,
+            seed: 1,
+        };
+        assert!(shards_from_msgs(std::slice::from_ref(&ok)).is_ok());
+        let mut bad = ok.clone();
+        bad.mode = "shared".into();
+        assert!(shards_from_msgs(&[bad]).is_err());
+        let mut bad = ok.clone();
+        bad.worker_index = 1;
+        assert!(shards_from_msgs(&[bad]).is_err());
+        let mut bad = ok.clone();
+        bad.byte_end = 5;
+        assert!(shards_from_msgs(&[bad]).is_err());
+        assert!(shards_from_msgs(&[ok.clone(), ok]).is_err());
+    }
+
+    #[test]
+    fn base_seed_is_deterministic_per_run() {
+        assert_eq!(feeder_base_seed("run-1"), feeder_base_seed("run-1"));
+        assert_ne!(feeder_base_seed("run-1"), feeder_base_seed("run-2"));
+    }
+}

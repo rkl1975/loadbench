@@ -62,14 +62,23 @@ cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ## CI
 
 * `.github/workflows/ci.yml` job `fuzz-check` runs the `cargo check` above on stable.
-* `.github/workflows/fuzz.yml` runs all 9 targets as a parallel nightly-toolchain matrix
-  (`workflow_dispatch` only while the repository is private, ADR-0017; `max_total_time` input,
-  default 300 s and at most 1200 s, 900 s for the public nightly schedule). The cached corpus is
+* `.github/workflows/fuzz.yml` runs all 9 targets as a parallel matrix on a pinned, dated nightly
+  toolchain (`workflow_dispatch` only while the repository is private, ADR-0017; `max_total_time`
+  input, default 300 s, at most 1200 s, `0` rejected; 900 s for the public nightly schedule; the
+  libFuzzer step has its own step timeout so a hung target cannot run unbounded). The cached corpus is
   capped at 5 MiB per target (at most 50 MiB across all 9). Crash reports are redacted: only the
   target name, the crash file's sha256 and a truncated, sanitized stack trace are uploaded or put
   into issues. Raw crash inputs are never uploaded; to reproduce a crash, run the reported target
   locally (see above). Scheduled runs open at most one issue per target and
   crash site (panic location / top stack frames) and comment on it for repeats.
+
+### Security-relevant crashes
+
+Issues opened by scheduled fuzz runs (once the repository is public) are **public** and carry a
+crash signature only (target, input sha256, sanitized stack trace); no crash input is attached. A
+crash with security impact must be reported privately as described in
+[`SECURITY.md`](../SECURITY.md#automated-fuzzing); the maintainers convert such an issue into a
+private advisory, or lock and edit it.
 
 ## Findings
 
@@ -92,6 +101,7 @@ minimal module, so `Module::new` returns a validation error for it without the p
 
 ## Dependencies
 
-`fuzz/Cargo.lock` is committed. `fuzz/` is outside `cargo deny check`; when bumping its
-dependencies check licenses / advisories manually (for example
-`cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories`).
+`fuzz/Cargo.lock` is committed. The fuzz workspace has its own `cargo-deny` policy,
+`fuzz/deny.toml` (the root policy plus an NCSA license allowance scoped to `libfuzzer-sys`); CI
+checks it with `cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories`, and
+Dependabot watches both `/` and `/fuzz`.

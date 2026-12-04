@@ -50,7 +50,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt          # Linux
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt      # macOS</code></pre>
 
 <h2 id="cosign-blob">2. Sigstore signature on the checksums</h2>
-<p>Releases are signed keylessly with <a href="https://docs.sigstore.dev/">Sigstore</a> <code>cosign</code>, using the GitHub Actions OIDC identity of the release workflow on <code>main</code>. Use cosign v3.x; v2.4 is the minimum that can verify these bundles, so upgrade an older cosign before treating a failure as a bad signature. Verify <code>SHA256SUMS.txt</code> against its bundle, pinning both the issuer and the exact workflow identity:</p>
+<p>Releases are signed keylessly with <a href="https://docs.sigstore.dev/">Sigstore</a> <code>cosign</code>, using the GitHub Actions OIDC identity of the release workflow on <code>main</code>. Use cosign v3.0.0 or later (check with <code>cosign version</code>); upgrade an older cosign before treating a failure as a bad signature. Verify <code>SHA256SUMS.txt</code> against its bundle, pinning both the issuer and the exact workflow identity:</p>
 <pre><code>cosign verify-blob \
   --bundle SHA256SUMS.txt.bundle \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -69,16 +69,23 @@ cosign verify "ghcr.io/rkl1975/loadbench@$DIGEST" \
 <p>Repeat with <code>ghcr.io/rkl1975/loadbench-operator</code> for the operator image. Any tool that prints a manifest digest can replace <code>crane digest</code>.</p>
 
 <h2 id="provenance">4. Build provenance</h2>
-<p>The staging workflow records a GitHub artifact attestation (SLSA provenance) for each raw binary and each image digest. Verify one with the GitHub CLI, pinning the workflow that must have produced it:</p>
-<pre><code>tar -xzf "loadbench-$TAG-$TARGET.tar.gz"
+<p>The staging workflow records a GitHub artifact attestation (SLSA provenance) for each raw binary, each release archive, each SBOM and each container image digest. Verify one with the GitHub CLI, pinning the workflow that must have produced it and the branch it ran on:</p>
+<pre><code>gh attestation verify "loadbench-$TAG-$TARGET.tar.gz" \
+  --repo rkl1975/loadbench \
+  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml \
+  --source-ref refs/heads/main
+
+tar -xzf "loadbench-$TAG-$TARGET.tar.gz"
 
 gh attestation verify "loadbench-$TARGET/loadbench" \
   --repo rkl1975/loadbench \
-  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml
+  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml \
+  --source-ref refs/heads/main
 
 gh attestation verify "oci://ghcr.io/rkl1975/loadbench@$DIGEST" \
   --repo rkl1975/loadbench \
-  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml</code></pre>
+  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml \
+  --source-ref refs/heads/main</code></pre>
 <p>The attestation names the source commit and workflow run, so you can trace a binary back to the exact commit it was built from.</p>
 
 <h2 id="sbom">5. SBOMs</h2>
@@ -88,7 +95,7 @@ gh attestation verify "oci://ghcr.io/rkl1975/loadbench@$DIGEST" \
 <li>SPDX (<code>*.spdx.json</code>) for the binaries and archives, and for the <code>loadbench</code> and <code>loadbench-operator</code> container images.</li>
 </ul>
 <pre><code>gh release download "$TAG" --repo rkl1975/loadbench --pattern '*.cdx.json*' --pattern '*.spdx.json*'</code></pre>
-<p>Each SBOM has a Sigstore bundle; verify it as in <a href="#cosign-blob">section 2</a> before you rely on it. Then feed the SBOMs to your vulnerability scanner or licence tooling.</p>
+<p>Each SBOM has a Sigstore bundle and a build provenance attestation; verify it as in <a href="#cosign-blob">section 2</a> or <a href="#provenance">section 4</a> before you rely on it. Then feed the SBOMs to your vulnerability scanner or licence tooling.</p>
 
 <h2 id="report">Reporting a problem</h2>
 <p>If a check fails for an official release, do not run the binary. Report it privately as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>

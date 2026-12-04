@@ -11,15 +11,17 @@ set -euo pipefail
 #   1. SHA256SUMS.txt is required. The archive must match its exact line in SHA256SUMS.txt.
 #   2. If `cosign` is installed and SHA256SUMS.txt.bundle is published, SHA256SUMS.txt is verified
 #      with `cosign verify-blob` against the pinned release.yml@refs/heads/main signer identity.
-#      A failed signature verification always aborts the install. cosign v2.4.0 or newer is
-#      required to verify the bundles (v3.x recommended).
+#      A failed signature verification always aborts the install. cosign v3.0.0 or later is
+#      required: an installed cosign that is older (or whose version cannot be determined) is
+#      treated like a missing cosign (warning, checksum-only; fatal with --require-cosign).
 #   3. --require-cosign makes the signature mandatory: a missing cosign binary or a missing
 #      SHA256SUMS.txt.bundle aborts the install instead of printing a warning.
 #   4. Only an HTTP 404 means "SHA256SUMS.txt.bundle is not published"; any other download error
 #      (DNS, TLS, timeouts, HTTP 5xx, ...) aborts the install.
 #
 # Hardening: every curl call ignores ~/.curlrc (-q) and is restricted to HTTPS, redirects
-# included (--proto '=https' --proto-redir '=https'). Release tags must match
+# included (--proto '=https' --proto-redir '=https'), and is bounded in time
+# (--connect-timeout 20 --max-time 600; a timeout is curl exit 28). Release tags must match
 # ^v?[0-9A-Za-z._+-]+$ (no '/', no '..'), and an archive whose binary is a symbolic link is
 # rejected.
 #
@@ -37,6 +39,11 @@ set -euo pipefail
 readonly OFFICIAL_REPO="rkl1975/loadbench"
 readonly COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
 readonly COSIGN_IDENTITY_REGEXP='^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'
+# Oldest cosign that is trusted to verify the release bundles (MAJOR.MINOR.PATCH).
+readonly COSIGN_MIN_VERSION="3.0.0"
+# curl time bounds (seconds) for every download.
+readonly CURL_CONNECT_TIMEOUT=20
+readonly CURL_MAX_TIME=600
 
 REPO="${OFFICIAL_REPO}"
 VERSION="${LOADBENCH_VERSION:-latest}"
@@ -77,9 +84,11 @@ Environment:
 Verification:
   The archive is always checked against its exact line in SHA256SUMS.txt (required).
   If cosign is installed and SHA256SUMS.txt.bundle exists, SHA256SUMS.txt is verified with
-  cosign verify-blob (cosign v2.4.0 or newer; v3.x recommended); a failed verification always
-  aborts. Without --require-cosign a missing cosign binary or bundle prints a warning; with it,
-  the install aborts. Only HTTP 404 counts as "bundle not published"; other download errors abort.
+  cosign verify-blob (cosign v${COSIGN_MIN_VERSION} or later); a failed verification always
+  aborts. An installed cosign older than v${COSIGN_MIN_VERSION} is treated as missing. Without
+  --require-cosign a missing (or too old) cosign binary or a missing bundle prints a warning;
+  with it, the install aborts. Only HTTP 404 counts as "bundle not published"; other download
+  errors (including timeouts: --connect-timeout ${CURL_CONNECT_TIMEOUT}, --max-time ${CURL_MAX_TIME}) abort.
 EOF
 }
 
@@ -153,8 +162,8 @@ if [ -n "${TEST_BASE_URL}" ]; then
   warn "TEST MODE: downloading release assets from ${TEST_BASE_URL} (LOADBENCH_INSTALL_TEST_BASE_URL)"
 fi
 
-# Hardened curl: -q (must come first) ignores ~/.curlrc; only HTTPS is allowed, for redirects too.
-# In test mode the only allowed protocol is file://.
+# Hardened curl: -q (must come first) ignores ~/.curlrc; only HTTPS is allowed, for redirects too;
+# connection and total time are bounded. In test mode the only allowed protocol is file://.
 if [ -n "${TEST_BASE_URL}" ]; then
   CURL_PROTO="=file"
 else
@@ -162,7 +171,35 @@ else
 fi
 
 curl_get() {
-  curl -q --proto "${CURL_PROTO}" --proto-redir "${CURL_PROTO}" "$@"
+  curl -q --proto "${CURL_PROTO}" --proto-redir "${CURL_PROTO}" \
+    --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" "$@"
+}
+
+# Prints the installed cosign version as MAJOR.MINOR.PATCH (pre-release/build suffix dropped), or
+# nothing when it cannot be determined. `cosign version` prints a "GitVersion:  vX.Y.Z" line.
+cosign_version() {
+  { cosign version 2>&1 || true; } | awk '
+    /^[[:space:]]*GitVersion:/ && !found {
+      v = $2
+      sub(/^v/, "", v)
+      if (match(v, /^[0-9]+\.[0-9]+\.[0-9]+/)) { print substr(v, 1, RLENGTH); found = 1 }
+    }
+  '
+}
+
+# version_at_least <X.Y.Z> <MIN.MIN.MIN>: numeric comparison, true when $1 >= $2.
+version_at_least() {
+  local i have_part min_part
+  local -a have min
+  IFS=. read -r -a have <<< "$1"
+  IFS=. read -r -a min <<< "$2"
+  for i in 0 1 2; do
+    have_part=$((10#${have[i]:-0}))
+    min_part=$((10#${min[i]:-0}))
+    if [ "${have_part}" -gt "${min_part}" ]; then return 0; fi
+    if [ "${have_part}" -lt "${min_part}" ]; then return 1; fi
+  done
+  return 0
 }
 
 # Release tags: optional leading v, then [0-9A-Za-z._+-] only (no '/', no '..').
@@ -336,6 +373,7 @@ download_optional() {
   esac
 }
 
+# have_cosign: "true" (usable), "missing" (not on PATH) or "too-old:<version or 'unknown'>".
 verify_sums_signature() {
   local sums="$1" bundle="$2" bundle_url="$3" have_cosign="$4" bundle_rc=0
 
@@ -349,11 +387,19 @@ verify_sums_signature() {
     return 0
   fi
 
-  if [ "${have_cosign}" != "true" ]; then
-    # --require-cosign without cosign was already rejected before any download.
-    warn "cosign is not installed; SHA256SUMS.txt signature NOT verified. Install cosign or pass --require-cosign (see SECURITY.md)"
-    return 0
-  fi
+  case "${have_cosign}" in
+    true) ;;
+    too-old:*)
+      # --require-cosign with an unusable cosign was already rejected before any download.
+      warn "cosign ${have_cosign#too-old:} is older than v${COSIGN_MIN_VERSION} (or its version is unknown) and is treated as not installed; SHA256SUMS.txt signature NOT verified. Upgrade cosign to v${COSIGN_MIN_VERSION} or later (see SECURITY.md)"
+      return 0
+      ;;
+    *)
+      # --require-cosign without cosign was already rejected before any download.
+      warn "cosign is not installed; SHA256SUMS.txt signature NOT verified. Install cosign v${COSIGN_MIN_VERSION} or later, or pass --require-cosign (see SECURITY.md)"
+      return 0
+      ;;
+  esac
 
   echo "Verifying SHA256SUMS.txt signature with cosign..."
   if ! cosign verify-blob \
@@ -362,8 +408,9 @@ verify_sums_signature() {
     --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP}" \
     "${sums}"; then
     die "cosign signature verification of SHA256SUMS.txt FAILED; refusing to install.
-  If the release is genuine, your cosign may be too old to read the signature bundle: upgrade
-  cosign to v2.4.0 or newer (v3.x recommended) and retry (see SECURITY.md)."
+  Treat this as a possible tampering signal. If the release is genuine, your cosign may not read
+  this bundle format: upgrade cosign (v${COSIGN_MIN_VERSION} or later is required; latest
+  recommended) and retry, or verify manually (see SECURITY.md)."
   fi
   echo "Signature verified (signer: ${OFFICIAL_REPO} release.yml@refs/heads/main)."
 }
@@ -376,9 +423,17 @@ main() {
     die "tar is required"
   fi
 
-  local have_cosign="false"
+  local have_cosign="missing" cosign_ver=""
   if command -v cosign >/dev/null 2>&1; then
-    have_cosign="true"
+    cosign_ver="$(cosign_version)"
+    if [ -n "${cosign_ver}" ] && version_at_least "${cosign_ver}" "${COSIGN_MIN_VERSION}"; then
+      have_cosign="true"
+    else
+      have_cosign="too-old:${cosign_ver:-unknown}"
+      if [ "${REQUIRE_COSIGN}" = "true" ]; then
+        die "--require-cosign was passed but the installed cosign (version ${cosign_ver:-unknown}) is older than v${COSIGN_MIN_VERSION} or its version cannot be determined; upgrade cosign (see https://docs.sigstore.dev/cosign/system_config/installation/)"
+      fi
+    fi
   elif [ "${REQUIRE_COSIGN}" = "true" ]; then
     die "--require-cosign was passed but cosign is not installed (see https://docs.sigstore.dev/cosign/system_config/installation/)"
   fi

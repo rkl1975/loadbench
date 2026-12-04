@@ -7,7 +7,8 @@
 #     https://github.com/... and https://api.github.com/... URLs, so the production HTTPS code
 #     path (HTTP status handling, curl hardening flags, latest-tag resolution) runs offline too.
 # The repository pin (LOADBENCH_REPO rejection) and the cosign signer identity are exercised
-# unchanged; cosign itself is replaced by a stub that records its arguments, and removed from
+# unchanged; cosign itself is replaced by a stub that reports a configurable `cosign version`
+# (FAKE_COSIGN_VERSION, default v3.1.5) and records its verify-blob arguments, and removed from
 # PATH for the "cosign not installed" cases.
 #
 # Usage: scripts/test-install-sh.sh
@@ -56,11 +57,19 @@ for dir in "${PATH_DIRS[@]}"; do
   NOCOSIGN_PATH="${NOCOSIGN_PATH:+${NOCOSIGN_PATH}:}${dir}"
 done
 
-# Stub cosign: records its argv (one per line) and exits with FAKE_COSIGN_RC.
+# Stub cosign. `cosign version` prints a release-utils style banner with a
+# "GitVersion:    <FAKE_COSIGN_VERSION>" line (v3.1.5 when unset; an empty value stays empty) and
+# is not logged; any other call records its argv (one per line) in FAKE_COSIGN_LOG and exits with
+# FAKE_COSIGN_RC.
 FAKE_COSIGN_DIR="${WORK}/fake-cosign"
 mkdir -p "${FAKE_COSIGN_DIR}"
 cat > "${FAKE_COSIGN_DIR}/cosign" <<'EOF'
 #!/usr/bin/env bash
+if [ "${1:-}" = "version" ]; then
+  printf '  ______   ______\ncosign: A tool for Container Signing, Verification and Storage in an OCI registry.\n\n'
+  printf 'GitVersion:    %s\nGitCommit:     0000000\nGitTreeState:  clean\n' "${FAKE_COSIGN_VERSION-v3.1.5}"
+  exit 0
+fi
 printf '%s\n' "$@" > "${FAKE_COSIGN_LOG:?}"
 exit "${FAKE_COSIGN_RC:-0}"
 EOF
@@ -83,7 +92,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2; continue ;;
     -w) wfmt="$2"; shift 2; continue ;;
-    --proto|--proto-redir) shift 2; continue ;;
+    --proto|--proto-redir|--connect-timeout|--max-time) shift 2; continue ;;
     --*) ;;
     -*f*) fail=true ;;
     *://*) url="$1" ;;
@@ -214,10 +223,12 @@ out_has() { printf '%s' "${LAST_OUT}" | grep -Fq -- "$1" && echo true || echo fa
 installed() { [ -x "$1/bin/loadbench" ] && echo true || echo false; }
 not_installed() { [ ! -e "$1/bin/loadbench" ] && echo true || echo false; }
 log_has_line() { [ -f "$1/cosign.log" ] && grep -Fxq -- "$2" "$1/cosign.log" && echo true || echo false; }
-# Every fake-curl call started with the hardening flags (-q first, HTTPS-only incl. redirects).
+cosign_not_run() { [ ! -e "$1/cosign.log" ] && echo true || echo false; }
+# Every fake-curl call started with the hardening flags (-q first, HTTPS-only incl. redirects)
+# and the time bounds.
 curl_hardened() {
   [ -s "$1/curl.log" ] \
-    && ! grep -vq -- '^-q --proto =https --proto-redir =https ' "$1/curl.log" \
+    && ! grep -vq -- '^-q --proto =https --proto-redir =https --connect-timeout 20 --max-time 600 ' "$1/curl.log" \
     && echo true || echo false
 }
 
@@ -235,7 +246,8 @@ check "--help exits 0" "$(rc_is 0)"
 check "--help documents --require-cosign" "$(out_has "--require-cosign")"
 check "--help documents --allow-custom-repo" "$(out_has "--allow-custom-repo")"
 check "--help scopes --allow-custom-repo to mirrors of the official releases" "$(out_has "for mirrors of the official rkl1975/loadbench")"
-check "--help states the minimum cosign version" "$(out_has "cosign v2.4.0 or newer")"
+check "--help states the minimum cosign version" "$(out_has "cosign v3.0.0 or later")"
+check "--help states the curl time bounds" "$(out_has "--connect-timeout 20, --max-time 600")"
 
 next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" -- --bogus
@@ -369,7 +381,8 @@ next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=1 -- --version "${TAG}" --install-dir "${CASE}/bin"
 check "failed cosign verification always fails (no --require-cosign)" "$(rc_is 1)"
 check "failed cosign verification installs nothing" "$(not_installed "${CASE}")"
-check "failed cosign verification suggests upgrading cosign (>= v2.4.0)" "$(out_has "cosign to v2.4.0 or newer")"
+check "failed cosign verification suggests upgrading cosign (>= v3.0.0)" "$(out_has "v3.0.0 or later is required")"
+check "failed cosign verification is flagged as a possible tampering signal" "$(out_has "possible tampering signal")"
 
 next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" LOADBENCH_REPO=someone/mirror FAKE_COSIGN_RC=0 -- --allow-custom-repo --version "${TAG}" --install-dir "${CASE}/bin"
@@ -390,6 +403,41 @@ run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE
 check "bundle present but cosign missing warns and installs" "$(rc_is 0)"
 check "cosign-missing warning printed" "$(out_has "cosign is not installed")"
 
+# Minimum cosign version (v3.0.0): an older or unidentifiable cosign is treated as not installed.
+for old_ver in v2.4.1 v2.99.99 v1.13.6; do
+  next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${old_ver}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+  check "cosign ${old_ver} (< v3.0.0) without --require-cosign warns and installs" "$(rc_is 0)"
+  check "cosign ${old_ver} is reported as too old" "$(out_has "cosign ${old_ver#v} is older than v3.0.0")"
+  check "cosign ${old_ver} is not used for verification" "$(cosign_not_run "${CASE}")"
+
+  next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${old_ver}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
+  check "cosign ${old_ver} + --require-cosign fails" "$(rc_is 1)"
+  check "cosign ${old_ver} + --require-cosign names the minimum" "$(out_has "is older than v3.0.0")"
+  check "cosign ${old_ver} + --require-cosign installs nothing" "$(not_installed "${CASE}")"
+  check "cosign ${old_ver} + --require-cosign never runs verify-blob" "$(cosign_not_run "${CASE}")"
+done
+
+for bad_ver in devel "(devel)" ""; do
+  next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${bad_ver}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
+  check "unidentifiable cosign version '${bad_ver}' + --require-cosign fails" "$(rc_is 1)"
+  check "unidentifiable cosign version '${bad_ver}' is reported as unknown" "$(out_has "(version unknown)")"
+
+  next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${bad_ver}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+  check "unidentifiable cosign version '${bad_ver}' without --require-cosign warns and installs" "$(rc_is 0)"
+  check "unidentifiable cosign version '${bad_ver}' is not used for verification" "$(cosign_not_run "${CASE}")"
+done
+
+for ok_ver in v3.0.0 3.0.1 v3.1.5 v10.0.0 v3.0.0-rc.1; do
+  next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${ok_ver}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
+  check "cosign ${ok_ver} (>= v3.0.0) + --require-cosign verifies and installs" "$(rc_is 0)"
+  check "cosign ${ok_ver} is used as verify-blob" "$(log_has_line "${CASE}" "verify-blob")"
+done
+
 # ---------------------------------------------------------------------------------------------
 # Production HTTPS code path (fake curl on PATH; no LOADBENCH_INSTALL_TEST_BASE_URL).
 ROOT_HAPPY="${BASE#file://}"
@@ -400,7 +448,7 @@ run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" -- --versio
 check "https: happy path (bundle 404) installs" "$(rc_is 0)"
 check "https: HTTP 404 bundle means 'not published' (warning)" "$(out_has "no cosign signature bundle")"
 check "https: no TEST MODE banner on the production path" "$( [ "$(out_has "TEST MODE")" = false ] && echo true || echo false)"
-check "https: every curl call uses -q --proto =https --proto-redir =https" "$(curl_hardened "${CASE}")"
+check "https: every curl call uses -q --proto =https --proto-redir =https + time bounds" "$(curl_hardened "${CASE}")"
 
 for code in 500 403 401; do
   next_case
@@ -433,6 +481,21 @@ next_case
 run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=1 -- --version "${TAG}" --install-dir "${CASE}/bin"
 check "https: failed cosign verification aborts" "$(rc_is 1)"
 check "https: failed cosign verification installs nothing" "$(not_installed "${CASE}")"
+
+next_case
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_VERSION=v2.4.1 FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: cosign v2.4.1 is treated as not installed (warns, installs)" "$(rc_is 0)"
+check "https: cosign v2.4.1 is not used for verification" "$(cosign_not_run "${CASE}")"
+
+next_case
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_VERSION=v2.4.1 FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: cosign v2.4.1 + --require-cosign fails" "$(rc_is 1)"
+check "https: cosign v2.4.1 + --require-cosign fails before any download" "$( [ ! -e "${CASE}/curl.log" ] && echo true || echo false)"
+
+next_case
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_RC_FOR="${ARCHIVE}" FAKE_CURL_RC=28 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: archive download timeout (curl exit 28) aborts" "$(rc_is 1)"
+check "https: archive download timeout installs nothing" "$(not_installed "${CASE}")"
 
 # Latest-release resolution through the (fake) GitHub API, including tag validation.
 ROOT_LATEST="${WORK}/rel-latest-root"

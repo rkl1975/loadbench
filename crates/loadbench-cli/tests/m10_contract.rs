@@ -3,17 +3,20 @@
 //! - frozen spec schema identity (`$id`, `version` enum) and its embedded copy;
 //! - `loadbench validate --strict` (stderr warning lines with JSON pointers, exit `3`) while
 //!   plain `validate` is unchanged, and every `examples/*.yaml` spec passes `--strict`;
-//! - frozen exit codes for interrupts and aborts: `SIGINT` exits `130` on `run`, `schedule`,
-//!   `find-limit` and `replay`; a circuit-breaker (`abort_on`) abort still exits `2`.
+//! - frozen exit codes for interrupts and aborts: `SIGINT` exits `130` on `run` (also between
+//!   `--repeat` runs), `schedule` (`--once` and while waiting for a `--cron` trigger),
+//!   `find-limit` and `replay`; a circuit-breaker (`abort_on`) abort still exits `2`, and a
+//!   `SIGINT` during a breaker-aborted run exits `130` with a stderr note.
 //!
-//! Every subprocess runs with inherited cloud / LLM / `LOADBENCH_*` / proxy variables removed.
+//! Every subprocess runs with a cleared environment plus a short allowlist ([`ENV_KEEP`]), so
+//! inherited cloud / LLM / `LOADBENCH_*` / proxy variables never reach it.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct TempDir {
@@ -56,44 +59,60 @@ fn repo_root() -> PathBuf {
         .expect("locate repo root")
 }
 
-/// Inherited variables that could leak credentials or change networking in a subprocess.
-fn is_sensitive_env(name: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "LOADBENCH_",
-        "AWS_",
-        "AZURE_",
-        "GOOGLE_",
-        "GCP_",
-        "GCLOUD_",
-        "CLOUDSDK_",
-        "OPENAI_",
-        "ANTHROPIC_",
-        "GEMINI_",
-        "MISTRAL_",
-        "COHERE_",
-        "GROQ_",
-        "OLLAMA_",
-    ];
-    let upper = name.to_ascii_uppercase();
-    PREFIXES.iter().any(|p| upper.starts_with(p))
-        || matches!(
-            upper.as_str(),
-            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
-        )
-}
+/// The only inherited variables a subprocess keeps: the executable search path, home and
+/// temp directories, backtraces, and (under coverage tooling) the profile output path.
+/// Everything else (cloud / LLM / `LOADBENCH_*` credentials, proxies, ...) is cleared.
+const ENV_KEEP: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SYSTEMROOT",
+    "RUST_BACKTRACE",
+    "LLVM_PROFILE_FILE",
+];
 
-/// A `loadbench` command with sensitive inherited environment variables removed.
-fn loadbench() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loadbench"));
-    for (name, _) in std::env::vars_os() {
-        if let Some(name) = name.to_str()
-            && is_sensitive_env(name)
-        {
-            cmd.env_remove(name);
+/// `program` with a cleared environment plus [`ENV_KEEP`] and a null stdin.
+fn isolated(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    for key in ENV_KEEP {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
         }
     }
     cmd.stdin(Stdio::null());
     cmd
+}
+
+/// A `loadbench` command with a cleared environment plus [`ENV_KEEP`].
+fn loadbench() -> Command {
+    isolated(env!("CARGO_BIN_EXE_loadbench"))
+}
+
+/// The helper really clears the environment: `cargo test` exports `CARGO_*` variables (and a
+/// developer shell may export credentials), yet a child sees only allowlisted keys.
+#[cfg(unix)]
+#[test]
+fn subprocess_environment_is_cleared_except_the_allowlist() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "cargo test exports CARGO_MANIFEST_DIR to the test process"
+    );
+    let out = isolated("env").output().expect("spawn env");
+    assert!(out.status.success(), "{}", describe(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let keys: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    for key in &keys {
+        assert!(ENV_KEEP.contains(key), "{key} leaked into the subprocess");
+    }
+    if std::env::var_os("PATH").is_some() {
+        assert!(keys.contains(&"PATH"), "PATH is kept: {keys:?}");
+    }
 }
 
 fn run(args: &[&str], cwd: &Path) -> Output {
@@ -320,20 +339,32 @@ fn every_example_spec_passes_validate_strict() {
 // ---------------------------------------------------------------------------------------------
 
 /// Minimal loopback HTTP/1.1 server answering every request with `status` and closing.
+/// `hits` counts every request; `slow_hits` counts requests to the optional slow path, which
+/// is answered only after [`SLOW_PATH_HOLD`] (to keep e.g. a teardown step in flight).
 struct MockServer {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    slow_hits: Arc<AtomicUsize>,
 }
 
+const SLOW_PATH_HOLD: Duration = Duration::from_secs(30);
+
 fn spawn_mock(status: &'static str) -> MockServer {
+    spawn_mock_with_slow_path(status, None)
+}
+
+fn spawn_mock_with_slow_path(status: &'static str, slow_path: Option<&'static str>) -> MockServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
+    let slow_hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);
+    let slow_counter = Arc::clone(&slow_hits);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let counter = Arc::clone(&counter);
+            let slow_counter = Arc::clone(&slow_counter);
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = Vec::new();
@@ -345,6 +376,16 @@ fn spawn_mock(status: &'static str) -> MockServer {
                     }
                 }
                 counter.fetch_add(1, Ordering::SeqCst);
+                let request_line = String::from_utf8_lossy(&buf);
+                if let Some(path) = slow_path
+                    && request_line
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.split(' ').nth(1) == Some(path))
+                {
+                    slow_counter.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(SLOW_PATH_HOLD);
+                }
                 let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
@@ -354,7 +395,11 @@ fn spawn_mock(status: &'static str) -> MockServer {
             });
         }
     });
-    MockServer { addr, hits }
+    MockServer {
+        addr,
+        hits,
+        slow_hits,
+    }
 }
 
 fn wait_for_hits(mock: &MockServer, child: &mut Child, what: &str) {
@@ -383,6 +428,64 @@ fn wait_with_timeout(mut child: Child, timeout: Duration, what: &str) -> Output 
                 panic!("{what}: did not exit in time\n{}", describe(&out));
             }
         }
+    }
+}
+
+/// Streams a child's stderr on a background thread so a test can wait for a specific line
+/// (observable readiness) and still report the full stderr afterwards.
+struct StderrWatcher {
+    lines: mpsc::Receiver<String>,
+    all: Arc<Mutex<String>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl StderrWatcher {
+    fn attach(child: &mut Child) -> Self {
+        let stderr = child.stderr.take().expect("stderr piped");
+        let (tx, lines) = mpsc::channel();
+        let all = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&all);
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                sink.lock().unwrap().push_str(&format!("{line}\n"));
+                let _ = tx.send(line);
+            }
+        });
+        Self { lines, all, reader }
+    }
+
+    /// Block until a stderr line contains `needle` (panics after `timeout` or on early exit).
+    fn wait_for(&self, child: &mut Child, needle: &str, timeout: Duration, what: &str) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.lines.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) if line.contains(needle) => return,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill();
+                    panic!(
+                        "{what}: stderr closed before {needle:?}\nstderr={}",
+                        self.all.lock().unwrap()
+                    );
+                }
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!(
+                    "{what}: no stderr line containing {needle:?}\nstderr={}",
+                    self.all.lock().unwrap()
+                );
+            }
+        }
+    }
+
+    /// Wait for the child to exit (bounded) and return its output with the full stderr.
+    fn finish(self, child: Child, timeout: Duration, what: &str) -> Output {
+        let mut out = wait_with_timeout(child, timeout, what);
+        self.reader.join().expect("stderr reader");
+        out.stderr = self.all.lock().unwrap().clone().into_bytes();
+        out
     }
 }
 
@@ -482,12 +585,31 @@ fn run_repeat_sigint_during_cooldown_exits_130() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn loadbench");
-    wait_for_hits(&mock, &mut child, "run --repeat");
-    // The first 300ms run finishes, then the 60s cooldown starts.
-    std::thread::sleep(Duration::from_millis(1500));
+    let stderr = StderrWatcher::attach(&mut child);
+    // Observable readiness: the first 300ms run finished and the 60s cooldown started.
+    stderr.wait_for(
+        &mut child,
+        "run: cooldown 60.0s before repeat 2/3",
+        Duration::from_secs(30),
+        "run --repeat",
+    );
+    let hits_after_first_run = mock.hits.load(Ordering::SeqCst);
+    assert!(hits_after_first_run > 0, "the first run reached the mock");
     send_sigint(&child);
-    let out = wait_with_timeout(child, Duration::from_secs(20), "run --repeat");
+    let out = stderr.finish(child, Duration::from_secs(20), "run --repeat");
     assert_eq!(out.status.code(), Some(130), "{}", describe(&out));
+    // Exactly one run happened: the interrupted cooldown never led to run 2.
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("warning: completed 1 of 3 requested repeat runs"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        hits_after_first_run,
+        "no request after the SIGINT"
+    );
 }
 
 #[cfg(unix)]
@@ -508,6 +630,130 @@ fn schedule_once_sigint_exits_130() {
         "schedule --once",
     );
     assert_eq!(out.status.code(), Some(130), "{}", describe(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn schedule_cron_sigint_while_waiting_for_trigger_exits_130() {
+    let mock = spawn_mock("200 OK");
+    let tmp = TempDir::new("schedule_cron_sigint");
+    let spec = tmp.write_file("schedule.yaml", long_http_spec(mock.addr));
+    let mut child = loadbench()
+        .args([
+            "schedule",
+            "--cron",
+            "0 0 1 1 *",
+            "--allow-loopback",
+            spec.to_str().unwrap(),
+        ])
+        .current_dir(&tmp.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn loadbench");
+    let stderr = StderrWatcher::attach(&mut child);
+    // Observable readiness: pre-flight passed and the loop is sleeping until next New Year.
+    stderr.wait_for(
+        &mut child,
+        "schedule: next run for '0 0 1 1 *'",
+        Duration::from_secs(30),
+        "schedule --cron",
+    );
+    send_sigint(&child);
+    let out = stderr.finish(child, Duration::from_secs(20), "schedule --cron");
+    assert_eq!(out.status.code(), Some(130), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("schedule: received SIGINT; stopping"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        0,
+        "no iteration ran before the cron trigger"
+    );
+}
+
+/// D2: a SIGINT during a run whose circuit breaker already tripped exits `130` (SIGINT wins)
+/// and says on stderr that exit `2` was superseded. Deterministic ordering: the breaker trips
+/// on 500s, the load phase ends, and the SIGINT is sent only once the (held) teardown request
+/// reached the mock — i.e. strictly after the trip.
+#[cfg(unix)]
+#[test]
+fn run_sigint_after_breaker_trip_exits_130_with_note() {
+    let mock = spawn_mock_with_slow_path("500 Internal Server Error", Some("/slow-teardown"));
+    let tmp = TempDir::new("breaker_sigint");
+    let spec = tmp.write_file(
+        "breaker_sigint.yaml",
+        format!(
+            r#"version: "1"
+kind: "http"
+target: "http://{addr}"
+timeouts:
+  request: "60s"
+  graceful_stop: "60s"
+safety:
+  abort_on:
+    error_rate: 0.2
+    window: "10s"
+    min_samples: 3
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "20s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+teardown:
+  - delete: "http://{addr}/slow-teardown"
+"#,
+            addr = mock.addr
+        ),
+    );
+    let mut child = loadbench()
+        .args([
+            "run",
+            "--allow-loopback",
+            "--no-tui",
+            spec.to_str().unwrap(),
+        ])
+        .current_dir(&tmp.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn loadbench");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while mock.slow_hits.load(Ordering::SeqCst) == 0 {
+        if let Ok(Some(status)) = child.try_wait() {
+            let out = child.wait_with_output().expect("collect output");
+            panic!(
+                "exited with {status:?} before teardown reached the mock\n{}",
+                describe(&out)
+            );
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().expect("collect output");
+            panic!("teardown never reached the mock\n{}", describe(&out));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        mock.hits.load(Ordering::SeqCst) >= 4,
+        "breaker needs min_samples requests before teardown"
+    );
+    send_sigint(&child);
+    // Well under SLOW_PATH_HOLD: the SIGINT hard-stops the in-flight teardown.
+    let out = wait_with_timeout(child, Duration::from_secs(20), "breaker + sigint run");
+    assert_eq!(out.status.code(), Some(130), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)"),
+        "{}",
+        describe(&out)
+    );
 }
 
 #[cfg(unix)]

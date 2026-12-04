@@ -112,7 +112,8 @@ async fn reset_after_exhausted_cost_cap_yields_fresh_state() {
         report,
         WorkerResetReport {
             dropped_runner: true,
-            secrets_cleared: 1
+            secrets_cleared: 1,
+            wasm_modules_cleared: 0,
         }
     );
 

@@ -3936,6 +3936,14 @@ async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
         ) -> Result<tonic::Response<Self::StreamFeederBundleStream>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
+        type StreamWasmBundleStream =
+            ReceiverStream<Result<loadbench_cluster::pb::WasmBundleChunk, tonic::Status>>;
+        async fn stream_wasm_bundle(
+            &self,
+            _: tonic::Request<loadbench_cluster::pb::WasmBundleRequest>,
+        ) -> Result<tonic::Response<Self::StreamWasmBundleStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
         type StreamProtoBundleStream = ReceiverStream<Result<ProtoBundleChunk, tonic::Status>>;
         async fn stream_proto_bundle(
             &self,

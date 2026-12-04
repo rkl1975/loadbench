@@ -15,6 +15,8 @@ pub type WorkerRunState = WorkerRuntimeState;
 pub struct WorkerResetReport {
     pub dropped_runner: bool,
     pub secrets_cleared: usize,
+    /// WASM hook modules dropped from the run's [`WasmBundle`](crate::data_sync::WasmBundle).
+    pub wasm_modules_cleared: usize,
 }
 
 impl WorkerRuntimeState {
@@ -82,9 +84,15 @@ impl WorkerRuntimeState {
         // Secret set, taints, shared vars and the redactor's global taints.
         // ProtoBundle descriptor caches are session-local and die with the session.
         let secrets_cleared = self.secret_store.clear();
+        let wasm_modules_cleared = self
+            .wasm_bundle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         WorkerResetReport {
             dropped_runner,
             secrets_cleared,
+            wasm_modules_cleared,
         }
     }
 }

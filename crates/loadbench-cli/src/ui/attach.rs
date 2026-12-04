@@ -973,6 +973,14 @@ mod tests {
                 Err(Status::unimplemented("mock"))
             }
 
+            type StreamWasmBundleStream = ReceiverStream<Result<pb::WasmBundleChunk, Status>>;
+            async fn stream_wasm_bundle(
+                &self,
+                _: Request<pb::WasmBundleRequest>,
+            ) -> Result<Response<Self::StreamWasmBundleStream>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
             async fn lease_unique_batch(
                 &self,
                 _: Request<pb::LeaseUniqueBatchRequest>,

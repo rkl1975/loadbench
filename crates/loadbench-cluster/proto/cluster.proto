@@ -25,6 +25,10 @@ service ClusterService {
   // Stream a pre-compiled gRPC FileDescriptorSet bundle in <= 1 MB chunks to a worker.
   rpc StreamProtoBundle(ProtoBundleRequest) returns (stream ProtoBundleChunk);
 
+  // Stream one WASM hook module (<= 1 MiB) by SHA-256 content hash (M9 #155). Worker specs
+  // reference modules as `wasm_path: "sha256:<hex>"`; workers verify the hash before use.
+  rpc StreamWasmBundle(WasmBundleRequest) returns (stream WasmBundleChunk);
+
   // Dynamic batch leasing for `unique` feeders with crashed-lease quarantine.
   rpc LeaseUniqueBatch(LeaseUniqueBatchRequest) returns (LeaseUniqueBatchResponse);
   rpc AckUniqueBatch(AckUniqueBatchRequest) returns (AckUniqueBatchResponse);
@@ -127,6 +131,23 @@ message ProtoBundleRequest {
   string worker_id = 1;
   string run_id = 2;
   string bundle_id = 3;
+}
+
+message WasmBundleRequest {
+  string worker_id = 1;
+  string run_id = 2;
+  // Lowercase hex SHA-256 of the module bytes.
+  string sha256 = 3;
+}
+
+message WasmBundleChunk {
+  string run_id = 1;
+  string sha256 = 2;
+  uint64 chunk_index = 3;
+  uint64 total_chunks = 4;
+  uint64 total_bytes = 5;
+  bytes data = 6;
+  bool is_last = 7;
 }
 
 message ProtoBundleChunk {

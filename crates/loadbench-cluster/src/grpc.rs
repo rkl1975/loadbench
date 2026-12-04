@@ -46,8 +46,9 @@ use crate::coordinator::{
 use crate::data_sync::verify_inline_proto_bundle;
 use crate::data_sync::{
     DEFAULT_MAX_BUNDLE_BYTES, DataSyncError, FeederBundle, FeederBundleAssembler,
-    ProtoBundleAssembler, ProtoBundleData, SecretSet, UniqueBatchLeaser, WorkerSecretStore,
-    assign_global_vu_offsets, shard_cost_cap_nano,
+    MAX_WASM_BUNDLE_MODULE_BYTES, ProtoBundleAssembler, ProtoBundleData, SecretSet,
+    UniqueBatchLeaser, WasmBundle, WorkerSecretStore, assign_global_vu_offsets,
+    shard_cost_cap_nano, worker_spec_wasm_hashes,
 };
 use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
 use crate::pb::cluster_service_client::ClusterServiceClient;
@@ -60,7 +61,7 @@ use crate::pb::{
     MetricsDeltaMsg, ObserveClusterRequest, PauseRequest, PauseRunCommand, ProtoBundleChunk,
     ProtoBundleRequest, RegisterWorkerRequest, RegisterWorkerResponse, ResumeRequest,
     ResumeRunCommand, ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand,
-    StopRequest, WorkerLiveStatus, control_command,
+    StopRequest, WasmBundleChunk, WasmBundleRequest, WorkerLiveStatus, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -123,6 +124,8 @@ pub struct CoordinatorState {
     bound_spec_features: RwLock<Option<Vec<(&'static str, &'static str)>>>,
     feeder_bundles: RwLock<HashMap<String, FeederBundle>>,
     proto_bundles: RwLock<HashMap<String, ProtoBundleData>>,
+    /// Content-addressed WASM hook modules served by `StreamWasmBundle` (M9 #155).
+    wasm_bundle: RwLock<WasmBundle>,
     unique_leasers: Mutex<HashMap<String, UniqueBatchLeaser>>,
     total_http_reqs: AtomicU64,
     total_http_failed: AtomicU64,
@@ -194,6 +197,7 @@ impl CoordinatorState {
             bound_spec_features: RwLock::new(None),
             feeder_bundles: RwLock::new(HashMap::new()),
             proto_bundles: RwLock::new(HashMap::new()),
+            wasm_bundle: RwLock::new(WasmBundle::default()),
             unique_leasers: Mutex::new(HashMap::new()),
             total_http_reqs: AtomicU64::new(0),
             total_http_failed: AtomicU64::new(0),
@@ -567,6 +571,13 @@ impl CoordinatorState {
             .write()
             .await
             .insert(bundle.feeder_name.clone(), bundle);
+    }
+
+    /// Register the run's content-addressed WASM hook modules (from
+    /// [`prepare_worker_spec_with_wasm`](crate::data_sync::prepare_worker_spec_with_wasm)) for
+    /// worker download via `StreamWasmBundle`. Replaces any previously registered bundle.
+    pub async fn register_wasm_bundle(&self, bundle: WasmBundle) {
+        *self.wasm_bundle.write().await = bundle;
     }
 
     /// Register a chunked [`ProtoBundleData`] for worker download via `StreamProtoBundle`.
@@ -1963,6 +1974,38 @@ impl ClusterService for CoordinatorService {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
+    type StreamWasmBundleStream = ReceiverStream<Result<WasmBundleChunk, Status>>;
+
+    async fn stream_wasm_bundle(
+        &self,
+        request: Request<WasmBundleRequest>,
+    ) -> Result<Response<Self::StreamWasmBundleStream>, Status> {
+        // Same worker mTLS (`OU=loadbench-worker`) + session-token authz as the other bundles.
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        let chunks = self
+            .state
+            .wasm_bundle
+            .read()
+            .await
+            .to_chunks(&run_id, &req.sha256)
+            .ok_or_else(|| Status::not_found("unknown wasm module hash"))?;
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            for chunk in chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
     async fn lease_unique_batch(
         &self,
         request: Request<LeaseUniqueBatchRequest>,
@@ -2122,6 +2165,9 @@ pub struct WorkerRuntimeState {
     /// Baseline `effective_policy.max_rps` of the installed runner (restored when scaling from
     /// `0` to `> 0`). Lock ordering: always acquire [`Self::active_runner`] BEFORE this mutex.
     pub(crate) baseline_max_rps: std::sync::Mutex<Option<u64>>,
+    /// Verified WASM hook modules for the current run (fetched via `StreamWasmBundle`);
+    /// cleared by [`Self::reset`].
+    pub wasm_bundle: std::sync::Mutex<WasmBundle>,
     /// Generation id of the current run task. Bumped when a run task is spawned and by
     /// [`Self::reset`], so a stale (orphaned) run task can never touch a newer run's state.
     /// Read and written under [`Self::active_runner`].
@@ -2195,6 +2241,7 @@ impl WorkerRuntimeState {
             rate_override_requested: AtomicBool::new(false),
             baseline_max_rps: std::sync::Mutex::new(None),
             run_generation: AtomicU64::new(0),
+            wasm_bundle: std::sync::Mutex::new(WasmBundle::default()),
         }
     }
 
@@ -3167,6 +3214,27 @@ async fn execute_worker_spec_run(
     #[cfg(not(feature = "protocols"))]
     let _ = &mut client;
 
+    // M9 #155: WASM hook modules arrive by content hash only; workers never open module paths.
+    let mut wasm_bundle = WasmBundle::default();
+    for hash in worker_spec_wasm_hashes(&worker_spec).map_err(ClusterError::DataSync)? {
+        let bytes = fetch_wasm_module_with_session(
+            &mut client,
+            &worker_id,
+            &start.run_id,
+            &hash,
+            runtime_state.session_token().as_deref(),
+        )
+        .await?;
+        wasm_bundle
+            .insert_verified(&hash, &bytes)
+            .map_err(ClusterError::DataSync)?;
+    }
+    let preloaded_wasm = wasm_bundle.to_preloaded_modules();
+    *runtime_state
+        .wasm_bundle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = wasm_bundle;
+
     let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
     // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors, and
     // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
@@ -3194,6 +3262,7 @@ async fn execute_worker_spec_run(
         .with_allow_telemetry_export(false)
         .with_allow_metrics_server(false)
         .with_allow_scripting(true)
+        .with_preloaded_wasm_modules(preloaded_wasm)
         .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
     if let Some(max_ops) = policy_ceiling.policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);
@@ -3496,6 +3565,61 @@ pub async fn fetch_verified_proto_bundle_with_session(
         received: assembler.received_bytes(),
         expected: expected.total_bytes,
     }))
+}
+
+/// Download one `StreamWasmBundle` module by sha256 and verify its size (<= 1 MiB), chunk
+/// sequence, and content hash. Mismatched hashes are refused.
+///
+/// # Errors
+/// [`ClusterError`] on transport failure, oversize, malformed chunking, or hash mismatch.
+pub async fn fetch_wasm_module_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    sha256: &str,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
+    let invalid = |msg: String| ClusterError::DataSync(DataSyncError::InvalidConfig(msg));
+    let mut stream = client
+        .stream_wasm_bundle(with_session_token(
+            Request::new(WasmBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                sha256: sha256.to_string(),
+            }),
+            session_token,
+        ))
+        .await?
+        .into_inner();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut next_index = 0u64;
+    while let Some(chunk) = stream.message().await? {
+        if chunk.sha256 != sha256 || chunk.chunk_index != next_index {
+            return Err(invalid(
+                "wasm bundle chunk out of sequence or for another module".to_string(),
+            ));
+        }
+        let total = usize::try_from(chunk.total_bytes).unwrap_or(usize::MAX);
+        if total > MAX_WASM_BUNDLE_MODULE_BYTES
+            || buf.len().saturating_add(chunk.data.len()) > MAX_WASM_BUNDLE_MODULE_BYTES
+        {
+            return Err(invalid(format!(
+                "wasm bundle module exceeds the {MAX_WASM_BUNDLE_MODULE_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk.data);
+        next_index += 1;
+        if chunk.is_last {
+            if buf.len() != total || next_index != chunk.total_chunks {
+                return Err(invalid("incomplete wasm bundle module".to_string()));
+            }
+            WasmBundle::default()
+                .insert_verified(sha256, &buf)
+                .map_err(ClusterError::DataSync)?;
+            return Ok(buf);
+        }
+    }
+    Err(invalid("wasm bundle stream ended early".to_string()))
 }
 
 /// Coordinator-side telemetry exporter configuration (`#[cfg(feature = "telemetry")]`).

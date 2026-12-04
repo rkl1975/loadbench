@@ -12,8 +12,10 @@ pub mod llm_prompt;
 pub mod object_store;
 #[cfg(feature = "object-store")]
 pub mod object_store_auth;
+pub mod shard;
 pub mod template;
 
+pub use shard::{FeederShard, FeederShardPlan};
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};
 
 use crate::config::{FeederConfig, FeederMode, OnExhausted};
@@ -258,6 +260,10 @@ struct IndexedFeeder {
     file: std::sync::Mutex<File>,
     zipf_cdf: Option<Vec<f64>>,
     zipf_exponent: f64,
+    /// Global row index of `offsets[0]` (non-zero only for shards).
+    row_base: u64,
+    /// Worker shard state when opened via [`Feeder::open_shard`].
+    shard: Option<shard::ShardRuntime>,
 }
 
 impl Feeder {
@@ -465,6 +471,83 @@ impl Feeder {
         })
     }
 
+    /// Open one worker's [`FeederShard`] of an indexed feeder (cluster sharding, #151).
+    ///
+    /// Only rows `[shard.row_start, shard.row_end)` (bytes `[shard.byte_start,
+    /// shard.byte_end)`) of the data are ever read. Remote object-store shards require a `.idx`
+    /// sidecar (`options.idx_path` or `<uri>.idx`) so the worker never scans the whole
+    /// object. The worker's index must match the one the plan was built from
+    /// ([`FeederShard::validate_against`]). Rows keep their global `row_index`; `next_row`
+    /// takes worker-local VU ids (`per_vu` adds `shard.vu_start`).
+    pub async fn open_shard(
+        name: impl Into<String>,
+        config: FeederConfig,
+        shard: FeederShard,
+        options: FeederOptions,
+    ) -> Result<Self, FeederError> {
+        let name = name.into();
+        if !options.zipf_exponent.is_finite() || options.zipf_exponent <= 0.0 {
+            return Err(FeederError::InvalidConfig(
+                "zipf_exponent must be a finite number > 0".to_string(),
+            ));
+        }
+        if config.mode != shard.mode || !FeederShardPlan::is_sharded_mode(shard.mode) {
+            return Err(FeederError::InvalidConfig(format!(
+                "feeder '{name}' mode {:?} cannot be opened as a {:?} shard",
+                config.mode, shard.mode
+            )));
+        }
+
+        #[cfg(feature = "object-store")]
+        if object_store::is_remote_uri(&config.path) {
+            return object_store::open_remote_shard(name, config, shard, options).await;
+        }
+
+        let path = PathBuf::from(&config.path);
+        let format = match options.format {
+            Some(fmt) => fmt,
+            None => FeederFormat::from_path(&path)?,
+        };
+        let mode = config.mode;
+        let on_exhausted = config.on_exhausted;
+        let sensitive_columns = config.sensitive_columns.clone();
+        let zipf_exponent = options.zipf_exponent;
+        let indexed = tokio::task::spawn_blocking(move || {
+            let mut indexed = build_indexed_feeder(
+                path,
+                format,
+                mode,
+                on_exhausted,
+                sensitive_columns,
+                zipf_exponent,
+                None,
+            )?;
+            indexed.apply_shard(shard)?;
+            Ok::<_, FeederError>(indexed)
+        })
+        .await
+        .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
+
+        let headers = indexed.headers.clone();
+        Ok(Self {
+            name,
+            config,
+            format,
+            headers,
+            backend: FeederBackend::Indexed(Arc::new(indexed)),
+        })
+    }
+
+    /// The worker shard this feeder was opened with, if any.
+    pub fn shard(&self) -> Option<&FeederShard> {
+        match &self.backend {
+            FeederBackend::Stream(_) => None,
+            FeederBackend::Indexed(indexed) => indexed.shard.as_ref().map(|s| &s.shard),
+            #[cfg(feature = "object-store")]
+            FeederBackend::ObjectStoreIndexed(indexed) => indexed.shard(),
+        }
+    }
+
     /// Fetch the next row for virtual user `vu_id`.
     pub async fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
         match &self.backend {
@@ -574,7 +657,38 @@ impl StreamFeeder {
 }
 
 impl IndexedFeeder {
+    /// Restrict this feeder to `shard` (validated against the full index), rebasing offsets.
+    fn apply_shard(&mut self, shard: FeederShard) -> Result<(), FeederError> {
+        shard.validate_against(&self.offsets, self.file_len)?;
+        let start = shard.row_start as usize;
+        let end = shard.row_end as usize;
+        self.offsets = self.offsets[start..end].to_vec();
+        self.file_len = shard.byte_end;
+        self.row_base = shard.row_start;
+        self.zipf_cdf = if self.mode == FeederMode::Zipf
+            && self.offsets.len() > 1
+            && self.offsets.len() <= MAX_EXACT_ZIPF_CDF
+        {
+            Some(build_zipf_cdf(self.offsets.len(), self.zipf_exponent))
+        } else {
+            None
+        };
+        self.shard = Some(shard::ShardRuntime::new(shard));
+        Ok(())
+    }
+
     fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
+        if let Some(shard) = &self.shard {
+            return match shard.pick(
+                vu_id,
+                self.on_exhausted,
+                self.zipf_exponent,
+                self.zipf_cdf.as_deref(),
+            )? {
+                shard::ShardPick::Local(idx) => Ok(FeederOutcome::Row(self.read_row_at(idx)?)),
+                shard::ShardPick::Outcome(outcome) => Ok(outcome),
+            };
+        }
         if self.offsets.is_empty() {
             return Ok(exhausted_outcome(self.on_exhausted));
         }
@@ -627,12 +741,12 @@ impl IndexedFeeder {
             FeederFormat::Csv => parse_csv_row_bytes(&self.path, &self.headers, &buf)?,
             FeederFormat::Jsonl => {
                 let line = buf.split(|&b| b == b'\n').next().unwrap_or(&buf);
-                parse_jsonl_line_bytes(&self.path, idx + 1, line)?
+                parse_jsonl_line_bytes(&self.path, self.row_base as usize + idx + 1, line)?
             }
         };
 
         Ok(build_feeder_row(
-            idx as u64,
+            self.row_base + idx as u64,
             values,
             &self.sensitive_columns,
         ))
@@ -932,6 +1046,8 @@ fn build_indexed_feeder(
         file: std::sync::Mutex::new(read_file),
         zipf_cdf,
         zipf_exponent,
+        row_base: 0,
+        shard: None,
     })
 }
 
@@ -1589,5 +1705,66 @@ mod tests {
             CompiledTemplate::compile("{{choice([])}}"),
             Err(TemplateError::InvalidGeneratorArgs { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn local_unique_shards_are_disjoint_and_cover_all_rows() {
+        let csv_file = TempFeederFile::new("csv", &ten_row_csv());
+        let config = |mode| FeederConfig {
+            path: csv_file.path_str(),
+            mode,
+            on_exhausted: OnExhausted::Stop,
+            sensitive_columns: vec!["api_key".to_string()],
+            object_store: None,
+        };
+        // The coordinator plans from the same offset index the workers build.
+        let full = Feeder::open("users", config(FeederMode::PerVu))
+            .await
+            .expect("open full feeder");
+        let offsets = full.row_offsets().expect("indexed").to_vec();
+        let file_len = std::fs::metadata(&csv_file.path).unwrap().len();
+        let plan =
+            FeederShardPlan::plan_offsets(&offsets, file_len, FeederMode::Unique, 3, 0, &[], 1)
+                .expect("plan");
+
+        let mut seen = BTreeSet::new();
+        for shard in &plan.shards {
+            let feeder = Feeder::open_shard(
+                "users",
+                config(FeederMode::Unique),
+                *shard,
+                FeederOptions::default(),
+            )
+            .await
+            .expect("open shard");
+            assert_eq!(feeder.shard(), Some(shard));
+            loop {
+                match feeder.next_row(0).await.expect("next_row") {
+                    FeederOutcome::Row(row) => {
+                        assert!((shard.row_start..shard.row_end).contains(&row.row_index));
+                        assert_eq!(row.get("id"), Some(row.row_index.to_string().as_str()));
+                        assert_eq!(row.sensitive_values().len(), 1);
+                        assert!(seen.insert(row.row_index), "duplicate row");
+                    }
+                    FeederOutcome::ExhaustedStop => break,
+                    FeederOutcome::ExhaustedError => panic!("unexpected error outcome"),
+                }
+            }
+        }
+        assert_eq!(seen, (0..10).collect::<BTreeSet<u64>>());
+
+        // A shard whose plan does not match the worker's index is refused.
+        let mut stale = plan.shards[0];
+        stale.file_len += 1;
+        let err = Feeder::open_shard(
+            "users",
+            config(FeederMode::Unique),
+            stale,
+            FeederOptions::default(),
+        )
+        .await
+        .err()
+        .expect("stale shard rejected");
+        assert!(err.to_string().contains("planned for"), "{err}");
     }
 }

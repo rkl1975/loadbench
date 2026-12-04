@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Offline regression tests for install.sh (no network access required).
 #
-# Builds fake releases under a temp dir and points install.sh at them through the test-only
-# LOADBENCH_INSTALL_TEST_BASE_URL=file://... hook. The repository pin (LOADBENCH_REPO rejection)
-# and the cosign signer identity are exercised unchanged; cosign itself is replaced by a stub
-# that records its arguments, and removed from PATH for the "cosign not installed" cases.
+# Builds fake releases under a temp dir and points install.sh at them, two ways:
+#   * through the test-only LOADBENCH_INSTALL_TEST_BASE_URL=file://... hook (real curl, file://);
+#   * through a fake `curl` on PATH that serves the same files for the real
+#     https://github.com/... and https://api.github.com/... URLs, so the production HTTPS code
+#     path (HTTP status handling, curl hardening flags, latest-tag resolution) runs offline too.
+# The repository pin (LOADBENCH_REPO rejection) and the cosign signer identity are exercised
+# unchanged; cosign itself is replaced by a stub that records its arguments, and removed from
+# PATH for the "cosign not installed" cases.
 #
 # Usage: scripts/test-install-sh.sh
+#        INSTALL_BASH=/bin/bash scripts/test-install-sh.sh   # run install.sh under another bash
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_SH="${ROOT}/install.sh"
+INSTALL_BASH="${INSTALL_BASH:-bash}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
@@ -61,7 +67,73 @@ EOF
 chmod +x "${FAKE_COSIGN_DIR}/cosign"
 COSIGN_PATH="${FAKE_COSIGN_DIR}:${NOCOSIGN_PATH}"
 
-# make_release <name> <layout: new|legacy> -> prints file:// base URL
+# Stub curl for the HTTPS code path. Appends its argv (one call per line) to FAKE_CURL_LOG and
+# serves https://github.com/<owner>/<repo>/releases/download/<tag>/<name> from
+# ${FAKE_CURL_ROOT}/<tag>/<name> and the latest-release API from ${FAKE_CURL_ROOT}/latest.json.
+# Missing files answer HTTP 404. FAKE_CURL_CODE_FOR=<name> + FAKE_CURL_CODE=<code> answers that
+# asset with another HTTP status; FAKE_CURL_RC_FOR=<name> + FAKE_CURL_RC=<n> fails it with curl
+# exit <n> (DNS/TLS/timeout stand-in).
+FAKE_CURL_DIR="${WORK}/fake-curl"
+mkdir -p "${FAKE_CURL_DIR}"
+cat > "${FAKE_CURL_DIR}/curl" <<'CURL_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FAKE_CURL_LOG:?}"
+fail=false out="" wfmt="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2; continue ;;
+    -w) wfmt="$2"; shift 2; continue ;;
+    --proto|--proto-redir) shift 2; continue ;;
+    --*) ;;
+    -*f*) fail=true ;;
+    *://*) url="$1" ;;
+  esac
+  shift
+done
+case "${url}" in
+  https://api.github.com/repos/*/releases/latest)
+    name="latest.json"
+    src="${FAKE_CURL_ROOT:?}/latest.json"
+    ;;
+  https://github.com/*/releases/download/*)
+    rest="${url#https://github.com/*/releases/download/}"
+    name="${rest##*/}"
+    src="${FAKE_CURL_ROOT:?}/${rest}"
+    ;;
+  *)
+    echo "curl: (6) fake curl: unexpected URL ${url}" >&2
+    exit 6
+    ;;
+esac
+if [ "${name}" = "${FAKE_CURL_RC_FOR:-}" ]; then
+  echo "curl: (${FAKE_CURL_RC:?}) simulated network failure" >&2
+  exit "${FAKE_CURL_RC}"
+fi
+code=200
+if [ "${name}" = "${FAKE_CURL_CODE_FOR:-}" ]; then
+  code="${FAKE_CURL_CODE:?}"
+elif [ ! -f "${src}" ]; then
+  code=404
+fi
+if [ "${code}" != "200" ] && [ "${fail}" = "true" ]; then
+  if [ -n "${wfmt}" ]; then printf '%s' "${code}"; fi
+  echo "curl: (22) The requested URL returned error: ${code}" >&2
+  exit 22
+fi
+if [ "${code}" = "200" ]; then body="${src}"; else body=""; fi
+if [ -n "${out}" ] && [ "${out}" != "-" ]; then
+  if [ -n "${body}" ]; then cp "${body}" "${out}"; else printf 'error %s\n' "${code}" > "${out}"; fi
+else
+  if [ -n "${body}" ]; then cat "${body}"; else printf 'error %s\n' "${code}"; fi
+fi
+if [ -n "${wfmt}" ]; then printf '%s' "${code}"; fi
+exit 0
+CURL_STUB
+chmod +x "${FAKE_CURL_DIR}/curl"
+HTTPS_PATH="${FAKE_CURL_DIR}:${NOCOSIGN_PATH}"
+HTTPS_COSIGN_PATH="${FAKE_CURL_DIR}:${FAKE_COSIGN_DIR}:${NOCOSIGN_PATH}"
+
+# make_release <name> <layout: new|legacy|symlink-bin|symlink-dir> -> prints file:// base URL
 make_release() {
   local name="$1" layout="$2" rel src inner
   rel="${WORK}/rel-${name}"
@@ -72,10 +144,28 @@ make_release() {
   else
     inner="loadbench-${TARGET}"
   fi
-  mkdir -p "${src}/${inner}"
-  printf '#!/bin/sh\necho "fake loadbench %s"\n' "${name}" > "${src}/${inner}/loadbench"
-  chmod +x "${src}/${inner}/loadbench"
-  tar -czf "${rel}/${TAG}/${ARCHIVE}" -C "${src}" "${inner}"
+  case "${layout}" in
+    symlink-bin)
+      # loadbench-<target>/loadbench -> /bin/sh
+      mkdir -p "${src}/${inner}"
+      ln -s /bin/sh "${src}/${inner}/loadbench"
+      tar -czf "${rel}/${TAG}/${ARCHIVE}" -C "${src}" "${inner}"
+      ;;
+    symlink-dir)
+      # loadbench-<target> -> real/ (which holds a regular loadbench file)
+      mkdir -p "${src}/real"
+      printf '#!/bin/sh\necho "fake loadbench %s"\n' "${name}" > "${src}/real/loadbench"
+      chmod +x "${src}/real/loadbench"
+      ln -s real "${src}/${inner}"
+      tar -czf "${rel}/${TAG}/${ARCHIVE}" -C "${src}" real "${inner}"
+      ;;
+    *)
+      mkdir -p "${src}/${inner}"
+      printf '#!/bin/sh\necho "fake loadbench %s"\n' "${name}" > "${src}/${inner}/loadbench"
+      chmod +x "${src}/${inner}/loadbench"
+      tar -czf "${rel}/${TAG}/${ARCHIVE}" -C "${src}" "${inner}"
+      ;;
+  esac
   # Decoy entries first: the installer must match the exact file name, not the first line.
   {
     printf '%064d  loadbench-%s-other-target.tar.gz\n' 0 "${TAG}"
@@ -101,8 +191,9 @@ run_install() {
   LAST_RC=0
   LAST_OUT="$(env -i HOME="${case_dir}/home" PATH="${path}" \
     FAKE_COSIGN_LOG="${case_dir}/cosign.log" \
+    FAKE_CURL_LOG="${case_dir}/curl.log" \
     ${envs[@]+"${envs[@]}"} \
-    bash "${INSTALL_SH}" "$@" 2>&1)" || LAST_RC=$?
+    "${INSTALL_BASH}" "${INSTALL_SH}" "$@" 2>&1)" || LAST_RC=$?
 }
 
 check() {
@@ -123,6 +214,12 @@ out_has() { printf '%s' "${LAST_OUT}" | grep -Fq -- "$1" && echo true || echo fa
 installed() { [ -x "$1/bin/loadbench" ] && echo true || echo false; }
 not_installed() { [ ! -e "$1/bin/loadbench" ] && echo true || echo false; }
 log_has_line() { [ -f "$1/cosign.log" ] && grep -Fxq -- "$2" "$1/cosign.log" && echo true || echo false; }
+# Every fake-curl call started with the hardening flags (-q first, HTTPS-only incl. redirects).
+curl_hardened() {
+  [ -s "$1/curl.log" ] \
+    && ! grep -vq -- '^-q --proto =https --proto-redir =https ' "$1/curl.log" \
+    && echo true || echo false
+}
 
 n=0
 next_case() {
@@ -137,6 +234,8 @@ run_install "${CASE}" "${NOCOSIGN_PATH}" -- --help
 check "--help exits 0" "$(rc_is 0)"
 check "--help documents --require-cosign" "$(out_has "--require-cosign")"
 check "--help documents --allow-custom-repo" "$(out_has "--allow-custom-repo")"
+check "--help scopes --allow-custom-repo to mirrors of the official releases" "$(out_has "for mirrors of the official rkl1975/loadbench")"
+check "--help states the minimum cosign version" "$(out_has "cosign v2.4.0 or newer")"
 
 next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" -- --bogus
@@ -164,6 +263,14 @@ next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL=https://example.invalid/x -- --version "${TAG}"
 check "test base URL must be file://" "$(rc_is 1)"
 
+# Release tag validation happens before any download.
+for bad_tag in "../../etc" "v1/2" "v1..2" "v1 2" "v1;id" "$(printf 'v1\nv2')"; do
+  next_case
+  run_install "${CASE}" "${NOCOSIGN_PATH}" -- --version "${bad_tag}" --install-dir "${CASE}/bin"
+  check "invalid --version $(printf '%q' "${bad_tag}") is rejected" "$(rc_is 1)"
+  check "invalid --version $(printf '%q' "${bad_tag}") is reported" "$(out_has "invalid release tag")"
+done
+
 next_case
 BASE="$(make_release happy new)"
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --install-dir "${CASE}/bin"
@@ -181,6 +288,19 @@ if [ -x "${CASE}/bin/loadbench" ]; then
 fi
 
 next_case
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --version "${TAG#v}" --install-dir "${CASE}/bin"
+check "--version without the leading v is normalized and installs" "$(rc_is 0)"
+
+next_case
+mkdir -p "${CASE}/home"
+printf 'max-filesize = 1\n' > "${CASE}/home/.curlrc"
+control_rc=0
+HOME="${CASE}/home" curl -fsSL "${BASE}/${TAG}/SHA256SUMS.txt" -o /dev/null 2>/dev/null || control_rc=$?
+check "control: a ~/.curlrc max-filesize breaks plain curl" "$( [ "${control_rc}" -ne 0 ] && echo true || echo false)"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "a HOME .curlrc is ignored (curl -q)" "$(rc_is 0)"
+
+next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" LOADBENCH_REPO=rkl1975/loadbench -- --allow-custom-repo --version "${TAG}" --install-dir "${CASE}/bin"
 check "LOADBENCH_REPO with --allow-custom-repo is accepted" "$(rc_is 0)"
 
@@ -189,6 +309,19 @@ BASE_LEGACY="$(make_release legacy legacy)"
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_LEGACY}" -- --version "${TAG}" --install-dir "${CASE}/bin"
 check "legacy loadbench-<tag>-<target>/ archive layout still installs" "$(rc_is 0)"
 check "legacy layout binary installed" "$(installed "${CASE}")"
+
+next_case
+BASE_SYMBIN="$(make_release symbin symlink-bin)"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SYMBIN}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "symlinked binary in the archive is rejected" "$(rc_is 1)"
+check "symlinked binary rejection is reported" "$(out_has "is a symbolic link")"
+check "symlinked binary installs nothing" "$(not_installed "${CASE}")"
+
+next_case
+BASE_SYMDIR="$(make_release symdir symlink-dir)"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SYMDIR}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "symlinked binary directory in the archive is rejected" "$(rc_is 1)"
+check "symlinked directory installs nothing" "$(not_installed "${CASE}")"
 
 next_case
 BASE_BAD="$(make_release mismatch new)"
@@ -236,6 +369,7 @@ next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=1 -- --version "${TAG}" --install-dir "${CASE}/bin"
 check "failed cosign verification always fails (no --require-cosign)" "$(rc_is 1)"
 check "failed cosign verification installs nothing" "$(not_installed "${CASE}")"
+check "failed cosign verification suggests upgrading cosign (>= v2.4.0)" "$(out_has "cosign to v2.4.0 or newer")"
 
 next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" LOADBENCH_REPO=someone/mirror FAKE_COSIGN_RC=0 -- --allow-custom-repo --version "${TAG}" --install-dir "${CASE}/bin"
@@ -255,6 +389,71 @@ next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" -- --version "${TAG}" --install-dir "${CASE}/bin"
 check "bundle present but cosign missing warns and installs" "$(rc_is 0)"
 check "cosign-missing warning printed" "$(out_has "cosign is not installed")"
+
+# ---------------------------------------------------------------------------------------------
+# Production HTTPS code path (fake curl on PATH; no LOADBENCH_INSTALL_TEST_BASE_URL).
+ROOT_HAPPY="${BASE#file://}"
+ROOT_SIGNED="${BASE_SIGNED#file://}"
+
+next_case
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: happy path (bundle 404) installs" "$(rc_is 0)"
+check "https: HTTP 404 bundle means 'not published' (warning)" "$(out_has "no cosign signature bundle")"
+check "https: no TEST MODE banner on the production path" "$( [ "$(out_has "TEST MODE")" = false ] && echo true || echo false)"
+check "https: every curl call uses -q --proto =https --proto-redir =https" "$(curl_hardened "${CASE}")"
+
+for code in 500 403 401; do
+  next_case
+  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_CODE_FOR=SHA256SUMS.txt.bundle FAKE_CURL_CODE="${code}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+  check "https: bundle HTTP ${code} aborts (not treated as unpublished)" "$(rc_is 1)"
+  check "https: bundle HTTP ${code} is reported" "$(out_has "(HTTP ${code})")"
+  check "https: bundle HTTP ${code} installs nothing" "$(not_installed "${CASE}")"
+done
+
+for rc in 6 7 28 35; do
+  next_case
+  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_RC_FOR=SHA256SUMS.txt.bundle FAKE_CURL_RC="${rc}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+  check "https: bundle curl exit ${rc} (network/TLS) aborts" "$(rc_is 1)"
+  check "https: bundle curl exit ${rc} is reported" "$(out_has "curl exit ${rc}")"
+  check "https: bundle curl exit ${rc} installs nothing" "$(not_installed "${CASE}")"
+done
+
+next_case
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_CODE_FOR=SHA256SUMS.txt FAKE_CURL_CODE=404 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: missing SHA256SUMS.txt (404) fails" "$(rc_is 1)"
+check "https: missing SHA256SUMS.txt installs nothing" "$(not_installed "${CASE}")"
+
+next_case
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: signed release + --require-cosign installs" "$(rc_is 0)"
+check "https: cosign invoked as verify-blob" "$(log_has_line "${CASE}" "verify-blob")"
+check "https: signed path also uses hardened curl" "$(curl_hardened "${CASE}")"
+
+next_case
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=1 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: failed cosign verification aborts" "$(rc_is 1)"
+check "https: failed cosign verification installs nothing" "$(not_installed "${CASE}")"
+
+# Latest-release resolution through the (fake) GitHub API, including tag validation.
+ROOT_LATEST="${WORK}/rel-latest-root"
+cp -R "${ROOT_HAPPY}" "${ROOT_LATEST}"
+printf '{\n  "url": "x",\n  "tag_name": "%s",\n  "name": "x"\n}\n' "${TAG}" > "${ROOT_LATEST}/latest.json"
+
+next_case
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_LATEST}" -- --install-dir "${CASE}/bin"
+check "https: latest resolves through the API and installs" "$(rc_is 0)"
+check "https: latest install is the archive payload" "$(installed "${CASE}")"
+check "https: API call uses hardened curl" "$(curl_hardened "${CASE}")"
+
+for bad_tag in "../../evil" "v1/2" "v1..2"; do
+  ROOT_BADLATEST="${WORK}/rel-badlatest-${n}"
+  mkdir -p "${ROOT_BADLATEST}"
+  printf '{"tag_name": "%s"}\n' "${bad_tag}" > "${ROOT_BADLATEST}/latest.json"
+  next_case
+  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_BADLATEST}" -- --install-dir "${CASE}/bin"
+  check "https: latest tag_name '${bad_tag}' from the API is rejected" "$(rc_is 1)"
+  check "https: latest tag_name '${bad_tag}' is reported" "$(out_has "invalid release tag")"
+done
 
 echo
 echo "install.sh tests: ${PASS} passed, ${FAIL} failed"

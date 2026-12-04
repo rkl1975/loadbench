@@ -11,17 +11,27 @@ set -euo pipefail
 #   1. SHA256SUMS.txt is required. The archive must match its exact line in SHA256SUMS.txt.
 #   2. If `cosign` is installed and SHA256SUMS.txt.bundle is published, SHA256SUMS.txt is verified
 #      with `cosign verify-blob` against the pinned release.yml@refs/heads/main signer identity.
-#      A failed signature verification always aborts the install.
+#      A failed signature verification always aborts the install. cosign v2.4.0 or newer is
+#      required to verify the bundles (v3.x recommended).
 #   3. --require-cosign makes the signature mandatory: a missing cosign binary or a missing
 #      SHA256SUMS.txt.bundle aborts the install instead of printing a warning.
+#   4. Only an HTTP 404 means "SHA256SUMS.txt.bundle is not published"; any other download error
+#      (DNS, TLS, timeouts, HTTP 5xx, ...) aborts the install.
+#
+# Hardening: every curl call ignores ~/.curlrc (-q) and is restricted to HTTPS, redirects
+# included (--proto '=https' --proto-redir '=https'). Release tags must match
+# ^v?[0-9A-Za-z._+-]+$ (no '/', no '..'), and an archive whose binary is a symbolic link is
+# rejected.
 #
 # The download repository is pinned to rkl1975/loadbench. LOADBENCH_REPO is only honoured
-# together with --allow-custom-repo (e.g. for a mirror of the official releases); the cosign
-# signer identity stays pinned to the official repository either way.
+# together with --allow-custom-repo, which is meant for mirrors of the official rkl1975/loadbench
+# releases: the cosign signer identity stays pinned to the official release workflow, so releases
+# signed by a fork fail verification.
 #
 # Test-only: LOADBENCH_INSTALL_TEST_BASE_URL=file:///abs/dir replaces
 # https://github.com/<repo>/releases/download with a local directory so scripts/test-install-sh.sh
-# can run fully offline. Only file:// URLs are accepted, --version must be explicit, and neither the
+# can run fully offline. Only file:// URLs are accepted (curl is then restricted to file://), a
+# missing file (curl exit 37) stands in for HTTP 404, --version must be explicit, and neither the
 # repository pin nor the cosign identity changes.
 
 readonly OFFICIAL_REPO="rkl1975/loadbench"
@@ -54,7 +64,9 @@ Options:
       --require-cosign      Fail unless SHA256SUMS.txt is verified with cosign (keyless
                             signature by ${OFFICIAL_REPO} release.yml on main)
       --allow-custom-repo   Allow LOADBENCH_REPO=<owner/repo> to override the download
-                            repository (the cosign signer identity stays pinned)
+                            repository, for mirrors of the official ${OFFICIAL_REPO}
+                            releases (the cosign signer identity stays pinned to the
+                            official release workflow, so fork-signed releases fail)
   -h, --help                Show this help message
 
 Environment:
@@ -65,8 +77,9 @@ Environment:
 Verification:
   The archive is always checked against its exact line in SHA256SUMS.txt (required).
   If cosign is installed and SHA256SUMS.txt.bundle exists, SHA256SUMS.txt is verified with
-  cosign verify-blob; a failed verification always aborts. Without --require-cosign a missing
-  cosign binary or bundle prints a warning; with it, the install aborts.
+  cosign verify-blob (cosign v2.4.0 or newer; v3.x recommended); a failed verification always
+  aborts. Without --require-cosign a missing cosign binary or bundle prints a warning; with it,
+  the install aborts. Only HTTP 404 counts as "bundle not published"; other download errors abort.
 EOF
 }
 
@@ -127,7 +140,7 @@ if [ -n "${LOADBENCH_REPO+set}" ]; then
   esac
   REPO="${LOADBENCH_REPO}"
   if [ "${REPO}" != "${OFFICIAL_REPO}" ]; then
-    warn "installing from custom repository ${REPO} (--allow-custom-repo); cosign signatures must still come from ${OFFICIAL_REPO}"
+    warn "installing from custom repository ${REPO} (--allow-custom-repo): it must mirror the official ${OFFICIAL_REPO} releases; cosign signatures must still come from ${OFFICIAL_REPO}'s release workflow"
   fi
 fi
 
@@ -139,6 +152,33 @@ if [ -n "${TEST_BASE_URL}" ]; then
   esac
   warn "TEST MODE: downloading release assets from ${TEST_BASE_URL} (LOADBENCH_INSTALL_TEST_BASE_URL)"
 fi
+
+# Hardened curl: -q (must come first) ignores ~/.curlrc; only HTTPS is allowed, for redirects too.
+# In test mode the only allowed protocol is file://.
+if [ -n "${TEST_BASE_URL}" ]; then
+  CURL_PROTO="=file"
+else
+  CURL_PROTO="=https"
+fi
+
+curl_get() {
+  curl -q --proto "${CURL_PROTO}" --proto-redir "${CURL_PROTO}" "$@"
+}
+
+# Release tags: optional leading v, then [0-9A-Za-z._+-] only (no '/', no '..').
+validate_tag() {
+  local tag="$1" re='^v?[0-9A-Za-z._+-]+$'
+  if [[ ! "${tag}" =~ ${re} ]]; then
+    echo "error: invalid release tag '${tag}' (expected ^v?[0-9A-Za-z._+-]+\$)" >&2
+    return 1
+  fi
+  case "${tag}" in
+    *..*)
+      echo "error: invalid release tag '${tag}' (must not contain '..')" >&2
+      return 1
+      ;;
+  esac
+}
 
 detect_os() {
   local uname_s
@@ -167,12 +207,14 @@ detect_arch() {
 }
 
 resolve_version() {
-  local requested="$1"
+  local requested="$1" normalized
   if [ -n "${requested}" ] && [ "${requested}" != "latest" ]; then
     case "${requested}" in
-      v*) echo "${requested}" ;;
-      *)  echo "v${requested}" ;;
+      v*) normalized="${requested}" ;;
+      *)  normalized="v${requested}" ;;
     esac
+    validate_tag "${normalized}" || exit 1
+    echo "${normalized}"
     return 0
   fi
 
@@ -183,7 +225,8 @@ resolve_version() {
 
   local api_url="https://api.github.com/repos/${REPO}/releases/latest"
   local api_json tag
-  api_json="$(curl -fsSL "${api_url}")"
+  api_json="$(curl_get -fsSL "${api_url}")" \
+    || { echo "error: failed to query ${api_url}" >&2; exit 1; }
   tag="$(printf '%s\n' "${api_json}" | awk '
     /"tag_name"[[:space:]]*:/ && !found {
       sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "")
@@ -196,6 +239,7 @@ resolve_version() {
     echo "error: failed to resolve latest release tag from ${api_url}" >&2
     exit 1
   fi
+  validate_tag "${tag}" || exit 1
   echo "${tag}"
 }
 
@@ -254,19 +298,41 @@ choose_install_dir() {
   fi
 }
 
-# Downloads an optional asset. Returns 0 when downloaded, 2 when the asset does not exist
-# (HTTP >= 400, or a missing file:// path in test mode), and aborts on any other failure
-# (DNS, TLS, timeouts) so a network fault is never mistaken for "not published".
+# Downloads an optional asset. Returns 0 when downloaded and 2 when the asset is not published:
+# HTTP 404 only (or, in file:// test mode, curl exit 37 "couldn't read file"). Any other failure
+# (DNS, TLS, timeouts, HTTP 403/5xx, ...) aborts, so a network or server fault is never mistaken
+# for "not published".
 download_optional() {
-  local url="$1" out="$2" rc=0
-  curl -fsSL "${url}" -o "${out}" || rc=$?
-  case "${rc}" in
-    0) return 0 ;;
-    22|37)
+  local url="$1" out="$2" rc=0 code=""
+  if [ -n "${TEST_BASE_URL}" ]; then
+    curl_get -fsSL "${url}" -o "${out}" || rc=$?
+    case "${rc}" in
+      0) return 0 ;;
+      37)
+        rm -f "${out}"
+        return 2
+        ;;
+      *)
+        rm -f "${out}"
+        die "failed to download ${url} (curl exit ${rc})"
+        ;;
+    esac
+  fi
+  code="$(curl_get -sSL -w '%{http_code}' "${url}" -o "${out}")" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    rm -f "${out}"
+    die "failed to download ${url} (curl exit ${rc})"
+  fi
+  case "${code}" in
+    200) return 0 ;;
+    404)
       rm -f "${out}"
       return 2
       ;;
-    *) die "failed to download ${url} (curl exit ${rc})" ;;
+    *)
+      rm -f "${out}"
+      die "failed to download ${url} (HTTP ${code})"
+      ;;
   esac
 }
 
@@ -295,7 +361,9 @@ verify_sums_signature() {
     --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
     --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP}" \
     "${sums}"; then
-    die "cosign signature verification of SHA256SUMS.txt FAILED; refusing to install"
+    die "cosign signature verification of SHA256SUMS.txt FAILED; refusing to install.
+  If the release is genuine, your cosign may be too old to read the signature bundle: upgrade
+  cosign to v2.4.0 or newer (v3.x recommended) and retry (see SECURITY.md)."
   fi
   echo "Signature verified (signer: ${OFFICIAL_REPO} release.yml@refs/heads/main)."
 }
@@ -335,9 +403,9 @@ main() {
   local sums_file="${TMP_DIR}/SHA256SUMS.txt"
 
   echo "Downloading loadbench ${tag} (${target})..."
-  curl -fsSL "${archive_url}" -o "${TMP_DIR}/${archive_name}" \
+  curl_get -fsSL "${archive_url}" -o "${TMP_DIR}/${archive_name}" \
     || die "failed to download ${archive_url}"
-  curl -fsSL "${sums_url}" -o "${sums_file}" \
+  curl_get -fsSL "${sums_url}" -o "${sums_file}" \
     || die "failed to download required checksum file ${sums_url}"
 
   verify_sums_signature "${sums_file}" "${sums_file}.bundle" "${bundle_url}" "${have_cosign}"
@@ -354,12 +422,22 @@ main() {
   fi
   echo "Checksum verified against SHA256SUMS.txt (${actual_sha})."
 
-  tar -xzf "${TMP_DIR}/${archive_name}" -C "${TMP_DIR}"
-  local extracted_bin="${TMP_DIR}/loadbench-${target}/loadbench"
-  if [ ! -f "${extracted_bin}" ]; then
-    extracted_bin="${TMP_DIR}/loadbench-${tag}-${target}/loadbench"
-  fi
-  if [ ! -f "${extracted_bin}" ]; then
+  local extract_dir="${TMP_DIR}/extract"
+  mkdir -p "${extract_dir}"
+  tar -xzf "${TMP_DIR}/${archive_name}" -C "${extract_dir}"
+  # Tag-agnostic layout first, then the legacy loadbench-<tag>-<target>/ layout. A symlinked
+  # directory or binary is rejected instead of followed.
+  local extracted_bin="" candidate_dir
+  for candidate_dir in "${extract_dir}/loadbench-${target}" "${extract_dir}/loadbench-${tag}-${target}"; do
+    if [ -L "${candidate_dir}" ] || [ -L "${candidate_dir}/loadbench" ]; then
+      die "refusing to install: ${candidate_dir#"${extract_dir}/"}/loadbench in the archive is a symbolic link"
+    fi
+    if [ -f "${candidate_dir}/loadbench" ]; then
+      extracted_bin="${candidate_dir}/loadbench"
+      break
+    fi
+  done
+  if [ -z "${extracted_bin}" ]; then
     die "binary not found in archive for ${target}"
   fi
 

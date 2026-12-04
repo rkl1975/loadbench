@@ -7,7 +7,17 @@
 //! | `2`   | Circuit-breaker (`abort_on`) abort, `--max-cost-usd` cost cap, cluster `--on-worker-drop abort` |
 //! | `3`   | Config / schema / policy / SSRF / preflight / unsupported feature / invalid CLI args / `validate --strict` warnings |
 //! | `4`   | Internal / I/O / cluster error |
-//! | `130` | `SIGINT` (Ctrl-C) on every subcommand |
+//! | `130` | `SIGINT` (Ctrl-C) on the load-running subcommands: `run`, `schedule`, `find-limit`, `replay`, `coordinator --spec` |
+//!
+//! `130` covers the subcommands that run load (incl. the Ctrl+C key in the interactive TUI). The
+//! server modes are outside it (D4): `ui`, `worker`, and `coordinator` without `--spec` treat
+//! Ctrl-C as a graceful shutdown and exit `0`; `mcp` installs no `SIGINT` handler, so the default
+//! signal action kills it (shells report `130`).
+//!
+//! On `run`, `schedule`, and `find-limit` the first `SIGINT` starts a graceful stop (teardown
+//! runs); a second `SIGINT` — or a `SIGINT` that arrives after the run is already stopping
+//! (circuit breaker / cost cap / feeder exhaustion / operator `q`/`x` / `find-limit` deadline) —
+//! forces a hard stop that skips the remaining teardown (D11). The exit code is `130` either way.
 //!
 //! SIGINT is detected only through [`ShutdownSignal::sigint_triggered`]: a run's own signal or a
 //! [`SigintLatch`]. Never infer it from summary flags.
@@ -93,8 +103,14 @@ pub(crate) fn print_sigint_supersedes_abort_note(sigint: bool, aborted: bool) {
 /// It is a [`ShutdownSignal`] fed by an OS `SIGINT` listener, so detection still goes through
 /// [`ShutdownSignal::sigint_triggered`]. Tokio delivers every `SIGINT` to all registered
 /// listeners, so the latch observes it alongside any listener a runner installs. The listener
-/// is registered synchronously in [`SigintLatch::spawn`] (no window where a `SIGINT` is missed)
-/// and aborted on drop.
+/// is aborted on drop.
+///
+/// On Unix the listener is registered synchronously in [`SigintLatch::spawn`], so there is no
+/// window in which a `SIGINT` is missed once `spawn` returns. If that registration fails, the
+/// error is reported on stderr and the latch never triggers (the process keeps the default
+/// `SIGINT` action). On other platforms the `ctrl_c()` listener is registered when the spawned
+/// task first runs, and re-registered after each Ctrl-C: a Ctrl-C delivered before the task has
+/// been polled, or between two deliveries, can be missed.
 pub(crate) struct SigintLatch {
     signal: Arc<ShutdownSignal>,
     task: tokio::task::JoinHandle<()>,
@@ -122,7 +138,7 @@ impl SigintLatch {
     }
 
     /// Forward every `SIGINT` this latch has seen or will see (1st = graceful stop, 2nd = hard
-    /// stop) to `target`, e.g. a runner whose own listener is not installed (`run(false)` under
+    /// stop) to `target`, e.g. a runner whose own listener is not installed (`run` with or without
     /// the TUI, `schedule` iterations, `find-limit` probes). Use it only where `target` has no
     /// listener of its own, or every `SIGINT` is counted twice. Stops when the guard is dropped.
     pub(crate) fn forward_to(&self, target: Arc<ShutdownSignal>) -> SigintForwarder {
@@ -166,8 +182,17 @@ impl Drop for SigintLatch {
     }
 }
 
-/// Listen on a registered `SIGINT` stream; if registration failed, warn and fall back to
-/// [`tokio::signal::ctrl_c`] so `SIGINT` is still observed (and exit `130` still reported).
+/// Stderr warning when the `SIGINT` handler cannot be registered.
+fn sigint_registration_warning(err: &std::io::Error) -> String {
+    format!(
+        "warning: failed to register a SIGINT handler ({err}); Ctrl-C keeps the default signal \
+         action (the process is killed; shells report 130)"
+    )
+}
+
+/// Listen on a registered `SIGINT` stream. If registration failed, report the error on stderr
+/// and return an already-finished task: falling back to [`tokio::signal::ctrl_c`] would fail the
+/// same way on Unix (it registers the same handler), so it could only hide the error.
 #[cfg(unix)]
 fn spawn_sigint_listener(
     registration: std::io::Result<tokio::signal::unix::Signal>,
@@ -180,17 +205,22 @@ fn spawn_sigint_listener(
             }
         }),
         Err(err) => {
-            eprintln!(
-                "warning: failed to register a SIGINT handler ({err}); falling back to tokio::signal::ctrl_c()"
-            );
-            tokio::spawn(ctrl_c_loop(signal))
+            eprintln!("{}", sigint_registration_warning(&err));
+            tokio::spawn(async {})
         }
     }
 }
 
+#[cfg(not(unix))]
 async fn ctrl_c_loop(signal: Arc<ShutdownSignal>) {
-    while tokio::signal::ctrl_c().await.is_ok() {
-        signal.handle_sigint();
+    loop {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => signal.handle_sigint(),
+            Err(err) => {
+                eprintln!("{}", sigint_registration_warning(&err));
+                return;
+            }
+        }
     }
 }
 
@@ -206,6 +236,11 @@ impl Drop for SigintForwarder {
 /// Forward `source`'s `SIGINT`s (one `handle_sigint` per stage it reached through a genuine
 /// `SIGINT`) to `target`. `SIGINT`s already received are forwarded synchronously, before this
 /// returns, so a caller that forwards and then starts a run never misses one.
+///
+/// Precondition: `source`'s stage is advanced **only** by [`ShutdownSignal::handle_sigint`]
+/// (as for a [`SigintLatch`]). The number of `SIGINT`s is derived from the stage once
+/// `sigint_triggered()` is set, so an internal graceful / hard stop on `source` would be
+/// miscounted as a `SIGINT` if one followed it.
 pub(crate) fn forward_sigints(
     source: Arc<ShutdownSignal>,
     target: Arc<ShutdownSignal>,
@@ -336,15 +371,18 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn failed_sigint_registration_falls_back_to_a_ctrl_c_listener() {
+    async fn failed_sigint_registration_is_reported_and_does_not_fake_a_listener() {
         let signal = fresh_signal();
-        let task = spawn_sigint_listener(Err(std::io::Error::other("injected")), signal);
-        tokio::task::yield_now().await;
-        assert!(
-            !task.is_finished(),
-            "fallback ctrl_c listener keeps running"
-        );
-        task.abort();
+        let task =
+            spawn_sigint_listener(Err(std::io::Error::other("injected")), Arc::clone(&signal));
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("no listener task keeps running after a failed registration")
+            .expect("task completes");
+        assert!(!signal.sigint_triggered());
+        let warning = sigint_registration_warning(&std::io::Error::other("injected"));
+        assert!(warning.starts_with("warning: failed to register a SIGINT handler (injected)"));
+        assert!(warning.contains("default signal action"), "{warning}");
     }
 
     #[tokio::test]

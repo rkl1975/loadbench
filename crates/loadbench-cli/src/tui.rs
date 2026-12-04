@@ -1473,13 +1473,15 @@ pub async fn run_with_tui(
     target: String,
     sigint: &crate::exit_codes::SigintLatch,
 ) -> Result<RunSummary, crate::commands::run::RunOutcomeError> {
+    let forwarder = sigint.forward_to(Arc::clone(runner.shutdown_signal()));
     if !is_interactive_tty() {
+        // No TUI: still `run(false)` + the latch's forwarder, so no SIGINT is missed or
+        // counted twice.
         return runner
-            .run(true)
+            .run(false)
             .await
             .map_err(crate::commands::run::RunOutcomeError::Runner);
     }
-    let forwarder = sigint.forward_to(Arc::clone(runner.shutdown_signal()));
 
     let controller: Arc<dyn TuiController> =
         Arc::new(LocalRunnerController::new(Arc::clone(&runner), target));

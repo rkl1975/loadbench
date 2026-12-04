@@ -523,6 +523,14 @@ impl CoordinatorState {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    /// Whether the run was aborted by a safety stop (exit `2`): the global `abort_on` circuit
+    /// breaker tripped, a worker dropped under `--on-worker-drop abort`, or the LLM cost cap was
+    /// reached. Operator stops (`Stop` RPC, dashboard, TUI) are not safety aborts, so unlike
+    /// [`Self::is_stopped`] this stays `false` for them.
+    pub async fn safety_aborted(&self) -> bool {
+        self.planner.lock().await.is_aborted() || self.llm_budget_exhausted()
+    }
+
     /// Clone of the merged `Histogram<u64>` run-total aggregate.
     pub async fn merged_histogram(&self) -> Histogram<u64> {
         self.merger.lock().await.histogram_clone()
@@ -4551,5 +4559,68 @@ mod run_task_tests {
         });
         join_run_task(handle, Duration::from_secs(5)).await;
         assert!(done.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod safety_abort_tests {
+    use super::*;
+    use loadbench_core::config::AbortOnConfig;
+
+    fn state(on_worker_drop: OnWorkerDrop, abort_on: Option<AbortOnEvaluator>) -> CoordinatorState {
+        CoordinatorState::with_options(
+            "run-safety",
+            Duration::from_millis(100),
+            None,
+            on_worker_drop,
+            abort_on,
+        )
+    }
+
+    #[tokio::test]
+    async fn operator_stop_is_not_a_safety_abort() {
+        let s = state(OnWorkerDrop::Abort, None);
+        assert!(!s.safety_aborted().await);
+        let _ = s.broadcast_stop("run-safety", "operator stop").await;
+        assert!(s.is_stopped());
+        assert!(!s.safety_aborted().await);
+    }
+
+    #[tokio::test]
+    async fn worker_drop_abort_is_a_safety_abort_but_continue_is_not() {
+        let s = state(OnWorkerDrop::Continue, None);
+        let _ = s.handle_worker_drop("w-1").await;
+        assert!(!s.safety_aborted().await);
+
+        let s = state(OnWorkerDrop::Abort, None);
+        let action = s.handle_worker_drop("w-1").await;
+        assert!(matches!(action, WorkerDropAction::Abort { .. }));
+        assert!(s.safety_aborted().await);
+    }
+
+    #[tokio::test]
+    async fn llm_cost_cap_is_a_safety_abort() {
+        let s = state(OnWorkerDrop::Continue, None);
+        assert!(s.record_worker_llm_cost("w-1", 0, true).is_some());
+        assert!(s.safety_aborted().await);
+    }
+
+    #[tokio::test]
+    async fn global_abort_on_trip_is_a_safety_abort() {
+        let eval = AbortOnEvaluator::from_config(&AbortOnConfig {
+            error_rate: 0.2,
+            window: "10s".to_string(),
+            min_samples: Some(3),
+        })
+        .expect("valid abort_on");
+        let s = state(OnWorkerDrop::Continue, Some(eval));
+        let decision = s
+            .planner
+            .lock()
+            .await
+            .evaluate_global_abort_on(Instant::now(), 10, 10)
+            .expect("abort_on configured");
+        assert!(decision.tripped);
+        assert!(s.safety_aborted().await);
     }
 }

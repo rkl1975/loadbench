@@ -461,8 +461,9 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let mut stopped_by_max_duration = false;
     // `SIGINT` (exit 130) is tracked through `ShutdownSignal::sigint_triggered()` only: each
     // runner's own signal during a run, plus a process-wide latch covering `--repeat` cooldowns
-    // and the gaps between runs. Without the TUI each run installs its own listener (the latch
-    // is only checked); under the TUI the latch forwards to the runner (see `run_with_tui`).
+    // and the gaps between runs. Runners install no listener of their own: with or without the
+    // TUI the latch forwards its SIGINTs to the active runner (see `run_once`), so every SIGINT
+    // is counted exactly once and none is missed.
     let sigint_latch = SigintLatch::spawn();
     let mut sigint_seen = false;
 
@@ -790,7 +791,7 @@ async fn run_once(
     sigint: &SigintLatch,
 ) -> Result<DetailedRunSummary, RunOutcomeError> {
     #[cfg(not(feature = "tui"))]
-    let _ = (spec, redactor, sigint);
+    let _ = (spec, redactor);
     if use_tui {
         #[cfg(feature = "tui")]
         {
@@ -820,8 +821,13 @@ async fn run_once(
             "warning: --tui requested but binary was built without the 'tui' feature; falling back to summary output"
         );
     }
+    // Same as the TUI path: the runner installs no listener of its own and the process-wide
+    // latch forwards every SIGINT (1st = graceful stop, 2nd = hard stop) to it. A per-run
+    // listener would miss a SIGINT that arrives before the run registers it; the latch's
+    // forwarder replays an already-received SIGINT synchronously before the run starts.
+    let _forwarder = sigint.forward_to(Arc::clone(runner.shutdown_signal()));
     runner
-        .run_with_details(true)
+        .run_with_details(false)
         .await
         .map_err(RunOutcomeError::Runner)
 }

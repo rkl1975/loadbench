@@ -19,7 +19,7 @@ Contract tests enforce these surfaces in CI:
 | NDJSON time series | One JSON object per line with `timestamp_ms`, `timestamp`, `http_reqs`, `http_req_failed`, `rps`, `p50_ms`, `p95_ms`, `p99_ms`, `active_vus`, `dropped_iterations`, `worker_cpu_pct`, `error_snippet` | `loadbench_report::ndjson` |
 | JUnit XML | `<?xml version="1.0" encoding="UTF-8"?>` prolog and a `<testsuites name="loadbench…">` root (`loadbench` for run summaries, `loadbench-diff` with a `baseline_diff` suite for diffs, `loadbench-compare` with a `statistical_compare` suite for `compare`) | `diff --format junit`, `run --baseline … --diff-format junit`, `compare --format junit`, `loadbench_report::junit` |
 | Markdown | `## Loadbench Run Summary` / `## Loadbench Baseline Diff: PASS\|FAIL` headers | `diff --format markdown` (default), `run --baseline`, `loadbench_report::markdown` |
-| CLI exit codes | `0`, `1`, `2`, `3`, `4`, `130` (see [§3](#3-cli-exit-codes)) | every subcommand |
+| CLI exit codes | `0`, `1`, `2`, `3`, `4`, `130` (see [§3](#3-cli-exit-codes)) | every subcommand; `130` on the load-running subcommands (scope: [§3](#3-cli-exit-codes)) |
 | `validate --strict` | rule ids `strict/plaintext-url`, `strict/plaintext-feeder`, `strict/deprecated-field`; output format (see [§4](#4-loadbench-validate---strict)) | `loadbench validate --strict` |
 
 `RunReport` readers reject any `schema_version` other than `"1.0"`, so a report written by any `1.x` release is readable by every other `1.x` release.
@@ -65,14 +65,15 @@ A field, value, or flag that will go away in `2.0` is first **deprecated** in a 
 
 Rules:
 
-- **`SIGINT` wins.** If a `SIGINT` arrives during a run that also tripped the circuit breaker or the LLM cost cap, exited because a feeder was exhausted, or failed thresholds, the exit code is `130`. The `RunReport` has no field that records a breaker or cost-cap trip, so when a `2` is superseded `run`, `schedule`, and `find-limit` print one note on stderr: `note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)`.
-- On `run`, `schedule`, and `find-limit` the first `SIGINT` stops load gracefully: `teardown` runs and `--output-json` / `--runs-dir` reports are still written. A second `SIGINT` hard-stops. `coordinator --spec` stops the cluster run on the first `SIGINT` and still runs `teardown`. On `replay` the first `SIGINT` stops the replay gracefully and a second one has no extra effect.
+- **`SIGINT` wins.** If a `SIGINT` arrives during a run that also tripped the circuit breaker or the LLM cost cap, exited because a feeder was exhausted, or failed thresholds, the exit code is `130`. The `RunReport` has no field that records a breaker or cost-cap trip, so when a `2` is superseded `run`, `schedule`, `find-limit`, and `coordinator --spec` print one note on stderr: `note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)`.
+- On `run`, `schedule`, and `find-limit` the first `SIGINT` starts a graceful stop: `teardown` runs and `--output-json` / `--runs-dir` reports are still written. A second `SIGINT` — or a `SIGINT` that arrives after the run is already stopping (circuit breaker / cost cap / feeder exhaustion / operator `q`/`x` / `find-limit` deadline) — forces a hard stop that skips remaining teardown. The exit code is `130` either way. `coordinator --spec` stops the cluster run on the first `SIGINT` and still runs `teardown`. On `replay` the first `SIGINT` stops the replay gracefully and a second one has no extra effect.
 - `SIGINT` is detected from the run's shutdown signal (`ShutdownSignal::sigint_triggered()`), never from report flags. A circuit-breaker trip therefore stays `2` and feeder exhaustion stays `1`.
 - **Interactive TUI (`--tui`):** the TUI reads the keyboard in raw mode, so the Ctrl+C key is handled as a `SIGINT` (in `run --tui` the first press stops gracefully and the second hard-stops) and the run exits `130`. A `kill -INT` sent while the TUI is active is handled the same way. The `q` and `x` keys are operator stops: the run ends and exits by its results (`0`, `1`, or `2`).
 - `run --repeat`: `SIGINT` during a run or a `--cooldown` exits `130` without starting the next run.
 - `schedule`: `SIGINT` during a run or while waiting for the next cron trigger exits `130`. A genuine interrupt dispatches no webhook alert.
 - `find-limit`: `SIGINT` during a probe or a cooldown exits `130` without starting another probe. A circuit-breaker abort of a probe exits `2`.
 - `replay`: `SIGINT` exits `130`. A stop at the operator `max_duration` exits `0`.
+- `coordinator --spec`: `SIGINT` (also one received while waiting for `--min-workers`, during setup, or as the TUI's Ctrl+C key) exits `130`. An operator stop (`Stop` RPC, dashboard, TUI `q` / `x`) exits `0`, before or after dispatch (the coordinator evaluates no thresholds). Only a circuit-breaker trip, the LLM cost cap, or `--on-worker-drop abort` exits `2`; losing every worker mid-run under `continue` / `rebalance` is a cluster error (`4`).
 - Invalid CLI arguments exit `3`. clap's default `2` is remapped, because `2` is reserved for safety aborts.
 - **Server modes are outside the `130` rule:** `ui`, `worker`, and `coordinator` without `--spec` treat Ctrl-C as a graceful shutdown and exit `0`. `mcp` installs no `SIGINT` handler, so Ctrl-C kills it with the default signal action (shells report `130`).
 

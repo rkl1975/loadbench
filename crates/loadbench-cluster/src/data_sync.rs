@@ -471,6 +471,7 @@ impl CoordinatorLifecycleOrchestrator {
             self.ssrf_policy.clone(),
             Arc::clone(&self.shared_vars),
             self.redactor.clone(),
+            &loadbench_core::engine::secret_files::SecretFileSource::filesystem(),
         )
         .await?;
 

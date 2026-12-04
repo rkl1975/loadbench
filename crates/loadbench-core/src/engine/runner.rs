@@ -657,6 +657,9 @@ pub struct RunnerOptions {
     pub max_ws_connections: Option<usize>,
     /// Optional pre-seeded lock-free [`SharedVars`] (e.g. cluster worker `WorkerSecretStore::shared_vars`).
     pub shared_vars: Option<SharedVars>,
+    /// Source for auth secret files (JWT keys, mTLS PEMs, SA keys). MCP mode pre-loads jailed
+    /// bytes and forbids filesystem reads (ADR-0015).
+    pub secret_files: crate::engine::secret_files::SecretFileSource,
     /// Shared LLM cost ledger (#120), e.g. one ledger across every `run --repeat` iteration so the
     /// `--max-cost-usd` budget is cumulative. When `None` the runner creates its own ledger from
     /// `EffectivePolicy::max_estimated_cost_usd`.
@@ -677,6 +680,7 @@ impl Default for RunnerOptions {
             max_grpc_connections: None,
             max_ws_connections: None,
             shared_vars: None,
+            secret_files: crate::engine::secret_files::SecretFileSource::filesystem(),
             #[cfg(feature = "llm")]
             cost_ledger: None,
         }
@@ -745,6 +749,17 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_shared_vars(mut self, shared_vars: SharedVars) -> Self {
         self.shared_vars = Some(shared_vars);
+        self
+    }
+
+    /// Serve auth secret files only from pre-loaded (jailed) bytes, forbidding filesystem reads
+    /// (MCP mode; `path -> bytes` keyed by the spec's path string).
+    #[must_use]
+    pub fn with_preloaded_secret_files(
+        mut self,
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        self.secret_files = crate::engine::secret_files::SecretFileSource::preloaded(files);
         self
     }
 }
@@ -942,6 +957,7 @@ struct RunnerRuntime {
     ssrf_policy: Option<SsrfPolicy>,
     redactor: Redactor,
     shared_vars: SharedVars,
+    secret_files: crate::engine::secret_files::SecretFileSource,
     cookies: CookieJarPool,
     /// Feeders advanced once per iteration.
     feeders: Vec<(String, Arc<Feeder>)>,
@@ -1655,6 +1671,7 @@ impl ScenarioRunner {
         let shared_vars = options
             .shared_vars
             .unwrap_or_else(|| new_shared_vars(BTreeMap::new()));
+        let secret_files = options.secret_files.clone();
 
         #[cfg(feature = "llm")]
         check_prompt_dataset_columns(&spec, &feeders)?;
@@ -1690,6 +1707,7 @@ impl ScenarioRunner {
             ssrf_policy: runtime_ssrf_policy,
             redactor,
             shared_vars,
+            secret_files,
             cookies: CookieJarPool::default(),
             feeders,
             stream_feeders,
@@ -2429,6 +2447,7 @@ impl ScenarioRunner {
                     self.runtime.ssrf_policy.clone(),
                     Arc::clone(&self.runtime.shared_vars),
                     self.runtime.redactor.clone(),
+                    &self.runtime.secret_files,
                 )
                 .await?,
             )
@@ -4249,6 +4268,7 @@ impl ScenarioRunner {
                     self.runtime.ssrf_policy.clone(),
                     Arc::clone(&self.runtime.shared_vars),
                     self.runtime.redactor.clone(),
+                    &self.runtime.secret_files,
                 )
                 .await?,
             )

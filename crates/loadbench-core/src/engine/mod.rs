@@ -10,6 +10,7 @@ pub mod pacer;
 pub mod replay;
 pub mod retry;
 pub mod runner;
+pub mod secret_files;
 #[cfg(feature = "llm")]
 pub mod tool_dispatch;
 

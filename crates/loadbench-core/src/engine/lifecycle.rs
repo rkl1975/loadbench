@@ -15,16 +15,23 @@ use serde_json_path::JsonPath;
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use crate::config::checks::{
     CheckFailure, CompiledJsonPathCheck, compile_jsonpath, evaluate_graphql_no_errors,
     evaluate_message_bounds,
 };
 use crate::config::{
-    AuthConfig, CheckConfig, ConfigError, ExtractSource, GraphQlRequestConfig, GrpcMode, SpecKind,
-    SsePreset, StepConfig, WsSubprotocol, parse_duration,
+    AuthConfig, CheckConfig, ConfigError, ExtractSource, GraphQlRequestConfig, GrpcMode,
+    JwtAssertionConfig, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, SpecKind, SsePreset,
+    StepConfig, WsSubprotocol, parse_duration,
 };
+use crate::engine::secret_files::SecretFileSource;
 use crate::feeders::template::{CompiledTemplate, TemplateContext, TemplateError};
+use crate::safety::jwt::{
+    JwtAlg, JwtSigningKey, OAuthToken, build_assertion_claims, client_credentials_form,
+    jwt_bearer_form, parse_token_response, sign_jwt,
+};
 use crate::safety::{Redactor, SsrfPolicy, is_sensitive_field_name};
 use crate::transport::{
     RequestBody, ShutdownController, TransportError, TransportPool, TransportRequest,
@@ -75,6 +82,9 @@ pub enum LifecycleError {
         var: String,
         reason: String,
     },
+    /// OAuth2 / JWT token acquisition failure (message never contains secrets).
+    #[error("auth {strategy} failed: {detail}")]
+    Auth { strategy: String, detail: String },
 }
 
 /// Pre-compiled extractor for a scenario/lifecycle step.
@@ -1655,8 +1665,9 @@ pub async fn start_auth_refresh(
     ssrf_policy: Option<SsrfPolicy>,
     shared_vars: SharedVars,
     redactor: Redactor,
+    secret_files: &SecretFileSource,
 ) -> Result<AuthRefresher, LifecycleError> {
-    let source = AuthTokenSource::from_config(auth)?;
+    let source = AuthTokenSource::from_config(auth, secret_files, &redactor)?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let Some(source) = source else {
         let handle = tokio::spawn(async move {
@@ -1713,13 +1724,38 @@ enum AuthTokenSource {
         compiled: Arc<CompiledStep>,
         interval: Duration,
     },
+    OAuth2 {
+        cfg: OAuth2ClientCredentialsConfig,
+        fallback: Duration,
+    },
+    Jwt {
+        cfg: JwtAssertionConfig,
+        key: Arc<JwtSigningKey>,
+        ttl: Duration,
+        fallback: Duration,
+    },
+}
+
+/// Refresh cadence used when a token endpoint omits `expires_in` and no `refresh_interval` is set.
+const DEFAULT_TOKEN_REFRESH: Duration = Duration::from_secs(300);
+
+fn auth_error(strategy: &str, detail: impl Into<String>) -> LifecycleError {
+    LifecycleError::Auth {
+        strategy: strategy.to_string(),
+        detail: detail.into(),
+    }
 }
 
 impl AuthTokenSource {
-    fn from_config(auth: &AuthConfig) -> Result<Option<Self>, LifecycleError> {
+    fn from_config(
+        auth: &AuthConfig,
+        secret_files: &SecretFileSource,
+        redactor: &Redactor,
+    ) -> Result<Option<Self>, LifecycleError> {
+        let base_interval = auth.refresh_interval_duration()?;
         if let Some(step) = &auth.step {
-            let interval = auth.refresh_interval_duration()?.ok_or_else(|| {
-                LifecycleError::Config(crate::config::ConfigError::SemanticValidation {
+            let interval = base_interval.ok_or_else(|| {
+                LifecycleError::Config(ConfigError::SemanticValidation {
                     instance_path: "/auth/refresh_interval".to_string(),
                     message: "auth.refresh_interval is required when auth.step is set".to_string(),
                 })
@@ -1727,12 +1763,39 @@ impl AuthTokenSource {
             let compiled = Arc::new(CompiledStep::compile(step, 0, "/auth/step")?);
             return Ok(Some(Self::Step { compiled, interval }));
         }
+        if let Some(cfg) = &auth.oauth2_client_credentials {
+            redactor.add_global_secret(&cfg.client_secret);
+            return Ok(Some(Self::OAuth2 {
+                cfg: cfg.clone(),
+                fallback: base_interval.unwrap_or(DEFAULT_TOKEN_REFRESH),
+            }));
+        }
+        if let Some(cfg) = &auth.jwt_assertion {
+            let alg =
+                JwtAlg::parse(&cfg.alg).map_err(|e| auth_error("jwt_assertion", e.to_string()))?;
+            let pem = secret_files
+                .read(&cfg.private_key_path)
+                .map_err(|e| auth_error("jwt_assertion", e.to_string()))?;
+            let key = JwtSigningKey::from_pem(&pem, alg)
+                .map_err(|e| auth_error("jwt_assertion", e.to_string()))?;
+            let ttl = cfg.ttl_duration()?;
+            return Ok(Some(Self::Jwt {
+                cfg: cfg.clone(),
+                key: Arc::new(key),
+                ttl,
+                fallback: base_interval.unwrap_or_else(|| refresh_fraction(ttl)),
+            }));
+        }
         Ok(None)
     }
 
     fn retry_interval(&self) -> Duration {
         match self {
             Self::Step { interval, .. } => *interval,
+            Self::OAuth2 { fallback, .. } | Self::Jwt { fallback, .. } => {
+                // Retry failed acquisitions sooner than the steady-state cadence.
+                (*fallback / 4).max(Duration::from_secs(1))
+            }
         }
     }
 
@@ -1758,8 +1821,165 @@ impl AuthTokenSource {
                 .await?;
                 Ok(*interval)
             }
+            Self::OAuth2 { cfg, fallback } => {
+                let (body, basic) = match cfg.auth_method.unwrap_or_default() {
+                    OAuth2ClientAuthMethod::ClientSecretPost => (
+                        Zeroizing::new(client_credentials_form(
+                            &cfg.client_id,
+                            &cfg.client_secret,
+                            cfg.scope.as_deref(),
+                            cfg.audience.as_deref(),
+                        )),
+                        None,
+                    ),
+                    OAuth2ClientAuthMethod::ClientSecretBasic => {
+                        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                        ser.append_pair("grant_type", "client_credentials");
+                        if let Some(scope) = cfg.scope.as_deref() {
+                            ser.append_pair("scope", scope);
+                        }
+                        if let Some(aud) = cfg.audience.as_deref() {
+                            ser.append_pair("audience", aud);
+                        }
+                        let enc = |v: &str| {
+                            url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>()
+                        };
+                        let creds = Zeroizing::new(format!(
+                            "{}:{}",
+                            enc(&cfg.client_id),
+                            enc(&cfg.client_secret)
+                        ));
+                        let basic = Zeroizing::new(format!(
+                            "Basic {}",
+                            base64::engine::general_purpose::STANDARD.encode(creds.as_bytes())
+                        ));
+                        (Zeroizing::new(ser.finish()), Some(basic))
+                    }
+                };
+                let token = request_token(
+                    "oauth2_client_credentials",
+                    &cfg.token_url,
+                    &body,
+                    basic.as_deref().map(String::as_str),
+                    pool,
+                    ssrf_policy,
+                    redactor,
+                )
+                .await?;
+                publish_token(cfg.token_var(), &token.access_token, shared_vars, redactor);
+                Ok(token.refresh_after(*fallback))
+            }
+            Self::Jwt {
+                cfg,
+                key,
+                ttl,
+                fallback,
+            } => {
+                let subject = cfg.subject.as_deref().unwrap_or(&cfg.issuer);
+                let claims = build_assertion_claims(
+                    &cfg.issuer,
+                    subject,
+                    &cfg.audience,
+                    *ttl,
+                    std::time::SystemTime::now(),
+                    None,
+                );
+                let assertion = Zeroizing::new(
+                    sign_jwt(cfg.kid.as_deref(), &claims, key)
+                        .map_err(|e| auth_error("jwt_assertion", e.to_string()))?,
+                );
+                if let Some(token_url) = &cfg.token_url {
+                    let body = Zeroizing::new(jwt_bearer_form(&assertion, cfg.scope.as_deref()));
+                    let token = request_token(
+                        "jwt_assertion",
+                        token_url,
+                        &body,
+                        None,
+                        pool,
+                        ssrf_policy,
+                        redactor,
+                    )
+                    .await?;
+                    publish_token(cfg.token_var(), &token.access_token, shared_vars, redactor);
+                    Ok(token.refresh_after(*fallback))
+                } else {
+                    publish_token(cfg.token_var(), &assertion, shared_vars, redactor);
+                    Ok(*fallback)
+                }
+            }
         }
     }
+}
+
+/// 80% of `d`, at least one second.
+fn refresh_fraction(d: Duration) -> Duration {
+    d.mul_f64(0.8).max(Duration::from_secs(1))
+}
+
+/// Store `token` in `shared_vars[var]` and taint it in the [`Redactor`].
+fn publish_token(var: &str, token: &str, shared_vars: &SharedVars, redactor: &Redactor) {
+    redactor.add_header_secret(token);
+    let mut next = (**shared_vars.load()).clone();
+    next.insert(var.to_string(), token.to_string());
+    shared_vars.store(Arc::new(next));
+}
+
+/// Maximum token endpoint response body accepted.
+const MAX_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// POST a form to an OAuth2 token endpoint through the SSRF-checked [`TransportPool`].
+async fn request_token(
+    strategy: &str,
+    token_url: &str,
+    form: &str,
+    authorization: Option<&str>,
+    pool: &TransportPool,
+    ssrf_policy: Option<&SsrfPolicy>,
+    redactor: &Redactor,
+) -> Result<OAuthToken, LifecycleError> {
+    let uri: Uri = token_url.parse().map_err(|e| LifecycleError::InvalidUri {
+        uri: token_url.to_string(),
+        detail: format!("{e}"),
+    })?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    headers.insert(
+        http::header::ACCEPT,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Some(auth) = authorization {
+        let mut v = HeaderValue::from_str(auth)
+            .map_err(|_| auth_error(strategy, "invalid client credentials for Basic auth"))?;
+        v.set_sensitive(true);
+        headers.insert(http::header::AUTHORIZATION, v);
+    }
+    let req = TransportRequest {
+        method: Method::POST,
+        uri,
+        headers,
+        body: RequestBody::Bytes(Bytes::copy_from_slice(form.as_bytes())),
+    };
+    let resp = execute_compiled_step(pool, 0, 0, req, None, ssrf_policy)
+        .await
+        .map_err(|source| LifecycleError::Transport {
+            step: format!("auth/{strategy}"),
+            source,
+        })?;
+    let status = resp.status.as_u16();
+    if status >= 400 {
+        return Err(LifecycleError::HttpStatus {
+            step: format!("auth/{strategy}"),
+            status,
+        });
+    }
+    if resp.body.len() > MAX_TOKEN_RESPONSE_BYTES {
+        return Err(auth_error(strategy, "token response exceeds 256 KiB"));
+    }
+    parse_token_response(&resp.body)
+        .map_err(|e| auth_error(strategy, redactor.scrub_str(&e.to_string())))
 }
 
 async fn run_auth_once(

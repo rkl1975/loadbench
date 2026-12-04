@@ -146,6 +146,19 @@ pub struct CoordinatorUiArgs {
     /// Explicitly allow a plain-HTTP dashboard on a non-loopback --ui-bind (unsafe)
     #[arg(long, requires = "ui_bind")]
     pub ui_allow_insecure_http: bool,
+    /// OIDC issuer (`iss`) accepted for control-RPC and dashboard bearer tokens (requires
+    /// --jwks-url and --oidc-audience; the dashboard then requires TLS unless loopback)
+    #[arg(long, value_name = "URL")]
+    pub oidc_issuer: Option<String>,
+    /// JWKS URL used to verify OIDC tokens (mandatory with OIDC; no discovery)
+    #[arg(long, value_name = "URL")]
+    pub jwks_url: Option<String>,
+    /// Required OIDC audience (`aud`)
+    #[arg(long, value_name = "AUD")]
+    pub oidc_audience: Option<String>,
+    /// Dotted claim path holding the viewer/operator/admin role(s)
+    #[arg(long, value_name = "PATH", default_value = loadbench_core::safety::DEFAULT_ROLE_CLAIM)]
+    pub oidc_role_claim: String,
     /// Interactive terminal console with live cluster controls (requires the `tui` feature)
     #[arg(long)]
     pub tui: bool,
@@ -333,7 +346,25 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         eprintln!("error: --connections must be at least 1");
         return ExitCode::from(3);
     }
-    let ui_config = match prepare_coordinator_ui(&args.ui) {
+    // Policy used only to pin the IdP fetch allow-list (`allow_idp_hosts`).
+    let idp_policy = match &args.policy {
+        Some(path) => match OperatorPolicy::from_file(path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(3);
+            }
+        },
+        None => OperatorPolicy::default(),
+    };
+    let oidc_verifier = match coordinator_oidc_verifier(&args.ui, &idp_policy) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(3);
+        }
+    };
+    let ui_config = match prepare_coordinator_ui(&args.ui, &idp_policy) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -513,6 +544,7 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             on_worker_drop,
             custom_ca_pem,
             ui_config,
+            oidc_verifier,
         ));
     }
 
@@ -533,10 +565,13 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             .run_id
             .clone()
             .unwrap_or_else(loadbench_cluster::new_id);
-        let state = Arc::new(
+        let mut standalone_state =
             CoordinatorState::with_options(run_id, hb_interval, token_secret, on_worker_drop, None)
-                .with_operator_policy(standalone_policy),
-        );
+                .with_operator_policy(standalone_policy);
+        if let Some(v) = oidc_verifier {
+            standalone_state = standalone_state.with_oidc_verifier(v);
+        }
+        let state = Arc::new(standalone_state);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let (bound_addr, handle) = match spawn_coordinator_server(
@@ -620,7 +655,10 @@ type CoordinatorUiConfig = Option<std::convert::Infallible>;
 
 /// Validate `--ui-bind` / `--tui` before any listener starts (exit `3` when the needed
 /// feature is compiled out or the dashboard bind/auth config is unsafe).
-fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig, ExitCode> {
+fn prepare_coordinator_ui(
+    ui: &CoordinatorUiArgs,
+    idp_policy: &OperatorPolicy,
+) -> Result<CoordinatorUiConfig, ExitCode> {
     if ui.tui && !cfg!(feature = "tui") {
         eprintln!(
             "error: --tui requires a loadbench build with the 'tui' feature (rebuild with --features tui)"
@@ -637,7 +675,7 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
                 ui.ui_bearer_token.clone(),
                 &ui.ui_allow_hosts,
                 &ui.ui_allow_origins,
-                OperatorPolicy::default(),
+                idp_policy.clone(),
                 crate::ui::DashboardSecurityOptions {
                     tls: crate::ui::UiTlsConfig::from_flags(
                         ui.ui_tls_cert.as_deref(),
@@ -648,7 +686,10 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
                         ExitCode::from(3)
                     })?,
                     allow_insecure_http: ui.ui_allow_insecure_http,
-                    oidc: None,
+                    oidc: coordinator_oidc_config(ui).map_err(|msg| {
+                        eprintln!("error: {msg}");
+                        ExitCode::from(3)
+                    })?,
                 },
             )
             .map(Some)
@@ -667,6 +708,50 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
             return Err(ExitCode::from(3));
         }
         Ok(None)
+    }
+}
+
+/// Build the OIDC config from the coordinator `--oidc-*` / `--jwks-url` flags (all three of
+/// issuer, JWKS URL and audience are required together; no discovery).
+fn coordinator_oidc_config(
+    ui: &CoordinatorUiArgs,
+) -> Result<Option<loadbench_core::safety::OidcConfig>, String> {
+    fn given(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let issuer = given(ui.oidc_issuer.as_deref());
+    let jwks = given(ui.jwks_url.as_deref());
+    let aud = given(ui.oidc_audience.as_deref());
+    match (issuer, jwks, aud) {
+        (None, None, None) => Ok(None),
+        (Some(i), Some(j), Some(a)) => {
+            let claim = ui.oidc_role_claim.trim();
+            let claim = if claim.is_empty() {
+                loadbench_core::safety::DEFAULT_ROLE_CLAIM
+            } else {
+                claim
+            };
+            let cfg = loadbench_core::safety::OidcConfig::new(i, j, a).with_role_claim(claim);
+            loadbench_cluster::validate_oidc_config(&cfg)?;
+            Ok(Some(cfg))
+        }
+        _ => Err(
+            "OIDC requires --oidc-issuer, --jwks-url, and --oidc-audience together (no discovery)"
+                .to_string(),
+        ),
+    }
+}
+
+/// Load the OIDC verifier for the coordinator control RPCs and dashboard from `policy`.
+fn coordinator_oidc_verifier(
+    ui: &CoordinatorUiArgs,
+    policy: &OperatorPolicy,
+) -> Result<Option<Arc<loadbench_cluster::OidcVerifier>>, String> {
+    match coordinator_oidc_config(ui)? {
+        None => Ok(None),
+        Some(cfg) => {
+            loadbench_cluster::OidcVerifier::for_idp(cfg, policy).map(|v| Some(Arc::new(v)))
+        }
     }
 }
 
@@ -789,6 +874,7 @@ async fn execute_coordinator_with_spec(
     on_worker_drop: OnWorkerDrop,
     custom_ca_pem: Option<Vec<u8>>,
     ui_config: CoordinatorUiConfig,
+    oidc_verifier: Option<Arc<loadbench_cluster::OidcVerifier>>,
 ) -> ExitCode {
     let base_policy = if let Some(policy_path) = &args.policy {
         match OperatorPolicy::from_file(policy_path) {
@@ -963,6 +1049,9 @@ async fn execute_coordinator_with_spec(
     .with_operator_policy(op_policy.clone());
     if let Some(cfg) = &spec.safety.abort_on {
         coordinator_state = coordinator_state.with_abort_on_limit(cfg.error_rate);
+    }
+    if let Some(v) = oidc_verifier {
+        coordinator_state = coordinator_state.with_oidc_verifier(v);
     }
     let state = Arc::new(coordinator_state);
     if !worker_env_secrets.is_empty() {

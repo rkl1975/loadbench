@@ -165,7 +165,7 @@ See [YAML Reference §4b](./yaml-reference.md#4b-feeder-sharding-in-cluster-mode
 
 ### WASM Hook Distribution & Coordinator OIDC (`v0.9.0`)
 
-- `StreamWasmBundle` ships WASM hook modules to workers by SHA-256 content hash (<= 1 MiB per module, chunked). Workers verify the hash, hold the bundle for the run, reset it between warm runs, and refuse a mismatch. Workers built without `wasm-hooks` are refused for specs using WASM hooks. See [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090).
+- `StreamWasmBundle` ships WASM hook modules to workers by SHA-256 content hash (<= 1 MiB per module, chunked). The 1 MiB cap is lower than the 4 MiB single-node / `validate` limit: a larger module passes `loadbench validate` but the coordinator refuses to start the run with a bundle-size error (see [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090)). Workers verify the hash, hold the bundle for the run, reset it between warm runs, and refuse a mismatch. Workers built without `wasm-hooks` are refused for specs using WASM hooks. See [Protocols §8](./protocols-and-scripting.md#8-sandboxed-wasm-hooks---features-wasm-hooks-v090).
 - The coordinator accepts OIDC bearer tokens on control RPCs (`authorization: Bearer <jwt>` gRPC metadata) when started with `--oidc-issuer`, `--jwks-url` and `--oidc-audience` (`--oidc-role-claim`, default `roles`): `ObserveCluster` needs `viewer`, `ScaleRate` / `Pause` / `Resume` / `Stop` need `operator`. Operator mTLS certificates remain `admin`; worker certificates never authorize control RPCs. The same verifier protects `--ui-bind` (TLS via `--ui-tls-cert` / `--ui-tls-key`). See [Security & Safety](./security-and-safety.md).
 
 ---

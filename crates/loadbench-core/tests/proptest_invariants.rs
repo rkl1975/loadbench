@@ -1,6 +1,9 @@
 //! Deterministic property-based invariants for untrusted-input parsers (M10 #162, ADR-0016).
 //!
 //! * YAML / config: `validate_str*` never panics on arbitrary text or on mutated valid specs.
+//! * `validate --strict` lint: `plaintext_non_loopback_host` and `lint_document` / `lint_strict`
+//!   never panic on arbitrary (incl. multibyte / placeholder-laden) URLs and keys, and every
+//!   printed warning is a single line without control characters.
 //! * SSRF: `canonicalize_ip` is idempotent, IPv4-mapped IPv6 canonicalizes to the IPv4 address,
 //!   and loopback / private classification is stable under canonicalization.
 //! * `.idx` sidecar (`object-store` feature): `SidecarIndex` encode -> decode round-trips and
@@ -14,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use loadbench_core::config::strict::{self, StrictWarning};
 use loadbench_core::config::{self, EnvOptions};
 use loadbench_core::safety::ssrf::{SsrfPolicy, canonicalize_ip};
 use proptest::prelude::*;
@@ -153,11 +157,12 @@ fn check_yaml_no_panic(yaml: &str) {
                 allow_unresolved_env,
             },
         );
-        if res.is_ok() {
+        if let Ok(validated) = res {
             assert!(
                 first,
                 "env pipeline accepted a document the raw validator rejects"
             );
+            assert_single_line_warnings(&strict::lint_strict(&validated));
         }
     }
 }
@@ -193,6 +198,109 @@ proptest! {
         }
         let yaml: String = chars.into_iter().collect();
         check_yaml_no_panic(&yaml);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// (a2) validate --strict lint
+// ---------------------------------------------------------------------------------------------
+
+fn assert_single_line_warnings(warnings: &[StrictWarning]) {
+    for w in warnings {
+        let printed = w.to_string();
+        assert!(
+            !printed.chars().any(|c| c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')),
+            "warning must print as one line without control / bidi characters: {printed:?}"
+        );
+    }
+}
+
+/// URL-ish text biased towards the strict lint's edge cases: plaintext schemes, `${…}` /
+/// `{{…}}` placeholders (complete and unterminated), userinfo, ports, brackets, backslashes
+/// and multibyte characters.
+fn urlish() -> impl Strategy<Value = String> {
+    let scheme = prop::sample::select(vec![
+        "http://",
+        "HTTP://",
+        "ws://",
+        "grpc://",
+        "http:",
+        "http:\\\\",
+        "https://",
+        "",
+    ]);
+    let piece = prop::sample::select(vec![
+        "${H}",
+        "${",
+        "{{h}}",
+        "{{",
+        "}}",
+        "}",
+        "@",
+        ":",
+        "::",
+        "[",
+        "]",
+        "/",
+        "\\",
+        "?",
+        "#",
+        "%",
+        "%41",
+        "ü",
+        "例",
+        "\u{202e}",
+        "\t",
+        "a",
+        "evil.example",
+        "127.0.0.1",
+        "10.1",
+        "[::1]",
+        "localhost.",
+        "80",
+        "xn--",
+        ".",
+    ]);
+    (scheme, prop::collection::vec(piece, 0..12))
+        .prop_map(|(scheme, pieces)| format!("{scheme}{}", pieces.concat()))
+}
+
+fn lint_target_doc(url: &str, key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "target": url,
+        "scenarios": [{"name": "s", "steps": [{"get": url, "ws": {"path": url}}]}],
+        "feeders": {key: {"path": url, "object_store": {"endpoint_url": url}}},
+        "telemetry": {"otlp": {"endpoint": url}},
+    })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn strict_classifier_never_panics_on_arbitrary_text(raw in any::<String>()) {
+        let _ = strict::plaintext_non_loopback_host(&raw);
+        let _ = strict::plaintext_non_loopback_host(&format!("http://{raw}"));
+        let _ = strict::plaintext_non_loopback_host(&format!("http://{raw}/${{P}}"));
+    }
+
+    #[test]
+    fn strict_classifier_never_panics_on_urlish_text(raw in urlish()) {
+        if let Some((scheme, host)) = strict::plaintext_non_loopback_host(&raw) {
+            prop_assert!(["http", "ws", "grpc"].contains(&scheme));
+            prop_assert!(!host.is_empty());
+            prop_assert!(!host.contains("${") && !host.contains("{{"), "{host}");
+        }
+    }
+
+    #[test]
+    fn strict_lint_never_panics_and_prints_single_lines(
+        url in prop_oneof![urlish(), any::<String>()],
+        key in any::<String>(),
+    ) {
+        let warnings = strict::lint_document(&lint_target_doc(&url, &key), &[]);
+        assert_single_line_warnings(&warnings);
     }
 }
 

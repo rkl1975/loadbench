@@ -31,6 +31,16 @@ pub const FEEDER_SECRET_PREFIX: &str = "feeders/";
 
 const FEEDER_SECRET_INFIX: &str = "/object_store/credentials/";
 
+/// Suffix of the entry carrying a feeder's `object_store.credentials_file` contents.
+const FEEDER_CREDENTIALS_FILE_SUFFIX: &str = "/object_store/credentials_file";
+
+/// Synthetic `credentials_file` value a worker spec carries instead of the coordinator path;
+/// it only resolves inside the worker's pre-loaded feeder secret file source.
+#[must_use]
+pub fn feeder_credentials_file_key(feeder: &str) -> String {
+    format!("loadbench-feeder-secret://{feeder}/credentials_file")
+}
+
 /// `feeders/<feeder>/object_store/credentials/<key>`: the name of one stripped credential.
 #[must_use]
 pub fn feeder_secret_name(feeder: &str, key: &str) -> String {
@@ -82,8 +92,53 @@ pub fn strip_feeder_object_store_secrets(spec: &mut Spec) -> Vec<pb::SecretEntry
     out
 }
 
+/// Coordinator side (S3-6): read every feeder `object_store.credentials_file` through
+/// `secret_files`, replace the path in `spec` with [`feeder_credentials_file_key`], and return
+/// the contents as `is_secret` entries for `StartRunCommand.feeder_secrets`, so workers never
+/// read their own filesystem and the contents are tainted on every worker.
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] naming the feeder when the file cannot be read or is not
+/// UTF-8. Messages never contain file contents.
+pub fn strip_feeder_credentials_files(
+    spec: &mut Spec,
+    secret_files: &loadbench_core::engine::secret_files::SecretFileSource,
+) -> Result<Vec<pb::SecretEntry>, DataSyncError> {
+    let mut out = Vec::new();
+    for (name, feeder) in &mut spec.feeders {
+        let Some(os) = feeder.object_store.as_mut() else {
+            continue;
+        };
+        let Some(path) = os.credentials_file.as_deref() else {
+            continue;
+        };
+        let bytes = secret_files.read(path).map_err(|e| {
+            DataSyncError::InvalidConfig(format!(
+                "feeder '{name}' object_store.credentials_file could not be read by the coordinator: {e}"
+            ))
+        })?;
+        let value = std::str::from_utf8(&bytes)
+            .map_err(|_| {
+                DataSyncError::InvalidConfig(format!(
+                    "feeder '{name}' object_store.credentials_file is not UTF-8"
+                ))
+            })?
+            .to_string();
+        os.credentials_file = Some(feeder_credentials_file_key(name));
+        out.push(pb::SecretEntry {
+            name: format!("{FEEDER_SECRET_PREFIX}{name}{FEEDER_CREDENTIALS_FILE_SUFFIX}"),
+            value,
+            is_secret: true,
+        });
+    }
+    Ok(out)
+}
+
 /// Worker side: re-inject `StartRunCommand.feeder_secrets` into `spec` and taint every value in
 /// `redactor` (so later errors / logs never echo them).
+///
+/// Returns the pre-loaded `credentials_file` contents keyed by [`feeder_credentials_file_key`],
+/// for a feeder-only `SecretFileSource::preloaded` (S3-6).
 ///
 /// # Errors
 /// [`DataSyncError::InvalidConfig`] for a malformed entry name, an unknown feeder, a feeder
@@ -92,13 +147,33 @@ pub fn inject_feeder_object_store_secrets(
     spec: &mut Spec,
     entries: &[pb::SecretEntry],
     redactor: &Redactor,
-) -> Result<(), DataSyncError> {
+) -> Result<BTreeMap<String, Vec<u8>>, DataSyncError> {
     for entry in entries {
         if !entry.value.is_empty() {
             redactor.add_global_secret(&entry.value);
         }
     }
+    let mut files = BTreeMap::new();
     for entry in entries {
+        if let Some(feeder) = entry
+            .name
+            .strip_prefix(FEEDER_SECRET_PREFIX)
+            .and_then(|rest| rest.strip_suffix(FEEDER_CREDENTIALS_FILE_SUFFIX))
+        {
+            let os = spec
+                .feeders
+                .get_mut(feeder)
+                .and_then(|f| f.object_store.as_mut())
+                .ok_or_else(|| {
+                    DataSyncError::InvalidConfig(format!(
+                        "feeder secret targets feeder '{feeder}' without an object_store block"
+                    ))
+                })?;
+            let key = feeder_credentials_file_key(feeder);
+            os.credentials_file = Some(key.clone());
+            files.insert(key, entry.value.clone().into_bytes());
+            continue;
+        }
         let (feeder, key) = entry
             .name
             .strip_prefix(FEEDER_SECRET_PREFIX)
@@ -127,7 +202,7 @@ pub fn inject_feeder_object_store_secrets(
         })?;
         *slot = Some(entry.value.clone());
     }
-    Ok(())
+    Ok(files)
 }
 
 /// Coordinator-loaded row index of one shardable feeder.
@@ -499,6 +574,88 @@ mod tests {
         bad.byte_end = 5;
         assert!(shards_from_msgs(&[bad]).is_err());
         assert!(shards_from_msgs(&[ok.clone(), ok]).is_err());
+    }
+
+    #[test]
+    fn credentials_file_travels_as_secret_entry_and_is_preloaded_on_worker() {
+        use loadbench_core::config::FeederObjectStoreConfig;
+        use loadbench_core::engine::secret_files::SecretFileSource;
+        const CONTENTS: &str = r#"{"type":"service_account","private_key":"test-key-not-real"}"#;
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "version": "1",
+            "kind": "http",
+            "target": "http://127.0.0.1:1",
+            "phases": [{"name": "p", "executor": "constant-vus", "vus": 1, "duration": "1s"}],
+            "scenarios": [{"name": "s", "steps": [{"name": "a", "get": "/"}]}],
+        }))
+        .unwrap();
+        spec.feeders.insert(
+            "users".into(),
+            FeederConfig {
+                path: "gs://bkt/users.csv".into(),
+                mode: FeederMode::Shared,
+                on_exhausted: loadbench_core::config::OnExhausted::Stop,
+                sensitive_columns: Vec::new(),
+                object_store: Some({
+                    let mut os = FeederObjectStoreConfig::default();
+                    os.credentials_file = Some("/coord/secret/sa.json".into());
+                    os
+                }),
+            },
+        );
+        let coord_files = SecretFileSource::preloaded(BTreeMap::from([(
+            "/coord/secret/sa.json".to_string(),
+            CONTENTS.as_bytes().to_vec(),
+        )]));
+        let entries = strip_feeder_credentials_files(&mut spec, &coord_files).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].name,
+            "feeders/users/object_store/credentials_file"
+        );
+        assert!(entries[0].is_secret);
+        assert_eq!(entries[0].value, CONTENTS);
+        let wire = serde_json::to_string(&spec).unwrap();
+        assert!(!wire.contains("/coord/secret/sa.json"), "{wire}");
+        assert!(!wire.contains("test-key-not-real"), "{wire}");
+
+        // Worker: contents become a pre-loaded file under the synthetic key, and are tainted.
+        let mut worker_spec: Spec = serde_json::from_str(&wire).unwrap();
+        let redactor = Redactor::new();
+        let files =
+            inject_feeder_object_store_secrets(&mut worker_spec, &entries, &redactor).unwrap();
+        let key = feeder_credentials_file_key("users");
+        assert_eq!(
+            worker_spec.feeders["users"]
+                .object_store
+                .as_ref()
+                .unwrap()
+                .credentials_file
+                .as_deref(),
+            Some(key.as_str())
+        );
+        let source = SecretFileSource::preloaded(files);
+        assert_eq!(&source.read(&key).unwrap()[..], CONTENTS.as_bytes());
+        assert!(source.read("/coord/secret/sa.json").is_err());
+        assert!(redactor.is_globally_tainted(CONTENTS));
+
+        // Unreadable file -> error naming the feeder, never contents.
+        let mut spec2: Spec = serde_json::from_str(&wire).unwrap();
+        spec2
+            .feeders
+            .get_mut("users")
+            .unwrap()
+            .object_store
+            .as_mut()
+            .unwrap()
+            .credentials_file = Some("/missing.json".into());
+        let err = strip_feeder_credentials_files(
+            &mut spec2,
+            &SecretFileSource::preloaded(BTreeMap::new()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("feeder 'users'"), "{err}");
     }
 
     #[test]

@@ -684,6 +684,10 @@ pub struct RunnerOptions {
     /// opened with [`Feeder::open_shard`] (only its `[byte_start, byte_end)` slice is read);
     /// every other feeder opens in full. Naming a feeder absent from the spec is an error.
     pub feeder_shards: BTreeMap<String, crate::feeders::FeederShard>,
+    /// Secret file source for feeder `object_store.credentials_file` reads only (cluster
+    /// workers pre-load coordinator-sent contents so they never read their own filesystem).
+    /// `None` = use [`Self::secret_files`].
+    pub feeder_secret_files: Option<crate::engine::secret_files::SecretFileSource>,
     /// Shared LLM cost ledger (#120), e.g. one ledger across every `run --repeat` iteration so the
     /// `--max-cost-usd` budget is cumulative. When `None` the runner creates its own ledger from
     /// `EffectivePolicy::max_estimated_cost_usd`.
@@ -708,6 +712,7 @@ impl Default for RunnerOptions {
             shared_vars: None,
             secret_files: crate::engine::secret_files::SecretFileSource::filesystem(),
             feeder_shards: BTreeMap::new(),
+            feeder_secret_files: None,
             #[cfg(feature = "llm")]
             cost_ledger: None,
         }
@@ -755,6 +760,16 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_preloaded_wasm_modules(mut self, modules: BTreeMap<String, Arc<[u8]>>) -> Self {
         self.preloaded_wasm_modules = Some(Arc::new(modules));
+        self
+    }
+
+    /// Set [`RunnerOptions::feeder_secret_files`] (feeder `credentials_file` reads only).
+    #[must_use]
+    pub fn with_feeder_secret_files(
+        mut self,
+        files: crate::engine::secret_files::SecretFileSource,
+    ) -> Self {
+        self.feeder_secret_files = Some(files);
         self
     }
 
@@ -1284,7 +1299,10 @@ impl ScenarioRunner {
             let opts = crate::feeders::FeederOptions {
                 ssrf_policy: Some(feeder_ssrf.clone()),
                 object_store_auth: crate::feeders::ObjectStoreAuthOptions {
-                    secret_files: options.secret_files.clone(),
+                    secret_files: options
+                        .feeder_secret_files
+                        .clone()
+                        .unwrap_or_else(|| options.secret_files.clone()),
                     redactor: Some(redactor.clone()),
                     dns: Some(dns.clone()),
                     custom_ca_pem: transport_config.tls.custom_ca_pem.clone(),

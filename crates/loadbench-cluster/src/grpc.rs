@@ -1023,7 +1023,14 @@ impl CoordinatorState {
         )
         .await
         .map_err(ClusterError::DataSync)?;
-        let secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
+        let mut secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
+        secrets.extend(
+            crate::feeder_shard::strip_feeder_credentials_files(
+                &mut spec,
+                &self.feeder_auth.secret_files,
+            )
+            .map_err(ClusterError::DataSync)?,
+        );
         if !secrets.is_empty() {
             cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {
                 ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
@@ -3277,7 +3284,7 @@ async fn execute_worker_spec_run(
     worker_spec.telemetry = None;
 
     // M9 #151: feeder object-store credentials arrive outside `spec_yaml`; taint + re-inject.
-    crate::feeder_shard::inject_feeder_object_store_secrets(
+    let feeder_secret_files = crate::feeder_shard::inject_feeder_object_store_secrets(
         &mut worker_spec,
         &start.feeder_secrets,
         runtime_state.secret_store.redactor(),
@@ -3382,6 +3389,10 @@ async fn execute_worker_spec_run(
         .with_allow_scripting(true)
         .with_preloaded_wasm_modules(preloaded_wasm)
         .with_feeder_shards(feeder_shards)
+        // S3-6: feeder credential files come only from the coordinator, never this host's fs.
+        .with_feeder_secret_files(
+            loadbench_core::engine::secret_files::SecretFileSource::preloaded(feeder_secret_files),
+        )
         .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
     if let Some(max_ops) = policy_ceiling.policy.max_hook_operations {
         runner_options = runner_options.with_max_hook_operations(max_ops);

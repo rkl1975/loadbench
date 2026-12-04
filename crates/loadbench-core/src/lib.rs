@@ -11,7 +11,7 @@ pub mod metrics;
 pub mod protocols;
 pub mod safety;
 pub mod schedule;
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 pub mod scripting;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;

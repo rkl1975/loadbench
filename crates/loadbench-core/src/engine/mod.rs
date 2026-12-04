@@ -21,14 +21,15 @@ pub use lifecycle::{
 };
 pub use pacer::{
     ArrivalSchedule, DEFAULT_SHARD_COUNT, IterationClock, IterationContext, IterationReport,
-    PacerConfig, PhaseSchedule, PhaseSummary, SHARD_THRESHOLD_RPS, StepSample, VuSlot, VuSlotPool,
-    run_phase,
+    PacerConfig, PacerControl, PhaseSchedule, PhaseSummary, SHARD_THRESHOLD_RPS, StepSample,
+    VuSlot, VuSlotPool, run_phase,
 };
 #[cfg(feature = "scripting")]
 pub use runner::validate_spec_rhai_hooks;
 pub use runner::{
-    DetailedRunSummary, DryRunSummary, LatencyStatsMs, LiveMetricsSnapshot,
-    MAX_STEP_JUMPS_PER_ITERATION, RunSummary, RunThresholdOutcome, RunnerError, RunnerOptions,
-    ScenarioRunStats, ScenarioRunner, SmokeStepTrace, SmokeTrace, TeardownSummary, ThinkTime,
+    BreakerMargin, DetailedRunSummary, DryRunSummary, ErrorTailEntry, LatencyStatsMs,
+    LiveMetricsSnapshot, MAX_STEP_JUMPS_PER_ITERATION, RateOverrideOutcome, RunSummary,
+    RunThresholdOutcome, RunnerError, RunnerOptions, ScenarioRunStats, ScenarioRunner,
+    SmokeStepTrace, SmokeTrace, StepLatencySnapshot, TeardownSummary, ThinkTime,
     evaluate_run_thresholds, evaluate_run_thresholds_detailed, evaluate_thresholds_with_stats,
 };

@@ -1,11 +1,14 @@
 //! Distributed cluster mode (`tonic` gRPC + mandatory mTLS, CA-pinned join tokens,
 //! `3x` heartbeat dead-man lease, and isolated control RPCs).
 
+pub mod authz;
 pub mod certs;
 pub mod coordinator;
 pub mod data_sync;
 pub mod grpc;
 pub mod merge;
+pub mod observe;
+pub mod worker_reset;
 
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.
 #[allow(clippy::result_large_err, clippy::large_enum_variant)]
@@ -262,16 +265,20 @@ pub fn validate_endpoint_security(
 }
 
 /// Constant-time byte slice equality check for join tokens and SHA-256 pins.
+///
+/// Both inputs are hashed with SHA-256 before fixed-length comparison so differing lengths do
+/// not early-return.
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use ring::digest::{SHA256, digest};
+
+    let da = digest(&SHA256, a);
+    let db = digest(&SHA256, b);
+    let mut ha = [0u8; 32];
+    let mut hb = [0u8; 32];
+    ha.copy_from_slice(da.as_ref());
+    hb.copy_from_slice(db.as_ref());
+    authz::ct_eq_32(&ha, &hb)
 }
 
 /// Worker-side `3 * heartbeat_interval` dead-man lease tracker.
@@ -392,5 +399,27 @@ impl WorkerPolicyCeiling {
         } else {
             Err(ClusterError::PolicyViolation(target_url.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_handles_equal_diff_len_and_empty() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret", b"secret2"));
+        assert!(!constant_time_eq(b"secret2", b"secret"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(!constant_time_eq(b"x", b""));
+        assert!(!constant_time_eq(b"ab", b"ba"));
+        let long_a = vec![0x5au8; 256];
+        let mut long_b = long_a.clone();
+        assert!(constant_time_eq(&long_a, &long_b));
+        long_b[255] ^= 1;
+        assert!(!constant_time_eq(&long_a, &long_b));
     }
 }

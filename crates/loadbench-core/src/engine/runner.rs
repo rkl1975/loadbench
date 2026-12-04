@@ -42,7 +42,7 @@ use crate::engine::lifecycle::{
     evaluate_compiled_sse_checks, evaluate_compiled_ws_checks,
     evaluate_compiled_ws_subscription_checks,
 };
-use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase_two_stage};
+use crate::engine::pacer::{PacerConfig, PacerControl, PhaseSchedule, run_phase_controlled};
 use crate::engine::retry::{
     AttemptOutcome, BackoffStrategy as EngineBackoff, RetryPolicy, execute_with_retry,
 };
@@ -353,10 +353,69 @@ impl AbortOnTracker {
     fn is_tripped(&self) -> bool {
         self.tripped.load(Ordering::SeqCst)
     }
+
+    /// Current sliding-window failure rate (`0.0` while below `min_samples`).
+    fn current_rate(&self) -> f64 {
+        let now = Instant::now();
+        let guard = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let (count, failures) = guard
+            .iter()
+            .filter(|(ts, _)| now.saturating_duration_since(*ts) <= self.window)
+            .fold((0u64, 0u64), |(n, f), (_, failed)| {
+                (n + 1, f + u64::from(*failed))
+            });
+        if count == 0 || count < self.min_samples {
+            0.0
+        } else {
+            failures as f64 / count as f64
+        }
+    }
+}
+
+/// Outcome of [`ScenarioRunner::set_rate_override`] (M8 #173).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct RateOverrideOutcome {
+    pub requested_rps: Option<f64>,
+    pub applied_rps: Option<f64>,
+    pub clamped: bool,
+    pub rejected: bool,
+}
+
+/// Per-step latency quantiles for live views (M8 #173).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepLatencySnapshot {
+    pub scenario: String,
+    pub step: String,
+    pub count: u64,
+    pub errors: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+/// One already-redacted error-ring tail entry (no headers or bodies) for live views.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ErrorTailEntry {
+    pub timestamp_ms: u64,
+    pub scenario: String,
+    pub step: String,
+    pub status: Option<u16>,
+    pub error: String,
+}
+
+/// Distance of a circuit breaker / threshold from tripping, for live views.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BreakerMargin {
+    pub name: String,
+    pub current: f64,
+    pub limit: f64,
+    pub margin: f64,
+    pub tripped: bool,
 }
 
 /// Live metrics snapshot from a running or completed [`ScenarioRunner`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LiveMetricsSnapshot {
     pub http_reqs_total: u64,
     pub http_req_failed: u64,
@@ -390,6 +449,23 @@ pub struct LiveMetricsSnapshot {
     pub max_rps: Option<u64>,
     pub aborted_by_circuit_breaker: bool,
     pub aborted_by_sigint: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub paused_total_ms: u64,
+    #[serde(default)]
+    pub rate_override_rps: Option<f64>,
+    #[serde(default)]
+    pub target_rps: Option<f64>,
+    #[serde(default)]
+    pub steps: Vec<StepLatencySnapshot>,
+    /// Redacted error-ring tail (capped at 20 entries).
+    #[serde(default)]
+    pub recent_errors: Vec<ErrorTailEntry>,
+    #[serde(default)]
+    pub breaker_margins: Vec<BreakerMargin>,
 }
 
 /// Summary metrics produced by a [`ScenarioRunner`] execution.
@@ -920,9 +996,110 @@ struct RunnerRuntime {
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
     graceful_stop: Duration,
+    /// Live pause / rate-override control consumed by the pacer (M8 #173).
+    pacer_control: watch::Sender<PacerControl>,
+    /// Run/phase wall-clock bookkeeping for [`LiveMetricsSnapshot`] (M8 #173).
+    live_clock: Mutex<LiveRunClock>,
+}
+
+/// Maximum number of error-ring tail entries exposed in [`LiveMetricsSnapshot::recent_errors`].
+const LIVE_ERROR_TAIL_CAP: usize = 20;
+/// Maximum characters of a redacted error message exposed in a live error-tail entry.
+const LIVE_ERROR_MESSAGE_MAX_CHARS: usize = 512;
+
+/// Per-step live latency accumulator: merged histogram and error-class sample count.
+type StepAccumulator = (Option<Histogram<u64>>, u64);
+
+fn duration_ms_u64(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Wall-clock bookkeeping behind the live `elapsed_ms` / `paused_total_ms` / `target_rps` fields.
+#[derive(Debug, Default)]
+struct LiveRunClock {
+    run_started: Option<Instant>,
+    paused_since: Option<Instant>,
+    paused_total: Duration,
+    /// Currently executing phase: schedule, phase start and `paused_total` at phase start.
+    phase: Option<(PhaseSchedule, Instant, Duration)>,
+}
+
+impl LiveRunClock {
+    fn start_run(&mut self) {
+        if self.run_started.is_none() {
+            self.run_started = Some(Instant::now());
+        }
+    }
+
+    fn begin_phase(&mut self, schedule: PhaseSchedule) {
+        let now = Instant::now();
+        self.phase = Some((schedule, now, self.paused_total_at(now)));
+    }
+
+    fn end_phase(&mut self) {
+        self.phase = None;
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        match (paused, self.paused_since) {
+            (true, None) => self.paused_since = Some(now),
+            (false, Some(since)) => {
+                self.paused_total = self
+                    .paused_total
+                    .saturating_add(now.saturating_duration_since(since));
+                self.paused_since = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Total paused wall time including an ongoing pause.
+    fn paused_total_at(&self, now: Instant) -> Duration {
+        let ongoing = self
+            .paused_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        self.paused_total.saturating_add(ongoing)
+    }
+
+    fn elapsed_at(&self, now: Instant) -> Duration {
+        self.run_started
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start))
+    }
+
+    /// Nominal scheduled arrival rate of the current open-loop phase (pause-shifted).
+    fn scheduled_rps_at(&self, now: Instant) -> Option<f64> {
+        let (schedule, phase_start, paused_at_start) = self.phase?;
+        match schedule {
+            PhaseSchedule::ConstantArrivalRate { rate, .. } => Some(rate.max(0.0)),
+            PhaseSchedule::RampingArrivalRate {
+                start_rate,
+                end_rate,
+                duration,
+                ..
+            } => {
+                let paused_in_phase = self.paused_total_at(now).saturating_sub(paused_at_start);
+                let s = now
+                    .saturating_duration_since(phase_start)
+                    .saturating_sub(paused_in_phase)
+                    .as_secs_f64();
+                let total = duration.as_secs_f64();
+                let frac = if total > 0.0 {
+                    (s / total).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                Some((start_rate + (end_rate - start_rate) * frac).max(0.0))
+            }
+            PhaseSchedule::ConstantVus { .. } | PhaseSchedule::RampingVus { .. } => None,
+        }
+    }
 }
 
 impl RunnerRuntime {
+    fn live_clock_mut(&self) -> std::sync::MutexGuard<'_, LiveRunClock> {
+        self.live_clock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn has_llm_steps(&self) -> bool {
         #[cfg(feature = "llm")]
         {
@@ -1560,6 +1737,8 @@ impl ScenarioRunner {
             max_grpc_connections,
             max_ws_connections,
             graceful_stop,
+            pacer_control: watch::Sender::new(PacerControl::default()),
+            live_clock: Mutex::new(LiveRunClock::default()),
         });
 
         Ok(Self {
@@ -1706,6 +1885,20 @@ impl ScenarioRunner {
                 max_ms,
             )
         };
+        let control = self.pacer_control();
+        let now = Instant::now();
+        let (elapsed, paused_total, scheduled_rps) = {
+            let clock = self.runtime.live_clock_mut();
+            (
+                clock.elapsed_at(now),
+                clock.paused_total_at(now),
+                clock.scheduled_rps_at(now),
+            )
+        };
+        let target_rps = match scheduled_rps {
+            Some(_) if control.rate_override.is_some() => control.rate_override,
+            other => other,
+        };
         LiveMetricsSnapshot {
             http_reqs_total: total_reqs,
             http_req_failed: failed_reqs,
@@ -1731,6 +1924,245 @@ impl ScenarioRunner {
             max_rps: self.runtime.limiter.load().max_rps(),
             aborted_by_circuit_breaker: self.circuit_breaker_tripped(),
             aborted_by_sigint: self.runtime.shutdown_signal.sigint_triggered(),
+            elapsed_ms: duration_ms_u64(elapsed),
+            paused: control.paused,
+            paused_total_ms: duration_ms_u64(paused_total),
+            rate_override_rps: control.rate_override,
+            target_rps,
+            steps: self.live_step_latencies(),
+            recent_errors: self.live_error_tail(),
+            breaker_margins: self.live_breaker_margins(error_rate, p50, p95, p99),
+        }
+    }
+
+    /// Per-`(scenario, step)` service latency quantiles merged across status classes.
+    fn live_step_latencies(&self) -> Vec<StepLatencySnapshot> {
+        let agg = self
+            .runtime
+            .histogram_aggregator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // (scenario, step) -> (merged histogram, error-class sample count)
+        let mut merged: BTreeMap<(String, String), StepAccumulator> = BTreeMap::new();
+        for (key, hist) in agg.iter_by_key() {
+            let entry = merged
+                .entry((key.scenario.clone(), key.step.clone()))
+                .or_insert((None, 0));
+            if matches!(
+                key.status_class,
+                StatusClass::ClientError4xx
+                    | StatusClass::ServerError5xx
+                    | StatusClass::TransportError
+            ) {
+                entry.1 = entry.1.saturating_add(hist.len());
+            }
+            match &mut entry.0 {
+                Some(acc) => {
+                    let _ = acc.add(hist);
+                }
+                None => entry.0 = Some(hist.clone()),
+            }
+        }
+        merged
+            .into_iter()
+            .filter_map(|((scenario, step), (hist, errors))| {
+                let h = hist?;
+                let to_ms = |q: f64| h.value_at_quantile(q) as f64 / 1000.0;
+                Some(StepLatencySnapshot {
+                    scenario,
+                    step,
+                    count: h.len(),
+                    errors,
+                    p50_ms: to_ms(0.50),
+                    p95_ms: to_ms(0.95),
+                    p99_ms: to_ms(0.99),
+                    max_ms: if h.is_empty() {
+                        0.0
+                    } else {
+                        h.max() as f64 / 1000.0
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Newest error-ring entries (oldest first, capped), stripped of headers and bodies.
+    fn live_error_tail(&self) -> Vec<ErrorTailEntry> {
+        let records = self.runtime.error_ring.snapshot();
+        let skip = records.len().saturating_sub(LIVE_ERROR_TAIL_CAP);
+        records
+            .into_iter()
+            .skip(skip)
+            .map(|r| ErrorTailEntry {
+                timestamp_ms: r.timestamp_ms,
+                scenario: r.scenario,
+                step: r.step,
+                status: r.status,
+                error: r.error.chars().take(LIVE_ERROR_MESSAGE_MAX_CHARS).collect(),
+            })
+            .collect()
+    }
+
+    /// Distance of each circuit breaker / live-evaluable threshold from tripping.
+    ///
+    /// `margin = limit - current` (negative once a `<`/`<=` limit is breached). Covers
+    /// `safety.abort_on.error_rate`, the LLM cost cap, and `thresholds` entries on
+    /// `http_req_failed` / `http_req_duration` / `http_req_service_duration` without scenario
+    /// tags (other thresholds need end-of-run data and are skipped).
+    fn live_breaker_margins(
+        &self,
+        error_rate: f64,
+        p50: f64,
+        p95: f64,
+        p99: f64,
+    ) -> Vec<BreakerMargin> {
+        let mut out = Vec::new();
+        if let Some(tracker) = &self.runtime.abort_on {
+            let current = tracker.current_rate();
+            out.push(BreakerMargin {
+                name: "abort_on.error_rate".to_string(),
+                current,
+                limit: tracker.error_rate,
+                margin: tracker.error_rate - current,
+                tripped: tracker.is_tripped(),
+            });
+        }
+        #[cfg(feature = "llm")]
+        {
+            let ledger = &self.runtime.cost_ledger;
+            if let Some(cap) = ledger.cap() {
+                let snap = ledger.snapshot();
+                let current = snap.estimated_cost_usd;
+                let limit = crate::safety::nano_to_usd(cap);
+                out.push(BreakerMargin {
+                    name: "llm.max_estimated_cost_usd".to_string(),
+                    current,
+                    limit,
+                    margin: limit - current,
+                    tripped: snap.budget_exhausted,
+                });
+            }
+        }
+        for raw in &self.spec.thresholds {
+            let Ok(expr) = ThresholdExpr::parse(raw) else {
+                continue;
+            };
+            if !expr.tags.keys().all(|k| k == "quantile") {
+                continue;
+            }
+            let (current, limit) = match (expr.metric, expr.value) {
+                (ThresholdMetric::HttpReqFailed, ThresholdValue::Number(n))
+                    if expr.tags.is_empty() =>
+                {
+                    (error_rate, n)
+                }
+                (ThresholdMetric::HttpReqFailed, ThresholdValue::Percent(pct))
+                    if expr.tags.is_empty() =>
+                {
+                    (error_rate * 100.0, pct)
+                }
+                (
+                    ThresholdMetric::HttpReqDuration | ThresholdMetric::HttpReqServiceDuration,
+                    ThresholdValue::DurationMicros(_) | ThresholdValue::Number(_),
+                ) => {
+                    let limit_ms = match expr.value {
+                        ThresholdValue::DurationMicros(us) => us / 1000.0,
+                        ThresholdValue::Number(ms) => ms,
+                        ThresholdValue::Percent(_) => continue,
+                    };
+                    let current = match expr.tags.get("quantile").map_or("p95", String::as_str) {
+                        "p50" => p50,
+                        "p95" => p95,
+                        "p99" => p99,
+                        _ => continue,
+                    };
+                    (current, limit_ms)
+                }
+                _ => continue,
+            };
+            out.push(BreakerMargin {
+                name: expr.raw.clone(),
+                current,
+                limit,
+                margin: limit - current,
+                tripped: !expr.op.evaluate(current, limit),
+            });
+        }
+        out
+    }
+
+    /// Pause dispatch of new iterations. Returns `true` if the state changed (M8 #173).
+    pub fn pause(&self) -> bool {
+        let mut clock = self.runtime.live_clock_mut();
+        let changed = self.runtime.pacer_control.send_if_modified(|c| {
+            let changed = !c.paused;
+            c.paused = true;
+            changed
+        });
+        clock.set_paused(true, Instant::now());
+        changed
+    }
+
+    /// Resume dispatch after [`Self::pause`]. Returns `true` if the state changed.
+    pub fn resume(&self) -> bool {
+        let mut clock = self.runtime.live_clock_mut();
+        let changed = self.runtime.pacer_control.send_if_modified(|c| {
+            let changed = c.paused;
+            c.paused = false;
+            changed
+        });
+        clock.set_paused(false, Instant::now());
+        changed
+    }
+
+    /// `true` while dispatch is paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.runtime.pacer_control.borrow().paused
+    }
+
+    /// Current pacer control value.
+    #[must_use]
+    pub fn pacer_control(&self) -> PacerControl {
+        *self.runtime.pacer_control.borrow()
+    }
+
+    /// Subscribe to pacer control changes.
+    #[must_use]
+    pub fn subscribe_pacer_control(&self) -> watch::Receiver<PacerControl> {
+        self.runtime.pacer_control.subscribe()
+    }
+
+    /// Override the arrival rate. Clamped to `EffectivePolicy.max_rps`.
+    /// NaN / infinite / below [`MIN_RATE_OVERRIDE_RPS`](super::pacer::MIN_RATE_OVERRIDE_RPS)
+    /// values are rejected (`rejected = true`, no change). `None` clears the override.
+    pub fn set_rate_override(&self, rps: Option<f64>) -> RateOverrideOutcome {
+        let Some(requested) = rps else {
+            self.runtime
+                .pacer_control
+                .send_modify(|c| c.rate_override = None);
+            return RateOverrideOutcome::default();
+        };
+        if !requested.is_finite() || requested < super::pacer::MIN_RATE_OVERRIDE_RPS {
+            return RateOverrideOutcome {
+                requested_rps: Some(requested),
+                applied_rps: None,
+                clamped: false,
+                rejected: true,
+            };
+        }
+        let (applied, clamped) = match self.effective_policy.max_rps {
+            Some(cap) if requested > cap as f64 => (cap as f64, true),
+            _ => (requested, false),
+        };
+        self.runtime
+            .pacer_control
+            .send_modify(|c| c.rate_override = Some(applied));
+        RateOverrideOutcome {
+            requested_rps: Some(requested),
+            applied_rps: Some(applied),
+            clamped,
+            rejected: false,
         }
     }
 
@@ -3881,6 +4313,7 @@ impl ScenarioRunner {
             }
         });
 
+        self.runtime.live_clock_mut().start_run();
         let mut total_dropped = 0u64;
         for (phase_idx, phase) in self.spec.phases.iter().enumerate() {
             if self.runtime.shutdown_signal.stage() >= 1 {
@@ -3902,11 +4335,13 @@ impl ScenarioRunner {
             let phase_id = phase_idx as u32;
             let rt = Arc::clone(&self.runtime);
 
-            let summary = run_phase_two_stage(
+            self.runtime.live_clock_mut().begin_phase(schedule);
+            let summary = run_phase_controlled(
                 schedule,
                 PacerConfig::default(),
                 dispatch_cancel_rx.clone(),
                 force_cancel_rx.clone(),
+                self.runtime.pacer_control.subscribe(),
                 move |iter_ctx| {
                     let rt = Arc::clone(&rt);
                     async move {
@@ -3915,6 +4350,7 @@ impl ScenarioRunner {
                 },
             )
             .await;
+            self.runtime.live_clock_mut().end_phase();
 
             total_dropped = total_dropped.saturating_add(summary.dropped_iterations);
         }

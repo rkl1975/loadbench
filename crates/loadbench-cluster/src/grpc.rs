@@ -13,11 +13,9 @@ use loadbench_core::config::{
 };
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{EffectivePolicy, SsrfPolicy};
+use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, SsrfPolicy};
 #[cfg(feature = "telemetry")]
-use loadbench_core::safety::{
-    OperatorPolicy, Redactor, canonicalize_ip, ssrf_policy_for_telemetry,
-};
+use loadbench_core::safety::{Redactor, canonicalize_ip, ssrf_policy_for_telemetry};
 #[cfg(feature = "telemetry")]
 use loadbench_core::telemetry::{
     MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig, RemoteWriteExporter,
@@ -34,6 +32,11 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::authz::{
+    PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential, mint_session_token,
+    peer_auth_from_request, require_operator, require_worker, require_worker_cert,
+    session_token_from_metadata, verify_session_token, verify_session_token_for_peer,
+};
 use crate::coordinator::{
     ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop, StartSchedule, WorkerDropAction,
     WorkerSlice,
@@ -49,12 +52,14 @@ use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtract
 use crate::pb::cluster_service_client::ClusterServiceClient;
 use crate::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::pb::{
-    AckUniqueBatchRequest, AckUniqueBatchResponse, CompiledFeatures as PbCompiledFeatures,
-    ControlAck, ControlCommand, ControlSubscribeRequest, FeederBundleChunk, FeederBundleRequest,
-    HeartbeatPingCommand, HeartbeatRequest, HeartbeatResponse, LeaseUniqueBatchRequest,
-    LeaseUniqueBatchResponse, MetricsAck, MetricsDeltaMsg, ProtoBundleChunk, ProtoBundleRequest,
-    RegisterWorkerRequest, RegisterWorkerResponse, ScaleRateCommand, ScaleRateRequest,
-    StartRunCommand, StopCommand, StopRequest, control_command,
+    AckUniqueBatchRequest, AckUniqueBatchResponse, ClusterLiveEvent,
+    CompiledFeatures as PbCompiledFeatures, ControlAck, ControlCommand, ControlSubscribeRequest,
+    FeederBundleChunk, FeederBundleRequest, HeartbeatPingCommand, HeartbeatRequest,
+    HeartbeatResponse, LeaseUniqueBatchRequest, LeaseUniqueBatchResponse, MetricsAck,
+    MetricsDeltaMsg, ObserveClusterRequest, PauseRequest, PauseRunCommand, ProtoBundleChunk,
+    ProtoBundleRequest, RegisterWorkerRequest, RegisterWorkerResponse, ResumeRequest,
+    ResumeRunCommand, ScaleRateCommand, ScaleRateRequest, StartRunCommand, StopCommand,
+    StopRequest, WorkerLiveStatus, control_command,
 };
 use crate::{
     ClusterError, DeadManLease, EndpointSecurityConfig, ValidatedTransport, WorkerPolicyCeiling,
@@ -114,6 +119,12 @@ pub struct CoordinatorState {
     total_llm_cost_nano_usd: AtomicU64,
     /// Set once the global LLM budget was breached or a worker exhausted its shard.
     llm_budget_exhausted: AtomicBool,
+    /// Coordinator operator policy (`--policy`); clamps live `ScaleRate` (M8 #135).
+    operator_policy: OperatorPolicy,
+    /// `true` while the run is paused via `Pause` (M8 #135).
+    paused: AtomicBool,
+    /// Pooled-worker session bindings keyed by `worker_id` (M8 #135).
+    session_bindings: std::sync::Mutex<HashMap<String, SessionBinding>>,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -174,8 +185,206 @@ impl CoordinatorState {
             llm_cost_cap_nano_usd: std::sync::Mutex::new(None),
             total_llm_cost_nano_usd: AtomicU64::new(0),
             llm_budget_exhausted: AtomicBool::new(false),
+            operator_policy: OperatorPolicy::default(),
+            paused: AtomicBool::new(false),
+            session_bindings: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Builder: attach the coordinator [`OperatorPolicy`] (default `OperatorPolicy::default()`).
+    #[must_use]
+    pub fn with_operator_policy(mut self, policy: OperatorPolicy) -> Self {
+        self.operator_policy = policy;
+        self
+    }
+
+    /// Builder: record the global `abort_on` error-rate threshold so live events can report
+    /// the circuit-breaker margin (the evaluator itself does not expose its threshold).
+    #[must_use]
+    pub fn with_abort_on_limit(mut self, error_rate: f64) -> Self {
+        self.planner.get_mut().set_abort_on_limit(error_rate);
+        self
+    }
+
+    /// Coordinator operator policy.
+    #[must_use]
+    pub fn operator_policy(&self) -> &OperatorPolicy {
+        &self.operator_policy
+    }
+
+    /// Clamp a requested aggregate rate to `operator_policy.max_rps`.
+    /// Returns `(applied, clamped)`.
+    #[must_use]
+    pub fn clamp_rate(&self, requested: u64) -> (u64, bool) {
+        match self.operator_policy.max_rps {
+            Some(cap) if requested > cap => (cap, true),
+            _ => (requested, false),
+        }
+    }
+
+    /// Broadcast a `PauseRunCommand` to all connected workers. Returns delivered count.
+    pub async fn broadcast_pause(&self, run_id: &str, reason: &str) -> u32 {
+        self.paused.store(true, Ordering::SeqCst);
+        self.broadcast_control(control_command::Payload::PauseRun(PauseRunCommand {
+            run_id: run_id.to_string(),
+            reason: reason.to_string(),
+        }))
+        .await
+    }
+
+    /// Broadcast a `ResumeRunCommand` to all connected workers. Returns delivered count.
+    pub async fn broadcast_resume(&self, run_id: &str) -> u32 {
+        self.paused.store(false, Ordering::SeqCst);
+        self.broadcast_control(control_command::Payload::ResumeRun(ResumeRunCommand {
+            run_id: run_id.to_string(),
+        }))
+        .await
+    }
+
+    /// `true` while the run is paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Build an aggregated live event for `ObserveCluster`.
+    ///
+    /// Locks are taken one at a time (never nested) so observers cannot deadlock the
+    /// registration / metrics paths.
+    pub async fn live_event(&self) -> ClusterLiveEvent {
+        let now = Instant::now();
+        let total = self.total_http_reqs();
+        let failed = self.total_http_failed();
+        let paused = self.is_paused();
+        let stopped = self.stopped.load(Ordering::SeqCst);
+        let dispatched = self.run_dispatched.load(Ordering::SeqCst);
+
+        let worker_rows: Vec<(String, RegisteredWorker)> = {
+            let guard = self.workers.read().await;
+            let mut rows: Vec<_> = guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        let (target_rate, abort_margin, planner_aborted, worker_rates) = {
+            let mut planner = self.planner.lock().await;
+            let rates: HashMap<String, u64> = worker_rows
+                .iter()
+                .filter_map(|(id, _)| planner.slice_for(id).map(|s| (id.clone(), s.rate_per_sec)))
+                .collect();
+            (
+                planner.workload().rate_per_sec,
+                planner.abort_on_margin(now),
+                planner.is_aborted(),
+                rates,
+            )
+        };
+        let all_finished = self.all_workers_finished().await;
+        let merger = self.merger.lock().await;
+        let (p50, p95, p99, max) = merger.latency_quantiles_ms();
+        let steps = merger.step_latencies();
+        let rps = merger.recent_rps(now);
+        let elapsed_ms = merger.max_elapsed_ms();
+        let active_vus = merger.active_vus();
+        let in_flight = merger.in_flight_requests();
+        let workers: Vec<WorkerLiveStatus> = worker_rows
+            .iter()
+            .map(|(id, w)| {
+                let finished = merger.is_worker_finished(id);
+                let connected = w.control_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                let state = if finished {
+                    "finished"
+                } else if !connected {
+                    "disconnected"
+                } else if paused && dispatched {
+                    "paused"
+                } else if dispatched {
+                    "running"
+                } else {
+                    "ready"
+                };
+                let vus = merger.worker_gauge(id).map_or(w.active_vus, |(vus, _)| vus);
+                WorkerLiveStatus {
+                    worker_id: id.clone(),
+                    state: state.to_string(),
+                    active_vus: vus,
+                    sent_requests: w.sent_requests,
+                    last_heartbeat_unix_ms: w.last_heartbeat_unix_ms,
+                    rate_per_sec: worker_rates.get(id).copied().unwrap_or(0),
+                    finished,
+                }
+            })
+            .collect();
+        drop(merger);
+
+        let aborted = planner_aborted || self.llm_budget_exhausted.load(Ordering::SeqCst);
+        let status = if dispatched && all_finished {
+            if aborted { "aborted" } else { "finished" }
+        } else if stopped {
+            "stopping"
+        } else if paused && dispatched {
+            "paused"
+        } else if dispatched {
+            "running"
+        } else {
+            "pending"
+        };
+
+        let mut breaker_margins = Vec::new();
+        if let Some((current, limit, tripped)) = abort_margin {
+            breaker_margins.push(crate::pb::BreakerMargin {
+                name: "abort_on_error_rate".to_string(),
+                current,
+                limit,
+                margin: limit - current,
+                tripped,
+            });
+        }
+        if let Some(cap) = self.llm_cost_cap_nano_usd() {
+            let spent = self.total_llm_cost_nano_usd();
+            breaker_margins.push(crate::pb::BreakerMargin {
+                name: "llm_cost_nano_usd".to_string(),
+                current: spent as f64,
+                limit: cap as f64,
+                margin: cap as f64 - spent as f64,
+                tripped: self.llm_budget_exhausted.load(Ordering::SeqCst) || spent >= cap,
+            });
+        }
+
+        ClusterLiveEvent {
+            run_id: self.run_id.clone(),
+            timestamp_unix_ms: unix_ms_now(),
+            elapsed_ms,
+            status: status.to_string(),
+            http_reqs_total: total,
+            http_req_failed: failed,
+            error_rate: if total == 0 {
+                0.0
+            } else {
+                failed as f64 / total as f64
+            },
+            rps,
+            target_rate_per_sec: target_rate,
+            policy_max_rps: self.operator_policy.max_rps,
+            p50_ms: p50,
+            p95_ms: p95,
+            p99_ms: p99,
+            max_ms: max,
+            active_vus,
+            in_flight_requests: in_flight,
+            workers,
+            steps,
+            breaker_margins,
+            llm_cost_nano_usd: self.total_llm_cost_nano_usd(),
+            llm_budget_exhausted: self.llm_budget_exhausted.load(Ordering::SeqCst),
+            paused,
+            abort_reason: self
+                .abort_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -621,6 +830,7 @@ impl CoordinatorState {
             .collect();
         for id in &stale_ids {
             workers.remove(id);
+            self.remove_session_binding(id);
             planner.remove_prerun_worker(id);
             merger.remove_worker(id);
             for leaser in leasers.values_mut() {
@@ -853,6 +1063,7 @@ impl CoordinatorState {
             let mut dispatched = self.dispatched_workers.write().await;
 
             workers.remove(worker_id);
+            self.remove_session_binding(worker_id);
             merger.remove_worker(worker_id);
             for leaser in leasers.values_mut() {
                 leaser.expire_worker_leases(worker_id, "worker dropped");
@@ -931,6 +1142,7 @@ impl CoordinatorState {
                 });
                 if still_non_dispatched {
                     workers.remove(id);
+                    self.remove_session_binding(id);
                     planner.remove_prerun_worker(id);
                     merger.remove_worker(id);
                     for leaser in leasers.values_mut() {
@@ -1005,6 +1217,9 @@ impl CoordinatorState {
             }
         }
         if !pruned.is_empty() {
+            for id in &pruned {
+                self.remove_session_binding(id);
+            }
             {
                 let mut merger = self.merger.lock().await;
                 for id in &pruned {
@@ -1058,6 +1273,12 @@ impl CoordinatorState {
         delivered
     }
 
+    fn remove_session_binding(&self, worker_id: &str) {
+        if let Ok(mut guard) = self.session_bindings.lock() {
+            guard.remove(worker_id);
+        }
+    }
+
     fn is_token_valid(&self, provided: &str) -> bool {
         let Some(expected) = &self.expected_token else {
             return true;
@@ -1070,17 +1291,86 @@ impl CoordinatorState {
 #[derive(Debug, Clone)]
 pub struct CoordinatorService {
     state: Arc<CoordinatorState>,
+    /// `true` when served over mTLS; plaintext (`--allow-insecure-http`) peers are
+    /// treated as `PeerAuth::Insecure` (M8 #135).
+    mtls_required: bool,
 }
 
+#[allow(clippy::result_large_err)]
 impl CoordinatorService {
+    /// Plaintext-compatible service (`mtls_required = false`).
     #[must_use]
     pub fn new(state: Arc<CoordinatorState>) -> Self {
-        Self { state }
+        Self::with_mtls(state, false)
+    }
+
+    /// Service with explicit mTLS enforcement.
+    #[must_use]
+    pub fn with_mtls(state: Arc<CoordinatorState>, mtls_required: bool) -> Self {
+        Self {
+            state,
+            mtls_required,
+        }
     }
 
     #[must_use]
     pub fn state(&self) -> &Arc<CoordinatorState> {
         &self.state
+    }
+
+    fn peer_auth<T>(&self, request: &Request<T>) -> Result<PeerAuth, Status> {
+        peer_auth_from_request(request, self.mtls_required)
+    }
+
+    /// Control RPC gate (`ObserveCluster`, `ScaleRate`, `Pause`, `Resume`, `Stop`).
+    fn authorize_operator<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        require_operator(&self.peer_auth(request)?)
+    }
+
+    /// Worker RPC gate. Pool credentials must also present the session token minted at
+    /// registration (`registering = true` skips that check; the token is minted afterwards).
+    fn authorize_worker_parts(
+        &self,
+        auth: &PeerAuth,
+        token: Option<&str>,
+        worker_id: &str,
+        registering: bool,
+    ) -> Result<WorkerCredential, Status> {
+        let cred = require_worker(auth, worker_id)?;
+        if cred == WorkerCredential::Pool && !registering {
+            let PeerAuth::Mtls(peer) = auth else {
+                return Err(Status::permission_denied("pool credential requires mTLS"));
+            };
+            let binding = self
+                .state
+                .session_bindings
+                .lock()
+                .ok()
+                .and_then(|g| g.get(worker_id).cloned());
+            let (Some(binding), Some(presented)) = (binding, token) else {
+                return Err(Status::unauthenticated(
+                    "missing or unknown worker session token",
+                ));
+            };
+            if !verify_session_token(&binding, worker_id, peer, presented) {
+                return Err(Status::unauthenticated("invalid worker session token"));
+            }
+        }
+        Ok(cred)
+    }
+
+    fn authorize_worker<T>(
+        &self,
+        request: &Request<T>,
+        worker_id: &str,
+    ) -> Result<WorkerCredential, Status> {
+        let auth = self.peer_auth(request)?;
+        self.authorize_worker_parts(
+            &auth,
+            session_token_from_metadata(request.metadata()),
+            worker_id,
+            false,
+        )
     }
 }
 
@@ -1091,10 +1381,13 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<RegisterWorkerRequest>,
     ) -> Result<Response<RegisterWorkerResponse>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let presented_session = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let req = request.into_inner();
         if req.worker_id.trim().is_empty() {
             return Err(Status::invalid_argument("worker_id must not be empty"));
         }
+        let credential = self.authorize_worker_parts(&auth, None, &req.worker_id, true)?;
         if !self.state.is_token_valid(&req.join_token) {
             return Err(Status::unauthenticated("invalid join token"));
         }
@@ -1115,6 +1408,33 @@ impl ClusterService for CoordinatorService {
 
         let bound = self.state.bound_spec_features.read().await;
         let mut workers = self.state.workers.write().await;
+        // A shared pool certificate must not let one pod hijack another pod's live session:
+        // re-registering a worker_id whose binding is still live (heartbeat within the lease)
+        // requires that binding's current session token. Per-worker certs (CN == worker_id)
+        // are already pinned to their id by `require_worker`.
+        if let (WorkerCredential::Pool, PeerAuth::Mtls(peer)) = (credential, &auth) {
+            let existing = self
+                .state
+                .session_bindings
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&req.worker_id).cloned());
+            let live = workers.get(&req.worker_id).is_some_and(|w| {
+                unix_ms_now().saturating_sub(w.last_heartbeat_unix_ms) <= lease_ms
+            });
+            if let Some(binding) = existing
+                && live
+                && !presented_session
+                    .as_deref()
+                    .is_some_and(|t| verify_session_token(&binding, &req.worker_id, peer, t))
+            {
+                return Err(Status::already_exists(format!(
+                    "worker_id '{}' already has a live session; present its session token or \
+                     wait for its lease to expire",
+                    req.worker_id
+                )));
+            }
+        }
         if self.state.run_dispatched.load(Ordering::SeqCst) {
             return Ok(Response::new(RegisterWorkerResponse {
                 accepted: false,
@@ -1123,6 +1443,7 @@ impl ClusterService for CoordinatorService {
                 heartbeat_interval_ms: hb_ms,
                 lease_timeout_ms: lease_ms,
                 server_time_unix_ms: unix_ms_now(),
+                worker_session_token: String::new(),
             }));
         }
         if let Some(required) = bound.as_ref() {
@@ -1138,6 +1459,7 @@ impl ClusterService for CoordinatorService {
                         heartbeat_interval_ms: hb_ms,
                         lease_timeout_ms: lease_ms,
                         server_time_unix_ms: unix_ms_now(),
+                        worker_session_token: String::new(),
                     }));
                 }
             }
@@ -1162,6 +1484,18 @@ impl ClusterService for CoordinatorService {
         drop(workers);
         drop(bound);
 
+        let worker_session_token = match (credential, &auth) {
+            (WorkerCredential::Pool, PeerAuth::Mtls(peer)) => {
+                let (token, binding) = mint_session_token(&req.worker_id, peer)
+                    .map_err(|_| Status::internal("failed to mint worker session token"))?;
+                if let Ok(mut guard) = self.state.session_bindings.lock() {
+                    guard.insert(req.worker_id.clone(), binding);
+                }
+                token.as_str().to_string()
+            }
+            _ => String::new(),
+        };
+
         Ok(Response::new(RegisterWorkerResponse {
             accepted: true,
             reason: "ok".to_string(),
@@ -1169,6 +1503,7 @@ impl ClusterService for CoordinatorService {
             heartbeat_interval_ms: hb_ms,
             lease_timeout_ms: lease_ms,
             server_time_unix_ms: unix_ms_now(),
+            worker_session_token,
         }))
     }
 
@@ -1176,7 +1511,10 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let req = request.into_inner();
+        self.authorize_worker_parts(&auth, token.as_deref(), &req.worker_id, false)?;
         let mut workers = self.state.workers.write().await;
         let Some(worker) = workers.get_mut(&req.worker_id) else {
             return Err(Status::not_found(format!(
@@ -1208,7 +1546,10 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ControlSubscribeRequest>,
     ) -> Result<Response<Self::ControlStreamStream>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
         let req = request.into_inner();
+        self.authorize_worker_parts(&auth, token.as_deref(), &req.worker_id, false)?;
         if !self.state.is_token_valid(&req.join_token) {
             return Err(Status::unauthenticated("invalid join token"));
         }
@@ -1264,10 +1605,41 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<Streaming<MetricsDeltaMsg>>,
     ) -> Result<Response<MetricsAck>, Status> {
+        let auth = self.peer_auth(&request)?;
+        let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
+        let cred = require_worker_cert(&auth)?;
+        if cred == WorkerCredential::Pool {
+            let PeerAuth::Mtls(peer) = &auth else {
+                return Err(Status::permission_denied("pool credential requires mTLS"));
+            };
+            let Some(presented) = token.as_deref() else {
+                return Err(Status::unauthenticated(
+                    "missing or unknown worker session token",
+                ));
+            };
+            let valid_for_any = self
+                .state
+                .session_bindings
+                .lock()
+                .ok()
+                .is_some_and(|bindings| {
+                    bindings.values().fold(false, |acc, b| {
+                        acc | verify_session_token_for_peer(b, peer, presented)
+                    })
+                });
+            if !valid_for_any {
+                return Err(Status::unauthenticated(
+                    "missing or unknown worker session token",
+                ));
+            }
+        }
         let mut stream = request.into_inner();
         let mut last_seq = 0u64;
+        let mut saw_frame = false;
 
         while let Some(msg) = stream.message().await? {
+            saw_frame = true;
+            self.authorize_worker_parts(&auth, token.as_deref(), &msg.worker_id, false)?;
             last_seq = msg.bucket_seq;
             let outcome = {
                 let mut merger = self.state.merger.lock().await;
@@ -1310,6 +1682,12 @@ impl ClusterService for CoordinatorService {
             }
         }
 
+        if !saw_frame {
+            return Err(Status::invalid_argument(
+                "metrics stream closed without any MetricsDeltaMsg frames",
+            ));
+        }
+
         Ok(Response::new(MetricsAck {
             last_bucket_seq: last_seq,
             accepted: true,
@@ -1320,24 +1698,32 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ScaleRateRequest>,
     ) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
         } else {
             req.run_id.as_str()
         };
-        let delivered = self
-            .state
-            .broadcast_scale_rate(run_id, req.new_rate_per_sec)
-            .await;
+        let (applied, clamped) = self.state.clamp_rate(req.new_rate_per_sec);
+        let delivered = self.state.broadcast_scale_rate(run_id, applied).await;
+        let message = if clamped {
+            format!(
+                "scaled rate to {applied} rps (requested {} clamped to policy max_rps)",
+                req.new_rate_per_sec
+            )
+        } else {
+            format!("scaled rate to {applied} rps")
+        };
         Ok(Response::new(ControlAck {
             ok: true,
-            message: format!("scaled rate to {} rps", req.new_rate_per_sec),
+            message,
             delivered_workers: delivered,
         }))
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
@@ -1357,12 +1743,91 @@ impl ClusterService for CoordinatorService {
         }))
     }
 
+    async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        if self.state.stopped.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("run is stopping"));
+        }
+        if !self.state.run_dispatched.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("no active run to pause"));
+        }
+        let delivered = self.state.broadcast_pause(&run_id, &req.reason).await;
+        Ok(Response::new(ControlAck {
+            ok: true,
+            message: "paused".to_string(),
+            delivered_workers: delivered,
+        }))
+    }
+
+    async fn resume(
+        &self,
+        request: Request<ResumeRequest>,
+    ) -> Result<Response<ControlAck>, Status> {
+        self.authorize_operator(&request)?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.clone()
+        } else {
+            req.run_id
+        };
+        if self.state.stopped.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("run is stopping"));
+        }
+        if !self.state.run_dispatched.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition("no active run to resume"));
+        }
+        let delivered = self.state.broadcast_resume(&run_id).await;
+        Ok(Response::new(ControlAck {
+            ok: true,
+            message: "resumed".to_string(),
+            delivered_workers: delivered,
+        }))
+    }
+
+    type ObserveClusterStream = ReceiverStream<Result<ClusterLiveEvent, Status>>;
+
+    async fn observe_cluster(
+        &self,
+        request: Request<ObserveClusterRequest>,
+    ) -> Result<Response<Self::ObserveClusterStream>, Status> {
+        self.authorize_operator(&request)?;
+        let req = request.into_inner();
+        if !req.run_id.is_empty() && req.run_id != self.state.run_id {
+            return Err(Status::not_found(format!("unknown run '{}'", req.run_id)));
+        }
+        let interval_ms = match req.interval_ms {
+            0 => 500,
+            n => n.clamp(100, 5_000),
+        };
+        let state = Arc::clone(&self.state);
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(u64::from(interval_ms)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let event = state.live_event().await;
+                if tx.send(Ok(event)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
     type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, Status>>;
 
     async fn stream_feeder_bundle(
         &self,
         request: Request<FeederBundleRequest>,
     ) -> Result<Response<Self::StreamFeederBundleStream>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1397,6 +1862,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ProtoBundleRequest>,
     ) -> Result<Response<Self::StreamProtoBundleStream>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1429,6 +1895,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<LeaseUniqueBatchRequest>,
     ) -> Result<Response<LeaseUniqueBatchResponse>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let mut leasers = self.state.unique_leasers.lock().await;
         let Some(leaser) = leasers.get_mut(&req.feeder_name) else {
@@ -1466,6 +1933,7 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<AckUniqueBatchRequest>,
     ) -> Result<Response<AckUniqueBatchResponse>, Status> {
+        self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
         let mut leasers = self.state.unique_leasers.lock().await;
         let Some(leaser) = leasers.get_mut(&req.feeder_name) else {
@@ -1475,7 +1943,16 @@ impl ClusterService for CoordinatorService {
             )));
         };
         let ttl_ms = u64::try_from(leaser.lease_ttl().as_millis()).unwrap_or(15_000);
+        if let Some(owner) = leaser.lease_owner(req.lease_id)
+            && owner != req.worker_id
+        {
+            return Err(Status::permission_denied(format!(
+                "lease {} is not held by worker '{}'",
+                req.lease_id, req.worker_id
+            )));
+        }
         let ok = leaser.ack_progress(
+            &req.worker_id,
             req.lease_id,
             req.consumed_rows,
             req.completed,
@@ -1507,6 +1984,7 @@ pub async fn spawn_coordinator_server(
     let local_addr = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
 
+    let mtls_required = tls.is_some();
     let mut builder = Server::builder();
     if let Some(tls_cfg) = tls {
         let identity = Identity::from_pem(tls_cfg.server_cert_pem, tls_cfg.server_key_pem);
@@ -1515,7 +1993,7 @@ pub async fn spawn_coordinator_server(
         builder = builder.tls_config(server_tls)?;
     }
 
-    let svc = ClusterServiceServer::new(CoordinatorService::new(state));
+    let svc = ClusterServiceServer::new(CoordinatorService::with_mtls(state, mtls_required));
     let handle = tokio::spawn(async move {
         builder
             .add_service(svc)
@@ -1552,6 +2030,22 @@ pub struct WorkerRuntimeState {
     pub run_error: std::sync::Mutex<Option<String>>,
     pub active_runner: std::sync::Mutex<Option<Arc<ScenarioRunner>>>,
     pub secret_store: WorkerSecretStore,
+    /// Pooled-credential session token returned by `RegisterWorker` (M8 #135).
+    pub session_token: std::sync::Mutex<Option<String>>,
+    /// `true` while the coordinator has paused the run; applied to a runner that starts late.
+    /// Written only while holding [`Self::active_runner`] so pause / resume and runner
+    /// installation are serialized.
+    pub pause_requested: AtomicBool,
+    /// `true` once a `ScaleRate` command has overridden the run's arrival rate; applied on late
+    /// runner installation under [`Self::active_runner`].
+    pub rate_override_requested: AtomicBool,
+    /// Baseline `effective_policy.max_rps` of the installed runner (restored when scaling from
+    /// `0` to `> 0`). Lock ordering: always acquire [`Self::active_runner`] BEFORE this mutex.
+    pub(crate) baseline_max_rps: std::sync::Mutex<Option<u64>>,
+    /// Generation id of the current run task. Bumped when a run task is spawned and by
+    /// [`Self::reset`], so a stale (orphaned) run task can never touch a newer run's state.
+    /// Read and written under [`Self::active_runner`].
+    pub run_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for WorkerRuntimeState {
@@ -1616,7 +2110,130 @@ impl WorkerRuntimeState {
             run_error: std::sync::Mutex::new(None),
             active_runner: std::sync::Mutex::new(None),
             secret_store: WorkerSecretStore::default(),
+            session_token: std::sync::Mutex::new(None),
+            pause_requested: AtomicBool::new(false),
+            rate_override_requested: AtomicBool::new(false),
+            baseline_max_rps: std::sync::Mutex::new(None),
+            run_generation: AtomicU64::new(0),
         }
+    }
+
+    fn lock_runner(&self) -> std::sync::MutexGuard<'_, Option<Arc<ScenarioRunner>>> {
+        self.active_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn apply_rate_to_runner(runner: &ScenarioRunner, rate: u64, baseline_max_rps: Option<u64>) {
+        if rate == 0 {
+            runner.set_max_rps(Some(0));
+            runner.set_rate_override(Some(loadbench_core::engine::pacer::MIN_RATE_OVERRIDE_RPS));
+        } else {
+            runner.set_max_rps(baseline_max_rps);
+            runner.set_rate_override(Some(rate as f64));
+        }
+    }
+
+    /// Start a new run generation (invalidating every older run task) and return its id.
+    pub fn begin_run_generation(&self) -> u64 {
+        let _guard = self.lock_runner();
+        self.run_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Whether `generation` is still the current run generation.
+    #[must_use]
+    pub fn is_current_run(&self, generation: u64) -> bool {
+        self.run_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// Install (or clear) the active runner for run `generation`. A pending pause or rate
+    /// override is applied to a newly installed runner under the same lock that `Pause` /
+    /// `Resume` / `ScaleRate` use, so a concurrent command can never be lost. Returns `false`
+    /// (no change) for a stale generation.
+    pub fn install_runner(&self, generation: u64, runner: Option<Arc<ScenarioRunner>>) -> bool {
+        let mut guard = self.lock_runner();
+        if !self.is_current_run(generation) {
+            return false;
+        }
+        if let Some(r) = runner.as_ref() {
+            let baseline = r.live_metrics().max_rps;
+            *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = baseline;
+            if self.pause_requested.load(Ordering::SeqCst) {
+                r.pause();
+            }
+            if self.rate_override_requested.load(Ordering::SeqCst) {
+                let rate = self.effective_rate_per_sec.load(Ordering::SeqCst);
+                Self::apply_rate_to_runner(r, rate, baseline);
+            }
+        } else {
+            *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        *guard = runner;
+        true
+    }
+
+    /// Mark run `generation` finished: clears the active runner and sets `run_completed`.
+    /// No-op (returns `false`) for a stale generation.
+    pub fn complete_run(&self, generation: u64) -> bool {
+        let mut guard = self.lock_runner();
+        if !self.is_current_run(generation) {
+            return false;
+        }
+        *guard = None;
+        self.run_completed.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Record a run error for run `generation` (ignored for a stale generation).
+    pub fn record_run_error(&self, generation: u64, err: String) {
+        let _guard = self.lock_runner();
+        if self.is_current_run(generation)
+            && let Ok(mut g) = self.run_error.lock()
+        {
+            *g = Some(err);
+        }
+    }
+
+    /// Apply a coordinator `PauseRun` (`true`) / `ResumeRun` (`false`): records the request
+    /// and forwards it to the active runner, serialized with [`Self::install_runner`].
+    pub fn set_paused(&self, paused: bool) {
+        let guard = self.lock_runner();
+        self.pause_requested.store(paused, Ordering::SeqCst);
+        if let Some(runner) = guard.as_ref() {
+            if paused {
+                runner.pause();
+            } else {
+                runner.resume();
+            }
+        }
+    }
+
+    /// Apply a coordinator `ScaleRate` (already clamped to worker policy ceiling): records the
+    /// rate override and forwards it to the active runner, serialized with [`Self::install_runner`].
+    pub fn set_rate_override(&self, clamped_rate: u64) {
+        let guard = self.lock_runner();
+        self.effective_rate_per_sec
+            .store(clamped_rate, Ordering::SeqCst);
+        self.rate_override_requested.store(true, Ordering::SeqCst);
+        if let Some(runner) = guard.as_ref() {
+            let baseline = *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::apply_rate_to_runner(runner, clamped_rate, baseline);
+        }
+    }
+
+    /// Current pooled session token, if any.
+    #[must_use]
+    pub fn session_token(&self) -> Option<String> {
+        self.session_token.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_stopped(&self, reason: impl Into<String>, expired: bool) {
@@ -1943,6 +2560,8 @@ pub async fn run_worker_session_with_options(
     {
         reg_req.metadata_mut().insert("x-join-token", val);
     }
+    // Re-registering with the coordinator that minted our session proves continuity.
+    let reg_req = with_session_token(reg_req, runtime_state.session_token().as_deref());
 
     let reg_resp = client.register_worker(reg_req).await?.into_inner();
     if !reg_resp.accepted {
@@ -1952,15 +2571,24 @@ pub async fn run_worker_session_with_options(
         return Err(ClusterError::RegistrationRejected(reg_resp.reason));
     }
 
+    let session_token =
+        (!reg_resp.worker_session_token.is_empty()).then(|| reg_resp.worker_session_token.clone());
+    if let Ok(mut guard) = runtime_state.session_token.lock() {
+        guard.clone_from(&session_token);
+    }
+
     let hb_interval = Duration::from_millis(reg_resp.heartbeat_interval_ms.max(10));
     let lease = DeadManLease::new(hb_interval);
     let run_id = reg_resp.run_id;
 
     let mut control_stream = client
-        .control_stream(ControlSubscribeRequest {
-            worker_id: worker_id.clone(),
-            join_token: token,
-        })
+        .control_stream(with_session_token(
+            Request::new(ControlSubscribeRequest {
+                worker_id: worker_id.clone(),
+                join_token: token,
+            }),
+            session_token.as_deref(),
+        ))
         .await?
         .into_inner();
 
@@ -1974,6 +2602,7 @@ pub async fn run_worker_session_with_options(
     let hb_abort_tx = abort_tx.clone();
     let mut hb_abort_rx = abort_rx.clone();
     let hb_state = Arc::clone(&runtime_state);
+    let hb_session_token = session_token.clone();
     let hb_task = tokio::spawn(async move {
         let mut seq = 1u64;
         let mut ticker = tokio::time::interval(hb_interval);
@@ -1986,13 +2615,16 @@ pub async fn run_worker_session_with_options(
                         .ok()
                         .and_then(|g| g.as_ref().map(|r| (r.active_vus(), r.live_metrics().http_reqs_total)))
                         .unwrap_or((0, 0));
-                    let resp = hb_client.heartbeat(HeartbeatRequest {
-                        worker_id: hb_worker_id.clone(),
-                        run_id: hb_run_id.clone(),
-                        seq,
-                        active_vus,
-                        sent_requests,
-                    }).await;
+                    let resp = hb_client.heartbeat(with_session_token(
+                        Request::new(HeartbeatRequest {
+                            worker_id: hb_worker_id.clone(),
+                            run_id: hb_run_id.clone(),
+                            seq,
+                            active_vus,
+                            sent_requests,
+                        }),
+                        hb_session_token.as_deref(),
+                    )).await;
                     seq = seq.saturating_add(1);
                     match resp {
                         Ok(r) => {
@@ -2069,6 +2701,17 @@ pub async fn run_worker_session_with_options(
                     Ok(Some(cmd)) => {
                         match cmd.payload {
                             Some(control_command::Payload::StartRun(start)) => {
+                                {
+                                    let _guard = runtime_state.lock_runner();
+                                    runtime_state.pause_requested.store(false, Ordering::SeqCst);
+                                    runtime_state
+                                        .rate_override_requested
+                                        .store(false, Ordering::SeqCst);
+                                    *runtime_state
+                                        .baseline_max_rps
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                                }
                                 if !start.target_url.is_empty()
                                     && let Err(err) = policy_ceiling.check_target_url(&start.target_url)
                                 {
@@ -2098,6 +2741,7 @@ pub async fn run_worker_session_with_options(
                                         trigger_active_runner_stop(&runtime_state);
                                         let _ = prev.await;
                                     }
+                                    let run_generation = runtime_state.begin_run_generation();
                                     let run_client = client.clone();
                                     let run_worker_id = worker_id.clone();
                                     let run_policy = policy_ceiling.clone();
@@ -2118,10 +2762,12 @@ pub async fn run_worker_session_with_options(
                                             clamped_connections,
                                             run_opts,
                                             run_abort_rx,
+                                            run_generation,
                                         ).await {
-                                            if let Ok(mut g) = run_state.run_error.lock() {
-                                                *g = Some(err.to_string());
+                                            if !run_state.is_current_run(run_generation) {
+                                                return;
                                             }
+                                            run_state.record_run_error(run_generation, err.to_string());
                                             let _ = err_tx.send(err).await;
                                         }
                                     }));
@@ -2129,12 +2775,7 @@ pub async fn run_worker_session_with_options(
                             }
                             Some(control_command::Payload::ScaleRate(scale)) => {
                                 let clamped = policy_ceiling.clamp_rate(scale.new_rate_per_sec);
-                                runtime_state.effective_rate_per_sec.store(clamped, Ordering::SeqCst);
-                                if let Ok(guard) = runtime_state.active_runner.lock()
-                                    && let Some(runner) = guard.as_ref()
-                                {
-                                    runner.set_max_rps(Some(clamped));
-                                }
+                                runtime_state.set_rate_override(clamped);
                             }
                             Some(control_command::Payload::Stop(stop)) => {
                                 runtime_state.set_stopped(stop.reason, false);
@@ -2146,6 +2787,12 @@ pub async fn run_worker_session_with_options(
                                 runtime_state
                                     .secret_store
                                     .apply_secret_set(SecretSet::from_proto(&update));
+                            }
+                            Some(control_command::Payload::PauseRun(_)) => {
+                                runtime_state.set_paused(true);
+                            }
+                            Some(control_command::Payload::ResumeRun(_)) => {
+                                runtime_state.set_paused(false);
                             }
                             Some(control_command::Payload::Ping(_)) | None => {}
                         }
@@ -2182,11 +2829,34 @@ pub async fn run_worker_session_with_options(
     let _ = abort_tx.send(true);
     trigger_active_runner_stop(&runtime_state);
     if let Some(handle) = active_run_task {
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        join_run_task(handle, RUN_TASK_STOP_GRACE).await;
     }
     let _ = hb_task.await;
     let _ = watchdog_task.await;
     result
+}
+
+/// How long a run task may take to honour a graceful stop at session end before it is aborted.
+const RUN_TASK_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Wait for a run task that has already been told to stop gracefully; abort it after `grace`
+/// and wait until it is gone. The task is never left running (orphaned) past this call, so
+/// it cannot mutate the [`WorkerRuntimeState`] of a later session.
+async fn join_run_task(mut handle: tokio::task::JoinHandle<()>, grace: Duration) {
+    if tokio::time::timeout(grace, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+/// Attach the pooled-worker session token (if any) to an outgoing request.
+fn with_session_token<T>(mut req: Request<T>, token: Option<&str>) -> Request<T> {
+    if let Some(t) = token
+        && let Ok(v) = MetadataValue::try_from(t)
+    {
+        req.metadata_mut().insert(SESSION_TOKEN_METADATA, v);
+    }
+    req
 }
 
 fn trigger_active_runner_stop(runtime_state: &WorkerRuntimeState) {
@@ -2319,6 +2989,7 @@ async fn execute_worker_spec_run(
     clamped_connections: Option<u64>,
     session_options: WorkerSessionOptions,
     mut abort_rx: watch::Receiver<bool>,
+    run_generation: u64,
 ) -> Result<(), ClusterError> {
     #[cfg(not(feature = "llm"))]
     if start.max_estimated_cost_nano_usd.is_some()
@@ -2375,7 +3046,14 @@ async fn execute_worker_spec_run(
     #[cfg(feature = "protocols")]
     let preloaded_descriptor_pool = if let Some(bundle) = &start.proto_bundle {
         let bytes = if bundle.streamed {
-            fetch_verified_proto_bundle(&mut client, &worker_id, &start.run_id, bundle).await?
+            fetch_verified_proto_bundle_with_session(
+                &mut client,
+                &worker_id,
+                &start.run_id,
+                bundle,
+                runtime_state.session_token().as_deref(),
+            )
+            .await?
         } else {
             verify_inline_proto_bundle(bundle)?
         };
@@ -2462,15 +3140,14 @@ async fn execute_worker_spec_run(
         .await?,
     );
 
-    if let Ok(mut guard) = runtime_state.active_runner.lock() {
-        *guard = Some(Arc::clone(&runner));
+    if !runtime_state.install_runner(run_generation, Some(Arc::clone(&runner))) {
+        // Superseded (session reset) before the runner was installed.
+        return Ok(());
     }
 
     if *abort_rx.borrow() {
         runner.shutdown_signal().trigger_graceful_stop();
-        if let Ok(mut guard) = runtime_state.active_runner.lock() {
-            *guard = None;
-        }
+        runtime_state.install_runner(run_generation, None);
         return Ok(());
     }
 
@@ -2482,9 +3159,7 @@ async fn execute_worker_spec_run(
             _ = tokio::time::sleep(wait_dur) => {}
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
-                    if let Ok(mut guard) = runtime_state.active_runner.lock() {
-                        *guard = None;
-                    }
+                    runtime_state.install_runner(run_generation, None);
                     return Ok(());
                 }
             }
@@ -2494,9 +3169,13 @@ async fn execute_worker_spec_run(
     let run_started = Instant::now();
     let (metrics_tx, metrics_rx) = mpsc::channel::<MetricsDeltaMsg>(64);
     let mut stream_client = client.clone();
+    let stream_token = runtime_state.session_token();
     let stream_handle = tokio::spawn(async move {
         stream_client
-            .stream_metrics(ReceiverStream::new(metrics_rx))
+            .stream_metrics(with_session_token(
+                Request::new(ReceiverStream::new(metrics_rx)),
+                stream_token.as_deref(),
+            ))
             .await
     });
 
@@ -2562,10 +3241,7 @@ async fn execute_worker_spec_run(
     drop(metrics_tx);
     let _ = stream_handle.await;
 
-    if let Ok(mut guard) = runtime_state.active_runner.lock() {
-        *guard = None;
-    }
-    runtime_state.run_completed.store(true, Ordering::SeqCst);
+    runtime_state.complete_run(run_generation);
 
     run_res.map(|_| ()).map_err(ClusterError::Runner)
 }
@@ -2644,12 +3320,26 @@ pub async fn fetch_proto_bundle(
     run_id: &str,
     bundle_id: &str,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_proto_bundle_with_session(client, worker_id, run_id, bundle_id, None).await
+}
+
+/// Like [`fetch_proto_bundle`], presenting a pooled-worker `session_token` (M8 #135).
+pub async fn fetch_proto_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    bundle_id: &str,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     let mut stream = client
-        .stream_proto_bundle(ProtoBundleRequest {
-            worker_id: worker_id.to_string(),
-            run_id: run_id.to_string(),
-            bundle_id: bundle_id.to_string(),
-        })
+        .stream_proto_bundle(with_session_token(
+            Request::new(ProtoBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                bundle_id: bundle_id.to_string(),
+            }),
+            session_token,
+        ))
         .await?
         .into_inner();
 
@@ -2676,6 +3366,17 @@ pub async fn fetch_verified_proto_bundle(
     run_id: &str,
     expected: &crate::pb::ProtoBundle,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_verified_proto_bundle_with_session(client, worker_id, run_id, expected, None).await
+}
+
+/// Like [`fetch_verified_proto_bundle`], presenting a pooled-worker `session_token` (M8 #135).
+pub async fn fetch_verified_proto_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    expected: &crate::pb::ProtoBundle,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     if expected.bundle_sha256.trim().is_empty() {
         return Err(ClusterError::DataSync(DataSyncError::InvalidConfig(
             "ProtoBundle must include a non-empty bundle_sha256".to_string(),
@@ -2688,11 +3389,14 @@ pub async fn fetch_verified_proto_bundle(
     )?;
 
     let mut stream = client
-        .stream_proto_bundle(ProtoBundleRequest {
-            worker_id: worker_id.to_string(),
-            run_id: run_id.to_string(),
-            bundle_id: expected.bundle_id.clone(),
-        })
+        .stream_proto_bundle(with_session_token(
+            Request::new(ProtoBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                bundle_id: expected.bundle_id.clone(),
+            }),
+            session_token,
+        ))
         .await?
         .into_inner();
 
@@ -3136,12 +3840,26 @@ pub async fn fetch_feeder_bundle(
     run_id: &str,
     feeder_name: &str,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_feeder_bundle_with_session(client, worker_id, run_id, feeder_name, None).await
+}
+
+/// Like [`fetch_feeder_bundle`], presenting a pooled-worker `session_token` (M8 #135).
+pub async fn fetch_feeder_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    feeder_name: &str,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     let mut stream = client
-        .stream_feeder_bundle(FeederBundleRequest {
-            worker_id: worker_id.to_string(),
-            run_id: run_id.to_string(),
-            feeder_name: feeder_name.to_string(),
-        })
+        .stream_feeder_bundle(with_session_token(
+            Request::new(FeederBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                feeder_name: feeder_name.to_string(),
+            }),
+            session_token,
+        ))
         .await?
         .into_inner();
 
@@ -3232,6 +3950,7 @@ scenarios:
                 None,
                 WorkerSessionOptions::default(),
                 rx,
+                0,
             )
             .await
             .expect_err("slim worker must reject LLM cost/policy StartRunCommand");
@@ -3246,5 +3965,44 @@ scenarios:
                 "{label}: expected UnsupportedFeature(llm), got {err:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod run_task_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn join_run_task_aborts_a_slow_stopping_run_so_it_cannot_outlive_the_session() {
+        let state = Arc::new(WorkerRuntimeState::new("w-slow"));
+        let generation = state.begin_run_generation();
+        let task_state = Arc::clone(&state);
+        // A run that ignores its graceful stop for far longer than the grace period and
+        // would then mark itself complete.
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            task_state.run_completed.store(true, Ordering::SeqCst);
+            task_state.complete_run(generation);
+        });
+        let started = Instant::now();
+        join_run_task(handle, Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_millis(250));
+        // The next session starts; the old task is gone and never touches its state.
+        state.reset().await;
+        let _next = state.begin_run_generation();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!state.run_completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn join_run_task_waits_for_a_prompt_run() {
+        let done = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            d.store(true, Ordering::SeqCst);
+        });
+        join_run_task(handle, Duration::from_secs(5)).await;
+        assert!(done.load(Ordering::SeqCst));
     }
 }

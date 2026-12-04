@@ -109,10 +109,11 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
     loadbench_core::transport::install_rustls_ring_provider();
 
     let dir = temp_certs_dir("mtls_control");
-    let written = write_cluster_certs(
+    let written = loadbench_cluster::certs::write_cluster_certs_with_operators(
         &dir,
         &["localhost".to_string(), "127.0.0.1".to_string()],
         &["worker-1".to_string()],
+        &["operator-1".to_string()],
     )
     .expect("write_cluster_certs");
 
@@ -121,6 +122,8 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
     let coord_key = std::fs::read(&written.coordinator_key).unwrap();
     let worker_cert = std::fs::read(&written.worker_certs[0].1).unwrap();
     let worker_key = std::fs::read(&written.worker_certs[0].2).unwrap();
+    let operator_cert = std::fs::read(&written.operator_certs[0].1).unwrap();
+    let operator_key = std::fs::read(&written.operator_certs[0].2).unwrap();
 
     let state = Arc::new(CoordinatorState::new(
         "run-test-1",
@@ -253,7 +256,13 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
     );
 
     // Exercise separate ScaleRate and Stop control RPCs over mTLS.
-    let (mut ctrl_client, _) = connect_coordinator_client(&good_worker_sec)
+    // Control RPCs require an operator certificate (OU=loadbench-operator, M8 #135).
+    let operator_sec = EndpointSecurityConfig {
+        client_cert_pem: Some(operator_cert),
+        client_key_pem: Some(operator_key),
+        ..good_worker_sec.clone()
+    };
+    let (mut ctrl_client, _) = connect_coordinator_client(&operator_sec)
         .await
         .expect("connect control client");
     let scale_ack = ctrl_client
@@ -311,7 +320,7 @@ async fn dead_man_lease_expires_at_3x_heartbeat_when_coordinator_stops() {
     let written = write_cluster_certs(
         &dir,
         &["localhost".to_string(), "127.0.0.1".to_string()],
-        &["worker-1".to_string()],
+        &["worker-lease".to_string()],
     )
     .expect("write_cluster_certs");
 
@@ -597,7 +606,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     let written = write_cluster_certs(
         &dir,
         &["localhost".to_string(), "127.0.0.1".to_string()],
-        &["worker-1".to_string()],
+        &["worker-1".to_string(), "worker-2".to_string()],
     )
     .expect("write_cluster_certs");
 
@@ -640,6 +649,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     };
 
     let (mut client, _) = connect_coordinator_client(&sec).await.unwrap();
+    // Per-worker certs: each stream's deltas must come from the worker whose CN matches.
+    let sec2 = EndpointSecurityConfig {
+        client_cert_pem: Some(std::fs::read(&written.worker_certs[1].1).unwrap()),
+        client_key_pem: Some(std::fs::read(&written.worker_certs[1].2).unwrap()),
+        ..sec.clone()
+    };
+    let (mut client2, _) = connect_coordinator_client(&sec2).await.unwrap();
 
     let mut h1 = new_u32_shard().unwrap();
     h1.record(1_500).unwrap();
@@ -650,7 +666,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     h2.record(3_500).unwrap();
     let enc2 = encode_histogram_v2_deflate(&h2).unwrap();
 
-    let deltas = vec![
+    let deltas_w1 = vec![
         MetricsDeltaMsg {
             worker_id: "worker-1".to_string(),
             run_id: "run-merge-abort".to_string(),
@@ -694,6 +710,8 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
         },
+    ];
+    let deltas_w2 = vec![
         // Second worker with high failure count -> trips global abort_on (15/25 = 0.60 > 0.20)
         MetricsDeltaMsg {
             worker_id: "worker-2".to_string(),
@@ -719,7 +737,13 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
     ];
 
     let ack = client
-        .stream_metrics(tokio_stream::iter(deltas))
+        .stream_metrics(tokio_stream::iter(deltas_w1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ack.accepted);
+    let ack = client2
+        .stream_metrics(tokio_stream::iter(deltas_w2))
         .await
         .unwrap()
         .into_inner();
@@ -3855,6 +3879,9 @@ async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
         MetricsDeltaMsg, ProtoBundle, ProtoBundleChunk, ProtoBundleRequest, RegisterWorkerRequest,
         RegisterWorkerResponse, ScaleRateRequest, StopRequest,
     };
+    use loadbench_cluster::pb::{
+        ClusterLiveEvent, ObserveClusterRequest, PauseRequest, ResumeRequest,
+    };
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::ReceiverStream;
 
@@ -3943,6 +3970,25 @@ async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
             &self,
             _: tonic::Request<AckUniqueBatchRequest>,
         ) -> Result<tonic::Response<AckUniqueBatchResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn pause(
+            &self,
+            _: tonic::Request<PauseRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn resume(
+            &self,
+            _: tonic::Request<ResumeRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type ObserveClusterStream = ReceiverStream<Result<ClusterLiveEvent, tonic::Status>>;
+        async fn observe_cluster(
+            &self,
+            _: tonic::Request<ObserveClusterRequest>,
+        ) -> Result<tonic::Response<Self::ObserveClusterStream>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
     }

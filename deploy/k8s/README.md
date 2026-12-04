@@ -15,7 +15,7 @@ Generate the cluster CA, coordinator cert (with the headless service DNS SANs), 
 loadbench certs \
   --out-dir ./certs \
   --coordinator-san loadbench-coordinator,loadbench-coordinator.default.svc.cluster.local,localhost,127.0.0.1 \
-  --workers worker
+  --workers loadbench-worker-pool
 ```
 
 Note the `ca_pin_sha256` value printed by `loadbench certs`.
@@ -30,8 +30,8 @@ kubectl create secret generic loadbench-coordinator-tls \
 
 kubectl create secret generic loadbench-worker-tls \
   --from-file=ca.crt=./certs/ca.crt \
-  --from-file=worker.crt=./certs/worker.crt \
-  --from-file=worker.key=./certs/worker.key
+  --from-file=worker.crt=./certs/loadbench-worker-pool.crt \
+  --from-file=worker.key=./certs/loadbench-worker-pool.key
 ```
 
 ## 3. Configure CA Pin & Join Token

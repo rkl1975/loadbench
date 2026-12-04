@@ -173,6 +173,27 @@ loadbench replay --spec examples/replay.yaml
 
 See the [CLI reference](./cli-reference.md#loadbench-compare) for every flag and exit code.
 
+### Live Control: TUI, Cluster Dashboard & Kubernetes Operator (`v0.8.0`)
+
+```bash
+# Interactive TUI: + / - change the rate by 10%, p pauses, x stops, q quits
+loadbench run loadbench.yaml --tui
+
+# Cluster with an operator client cert for live control (regenerate any v0.7 certs: they are rejected)
+loadbench certs --out-dir ./certs --workers worker-1,worker-2 --operators alice
+loadbench ui --attach https://127.0.0.1:50051 --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key \
+  --ca-pin <ca_pin_sha256 printed by loadbench certs>
+
+# Kubernetes: install the operator (CRDs, immutable policy ConfigMap — edit allow_hosts first, RBAC, Deployment),
+# create the scenario ConfigMap (`checkout-spec`, key `loadbench.yaml`), and apply the LoadTest
+kubectl apply -f deploy/operator/crds.json
+kubectl apply -f deploy/operator/policy-configmap.yaml -f deploy/operator/rbac.yaml -f deploy/operator/deployment.yaml
+kubectl create configmap checkout-spec --from-file=loadbench.yaml=examples/http-basic.yaml
+kubectl apply -f examples/operator-loadtest.yaml
+```
+
+See [Integrations](./integrations.md#3-live-terminal-ui---tui) and [Distributed Cluster](./distributed-cluster.md#6-kubernetes-operator-loadbench-operator).
+
 ### LLM & Agentic Benchmarks (`--features llm`)
 
 ```bash

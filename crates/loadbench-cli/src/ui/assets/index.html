@@ -121,22 +121,35 @@
   td.mono { font-family: var(--mono); }
   svg.chart { width: 100%; height: 180px; background: var(--panel-alt); border-radius: 6px; border: 1px solid var(--border); }
   .compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 12px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled, input:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.warn { background: var(--yellow); color: #0f172a; }
+  .table-wrap { overflow-x: auto; }
+  td.err-text { font-family: var(--mono); word-break: break-word; }
+  .margin-bar { display: inline-block; width: 120px; height: 8px; background: var(--panel-alt); border: 1px solid var(--border); border-radius: 4px; vertical-align: middle; overflow: hidden; }
+  .margin-fill { display: block; height: 100%; background: var(--green); }
+  .margin-fill.low { background: var(--yellow); }
+  .margin-fill.tripped { background: var(--red); }
   footer { text-align: center; color: var(--muted); font-size: 0.78rem; margin-top: 24px; }
 </style>
 </head>
 <body>
 <div class="container">
+  <div id="status-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <header>
     <div>
       <h1>loadbench &mdash; Embedded Web Dashboard</h1>
     </div>
     <div class="badges">
       <span id="sse-badge" class="badge warn"><span class="dot"></span>SSE Connecting</span>
-      <span id="run-status-badge" class="badge">idle</span>
+      <span id="run-status-badge" class="badge" aria-label="Run status">idle</span>
+      <span id="mode-badge" class="badge" aria-label="Dashboard mode"></span>
       <span id="policy-badge" class="badge">policy: unlimited</span>
     </div>
   </header>
 
+  <main>
   <section class="grid-cards">
     <div class="card">
       <div class="card-label">Live RPS</div>
@@ -170,26 +183,75 @@
       <div class="controls">
         <label class="card-label" for="scale-input">Target Rate (RPS)</label>
         <div class="control-row">
-          <input id="scale-input" type="number" min="1" step="1" value="100" style="width:120px">
-          <button class="primary" id="btn-scale">SCALE_RATE</button>
-          <button class="danger" id="btn-stop">STOP</button>
+          <input id="scale-input" type="number" min="1" step="1" value="100" style="width:120px" aria-label="Target rate in requests per second">
+          <button type="button" class="primary" id="btn-scale" aria-label="Apply target rate in requests per second">SCALE_RATE</button>
+          <button type="button" class="danger" id="btn-stop" aria-label="Stop the active run">STOP</button>
         </div>
-        <div id="control-feedback" class="feedback"></div>
+        <div class="control-row">
+          <button type="button" class="warn" id="btn-pause" aria-label="Pause the active run">PAUSE</button>
+          <button type="button" class="primary" id="btn-resume" aria-label="Resume the paused run">RESUME</button>
+        </div>
+        <div id="control-feedback" class="feedback" role="status" aria-live="polite"></div>
       </div>
     </div>
   </div>
 
   <section class="panel" style="margin-top:20px">
     <h2>Worker Health</h2>
-    <table>
+    <div class="table-wrap">
+    <table aria-label="Worker health">
       <thead>
-        <tr><th>Worker ID</th><th>State</th><th>RPS</th><th>Last Heartbeat</th></tr>
+        <tr><th scope="col">Worker ID</th><th scope="col">State</th><th scope="col">RPS</th><th scope="col">Active VUs</th><th scope="col">Sent</th><th scope="col">Finished</th><th scope="col">Last Heartbeat</th></tr>
       </thead>
       <tbody id="workers-body">
-        <tr><td colspan="4" style="color:var(--muted)">No active workers reported.</td></tr>
+        <tr><td colspan="7" style="color:var(--muted)">No active workers reported.</td></tr>
       </tbody>
     </table>
+    </div>
   </section>
+
+  <section class="panel">
+    <h2>Per-Step Latency</h2>
+    <div class="table-wrap">
+    <table aria-label="Per-step latency">
+      <thead>
+        <tr><th scope="col">Scenario</th><th scope="col">Step</th><th scope="col">Count</th><th scope="col">Errors</th><th scope="col">p50 (ms)</th><th scope="col">p95 (ms)</th><th scope="col">p99 (ms)</th><th scope="col">Max (ms)</th></tr>
+      </thead>
+      <tbody id="steps-body">
+        <tr><td colspan="8" style="color:var(--muted)">No step data yet.</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <div class="row-2" style="grid-template-columns:1fr 1fr">
+    <section class="panel" style="margin-bottom:0">
+      <h2>Breaker Margins</h2>
+      <div class="table-wrap">
+      <table aria-label="Breaker margins">
+        <thead>
+          <tr><th scope="col">Name</th><th scope="col">Current</th><th scope="col">Limit</th><th scope="col">Margin</th><th scope="col">State</th></tr>
+        </thead>
+        <tbody id="breakers-body">
+          <tr><td colspan="5" style="color:var(--muted)">No breakers configured.</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </section>
+    <section class="panel" style="margin-bottom:0">
+      <h2>Recent Errors</h2>
+      <div class="table-wrap">
+      <table aria-label="Recent errors">
+        <thead>
+          <tr><th scope="col">Time</th><th scope="col">Step</th><th scope="col">Status</th><th scope="col">Error</th></tr>
+        </thead>
+        <tbody id="errors-body">
+          <tr><td colspan="4" style="color:var(--muted)">No recent errors.</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </section>
+  </div>
 
   <section class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
@@ -201,21 +263,23 @@
         <select id="filter-tag" aria-label="Filter by tag">
           <option value="">All tags</option>
         </select>
-        <button class="secondary" id="btn-refresh-history">Refresh History</button>
+        <button type="button" class="secondary" id="btn-refresh-history">Refresh History</button>
       </div>
     </div>
-    <div id="history-feedback" class="feedback" style="margin-bottom:8px"></div>
+    <div id="history-feedback" class="feedback" role="status" aria-live="polite" style="margin-bottom:8px"></div>
     <svg id="history-chart" class="chart" viewBox="0 0 800 180" preserveAspectRatio="none" style="margin-bottom:14px"></svg>
-    <table>
+    <div class="table-wrap">
+    <table aria-label="Historical runs">
       <thead>
         <tr>
-          <th>Run ID</th><th>Timestamp</th><th>Target</th><th>RPS</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Error %</th><th>Tags</th><th>Actions</th>
+          <th scope="col">Run ID</th><th scope="col">Timestamp</th><th scope="col">Target</th><th scope="col">RPS</th><th scope="col">p50 (ms)</th><th scope="col">p95 (ms)</th><th scope="col">p99 (ms)</th><th scope="col">Error %</th><th scope="col">Tags</th><th scope="col">Actions</th>
         </tr>
       </thead>
       <tbody id="history-body">
         <tr><td colspan="10" style="color:var(--muted)">Loading persisted runs...</td></tr>
       </tbody>
     </table>
+    </div>
   </section>
 
   <section class="panel">
@@ -228,6 +292,7 @@
     </div>
     <div id="compare-output" class="compare-grid"></div>
   </section>
+  </main>
 
   <footer>loadbench embedded dashboard &middot; zero external dependencies</footer>
 </div>
@@ -235,6 +300,115 @@
 <script>
 (function() {
   let csrfToken = null;
+  let bearerToken = null;
+  let session = null;
+  let policyMaxRps = null;
+  let lastStatus = null;
+  try {
+    const m = /(?:^|[#&])token=([^&]+)/.exec(window.location.hash || '');
+    if (m) {
+      bearerToken = decodeURIComponent(m[1]);
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  } catch (_) {}
+
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    if (bearerToken) h['Authorization'] = 'Bearer ' + bearerToken;
+    return h;
+  }
+  function postHeaders() {
+    return authHeaders({ 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken || '' });
+  }
+
+  function td(text, cls) {
+    const c = document.createElement('td');
+    if (cls) c.className = cls;
+    c.textContent = text;
+    return c;
+  }
+  function fillRows(tbodyId, rows, cols, emptyText) {
+    const tbody = document.getElementById(tbodyId);
+    if (!rows.length) {
+      const tr = document.createElement('tr');
+      const c = td(emptyText);
+      c.colSpan = cols;
+      c.style.color = 'var(--muted)';
+      tr.appendChild(c);
+      tbody.replaceChildren(tr);
+      return;
+    }
+    tbody.replaceChildren(...rows);
+  }
+  function num(v, d) { return Number(v || 0).toFixed(d); }
+
+  function applyControls() {
+    const c = (session && session.controls) || { scale: true, pause: true, stop: true };
+    const st = lastStatus;
+    const set = (id, enabled, hide) => {
+      const el = document.getElementById(id);
+      el.hidden = hide;
+      el.disabled = !enabled;
+    };
+    set('btn-scale', c.scale, !c.scale);
+    document.getElementById('scale-input').disabled = !c.scale;
+    set('btn-stop', c.stop, !c.stop);
+    set('btn-pause', c.pause && st !== 'paused', !c.pause);
+    set('btn-resume', c.pause && st === 'paused', !c.pause);
+  }
+
+  function announceStatus(status, paused) {
+    const label = paused && status === 'running' ? 'paused' : (status || 'idle');
+    document.getElementById('run-status-badge').textContent = label;
+    if (label !== lastStatus) {
+      lastStatus = label;
+      document.getElementById('status-live').textContent = 'Run status: ' + label;
+      applyControls();
+    }
+  }
+
+  function renderExtras(m) {
+    fillRows('steps-body', (m.steps || []).map(s => {
+      const tr = document.createElement('tr');
+      tr.append(td(String(s.scenario ?? '')), td(String(s.step ?? '')),
+        td(String(s.count ?? 0), 'mono'), td(String(s.errors ?? 0), 'mono'),
+        td(num(s.p50_ms, 2), 'mono'), td(num(s.p95_ms, 2), 'mono'),
+        td(num(s.p99_ms, 2), 'mono'), td(num(s.max_ms, 2), 'mono'));
+      return tr;
+    }), 8, 'No step data yet.');
+
+    fillRows('breakers-body', (m.breaker_margins || []).map(b => {
+      const tr = document.createElement('tr');
+      const tdBar = document.createElement('td');
+      const bar = document.createElement('span');
+      bar.className = 'margin-bar';
+      bar.setAttribute('role', 'meter');
+      const lim = Number(b.limit || 0);
+      const pct = lim > 0 ? Math.max(0, Math.min(100, (Number(b.margin || 0) / lim) * 100)) : 0;
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', '100');
+      bar.setAttribute('aria-valuenow', pct.toFixed(0));
+      bar.setAttribute('aria-label', 'Margin for ' + String(b.name ?? ''));
+      const fill = document.createElement('span');
+      fill.className = 'margin-fill' + (b.tripped ? ' tripped' : (pct < 20 ? ' low' : ''));
+      fill.style.width = pct.toFixed(0) + '%';
+      bar.appendChild(fill);
+      tdBar.append(bar, document.createTextNode(' ' + num(b.margin, 2)));
+      tr.append(td(String(b.name ?? '')), td(num(b.current, 2), 'mono'), td(num(b.limit, 2), 'mono'),
+        tdBar, td(b.tripped ? 'TRIPPED' : 'ok'));
+      return tr;
+    }), 5, 'No breakers configured.');
+
+    fillRows('errors-body', (m.recent_errors || []).slice(-50).reverse().map(e => {
+      const tr = document.createElement('tr');
+      const t = Number(e.timestamp_ms || 0);
+      tr.append(td(t ? new Date(t).toISOString().slice(11, 23) : '', 'mono'),
+        td(String(e.scenario ?? '') + (e.step ? ' / ' + String(e.step) : '')),
+        td(e.status == null ? '\u2014' : String(e.status), 'mono'),
+        td(String(e.error ?? ''), 'err-text'));
+      return tr;
+    }), 4, 'No recent errors.');
+  }
   let livePoints = [];
   let historyRuns = [];
 
@@ -247,17 +421,60 @@
       .replace(/'/g, '&#39;');
   }
 
-  async function initSession() {
+  async function readErrorMessage(res) {
+    let msg = res.statusText || 'request failed';
     try {
-      const res = await fetch('/api/session');
-      if (!res.ok) return;
+      const errData = await res.json();
+      if (errData && (errData.message || errData.error)) {
+        msg = errData.message || errData.error;
+      }
+    } catch (_) {
+      try {
+        const txt = await res.text();
+        if (txt) msg = txt;
+      } catch (_) {}
+    }
+    return msg;
+  }
+
+  async function initSession() {
+    const fb = document.getElementById('control-feedback');
+    try {
+      const res = await fetch('/api/session', { headers: authHeaders() });
+      if (!res.ok) {
+        const msg = await readErrorMessage(res);
+        fb.textContent = res.status === 401
+          ? 'Session error (401): ' + msg + ' \u2014 open the dashboard URL with #token=<bearer_token>.'
+          : 'Session error (' + res.status + '): ' + msg;
+        fb.style.color = 'var(--red)';
+        fb.dataset.sessionError = '1';
+        return false;
+      }
       const data = await res.json();
+      session = data;
       csrfToken = data.csrf_token;
       const badge = document.getElementById('policy-badge');
       if (data.policy_max_rps != null) {
+        policyMaxRps = data.policy_max_rps;
         badge.textContent = 'policy max_rps: ' + data.policy_max_rps;
+        const inp = document.getElementById('scale-input');
+        inp.max = String(data.policy_max_rps);
+        if (Number(inp.value) > data.policy_max_rps) inp.value = String(data.policy_max_rps);
       }
-    } catch (_) {}
+      if (data.mode) document.getElementById('mode-badge').textContent = 'mode: ' + data.mode;
+      if (fb.dataset.sessionError === '1') {
+        fb.textContent = '';
+        fb.style.color = '';
+        delete fb.dataset.sessionError;
+      }
+      applyControls();
+      return true;
+    } catch (err) {
+      fb.textContent = 'Session initialization failed: ' + err;
+      fb.style.color = 'var(--red)';
+      fb.dataset.sessionError = '1';
+      return false;
+    }
   }
 
   function renderPolyline(svgId, seriesA, seriesB, width, height) {
@@ -296,84 +513,74 @@
     document.getElementById('kpi-err').textContent = 'err: ' + (Number(m.error_rate || 0) * 100).toFixed(2) + '%';
     document.getElementById('kpi-workers').textContent = String(m.active_workers ?? 0);
     document.getElementById('kpi-run-id').textContent = 'run: ' + (m.run_id || 'none');
-    document.getElementById('run-status-badge').textContent = m.status || 'idle';
+    if (m.policy_max_rps != null && m.policy_max_rps !== policyMaxRps) {
+      policyMaxRps = m.policy_max_rps;
+      document.getElementById('scale-input').max = String(policyMaxRps);
+      document.getElementById('policy-badge').textContent = 'policy max_rps: ' + policyMaxRps;
+    }
+    announceStatus(m.status, m.paused);
+    renderExtras(m);
 
     livePoints.push({ rps: m.rps || 0, p95: m.p95_ms || 0 });
     if (livePoints.length > 60) livePoints.shift();
     renderPolyline('live-chart', livePoints.map(p => p.rps), livePoints.map(p => p.p95), 600, 180);
 
-    const tbody = document.getElementById('workers-body');
-    const workers = m.workers || [];
-    if (!workers.length) {
-      const emptyRow = document.createElement('tr');
-      const emptyCell = document.createElement('td');
-      emptyCell.colSpan = 4;
-      emptyCell.style.color = 'var(--muted)';
-      emptyCell.textContent = 'No active workers reported.';
-      emptyRow.appendChild(emptyCell);
-      tbody.replaceChildren(emptyRow);
-    } else {
-      const rows = workers.map(w => {
-        const tr = document.createElement('tr');
-        const tdId = document.createElement('td');
-        tdId.className = 'mono';
-        tdId.textContent = String(w.worker_id ?? '');
-        const tdState = document.createElement('td');
-        tdState.textContent = String(w.state ?? '');
-        const tdRps = document.createElement('td');
-        tdRps.className = 'mono';
-        tdRps.textContent = Number(w.rps || 0).toFixed(1);
-        const tdHb = document.createElement('td');
-        tdHb.className = 'mono';
-        tdHb.textContent = Number(w.last_heartbeat_ms ?? 0) + 'ms';
-        tr.append(tdId, tdState, tdRps, tdHb);
-        return tr;
-      });
-      tbody.replaceChildren(...rows);
-    }
+    fillRows('workers-body', (m.workers || []).map(w => {
+      const tr = document.createElement('tr');
+      tr.append(td(String(w.worker_id ?? ''), 'mono'), td(String(w.state ?? '')),
+        td(num(w.rps, 1), 'mono'), td(String(w.active_vus ?? 0), 'mono'),
+        td(String(w.sent_requests ?? 0), 'mono'), td(w.finished ? 'yes' : 'no'),
+        td(Number(w.last_heartbeat_ms ?? 0) + 'ms', 'mono'));
+      return tr;
+    }), 7, 'No active workers reported.');
+  }
+
+  function setSseBadge(cls, label) {
+    const badge = document.getElementById('sse-badge');
+    badge.className = 'badge ' + cls;
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    badge.replaceChildren(dot, document.createTextNode(label));
   }
 
   function connectSse() {
-    const badge = document.getElementById('sse-badge');
     const es = new EventSource('/api/events');
     es.onopen = () => {
-      badge.className = 'badge ok';
-      const dot = document.createElement('span');
-      dot.className = 'dot';
-      badge.replaceChildren(dot, document.createTextNode('SSE Connected'));
+      setSseBadge('ok', 'SSE Connected');
     };
     es.addEventListener('metrics', (ev) => {
       try { updateLiveMetrics(JSON.parse(ev.data)); } catch (_) {}
     });
     es.onerror = () => {
-      badge.className = 'badge err';
-      const dot = document.createElement('span');
-      dot.className = 'dot';
-      badge.replaceChildren(dot, document.createTextNode('SSE Disconnected'));
+      setSseBadge('err', 'SSE Disconnected');
     };
   }
 
   async function postControl(path, body) {
     const fb = document.getElementById('control-feedback');
-    if (!csrfToken) await initSession();
+    if (!csrfToken && !(await initSession())) return;
+    delete fb.dataset.sessionError;
     try {
       const res = await fetch(path, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CSRF-Token': csrfToken || ''
-        },
+        headers: postHeaders(),
         body: JSON.stringify(body)
       });
-      const data = await res.json();
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
       if (!res.ok) {
-        fb.textContent = 'Error (' + res.status + '): ' + (data.message || data.error);
+        fb.textContent = 'Error (' + res.status + '): ' + (data.message || data.error || 'request failed');
         fb.style.color = 'var(--red)';
         return;
       }
       fb.style.color = 'var(--green)';
+      const dw = data.delivered_workers != null ? ' (' + data.delivered_workers + ' workers)' : '';
       if (data.action === 'SCALE_RATE') {
         fb.textContent = `Scaled to ${data.applied_rps} RPS` + (data.clamped ? ` (clamped from ${data.requested_rps} by policy)` : '');
+      } else if (data.action === 'PAUSE') {
+        fb.textContent = 'Pause accepted' + dw + '.';
+      } else if (data.action === 'RESUME') {
+        fb.textContent = 'Resume accepted' + dw + '.';
       } else {
         fb.textContent = 'Stop command accepted.';
       }
@@ -421,30 +628,45 @@
     out.replaceChildren(...cards);
   }
 
+  function setHistoryError(msg) {
+    const fb = document.getElementById('history-feedback');
+    fb.textContent = msg;
+    fb.style.color = 'var(--red)';
+    fb.dataset.error = '1';
+  }
+  function clearHistoryError() {
+    const fb = document.getElementById('history-feedback');
+    if (fb.dataset.error === '1') {
+      fb.textContent = '';
+      fb.style.color = '';
+      delete fb.dataset.error;
+    }
+  }
+
   async function postRunAction(path, body, successMsg) {
     const fb = document.getElementById('history-feedback');
-    if (!csrfToken) await initSession();
+    if (!csrfToken && !(await initSession())) {
+      setHistoryError('Session error: unable to authorize action (see controls feedback).');
+      return false;
+    }
     try {
       const res = await fetch(path, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CSRF-Token': csrfToken || ''
-        },
+        headers: postHeaders(),
         body: body ? JSON.stringify(body) : '{}'
       });
-      const data = await res.json();
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
       if (!res.ok) {
-        fb.textContent = 'Error (' + res.status + '): ' + (data.message || data.error);
-        fb.style.color = 'var(--red)';
+        setHistoryError('Error (' + res.status + '): ' + (data.message || data.error || res.statusText || 'request failed'));
         return false;
       }
+      delete fb.dataset.error;
       fb.textContent = successMsg;
       fb.style.color = 'var(--green)';
       return true;
     } catch (err) {
-      fb.textContent = 'Request failed: ' + err;
-      fb.style.color = 'var(--red)';
+      setHistoryError('Request failed: ' + err);
       return false;
     }
   }
@@ -457,9 +679,14 @@
     if (tag) params.set('tag', tag);
     const qs = params.toString();
     try {
-      const res = await fetch('/api/trends' + (qs ? '?' + qs : ''));
-      if (!res.ok) return;
+      const res = await fetch('/api/trends' + (qs ? '?' + qs : ''), { headers: authHeaders() });
+      if (!res.ok) {
+        const msg = await readErrorMessage(res);
+        setHistoryError('Trends error (' + res.status + '): ' + msg);
+        return;
+      }
       const data = await res.json();
+      clearHistoryError();
       const trends = data.trends || [];
       renderPolyline('history-chart', trends.map(r => r.rps), trends.map(r => r.p95_ms), 800, 180);
 
@@ -490,14 +717,22 @@
       });
       selTag.replaceChildren(defaultTagOpt, ...tagOpts);
       selTag.value = curTag;
-    } catch (_) {}
+    } catch (err) {
+      setHistoryError('Failed to load trends: ' + err);
+    }
   }
 
   async function loadHistory() {
     try {
-      const res = await fetch('/api/history');
-      if (!res.ok) return;
+      const res = await fetch('/api/history', { headers: authHeaders() });
+      if (!res.ok) {
+        const msg = await readErrorMessage(res);
+        setHistoryError('History error (' + res.status + '): ' + msg);
+        fillRows('history-body', [], 10, 'Failed to load persisted runs.');
+        return;
+      }
       const data = await res.json();
+      clearHistoryError();
       historyRuns = data.runs || [];
       const pinned = data.pinned_baseline || null;
       const tbody = document.getElementById('history-body');
@@ -619,15 +854,31 @@
       if (historyRuns.length > 1) selB.value = String(historyRuns.length - 1);
       renderComparison();
       await loadTrends();
-    } catch (_) {}
+    } catch (err) {
+      setHistoryError('Failed to load history: ' + err);
+      fillRows('history-body', [], 10, 'Failed to load persisted runs.');
+    }
   }
 
   window.loadbenchEscapeHtml = escapeHtml;
 
   document.getElementById('btn-scale').addEventListener('click', () => {
-    const val = parseInt(document.getElementById('scale-input').value, 10);
-    if (Number.isFinite(val) && val > 0) postControl('/api/scale', { rate_per_sec: val });
+    const input = document.getElementById('scale-input');
+    const fb = document.getElementById('control-feedback');
+    const raw = input.value.trim();
+    const val = Number(raw);
+    if (!raw || !Number.isFinite(val) || !Number.isInteger(val) || val <= 0) {
+      fb.textContent = 'Invalid target rate: enter a positive integer (RPS >= 1).';
+      fb.style.color = 'var(--red)';
+      delete fb.dataset.sessionError;
+      return;
+    }
+    const rate = policyMaxRps != null ? Math.min(val, policyMaxRps) : val;
+    input.value = String(rate);
+    postControl('/api/scale', { rate_per_sec: rate });
   });
+  document.getElementById('btn-pause').addEventListener('click', () => postControl('/api/pause', {}));
+  document.getElementById('btn-resume').addEventListener('click', () => postControl('/api/resume', {}));
   document.getElementById('btn-stop').addEventListener('click', () => postControl('/api/stop', {}));
   document.getElementById('btn-refresh-history').addEventListener('click', loadHistory);
   document.getElementById('filter-target').addEventListener('change', loadTrends);
@@ -635,9 +886,17 @@
   document.getElementById('cmp-a').addEventListener('change', renderComparison);
   document.getElementById('cmp-b').addEventListener('change', renderComparison);
 
-  initSession();
-  connectSse();
-  loadHistory();
+  // Session first: it sets the SSE auth cookie, so the stream must not race it.
+  initSession().then((ok) => {
+    applyControls();
+    if (ok) {
+      connectSse();
+      loadHistory();
+    } else {
+      setSseBadge('err', 'SSE Disconnected');
+      fillRows('history-body', [], 10, 'Session authentication required to load persisted runs.');
+    }
+  });
 })();
 </script>
 </body>

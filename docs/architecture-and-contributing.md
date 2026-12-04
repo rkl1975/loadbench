@@ -12,6 +12,7 @@
 | **`loadbench-report`** | [`crates/loadbench-report/`](../crates/loadbench-report/) | Versioned `RunReport` JSON (`1.0`), NDJSON time-series, JUnit XML, Markdown diff, zero-CDN offline HTML reports, `diff_reports` (`min_samples`, bootstrap CI, env fingerprint, health warnings), pure-Rust `stats.rs` (MAD trimming, Welch's t-test, Mann-Whitney U, Holm-Bonferroni; no `statrs`/`nalgebra`), `compare.rs` multi-run regression gate, `capacity.rs` knee-of-curve detection, pure-Rust `RunHistoryStore` with baseline-window queries |
 | **`loadbench-mcp`** | [`crates/loadbench-mcp/`](../crates/loadbench-mcp/) | Feature `mcp`: `rmcp` stdio & `axum` Streamable HTTP, bearer/mTLS auth, `Host`/`Origin` validation, `cap-std` workspace jail, `--env-allow`, session LLM cost budget (`--max-cost-usd`), `allow_external_llm` guardrail (`--allow-external-llm`: loopback-only LLM targets by default), untrusted-snippet framing (`frame_error_records`), async `RunRegistry` & 9 tools (including `find_limit` and `replay`) |
 | **`loadbench-cluster`** | [`crates/loadbench-cluster/`](../crates/loadbench-cluster/) | Feature `cluster`: `protox` + `tonic-build` gRPC (`tls-ring` mTLS), CA-pinned join tokens, 3x dead-man lease, RTT start sync, `N/W` sharding, `floor(cap / W)` LLM cost-cap shards + coordinator `StopCommand`, `(worker_id, bucket_seq)` lossless `hdrhistogram` merging, `SecretSet`, chunked bundles, `UniqueBatchLeaser` |
+| **`loadbench-operator`** | [`crates/loadbench-operator/`](../crates/loadbench-operator/) | Standalone Kubernetes operator binary (`kube-rs` with `rustls`/`ring`, `k8s-openapi` `v1_32`): `LoadTest` / `LoadTestCluster` CRDs (`loadbench.dev/v1alpha1`, `--print-crd`), reconciler, warm-pool controller, `ObserveCluster` status sync, `Lease` leader election, restricted pod security. Not a `loadbench` subcommand and not linked into `loadbench-cli`; excluded from the non-operator CI legs |
 | **`loadbench-cli`** | [`crates/loadbench-cli/`](../crates/loadbench-cli/) | `clap` binary entrypoint (`loadbench`), 15 subcommands (including `find-limit`, `compare`, `replay`), `ratatui` live TUI (`tui`), embedded `axum` + `rust-embed` Web Dashboard (`dashboard`), `install_rustls_ring_provider()` |
 
 ---
@@ -74,11 +75,12 @@ Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/ben
 - **Manual-only (`workflow_dispatch`)** with a `mode` selector:
   - `fast` *(default)*: runs `cargo fmt --all -- --check`, `cargo clippy --all-features`, `cargo nextest run --all-features`, doctests, `gitleaks`, and `cargo deny check`.
   - `full`: adds `--no-default-features` (`clippy` + `nextest` + doctests) and the 7-feature `feature-clippy` loop (`protocols`, `http3`, `telemetry`, `scripting`, `mcp`, `cluster`, `llm`).
+- The `loadbench-operator` crate is excluded (`--exclude loadbench-operator`) from the non-operator legs and has its own `operator` CI job; `just verify` also runs operator legs and the new serial groups (`pacer_control*`, `control_plane_tests`, `worker_reset_tests`, `ui_attach_multiprocess`).
 - [`.config/nextest.toml`](../.config/nextest.toml) parallelizes standard tests while pinning timing-sensitive `pacer`, `commands::schedule::tests`, `bench_harness`, `cluster_tests`, `cluster_multiprocess`, `h3_*`, `find_limit_e2e`, `replay_e2e`, `telemetry_runner_integration`, and `llm_*` tests to `max-threads = 1`.
 
 ### Architecture Decision Records
 
-Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0013`, and [`ADR-0017`](./adr/0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md)), with `Proposed` M8–M10 roadmap ADRs in `ADR-0014`–`ADR-0016`. Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
+Accepted design decisions live in [`docs/adr/`](./adr/README.md) (`ADR-0001` through `ADR-0013`, and [`ADR-0017`](./adr/0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md)), with `Proposed` M8–M10 roadmap ADRs in `ADR-0014`–`ADR-0016` (M8 is implemented in `v0.8.0`; its ADR status is maintained separately). Add a new MADR entry using [`0000-adr-template.md`](./adr/0000-adr-template.md) for any architectural change.
 
 ### Release Process ([`.github/workflows/stage.yml`](../.github/workflows/stage.yml) & [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 

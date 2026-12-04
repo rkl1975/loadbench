@@ -74,11 +74,24 @@ fn unix_ms_now() -> u64 {
 }
 
 /// TLS configuration for the coordinator gRPC server.
-#[derive(Debug, Clone)]
+///
+/// `Debug` never prints PEM material and buffers are zeroized on drop (ADR-0015 / M9 #177).
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct CoordinatorTlsConfig {
     pub ca_cert_pem: Vec<u8>,
     pub server_cert_pem: Vec<u8>,
     pub server_key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for CoordinatorTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REDACTED_DEBUG: &str = "[REDACTED]";
+        f.debug_struct("CoordinatorTlsConfig")
+            .field("ca_cert_pem", &REDACTED_DEBUG)
+            .field("server_cert_pem", &REDACTED_DEBUG)
+            .field("server_key_pem", &REDACTED_DEBUG)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1987,8 +2000,9 @@ pub async fn spawn_coordinator_server(
     let mtls_required = tls.is_some();
     let mut builder = Server::builder();
     if let Some(tls_cfg) = tls {
-        let identity = Identity::from_pem(tls_cfg.server_cert_pem, tls_cfg.server_key_pem);
-        let ca = Certificate::from_pem(tls_cfg.ca_cert_pem);
+        // Copies are handed to tonic; `tls_cfg` zeroizes its own buffers on drop.
+        let identity = Identity::from_pem(&tls_cfg.server_cert_pem, &tls_cfg.server_key_pem);
+        let ca = Certificate::from_pem(&tls_cfg.ca_cert_pem);
         let server_tls = ServerTlsConfig::new().identity(identity).client_ca_root(ca);
         builder = builder.tls_config(server_tls)?;
     }
@@ -3029,10 +3043,15 @@ async fn execute_worker_spec_run(
     for (_, target) in scenario_targets(&worker_spec) {
         policy_ceiling.check_target_url(&target)?;
     }
-    // Defense in depth: workers never run lifecycle steps or export telemetry directly.
+    // Defense in depth: workers never run lifecycle steps, coordinator-only auth token
+    // strategies, or export telemetry directly. Worker-side `aws_sigv4` /
+    // `mtls_client_rotation` survive symmetrically with `prepare_worker_spec`.
     worker_spec.setup.clear();
     worker_spec.teardown.clear();
-    worker_spec.auth = None;
+    worker_spec.auth = worker_spec
+        .auth
+        .as_ref()
+        .and_then(loadbench_core::config::AuthConfig::worker_side);
     worker_spec.telemetry = None;
 
     apply_slice_to_worker_spec(

@@ -197,8 +197,9 @@ async fn coordinator_setup_auth_teardown_and_secret_set_propagate_to_workers() {
     coord_state.broadcast_secret_set(initial_set).await;
 
     let auth_cfg = AuthConfig {
-        refresh_interval: "80ms".to_string(),
-        step: make_step("auth", "/auth", "auth_token"),
+        refresh_interval: Some("80ms".to_string()),
+        step: Some(make_step("auth", "/auth", "auth_token")),
+        ..Default::default()
     };
     let rt_handle = tokio::runtime::Handle::current();
     let coord_for_cb = Arc::clone(&coord_state);

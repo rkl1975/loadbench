@@ -19,8 +19,9 @@ pub use checks::{
 };
 pub use env::{EnvLookup, EnvOptions, EnvViolation, ProcessEnv, resolve_and_coerce};
 pub use lifecycle::{
-    AuthConfig, Setup, Teardown, validate_hooks, validate_lifecycle, validate_step,
-    validate_step_for_kind,
+    AuthConfig, AwsCredentialSource, AwsSigV4Config, DEFAULT_TOKEN_VAR, JwtAssertionConfig,
+    MtlsClientRotationConfig, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig, Setup,
+    Teardown, validate_hooks, validate_lifecycle, validate_step, validate_step_for_kind,
 };
 pub use types::{
     AbortOnConfig, AgenticLoopConfig, BackoffStrategy, CheckConfig,
@@ -387,9 +388,9 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         }
     }
     if proto_req.is_none()
-        && let Some(auth) = &spec.auth
+        && let Some(step) = spec.auth.as_ref().and_then(|a| a.step.as_ref())
     {
-        proto_req = first_step_protocol_feature(&auth.step, "/auth/step");
+        proto_req = first_step_protocol_feature(step, "/auth/step");
     }
     if proto_req.is_none() {
         'scenarios_proto: for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
@@ -483,7 +484,13 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
             }
         }
     }
-    if script_path.is_none() && spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some()) {
+    if script_path.is_none()
+        && spec
+            .auth
+            .as_ref()
+            .and_then(|a| a.step.as_ref())
+            .is_some_and(|st| st.hooks.is_some())
+    {
         script_path = Some("/auth/step/hooks".to_string());
     }
     if script_path.is_none() {
@@ -527,7 +534,8 @@ fn first_v05_field(spec: &Spec) -> Option<(&'static str, String)> {
         .chain(
             spec.auth
                 .iter()
-                .map(|a| ("/auth/step".to_string(), &a.step)),
+                .filter_map(|a| a.step.as_ref())
+                .map(|st| ("/auth/step".to_string(), st)),
         );
     for (path, step) in scenario_steps(spec).chain(lifecycle) {
         if let Some(found) = step_v05_field(step) {
@@ -675,7 +683,8 @@ pub(crate) fn all_spec_steps(spec: &Spec) -> impl Iterator<Item = (String, &Step
         .chain(
             spec.auth
                 .iter()
-                .map(|a| ("/auth/step".to_string(), &a.step)),
+                .filter_map(|a| a.step.as_ref())
+                .map(|st| ("/auth/step".to_string(), st)),
         )
         .chain(scenario_steps(spec))
 }
@@ -1753,7 +1762,8 @@ fn validate_stream_feeder_references(spec: &Spec) -> Result<(), ConfigError> {
         .chain(
             spec.auth
                 .iter()
-                .map(|a| ("/auth/step".to_string(), &a.step)),
+                .filter_map(|a| a.step.as_ref())
+                .map(|st| ("/auth/step".to_string(), st)),
         );
     for (path, step) in scenario_steps(spec).chain(lifecycle) {
         let mut visible = step.clone();
@@ -2023,6 +2033,8 @@ fn marked_to_json(
 
 #[cfg(test)]
 mod agentic_loop_tests;
+#[cfg(test)]
+mod auth_tests;
 #[cfg(test)]
 mod grpc_streaming_tests;
 #[cfg(test)]
@@ -2434,9 +2446,9 @@ scenarios:
         let auth = spec.auth.as_ref().expect("auth must be present");
         assert_eq!(
             auth.refresh_interval_duration().unwrap(),
-            std::time::Duration::from_secs(600)
+            Some(std::time::Duration::from_secs(600))
         );
-        assert!(auth.step.extract["service_jwt"].secret);
+        assert!(auth.step.as_ref().unwrap().extract["service_jwt"].secret);
         assert!(!spec.scenarios[0].steps[0].extract["cart_id"].secret);
         assert_eq!(
             spec.scenarios[0].steps[0].extract["cart_id"].source,
@@ -3535,12 +3547,13 @@ scenarios:
 
         let mut s_auth = minimal_http_spec();
         s_auth.auth = Some(AuthConfig {
-            refresh_interval: "5m".to_string(),
-            step: StepConfig {
+            refresh_interval: Some("5m".to_string()),
+            step: Some(StepConfig {
                 post: Some("/auth".to_string()),
                 hooks: Some(HooksConfig::default()),
                 ..Default::default()
-            },
+            }),
+            ..Default::default()
         });
         assert!(matches!(
             check_spec_features(&s_auth),

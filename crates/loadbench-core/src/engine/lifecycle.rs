@@ -1642,8 +1642,12 @@ impl AuthRefresher {
     }
 }
 
-/// Execute `auth.step` once immediately (so initial tokens are available before traffic starts)
-/// and spawn a background refresher running every `auth.refresh_interval` using `arc-swap`.
+/// Execute the configured auth token strategy once immediately (so initial tokens are available
+/// before traffic starts) and spawn a background refresher publishing new tokens into
+/// `shared_vars` via `arc-swap`.
+///
+/// `auth.step` refreshes every `auth.refresh_interval`. `aws_sigv4` / `mtls_client_rotation`
+/// are applied by the transport layer, so with no token strategy this returns an idle handle.
 pub async fn start_auth_refresh(
     auth: &AuthConfig,
     target_base: &str,
@@ -1652,50 +1656,110 @@ pub async fn start_auth_refresh(
     shared_vars: SharedVars,
     redactor: Redactor,
 ) -> Result<AuthRefresher, LifecycleError> {
-    let interval_dur = auth.refresh_interval_duration()?;
-    let compiled = Arc::new(CompiledStep::compile(&auth.step, 0, "/auth/step")?);
-
-    // Run initial auth step synchronously before load phases begin.
-    run_auth_once(
-        &compiled,
-        target_base,
-        &pool,
-        ssrf_policy.as_ref(),
-        &shared_vars,
-        &redactor,
-    )
-    .await?;
-
+    let source = AuthTokenSource::from_config(auth)?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let Some(source) = source else {
+        let handle = tokio::spawn(async move {
+            while stop_rx.changed().await.is_ok() {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+        });
+        return Ok(AuthRefresher { stop_tx, handle });
+    };
+
+    // Run the initial token acquisition synchronously before load phases begin.
+    let mut next = source
+        .run_once(
+            target_base,
+            &pool,
+            ssrf_policy.as_ref(),
+            &shared_vars,
+            &redactor,
+        )
+        .await?;
+
     let target = target_base.to_string();
     let handle = tokio::spawn(async move {
-        let start = tokio::time::Instant::now() + interval_dur;
-        let mut ticker = tokio::time::interval_at(start, interval_dur);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
         loop {
             tokio::select! {
                 biased;
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
                         break;
                     }
                 }
-                _ = ticker.tick() => {
-                    let _ = run_auth_once(
-                        &compiled,
-                        &target,
-                        &pool,
-                        ssrf_policy.as_ref(),
-                        &shared_vars,
-                        &redactor,
-                    ).await;
+                () = tokio::time::sleep(next) => {
+                    next = match source
+                        .run_once(&target, &pool, ssrf_policy.as_ref(), &shared_vars, &redactor)
+                        .await
+                    {
+                        Ok(d) => d,
+                        // Best-effort: keep the previous token and retry on the base cadence.
+                        Err(_) => source.retry_interval(),
+                    };
                 }
             }
         }
     });
 
     Ok(AuthRefresher { stop_tx, handle })
+}
+
+/// A compiled auth token strategy.
+enum AuthTokenSource {
+    Step {
+        compiled: Arc<CompiledStep>,
+        interval: Duration,
+    },
+}
+
+impl AuthTokenSource {
+    fn from_config(auth: &AuthConfig) -> Result<Option<Self>, LifecycleError> {
+        if let Some(step) = &auth.step {
+            let interval = auth.refresh_interval_duration()?.ok_or_else(|| {
+                LifecycleError::Config(crate::config::ConfigError::SemanticValidation {
+                    instance_path: "/auth/refresh_interval".to_string(),
+                    message: "auth.refresh_interval is required when auth.step is set".to_string(),
+                })
+            })?;
+            let compiled = Arc::new(CompiledStep::compile(step, 0, "/auth/step")?);
+            return Ok(Some(Self::Step { compiled, interval }));
+        }
+        Ok(None)
+    }
+
+    fn retry_interval(&self) -> Duration {
+        match self {
+            Self::Step { interval, .. } => *interval,
+        }
+    }
+
+    /// Acquire a token once; returns the delay until the next refresh.
+    async fn run_once(
+        &self,
+        target_base: &str,
+        pool: &TransportPool,
+        ssrf_policy: Option<&SsrfPolicy>,
+        shared_vars: &SharedVars,
+        redactor: &Redactor,
+    ) -> Result<Duration, LifecycleError> {
+        match self {
+            Self::Step { compiled, interval } => {
+                run_auth_once(
+                    compiled,
+                    target_base,
+                    pool,
+                    ssrf_policy,
+                    shared_vars,
+                    redactor,
+                )
+                .await?;
+                Ok(*interval)
+            }
+        }
+    }
 }
 
 async fn run_auth_once(

@@ -449,8 +449,20 @@ impl CoordinatorLifecycleOrchestrator {
     where
         F: Fn(SecretSet) + Send + Sync + 'static,
     {
-        self.record_secret_keys_from_steps(std::slice::from_ref(&auth.step))
-            .await;
+        if let Some(step) = &auth.step {
+            self.record_secret_keys_from_steps(std::slice::from_ref(step))
+                .await;
+        }
+        // OAuth2 / JWT access tokens are always secrets and stream to workers via SecretSet.
+        {
+            let mut keys = self.secret_keys.lock().await;
+            if let Some(o) = &auth.oauth2_client_credentials {
+                keys.insert(o.token_var().to_string());
+            }
+            if let Some(j) = &auth.jwt_assertion {
+                keys.insert(j.token_var().to_string());
+            }
+        }
 
         let refresher = start_auth_refresh(
             auth,
@@ -466,7 +478,9 @@ impl CoordinatorLifecycleOrchestrator {
         let on_update = Arc::new(on_update);
         on_update(initial.clone());
 
-        let interval = auth.refresh_interval_duration()?;
+        let interval = auth
+            .refresh_interval_duration()?
+            .unwrap_or(Duration::from_secs(1));
         let poll_interval = (interval / 4)
             .max(Duration::from_millis(10))
             .min(Duration::from_millis(250));
@@ -1122,15 +1136,18 @@ fn inline_hooks_config(hooks: &mut HooksConfig) -> Result<(), DataSyncError> {
 }
 
 /// Sanitize and prepare a validated [`Spec`] for distribution to cluster workers:
-/// - Strips coordinator-only `setup`, `teardown`, `auth`, and `telemetry` (so collector
-///   credentials are never transmitted and workers never bind `/metrics` or push directly).
+/// - Strips coordinator-only `setup`, `teardown`, `telemetry`, and the coordinator-only `auth`
+///   token strategies (`step`, `oauth2_client_credentials`, `jwt_assertion`) so collector and IdP
+///   credentials are never transmitted and workers never bind `/metrics` or push directly.
+///   Worker-side `auth.aws_sigv4` (per-request signing) and `auth.mtls_client_rotation` survive
+///   (M9 / ADR-0015); see [`AuthConfig::worker_side`].
 /// - Inlines any `hooks.*.path` Rhai script files into `RhaiScriptSource { script: Some(..), path: None }`
 ///   so remote workers do not require shared filesystem access to `.rhai` files.
 pub fn prepare_worker_spec(spec: &Spec) -> Result<Spec, DataSyncError> {
     let mut worker_spec = spec.clone();
     worker_spec.setup.clear();
     worker_spec.teardown.clear();
-    worker_spec.auth = None;
+    worker_spec.auth = spec.auth.as_ref().and_then(AuthConfig::worker_side);
     worker_spec.telemetry = None;
 
     if let Some(hooks) = &mut worker_spec.hooks {

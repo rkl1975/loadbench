@@ -15,8 +15,9 @@ use crate::authz::{OU_COORDINATOR, OU_OPERATOR, OU_WORKER, WORKER_POOL_CN};
 
 /// Generated Certificate Authority bundle (PEM certificate, PEM private key, SHA-256 fingerprint).
 ///
-/// `Debug` is hand-written and never prints PEM material (`ZeroizeOnDrop` lands in M9).
-#[derive(Clone)]
+/// `Debug` is hand-written and never prints PEM material; PEM strings are zeroized on drop
+/// (ADR-0015 / M9 #177).
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct CaBundle {
     pub cert_pem: String,
     pub key_pem: String,
@@ -25,8 +26,8 @@ pub struct CaBundle {
 
 /// Generated leaf certificate and private key in PEM format.
 ///
-/// `Debug` is hand-written and never prints PEM material.
-#[derive(Clone)]
+/// `Debug` is hand-written and never prints PEM material; PEM strings are zeroized on drop.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct CertKeyPair {
     pub cert_pem: String,
     pub key_pem: String,
@@ -317,9 +318,9 @@ pub fn generate_cluster_pki_in_memory(
     )?;
     Ok(ClusterPki {
         ca: CaBundle {
-            cert_pem: ca_bundle.cert_pem,
+            cert_pem: ca_bundle.cert_pem.clone(),
             key_pem: String::new(),
-            fingerprint_sha256: ca_bundle.fingerprint_sha256,
+            fingerprint_sha256: ca_bundle.fingerprint_sha256.clone(),
         },
         coordinator,
         worker_pool,
@@ -418,7 +419,7 @@ pub fn write_cluster_certs_with_operators(
         out_dir: out_dir.to_path_buf(),
         ca_cert: ca_cert_path,
         ca_key: ca_key_path,
-        ca_fingerprint_sha256: ca_bundle.fingerprint_sha256,
+        ca_fingerprint_sha256: ca_bundle.fingerprint_sha256.clone(),
         coordinator_cert: coord_cert_path,
         coordinator_key: coord_key_path,
         worker_certs,

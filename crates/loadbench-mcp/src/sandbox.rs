@@ -805,7 +805,7 @@ impl McpSandbox {
             }
         }
         if let Some(auth) = spec.auth.as_mut()
-            && let Some(hooks) = auth.step.hooks.as_mut()
+            && let Some(hooks) = auth.step.as_mut().and_then(|st| st.hooks.as_mut())
         {
             self.resolve_hooks_config(hooks, "/auth/step/hooks")?;
         }
@@ -1174,8 +1174,8 @@ impl McpSandbox {
         for step in &spec.teardown {
             check_hooks(step.hooks.as_ref())?;
         }
-        if let Some(auth) = &spec.auth {
-            check_hooks(auth.step.hooks.as_ref())?;
+        if let Some(step) = spec.auth.as_ref().and_then(|a| a.step.as_ref()) {
+            check_hooks(step.hooks.as_ref())?;
         }
         for scenario in &spec.scenarios {
             for step in &scenario.steps {
@@ -1443,7 +1443,11 @@ fn spec_has_hooks(spec: &Spec) -> bool {
     spec.hooks.is_some()
         || spec.setup.iter().any(|s| s.hooks.is_some())
         || spec.teardown.iter().any(|s| s.hooks.is_some())
-        || spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some())
+        || spec
+            .auth
+            .as_ref()
+            .and_then(|a| a.step.as_ref())
+            .is_some_and(|st| st.hooks.is_some())
         || spec
             .scenarios
             .iter()

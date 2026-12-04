@@ -41,11 +41,26 @@ pub enum HttpAuthError {
 }
 
 /// mTLS configuration for Streamable HTTP.
-#[derive(Clone, Debug)]
+///
+/// `Debug` never prints PEM material and all buffers are zeroized on drop (ADR-0015).
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct MtlsConfig {
     pub server_cert_pem: Vec<u8>,
     pub server_key_pem: Vec<u8>,
     pub client_ca_pem: Vec<u8>,
+}
+
+/// Placeholder printed instead of secrets in `Debug` output.
+const REDACTED_DEBUG: &str = "[REDACTED]";
+
+impl std::fmt::Debug for MtlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtlsConfig")
+            .field("server_cert_pem", &REDACTED_DEBUG)
+            .field("server_key_pem", &REDACTED_DEBUG)
+            .field("client_ca_pem", &REDACTED_DEBUG)
+            .finish()
+    }
 }
 
 impl MtlsConfig {
@@ -131,7 +146,9 @@ impl MtlsConfig {
 }
 
 /// Configuration for Streamable HTTP authentication and `Host` / `Origin` validation.
-#[derive(Clone, Debug)]
+///
+/// `Debug` redacts `bearer_token`; all fields are zeroized on drop (ADR-0015).
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct HttpAuthConfig {
     /// Required bearer token (`Authorization: Bearer <token>`), when configured.
     pub bearer_token: Option<String>,
@@ -142,6 +159,20 @@ pub struct HttpAuthConfig {
     /// Allowed `Origin` header values. When empty, any request carrying an `Origin`
     /// header is rejected with `403 Forbidden`.
     pub allowed_origins: Vec<String>,
+}
+
+impl std::fmt::Debug for HttpAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpAuthConfig")
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| REDACTED_DEBUG),
+            )
+            .field("require_mtls", &self.require_mtls)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed_origins", &self.allowed_origins)
+            .finish()
+    }
 }
 
 impl HttpAuthConfig {
@@ -389,4 +420,34 @@ fn json_error_response(
     builder
         .body(Body::from(body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[cfg(test)]
+mod m9_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn mtls_and_http_auth_debug_are_redacted() {
+        let mtls = MtlsConfig {
+            server_cert_pem: b"cert-pem-not-real".to_vec(),
+            server_key_pem: b"key-pem-not-real".to_vec(),
+            client_ca_pem: b"ca-pem-not-real".to_vec(),
+        };
+        let auth = HttpAuthConfig {
+            bearer_token: Some("bearer-token-not-real".to_string()),
+            require_mtls: true,
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            allowed_origins: vec![],
+        };
+        let dbg = format!("{mtls:?} {auth:#?}");
+        for secret in [
+            "key-pem-not-real",
+            "cert-pem-not-real",
+            "bearer-token-not-real",
+        ] {
+            assert!(!dbg.contains(secret), "{dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("127.0.0.1"));
+    }
 }

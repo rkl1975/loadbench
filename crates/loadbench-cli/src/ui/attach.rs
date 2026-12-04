@@ -1029,10 +1029,10 @@ mod tests {
                 endpoint: format!("https://127.0.0.1:{}", addr.port()),
                 token: None,
                 allow_insecure_http: false,
-                ca_cert_pem: Some(pki.ca.cert_pem.into_bytes()),
-                client_cert_pem: Some(pki.operator.cert_pem.into_bytes()),
-                client_key_pem: Some(pki.operator.key_pem.into_bytes()),
-                ca_pin_sha256: Some(pki.ca.fingerprint_sha256),
+                ca_cert_pem: Some(pki.ca.cert_pem.clone().into_bytes()),
+                client_cert_pem: Some(pki.operator.cert_pem.clone().into_bytes()),
+                client_key_pem: Some(pki.operator.key_pem.clone().into_bytes()),
+                ca_pin_sha256: Some(pki.ca.fingerprint_sha256.clone()),
             };
             (security, shutdown_tx, server_handle)
         }

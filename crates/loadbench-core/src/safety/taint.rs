@@ -80,11 +80,43 @@ pub fn is_sensitive_field_name(name: &str) -> bool {
         .any(|pat| lower.contains(pat))
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 struct TaintSet {
     /// Variants sorted by descending byte length (then lexicographically) so longest matches win.
     variants: Vec<String>,
     seen: BTreeSet<String>,
+}
+
+impl TaintSet {
+    /// Overwrite every stored secret variant in place before releasing it (ADR-0015).
+    fn wipe(&mut self) {
+        use zeroize::Zeroize as _;
+        for v in &mut self.variants {
+            v.zeroize();
+        }
+        self.variants.clear();
+        for mut v in std::mem::take(&mut self.seen) {
+            v.zeroize();
+        }
+    }
+}
+
+impl Drop for TaintSet {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl std::fmt::Debug for TaintSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaintSet")
+            .field(
+                "variants",
+                &format_args!("[REDACTED; {}]", self.variants.len()),
+            )
+            .field("seen", &format_args!("[REDACTED; {}]", self.seen.len()))
+            .finish()
+    }
 }
 
 impl TaintSet {
@@ -153,10 +185,32 @@ fn expand_variants(raw: &str) -> BTreeSet<String> {
 ///
 /// Cloning [`Redactor`] shares the underlying global taint set so coordinator `setup`/`auth`
 /// secret updates propagate to all sinks and workers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Redactor {
     public_env: Arc<HashSet<String>>,
     global: Arc<RwLock<TaintSet>>,
+}
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tainted = self.global.read().map_or(0, |g| g.seen.len());
+        f.debug_struct("Redactor")
+            .field("public_env", &self.public_env)
+            .field("global", &format_args!("[REDACTED; {tainted}]"))
+            .finish()
+    }
+}
+
+impl Drop for Redactor {
+    /// The last [`Redactor`] clone wipes the shared taint set eagerly; [`TaintSet`]'s own `Drop`
+    /// also zeroizes on release, so earlier clones never leave secrets behind.
+    fn drop(&mut self) {
+        if let Some(lock) = Arc::get_mut(&mut self.global)
+            && let Ok(set) = lock.get_mut()
+        {
+            set.wipe();
+        }
+    }
 }
 
 impl Default for Redactor {
@@ -726,6 +780,36 @@ fn scrub_json_with_variants(value: &Value, global: &[String], ephemeral: &[Strin
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn redactor_and_taint_set_debug_never_print_secrets() {
+        let r = Redactor::new();
+        assert!(r.add_global_secret("oauth2-secret-not-real-value"));
+        let dbg = format!("{r:?} {r:#?}");
+        assert!(!dbg.contains("oauth2-secret-not-real-value"), "{dbg}");
+        assert!(dbg.contains("global: [REDACTED; "), "{dbg}");
+    }
+
+    #[test]
+    fn taint_set_wipe_clears_all_variants() {
+        let mut set = TaintSet::default();
+        set.variants.push("variant-not-real".to_string());
+        set.seen.insert("seen-not-real".to_string());
+        set.wipe();
+        assert!(set.variants.is_empty());
+        assert!(set.seen.is_empty());
+        // Dropping clones after a wipe is a no-op and must not panic.
+        let r = Redactor::new();
+        r.add_global_secret("clone-shared-secret-not-real");
+        let clone = r.clone();
+        drop(r);
+        assert_eq!(
+            clone.scrub_str("x clone-shared-secret-not-real y"),
+            format!("x {REDACTED} y"),
+            "earlier clone drops must not wipe the shared taint set"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

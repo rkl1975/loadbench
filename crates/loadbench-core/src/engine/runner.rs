@@ -8437,8 +8437,8 @@ fn register_spec_sensitive_headers(spec: &Spec, redactor: &Redactor) {
     for step in &spec.teardown {
         register_step_sensitive_headers(step, redactor);
     }
-    if let Some(auth) = &spec.auth {
-        register_step_sensitive_headers(&auth.step, redactor);
+    if let Some(step) = spec.auth.as_ref().and_then(|a| a.step.as_ref()) {
+        register_step_sensitive_headers(step, redactor);
     }
     for sc in &spec.scenarios {
         for step in &sc.steps {
@@ -9118,7 +9118,11 @@ fn spec_has_hooks(spec: &Spec) -> bool {
     spec.hooks.is_some()
         || spec.setup.iter().any(|s| s.hooks.is_some())
         || spec.teardown.iter().any(|s| s.hooks.is_some())
-        || spec.auth.as_ref().is_some_and(|a| a.step.hooks.is_some())
+        || spec
+            .auth
+            .as_ref()
+            .and_then(|a| a.step.as_ref())
+            .is_some_and(|st| st.hooks.is_some())
         || spec
             .scenarios
             .iter()

@@ -1,6 +1,6 @@
 # ADR-0014: Unify Live Cluster Control Plane, Pure-Rust Kubernetes Operator (`kube-rs`), and Interactive TUI/Dashboard (`v0.8.0`)
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-01
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0002` (`Pacer`), `ADR-0004` (`OperatorPolicy`), `ADR-0005` (`McpSandbox`), `ADR-0006` (`ClusterService` / `ui/mod.rs`), `ADR-0008` (`tui.rs`), `ADR-0009`, `ADR-0010`

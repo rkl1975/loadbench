@@ -21,7 +21,7 @@ repository = "https://github.com/rkl1975/loadbench"
 
 [workspace.dependencies]
 arc-swap = "1.7"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1.10"
 cap-std = "3.4"
 clap = { version = "4.5", features = ["derive"] }

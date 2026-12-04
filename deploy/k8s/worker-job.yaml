@@ -40,8 +40,6 @@ spec:
             - /etc/loadbench/tls/worker.key
             - --ca-pin
             - $(CA_PIN_SHA256)
-            - --token
-            - $(JOIN_TOKEN)
           env:
             - name: COORDINATOR_ENDPOINT
               valueFrom:
@@ -53,7 +51,7 @@ spec:
                 configMapKeyRef:
                   name: loadbench-ca-pin
                   key: CA_PIN_SHA256
-            - name: JOIN_TOKEN
+            - name: LOADBENCH_JOIN_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: loadbench-join-token

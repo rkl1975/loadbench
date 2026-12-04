@@ -149,6 +149,7 @@
     </div>
   </header>
 
+  <main>
   <section class="grid-cards">
     <div class="card">
       <div class="card-label">Live RPS</div>
@@ -262,21 +263,23 @@
         <select id="filter-tag" aria-label="Filter by tag">
           <option value="">All tags</option>
         </select>
-        <button class="secondary" id="btn-refresh-history">Refresh History</button>
+        <button type="button" class="secondary" id="btn-refresh-history">Refresh History</button>
       </div>
     </div>
-    <div id="history-feedback" class="feedback" style="margin-bottom:8px"></div>
+    <div id="history-feedback" class="feedback" role="status" aria-live="polite" style="margin-bottom:8px"></div>
     <svg id="history-chart" class="chart" viewBox="0 0 800 180" preserveAspectRatio="none" style="margin-bottom:14px"></svg>
-    <table>
+    <div class="table-wrap">
+    <table aria-label="Historical runs">
       <thead>
         <tr>
-          <th>Run ID</th><th>Timestamp</th><th>Target</th><th>RPS</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Error %</th><th>Tags</th><th>Actions</th>
+          <th scope="col">Run ID</th><th scope="col">Timestamp</th><th scope="col">Target</th><th scope="col">RPS</th><th scope="col">p50 (ms)</th><th scope="col">p95 (ms)</th><th scope="col">p99 (ms)</th><th scope="col">Error %</th><th scope="col">Tags</th><th scope="col">Actions</th>
         </tr>
       </thead>
       <tbody id="history-body">
         <tr><td colspan="10" style="color:var(--muted)">Loading persisted runs...</td></tr>
       </tbody>
     </table>
+    </div>
   </section>
 
   <section class="panel">
@@ -289,6 +292,7 @@
     </div>
     <div id="compare-output" class="compare-grid"></div>
   </section>
+  </main>
 
   <footer>loadbench embedded dashboard &middot; zero external dependencies</footer>
 </div>
@@ -417,10 +421,35 @@
       .replace(/'/g, '&#39;');
   }
 
+  async function readErrorMessage(res) {
+    let msg = res.statusText || 'request failed';
+    try {
+      const errData = await res.json();
+      if (errData && (errData.message || errData.error)) {
+        msg = errData.message || errData.error;
+      }
+    } catch (_) {
+      try {
+        const txt = await res.text();
+        if (txt) msg = txt;
+      } catch (_) {}
+    }
+    return msg;
+  }
+
   async function initSession() {
+    const fb = document.getElementById('control-feedback');
     try {
       const res = await fetch('/api/session', { headers: authHeaders() });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msg = await readErrorMessage(res);
+        fb.textContent = res.status === 401
+          ? 'Session error (401): ' + msg + ' \u2014 open the dashboard URL with #token=<bearer_token>.'
+          : 'Session error (' + res.status + '): ' + msg;
+        fb.style.color = 'var(--red)';
+        fb.dataset.sessionError = '1';
+        return false;
+      }
       const data = await res.json();
       session = data;
       csrfToken = data.csrf_token;
@@ -433,8 +462,19 @@
         if (Number(inp.value) > data.policy_max_rps) inp.value = String(data.policy_max_rps);
       }
       if (data.mode) document.getElementById('mode-badge').textContent = 'mode: ' + data.mode;
+      if (fb.dataset.sessionError === '1') {
+        fb.textContent = '';
+        fb.style.color = '';
+        delete fb.dataset.sessionError;
+      }
       applyControls();
-    } catch (_) {}
+      return true;
+    } catch (err) {
+      fb.textContent = 'Session initialization failed: ' + err;
+      fb.style.color = 'var(--red)';
+      fb.dataset.sessionError = '1';
+      return false;
+    }
   }
 
   function renderPolyline(svgId, seriesA, seriesB, width, height) {
@@ -495,29 +535,31 @@
     }), 7, 'No active workers reported.');
   }
 
-  function connectSse() {
+  function setSseBadge(cls, label) {
     const badge = document.getElementById('sse-badge');
+    badge.className = 'badge ' + cls;
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    badge.replaceChildren(dot, document.createTextNode(label));
+  }
+
+  function connectSse() {
     const es = new EventSource('/api/events');
     es.onopen = () => {
-      badge.className = 'badge ok';
-      const dot = document.createElement('span');
-      dot.className = 'dot';
-      badge.replaceChildren(dot, document.createTextNode('SSE Connected'));
+      setSseBadge('ok', 'SSE Connected');
     };
     es.addEventListener('metrics', (ev) => {
       try { updateLiveMetrics(JSON.parse(ev.data)); } catch (_) {}
     });
     es.onerror = () => {
-      badge.className = 'badge err';
-      const dot = document.createElement('span');
-      dot.className = 'dot';
-      badge.replaceChildren(dot, document.createTextNode('SSE Disconnected'));
+      setSseBadge('err', 'SSE Disconnected');
     };
   }
 
   async function postControl(path, body) {
     const fb = document.getElementById('control-feedback');
-    if (!csrfToken) await initSession();
+    if (!csrfToken && !(await initSession())) return;
+    delete fb.dataset.sessionError;
     try {
       const res = await fetch(path, {
         method: 'POST',
@@ -586,27 +628,45 @@
     out.replaceChildren(...cards);
   }
 
+  function setHistoryError(msg) {
+    const fb = document.getElementById('history-feedback');
+    fb.textContent = msg;
+    fb.style.color = 'var(--red)';
+    fb.dataset.error = '1';
+  }
+  function clearHistoryError() {
+    const fb = document.getElementById('history-feedback');
+    if (fb.dataset.error === '1') {
+      fb.textContent = '';
+      fb.style.color = '';
+      delete fb.dataset.error;
+    }
+  }
+
   async function postRunAction(path, body, successMsg) {
     const fb = document.getElementById('history-feedback');
-    if (!csrfToken) await initSession();
+    if (!csrfToken && !(await initSession())) {
+      setHistoryError('Session error: unable to authorize action (see controls feedback).');
+      return false;
+    }
     try {
       const res = await fetch(path, {
         method: 'POST',
         headers: postHeaders(),
         body: body ? JSON.stringify(body) : '{}'
       });
-      const data = await res.json();
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
       if (!res.ok) {
-        fb.textContent = 'Error (' + res.status + '): ' + (data.message || data.error);
-        fb.style.color = 'var(--red)';
+        setHistoryError('Error (' + res.status + '): ' + (data.message || data.error || res.statusText || 'request failed'));
         return false;
       }
+      delete fb.dataset.error;
       fb.textContent = successMsg;
       fb.style.color = 'var(--green)';
       return true;
     } catch (err) {
-      fb.textContent = 'Request failed: ' + err;
-      fb.style.color = 'var(--red)';
+      setHistoryError('Request failed: ' + err);
       return false;
     }
   }
@@ -620,8 +680,13 @@
     const qs = params.toString();
     try {
       const res = await fetch('/api/trends' + (qs ? '?' + qs : ''), { headers: authHeaders() });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msg = await readErrorMessage(res);
+        setHistoryError('Trends error (' + res.status + '): ' + msg);
+        return;
+      }
       const data = await res.json();
+      clearHistoryError();
       const trends = data.trends || [];
       renderPolyline('history-chart', trends.map(r => r.rps), trends.map(r => r.p95_ms), 800, 180);
 
@@ -652,14 +717,22 @@
       });
       selTag.replaceChildren(defaultTagOpt, ...tagOpts);
       selTag.value = curTag;
-    } catch (_) {}
+    } catch (err) {
+      setHistoryError('Failed to load trends: ' + err);
+    }
   }
 
   async function loadHistory() {
     try {
       const res = await fetch('/api/history', { headers: authHeaders() });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msg = await readErrorMessage(res);
+        setHistoryError('History error (' + res.status + '): ' + msg);
+        fillRows('history-body', [], 10, 'Failed to load persisted runs.');
+        return;
+      }
       const data = await res.json();
+      clearHistoryError();
       historyRuns = data.runs || [];
       const pinned = data.pinned_baseline || null;
       const tbody = document.getElementById('history-body');
@@ -781,16 +854,27 @@
       if (historyRuns.length > 1) selB.value = String(historyRuns.length - 1);
       renderComparison();
       await loadTrends();
-    } catch (_) {}
+    } catch (err) {
+      setHistoryError('Failed to load history: ' + err);
+      fillRows('history-body', [], 10, 'Failed to load persisted runs.');
+    }
   }
 
   window.loadbenchEscapeHtml = escapeHtml;
 
   document.getElementById('btn-scale').addEventListener('click', () => {
-    const val = parseInt(document.getElementById('scale-input').value, 10);
-    if (!Number.isFinite(val) || val <= 0) return;
+    const input = document.getElementById('scale-input');
+    const fb = document.getElementById('control-feedback');
+    const raw = input.value.trim();
+    const val = Number(raw);
+    if (!raw || !Number.isFinite(val) || !Number.isInteger(val) || val <= 0) {
+      fb.textContent = 'Invalid target rate: enter a positive integer (RPS >= 1).';
+      fb.style.color = 'var(--red)';
+      delete fb.dataset.sessionError;
+      return;
+    }
     const rate = policyMaxRps != null ? Math.min(val, policyMaxRps) : val;
-    document.getElementById('scale-input').value = String(rate);
+    input.value = String(rate);
     postControl('/api/scale', { rate_per_sec: rate });
   });
   document.getElementById('btn-pause').addEventListener('click', () => postControl('/api/pause', {}));
@@ -803,8 +887,16 @@
   document.getElementById('cmp-b').addEventListener('change', renderComparison);
 
   // Session first: it sets the SSE auth cookie, so the stream must not race it.
-  initSession().then(() => { applyControls(); connectSse(); });
-  loadHistory();
+  initSession().then((ok) => {
+    applyControls();
+    if (ok) {
+      connectSse();
+      loadHistory();
+    } else {
+      setSseBadge('err', 'SSE Disconnected');
+      fillRows('history-body', [], 10, 'Session authentication required to load persisted runs.');
+    }
+  });
 })();
 </script>
 </body>

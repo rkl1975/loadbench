@@ -160,10 +160,13 @@ pub fn require_operator(auth: &PeerAuth) -> Result<(), tonic::Status> {
     }
 }
 
-/// Worker RPC gate: mTLS peers need `OU=loadbench-worker` and `CN == worker_id`
-/// (or the shared pool `CN`). `Insecure` is treated as [`WorkerCredential::PerWorker`].
+/// Pre-frame worker credential gate when `worker_id` is not yet known (e.g. `StreamMetrics`).
+///
+/// Verifies `OU=loadbench-worker` (and rejects mixed `OU_OPERATOR` / `OU_COORDINATOR`),
+/// returning [`WorkerCredential::Pool`] for `CN=loadbench-worker-pool` or
+/// [`WorkerCredential::PerWorker`] otherwise (`PeerAuth::Insecure` returns `PerWorker`).
 #[allow(clippy::result_large_err)]
-pub fn require_worker(auth: &PeerAuth, worker_id: &str) -> Result<WorkerCredential, tonic::Status> {
+pub fn require_worker_cert(auth: &PeerAuth) -> Result<WorkerCredential, tonic::Status> {
     match auth {
         PeerAuth::Insecure => Ok(WorkerCredential::PerWorker),
         PeerAuth::Mtls(id) => {
@@ -179,15 +182,27 @@ pub fn require_worker(auth: &PeerAuth, worker_id: &str) -> Result<WorkerCredenti
             }
             if id.common_name == WORKER_POOL_CN {
                 Ok(WorkerCredential::Pool)
-            } else if id.common_name == worker_id {
-                Ok(WorkerCredential::PerWorker)
             } else {
-                Err(tonic::Status::permission_denied(
-                    "worker certificate CN does not match worker_id",
-                ))
+                Ok(WorkerCredential::PerWorker)
             }
         }
     }
+}
+
+/// Worker RPC gate: mTLS peers need `OU=loadbench-worker` and `CN == worker_id`
+/// (or the shared pool `CN`). `Insecure` is treated as [`WorkerCredential::PerWorker`].
+#[allow(clippy::result_large_err)]
+pub fn require_worker(auth: &PeerAuth, worker_id: &str) -> Result<WorkerCredential, tonic::Status> {
+    let cred = require_worker_cert(auth)?;
+    if cred == WorkerCredential::PerWorker
+        && let PeerAuth::Mtls(id) = auth
+        && id.common_name != worker_id
+    {
+        return Err(tonic::Status::permission_denied(
+            "worker certificate CN does not match worker_id",
+        ));
+    }
+    Ok(cred)
 }
 
 /// Opaque pooled-worker session token (hex of 32 random bytes).
@@ -255,12 +270,27 @@ fn token_hash(token: &str) -> [u8; 32] {
 
 /// Constant-time equality of two fixed-size digests (no early exit; `black_box` keeps the
 /// optimizer from short-circuiting the accumulator).
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut acc = 0u8;
     for i in 0..32 {
         acc |= std::hint::black_box(a[i] ^ b[i]);
     }
     std::hint::black_box(acc) == 0
+}
+
+/// Constant-time verification of a presented session token against a binding's peer cert and
+/// token hash (without checking `worker_id`, for pre-frame stream gates).
+#[must_use]
+pub fn verify_session_token_for_peer(
+    b: &SessionBinding,
+    peer: &PeerIdentity,
+    presented: &str,
+) -> bool {
+    // cert fingerprint is not secret; the token comparison is constant-time on SHA-256 digests
+    // so neither content nor length of the presented token leaks via timing.
+    let token_ok = ct_eq_32(&b.token_hash, &token_hash(presented));
+    let cert_ok = b.peer_cert_sha256 == peer.cert_sha256;
+    token_ok & cert_ok
 }
 
 /// Constant-time verification of a presented session token against its binding.
@@ -271,12 +301,7 @@ pub fn verify_session_token(
     peer: &PeerIdentity,
     presented: &str,
 ) -> bool {
-    // worker_id / cert fingerprint are not secret; the token comparison is constant-time on
-    // SHA-256 digests so neither content nor length of the presented token leaks via timing.
-    let token_ok = ct_eq_32(&b.token_hash, &token_hash(presented));
-    let worker_ok = b.worker_id == worker_id;
-    let cert_ok = b.peer_cert_sha256 == peer.cert_sha256;
-    token_ok & worker_ok & cert_ok
+    verify_session_token_for_peer(b, peer, presented) & (b.worker_id == worker_id)
 }
 
 /// Read the session token from [`SESSION_TOKEN_METADATA`], if present and ASCII.

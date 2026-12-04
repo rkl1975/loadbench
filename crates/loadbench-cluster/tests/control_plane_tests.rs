@@ -891,3 +891,451 @@ async fn mtls_pool_cert_cannot_hijack_live_worker_session() {
         .into_inner();
     assert!(third.accepted);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_scale_rate_shifts_throughput_up_and_down_without_throttling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use loadbench_cluster::data_sync::prepare_worker_spec;
+    use loadbench_core::config::{EnvOptions, validate_str_with_env};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let conn_hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut filled = 0usize;
+                while let Ok(n) = sock.read(&mut buf[filled..]).await {
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    while let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                        conn_hits.fetch_add(1, Ordering::SeqCst);
+                        if sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let rem = filled - (pos + 4);
+                        buf.copy_within(pos + 4..filled, 0);
+                        filled = rem;
+                    }
+                    if filled == buf.len() {
+                        filled = 0;
+                    }
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+timeouts:
+  graceful_stop: "500ms"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "10s"
+    max_in_flight: 16
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "hit"
+        get: "/ok"
+        checks:
+          - status: 200
+"#
+    );
+    let validated = validate_str_with_env(
+        &yaml,
+        &std::collections::BTreeMap::<String, String>::new(),
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap();
+    let worker_spec = prepare_worker_spec(&validated.spec.unwrap()).unwrap();
+
+    let h = start_coordinator(CoordinatorState::new(
+        "run-scale-live",
+        Duration::from_millis(100),
+        None,
+    ))
+    .await;
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w_state = Arc::new(WorkerRuntimeState::new("w-scale"));
+    let (w_tx, w_rx) = watch::channel(false);
+    let sec = plaintext_security(h.addr);
+    let w_handle = tokio::spawn({
+        let w_state = Arc::clone(&w_state);
+        async move { run_worker_session(&sec, "w-scale".to_string(), ceiling, w_state, w_rx).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.state.connected_control_count().await < 1 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut cmd = start_cmd("run-scale-live");
+    cmd.spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+    cmd.target_url = worker_spec.target.clone();
+    cmd.rate_per_sec = 20;
+    cmd.vus = 0;
+    cmd.max_in_flight = 16;
+    cmd.max_rps = 0;
+    cmd.duration_ms = 10_000;
+    h.state.broadcast_start_run(cmd).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let has_runner = w_state.active_runner.lock().unwrap().is_some();
+            if has_runner && hits.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("worker runner warmed up");
+
+    // Baseline window at 20 rps (500ms -> ~10 hits).
+    let h0 = hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let baseline = hits.load(Ordering::SeqCst) - h0;
+    assert!(
+        (5..=16).contains(&baseline),
+        "expected ~10 hits in 500ms at 20 rps, got {baseline}"
+    );
+
+    let mut c = client(&h).await;
+    let current_rate_override = |w: &Arc<WorkerRuntimeState>| {
+        w.active_runner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|r| r.pacer_control().rate_override)
+    };
+
+    // Scale UP to 80 rps (500ms -> ~40 hits).
+    c.scale_rate(ScaleRateRequest {
+        run_id: String::new(),
+        new_rate_per_sec: 80,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while current_rate_override(&w_state) != Some(80.0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scale up applied to pacer");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let u0 = hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let scaled_up = hits.load(Ordering::SeqCst) - u0;
+    assert!(
+        scaled_up >= baseline * 2 && scaled_up >= 24,
+        "expected scale-up >= 2x baseline ({baseline}) and >= 24, got {scaled_up}"
+    );
+
+    // Scale DOWN to 5 rps (600ms -> ~3 hits).
+    c.scale_rate(ScaleRateRequest {
+        run_id: String::new(),
+        new_rate_per_sec: 5,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while current_rate_override(&w_state) != Some(5.0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scale down applied to pacer");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let d0 = hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let scaled_down = hits.load(Ordering::SeqCst) - d0;
+    assert!(
+        scaled_down <= 7 && scaled_down < baseline,
+        "expected scale-down <= 7 and < baseline ({baseline}), got {scaled_down}"
+    );
+
+    c.stop(StopRequest {
+        run_id: String::new(),
+        reason: "done".to_string(),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), w_handle)
+        .await
+        .expect("worker exited cleanly")
+        .unwrap()
+        .unwrap();
+
+    let throttled = h.state.with_merger(|m| m.total_policy_throttled()).await;
+    assert_eq!(
+        throttled, 0,
+        "ScaleRate must not trigger policy_throttled_total"
+    );
+    assert_eq!(h.state.total_http_failed(), 0);
+
+    let _ = w_tx.send(true);
+    server_task.abort();
+    let _ = h.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn mtls_stream_metrics_rejects_non_worker_missing_pool_token_and_empty_streams() {
+    use loadbench_cluster::authz::{SESSION_TOKEN_METADATA, WORKER_POOL_CN};
+    use loadbench_cluster::pb::MetricsDeltaMsg;
+
+    // 1. Operator cert & pool cert (0-frame and 1-frame behavior).
+    let m_pool = mtls_harness(
+        &[WORKER_POOL_CN],
+        CoordinatorState::new("run-sm-pool", Duration::from_millis(100), None),
+    )
+    .await;
+
+    let mut op = m_pool
+        .connect(&m_pool.operator_cert, &m_pool.operator_key)
+        .await;
+    let err = op
+        .stream_metrics(tokio_stream::empty::<MetricsDeltaMsg>())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+
+    let mut pool = m_pool
+        .connect(&m_pool.worker_cert, &m_pool.worker_key)
+        .await;
+    let err = pool
+        .stream_metrics(tokio_stream::empty::<MetricsDeltaMsg>())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated, "{err:?}");
+
+    let mut bad_tok = tonic::Request::new(tokio_stream::empty::<MetricsDeltaMsg>());
+    bad_tok
+        .metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, "00".repeat(32).parse().unwrap());
+    assert_eq!(
+        pool.stream_metrics(bad_tok).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+
+    let reg = pool
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "pool-1".to_string(),
+            join_token: String::new(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+
+    let mut empty_valid = tonic::Request::new(tokio_stream::empty::<MetricsDeltaMsg>());
+    empty_valid.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        reg.worker_session_token.parse().unwrap(),
+    );
+    assert_eq!(
+        pool.stream_metrics(empty_valid).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+
+    let one_msg = MetricsDeltaMsg {
+        worker_id: "pool-1".to_string(),
+        run_id: "run-sm-pool".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 100,
+        is_final: true,
+        ..Default::default()
+    };
+    let mut one_valid = tonic::Request::new(tokio_stream::iter(vec![one_msg]));
+    one_valid.metadata_mut().insert(
+        SESSION_TOKEN_METADATA,
+        reg.worker_session_token.parse().unwrap(),
+    );
+    let ack = pool.stream_metrics(one_valid).await.unwrap().into_inner();
+    assert!(ack.accepted);
+    assert_eq!(ack.last_bucket_seq, 1);
+
+    // 2. Per-worker cert rejects 0-frame streams with InvalidArgument.
+    let m_worker = mtls_harness(
+        &["w-sm"],
+        CoordinatorState::new("run-sm-pw", Duration::from_millis(100), None),
+    )
+    .await;
+    let mut w = m_worker
+        .connect(&m_worker.worker_cert, &m_worker.worker_key)
+        .await;
+    let err = w
+        .stream_metrics(tokio_stream::empty::<MetricsDeltaMsg>())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+}
+
+#[tokio::test]
+async fn mtls_pool_session_binding_is_pruned_on_worker_drop_and_prerun_prune() {
+    use loadbench_cluster::authz::{SESSION_TOKEN_METADATA, WORKER_POOL_CN};
+    use loadbench_cluster::pb::{HeartbeatRequest, LeaseUniqueBatchRequest, MetricsDeltaMsg};
+
+    let m = mtls_harness(
+        &[WORKER_POOL_CN],
+        CoordinatorState::new("run-prune", Duration::from_millis(50), None),
+    )
+    .await;
+    let mut pool = m.connect(&m.worker_cert, &m.worker_key).await;
+
+    async fn register_pool_worker(c: &mut ClusterServiceClient<Channel>, id: &str) -> String {
+        let reg = c
+            .register_worker(RegisterWorkerRequest {
+                worker_id: id.to_string(),
+                join_token: String::new(),
+                max_rps_cap: 0,
+                max_in_flight_cap: 0,
+                client_time_unix_ms: 1,
+                features: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reg.accepted);
+        reg.worker_session_token
+    }
+
+    async fn assert_rejected_unauth(c: &mut ClusterServiceClient<Channel>, id: &str, tok: &str) {
+        let mut hb = tonic::Request::new(HeartbeatRequest {
+            worker_id: id.to_string(),
+            run_id: String::new(),
+            seq: 99,
+            active_vus: 0,
+            sent_requests: 0,
+        });
+        hb.metadata_mut()
+            .insert(SESSION_TOKEN_METADATA, tok.parse().unwrap());
+        assert_eq!(
+            c.heartbeat(hb).await.unwrap_err().code(),
+            Code::Unauthenticated,
+            "heartbeat must fail with Unauthenticated after session_bindings prune"
+        );
+
+        let mut sm0 = tonic::Request::new(tokio_stream::empty::<MetricsDeltaMsg>());
+        sm0.metadata_mut()
+            .insert(SESSION_TOKEN_METADATA, tok.parse().unwrap());
+        assert_eq!(
+            c.stream_metrics(sm0).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        let mut sm1 = tonic::Request::new(tokio_stream::iter(vec![MetricsDeltaMsg {
+            worker_id: id.to_string(),
+            run_id: "run-prune".to_string(),
+            bucket_seq: 1,
+            elapsed_ms: 50,
+            is_final: true,
+            ..Default::default()
+        }]));
+        sm1.metadata_mut()
+            .insert(SESSION_TOKEN_METADATA, tok.parse().unwrap());
+        assert_eq!(
+            c.stream_metrics(sm1).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        let mut lease = tonic::Request::new(LeaseUniqueBatchRequest {
+            worker_id: id.to_string(),
+            run_id: "run-prune".to_string(),
+            feeder_name: "src".to_string(),
+            requested_rows: 1,
+        });
+        lease
+            .metadata_mut()
+            .insert(SESSION_TOKEN_METADATA, tok.parse().unwrap());
+        assert_eq!(
+            c.lease_unique_batch(lease).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+    }
+
+    // 1. handle_worker_drop prunes session_bindings.
+    let tok_drop = register_pool_worker(&mut pool, "pool-drop").await;
+    let mut hb_ok = tonic::Request::new(HeartbeatRequest {
+        worker_id: "pool-drop".to_string(),
+        run_id: String::new(),
+        seq: 1,
+        active_vus: 0,
+        sent_requests: 0,
+    });
+    hb_ok
+        .metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, tok_drop.parse().unwrap());
+    assert!(pool.heartbeat(hb_ok).await.is_ok());
+
+    m.harness.state.handle_worker_drop("pool-drop").await;
+    assert_rejected_unauth(&mut pool, "pool-drop", &tok_drop).await;
+
+    // 2. prune_prerun_dropped_workers prunes session_bindings (lease = 3 * 50ms = 150ms).
+    let tok_prerun = register_pool_worker(&mut pool, "pool-prerun").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pruned = m.harness.state.prune_prerun_dropped_workers().await;
+    assert_eq!(pruned, vec!["pool-prerun"]);
+    assert_rejected_unauth(&mut pool, "pool-prerun", &tok_prerun).await;
+
+    // 3. prepare_start_run_slices_checked (stale_ids) prunes session_bindings.
+    let tok_stale = register_pool_worker(&mut pool, "pool-stale").await;
+    let mut sub_req = tonic::Request::new(ControlSubscribeRequest {
+        worker_id: "pool-stale".to_string(),
+        join_token: String::new(),
+    });
+    sub_req
+        .metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, tok_stale.parse().unwrap());
+    let stream = pool.control_stream(sub_req).await.unwrap().into_inner();
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while m.harness.state.connected_control_count().await > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("control stream closed");
+
+    m.harness
+        .state
+        .try_broadcast_start_run(start_cmd("run-prune"))
+        .await
+        .unwrap();
+    assert_rejected_unauth(&mut pool, "pool-stale", &tok_stale).await;
+}

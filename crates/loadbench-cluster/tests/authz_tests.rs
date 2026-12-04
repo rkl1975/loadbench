@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use loadbench_cluster::authz::{
     OU_COORDINATOR, OU_OPERATOR, OU_WORKER, PeerAuth, PeerIdentity, SESSION_TOKEN_METADATA,
     WORKER_POOL_CN, WorkerCredential, mint_session_token, parse_peer_identity,
-    peer_auth_from_request, require_operator, require_worker, session_token_from_metadata,
-    verify_session_token,
+    peer_auth_from_request, require_operator, require_worker, require_worker_cert,
+    session_token_from_metadata, verify_session_token, verify_session_token_for_peer,
 };
 use loadbench_cluster::certs::{
     generate_ca, generate_cluster_pki_in_memory, generate_leaf_cert, generate_leaf_cert_with_ou,
@@ -277,6 +277,33 @@ fn require_worker_matrix() {
 }
 
 #[test]
+fn require_worker_cert_matrix() {
+    assert_eq!(
+        require_worker_cert(&PeerAuth::Insecure).unwrap(),
+        WorkerCredential::PerWorker
+    );
+    assert_eq!(
+        require_worker_cert(&PeerAuth::Mtls(ident("w1", &[OU_WORKER]))).unwrap(),
+        WorkerCredential::PerWorker
+    );
+    assert_eq!(
+        require_worker_cert(&PeerAuth::Mtls(ident(WORKER_POOL_CN, &[OU_WORKER]))).unwrap(),
+        WorkerCredential::Pool
+    );
+
+    for id in [
+        ident("op", &[OU_OPERATOR]),
+        ident("coord", &[OU_COORDINATOR]),
+        ident("legacy", &[]),
+        ident("mix", &[OU_WORKER, OU_OPERATOR]),
+        ident("mix2", &[OU_WORKER, OU_COORDINATOR]),
+    ] {
+        let err = require_worker_cert(&PeerAuth::Mtls(id.clone())).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{id:?}");
+    }
+}
+
+#[test]
 fn peer_auth_insecure_and_missing_client_cert() {
     let req = tonic::Request::new(());
     assert_eq!(
@@ -344,6 +371,23 @@ fn session_token_mint_and_verify() {
     assert!(!verify_session_token(
         &binding,
         "pool-worker-1",
+        &other_peer,
+        token.as_str()
+    ));
+
+    // Pre-frame peer+token verification checks token and peer cert without worker_id.
+    assert!(verify_session_token_for_peer(
+        &binding,
+        &peer,
+        token.as_str()
+    ));
+    assert!(!verify_session_token_for_peer(
+        &binding,
+        &peer,
+        other.as_str()
+    ));
+    assert!(!verify_session_token_for_peer(
+        &binding,
         &other_peer,
         token.as_str()
     ));

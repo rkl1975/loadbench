@@ -9,7 +9,7 @@ use clap::Parser;
 use loadbench_core::transport::install_rustls_ring_provider;
 use loadbench_operator::leader::{LeaderConfig, spawn_leader_election};
 use loadbench_operator::{
-    Context, OperatorConfig, crd_manifest_json, policy, reconcile_loadtest, warm_pool,
+    Context, OperatorConfig, crd_manifest_json, policy, reconcile_loadtest, status, warm_pool,
 };
 
 /// Kubernetes operator for distributed loadbench runs (`LoadTest`, `LoadTestCluster`).
@@ -88,6 +88,7 @@ async fn run(args: Args) -> loadbench_operator::Result<()> {
         is_leader,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),
     });
+    let _demotion_task = status::spawn_leader_demotion_cleanup(Arc::clone(&ctx));
     tokio::join!(
         reconcile_loadtest::run_controller(Arc::clone(&ctx)),
         warm_pool::run_controller(Arc::clone(&ctx)),

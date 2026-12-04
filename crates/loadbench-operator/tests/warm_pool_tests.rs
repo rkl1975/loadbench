@@ -323,3 +323,62 @@ async fn pool_pods_mount_only_worker_tls_material() {
             .all(|k| !k.starts_with("operator.") && !k.starts_with("coordinator."))
     );
 }
+
+#[tokio::test]
+async fn deployment_builder_sets_ca_pin_and_policy_parity() {
+    let (ctx, _h, _tx) = ctx();
+    let ltc: LoadTestCluster = serde_json::from_value(ltc_json(None, "1")).unwrap();
+    let dep = build_worker_deployment(&ltc, &ctx).unwrap();
+    let pod = dep.spec.unwrap().template.spec.unwrap();
+    let c = &pod.containers[0];
+
+    let ca_pin = c
+        .env
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.name == "CA_PIN_SHA256")
+        .expect("CA_PIN_SHA256 env");
+    let sel = ca_pin
+        .value_from
+        .as_ref()
+        .unwrap()
+        .secret_key_ref
+        .as_ref()
+        .unwrap();
+    assert_eq!(sel.name, "c1-mtls");
+    assert_eq!(sel.key, "ca.pin");
+    assert_eq!(sel.optional, Some(false));
+
+    let args = c.args.as_ref().unwrap();
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--ca-pin", "$(CA_PIN_SHA256)"]),
+        "missing --ca-pin $(CA_PIN_SHA256): {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--policy", "/etc/loadbench/policy/policy.yaml"]),
+        "missing --policy /etc/loadbench/policy/policy.yaml: {args:?}"
+    );
+
+    let policy_mount = c
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|m| m.name == "policy")
+        .expect("policy volumeMount");
+    assert_eq!(policy_mount.mount_path, "/etc/loadbench/policy");
+    assert_eq!(policy_mount.read_only, Some(true));
+
+    let vols = pod.volumes.unwrap();
+    assert_eq!(vols[0].name, "mtls");
+    let policy_vol = vols
+        .iter()
+        .find(|v| v.name == "policy")
+        .expect("policy volume");
+    let cm = policy_vol.config_map.as_ref().expect("configMap volume");
+    assert_eq!(cm.name, "pol");
+    assert_eq!(cm.optional, Some(false));
+}

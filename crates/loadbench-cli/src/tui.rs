@@ -62,6 +62,8 @@ pub struct TuiState {
     pub workers: Vec<TuiWorkerRow>,
     /// Last status/feedback line (control outcome, clamp notice, error).
     pub message: String,
+    /// Upstream stream staleness/disconnect warning (cleared when fresh metrics arrive).
+    pub connection_warning: Option<String>,
     /// Set once the user asked to leave the TUI.
     pub quit: bool,
     stop_requested: bool,
@@ -92,6 +94,7 @@ impl TuiState {
             view: View::Overview,
             workers: Vec::new(),
             message: String::new(),
+            connection_warning: None,
             quit: false,
             stop_requested: false,
             last_stop_at: None,
@@ -382,6 +385,14 @@ pub trait TuiController: Send + Sync {
     }
     /// Synchronous; the cluster implementation queues to an mpsc task.
     fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String>;
+    /// Drain asynchronous control outcomes (e.g., coordinator/RPC errors) since the last poll.
+    fn drain_outcomes(&self) -> Vec<(ControlAction, Result<ControlOutcome, String>)> {
+        Vec::new()
+    }
+    /// Upstream connection warning (`Some(...)` when the live stream is disconnected/stale).
+    fn connection_status(&self) -> Option<String> {
+        None
+    }
 }
 
 /// [`TuiController`] backed by an in-process [`ScenarioRunner`].
@@ -480,6 +491,10 @@ mod cluster_controller {
         label: String,
         latest: watch::Receiver<pb::ClusterLiveEvent>,
         actions: mpsc::UnboundedSender<ControlAction>,
+        outcomes: std::sync::Mutex<
+            mpsc::UnboundedReceiver<(ControlAction, Result<ControlOutcome, String>)>,
+        >,
+        observe_error: Option<watch::Receiver<Option<String>>>,
     }
 
     impl ClusterTuiController {
@@ -488,11 +503,15 @@ mod cluster_controller {
             label: impl Into<String>,
             latest: watch::Receiver<pb::ClusterLiveEvent>,
             actions: mpsc::UnboundedSender<ControlAction>,
+            outcomes: mpsc::UnboundedReceiver<(ControlAction, Result<ControlOutcome, String>)>,
+            observe_error: Option<watch::Receiver<Option<String>>>,
         ) -> Self {
             Self {
                 label: label.into(),
                 latest,
                 actions,
+                outcomes: std::sync::Mutex::new(outcomes),
+                observe_error,
             }
         }
     }
@@ -547,6 +566,21 @@ mod cluster_controller {
                 .map_err(|_| "cluster control channel closed".to_string())?;
             Ok(outcome)
         }
+
+        fn drain_outcomes(&self) -> Vec<(ControlAction, Result<ControlOutcome, String>)> {
+            let mut guard = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            while let Ok(item) = guard.try_recv() {
+                out.push(item);
+            }
+            out
+        }
+
+        fn connection_status(&self) -> Option<String> {
+            self.observe_error
+                .as_ref()
+                .and_then(|rx| rx.borrow().clone())
+        }
     }
 
     /// Apply a TUI action to an in-process coordinator. Returns the delivered-worker count.
@@ -597,6 +631,7 @@ mod cluster_controller {
     ) -> (Arc<ClusterTuiController>, tokio::task::JoinHandle<()>) {
         let (latest_tx, latest_rx) = watch::channel(pb::ClusterLiveEvent::default());
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let (outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(COORDINATOR_TUI_POLL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -609,7 +644,9 @@ mod cluster_controller {
                     }
                     action = rx.recv() => match action {
                         Some(action) => {
-                            let _ = apply_coordinator_action(&state, action).await;
+                            if let Err(err) = apply_coordinator_action(&state, action).await {
+                                let _ = outcomes_tx.send((action, Err(err)));
+                            }
                         }
                         None => break,
                     }
@@ -617,7 +654,13 @@ mod cluster_controller {
             }
         });
         (
-            Arc::new(ClusterTuiController::new(label, latest_rx, tx)),
+            Arc::new(ClusterTuiController::new(
+                label,
+                latest_rx,
+                tx,
+                outcomes_rx,
+                None,
+            )),
             handle,
         )
     }
@@ -651,7 +694,8 @@ mod cluster_controller {
         fn cluster_controller_snapshot_workers_and_clamped_apply() {
             let (_latest_tx, latest_rx) = watch::channel(event(Some(50)));
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let ctl = ClusterTuiController::new("cluster test", latest_rx, tx);
+            let (_outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
+            let ctl = ClusterTuiController::new("cluster test", latest_rx, tx, outcomes_rx, None);
 
             let snap = ctl.snapshot();
             assert_eq!(snap.http_reqs_total, 77);
@@ -748,7 +792,125 @@ mod cluster_controller {
                 .expect("controller task ends when the controller is dropped")
                 .unwrap();
         }
+
+        #[tokio::test]
+        async fn coordinator_controller_pushes_err_outcome_on_failed_action() {
+            let state = Arc::new(CoordinatorState::new(
+                "tui-err",
+                Duration::from_secs(5),
+                None,
+            ));
+            let (ctl, handle) = spawn_coordinator_tui_controller(Arc::clone(&state), "coord");
+            ctl.apply(ControlAction::Pause).unwrap();
+            let mut drained = Vec::new();
+            for _ in 0..40 {
+                drained = ctl.drain_outcomes();
+                if !drained.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].0, ControlAction::Pause);
+            let err = drained[0]
+                .1
+                .as_ref()
+                .expect_err("pause without active run must surface error");
+            assert!(err.contains("no active run"), "unexpected error: {err}");
+            drop(ctl);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[test]
+        fn cluster_controller_drains_async_error_and_clears_pending_pause_and_rate() {
+            let (_latest_tx, latest_rx) = watch::channel(event(Some(100)));
+            let (actions_tx, mut actions_rx) = mpsc::unbounded_channel();
+            let (outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
+            let (err_tx, err_rx) = watch::channel(None::<String>);
+            let ctl = ClusterTuiController::new(
+                "cluster",
+                latest_rx,
+                actions_tx,
+                outcomes_rx,
+                Some(err_rx),
+            );
+
+            let mut state = crate::tui::TuiState::new("cluster");
+            state.snapshot = ctl.snapshot();
+            assert!(state.is_paused());
+
+            // Simulate 'p' (Resume) and '+' (SetRate) optimistic state changes.
+            let p_action = state
+                .handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('p'),
+                    crossterm::event::KeyModifiers::NONE,
+                ))
+                .unwrap();
+            assert_eq!(p_action, ControlAction::Resume);
+            let p_res = ctl.apply(p_action);
+            state.record_outcome(p_action, p_res);
+            assert!(!state.is_paused());
+
+            let r_action = state
+                .handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('+'),
+                    crossterm::event::KeyModifiers::NONE,
+                ))
+                .unwrap();
+            let r_res = ctl.apply(r_action);
+            state.record_outcome(r_action, r_res);
+            assert!(state.requested_rps.is_some());
+
+            assert_eq!(actions_rx.try_recv().unwrap(), ControlAction::Resume);
+            assert_eq!(actions_rx.try_recv().unwrap(), r_action);
+
+            // Async worker reports RPC failures back through outcomes_tx.
+            outcomes_tx
+                .send((p_action, Err("no active run".to_string())))
+                .unwrap();
+            outcomes_tx
+                .send((r_action, Err("rpc failed".to_string())))
+                .unwrap();
+            err_tx
+                .send(Some("ObserveCluster disconnected".to_string()))
+                .unwrap();
+
+            crate::tui::sync_controller_feedback(&mut state, &ctl);
+            assert!(
+                state.is_paused(),
+                "failed Resume should clear pending_paused back to snapshot.paused=true"
+            );
+            assert!(
+                state.requested_rps.is_none(),
+                "failed SetRate should clear optimistic requested_rps"
+            );
+            assert!(
+                state.message.contains("control failed: rpc failed"),
+                "unexpected message: {}",
+                state.message
+            );
+            assert_eq!(
+                state.connection_warning.as_deref(),
+                Some("ObserveCluster disconnected")
+            );
+            assert!(ctl.drain_outcomes().is_empty());
+
+            // Clearing the observe error clears connection_warning on next sync.
+            err_tx.send(None).unwrap();
+            crate::tui::sync_controller_feedback(&mut state, &ctl);
+            assert_eq!(state.connection_warning, None);
+        }
     }
+}
+
+fn sync_controller_feedback(state: &mut TuiState, controller: &dyn TuiController) {
+    for (action, result) in controller.drain_outcomes() {
+        state.record_outcome(action, result);
+    }
+    state.connection_warning = controller.connection_status();
 }
 
 /// Interactive controlled TUI loop until `finished` flips to `true` or the user quits.
@@ -768,6 +930,7 @@ pub async fn run_controlled_tui(
     loop {
         if *finished.borrow() {
             state.finished = true;
+            sync_controller_feedback(&mut state, controller.as_ref());
             state.update(controller.snapshot(), start.elapsed(), 0.0);
             state.workers = controller.workers();
             terminal.draw(|f| render_frame(f, &state))?;
@@ -783,6 +946,8 @@ pub async fn run_controlled_tui(
                     .as_secs_f64()
                     * 1000.0;
                 last_tick = now;
+
+                sync_controller_feedback(&mut state, controller.as_ref());
 
                 while event::poll(Duration::ZERO).unwrap_or(false) {
                     if let Ok(Event::Key(key)) = event::read()
@@ -841,10 +1006,12 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TuiState) {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let help = "+/- rate  p pause  1-4/Tab view  x stop (xx force)  q quit";
-    let text = if state.message.is_empty() {
-        help.to_string()
-    } else {
+    let text = if !state.message.is_empty() {
         format!("{}  |  {help}", state.message)
+    } else if let Some(warn) = &state.connection_warning {
+        format!("STALE: {warn}  |  {help}")
+    } else {
+        help.to_string()
     };
     frame.render_widget(Paragraph::new(text), area);
 }
@@ -1011,6 +1178,8 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ("STOPPING (SIGINT)", Color::Yellow)
     } else if state.finished {
         ("COMPLETED", Color::Green)
+    } else if state.connection_warning.is_some() {
+        ("STALE (DISCONNECTED)", Color::Red)
     } else if state.is_paused() {
         ("PAUSED", Color::Yellow)
     } else {
@@ -1603,5 +1772,35 @@ mod tests {
         s.snapshot.paused = true;
         s.view = View::Overview;
         assert!(draw(&s).contains("PAUSED"));
+    }
+
+    #[test]
+    fn stale_connection_warning_renders_in_header_and_footer_and_clears() {
+        let mut s = TuiState::new("https://api.example.com");
+        s.connection_warning = Some("ObserveCluster disconnected".to_string());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal.draw(|f| render_frame(f, &s)).unwrap();
+        let screen = buffer_to_string(terminal.backend());
+        assert!(
+            screen.contains("STALE (DISCONNECTED)"),
+            "missing stale header badge:\n{screen}"
+        );
+        assert!(
+            screen.contains("STALE: ObserveCluster disconnected"),
+            "missing stale footer warning:\n{screen}"
+        );
+
+        s.connection_warning = None;
+        terminal.draw(|f| render_frame(f, &s)).unwrap();
+        let recovered = buffer_to_string(terminal.backend());
+        assert!(
+            !recovered.contains("STALE (DISCONNECTED)"),
+            "stale header badge should clear on recovery:\n{recovered}"
+        );
+        assert!(
+            recovered.contains("RUNNING"),
+            "expected RUNNING after recovery:\n{recovered}"
+        );
     }
 }

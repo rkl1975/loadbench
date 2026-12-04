@@ -36,10 +36,8 @@ spec:
             - /etc/loadbench/tls/coordinator.crt
             - --key
             - /etc/loadbench/tls/coordinator.key
-            - --token
-            - $(JOIN_TOKEN)
           env:
-            - name: JOIN_TOKEN
+            - name: LOADBENCH_JOIN_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: loadbench-join-token

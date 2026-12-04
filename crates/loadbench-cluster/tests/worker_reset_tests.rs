@@ -227,6 +227,44 @@ async fn pending_pause_and_resume_are_serialized_with_runner_install() {
     }
 }
 
+#[tokio::test]
+async fn pending_scale_rate_is_applied_on_install_and_cleared_on_reset() {
+    let state = Arc::new(WorkerRuntimeState::new("w-scale-reset"));
+    runner_with_ledger(&state, Arc::new(CostLedger::new(None))).await;
+    let runner = state.active_runner.lock().unwrap().take().unwrap();
+
+    // Pre-install ScaleRate is recorded and applied when the runner is installed.
+    let g1 = state.begin_run_generation();
+    state.set_rate_override(42);
+    assert!(state.rate_override_requested.load(Ordering::SeqCst));
+    assert_eq!(state.effective_rate_per_sec.load(Ordering::SeqCst), 42);
+    assert!(state.install_runner(g1, Some(Arc::clone(&runner))));
+    assert_eq!(runner.pacer_control().rate_override, Some(42.0));
+
+    // Live 0 -> > 0 transition sets zero max_rps ceiling then restores baseline_max_rps.
+    state.set_rate_override(0);
+    assert_eq!(
+        runner.pacer_control().rate_override,
+        Some(loadbench_core::engine::pacer::MIN_RATE_OVERRIDE_RPS)
+    );
+    assert_eq!(runner.live_metrics().max_rps, Some(0));
+
+    state.set_rate_override(15);
+    assert_eq!(runner.pacer_control().rate_override, Some(15.0));
+    assert_eq!(runner.live_metrics().max_rps, None);
+
+    // Reset clears rate_override_requested and baseline_max_rps so the next run starts clean.
+    state.reset().await;
+    assert!(!state.rate_override_requested.load(Ordering::SeqCst));
+    assert_eq!(state.effective_rate_per_sec.load(Ordering::SeqCst), 0);
+
+    runner_with_ledger(&state, Arc::new(CostLedger::new(None))).await;
+    let runner2 = state.active_runner.lock().unwrap().take().unwrap();
+    let g2 = state.begin_run_generation();
+    assert!(state.install_runner(g2, Some(Arc::clone(&runner2))));
+    assert_eq!(runner2.pacer_control().rate_override, None);
+}
+
 #[test]
 fn warm_loop_error_classification() {
     use loadbench_cluster::ClusterError;

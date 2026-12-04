@@ -1,6 +1,7 @@
 //! `LoadTest` and `LoadTestCluster` custom resource definitions (`loadbench.dev/v1alpha1`).
 
 use k8s_openapi::api::core::v1::ResourceRequirements;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::{CustomResource, CustomResourceExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,14 @@ pub enum LoadTestPhase {
     Stopped,
 }
 
+impl LoadTestPhase {
+    /// Whether the run has reached a terminal lifecycle state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Stopped)
+    }
+}
+
 /// Observed state of a `LoadTest`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +106,8 @@ pub struct LoadTestStatus {
     pub completion_time: Option<String>,
     #[serde(default)]
     pub last_observed_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
 }
 
 /// Desired state of a warm worker pool reused across `LoadTest` runs.

@@ -653,7 +653,11 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
 #[derive(Default)]
 struct CoordinatorConsole {
     #[cfg(feature = "tui")]
-    tui: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    tui: Option<(
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
 }
 
 impl CoordinatorConsole {
@@ -689,13 +693,13 @@ impl CoordinatorConsole {
         #[cfg(feature = "tui")]
         if ui.tui {
             if crate::tui::is_interactive_tty() {
-                let (controller, _feeder) =
+                let (controller, feeder) =
                     crate::tui::spawn_coordinator_tui_controller(Arc::clone(state), label);
                 let (finished_tx, finished_rx) = watch::channel(false);
                 let handle = tokio::spawn(async move {
                     let _ = crate::tui::run_controlled_tui(controller, finished_rx).await;
                 });
-                console.tui = Some((finished_tx, handle));
+                console.tui = Some((finished_tx, handle, feeder));
             } else {
                 eprintln!("warning: --tui ignored: stdout/stderr is not an interactive terminal");
             }
@@ -708,9 +712,11 @@ impl CoordinatorConsole {
     /// Resolves when the user leaves the TUI; never resolves without a TUI.
     async fn tui_exited(&mut self) {
         #[cfg(feature = "tui")]
-        if let Some((_, handle)) = self.tui.as_mut() {
+        if let Some((_, handle, _)) = self.tui.as_mut() {
             let _ = handle.await;
-            self.tui = None;
+            if let Some((_, _, feeder)) = self.tui.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), feeder).await;
+            }
             return;
         }
         std::future::pending::<()>().await;
@@ -719,9 +725,10 @@ impl CoordinatorConsole {
     /// Tell the TUI the run finished and wait for it to restore the terminal.
     async fn finish(self) {
         #[cfg(feature = "tui")]
-        if let Some((finished_tx, handle)) = self.tui {
+        if let Some((finished_tx, handle, feeder)) = self.tui {
             let _ = finished_tx.send(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), feeder).await;
         }
     }
 }

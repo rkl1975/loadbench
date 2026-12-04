@@ -12,7 +12,7 @@ use loadbench_operator::crd::LoadTest;
 use loadbench_operator::reconcile_loadtest::{
     FINALIZER, build_coordinator_job, build_coordinator_service, build_worker_job, reconcile,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 type Handle = tower_test::mock::Handle<Request<Body>, Response<Body>>;
 type Recorded = Arc<Mutex<Vec<(String, String, String)>>>;
@@ -270,6 +270,7 @@ fn service_selects_coordinator_pods() {
         "uid-1"
     );
     let spec = svc.spec.unwrap();
+    assert_eq!(spec.cluster_ip.as_deref(), Some("None"));
     let sel = spec.selector.unwrap();
     assert_eq!(sel["loadbench.dev/loadtest"], "lt1");
     assert_eq!(sel["loadbench.dev/role"], "coordinator");
@@ -325,11 +326,26 @@ async fn reconcile_creates_children_and_finalizer() {
         .unwrap();
     assert!(secret.2.contains("uid-1"), "secret carries owner ref");
     assert!(!secret.2.contains("loadbench-cluster-ca-key"));
-    assert!(has(
-        &rec,
-        "PATCH",
-        "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1/status"
-    ));
+    let st_patch = reqs
+        .iter()
+        .find(|(m, p, _)| {
+            m == "PATCH" && p == "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1/status"
+        })
+        .expect("status patch");
+    let st_json: serde_json::Value = serde_json::from_str(&st_patch.2).unwrap();
+    let status = &st_json["status"];
+    assert_eq!(status["phase"], "Provisioning");
+    assert!(status["startTime"].is_string());
+    assert!(status.get("completionTime").is_none());
+    let ready = status["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "Ready")
+        .expect("Ready condition");
+    assert_eq!(ready["status"], "False");
+    assert_eq!(ready["reason"], "Provisioning");
+    assert_eq!(ready["observedGeneration"], 2);
 }
 
 #[tokio::test]
@@ -387,6 +403,7 @@ async fn reconcile_with_cluster_ref_uses_pool_secret_and_service() {
     let svc: serde_json::Value = serde_json::from_str(&svc.2).unwrap();
     assert_eq!(svc["metadata"]["name"], "pool1-coordinator");
     assert_eq!(svc["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+    assert_eq!(svc["spec"]["clusterIP"], "None");
 }
 
 #[tokio::test]
@@ -553,7 +570,17 @@ async fn missing_policy_config_map_ref_fails_the_load_test() {
         .iter()
         .find(|(m, p, _)| m == "PATCH" && p.ends_with("/loadtests/lt1/status"))
         .expect("status patch");
-    assert!(st.2.contains("Failed"), "{}", st.2);
+    let st_json: serde_json::Value = serde_json::from_str(&st.2).unwrap();
+    let status = &st_json["status"];
+    assert_eq!(status["phase"], "Failed");
+    assert!(status.get("startTime").is_none());
+    assert!(status["completionTime"].is_string());
+    let conds = status["conditions"].as_array().unwrap();
+    let ready = conds.iter().find(|c| c["type"] == "Ready").unwrap();
+    assert_eq!(ready["status"], "False");
+    let failed = conds.iter().find(|c| c["type"] == "Failed").unwrap();
+    assert_eq!(failed["status"], "True");
+    assert_eq!(failed["reason"], "PolicyConfigMapError");
 }
 
 #[test]
@@ -571,4 +598,452 @@ fn pooled_coordinator_pods_match_network_policy_coordinator_selector() {
     assert!(text.contains("app.kubernetes.io/component: coordinator"));
     assert_eq!(labels["app.kubernetes.io/name"], "loadbench");
     assert_eq!(labels["app.kubernetes.io/component"], "coordinator");
+}
+
+#[tokio::test]
+async fn reconcile_clears_status_tasks_when_not_leader() {
+    struct DropNotify(Arc<Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let (ctx, handle) = make_ctx(false);
+    let lt = make_lt(serde_json::json!({}));
+    let rec = spawn_fake_api(handle, &lt);
+
+    let dropped = Arc::new(Notify::new());
+    let guard = DropNotify(Arc::clone(&dropped));
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    ctx.status_tasks
+        .lock()
+        .await
+        .insert("ns/lt1".to_string(), task);
+
+    reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+        .await
+        .expect("standby reconcile must abort status sync tasks");
+    assert!(ctx.status_tasks.lock().await.is_empty());
+    assert!(rec.lock().unwrap().is_empty());
+}
+
+struct StatefulPoolServer {
+    cluster: serde_json::Value,
+    rv: u64,
+    jobs: HashMap<String, serde_json::Value>,
+    services: HashMap<String, serde_json::Value>,
+    loadtests: HashMap<String, serde_json::Value>,
+    log: Vec<(String, String)>,
+}
+
+fn json_resp(code: u16, body: &serde_json::Value) -> Response<Body> {
+    Response::builder()
+        .status(code)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
+fn status_err(code: u16, reason: &str) -> Response<Body> {
+    json_resp(
+        code,
+        &serde_json::json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "reason": reason,
+            "code": code,
+            "message": reason,
+        }),
+    )
+}
+
+fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>> {
+    let state = Arc::new(Mutex::new(StatefulPoolServer {
+        cluster: serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTestCluster",
+            "metadata": {
+                "name": "pool1",
+                "namespace": "ns",
+                "uid": "uid-pool",
+                "resourceVersion": "1"
+            },
+            "spec": { "poolSize": 3 },
+            "status": { "phase": "Ready", "runsCompleted": 0 }
+        }),
+        rv: 1,
+        jobs: HashMap::new(),
+        services: HashMap::new(),
+        loadtests: HashMap::new(),
+        log: Vec::new(),
+    }));
+    let st = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Some((req, send)) = handle.next_request().await {
+            let method = req.method().to_string();
+            let path = req.uri().path().to_string();
+            let body = req.into_body().collect_bytes().await.unwrap().to_vec();
+            let mut s = st.lock().unwrap();
+            s.log.push((method.clone(), path.clone()));
+
+            let resp = match (method.as_str(), path.as_str()) {
+                ("GET", "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtestclusters/pool1") => {
+                    json_resp(200, &s.cluster)
+                }
+                (
+                    "PATCH",
+                    "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtestclusters/pool1/status",
+                ) => {
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let cur_rv = s.cluster["metadata"]["resourceVersion"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    if let Some(req_rv) = patch["metadata"]["resourceVersion"].as_str()
+                        && req_rv != cur_rv
+                    {
+                        send.send_response(status_err(409, "Conflict"));
+                        continue;
+                    }
+                    s.rv += 1;
+                    s.cluster["metadata"]["resourceVersion"] = serde_json::json!(s.rv.to_string());
+                    if let Some(patch_st) = patch["status"].as_object() {
+                        let dst = s.cluster["status"].as_object_mut().unwrap();
+                        for (k, v) in patch_st {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                    json_resp(200, &s.cluster)
+                }
+                ("POST", "/apis/batch/v1/namespaces/ns/jobs") => {
+                    let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let name = obj["metadata"]["name"].as_str().unwrap().to_string();
+                    if let std::collections::hash_map::Entry::Vacant(e) = s.jobs.entry(name) {
+                        e.insert(obj.clone());
+                        json_resp(201, &obj)
+                    } else {
+                        status_err(409, "AlreadyExists")
+                    }
+                }
+                ("DELETE", p) if p.starts_with("/apis/batch/v1/namespaces/ns/jobs/") => {
+                    let name = p.rsplit('/').next().unwrap();
+                    if s.jobs.remove(name).is_some() {
+                        json_resp(
+                            200,
+                            &serde_json::json!({
+                                "kind": "Status", "apiVersion": "v1", "status": "Success", "code": 200
+                            }),
+                        )
+                    } else {
+                        status_err(404, "NotFound")
+                    }
+                }
+                ("POST", "/api/v1/namespaces/ns/services") => {
+                    let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let name = obj["metadata"]["name"].as_str().unwrap().to_string();
+                    if let std::collections::hash_map::Entry::Vacant(e) = s.services.entry(name) {
+                        e.insert(obj.clone());
+                        json_resp(201, &obj)
+                    } else {
+                        status_err(409, "AlreadyExists")
+                    }
+                }
+                ("DELETE", p) if p.starts_with("/api/v1/namespaces/ns/services/") => {
+                    let name = p.rsplit('/').next().unwrap();
+                    if s.services.remove(name).is_some() {
+                        json_resp(
+                            200,
+                            &serde_json::json!({
+                                "kind": "Status", "apiVersion": "v1", "status": "Success", "code": 200
+                            }),
+                        )
+                    } else {
+                        status_err(404, "NotFound")
+                    }
+                }
+                ("GET", p)
+                    if p.starts_with("/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/") =>
+                {
+                    let name = p.rsplit('/').next().unwrap();
+                    match s.loadtests.get(name) {
+                        Some(lt) => json_resp(200, lt),
+                        None => status_err(404, "NotFound"),
+                    }
+                }
+                ("PATCH", p)
+                    if p.starts_with("/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/")
+                        && p.ends_with("/status") =>
+                {
+                    let name = p
+                        .strip_prefix("/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/")
+                        .unwrap()
+                        .strip_suffix("/status")
+                        .unwrap();
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if let Some(lt) = s.loadtests.get_mut(name) {
+                        lt["status"] = patch["status"].clone();
+                        json_resp(200, lt)
+                    } else {
+                        status_err(404, "NotFound")
+                    }
+                }
+                ("PATCH", p)
+                    if p.starts_with("/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/") =>
+                {
+                    let name = p.rsplit('/').next().unwrap();
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if let Some(lt) = s.loadtests.get_mut(name) {
+                        if let Some(fins) = patch["metadata"]["finalizers"].as_array() {
+                            lt["metadata"]["finalizers"] = serde_json::Value::Array(fins.clone());
+                        }
+                        json_resp(200, lt)
+                    } else {
+                        status_err(404, "NotFound")
+                    }
+                }
+                _ => status_err(404, "NotFound"),
+            };
+            send.send_response(resp);
+        }
+    });
+    state
+}
+
+#[tokio::test]
+async fn pooled_sequential_loadtests_release_and_reuse_cluster() {
+    let (ctx, handle) = make_ctx(true);
+    let state = spawn_stateful_pool_api(handle);
+
+    let lt1_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 3,
+            "clusterRef": "pool1"
+        }
+    });
+    let lt2_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt2", "namespace": "ns", "uid": "uid-2", "generation": 1,
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 3,
+            "clusterRef": "pool1"
+        }
+    });
+    {
+        let mut s = state.lock().unwrap();
+        s.loadtests.insert("lt1".to_string(), lt1_val.clone());
+        s.loadtests.insert("lt2".to_string(), lt2_val.clone());
+    }
+
+    // 1. lt1 claims pool1 and creates pool1-coordinator Job & Service.
+    let lt1: LoadTest = serde_json::from_value(lt1_val).unwrap();
+    reconcile(Arc::new(lt1), Arc::clone(&ctx)).await.unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.cluster["status"]["activeLoadTest"], "lt1");
+        assert_eq!(s.cluster["status"]["phase"], "Busy");
+        assert_eq!(
+            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-1"
+        );
+        assert_eq!(
+            s.services["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-1"
+        );
+    }
+    assert!(ctx.status_tasks.lock().await.contains_key("ns/lt1"));
+
+    // 2. lt2 reconciles while lt1 holds pool1 -> stays Pending without touching pool1-coordinator.
+    let lt2: LoadTest = serde_json::from_value(lt2_val).unwrap();
+    reconcile(Arc::new(lt2.clone()), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.cluster["status"]["activeLoadTest"], "lt1");
+        assert_eq!(s.loadtests["lt2"]["status"]["phase"], "Pending");
+        assert_eq!(
+            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-1"
+        );
+    }
+
+    // 3. lt1 finishes (Succeeded, NO deletionTimestamp) -> stops status sync, deletes
+    //    pool1-coordinator Job & Service BEFORE releasing pool1, keeps lt1 intact.
+    let lt1_done: LoadTest = {
+        let mut s = state.lock().unwrap();
+        s.log.clear();
+        let entry = s.loadtests.get_mut("lt1").unwrap();
+        entry["status"] = serde_json::json!({ "phase": "Succeeded", "runId": "uid-1" });
+        serde_json::from_value(entry.clone()).unwrap()
+    };
+    reconcile(Arc::new(lt1_done.clone()), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    assert!(!ctx.status_tasks.lock().await.contains_key("ns/lt1"));
+    {
+        let s = state.lock().unwrap();
+        assert!(s.jobs.is_empty());
+        assert!(s.services.is_empty());
+        assert!(s.cluster["status"]["activeLoadTest"].is_null());
+        assert_eq!(s.cluster["status"]["phase"], "Ready");
+        assert_eq!(s.cluster["status"]["runsCompleted"], 1);
+        assert!(s.loadtests.contains_key("lt1"));
+        assert_eq!(s.loadtests["lt1"]["metadata"]["finalizers"][0], FINALIZER);
+        assert!(
+            !s.log
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p.ends_with("/loadtests/lt1"))
+        );
+        let del_job_idx = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p.ends_with("/jobs/pool1-coordinator"))
+            .expect("delete job");
+        let del_svc_idx = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p.ends_with("/services/pool1-coordinator"))
+            .expect("delete svc");
+        let release_idx = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "PATCH" && p.ends_with("/loadtestclusters/pool1/status"))
+            .expect("release patch");
+        assert!(del_job_idx < release_idx && del_svc_idx < release_idx);
+    }
+
+    // 4. Reconciling terminal lt1 again is idempotent (runsCompleted stays 1, nothing created).
+    reconcile(Arc::new(lt1_done.clone()), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.cluster["status"]["runsCompleted"], 1);
+        assert!(s.jobs.is_empty());
+        assert!(s.services.is_empty());
+    }
+
+    // 5. Now lt2 claims pool1 and creates fresh pool1-coordinator Job & Service with 201 (no 409).
+    let lt2_pending: LoadTest = {
+        let s = state.lock().unwrap();
+        serde_json::from_value(s.loadtests["lt2"].clone()).unwrap()
+    };
+    reconcile(Arc::new(lt2_pending), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.cluster["status"]["activeLoadTest"], "lt2");
+        assert_eq!(s.cluster["status"]["phase"], "Busy");
+        assert_eq!(
+            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-2"
+        );
+        assert_eq!(
+            s.services["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-2"
+        );
+        assert_eq!(s.loadtests["lt2"]["status"]["phase"], "Provisioning");
+    }
+
+    // 6. Reconciling terminal lt1 (and even deleting lt1!) while lt2 holds pool1 never clobbers
+    //    lt2's coordinator Job/Service or pool claim.
+    reconcile(Arc::new(lt1_done), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    let mut lt1_deleting: LoadTest = {
+        let s = state.lock().unwrap();
+        serde_json::from_value(s.loadtests["lt1"].clone()).unwrap()
+    };
+    lt1_deleting.metadata.deletion_timestamp =
+        Some(serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap());
+    reconcile(Arc::new(lt1_deleting), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.cluster["status"]["activeLoadTest"], "lt2");
+        assert_eq!(s.cluster["status"]["runsCompleted"], 1);
+        assert_eq!(
+            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-2"
+        );
+        assert_eq!(
+            s.services["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            "uid-2"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pooled_terminal_phases_failed_and_stopped_release_cluster() {
+    for phase in ["Failed", "Stopped"] {
+        let (ctx, handle) = make_ctx(true);
+        let state = spawn_stateful_pool_api(handle);
+        let lt_val = serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTest",
+            "metadata": {
+                "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+                "finalizers": [FINALIZER]
+            },
+            "spec": {
+                "specConfigMapRef": { "name": "my-spec" },
+                "workers": 3,
+                "clusterRef": "pool1"
+            }
+        });
+        state
+            .lock()
+            .unwrap()
+            .loadtests
+            .insert("lt1".to_string(), lt_val.clone());
+
+        let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+        reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().cluster["status"]["activeLoadTest"],
+            "lt1"
+        );
+
+        let lt_term: LoadTest = {
+            let mut s = state.lock().unwrap();
+            let entry = s.loadtests.get_mut("lt1").unwrap();
+            entry["status"] = serde_json::json!({ "phase": phase, "runId": "uid-1" });
+            serde_json::from_value(entry.clone()).unwrap()
+        };
+        reconcile(Arc::new(lt_term), Arc::clone(&ctx))
+            .await
+            .unwrap();
+
+        let s = state.lock().unwrap();
+        assert!(s.jobs.is_empty(), "phase={phase}");
+        assert!(s.services.is_empty(), "phase={phase}");
+        assert!(
+            s.cluster["status"]["activeLoadTest"].is_null(),
+            "phase={phase}"
+        );
+        assert_eq!(s.cluster["status"]["phase"], "Ready", "phase={phase}");
+        assert_eq!(s.cluster["status"]["runsCompleted"], 1, "phase={phase}");
+    }
 }

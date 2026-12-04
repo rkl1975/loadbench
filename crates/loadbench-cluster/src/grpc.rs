@@ -34,8 +34,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::authz::{
     PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential, mint_session_token,
-    peer_auth_from_request, require_operator, require_worker, session_token_from_metadata,
-    verify_session_token,
+    peer_auth_from_request, require_operator, require_worker, require_worker_cert,
+    session_token_from_metadata, verify_session_token, verify_session_token_for_peer,
 };
 use crate::coordinator::{
     ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop, StartSchedule, WorkerDropAction,
@@ -830,6 +830,7 @@ impl CoordinatorState {
             .collect();
         for id in &stale_ids {
             workers.remove(id);
+            self.remove_session_binding(id);
             planner.remove_prerun_worker(id);
             merger.remove_worker(id);
             for leaser in leasers.values_mut() {
@@ -1062,6 +1063,7 @@ impl CoordinatorState {
             let mut dispatched = self.dispatched_workers.write().await;
 
             workers.remove(worker_id);
+            self.remove_session_binding(worker_id);
             merger.remove_worker(worker_id);
             for leaser in leasers.values_mut() {
                 leaser.expire_worker_leases(worker_id, "worker dropped");
@@ -1140,6 +1142,7 @@ impl CoordinatorState {
                 });
                 if still_non_dispatched {
                     workers.remove(id);
+                    self.remove_session_binding(id);
                     planner.remove_prerun_worker(id);
                     merger.remove_worker(id);
                     for leaser in leasers.values_mut() {
@@ -1214,6 +1217,9 @@ impl CoordinatorState {
             }
         }
         if !pruned.is_empty() {
+            for id in &pruned {
+                self.remove_session_binding(id);
+            }
             {
                 let mut merger = self.merger.lock().await;
                 for id in &pruned {
@@ -1265,6 +1271,12 @@ impl CoordinatorState {
             }
         }
         delivered
+    }
+
+    fn remove_session_binding(&self, worker_id: &str) {
+        if let Ok(mut guard) = self.session_bindings.lock() {
+            guard.remove(worker_id);
+        }
     }
 
     fn is_token_valid(&self, provided: &str) -> bool {
@@ -1595,10 +1607,38 @@ impl ClusterService for CoordinatorService {
     ) -> Result<Response<MetricsAck>, Status> {
         let auth = self.peer_auth(&request)?;
         let token = session_token_from_metadata(request.metadata()).map(str::to_owned);
+        let cred = require_worker_cert(&auth)?;
+        if cred == WorkerCredential::Pool {
+            let PeerAuth::Mtls(peer) = &auth else {
+                return Err(Status::permission_denied("pool credential requires mTLS"));
+            };
+            let Some(presented) = token.as_deref() else {
+                return Err(Status::unauthenticated(
+                    "missing or unknown worker session token",
+                ));
+            };
+            let valid_for_any = self
+                .state
+                .session_bindings
+                .lock()
+                .ok()
+                .is_some_and(|bindings| {
+                    bindings.values().fold(false, |acc, b| {
+                        acc | verify_session_token_for_peer(b, peer, presented)
+                    })
+                });
+            if !valid_for_any {
+                return Err(Status::unauthenticated(
+                    "missing or unknown worker session token",
+                ));
+            }
+        }
         let mut stream = request.into_inner();
         let mut last_seq = 0u64;
+        let mut saw_frame = false;
 
         while let Some(msg) = stream.message().await? {
+            saw_frame = true;
             self.authorize_worker_parts(&auth, token.as_deref(), &msg.worker_id, false)?;
             last_seq = msg.bucket_seq;
             let outcome = {
@@ -1640,6 +1680,12 @@ impl ClusterService for CoordinatorService {
                     let _ = self.state.broadcast_stop(&self.state.run_id, &reason).await;
                 }
             }
+        }
+
+        if !saw_frame {
+            return Err(Status::invalid_argument(
+                "metrics stream closed without any MetricsDeltaMsg frames",
+            ));
         }
 
         Ok(Response::new(MetricsAck {
@@ -1990,6 +2036,12 @@ pub struct WorkerRuntimeState {
     /// Written only while holding [`Self::active_runner`] so pause / resume and runner
     /// installation are serialized.
     pub pause_requested: AtomicBool,
+    /// `true` once a `ScaleRate` command has overridden the run's arrival rate; applied on late
+    /// runner installation under [`Self::active_runner`].
+    pub rate_override_requested: AtomicBool,
+    /// Baseline `effective_policy.max_rps` of the installed runner (restored when scaling from
+    /// `0` to `> 0`). Lock ordering: always acquire [`Self::active_runner`] BEFORE this mutex.
+    pub(crate) baseline_max_rps: std::sync::Mutex<Option<u64>>,
     /// Generation id of the current run task. Bumped when a run task is spawned and by
     /// [`Self::reset`], so a stale (orphaned) run task can never touch a newer run's state.
     /// Read and written under [`Self::active_runner`].
@@ -2060,6 +2112,8 @@ impl WorkerRuntimeState {
             secret_store: WorkerSecretStore::default(),
             session_token: std::sync::Mutex::new(None),
             pause_requested: AtomicBool::new(false),
+            rate_override_requested: AtomicBool::new(false),
+            baseline_max_rps: std::sync::Mutex::new(None),
             run_generation: AtomicU64::new(0),
         }
     }
@@ -2068,6 +2122,16 @@ impl WorkerRuntimeState {
         self.active_runner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn apply_rate_to_runner(runner: &ScenarioRunner, rate: u64, baseline_max_rps: Option<u64>) {
+        if rate == 0 {
+            runner.set_max_rps(Some(0));
+            runner.set_rate_override(Some(loadbench_core::engine::pacer::MIN_RATE_OVERRIDE_RPS));
+        } else {
+            runner.set_max_rps(baseline_max_rps);
+            runner.set_rate_override(Some(rate as f64));
+        }
     }
 
     /// Start a new run generation (invalidating every older run task) and return its id.
@@ -2082,18 +2146,33 @@ impl WorkerRuntimeState {
         self.run_generation.load(Ordering::SeqCst) == generation
     }
 
-    /// Install (or clear) the active runner for run `generation`. A pending pause is applied
-    /// to a newly installed runner under the same lock that `Pause` / `Resume` use, so a
-    /// concurrent resume can never be lost. Returns `false` (no change) for a stale generation.
+    /// Install (or clear) the active runner for run `generation`. A pending pause or rate
+    /// override is applied to a newly installed runner under the same lock that `Pause` /
+    /// `Resume` / `ScaleRate` use, so a concurrent command can never be lost. Returns `false`
+    /// (no change) for a stale generation.
     pub fn install_runner(&self, generation: u64, runner: Option<Arc<ScenarioRunner>>) -> bool {
         let mut guard = self.lock_runner();
         if !self.is_current_run(generation) {
             return false;
         }
-        if let Some(r) = runner.as_ref()
-            && self.pause_requested.load(Ordering::SeqCst)
-        {
-            r.pause();
+        if let Some(r) = runner.as_ref() {
+            let baseline = r.live_metrics().max_rps;
+            *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = baseline;
+            if self.pause_requested.load(Ordering::SeqCst) {
+                r.pause();
+            }
+            if self.rate_override_requested.load(Ordering::SeqCst) {
+                let rate = self.effective_rate_per_sec.load(Ordering::SeqCst);
+                Self::apply_rate_to_runner(r, rate, baseline);
+            }
+        } else {
+            *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         *guard = runner;
         true
@@ -2132,6 +2211,22 @@ impl WorkerRuntimeState {
             } else {
                 runner.resume();
             }
+        }
+    }
+
+    /// Apply a coordinator `ScaleRate` (already clamped to worker policy ceiling): records the
+    /// rate override and forwards it to the active runner, serialized with [`Self::install_runner`].
+    pub fn set_rate_override(&self, clamped_rate: u64) {
+        let guard = self.lock_runner();
+        self.effective_rate_per_sec
+            .store(clamped_rate, Ordering::SeqCst);
+        self.rate_override_requested.store(true, Ordering::SeqCst);
+        if let Some(runner) = guard.as_ref() {
+            let baseline = *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::apply_rate_to_runner(runner, clamped_rate, baseline);
         }
     }
 
@@ -2609,6 +2704,13 @@ pub async fn run_worker_session_with_options(
                                 {
                                     let _guard = runtime_state.lock_runner();
                                     runtime_state.pause_requested.store(false, Ordering::SeqCst);
+                                    runtime_state
+                                        .rate_override_requested
+                                        .store(false, Ordering::SeqCst);
+                                    *runtime_state
+                                        .baseline_max_rps
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                                 }
                                 if !start.target_url.is_empty()
                                     && let Err(err) = policy_ceiling.check_target_url(&start.target_url)
@@ -2673,12 +2775,7 @@ pub async fn run_worker_session_with_options(
                             }
                             Some(control_command::Payload::ScaleRate(scale)) => {
                                 let clamped = policy_ceiling.clamp_rate(scale.new_rate_per_sec);
-                                runtime_state.effective_rate_per_sec.store(clamped, Ordering::SeqCst);
-                                if let Ok(guard) = runtime_state.active_runner.lock()
-                                    && let Some(runner) = guard.as_ref()
-                                {
-                                    runner.set_max_rps(Some(clamped));
-                                }
+                                runtime_state.set_rate_override(clamped);
                             }
                             Some(control_command::Payload::Stop(stop)) => {
                                 runtime_state.set_stopped(stop.reason, false);

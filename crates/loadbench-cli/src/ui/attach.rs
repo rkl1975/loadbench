@@ -78,7 +78,20 @@ pub fn live_event_to_dashboard(ev: &pb::ClusterLiveEvent) -> LiveMetricsEvent {
         recent_errors: snap.recent_errors,
         breaker_margins: snap.breaker_margins,
         policy_max_rps: ev.policy_max_rps,
+        upstream_error: None,
     }
+}
+
+fn live_dashboard_event(
+    ev: &pb::ClusterLiveEvent,
+    observe_error: Option<&str>,
+) -> LiveMetricsEvent {
+    let mut metrics = live_event_to_dashboard(ev);
+    if let Some(err) = observe_error {
+        metrics.status = "disconnected".to_string();
+        metrics.upstream_error = Some(err.to_string());
+    }
+    metrics
 }
 
 /// Coordinator `pending` (nothing dispatched yet) is the dashboard's `idle`.
@@ -233,6 +246,7 @@ struct RemoteRequest {
 pub struct RemoteCluster {
     tx: mpsc::Sender<RemoteRequest>,
     latest: watch::Receiver<pb::ClusterLiveEvent>,
+    observe_error: watch::Receiver<Option<String>>,
 }
 
 impl RemoteCluster {
@@ -240,6 +254,12 @@ impl RemoteCluster {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<pb::ClusterLiveEvent> {
         self.latest.clone()
+    }
+
+    /// Subscribe to `ObserveCluster` disconnect/reconnect status (`Some(...)` when stale).
+    #[must_use]
+    pub fn observe_error(&self) -> watch::Receiver<Option<String>> {
+        self.observe_error.clone()
     }
 
     async fn call(&self, op: RemoteOp) -> Result<pb::ControlAck, ControlError> {
@@ -333,27 +353,69 @@ pub async fn connect_remote(
         Err(status) => return Err(status_attach_error(status.code() as i32, status.message())),
     };
     let (latest_tx, latest_rx) = watch::channel(first);
+    let (observe_err_tx, observe_err_rx) = watch::channel(None::<String>);
 
     let observe_run_id = run_id.clone();
     tokio::spawn(async move {
         loop {
-            while let Ok(Some(ev)) = stream.message().await {
-                if latest_tx.send(ev).is_err() {
-                    return;
+            let disconnect_reason = loop {
+                let next_msg = tokio::select! {
+                    biased;
+                    _ = latest_tx.closed() => return,
+                    msg = stream.message() => msg,
+                };
+                match next_msg {
+                    Ok(Some(ev)) => {
+                        let _ = observe_err_tx.send_if_modified(|cur| {
+                            if cur.is_some() {
+                                *cur = None;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if latest_tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        break "ObserveCluster stream closed; reconnecting".to_string();
+                    }
+                    Err(status) => {
+                        break format!(
+                            "ObserveCluster disconnected (code {}): {}",
+                            status.code() as i32,
+                            status.message()
+                        );
+                    }
                 }
+            };
+            if latest_tx.is_closed() {
+                return;
             }
+            let _ = observe_err_tx.send(Some(disconnect_reason));
             let mut backoff = Duration::from_millis(250);
             loop {
-                if latest_tx.is_closed() {
-                    return;
+                tokio::select! {
+                    biased;
+                    _ = latest_tx.closed() => return,
+                    _ = tokio::time::sleep(backoff) => {}
                 }
-                tokio::time::sleep(backoff).await;
-                match observe_cluster(&mut observe_client, &observe_run_id, LIVE_INTERVAL).await {
+                let reconnect_res = tokio::select! {
+                    biased;
+                    _ = latest_tx.closed() => return,
+                    res = observe_cluster(&mut observe_client, &observe_run_id, LIVE_INTERVAL) => res,
+                };
+                match reconnect_res {
                     Ok(s) => {
                         stream = s;
                         break;
                     }
-                    Err(_) => backoff = (backoff * 2).min(Duration::from_secs(5)),
+                    Err(err) => {
+                        let _ = observe_err_tx
+                            .send(Some(format!("ObserveCluster reconnect failed: {err}")));
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
                 }
             }
         }
@@ -387,6 +449,7 @@ pub async fn connect_remote(
     Ok(RemoteCluster {
         tx,
         latest: latest_rx,
+        observe_error: observe_err_rx,
     })
 }
 
@@ -415,11 +478,16 @@ pub fn spawn_dashboard_pump(
             }
             ClusterControl::Attach(remote) => {
                 let mut rx = remote.subscribe();
+                let mut err_rx = remote.observe_error();
                 loop {
                     let ev = rx.borrow_and_update().clone();
-                    state.publish_metrics(live_event_to_dashboard(&ev)).await;
+                    let err = err_rx.borrow_and_update().clone();
+                    state
+                        .publish_metrics(live_dashboard_event(&ev, err.as_deref()))
+                        .await;
                     tokio::select! {
                         res = rx.changed() => if res.is_err() { return; },
+                        res = err_rx.changed() => if res.is_err() { return; },
                         res = shutdown.changed() => {
                             if res.is_err() || *shutdown.borrow() { return; }
                         }
@@ -448,8 +516,15 @@ pub async fn spawn_cluster_dashboard(
             )
         })?
         .with_backend(mode, ControlBackend::Cluster(control.clone()));
+    let initial_err = match &control {
+        ClusterControl::Attach(remote) => remote.observe_error().borrow().clone(),
+        ClusterControl::Coordinator(_) => None,
+    };
     state
-        .publish_metrics(live_event_to_dashboard(&control.live_event().await))
+        .publish_metrics(live_dashboard_event(
+            &control.live_event().await,
+            initial_err.as_deref(),
+        ))
         .await;
     let (addr, server) = super::spawn_dashboard_server(state.clone(), bind, shutdown.clone())
         .await
@@ -558,9 +633,10 @@ pub fn execute_ui_attach(args: &UiArgs, endpoint: &str) -> ExitCode {
 
         #[cfg(feature = "tui")]
         let ran_tui = if want_tui && crate::tui::is_interactive_tty() {
-            let controller = attach_tui_controller(&control, &endpoint_label);
+            let (controller, controller_handle) = attach_tui_controller(&control, &endpoint_label);
             let (_finished_tx, finished_rx) = watch::channel(false);
             let _ = crate::tui::run_controlled_tui(controller, finished_rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), controller_handle).await;
             true
         } else {
             if want_tui {
@@ -611,23 +687,32 @@ pub async fn apply_tui_action(
 fn attach_tui_controller(
     control: &ClusterControl,
     endpoint: &str,
-) -> Arc<dyn crate::tui::TuiController> {
-    let latest = match control {
-        ClusterControl::Attach(remote) => remote.subscribe(),
-        ClusterControl::Coordinator(_) => watch::channel(pb::ClusterLiveEvent::default()).1,
+) -> (
+    Arc<dyn crate::tui::TuiController>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (latest, observe_error) = match control {
+        ClusterControl::Attach(remote) => (remote.subscribe(), Some(remote.observe_error())),
+        ClusterControl::Coordinator(_) => (watch::channel(pb::ClusterLiveEvent::default()).1, None),
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
     let exec = control.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         while let Some(action) = rx.recv().await {
-            let _ = apply_tui_action(&exec, action).await;
+            if let Err(err) = apply_tui_action(&exec, action).await {
+                let _ = outcomes_tx.send((action, Err(err.to_string())));
+            }
         }
     });
-    Arc::new(crate::tui::ClusterTuiController::new(
+    let controller = Arc::new(crate::tui::ClusterTuiController::new(
         format!("cluster {endpoint}"),
         latest,
         tx,
-    ))
+        outcomes_rx,
+        observe_error,
+    ));
+    (controller, handle)
 }
 
 #[cfg(test)]
@@ -728,5 +813,444 @@ mod tests {
             AttachError::Upstream(String::new()).exit_code(),
             ExitCode::from(4)
         );
+    }
+
+    mod mock_mtls {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use loadbench_cluster::certs::generate_cluster_pki_in_memory;
+        use loadbench_cluster::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
+        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+        use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+        use tonic::{Request, Response, Status, Streaming};
+
+        use super::*;
+
+        pub(super) type ObserveSender = mpsc::Sender<Result<pb::ClusterLiveEvent, Status>>;
+        pub(super) type HeldObserveSenders = Arc<std::sync::Mutex<Vec<ObserveSender>>>;
+
+        pub(super) struct MockCluster {
+            pub stop_calls: Arc<AtomicUsize>,
+            pub stop_delay: Duration,
+            pub pause_error: Option<String>,
+            pub observe_calls: Arc<AtomicUsize>,
+            pub drop_first_observe: bool,
+            pub held_senders: HeldObserveSenders,
+        }
+
+        impl Default for MockCluster {
+            fn default() -> Self {
+                Self {
+                    stop_calls: Arc::new(AtomicUsize::new(0)),
+                    stop_delay: Duration::ZERO,
+                    pause_error: None,
+                    observe_calls: Arc::new(AtomicUsize::new(0)),
+                    drop_first_observe: false,
+                    held_senders: Arc::new(std::sync::Mutex::new(Vec::new())),
+                }
+            }
+        }
+
+        #[tonic::async_trait]
+        impl ClusterService for MockCluster {
+            async fn register_worker(
+                &self,
+                _: Request<pb::RegisterWorkerRequest>,
+            ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            async fn heartbeat(
+                &self,
+                _: Request<pb::HeartbeatRequest>,
+            ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            type ControlStreamStream = ReceiverStream<Result<pb::ControlCommand, Status>>;
+            async fn control_stream(
+                &self,
+                _: Request<pb::ControlSubscribeRequest>,
+            ) -> Result<Response<Self::ControlStreamStream>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            async fn stream_metrics(
+                &self,
+                _: Request<Streaming<pb::MetricsDeltaMsg>>,
+            ) -> Result<Response<pb::MetricsAck>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            async fn scale_rate(
+                &self,
+                req: Request<pb::ScaleRateRequest>,
+            ) -> Result<Response<pb::ControlAck>, Status> {
+                let rate = req.into_inner().new_rate_per_sec;
+                Ok(Response::new(pb::ControlAck {
+                    ok: true,
+                    delivered_workers: 1,
+                    message: format!("scaled rate to {rate} rps"),
+                }))
+            }
+
+            async fn stop(
+                &self,
+                _: Request<pb::StopRequest>,
+            ) -> Result<Response<pb::ControlAck>, Status> {
+                if !self.stop_delay.is_zero() {
+                    tokio::time::sleep(self.stop_delay).await;
+                }
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(pb::ControlAck {
+                    ok: true,
+                    delivered_workers: 1,
+                    message: "stopped".to_string(),
+                }))
+            }
+
+            async fn pause(
+                &self,
+                _: Request<pb::PauseRequest>,
+            ) -> Result<Response<pb::ControlAck>, Status> {
+                if let Some(err) = &self.pause_error {
+                    return Err(Status::failed_precondition(err.clone()));
+                }
+                Ok(Response::new(pb::ControlAck {
+                    ok: true,
+                    delivered_workers: 1,
+                    message: "paused".to_string(),
+                }))
+            }
+
+            async fn resume(
+                &self,
+                _: Request<pb::ResumeRequest>,
+            ) -> Result<Response<pb::ControlAck>, Status> {
+                Ok(Response::new(pb::ControlAck {
+                    ok: true,
+                    delivered_workers: 1,
+                    message: "resumed".to_string(),
+                }))
+            }
+
+            type ObserveClusterStream = ReceiverStream<Result<pb::ClusterLiveEvent, Status>>;
+            async fn observe_cluster(
+                &self,
+                _: Request<pb::ObserveClusterRequest>,
+            ) -> Result<Response<Self::ObserveClusterStream>, Status> {
+                let call_idx = self.observe_calls.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel(8);
+                let ev = pb::ClusterLiveEvent {
+                    run_id: "mock-run".to_string(),
+                    timestamp_unix_ms: 1_000 + call_idx as u64,
+                    status: "running".to_string(),
+                    target_rate_per_sec: if call_idx == 0 { 100 } else { 200 },
+                    ..Default::default()
+                };
+                let _ = tx.send(Ok(ev)).await;
+                if self.drop_first_observe && call_idx == 0 {
+                    // Drop `tx` immediately so the client observes EOF after the 1st frame.
+                } else {
+                    self.held_senders.lock().unwrap().push(tx);
+                }
+                Ok(Response::new(ReceiverStream::new(rx)))
+            }
+
+            type StreamFeederBundleStream = ReceiverStream<Result<pb::FeederBundleChunk, Status>>;
+            async fn stream_feeder_bundle(
+                &self,
+                _: Request<pb::FeederBundleRequest>,
+            ) -> Result<Response<Self::StreamFeederBundleStream>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            type StreamProtoBundleStream = ReceiverStream<Result<pb::ProtoBundleChunk, Status>>;
+            async fn stream_proto_bundle(
+                &self,
+                _: Request<pb::ProtoBundleRequest>,
+            ) -> Result<Response<Self::StreamProtoBundleStream>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            async fn lease_unique_batch(
+                &self,
+                _: Request<pb::LeaseUniqueBatchRequest>,
+            ) -> Result<Response<pb::LeaseUniqueBatchResponse>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+
+            async fn ack_unique_batch(
+                &self,
+                _: Request<pb::AckUniqueBatchRequest>,
+            ) -> Result<Response<pb::AckUniqueBatchResponse>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+        }
+
+        pub(super) async fn spawn_mock_mtls_server(
+            svc: MockCluster,
+        ) -> (
+            EndpointSecurityConfig,
+            watch::Sender<bool>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            loadbench_core::transport::install_rustls_ring_provider();
+            let pki = generate_cluster_pki_in_memory(&[]).expect("generate test PKI");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let incoming = TcpListenerStream::new(listener);
+
+            let tls = ServerTlsConfig::new()
+                .identity(Identity::from_pem(
+                    &pki.coordinator.cert_pem,
+                    &pki.coordinator.key_pem,
+                ))
+                .client_ca_root(Certificate::from_pem(&pki.ca.cert_pem));
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let server_handle = tokio::spawn(async move {
+                let _ = Server::builder()
+                    .tls_config(tls)
+                    .expect("tls config")
+                    .add_service(ClusterServiceServer::new(svc))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        while !*shutdown_rx.borrow() {
+                            if shutdown_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+            });
+
+            let security = EndpointSecurityConfig {
+                endpoint: format!("https://127.0.0.1:{}", addr.port()),
+                token: None,
+                allow_insecure_http: false,
+                ca_cert_pem: Some(pki.ca.cert_pem.into_bytes()),
+                client_cert_pem: Some(pki.operator.cert_pem.into_bytes()),
+                client_key_pem: Some(pki.operator.key_pem.into_bytes()),
+                ca_pin_sha256: Some(pki.ca.fingerprint_sha256),
+            };
+            (security, shutdown_tx, server_handle)
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn attach_tui_controller_flushes_stop_when_dropped_and_awaited() {
+        use std::sync::atomic::Ordering;
+
+        let svc = mock_mtls::MockCluster {
+            stop_delay: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let stop_calls = Arc::clone(&svc.stop_calls);
+        let held_senders = Arc::clone(&svc.held_senders);
+        let (security, shutdown_tx, server_handle) = mock_mtls::spawn_mock_mtls_server(svc).await;
+
+        let remote = connect_remote(&security, "mock-run".to_string())
+            .await
+            .expect("connect_remote");
+        let control = ClusterControl::Attach(remote);
+        let (controller, controller_handle) = attach_tui_controller(&control, &security.endpoint);
+
+        controller
+            .apply(crate::tui::ControlAction::Stop)
+            .expect("queue Stop");
+        drop(controller);
+
+        tokio::time::timeout(Duration::from_secs(2), controller_handle)
+            .await
+            .expect("controller handle must finish within timeout")
+            .expect("controller task join");
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+
+        drop(control);
+        held_senders.lock().unwrap().clear();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server task panicked");
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn attach_tui_controller_reports_rpc_failure_to_drain_outcomes() {
+        let svc = mock_mtls::MockCluster {
+            pause_error: Some("no active run to pause".to_string()),
+            ..Default::default()
+        };
+        let held_senders = Arc::clone(&svc.held_senders);
+        let (security, shutdown_tx, server_handle) = mock_mtls::spawn_mock_mtls_server(svc).await;
+
+        let remote = connect_remote(&security, "mock-run".to_string())
+            .await
+            .expect("connect_remote");
+        let control = ClusterControl::Attach(remote);
+        let (controller, controller_handle) = attach_tui_controller(&control, &security.endpoint);
+
+        controller
+            .apply(crate::tui::ControlAction::Pause)
+            .expect("queue Pause");
+
+        let mut drained = Vec::new();
+        for _ in 0..40 {
+            drained = controller.drain_outcomes();
+            if !drained.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, crate::tui::ControlAction::Pause);
+        let err = drained[0]
+            .1
+            .as_ref()
+            .expect_err("Pause RPC failure must be forwarded");
+        assert!(
+            err.contains("no active run to pause"),
+            "unexpected error: {err}"
+        );
+
+        drop(controller);
+        let _ = tokio::time::timeout(Duration::from_secs(2), controller_handle).await;
+        drop(control);
+        held_senders.lock().unwrap().clear();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server task panicked");
+    }
+
+    #[tokio::test]
+    async fn remote_cluster_surfaces_observe_disconnect_and_clears_on_fresh_frame() {
+        let svc = mock_mtls::MockCluster {
+            drop_first_observe: true,
+            ..Default::default()
+        };
+        let held_senders = Arc::clone(&svc.held_senders);
+        let (security, shutdown_tx, server_handle) = mock_mtls::spawn_mock_mtls_server(svc).await;
+
+        let remote = connect_remote(&security, "mock-run".to_string())
+            .await
+            .expect("connect_remote");
+        let mut err_rx = remote.observe_error();
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("lb_attach_stale_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cfg = crate::ui::config_from_args(&UiArgs {
+            runs_dir: Some(temp_dir.clone()),
+            ..UiArgs::default()
+        })
+        .unwrap();
+        let dash_state = DashboardState::try_new(cfg).unwrap().with_backend(
+            DashboardMode::Attach,
+            ControlBackend::Cluster(ClusterControl::Attach(remote.clone())),
+        );
+        let mut events_rx = dash_state.events_tx.subscribe();
+        let (pump_shutdown_tx, pump_shutdown_rx) = watch::channel(false);
+        let pump_handle = spawn_dashboard_pump(
+            ClusterControl::Attach(remote.clone()),
+            dash_state.clone(),
+            pump_shutdown_rx,
+        );
+
+        let mut saw_disconnected = false;
+        let mut saw_recovered = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && (!saw_disconnected || !saw_recovered) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(100), events_rx.recv()).await
+            {
+                if ev.status == "disconnected" && ev.upstream_error.is_some() {
+                    saw_disconnected = true;
+                } else if saw_disconnected
+                    && ev.status == "running"
+                    && ev.target_rps == 200
+                    && ev.upstream_error.is_none()
+                {
+                    saw_recovered = true;
+                }
+            }
+            if !saw_disconnected && err_rx.borrow_and_update().is_some() {
+                let snap = dash_state.live_metrics.read().await.clone();
+                if snap.status == "disconnected" && snap.upstream_error.is_some() {
+                    saw_disconnected = true;
+                }
+            }
+            if saw_disconnected && !saw_recovered && err_rx.borrow_and_update().is_none() {
+                let snap = dash_state.live_metrics.read().await.clone();
+                if snap.status == "running"
+                    && snap.target_rps == 200
+                    && snap.upstream_error.is_none()
+                {
+                    saw_recovered = true;
+                }
+            }
+        }
+
+        assert!(
+            saw_disconnected,
+            "expected dashboard event with status=disconnected and upstream_error=Some"
+        );
+        assert!(
+            saw_recovered,
+            "expected observe_error to clear and status=running target_rps=200 after reconnect"
+        );
+        assert_eq!(*remote.observe_error().borrow(), None);
+
+        let _ = pump_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump_handle).await;
+        drop(events_rx);
+        drop(err_rx);
+        drop(dash_state);
+        drop(remote);
+        held_senders.lock().unwrap().clear();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server task panicked");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn dropping_remote_cluster_terminates_observe_cluster_stream() {
+        let svc = mock_mtls::MockCluster::default();
+        let held_senders = Arc::clone(&svc.held_senders);
+        let (security, shutdown_tx, server_handle) = mock_mtls::spawn_mock_mtls_server(svc).await;
+
+        let remote = connect_remote(&security, "mock-run".to_string())
+            .await
+            .expect("connect_remote");
+
+        let sender = {
+            let guard = held_senders.lock().unwrap();
+            assert_eq!(guard.len(), 1, "expected one open ObserveCluster sender");
+            guard[0].clone()
+        };
+        assert!(
+            !sender.is_closed(),
+            "ObserveCluster stream should remain open while RemoteCluster is alive"
+        );
+
+        drop(remote);
+
+        tokio::time::timeout(Duration::from_secs(2), sender.closed())
+            .await
+            .expect("ObserveCluster stream must close when RemoteCluster is dropped");
+
+        held_senders.lock().unwrap().clear();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server task panicked");
     }
 }

@@ -13,6 +13,7 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use k8s_openapi::chrono::Utc;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
@@ -20,7 +21,7 @@ use kube::{Api, Resource, ResourceExt};
 use loadbench_core::safety::OperatorPolicy;
 
 use crate::context::{Context, patch_loadtest_status};
-use crate::crd::{LoadTest, LoadTestPhase, LoadTestStatus};
+use crate::crd::{LoadTest, LoadTestCluster, LoadTestPhase};
 use crate::error::{OperatorError, Result};
 use crate::naming::{
     COORDINATOR_PORT, LABEL_LOADTEST, LABEL_ROLE, ROLE_COORDINATOR, ROLE_WORKER, SECRET_KEY_CA_CRT,
@@ -32,7 +33,9 @@ use crate::naming::{
 use crate::podsec::harden_pod_spec;
 use crate::policy::{effective_policy_for, load_operator_policy, validate_loadtest};
 use crate::secrets::ensure_mtls_secret;
-use crate::status::{ensure_status_sync, stop_status_sync};
+use crate::status::{
+    apply_phase_transition, ensure_status_sync, is_terminal, stop_all_status_sync, stop_status_sync,
+};
 use crate::warm_pool::{claim_pool, pool_coordinator_service, pool_secret_name, release_pool};
 
 /// Finalizer guarding Job / Secret / status-task cleanup.
@@ -448,7 +451,7 @@ pub fn build_worker_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -
     )
 }
 
-/// Build the coordinator ClusterIP Service for `lt`.
+/// Build the coordinator headless Service for `lt`.
 pub fn build_coordinator_service(
     lt: &LoadTest,
     ctx: &Context,
@@ -465,6 +468,7 @@ pub fn build_coordinator_service(
         metadata: meta(lt, ctx, coordinator_service_name(lt), ROLE_COORDINATOR)?,
         spec: Some(ServiceSpec {
             type_: Some("ClusterIP".to_string()),
+            cluster_ip: Some("None".to_string()),
             selector: Some(selector),
             ports: Some(vec![ServicePort {
                 name: Some("grpc".to_string()),
@@ -534,6 +538,36 @@ fn status_key(ns: &str, name: &str) -> String {
     format!("{ns}/{name}")
 }
 
+/// Delete `{cluster}-coordinator` Job/Service and release the pool iff `lt_name` still holds it.
+///
+/// Deleting the shared coordinator resources *before* `release_pool` prevents a queued
+/// `LoadTest` from claiming the pool and hitting 409 / losing its coordinator to a late delete.
+async fn release_cluster_if_held(
+    ctx: &Context,
+    ns: &str,
+    cluster: &str,
+    lt_name: &str,
+    lt: &LoadTest,
+) -> Result<()> {
+    let ltc_api: Api<LoadTestCluster> = Api::namespaced(ctx.client.clone(), ns);
+    let Some(cur) = ltc_api.get_opt(cluster).await? else {
+        return Ok(());
+    };
+    if cur
+        .status
+        .as_ref()
+        .and_then(|s| s.active_load_test.as_deref())
+        != Some(lt_name)
+    {
+        return Ok(());
+    }
+    let jobs: Api<Job> = Api::namespaced(ctx.client.clone(), ns);
+    let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), ns);
+    delete_ignore_missing(&jobs, &coordinator_job_name(lt)).await?;
+    delete_ignore_missing(&svcs, &coordinator_service_name(lt)).await?;
+    release_pool(ctx, ns, cluster, lt_name).await
+}
+
 async fn cleanup(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result<Action> {
     let ns = lt_namespace(lt, ctx);
     let name = lt.name_any();
@@ -541,15 +575,29 @@ async fn cleanup(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Resu
         return Ok(Action::await_change());
     }
     stop_status_sync(ctx, &status_key(&ns, &name));
-    if let Some(cluster) = &lt.spec.cluster_ref {
-        release_pool(ctx, &ns, cluster, &name).await?;
-    }
     let jobs: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
     let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), &ns);
     let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &ns);
-    delete_ignore_missing(&jobs, &coordinator_job_name(lt)).await?;
-    delete_ignore_missing(&svcs, &coordinator_service_name(lt)).await?;
-    if lt.spec.cluster_ref.is_none() {
+    if let Some(cluster) = &lt.spec.cluster_ref {
+        let ltc_api: Api<LoadTestCluster> = Api::namespaced(ctx.client.clone(), &ns);
+        let active = ltc_api
+            .get_opt(cluster)
+            .await?
+            .and_then(|c| c.status)
+            .and_then(|s| s.active_load_test);
+        let terminal = lt.status.as_ref().is_some_and(|s| is_terminal(s.phase));
+        // Delete shared `{cluster}-coordinator` before releasing only when we own the pool, or
+        // when the run was deleted before reaching a terminal phase and the pool has no other owner.
+        if active.as_deref() == Some(name.as_str()) || (!terminal && active.is_none()) {
+            delete_ignore_missing(&jobs, &coordinator_job_name(lt)).await?;
+            delete_ignore_missing(&svcs, &coordinator_service_name(lt)).await?;
+        }
+        if active.as_deref() == Some(name.as_str()) {
+            release_pool(ctx, &ns, cluster, &name).await?;
+        }
+    } else {
+        delete_ignore_missing(&jobs, &coordinator_job_name(lt)).await?;
+        delete_ignore_missing(&svcs, &coordinator_service_name(lt)).await?;
         // The pool's Secret belongs to the LoadTestCluster and must survive the run.
         delete_ignore_missing(&jobs, &loadtest_workers_job(&name)).await?;
         delete_ignore_missing(&secrets, &loadtest_mtls_secret(&name)).await?;
@@ -575,18 +623,35 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         set_finalizers(api, &name, &fin).await?;
     }
 
+    if lt.status.as_ref().is_some_and(|s| is_terminal(s.phase)) {
+        stop_status_sync(ctx, &status_key(&ns, &name));
+        if let Some(cluster) = &lt.spec.cluster_ref {
+            release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
+        }
+        return Ok(Action::await_change());
+    }
+
     // `policyConfigMapRef` can only narrow the operator policy (strict intersection).
     let narrowing = match &lt.spec.policy_config_map_ref {
         Some(cm) => match load_operator_policy(&ctx.client, &ns, cm).await {
             Ok(p) => Some(p),
             Err(e) => {
-                let status = LoadTestStatus {
-                    phase: LoadTestPhase::Failed,
-                    observed_generation: lt.metadata.generation,
-                    message: Some(format!("policyConfigMapRef: {e}")),
-                    ..lt.status.clone().unwrap_or_default()
-                };
+                let mut status = lt.status.clone().unwrap_or_default();
+                status.observed_generation = lt.metadata.generation;
+                let msg = format!("policyConfigMapRef: {e}");
+                status.message = Some(msg.clone());
+                apply_phase_transition(
+                    &mut status,
+                    LoadTestPhase::Failed,
+                    "PolicyConfigMapError",
+                    &msg,
+                    Utc::now(),
+                );
                 patch_loadtest_status(api, &name, &status).await?;
+                stop_status_sync(ctx, &status_key(&ns, &name));
+                if let Some(cluster) = &lt.spec.cluster_ref {
+                    release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
+                }
                 return Ok(Action::await_change());
             }
         },
@@ -594,13 +659,22 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
     };
     let policy = effective_policy_for(&ctx.operator_policy, narrowing.as_ref());
     if let Err(e) = check_spec(lt).and_then(|()| validate_loadtest(lt, &policy)) {
-        let status = LoadTestStatus {
-            phase: LoadTestPhase::Failed,
-            observed_generation: lt.metadata.generation,
-            message: Some(e.to_string()),
-            ..lt.status.clone().unwrap_or_default()
-        };
+        let mut status = lt.status.clone().unwrap_or_default();
+        status.observed_generation = lt.metadata.generation;
+        let msg = e.to_string();
+        status.message = Some(msg.clone());
+        apply_phase_transition(
+            &mut status,
+            LoadTestPhase::Failed,
+            "InvalidSpec",
+            &msg,
+            Utc::now(),
+        );
         patch_loadtest_status(api, &name, &status).await?;
+        stop_status_sync(ctx, &status_key(&ns, &name));
+        if let Some(cluster) = &lt.spec.cluster_ref {
+            release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
+        }
         return Ok(Action::await_change());
     }
 
@@ -621,12 +695,17 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
     if let Some(cluster) = &lt.spec.cluster_ref
         && !claim_pool(ctx, &ns, cluster, &name).await?
     {
-        let status = LoadTestStatus {
-            phase: LoadTestPhase::Pending,
-            observed_generation: lt.metadata.generation,
-            message: Some(format!("waiting for pool '{cluster}' to become free")),
-            ..lt.status.clone().unwrap_or_default()
-        };
+        let mut status = lt.status.clone().unwrap_or_default();
+        status.observed_generation = lt.metadata.generation;
+        let msg = format!("waiting for pool '{cluster}' to become free");
+        status.message = Some(msg.clone());
+        apply_phase_transition(
+            &mut status,
+            LoadTestPhase::Pending,
+            "WaitingForPool",
+            &msg,
+            Utc::now(),
+        );
         patch_loadtest_status(api, &name, &status).await?;
         return Ok(requeue);
     }
@@ -647,13 +726,17 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
 
     let phase = lt.status.as_ref().map(|s| s.phase).unwrap_or_default();
     if phase == LoadTestPhase::Pending {
-        let status = LoadTestStatus {
-            phase: LoadTestPhase::Provisioning,
-            observed_generation: lt.metadata.generation,
-            run_id: lt.metadata.uid.clone(),
-            message: None,
-            ..lt.status.clone().unwrap_or_default()
-        };
+        let mut status = lt.status.clone().unwrap_or_default();
+        status.observed_generation = lt.metadata.generation;
+        status.run_id = lt.metadata.uid.clone();
+        status.message = None;
+        apply_phase_transition(
+            &mut status,
+            LoadTestPhase::Provisioning,
+            "Provisioning",
+            "coordinator and workers created",
+            Utc::now(),
+        );
         patch_loadtest_status(api, &name, &status).await?;
     }
     Ok(requeue)
@@ -662,6 +745,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
 /// Reconcile one `LoadTest`.
 pub async fn reconcile(lt: Arc<LoadTest>, ctx: Arc<Context>) -> Result<Action> {
     if !*ctx.is_leader.borrow() {
+        stop_all_status_sync(&ctx).await;
         return Ok(Action::requeue(ctx.config.requeue_interval));
     }
     let ns = lt_namespace(&lt, &ctx);

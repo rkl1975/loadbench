@@ -8,8 +8,9 @@ FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+ARG TARGETARCH
+RUN --mount=type=cache,id=loadbench-cargo-registry-${TARGETARCH:-default},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=loadbench-operator-target-${TARGETARCH:-default},target=/src/target,sharing=locked \
     RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --release --locked -p loadbench-operator --bin loadbench-operator \
     && cp target/release/loadbench-operator /loadbench-operator

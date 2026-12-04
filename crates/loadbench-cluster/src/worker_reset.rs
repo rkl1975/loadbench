@@ -32,6 +32,14 @@ impl WorkerRuntimeState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.run_generation.fetch_add(1, Ordering::SeqCst);
+            // Always acquire `active_runner` before `baseline_max_rps` (matching `install_runner`
+            // and `set_rate_override`), and clear `rate_override_requested` atomically with taking
+            // the runner so a stale override cannot carry into the next run.
+            self.rate_override_requested.store(false, Ordering::SeqCst);
+            *self
+                .baseline_max_rps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             guard.take()
         };
         let dropped_runner = runner.is_some();
@@ -43,6 +51,7 @@ impl WorkerRuntimeState {
             &self.lease_expired,
             &self.run_completed,
             &self.pause_requested,
+            &self.rate_override_requested,
         ] {
             flag.store(false, Ordering::SeqCst);
         }

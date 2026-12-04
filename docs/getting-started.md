@@ -184,8 +184,12 @@ loadbench certs --out-dir ./certs --workers worker-1,worker-2 --operators alice
 loadbench ui --attach https://127.0.0.1:50051 --ca ./certs/ca.crt --cert ./certs/alice.crt --key ./certs/alice.key \
   --ca-pin <ca_pin_sha256 printed by loadbench certs>
 
-# Kubernetes: declarative runs via the operator
-kubectl apply -f deploy/operator/crds.json && kubectl apply -f examples/operator-loadtest.yaml
+# Kubernetes: install the operator (CRDs, immutable policy ConfigMap — edit allow_hosts first, RBAC, Deployment),
+# create the scenario ConfigMap (`checkout-spec`, key `loadbench.yaml`), and apply the LoadTest
+kubectl apply -f deploy/operator/crds.json
+kubectl apply -f deploy/operator/policy-configmap.yaml -f deploy/operator/rbac.yaml -f deploy/operator/deployment.yaml
+kubectl create configmap checkout-spec --from-file=loadbench.yaml=examples/http-basic.yaml
+kubectl apply -f examples/operator-loadtest.yaml
 ```
 
 See [Integrations](./integrations.md#3-live-terminal-ui---tui) and [Distributed Cluster](./distributed-cluster.md#6-kubernetes-operator-loadbench-operator).

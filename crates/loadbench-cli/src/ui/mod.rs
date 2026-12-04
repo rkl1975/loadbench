@@ -162,6 +162,8 @@ pub struct LiveMetricsEvent {
     pub breaker_margins: Vec<BreakerMargin>,
     #[serde(default)]
     pub policy_max_rps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_error: Option<String>,
 }
 
 impl Default for LiveMetricsEvent {
@@ -186,6 +188,7 @@ impl Default for LiveMetricsEvent {
             recent_errors: Vec::new(),
             breaker_margins: Vec::new(),
             policy_max_rps: None,
+            upstream_error: None,
         }
     }
 }
@@ -2325,5 +2328,80 @@ mod tests {
         assert!(!html.contains("${w."));
         assert!(!html.contains("${r."));
         assert!(!html.contains("${t}"));
+    }
+
+    #[test]
+    fn embedded_index_html_meets_a11y_and_session_gating_requirements() {
+        let asset = UiAssets::get("index.html").expect("index.html embedded");
+        let html = std::str::from_utf8(asset.data.as_ref()).expect("valid UTF-8 index.html");
+
+        // Low-6: <main> landmark placed between </header> and <footer>
+        let header_end = html.find("</header>").expect("</header>");
+        let main_start = html.find("<main>").expect("<main>");
+        let main_end = html.find("</main>").expect("</main>");
+        let footer_start = html.find("<footer>").expect("<footer>");
+        assert!(header_end < main_start && main_start < main_end && main_end < footer_start);
+
+        // Low-6: #btn-refresh-history has type="button"
+        let btn_idx = html
+            .find("id=\"btn-refresh-history\"")
+            .expect("#btn-refresh-history");
+        let btn_open = html[..btn_idx].rfind("<button").expect("<button");
+        let btn_close = btn_idx + html[btn_idx..].find('>').expect(">");
+        assert!(
+            html[btn_open..btn_close].contains("type=\"button\""),
+            "#btn-refresh-history must declare type=\"button\""
+        );
+
+        // Low-6: #history-feedback is a polite status live region
+        let hist_fb_idx = html
+            .find("id=\"history-feedback\"")
+            .expect("#history-feedback");
+        let hist_fb_close = hist_fb_idx + html[hist_fb_idx..].find('>').expect(">");
+        let hist_fb_tag = &html[hist_fb_idx..hist_fb_close];
+        assert!(hist_fb_tag.contains("role=\"status\""));
+        assert!(hist_fb_tag.contains("aria-live=\"polite\""));
+
+        // Low-6: Historical Runs table uses aria-label, table-wrap, and scope="col" on all 10 <th>
+        assert!(html.contains("<table aria-label=\"Historical runs\">"));
+        let hist_body_idx = html.find("id=\"history-body\"").expect("#history-body");
+        let hist_thead_start = html[..hist_body_idx].rfind("<thead>").expect("<thead>");
+        let hist_thead_end = html[..hist_body_idx].rfind("</thead>").expect("</thead>");
+        let hist_thead = &html[hist_thead_start..hist_thead_end];
+        assert!(!hist_thead.contains("<th>"), "bare <th> without scope=col");
+        assert_eq!(hist_thead.matches("<th scope=\"col\">").count(), 10);
+
+        // Low-6: invalid RPS click handler surfaces error in #control-feedback
+        let scale_start = html
+            .find("getElementById('btn-scale')")
+            .expect("btn-scale listener");
+        let scale_end = scale_start
+            + html[scale_start..]
+                .find("getElementById('btn-pause')")
+                .expect("btn-pause listener");
+        let scale_block = &html[scale_start..scale_end];
+        assert!(scale_block.contains("control-feedback"));
+        assert!(scale_block.contains("Number.isInteger"));
+
+        // Medium-7: initSession returns boolean, surfaces errors, and gates connectSse()
+        let init_start = html
+            .find("async function initSession()")
+            .expect("initSession");
+        let init_end = init_start
+            + html[init_start..]
+                .find("function renderPolyline(")
+                .expect("renderPolyline");
+        let init_block = &html[init_start..init_end];
+        assert!(init_block.contains("return false;"));
+        assert!(init_block.contains("return true;"));
+        assert!(init_block.contains("control-feedback"));
+
+        let startup_idx = html
+            .find("initSession().then((ok)")
+            .expect("gated startup initSession().then((ok)");
+        let startup_tail = &html[startup_idx..];
+        let if_ok = startup_tail.find("if (ok)").expect("if (ok)");
+        let sse_call = startup_tail.find("connectSse()").expect("connectSse()");
+        assert!(if_ok < sse_call);
     }
 }

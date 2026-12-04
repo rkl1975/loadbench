@@ -11,8 +11,9 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::{
-    Container, EnvVar, EnvVarSource, KeyToPath, ObjectFieldSelector, PodSpec, PodTemplateSpec,
-    ResourceRequirements, SecretKeySelector, SecretVolumeSource, Volume, VolumeMount,
+    ConfigMapVolumeSource, Container, EnvVar, EnvVarSource, KeyToPath, ObjectFieldSelector,
+    PodSpec, PodTemplateSpec, ResourceRequirements, SecretKeySelector, SecretVolumeSource, Volume,
+    VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::api::{Patch, PatchParams};
@@ -25,10 +26,12 @@ use crate::crd::{ClusterPhase, LoadTestCluster};
 use crate::error::{OperatorError, Result};
 use crate::naming::{
     COORDINATOR_PORT, FIELD_MANAGER, LABEL_CLUSTER, LABEL_ROLE, ROLE_WORKER, SECRET_KEY_CA_CRT,
-    SECRET_KEY_JOIN_TOKEN, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY,
+    SECRET_KEY_CA_PIN, SECRET_KEY_JOIN_TOKEN, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY,
     cluster_coordinator_service, cluster_mtls_secret, cluster_pool_deployment, coordinator_dns,
 };
 use crate::podsec::harden_pod_spec;
+use crate::policy::POLICY_CONFIGMAP_KEY;
+use crate::reconcile_loadtest::POLICY_MOUNT;
 
 /// Standard `app.kubernetes.io/name` label (selected by `deploy/k8s/networkpolicy.yaml`).
 pub const LABEL_APP_NAME: &str = "app.kubernetes.io/name";
@@ -196,6 +199,18 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
             }),
             ..Default::default()
         },
+        EnvVar {
+            name: "CA_PIN_SHA256".to_string(),
+            value_from: Some(EnvVarSource {
+                secret_key_ref: Some(SecretKeySelector {
+                    name: secret.clone(),
+                    key: SECRET_KEY_CA_PIN.to_string(),
+                    optional: Some(false),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
     ];
     if let Some(max_runs) = ltc.spec.max_runs_per_worker {
         env.push(EnvVar {
@@ -217,6 +232,10 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
             format!("{MTLS_MOUNT}/{SECRET_KEY_WORKER_CRT}"),
             "--key".to_string(),
             format!("{MTLS_MOUNT}/{SECRET_KEY_WORKER_KEY}"),
+            "--ca-pin".to_string(),
+            "$(CA_PIN_SHA256)".to_string(),
+            "--policy".to_string(),
+            format!("{POLICY_MOUNT}/{POLICY_CONFIGMAP_KEY}"),
             "--worker-id".to_string(),
             "$(POD_NAME)".to_string(),
         ]),
@@ -226,41 +245,60 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
             .resources
             .clone()
             .or_else(|| Some(ResourceRequirements::default())),
-        volume_mounts: Some(vec![VolumeMount {
-            name: "mtls".to_string(),
-            mount_path: MTLS_MOUNT.to_string(),
-            read_only: Some(true),
-            ..Default::default()
-        }]),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "mtls".to_string(),
+                mount_path: MTLS_MOUNT.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            },
+            VolumeMount {
+                name: "policy".to_string(),
+                mount_path: POLICY_MOUNT.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            },
+        ]),
         ..Default::default()
     };
     let mut pod = PodSpec {
         containers: vec![container],
-        volumes: Some(vec![Volume {
-            name: "mtls".to_string(),
-            secret: Some(SecretVolumeSource {
-                secret_name: Some(secret),
-                default_mode: Some(0o440),
-                // Only worker material: the pool Secret also holds the operator and
-                // coordinator keys, which must never reach a worker pod.
-                items: Some(
-                    [
-                        SECRET_KEY_CA_CRT,
-                        SECRET_KEY_WORKER_CRT,
-                        SECRET_KEY_WORKER_KEY,
-                    ]
-                    .iter()
-                    .map(|k| KeyToPath {
-                        key: (*k).to_string(),
-                        path: (*k).to_string(),
-                        mode: None,
-                    })
-                    .collect(),
-                ),
-                optional: Some(false),
-            }),
-            ..Default::default()
-        }]),
+        volumes: Some(vec![
+            Volume {
+                name: "mtls".to_string(),
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(secret),
+                    default_mode: Some(0o440),
+                    // Only worker material: the pool Secret also holds the operator and
+                    // coordinator keys, which must never reach a worker pod.
+                    items: Some(
+                        [
+                            SECRET_KEY_CA_CRT,
+                            SECRET_KEY_WORKER_CRT,
+                            SECRET_KEY_WORKER_KEY,
+                        ]
+                        .iter()
+                        .map(|k| KeyToPath {
+                            key: (*k).to_string(),
+                            path: (*k).to_string(),
+                            mode: None,
+                        })
+                        .collect(),
+                    ),
+                    optional: Some(false),
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "policy".to_string(),
+                config_map: Some(ConfigMapVolumeSource {
+                    name: ctx.config.policy_configmap.clone(),
+                    optional: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ]),
         ..Default::default()
     };
     harden_pod_spec(&mut pod);

@@ -82,7 +82,7 @@ Certificates from `v0.7` have no `OU` and are rejected under mTLS. Re-run `loadb
 ### `coordinator --ui-bind` / `ui --attach` Refuses to Start or Shows an Empty Error Tail
 
 - A non-loopback `--ui-bind` requires `--ui-bearer-token` (or `LOADBENCH_UI_TOKEN`); open the dashboard as `http://host:port/#token=<TOKEN>`. Add custom hostnames with `--ui-allow-hosts`.
-- `ui --attach` needs `--ca`, an **operator** `--cert` / `--key`, and optionally `--ca-pin`.
+- `ui --attach` requires `--ca`, an **operator** `--cert` / `--key`, and `--ca-pin <SHA256>` (all four are mandatory; missing any exits `3`).
 - In cluster mode the error tail (`recent_errors`) is empty by design (workers do not ship error records), and a long pause is never auto-aborted: use Resume or Stop.
 
 ### Kubernetes Operator: `LoadTest` Stuck in `Pending` or `Failed`

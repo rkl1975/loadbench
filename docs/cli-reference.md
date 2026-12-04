@@ -333,7 +333,7 @@ Usage: loadbench certs [OPTIONS]
 Usage: loadbench coordinator [OPTIONS]
 ```
 
-- `--listen <ADDR>` (default `127.0.0.1:50051`), `--ca <CA>`, `--cert <CERT>`, `--key <KEY>`, `--token <TOKEN>`
+- `--listen <ADDR>` (default `127.0.0.1:50051`), `--ca <CA>`, `--cert <CERT>`, `--key <KEY>`, `--token <TOKEN>` (`$LOADBENCH_JOIN_TOKEN`, supports `ca256:<sha256>:<secret>`)
 - `--heartbeat-interval <DUR>` (default `5s`; 3x dead-man lease = `15s`)
 - `--on-worker-drop <MODE>` (`abort`, `continue`, or `rebalance`; default `abort`)
 - `--ui-bind <ADDR>` — Serve the live dashboard from the coordinator (`--features dashboard`) with Pause/Resume/scale/stop, worker table, per-step latency, error tail, and breaker margins. Binding a non-loopback address **requires** `--ui-bearer-token` (or `LOADBENCH_UI_TOKEN`).
@@ -387,8 +387,8 @@ Usage: loadbench ui [OPTIONS]
 | Variable | Used By | Purpose |
 | :--- | :--- | :--- |
 | `LOADBENCH_MCP_TOKEN` | `loadbench mcp --http` | Bearer auth secret when `--bearer-token` is omitted |
-| `LOADBENCH_UI_TOKEN` | `loadbench ui` | Bearer auth secret when `--bearer-token` is omitted |
-| `LOADBENCH_JOIN_TOKEN` | `loadbench worker` | Join token when `--token` is omitted |
+| `LOADBENCH_UI_TOKEN` | `loadbench ui`, `loadbench coordinator --ui-bind` | Bearer auth secret when `--bearer-token` / `--ui-bearer-token` is omitted |
+| `LOADBENCH_JOIN_TOKEN` | `loadbench coordinator`, `loadbench worker` | Join token when `--token` is omitted |
 | `LOADBENCH_MAX_RUNS` | `loadbench worker` | Same as `--max-runs` (warm worker serves `N` runs, then exits) |
 | `POD_NAMESPACE` / `POD_NAME` | `loadbench-operator` | Operator namespace / leader-election identity (downward API) |
 | `RUST_TEST_THREADS` | `cargo test` | Set to `1` locally to eliminate CPU contention on microsecond timer tests |

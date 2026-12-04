@@ -137,6 +137,15 @@ pub struct CoordinatorUiArgs {
     /// Run history directory shown by the dashboard (default: ~/.loadbench/runs)
     #[arg(long, value_name = "PATH", requires = "ui_bind")]
     pub ui_runs_dir: Option<PathBuf>,
+    /// PEM certificate chain to serve the dashboard over HTTPS (with --ui-tls-key)
+    #[arg(long, value_name = "PATH", requires = "ui_bind")]
+    pub ui_tls_cert: Option<PathBuf>,
+    /// PEM private key for --ui-tls-cert
+    #[arg(long, value_name = "PATH", requires = "ui_bind")]
+    pub ui_tls_key: Option<PathBuf>,
+    /// Explicitly allow a plain-HTTP dashboard on a non-loopback --ui-bind (unsafe)
+    #[arg(long, requires = "ui_bind")]
+    pub ui_allow_insecure_http: bool,
     /// Interactive terminal console with live cluster controls (requires the `tui` feature)
     #[arg(long)]
     pub tui: bool,
@@ -629,6 +638,18 @@ fn prepare_coordinator_ui(ui: &CoordinatorUiArgs) -> Result<CoordinatorUiConfig,
                 &ui.ui_allow_hosts,
                 &ui.ui_allow_origins,
                 OperatorPolicy::default(),
+                crate::ui::DashboardSecurityOptions {
+                    tls: crate::ui::UiTlsConfig::from_flags(
+                        ui.ui_tls_cert.as_deref(),
+                        ui.ui_tls_key.as_deref(),
+                    )
+                    .map_err(|msg| {
+                        eprintln!("error: {msg}");
+                        ExitCode::from(3)
+                    })?,
+                    allow_insecure_http: ui.ui_allow_insecure_http,
+                    oidc: None,
+                },
             )
             .map(Some)
             .map_err(|msg| {

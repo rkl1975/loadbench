@@ -10,6 +10,8 @@ pub mod merge;
 pub mod observe;
 pub mod worker_reset;
 
+pub use authz::{JwksFetchFn, OidcVerifier, transport_jwks_fetcher, validate_oidc_config};
+
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.
 #[allow(clippy::result_large_err, clippy::large_enum_variant)]
 pub mod pb {

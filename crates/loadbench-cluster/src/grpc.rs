@@ -13,7 +13,7 @@ use loadbench_core::config::{
 };
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, SsrfPolicy};
+use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Role, SsrfPolicy};
 #[cfg(feature = "telemetry")]
 use loadbench_core::safety::{Redactor, canonicalize_ip, ssrf_policy_for_telemetry};
 #[cfg(feature = "telemetry")]
@@ -33,8 +33,9 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server,
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::authz::{
-    PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential, mint_session_token,
-    peer_auth_from_request, require_operator, require_worker, require_worker_cert,
+    OidcVerifier, PeerAuth, SESSION_TOKEN_METADATA, SessionBinding, WorkerCredential,
+    bearer_token_from_metadata, control_role_from_peer, mint_session_token, oidc_error_status,
+    peer_auth_from_request, require_operator, require_role, require_worker, require_worker_cert,
     session_token_from_metadata, verify_session_token, verify_session_token_for_peer,
 };
 use crate::coordinator::{
@@ -138,6 +139,8 @@ pub struct CoordinatorState {
     paused: AtomicBool,
     /// Pooled-worker session bindings keyed by `worker_id` (M8 #135).
     session_bindings: std::sync::Mutex<HashMap<String, SessionBinding>>,
+    /// Optional OIDC bearer verifier for control RPCs (M9 #148).
+    oidc: Option<Arc<OidcVerifier>>,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
 }
@@ -201,6 +204,7 @@ impl CoordinatorState {
             operator_policy: OperatorPolicy::default(),
             paused: AtomicBool::new(false),
             session_bindings: std::sync::Mutex::new(HashMap::new()),
+            oidc: None,
             #[cfg(feature = "telemetry")]
             active_metrics_server_addr: std::sync::Mutex::new(None),
         }
@@ -211,6 +215,20 @@ impl CoordinatorState {
     pub fn with_operator_policy(mut self, policy: OperatorPolicy) -> Self {
         self.operator_policy = policy;
         self
+    }
+
+    /// Builder: accept `authorization: Bearer <jwt>` on control RPCs, verified by `verifier`
+    /// (M9 #148). Operator mTLS keeps working (as `admin`); plaintext peers then need a token.
+    #[must_use]
+    pub fn with_oidc_verifier(mut self, verifier: Arc<OidcVerifier>) -> Self {
+        self.oidc = Some(verifier);
+        self
+    }
+
+    /// Configured OIDC control-RPC verifier, if any.
+    #[must_use]
+    pub fn oidc_verifier(&self) -> Option<&Arc<OidcVerifier>> {
+        self.oidc.as_ref()
     }
 
     /// Builder: record the global `abort_on` error-rate threshold so live events can report
@@ -1335,9 +1353,44 @@ impl CoordinatorService {
         peer_auth_from_request(request, self.mtls_required)
     }
 
-    /// Control RPC gate (`ObserveCluster`, `ScaleRate`, `Pause`, `Resume`, `Stop`).
-    fn authorize_operator<T>(&self, request: &Request<T>) -> Result<(), Status> {
-        require_operator(&self.peer_auth(request)?)
+    /// Control RPC gate (`ObserveCluster` needs `viewer+`; `ScaleRate`, `Pause`, `Resume`,
+    /// `Stop` need `operator+`). Returns the caller's role.
+    ///
+    /// * Without OIDC: unchanged M8 behaviour (operator mTLS or plaintext peers, as `admin`).
+    /// * With OIDC: an operator certificate is `admin`; a worker certificate is always denied;
+    ///   otherwise an `authorization: Bearer <jwt>` is required (`UNAUTHENTICATED` when
+    ///   missing/invalid/expired, `PERMISSION_DENIED` for an insufficient role).
+    async fn authorize_control<T>(
+        &self,
+        request: &Request<T>,
+        required: Role,
+        rpc: &str,
+    ) -> Result<Role, Status> {
+        let Some(verifier) = self.state.oidc.as_ref() else {
+            require_operator(&self.peer_auth(request)?)?;
+            return Ok(Role::Admin);
+        };
+        let has_cert = request.peer_certs().is_some_and(|c| !c.is_empty());
+        if self.mtls_required
+            && has_cert
+            && let PeerAuth::Mtls(id) = self.peer_auth(request)?
+            && let Some(decision) = control_role_from_peer(&id)
+        {
+            let role = decision?;
+            require_role(role, required, rpc)?;
+            return Ok(role);
+        }
+        let Some(token) = bearer_token_from_metadata(request.metadata())? else {
+            return Err(Status::unauthenticated(
+                "control RPCs require an operator certificate (OU=loadbench-operator) or an OIDC bearer token",
+            ));
+        };
+        let identity = verifier
+            .verify(token)
+            .await
+            .map_err(|e| oidc_error_status(&e))?;
+        require_role(identity.role, required, rpc)?;
+        Ok(identity.role)
     }
 
     /// Worker RPC gate. Pool credentials must also present the session token minted at
@@ -1711,7 +1764,8 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ScaleRateRequest>,
     ) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "ScaleRate")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
@@ -1736,7 +1790,8 @@ impl ClusterService for CoordinatorService {
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "Stop")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.as_str()
@@ -1757,7 +1812,8 @@ impl ClusterService for CoordinatorService {
     }
 
     async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "Pause")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1782,7 +1838,8 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ResumeRequest>,
     ) -> Result<Response<ControlAck>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Operator, "Resume")
+            .await?;
         let req = request.into_inner();
         let run_id = if req.run_id.is_empty() {
             self.state.run_id.clone()
@@ -1809,7 +1866,8 @@ impl ClusterService for CoordinatorService {
         &self,
         request: Request<ObserveClusterRequest>,
     ) -> Result<Response<Self::ObserveClusterStream>, Status> {
-        self.authorize_operator(&request)?;
+        self.authorize_control(&request, Role::Viewer, "ObserveCluster")
+            .await?;
         let req = request.into_inner();
         if !req.run_id.is_empty() && req.run_id != self.state.run_id {
             return Err(Status::not_found(format!("unknown run '{}'", req.run_id)));
@@ -1998,12 +2056,19 @@ pub async fn spawn_coordinator_server(
     let incoming = TcpListenerStream::new(listener);
 
     let mtls_required = tls.is_some();
+    // With OIDC, control-plane clients may authenticate by bearer token alone, so the TLS
+    // layer makes client certificates optional; worker RPCs still demand a verified
+    // `OU=loadbench-worker` certificate in `peer_auth_from_request` (M9 #148).
+    let client_cert_optional = state.oidc_verifier().is_some();
     let mut builder = Server::builder();
     if let Some(tls_cfg) = tls {
         // Copies are handed to tonic; `tls_cfg` zeroizes its own buffers on drop.
         let identity = Identity::from_pem(&tls_cfg.server_cert_pem, &tls_cfg.server_key_pem);
         let ca = Certificate::from_pem(&tls_cfg.ca_cert_pem);
-        let server_tls = ServerTlsConfig::new().identity(identity).client_ca_root(ca);
+        let server_tls = ServerTlsConfig::new()
+            .identity(identity)
+            .client_ca_root(ca)
+            .client_auth_optional(client_cert_optional);
         builder = builder.tls_config(server_tls)?;
     }
 

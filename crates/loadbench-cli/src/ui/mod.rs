@@ -1,6 +1,11 @@
 //! Embedded `axum` + `rust-embed` Web Dashboard (`loadbench ui`) with SSE live
 //! metrics streaming, historical `RunReport` trends, `Host`/`Origin`/Bearer auth,
 //! and ephemeral CSRF token protection on mutating endpoints.
+//!
+//! M9 #148: optional HTTPS (`--tls-cert`/`--tls-key`), OIDC/JWKS bearer verification
+//! (`--oidc-issuer`, `--jwks-url`, `--oidc-audience`, `--oidc-role-claim`), and
+//! `viewer`/`operator`/`admin` RBAC. A request carrying more than one `Host` or `Origin`
+//! header is rejected with `400 Bad Request` (`duplicate_header`) before any other check.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -20,7 +25,10 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use loadbench_core::engine::{BreakerMargin, ErrorTailEntry, StepLatencySnapshot};
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, canonicalize_ip};
+use loadbench_core::safety::{
+    DEFAULT_ROLE_CLAIM, OidcConfig, OperatorCliOverrides, OperatorPolicy, Redactor, Role,
+    canonicalize_ip,
+};
 use loadbench_report::{ReportError, RunHistoryStore, RunReport, TrendPoint, TrendQuery};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -32,6 +40,9 @@ use tower::{Layer, Service};
 
 #[cfg(feature = "cluster")]
 pub mod attach;
+pub mod oidc;
+
+pub use oidc::{AuthenticatedRole, UiOidcVerifier, UiTlsConfig};
 
 #[derive(RustEmbed)]
 #[folder = "src/ui/assets/"]
@@ -93,6 +104,28 @@ pub struct UiArgs {
     /// feature and --attach).
     #[arg(long)]
     pub tui: bool,
+    /// PEM certificate chain for serving the dashboard over HTTPS (with --tls-key).
+    #[arg(long, value_name = "PATH")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key for --tls-cert.
+    #[arg(long, value_name = "PATH")]
+    pub tls_key: Option<PathBuf>,
+    /// Explicitly allow plain HTTP when OIDC is enabled or the bind is non-loopback (unsafe).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+    /// OIDC issuer (`iss`) accepted for dashboard bearer tokens (requires --jwks-url and
+    /// --oidc-audience; TLS required).
+    #[arg(long, value_name = "URL")]
+    pub oidc_issuer: Option<String>,
+    /// JWKS URL used to verify OIDC tokens (mandatory with OIDC; no discovery).
+    #[arg(long, value_name = "URL")]
+    pub jwks_url: Option<String>,
+    /// Required OIDC audience (`aud`).
+    #[arg(long, value_name = "AUD")]
+    pub oidc_audience: Option<String>,
+    /// Dotted claim path holding the viewer/operator/admin role(s).
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_ROLE_CLAIM)]
+    pub oidc_role_claim: String,
 }
 
 impl Default for UiArgs {
@@ -113,6 +146,13 @@ impl Default for UiArgs {
             ca_pin: None,
             run_id: None,
             tui: false,
+            tls_cert: None,
+            tls_key: None,
+            allow_insecure_http: false,
+            oidc_issuer: None,
+            jwks_url: None,
+            oidc_audience: None,
+            oidc_role_claim: DEFAULT_ROLE_CLAIM.to_string(),
         }
     }
 }
@@ -239,9 +279,33 @@ pub struct DashboardConfig {
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
     pub policy: OperatorPolicy,
+    /// HTTPS listener (`--tls-cert`/`--tls-key`); `None` serves plain HTTP.
+    pub tls: Option<UiTlsConfig>,
+    /// Explicit opt-in to plain HTTP for OIDC or non-loopback binds (`--allow-insecure-http`).
+    pub allow_insecure_http: bool,
+    /// OIDC bearer verifier (`--oidc-issuer`/`--jwks-url`/`--oidc-audience`).
+    pub oidc: Option<Arc<UiOidcVerifier>>,
+}
+
+/// TLS / OIDC options for [`build_dashboard_config`].
+#[derive(Debug, Clone, Default)]
+pub struct DashboardSecurityOptions {
+    /// HTTPS listener configuration.
+    pub tls: Option<UiTlsConfig>,
+    /// Explicit opt-in to plain HTTP for OIDC or non-loopback binds.
+    pub allow_insecure_http: bool,
+    /// OIDC relying-party configuration (JWKS fetched under the dashboard policy's
+    /// `ssrf_policy_for_idp`).
+    pub oidc: Option<OidcConfig>,
 }
 
 impl DashboardConfig {
+    /// `https` when TLS is configured, else `http`.
+    #[must_use]
+    pub fn scheme(&self) -> &'static str {
+        if self.tls.is_some() { "https" } else { "http" }
+    }
+
     /// Construct a default `Host` allowlist for the given socket address.
     pub fn default_hosts(addr: SocketAddr) -> Vec<String> {
         let port = addr.port();
@@ -266,12 +330,16 @@ impl DashboardConfig {
     }
 
     /// Construct a default same-origin `Origin` allowlist for the given socket address.
-    pub fn default_origins(addr: SocketAddr) -> Vec<String> {
+    ///
+    /// With `tls` only `https://` origins are emitted (never `http://`), so a plain-HTTP page
+    /// cannot drive an HTTPS dashboard.
+    pub fn default_origins(addr: SocketAddr, tls: bool) -> Vec<String> {
+        let scheme = if tls { "https" } else { "http" };
         let port = addr.port();
         let mut origins = vec![
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-            format!("http://[::1]:{port}"),
+            format!("{scheme}://127.0.0.1:{port}"),
+            format!("{scheme}://localhost:{port}"),
+            format!("{scheme}://[::1]:{port}"),
         ];
         let ip = addr.ip();
         if !ip.is_loopback() && !ip.is_unspecified() {
@@ -279,27 +347,44 @@ impl DashboardConfig {
                 std::net::IpAddr::V4(v4) => v4.to_string(),
                 std::net::IpAddr::V6(v6) => format!("[{v6}]"),
             };
-            origins.push(format!("http://{ip_str}:{port}"));
+            origins.push(format!("{scheme}://{ip_str}:{port}"));
         }
         origins
     }
 
-    /// Validate that non-loopback bindings have a non-empty bearer token configured.
+    /// Validate bind / authentication / transport safety:
+    ///
+    /// * non-loopback binds need authentication (a non-empty bearer token or OIDC);
+    /// * OIDC or a non-loopback bind needs TLS (`--tls-cert`/`--tls-key`) unless
+    ///   `--allow-insecure-http` is given explicitly;
+    /// * plain loopback HTTP without OIDC is unchanged.
     ///
     /// The bind IP is canonicalized first so an IPv4-mapped IPv6 address
     /// (`::ffff:10.0.0.1`) cannot bypass the check; `::ffff:127.0.0.1` stays loopback.
     pub fn validate_bind_and_auth(&self) -> Result<(), String> {
-        if !canonicalize_ip(self.bind.ip()).is_loopback() {
+        let non_loopback = !canonicalize_ip(self.bind.ip()).is_loopback();
+        if non_loopback {
             let has_token = self
                 .bearer_token
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty());
-            if !has_token {
+            if !has_token && self.oidc.is_none() {
                 return Err(format!(
-                    "refusing to bind non-loopback address {} without bearer authentication (--bearer-token or LOADBENCH_UI_TOKEN)",
+                    "refusing to bind non-loopback address {} without bearer authentication (--bearer-token, LOADBENCH_UI_TOKEN, or OIDC)",
                     self.bind
                 ));
             }
+        }
+        if (non_loopback || self.oidc.is_some()) && self.tls.is_none() && !self.allow_insecure_http
+        {
+            let why = if self.oidc.is_some() {
+                "OIDC bearer authentication".to_string()
+            } else {
+                format!("non-loopback address {}", self.bind)
+            };
+            return Err(format!(
+                "refusing to serve the dashboard over plain HTTP with {why}: configure --tls-cert and --tls-key (or pass --allow-insecure-http explicitly)"
+            ));
         }
         Ok(())
     }
@@ -421,9 +506,80 @@ struct SecurityConfig {
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     sse_ticket: String,
+    oidc: Option<Arc<UiOidcVerifier>>,
+}
+
+/// Why a request failed authentication / authorization.
+enum AuthFailure {
+    /// HTTP 401 (`message` is token-free).
+    Unauthorized(String),
+    /// HTTP 403 (`message` is token-free).
+    Forbidden(String),
 }
 
 impl SecurityConfig {
+    fn static_bearer(&self) -> Option<&str> {
+        self.bearer_token
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// Any credential is required on non-public routes.
+    fn auth_required(&self) -> bool {
+        self.static_bearer().is_some() || self.oidc.is_some()
+    }
+
+    /// Resolve the caller's role: static `--bearer-token` (constant-time, `admin`) first,
+    /// then OIDC verification; the SSE cookie authorizes `GET /api/events` only (`viewer`).
+    async fn resolve_role(
+        &self,
+        headers: &HeaderMap,
+        sse_route: bool,
+    ) -> Result<Role, AuthFailure> {
+        let mut values = headers.get_all(header::AUTHORIZATION).iter();
+        let first = values.next();
+        if values.next().is_some() {
+            return Err(AuthFailure::Unauthorized(
+                "multiple Authorization headers".to_string(),
+            ));
+        }
+        let token = first
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim())
+            .filter(|t| !t.is_empty());
+        if let Some(token) = token {
+            if let Some(expected) = self.static_bearer()
+                && constant_time_eq(expected, token)
+            {
+                return Ok(Role::Admin);
+            }
+            if let Some(oidc) = &self.oidc {
+                return match oidc.verify(token).await {
+                    Ok(identity) => Ok(identity.role),
+                    Err(err) if err.http_status() == 403 => Err(AuthFailure::Forbidden(
+                        "token carries no recognized role (viewer|operator|admin)".to_string(),
+                    )),
+                    Err(_) => Err(AuthFailure::Unauthorized(
+                        "invalid or expired bearer token".to_string(),
+                    )),
+                };
+            }
+            return Err(AuthFailure::Unauthorized(
+                "missing or invalid bearer token".to_string(),
+            ));
+        }
+        // EventSource cannot send headers: the SSE stream alone also accepts the
+        // HttpOnly SameSite=Strict cookie minted by an authenticated /api/session.
+        if first.is_none() && sse_route && self.sse_cookie_matches(headers) {
+            return Ok(Role::Viewer);
+        }
+        Err(AuthFailure::Unauthorized(
+            "missing or invalid bearer token".to_string(),
+        ))
+    }
+
     fn host_allowed(&self, host: &str) -> bool {
         let host = host.trim();
         self.allowed_hosts
@@ -436,16 +592,6 @@ impl SecurityConfig {
         self.allowed_origins
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(origin))
-    }
-
-    fn bearer_matches(&self, auth_header: &str) -> bool {
-        let Some(expected) = self.bearer_token.as_deref() else {
-            return false;
-        };
-        let Some(provided) = auth_header.strip_prefix("Bearer ") else {
-            return false;
-        };
-        constant_time_eq(expected, provided)
     }
 
     /// `true` when a `Cookie` header carries the [`SSE_COOKIE_NAME`] ticket.
@@ -518,14 +664,25 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<Body>) -> Self::Future {
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         let security = Arc::clone(&self.security);
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
-            let host_ok = req
-                .headers()
-                .get(header::HOST)
+            // Exactly one Host header, and at most one Origin header (400 otherwise), so a
+            // proxy and the dashboard can never disagree about which value was checked.
+            let (host, host_dup) = single_header(req.headers(), &header::HOST);
+            let (origin, origin_dup) = single_header(req.headers(), &header::ORIGIN);
+            if host_dup || origin_dup {
+                let which = if host_dup { "Host" } else { "Origin" };
+                return Ok(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "duplicate_header",
+                    &format!("multiple {which} headers"),
+                    false,
+                ));
+            }
+            let host_ok = host
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|h| security.host_allowed(h));
             if !host_ok {
@@ -537,7 +694,7 @@ where
                 ));
             }
 
-            if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+            if let Some(origin_val) = origin {
                 let origin_ok = origin_val
                     .to_str()
                     .ok()
@@ -552,35 +709,63 @@ where
                 }
             }
 
-            let has_bearer = security
-                .bearer_token
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty());
-            if has_bearer && !is_public_asset_request(req.method(), req.uri().path()) {
-                let auth_ok = req
-                    .headers()
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|a| security.bearer_matches(a));
-                // EventSource cannot send headers: the SSE stream alone also accepts the
-                // HttpOnly SameSite=Strict cookie minted by an authenticated /api/session.
-                let sse_cookie_ok = !auth_ok
-                    && req.method() == axum::http::Method::GET
-                    && req.uri().path() == "/api/events"
-                    && security.sse_cookie_matches(req.headers());
-                if !auth_ok && !sse_cookie_ok {
+            let role = if security.auth_required()
+                && !is_public_asset_request(req.method(), req.uri().path())
+            {
+                let sse_route =
+                    req.method() == axum::http::Method::GET && req.uri().path() == "/api/events";
+                let role = match security.resolve_role(req.headers(), sse_route).await {
+                    Ok(role) => role,
+                    Err(AuthFailure::Unauthorized(msg)) => {
+                        return Ok(json_error_response(
+                            StatusCode::UNAUTHORIZED,
+                            "unauthorized",
+                            &msg,
+                            true,
+                        ));
+                    }
+                    Err(AuthFailure::Forbidden(msg)) => {
+                        return Ok(json_error_response(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            &msg,
+                            false,
+                        ));
+                    }
+                };
+                let required = oidc::required_role(req.method());
+                if role < required {
                     return Ok(json_error_response(
-                        StatusCode::UNAUTHORIZED,
-                        "unauthorized",
-                        "missing or invalid bearer token",
-                        true,
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        &format!(
+                            "role '{role}' may not {} {} (requires '{required}' or higher)",
+                            req.method(),
+                            req.uri().path()
+                        ),
+                        false,
                     ));
                 }
-            }
+                role
+            } else {
+                // No credential configured (loopback-only dashboard): full local control.
+                Role::Admin
+            };
+            req.extensions_mut().insert(AuthenticatedRole(role));
 
             inner.call(req).await
         })
     }
+}
+
+/// First value of `name` and whether it occurs more than once.
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &header::HeaderName,
+) -> (Option<&'a HeaderValue>, bool) {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    (first, values.next().is_some())
 }
 
 fn json_error_response(
@@ -612,6 +797,7 @@ pub fn build_router(state: DashboardState) -> Router {
         allowed_hosts: state.config.allowed_hosts.clone(),
         allowed_origins: state.config.allowed_origins.clone(),
         sse_ticket: (*state.sse_ticket).clone(),
+        oidc: state.config.oidc.clone(),
     });
 
     Router::new()
@@ -674,6 +860,8 @@ struct SessionControls {
 
 #[derive(Serialize)]
 struct SessionResponse {
+    /// Caller's resolved role (`viewer` | `operator` | `admin`).
+    role: &'static str,
     csrf_token: String,
     policy_max_rps: Option<u64>,
     policy_max_in_flight: Option<u64>,
@@ -682,19 +870,25 @@ struct SessionResponse {
     controls: SessionControls,
 }
 
-async fn get_session(State(state): State<DashboardState>) -> Response<Body> {
+async fn get_session(
+    State(state): State<DashboardState>,
+    role: Option<axum::Extension<AuthenticatedRole>>,
+) -> Response<Body> {
+    let role = role.map_or(Role::Admin, |axum::Extension(AuthenticatedRole(r))| r);
+    let can_control = role >= Role::Operator;
     let policy_max_rps = state.policy_max_rps().await;
     let run_id = state.live_metrics.read().await.run_id.clone();
     let mut res = Json(SessionResponse {
+        role: role.as_str(),
         csrf_token: (*state.csrf_token).clone(),
         policy_max_rps,
         policy_max_in_flight: state.config.policy.max_in_flight,
         mode: state.mode.as_str(),
         run_id,
         controls: SessionControls {
-            scale: true,
-            pause: true,
-            stop: true,
+            scale: can_control,
+            pause: can_control,
+            stop: can_control,
         },
     })
     .into_response();
@@ -1248,6 +1442,17 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         OperatorPolicy::from_cli(&cli_overrides)
     };
 
+    let security = DashboardSecurityOptions {
+        tls: UiTlsConfig::from_flags(args.tls_cert.as_deref(), args.tls_key.as_deref())?,
+        allow_insecure_http: args.allow_insecure_http,
+        oidc: oidc::oidc_config_from_flags(
+            args.oidc_issuer.as_deref(),
+            args.jwks_url.as_deref(),
+            args.oidc_audience.as_deref(),
+            &args.oidc_role_claim,
+        )?,
+    };
+
     build_dashboard_config(
         args.bind,
         args.runs_dir.clone(),
@@ -1255,11 +1460,14 @@ pub fn config_from_args(args: &UiArgs) -> Result<DashboardConfig, String> {
         &args.allow_hosts,
         &args.allow_origins,
         policy,
+        security,
     )
 }
 
 /// Build and validate a [`DashboardConfig`] (shared by `loadbench ui` and
 /// `loadbench coordinator --ui-bind`). `bearer_token` falls back to `LOADBENCH_UI_TOKEN`.
+///
+/// OIDC JWKS fetches are pinned by `ssrf_policy_for_idp(&policy, [issuer, jwks hosts])`.
 pub fn build_dashboard_config(
     bind: SocketAddr,
     runs_dir: Option<PathBuf>,
@@ -1267,7 +1475,17 @@ pub fn build_dashboard_config(
     extra_hosts: &[String],
     extra_origins: &[String],
     policy: OperatorPolicy,
+    security: DashboardSecurityOptions,
 ) -> Result<DashboardConfig, String> {
+    let DashboardSecurityOptions {
+        tls,
+        allow_insecure_http,
+        oidc,
+    } = security;
+    let oidc = match oidc {
+        Some(cfg) => Some(Arc::new(UiOidcVerifier::for_idp(cfg, &policy)?)),
+        None => None,
+    };
     let bearer_token = bearer_token
         .or_else(|| std::env::var("LOADBENCH_UI_TOKEN").ok())
         .filter(|t| !t.trim().is_empty());
@@ -1284,7 +1502,7 @@ pub fn build_dashboard_config(
         }
     }
 
-    let mut allowed_origins = DashboardConfig::default_origins(bind);
+    let mut allowed_origins = DashboardConfig::default_origins(bind, tls.is_some());
     for o in extra_origins {
         let trimmed = o.trim();
         if !trimmed.is_empty()
@@ -1305,6 +1523,9 @@ pub fn build_dashboard_config(
         allowed_hosts,
         allowed_origins,
         policy,
+        tls,
+        allow_insecure_http,
+        oidc,
     };
     cfg.validate_bind_and_auth()?;
     Ok(cfg)
@@ -1329,7 +1550,7 @@ pub async fn spawn_dashboard_server(
                 cfg.allowed_hosts.push(h);
             }
         }
-        for o in DashboardConfig::default_origins(actual) {
+        for o in DashboardConfig::default_origins(actual, cfg.tls.is_some()) {
             if !cfg
                 .allowed_origins
                 .iter()
@@ -1340,7 +1561,13 @@ pub async fn spawn_dashboard_server(
         }
         state.config = Arc::new(cfg);
     }
+    let tls = state.config.tls.clone();
     let app = build_router(state);
+    if let Some(tls) = tls {
+        let handle =
+            tokio::spawn(async move { oidc::serve_tls(listener, app, &tls, shutdown).await });
+        return Ok((addr, handle));
+    }
     let handle = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -1395,6 +1622,7 @@ pub fn execute_ui(args: &UiArgs) -> ExitCode {
     };
 
     let bind_addr = config.bind;
+    let scheme = config.scheme();
     let runs_dir = config.runs_dir.clone();
     let state = match DashboardState::try_new(config) {
         Ok(s) => s,
@@ -1428,7 +1656,7 @@ pub fn execute_ui(args: &UiArgs) -> ExitCode {
                     return ExitCode::from(4);
                 }
             };
-        eprintln!("loadbench dashboard listening on http://{actual_addr}");
+        eprintln!("loadbench dashboard listening on {scheme}://{actual_addr}");
 
         let _ = tokio::signal::ctrl_c().await;
         let _ = shutdown_tx.send(true);
@@ -1501,11 +1729,14 @@ mod tests {
             runs_dir,
             bearer_token: None,
             allowed_hosts: DashboardConfig::default_hosts(bind),
-            allowed_origins: DashboardConfig::default_origins(bind),
+            allowed_origins: DashboardConfig::default_origins(bind, false),
             policy: OperatorPolicy {
                 max_rps,
                 ..OperatorPolicy::default()
             },
+            tls: None,
+            allow_insecure_http: false,
+            oidc: None,
         };
         DashboardState::try_new(cfg).expect("loopback DashboardState::try_new")
     }
@@ -1535,6 +1766,11 @@ mod tests {
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             policy: OperatorPolicy::default(),
+            tls: None,
+            // M9 #148: non-loopback also needs TLS; opt out so this test isolates the
+            // loopback canonicalization + bearer requirement.
+            allow_insecure_http: true,
+            oidc: None,
         };
         assert!(
             cfg_for("[::ffff:127.0.0.1]:9090", None)
@@ -1598,8 +1834,11 @@ mod tests {
             runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
             bearer_token: Some("tok-dummy-ui".to_string()),
             allowed_hosts: DashboardConfig::default_hosts(bind),
-            allowed_origins: DashboardConfig::default_origins(bind),
+            allowed_origins: DashboardConfig::default_origins(bind, false),
             policy: OperatorPolicy::default(),
+            tls: None,
+            allow_insecure_http: false,
+            oidc: None,
         };
         let app = build_router(DashboardState::try_new(cfg).unwrap());
         let get = |uri: &str, auth: Option<&str>, cookie: Option<&str>| {
@@ -1738,6 +1977,13 @@ mod tests {
             max_rps: None,
             max_in_flight: None,
             ..UiArgs::default()
+        };
+        // M9 #148: a non-loopback bind also needs TLS or an explicit plain-HTTP opt-in.
+        let err = config_from_args(&args).unwrap_err();
+        assert!(err.contains("--tls-cert"), "{err}");
+        let args = UiArgs {
+            allow_insecure_http: true,
+            ..args
         };
         assert!(config_from_args(&args).is_ok());
     }
@@ -1941,8 +2187,11 @@ mod tests {
             runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
             bearer_token: Some("tok_secret".to_string()),
             allowed_hosts: DashboardConfig::default_hosts(bind),
-            allowed_origins: DashboardConfig::default_origins(bind),
+            allowed_origins: DashboardConfig::default_origins(bind, false),
             policy: OperatorPolicy::default(),
+            tls: None,
+            allow_insecure_http: false,
+            oidc: None,
         };
         let app = build_router(DashboardState::try_new(cfg).expect("bearer auth DashboardState"));
 
@@ -1982,8 +2231,11 @@ mod tests {
             runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
             bearer_token: None,
             allowed_hosts: DashboardConfig::default_hosts(addr),
-            allowed_origins: DashboardConfig::default_origins(addr),
+            allowed_origins: DashboardConfig::default_origins(addr, false),
             policy: OperatorPolicy::default(),
+            tls: None,
+            allow_insecure_http: false,
+            oidc: None,
         };
         let state = DashboardState::try_new(cfg).expect("sse DashboardState");
         let state_for_pub = state.clone();

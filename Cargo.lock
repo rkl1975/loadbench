@@ -2238,6 +2238,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "hyper-util",
  "loadbench-cluster",
  "loadbench-core",
  "loadbench-mcp",
@@ -2264,6 +2265,7 @@ dependencies = [
  "tower",
  "tower-service",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -64,8 +64,9 @@ bash install.sh --require-cosign</code></pre>
 <h3 id="what-it-checks">What the installer verifies</h3>
 <ol>
 <li>It downloads the archive for your platform and the release's <code>SHA256SUMS.txt</code>, and refuses to install if the archive's SHA-256 does not match.</li>
-<li>When <code>cosign</code> is installed and the release has <code>SHA256SUMS.txt.bundle</code>, it verifies that bundle, pinned to the release workflow identity shown on the <a href="verify.html#cosign-blob">verify page</a>. A bundle that fails verification always stops the install. Use cosign v3.x (v2.4 is the minimum that can verify these bundles); if verification fails with an older cosign, upgrade it first.</li>
-<li>With <code>--require-cosign</code>, a missing bundle or a missing <code>cosign</code> also stops the install, so it never silently falls back to checksums only.</li>
+<li>When <code>cosign</code> v3.0.0 or later is installed and the release has <code>SHA256SUMS.txt.bundle</code>, it verifies that bundle, pinned to the release workflow identity shown on the <a href="verify.html#cosign-blob">verify page</a>. A bundle that fails verification always stops the install. An installed cosign older than v3.0.0 is treated as not installed: the installer warns and skips the signature check, so upgrade it to get that check.</li>
+<li>With <code>--require-cosign</code>, a missing bundle or a missing (or older than v3.0.0) <code>cosign</code> also stops the install, so it never silently falls back to checksums only.</li>
+<li>Every download is HTTPS-only, ignores <code>~/.curlrc</code> and is time-bounded (20 s to connect, 600 s in total); a timeout stops the install.</li>
 </ol>
 <div class="note">
 <p>Release signing and build attestations are switched on once the repository is public; see <a href="verify.html#availability">availability</a>. Until then releases carry checksums and SBOMs only, and <code>--require-cosign</code> will refuse to install them.</p>

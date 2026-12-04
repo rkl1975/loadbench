@@ -41,6 +41,16 @@ release pipeline (`.github/workflows/`), and the published `v1` JSON schema. Out
 generated against systems you are not authorised to test (see the safety model in
 [`docs/security-and-safety.md`](docs/security-and-safety.md)).
 
+### Automated fuzzing
+
+Once the repository is public, scheduled fuzz runs ([`fuzz.yml`](.github/workflows/fuzz.yml), see
+[`fuzz/README.md`](fuzz/README.md)) open **public** GitHub issues for new crashes. Those issues
+carry only a crash signature (target name, the crash input's sha256, and a truncated, sanitized
+stack trace); the crash input itself is never attached or uploaded. If you find, or suspect, that
+a fuzz crash has security impact, do not discuss it in that issue: report it privately as
+described above. The maintainers convert such an issue into a private security advisory, or lock
+and edit it, before any details are discussed.
+
 ---
 
 ## Supply-Chain Overview
@@ -55,14 +65,15 @@ Stage tarballs are byte-copied (never re-tarred) and container images are re-tag
 | `SHA256SUMS.txt` | Every release (since `v0.3.0`) | SHA-256 of every `loadbench-<tag>-<target>.tar.gz` |
 | Cosign keyless blob signatures (`*.bundle` release assets) | `release.yml` | `SHA256SUMS.txt.bundle`, `loadbench-<tag>-<target>.tar.gz.bundle`, `install.sh.bundle`, and one `<sbom>.bundle` per SBOM (`*.cdx.json.bundle`, `*.spdx.json.bundle`) |
 | Cosign keyless image signatures | `release.yml` | Both GHCR image digests; stored as OCI signatures next to the images in GHCR (not release assets), checked with `cosign verify` |
-| Build provenance attestations | `stage.yml` | Raw `loadbench` binaries, tarballs, `ghcr.io/rkl1975/loadbench@sha256:…`, `ghcr.io/rkl1975/loadbench-operator@sha256:…` |
-| Verify before sign | `release.yml` | `gh attestation verify` checks every tarball and both image digests against `stage.yml` provenance for the exact Stage commit (`--source-digest`) before anything is signed |
+| Build provenance attestations | `stage.yml` | Raw `loadbench` binaries, tarballs, SBOMs (`*.cdx.json`, `*.spdx.json`, both container SPDX SBOMs), and the image digests `ghcr.io/rkl1975/loadbench@sha256:…` and `ghcr.io/rkl1975/loadbench-operator@sha256:…` |
+| Verify before sign | `release.yml` | `gh attestation verify` checks every tarball, every SBOM and both image digests against `stage.yml` provenance for the exact Stage commit (`--source-digest`) built from `main` (`--source-ref refs/heads/main`) before anything is signed. `install.sh` and `v1.json`, which have no attestation, are byte-compared against the repository files at the Stage commit |
 | SBOMs | `stage.yml` (copied to the release) | `loadbench-<target>.cdx.json` (CycloneDX, `cargo-cyclonedx`), `loadbench-<target>.spdx.json` (SPDX, syft), `loadbench-container.spdx.json`, `loadbench-operator-container.spdx.json` |
 | Vulnerability gates | `stage.yml` + `release.yml` | Trivy `CRITICAL,HIGH` scan at build time and again on the exact digest before promotion (in a read-only `scan` job) |
 | Pinned CI dependencies | `.github/workflows/*.yml`, `action/action.yml` | Every third-party Action pinned to a 40-character commit SHA, kept current by Dependabot (`/` and `/action`) |
 | Least privilege | `.github/workflows/*.yml` | `permissions: {}` at workflow level in all six workflows, minimal per-job scopes (see below) |
 | Release approval | `release.yml` | `promote` and `homebrew` run in the `production` environment (required reviewers) |
-| Main-only releases | `release.yml` | A non-dry-run promotion dispatched from any ref other than `refs/heads/main` fails before any write; `version` must match `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$` |
+| Main-only releases | `release.yml` | A non-dry-run promotion dispatched from any ref other than `refs/heads/main` fails before any write; the Stage build must come from `main` (its commit must equal or be an ancestor of `main`); `version` must match `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$` |
+| Pre-releases | `release.yml` | A `version` containing `-` (for example `v1.1.0-rc.1`) is published as a GitHub pre-release: not marked latest, no `:latest` image tags, no Homebrew tap update |
 
 ### Workflow permissions
 
@@ -79,8 +90,11 @@ Every workflow (`ci.yml`, `bench.yml`, `fuzz.yml`, `site.yml`, `stage.yml`, `rel
 | `stage.yml` `publish_stage` | `contents: write` |
 | `release.yml` `resolve` | `contents: read` |
 | `release.yml` `scan` (Trivy) | `contents: read`, `packages: read` |
-| `release.yml` `promote` | `contents: write`, `packages: write`, `id-token: write`, `attestations: write` (environment `production`) |
+| `release.yml` `promote` | `contents: write`, `packages: write`, `id-token: write`, `attestations: write`[^attestations-write] (environment `production`) |
 | `release.yml` `homebrew` | `contents: read` (environment `production`; the tap is pushed with `HOMEBREW_TAP_TOKEN`) |
+
+[^attestations-write]: `attestations: write` on `promote` is required by ADR-0016 / #164. Today
+    `release.yml` only reads and verifies attestations (`gh attestation verify`); it creates none.
 
 **Provenance level:** SLSA Build provenance (L2; L3 planned via reusable workflow). Provenance is
 generated by `actions/attest-build-provenance` inside `stage.yml` itself. The concrete gaps to L3,
@@ -122,9 +136,9 @@ workflow (`rkl1975/loadbench/.github/workflows/stage.yml`).
 
 The examples use `v1.0.0` on `x86_64-unknown-linux-musl`; substitute your tag and target
 (`aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`). Install
-[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (v3.x recommended; **v2.4.0
-is the minimum** that can verify the `*.bundle` files: older versions fail verification, so
-upgrade cosign before suspecting the release) and the [GitHub CLI](https://cli.github.com/) (`gh`).
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) **v3.0.0 or later** (the
+release workflow signs with cosign v3; check with `cosign version` and upgrade an older cosign
+before suspecting the release) and the [GitHub CLI](https://cli.github.com/) (`gh`).
 
 ```bash
 TAG=v1.0.0
@@ -184,13 +198,17 @@ the downloaded archive and to the binary inside it:
 ```bash
 gh attestation verify "${ARCHIVE}" \
   --repo rkl1975/loadbench \
-  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml
+  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml \
+  --source-ref refs/heads/main
 
 tar -xzf "${ARCHIVE}"
 gh attestation verify "./loadbench-${TARGET}/loadbench" \
   --repo rkl1975/loadbench \
-  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml
+  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml \
+  --source-ref refs/heads/main
 ```
+
+The SBOMs (step 6) are attestation subjects too; verify them with the same command.
 
 ### 5. Verify container images by digest
 
@@ -210,7 +228,8 @@ cosign verify \
 
 gh attestation verify "oci://ghcr.io/rkl1975/loadbench@${DIGEST}" \
   --repo rkl1975/loadbench \
-  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml
+  --signer-workflow rkl1975/loadbench/.github/workflows/stage.yml \
+  --source-ref refs/heads/main
 ```
 
 Use the same commands with `ghcr.io/rkl1975/loadbench-operator@<operator_image_digest>` for the
@@ -226,7 +245,7 @@ Each release carries:
 - `loadbench-container.spdx.json` / `loadbench-operator-container.spdx.json`: SPDX SBOMs of the
   GHCR images (syft).
 
-Each SBOM has a Cosign `.bundle` (see step 3).
+Each SBOM has a Cosign `.bundle` (see step 3) and a build provenance attestation (see step 4).
 
 Feed them to your SBOM tooling (for example `grype sbom:loadbench-x86_64-unknown-linux-musl.cdx.json`)
 or archive them with your deployment records.
@@ -241,19 +260,21 @@ or archive them with your deployment records.
   unless you also pass `--allow-custom-repo`, which is meant for **mirrors of the official
   `rkl1975/loadbench` releases**. The Cosign signer identity stays pinned to the official
   `release.yml` on `main` either way, so releases signed by a fork fail verification;
-- uses HTTPS only (redirects included) and ignores `~/.curlrc`;
+- uses HTTPS only (redirects included), ignores `~/.curlrc`, and bounds every download
+  (`--connect-timeout 20 --max-time 600`; a timeout aborts the install);
 - accepts only release tags matching `^v?[0-9A-Za-z._+-]+$` (no `/`, no `..`);
 - requires `SHA256SUMS.txt` and checks the archive against its exact line (by file name);
-- verifies `SHA256SUMS.txt` with `cosign verify-blob` and the signer identity above when `cosign`
-  is installed and `SHA256SUMS.txt.bundle` is published. A failed verification always aborts, and
-  the error suggests upgrading cosign (v2.4.0 minimum, v3.x recommended);
+- verifies `SHA256SUMS.txt` with `cosign verify-blob` and the signer identity above when cosign
+  **v3.0.0 or later** is installed and `SHA256SUMS.txt.bundle` is published. A failed verification
+  always aborts (the error suggests upgrading cosign). An installed cosign older than v3.0.0, or
+  one whose `cosign version` cannot be read, is treated exactly like a missing cosign;
 - treats only HTTP 404 as "bundle not published"; any other download error (DNS, TLS, timeout,
   HTTP 403/5xx) aborts instead of silently skipping the signature check;
 - refuses an archive whose `loadbench` binary (or its directory) is a symbolic link.
 
-Without `--require-cosign`, a missing `cosign` binary or a missing (404) bundle prints a warning and
-the install continues on the HTTPS-only trust path. With `--require-cosign`, either condition
-aborts:
+Without `--require-cosign`, a missing (or older than v3.0.0) `cosign` binary or a missing (404)
+bundle prints a warning and the install continues on the HTTPS-only trust path. With
+`--require-cosign`, any of these conditions aborts:
 
 ```bash
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh \
@@ -273,17 +294,30 @@ workflows themselves:
 
 1. **`production` environment with required reviewers.** Settings → Environments → **New
    environment** → `production` → enable **Required reviewers** and add at least one maintainer.
-   Optionally restrict **Deployment branches and tags** to `main`. `release.yml`'s `promote` job (dry runs
-   included) and `homebrew` job each wait for this approval. `HOMEBREW_TAP_TOKEN` can be
-   stored as an environment secret of `production` so only approved runs can read it.
-2. **Dispatch `release.yml` from `main`.** Cosign signatures embed the workflow ref; `install.sh`
+   Optionally restrict **Deployment branches and tags** to `main`; note that this also blocks
+   `release.yml` dry runs dispatched from any other branch, because `promote` runs in `production`
+   for dry runs too. `release.yml`'s `promote` job (dry runs included) and `homebrew` job each
+   wait for this approval. `HOMEBREW_TAP_TOKEN` can be stored as an environment secret of
+   `production` so only approved runs can read it.
+2. **Dispatch `stage.yml` from `main`.** `release.yml` verifies the Stage provenance with
+   `--source-ref refs/heads/main`, and its `resolve` job fails unless the Stage commit equals or is
+   an ancestor of `main`. A Stage build dispatched from a feature branch can be used for a dry run
+   only after its commit is on `main`; for a production release, stage from `main`.
+3. **Dispatch `release.yml` from `main`.** Cosign signatures embed the workflow ref; `install.sh`
    and the commands above only accept `release.yml@refs/heads/main`. `release.yml` fails a
    non-dry-run promotion dispatched from any other ref in the first step of its `resolve` job
    (before any approval or write) and again in the first step of `promote`, and self-verifies
    its signatures after signing.
-3. **Private vulnerability reporting.** Settings → Code security → enable **Private vulnerability
+4. **Pre-releases.** A `version` with a `-` suffix (for example `v1.1.0-rc.1`) is published as a
+   GitHub pre-release: `make_latest` is false (so `releases/latest/download/install.sh` keeps
+   serving the last stable release), no `:latest` image tags are pushed, and the `homebrew` job is
+   skipped.
+5. **Private vulnerability reporting.** Settings → Code security → enable **Private vulnerability
    reporting** so the **Report a vulnerability** button is available once the repository is
    public.
-4. **Making the repository public** activates attestations and Cosign signing automatically; run a
-   `stage.yml` build followed by a `release.yml` dry run (`dry_run: true`) to confirm the signing
-   and attestation steps before the first signed production release.
+6. **Making the repository public** activates attestations and Cosign signing automatically.
+   Stage builds made while the repository was private have **no attestations**, so the
+   verify-before-sign step cannot pass for them: after going public, run a new `stage.yml` build
+   from `main` before promoting, then a `release.yml` dry run (`dry_run: true`) to confirm the
+   signing and attestation steps (including verification with cosign v3.0.0 or later) before the
+   first signed production release.

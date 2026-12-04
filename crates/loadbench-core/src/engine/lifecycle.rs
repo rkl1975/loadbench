@@ -1962,10 +1962,29 @@ async fn request_token(
         headers,
         body: RequestBody::Bytes(Bytes::copy_from_slice(form.as_bytes())),
     };
-    let resp = execute_compiled_step(pool, 0, 0, req, None, ssrf_policy)
+    let step = || format!("auth/{strategy}");
+    // Token endpoint calls are a single hop that is never SigV4-signed: the pool's request
+    // signer (`auth.aws_sigv4`) targets the user's AWS service, and signing here would replace
+    // Basic client auth and leak the AWS key id / session token to the IdP. The SSRF policy
+    // still applies to the token URL.
+    let policy = ssrf_policy.or_else(|| pool.ssrf_policy());
+    if let Some(policy) = policy {
+        let url = url::Url::parse(token_url).map_err(|e| LifecycleError::InvalidUri {
+            uri: token_url.to_string(),
+            detail: format!("{e}"),
+        })?;
+        policy
+            .validate_url_pre_dns(&url)
+            .map_err(|e| LifecycleError::Transport {
+                step: step(),
+                source: TransportError::from(e),
+            })?;
+    }
+    let resp = pool
+        .execute_hop(0, 0, req, None, policy, false)
         .await
         .map_err(|source| LifecycleError::Transport {
-            step: format!("auth/{strategy}"),
+            step: step(),
             source,
         })?;
     let status = resp.status.as_u16();

@@ -12,7 +12,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use base64::Engine as _;
 use loadbench_core::config::{
-    AuthConfig, JwtAssertionConfig, OAuth2ClientAuthMethod, OAuth2ClientCredentialsConfig,
+    AuthConfig, AwsCredentialSource, AwsSigV4Config, JwtAssertionConfig, OAuth2ClientAuthMethod,
+    OAuth2ClientCredentialsConfig,
 };
 use loadbench_core::engine::lifecycle::{LifecycleError, SharedVars};
 use loadbench_core::engine::secret_files::SecretFileSource;
@@ -20,8 +21,8 @@ use loadbench_core::engine::start_auth_refresh;
 use loadbench_core::feeders::TemplateContext;
 use loadbench_core::safety::{JwtAlg, JwtSigningKey, Redactor, verify_jws};
 use loadbench_core::transport::{
-    DnsMode, DnsResolver, PoolMode, ShutdownController, TlsOptions, TransportConfig, TransportPool,
-    TransportTimeouts,
+    DnsMode, DnsResolver, PoolMode, ShutdownController, TlsOptions, TransportAuthOptions,
+    TransportConfig, TransportPool, TransportTimeouts, build_transport_auth,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -157,6 +158,10 @@ async fn read_request(sock: &mut tokio::net::TcpStream, buf: &mut Vec<u8>) -> Op
 }
 
 fn pool() -> Arc<TransportPool> {
+    Arc::new(raw_pool())
+}
+
+fn raw_pool() -> TransportPool {
     let dns = Arc::new(DnsResolver::with_static_records(
         DnsMode::Cache,
         HashMap::new(),
@@ -167,7 +172,57 @@ fn pool() -> Arc<TransportPool> {
         local_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         tls: TlsOptions::default(),
     };
-    Arc::new(TransportPool::new(cfg, dns, ShutdownController::new()).unwrap())
+    TransportPool::new(cfg, dns, ShutdownController::new()).unwrap()
+}
+
+/// A pool carrying an AWS SigV4 request signer (official public AWS example credentials),
+/// as the runner builds when `auth.aws_sigv4` is combined with a token strategy.
+async fn sigv4_signed_pool() -> Arc<TransportPool> {
+    let auth = AuthConfig {
+        aws_sigv4: Some(AwsSigV4Config {
+            region: "us-east-1".to_string(),
+            service: "execute-api".to_string(),
+            credentials: Some(AwsCredentialSource::Static),
+            access_key_id: Some("AKIDEXAMPLE".to_string()),
+            secret_access_key: Some("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string()),
+            session_token: Some("test-session-token-not-real".to_string()),
+            role_arn: None,
+            web_identity_token_file: None,
+        }),
+        ..AuthConfig::default()
+    };
+    let transport_auth = build_transport_auth(
+        Some(&auth),
+        &SecretFileSource::preloaded(BTreeMap::new()),
+        None,
+        TransportAuthOptions::default(),
+    )
+    .await
+    .expect("static sigv4 transport auth");
+    let pool = transport_auth.apply(raw_pool()).unwrap();
+    assert!(
+        pool.request_signer().is_some(),
+        "pool must carry the signer"
+    );
+    Arc::new(pool)
+}
+
+fn assert_not_sigv4_signed(req: &SeenRequest) {
+    let amz: Vec<&String> = req
+        .headers
+        .keys()
+        .filter(|k| k.starts_with("x-amz-"))
+        .collect();
+    assert!(
+        amz.is_empty(),
+        "token request carried SigV4 headers: {amz:?}"
+    );
+    if let Some(auth) = req.headers.get("authorization") {
+        assert!(
+            !auth.starts_with("AWS4-HMAC-SHA256"),
+            "token request was SigV4-signed: {auth}"
+        );
+    }
 }
 
 fn shared_vars() -> SharedVars {
@@ -488,4 +543,77 @@ async fn jwt_assertion_missing_preloaded_key_is_auth_error() {
         matches!(err, LifecycleError::Auth { ref strategy, .. } if strategy == "jwt_assertion"),
         "unexpected error: {err:?}"
     );
+}
+
+/// S1-1: token endpoint calls must never be SigV4-signed, even when the runner pool carries a
+/// signer for `auth.aws_sigv4` (Basic client auth must survive, AWS key id / session token must
+/// never reach the IdP).
+#[tokio::test]
+async fn oauth2_token_request_through_sigv4_pool_is_not_signed() {
+    let server = spawn_token_server(Mode::Issue).await;
+    let vars = shared_vars();
+    let auth = oauth2_auth(&server, OAuth2ClientAuthMethod::ClientSecretBasic);
+
+    let refresher = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        sigv4_signed_pool().await,
+        None,
+        Arc::clone(&vars),
+        Redactor::new(),
+        &SecretFileSource::preloaded(BTreeMap::new()),
+    )
+    .await
+    .expect("initial token acquisition");
+    assert_eq!(vars.load().get("access_token"), Some("tok-1-opaque"));
+
+    {
+        let seen = server.seen.lock().unwrap();
+        let req = &seen[0];
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"))
+        );
+        assert_eq!(req.headers.get("authorization"), Some(&expected));
+        assert_not_sigv4_signed(req);
+        assert!(
+            !req.headers
+                .values()
+                .any(|v| v.contains("AKIDEXAMPLE") || v.contains("test-session-token-not-real")),
+            "AWS credentials leaked to the token endpoint"
+        );
+    }
+    refresher.stop().await;
+}
+
+/// S1-1: the RFC 7523 jwt-bearer exchange is a token request too and must not be signed.
+#[tokio::test]
+async fn jwt_bearer_token_request_through_sigv4_pool_is_not_signed() {
+    let server = spawn_token_server(Mode::Issue).await;
+    let pem = ec_key_pem();
+    let vars = shared_vars();
+    let auth = jwt_auth(Some(format!(
+        "http://127.0.0.1:{}/oauth/token",
+        server.addr.port()
+    )));
+
+    let refresher = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        sigv4_signed_pool().await,
+        None,
+        Arc::clone(&vars),
+        Redactor::new(),
+        &preloaded_key(&pem),
+    )
+    .await
+    .expect("initial jwt-bearer exchange");
+    assert_eq!(vars.load().get("access_token"), Some("tok-1-opaque"));
+    {
+        let seen = server.seen.lock().unwrap();
+        assert!(!seen[0].headers.contains_key("authorization"));
+        assert_not_sigv4_signed(&seen[0]);
+    }
+    refresher.stop().await;
 }

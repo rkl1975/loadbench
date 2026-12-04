@@ -8,18 +8,38 @@ This guide covers installing `loadbench`, choosing between slim and full builds,
 
 ### Shell Installer (Linux `musl` & macOS)
 
-Installs the latest release archive, verifies its SHA-256 checksum, and places the binary on your `PATH`:
+Installs the latest release archive, verifies it against the release's `SHA256SUMS.txt` manifest (and the manifest's Cosign signature when `cosign` is installed), and places the binary on your `PATH`:
 
 ```bash
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
 ```
 
-Install a specific version or custom directory:
+Install a specific version or custom directory, or require a verified Cosign signature:
 
 ```bash
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | \
-  bash -s -- --version latest --install-dir "$HOME/.local/bin"
+  bash -s -- --version v1.0.0 --install-dir "$HOME/.local/bin"
+
+# Fail closed: refuse to install unless SHA256SUMS.txt.bundle verifies with cosign
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | \
+  bash -s -- --require-cosign
 ```
+
+| Flag / variable | Default | Effect |
+| :--- | :--- | :--- |
+| `-v`, `--version <TAG>` / `LOADBENCH_VERSION` | `latest` | Release tag to install (`v1.0.0` or `1.0.0`) |
+| `-d`, `--install-dir <DIR>` / `LOADBENCH_INSTALL_DIR` | `/usr/local/bin` as root (if writable), else `~/.local/bin` | Destination directory |
+| `--require-cosign` | off | Fail closed unless `cosign` is installed, the release has `SHA256SUMS.txt.bundle`, and the signature verifies. Without it, the signature check is skipped when `cosign` is not installed or the release has no `.bundle` (a missing bundle prints a warning); the `SHA256SUMS.txt` check always applies |
+| `--allow-custom-repo` | off | Required to honor `LOADBENCH_REPO=<owner/repo>` (for forks or mirrors). Setting `LOADBENCH_REPO` without it is an error, so an inherited environment variable cannot silently redirect the download |
+| `-h`, `--help` | | Print usage |
+
+**How verification works:**
+
+1. The installer downloads the archive (`loadbench-<tag>-<target>.tar.gz`) and the release's `SHA256SUMS.txt`.
+2. If `cosign` is on `PATH` and the release has `SHA256SUMS.txt.bundle`, it runs `cosign verify-blob` on `SHA256SUMS.txt` with the identity pinned to this repository's release workflow (`--certificate-oidc-issuer https://token.actions.githubusercontent.com`, `--certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'`). A bundle that fails verification always aborts the install, with or without `--require-cosign`.
+3. The archive's SHA-256 must match its entry in `SHA256SUMS.txt`; any mismatch aborts the install.
+
+To verify a download by hand (or check build provenance with `gh attestation verify`), follow [`SECURITY.md`](../SECURITY.md). Releases cut while the repository was private carry no Cosign bundles or attestations, so use `--require-cosign` only for releases that publish `SHA256SUMS.txt.bundle`.
 
 ### Homebrew (Private Tap)
 
@@ -28,7 +48,7 @@ brew tap rkl1975/tap https://github.com/rkl1975/homebrew-tap.git
 brew install loadbench
 ```
 
-> **Note:** Official release tarballs (used by `install.sh` and Homebrew) and GHCR Docker images ship with `--all-features` enabled (`mcp`, `cluster`, `ui`, `http3`, etc.). Building from source with `cargo build --release -p loadbench-cli` (without `--all-features`) produces the slim core binary; see [Build from Source](#build-from-source-cargo-feature-flags) to customize feature flags.
+> **Note:** Official release tarballs (used by `install.sh` and Homebrew) and GHCR Docker images ship with `--all-features` enabled (all 11 features, including `mcp`, `cluster`, `dashboard`, `http3`, `llm`, and `wasm-hooks`). Building from source with `cargo build --release -p loadbench-cli` (without `--all-features`) produces the slim core binary; see [Build from Source](#build-from-source-cargo-feature-flags) to customize feature flags.
 
 ### Docker / GHCR (Multi-Arch Distroless)
 
@@ -101,6 +121,14 @@ loadbench validate --allow-unresolved-env loadbench.yaml
 
 Valid configs exit `0`; schema or environment errors report `file:line:col: [json_path] message` and exit `3`.
 
+Add `--strict` in CI to also fail (exit `3`) on hygiene warnings. Each warning is printed to stderr on its own line with the JSON-pointer path of the offending field:
+
+```bash
+loadbench validate --strict --allow-unresolved-env loadbench.yaml
+```
+
+`--strict` flags plaintext `http://` / `ws://` URLs to non-loopback hosts in the target / base URL, MCP endpoints, and telemetry `endpoint`s, and remote feeders fetched over plaintext `http://` from a non-loopback host. Loopback hosts (`127.0.0.0/8`, `::1`, `localhost`) are exempt, so local model servers and mocks stay clean. Plain `validate` (without `--strict`) is unchanged. The rules and the `1.x` stability promise are described in the [v1 Compatibility Guarantee](./compatibility-v1.md).
+
 ### Step 3: Dry-Run and 1-VU Smoke Trace
 
 Never blast a staging environment with an untested template:
@@ -146,15 +174,18 @@ loadbench diff \
   --format junit > junit-diff.xml
 ```
 
-### Deterministic Exit Codes
+### Deterministic Exit Codes (frozen in `v1.0.0`)
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Pass — run completed and all thresholds / baseline diffs passed |
-| `1` | Failure — SLO threshold or `baseline_diff` regression failed (or `feeder` `on_exhausted: error`) |
-| `2` | Aborted — `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or two-stage `SIGINT` received (takes precedence over `1`) |
-| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`), unpriced non-loopback LLM model, or a missing LLM `max_tokens` or operator price under an operator-policy cost cap, `loadbench mcp --allow-external-llm` without an operator cost cap, invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, invalid Rhai or WASM hooks, SSRF/policy rejection, or invalid CLI arguments |
-| `4` | Runtime / Cluster error — internal execution or distributed transport failure |
+| `0` | Pass — run completed and all thresholds / baseline diffs passed (also a `compare` verdict of `inconclusive`) |
+| `1` | Failure — SLO threshold / check or `baseline_diff` regression failed, a significant `compare` regression, or `feeder` `on_exhausted: error` |
+| `2` | Aborted — `abort_on` circuit breaker tripped, LLM cost cap (`--max-cost-usd` / `safety.max_estimated_cost_usd`) reached, or a cluster worker dropped under `--on-worker-drop abort` (takes precedence over `1`) |
+| `3` | Configuration / Input / Policy / Feature-gate error — invalid YAML, JSON Schema violation, missing `${ENV}`, disabled Cargo feature (`object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`), unpriced non-loopback LLM model, or a missing LLM `max_tokens` or operator price under an operator-policy cost cap, `loadbench mcp --allow-external-llm` without an operator cost cap, invalid `--policy`, non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca`, invalid Rhai or WASM hooks, SSRF/policy rejection, pre-flight failure, invalid CLI arguments, or any `validate --strict` hygiene warning |
+| `4` | Runtime / Cluster error — internal execution, I/O, or distributed transport failure |
+| `130` | Interrupted — `SIGINT` / Ctrl-C on any subcommand (`run`, `coordinator`, `schedule`, `find-limit`, `replay`, ...). The first Ctrl-C drains gracefully (bounded by `timeouts.graceful_stop`), a second one hard-stops; both exit `130`, distinct from a circuit-breaker abort (`2`) |
+
+These codes are part of the v1 contract and will not change within `1.x` (see the [v1 Compatibility Guarantee](./compatibility-v1.md)).
 
 ---
 

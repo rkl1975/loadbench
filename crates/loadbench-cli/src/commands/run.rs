@@ -502,6 +502,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             None => match build_runner().await {
                 Ok(r) => r,
                 Err(err) => {
+                    sigint_seen |= sigint_latch.triggered();
                     run_error = Some(RunOutcomeError::Runner(err));
                     break;
                 }
@@ -540,6 +541,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
             }
         }
     }
+    sigint_seen |= sigint_latch.triggered();
 
     if repeat > 1 && runs.len() < repeat {
         eprintln!(
@@ -620,12 +622,20 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     Ok(j) => j,
                     Err(err) => {
                         eprintln!("error: failed to serialize run report: {err}");
-                        return ExitCode::from(4);
+                        exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                        return exit_codes::exit(post_run_error_exit_code(
+                            sigint_seen,
+                            exit_codes::INTERNAL,
+                        ));
                     }
                 };
                 if let Err(err) = std::fs::write(out_path, json) {
                     eprintln!("error: failed to write '{}': {err}", out_path.display());
-                    return ExitCode::from(4);
+                    exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                    return exit_codes::exit(post_run_error_exit_code(
+                        sigint_seen,
+                        exit_codes::INTERNAL,
+                    ));
                 }
             }
 
@@ -633,7 +643,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 && let Err(msg) = persist_to_history(dir, &report, &args.tags, &redactor)
             {
                 eprintln!("error: {msg}");
-                return ExitCode::from(4);
+                exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                return exit_codes::exit(post_run_error_exit_code(
+                    sigint_seen,
+                    exit_codes::INTERNAL,
+                ));
             }
 
             if repeat > 1 {
@@ -676,7 +690,11 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                     }
                     Err(msg) => {
                         eprintln!("error: {msg}");
-                        return ExitCode::from(3);
+                        exit_codes::print_sigint_supersedes_abort_note(sigint_seen, any_aborted);
+                        return exit_codes::exit(post_run_error_exit_code(
+                            sigint_seen,
+                            exit_codes::CONFIG,
+                        ));
                     }
                 }
             } else {
@@ -708,6 +726,17 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
                 exit_codes::INTERNAL
             })
         }
+    }
+}
+
+/// Exit code when a post-run step (report serialization/write, history persistence, or
+/// `--baseline` evaluation) fails: `SIGINT` (`130`) wins when Ctrl-C was already observed,
+/// otherwise the underlying `error_code` (`3` or `4`) is preserved.
+pub(crate) fn post_run_error_exit_code(sigint_seen: bool, error_code: u8) -> u8 {
+    if sigint_seen {
+        exit_codes::SIGINT
+    } else {
+        error_code
     }
 }
 
@@ -2606,5 +2635,28 @@ pub(crate) mod tests {
             "trap".to_string(),
         ));
         assert_eq!(exit_code_for_runner_error(&err), ExitCode::from(3));
+    }
+
+    #[test]
+    fn post_run_error_exit_code_gives_sigint_precedence_over_3_and_4() {
+        // Post-run report/history (4) and --baseline (3) errors return 130 after SIGINT.
+        assert_eq!(post_run_error_exit_code(true, exit_codes::INTERNAL), 130);
+        assert_eq!(post_run_error_exit_code(true, exit_codes::CONFIG), 130);
+        // Without SIGINT, the underlying error code is preserved (never masked by ABORTED).
+        assert_eq!(post_run_error_exit_code(false, exit_codes::INTERNAL), 4);
+        assert_eq!(post_run_error_exit_code(false, exit_codes::CONFIG), 3);
+        // Late errors after repeat iterations also yield 130 whenever SIGINT was observed.
+        for any_aborted in [false, true] {
+            for late_code in [exit_codes::CONFIG, exit_codes::INTERNAL] {
+                assert_eq!(
+                    exit_codes::load_run_exit_code(true, any_aborted, Some(late_code), false),
+                    exit_codes::SIGINT
+                );
+            }
+        }
+        assert_eq!(
+            exit_codes::sigint_supersedes_abort_note(true, true),
+            Some(exit_codes::SIGINT_SUPERSEDES_ABORT_NOTE)
+        );
     }
 }

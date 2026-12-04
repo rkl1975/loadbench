@@ -2,7 +2,7 @@
 
 `loadbench` parses scenario files with a **single-pass YAML 1.2** parser (`saphyr`, rejecting YAML 1.1 `yes`/`no`/`0777` traps, duplicate keys, alias bombs, and excessive nesting) and validates every document against [`schemas/loadbench-spec.v1.json`](../schemas/loadbench-spec.v1.json) before resolving `${ENV}` placeholders or connecting to any network host.
 
-The v1 schema (`$id` `https://loadbench.dev/schemas/v1.json`, `version: "1"`) is frozen as of `v1.0.0`: `1.x` releases only add optional fields, so a spec that validates today keeps validating (see the [v1 Compatibility Guarantee](./compatibility-v1.md)). `loadbench validate --strict` additionally warns, and exits `3`, on plaintext `http://` / `ws://` target, base, MCP endpoint, or telemetry `endpoint` URLs and plaintext `http://` remote feeder paths that point at non-loopback hosts (loopback `127.0.0.0/8`, `::1`, and `localhost` are exempt).
+The v1 schema (`$id` `https://loadbench.dev/schemas/v1.json`, `version: "1"`) is frozen as of `v1.0.0`: `1.x` releases only add optional fields, so a spec that validates today keeps validating (see the [v1 Compatibility Guarantee](./compatibility-v1.md)). `loadbench validate --strict` additionally warns, and exits `3`, on plaintext `http://` / `ws://` / `grpc://` target, base, MCP endpoint, or telemetry `endpoint` URLs and plaintext `http://` remote feeder paths that point at non-loopback hosts (loopback `127.0.0.0/8`, `::1`, and `localhost` are exempt).
 
 ---
 

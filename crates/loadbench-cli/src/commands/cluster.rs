@@ -256,6 +256,16 @@ fn min_workers_wait_exit_code(wait: MinWorkersWait, tui_ctrl_c: bool) -> Option<
     }
 }
 
+/// Exit code when coordinator pre-run setup or auth fails: `SIGINT` (`130`) supersedes the
+/// underlying setup (`4`) or auth (`3`/`4`) failure when Ctrl-C arrived during setup/auth.
+fn setup_or_auth_error_exit_code(sigint: bool, fallback_code: u8) -> u8 {
+    if sigint {
+        crate::exit_codes::SIGINT
+    } else {
+        fallback_code
+    }
+}
+
 fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
     match err {
         ClusterError::PolicyViolation(_)
@@ -1224,6 +1234,7 @@ async fn execute_coordinator_with_spec(
             Ok(h) => Some(h),
             Err(err) => {
                 eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                console.finish().await;
                 shutdown_coordinator_server(shutdown_tx, server_handle).await;
                 return exit_code_for_cluster_error(&err);
             }
@@ -1249,6 +1260,7 @@ async fn execute_coordinator_with_spec(
         .await
     {
         eprintln!("error: {err}");
+        console.finish().await;
         let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
         #[cfg(feature = "telemetry")]
         if let Some(h) = telemetry_handle {
@@ -1263,6 +1275,7 @@ async fn execute_coordinator_with_spec(
         Ok(p) => Arc::new(p),
         Err(err) => {
             eprintln!("error: failed to build coordinator transport pool: {err}");
+            console.finish().await;
             let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
             #[cfg(feature = "telemetry")]
             if let Some(h) = telemetry_handle {
@@ -1289,13 +1302,18 @@ async fn execute_coordinator_with_spec(
                     "error: coordinator setup failed: {}",
                     redactor.scrub_str(&err.to_string())
                 );
+                let sigint = sigint_latch.triggered() || console.interrupted();
+                console.finish().await;
                 let _ = state.broadcast_stop(&run_id, "setup failed").await;
                 #[cfg(feature = "telemetry")]
                 if let Some(h) = telemetry_handle {
                     h.finish(&state, timeouts.graceful_stop).await;
                 }
                 shutdown_coordinator_server(shutdown_tx, server_handle).await;
-                return ExitCode::from(4);
+                return crate::exit_codes::exit(setup_or_auth_error_exit_code(
+                    sigint,
+                    crate::exit_codes::INTERNAL,
+                ));
             }
         }
     }
@@ -1325,13 +1343,18 @@ async fn execute_coordinator_with_spec(
                     "error: coordinator auth failed: {}",
                     redactor.scrub_str(&err.to_string())
                 );
+                let sigint = sigint_latch.triggered() || console.interrupted();
+                console.finish().await;
                 let _ = state.broadcast_stop(&run_id, "auth failed").await;
                 #[cfg(feature = "telemetry")]
                 if let Some(h) = telemetry_handle {
                     h.finish(&state, timeouts.graceful_stop).await;
                 }
                 shutdown_coordinator_server(shutdown_tx, server_handle).await;
-                return ExitCode::from(err.exit_code());
+                return crate::exit_codes::exit(setup_or_auth_error_exit_code(
+                    sigint,
+                    err.exit_code(),
+                ));
             }
         }
     } else {
@@ -1360,6 +1383,7 @@ async fn execute_coordinator_with_spec(
         if let Some(auth) = auth_handle {
             auth.stop().await;
         }
+        console.finish().await;
         let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
         state
             .wait_for_control_drain(Duration::from_millis(250))
@@ -1395,6 +1419,7 @@ async fn execute_coordinator_with_spec(
             if let Some(auth) = auth_handle {
                 auth.stop().await;
             }
+            console.finish().await;
             let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
             state
                 .wait_for_control_drain(Duration::from_millis(250))
@@ -1435,6 +1460,7 @@ async fn execute_coordinator_with_spec(
         if let Some(auth) = auth_handle {
             auth.stop().await;
         }
+        console.finish().await;
         let _ = state.broadcast_stop(&run_id, &err.to_string()).await;
         state
             .wait_for_control_drain(Duration::from_millis(250))
@@ -1979,6 +2005,26 @@ scenarios:
         assert_eq!(code, ExitCode::from(3));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_or_auth_error_exit_code_gives_sigint_precedence() {
+        assert_eq!(
+            setup_or_auth_error_exit_code(true, crate::exit_codes::CONFIG),
+            crate::exit_codes::SIGINT
+        );
+        assert_eq!(
+            setup_or_auth_error_exit_code(true, crate::exit_codes::INTERNAL),
+            crate::exit_codes::SIGINT
+        );
+        assert_eq!(
+            setup_or_auth_error_exit_code(false, crate::exit_codes::CONFIG),
+            crate::exit_codes::CONFIG
+        );
+        assert_eq!(
+            setup_or_auth_error_exit_code(false, crate::exit_codes::INTERNAL),
+            crate::exit_codes::INTERNAL
+        );
     }
 
     #[test]

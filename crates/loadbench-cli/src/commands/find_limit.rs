@@ -37,7 +37,8 @@ use loadbench_report::capacity::build_capacity_report;
 
 use crate::commands::run::{
     build_run_report_with_details, build_ssrf_policy, exit_code_for_runner_error, load_tls_ca_pem,
-    print_config_error, print_unsupported_feature_error, validate_metrics_server_bind,
+    post_run_error_exit_code, print_config_error, print_unsupported_feature_error,
+    validate_metrics_server_bind,
 };
 
 /// Arguments for `loadbench find-limit`.
@@ -574,12 +575,15 @@ async fn find_limit_async(
                 Ok(j) => j,
                 Err(err) => {
                     eprintln!("error: failed to serialize run report: {err}");
-                    return ExitCode::from(4);
+                    return exit_codes::exit(post_run_error_exit_code(
+                        sigint,
+                        exit_codes::INTERNAL,
+                    ));
                 }
             };
             if let Err(err) = std::fs::write(out_path, json) {
                 eprintln!("error: failed to write '{}': {err}", out_path.display());
-                return ExitCode::from(4);
+                return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
             }
         }
         if let Some(runs_dir) = &args.runs_dir {
@@ -599,7 +603,10 @@ async fn find_limit_async(
                         "error: failed to persist run to '{}': {err}",
                         runs_dir.display()
                     );
-                    return ExitCode::from(4);
+                    return exit_codes::exit(post_run_error_exit_code(
+                        sigint,
+                        exit_codes::INTERNAL,
+                    ));
                 }
             }
         }
@@ -836,6 +843,18 @@ mod tests {
         assert_eq!(
             exit_code_for_outcome(&outcome(S::FailedAtStart, None), true),
             ExitCode::from(130)
+        );
+    }
+
+    #[test]
+    fn post_interrupt_report_or_history_error_keeps_sigint_130() {
+        assert_eq!(
+            post_run_error_exit_code(true, exit_codes::INTERNAL),
+            exit_codes::SIGINT
+        );
+        assert_eq!(
+            post_run_error_exit_code(false, exit_codes::INTERNAL),
+            exit_codes::INTERNAL
         );
     }
 }

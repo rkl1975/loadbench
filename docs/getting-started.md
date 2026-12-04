@@ -129,7 +129,7 @@ Add `--strict` in CI to also fail (exit `3`) on hygiene warnings. Each warning i
 loadbench validate --strict --allow-unresolved-env loadbench.yaml
 ```
 
-`--strict` flags plaintext `http://` / `ws://` URLs to non-loopback hosts in the target / base URL, MCP endpoints, and telemetry `endpoint`s, and remote feeders fetched over plaintext `http://` from a non-loopback host. Loopback hosts (`127.0.0.0/8`, `::1`, `localhost`) are exempt, so local model servers and mocks stay clean. Plain `validate` (without `--strict`) is unchanged. The rules and the `1.x` stability promise are described in the [v1 Compatibility Guarantee](./compatibility-v1.md).
+`--strict` flags plaintext `http://` / `ws://` / `grpc://` URLs to non-loopback hosts in the target / base URL, MCP endpoints, and telemetry `endpoint`s, and remote feeders fetched over plaintext `http://` from a non-loopback host. Loopback hosts (`127.0.0.0/8`, `::1`, `localhost`) are exempt, so local model servers and mocks stay clean. Plain `validate` (without `--strict`) is unchanged. The rules and the `1.x` stability promise are described in the [v1 Compatibility Guarantee](./compatibility-v1.md).
 
 ### Step 3: Dry-Run and 1-VU Smoke Trace
 

@@ -27,7 +27,9 @@ use loadbench_report::{
     ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RunHistoryStore, RunReport,
 };
 
-use super::run::{build_ssrf_policy, load_tls_ca_pem, print_config_error};
+use super::run::{
+    build_ssrf_policy, load_tls_ca_pem, post_run_error_exit_code, print_config_error,
+};
 use crate::exit_codes::{self, SigintLatch};
 
 /// Arguments for `loadbench replay`.
@@ -373,7 +375,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         Ok(s) => s,
         Err(err @ (ReplayError::InvalidOptions(_) | ReplayError::Source { .. })) => {
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-            return ExitCode::from(3);
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::CONFIG));
         }
     };
 
@@ -385,12 +387,12 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
             Ok(j) => j,
             Err(err) => {
                 eprintln!("error: failed to serialize run report: {err}");
-                return ExitCode::from(4);
+                return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
             }
         };
         if let Err(err) = std::fs::write(out_path, json) {
             eprintln!("error: failed to write '{}': {err}", out_path.display());
-            return ExitCode::from(4);
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
         }
     }
 
@@ -407,7 +409,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
                 "error: failed to persist run into '{}': {err}",
                 runs_dir.display()
             );
-            return ExitCode::from(4);
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
         }
     }
 
@@ -779,5 +781,25 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(execute_replay(&cli.args), ExitCode::from(3));
+    }
+
+    #[test]
+    fn post_interrupt_report_or_history_error_keeps_sigint_130() {
+        assert_eq!(
+            post_run_error_exit_code(true, exit_codes::INTERNAL),
+            exit_codes::SIGINT
+        );
+        assert_eq!(
+            post_run_error_exit_code(true, exit_codes::CONFIG),
+            exit_codes::SIGINT
+        );
+        assert_eq!(
+            post_run_error_exit_code(false, exit_codes::INTERNAL),
+            exit_codes::INTERNAL
+        );
+        assert_eq!(
+            post_run_error_exit_code(false, exit_codes::CONFIG),
+            exit_codes::CONFIG
+        );
     }
 }

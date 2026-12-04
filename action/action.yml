@@ -87,6 +87,7 @@ runs:
           bash "${GITHUB_ACTION_PATH}/../install.sh" "${INSTALL_ARGS[@]}"
         else
           curl -q -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 600 \
             "https://github.com/rkl1975/loadbench/releases/latest/download/install.sh" \
             | bash -s -- "${INSTALL_ARGS[@]}"
         fi

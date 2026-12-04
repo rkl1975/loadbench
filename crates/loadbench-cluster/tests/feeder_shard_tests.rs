@@ -173,12 +173,7 @@ fn assert_sigv4(auth: Option<&str>, path: &str) {
     assert!(!auth.contains(SECRET_KEY));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_shards() {
-    let data = data();
-    let index = index_for(&data);
-    let (port, log) = spawn_mock(data.clone(), index.encode().unwrap()).await;
-
+fn feeder_spec(port: u16) -> loadbench_core::config::Spec {
     let yaml = format!(
         r#"
 version: "1"
@@ -214,7 +209,7 @@ scenarios:
         ("FEEDER_AWS_ACCESS_KEY_ID", ACCESS_KEY),
         ("FEEDER_AWS_SECRET_ACCESS_KEY", SECRET_KEY),
     ]));
-    let spec = validate_str_with_env(
+    validate_str_with_env(
         &yaml,
         &env,
         EnvOptions {
@@ -223,7 +218,16 @@ scenarios:
     )
     .unwrap()
     .spec
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_shards() {
+    let data = data();
+    let index = index_for(&data);
+    let (port, log) = spawn_mock(data.clone(), index.encode().unwrap()).await;
+
+    let spec = feeder_spec(port);
     let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
     assert!(spec_yaml.contains(SECRET_KEY), "resolved before stripping");
 
@@ -422,6 +426,111 @@ scenarios:
     let _ = coord_state.broadcast_stop("run-feeder-shard", "done").await;
     for h in handles {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    }
+    let _ = coord_tx.send(true);
+    let _ = coord_handle.await;
+}
+
+/// S3-1: a `unique` feeder whose `.idx` sidecar is missing must fail the run start (naming the
+/// feeder, never a credential) instead of letting every worker open the whole object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
+    let (port, log) = spawn_mock(data(), Vec::new()).await;
+    let spec = feeder_spec(port);
+    let spec_yaml = serde_json::to_string(&prepare_worker_spec(&spec).unwrap()).unwrap();
+    let coord_state = Arc::new(
+        CoordinatorState::new("run-missing-idx", Duration::from_millis(100), None)
+            .with_operator_policy(OperatorPolicy {
+                cidrs: CidrPermissions {
+                    allow_loopback: true,
+                    ..CidrPermissions::default()
+                },
+                ..OperatorPolicy::default()
+            }),
+    );
+    let (coord_tx, coord_rx) = watch::channel(false);
+    let (coord_addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        coord_rx,
+    )
+    .await
+    .unwrap();
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{coord_addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut handles = Vec::new();
+    for id in ["w1", "w2", "w3"] {
+        let st = Arc::new(WorkerRuntimeState::new(id));
+        let s = sec.clone();
+        let c = ceiling.clone();
+        let (_tx, rx) = watch::channel(false);
+        handles.push(tokio::spawn(async move {
+            run_worker_session(&s, id.to_string(), c, st, rx).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while coord_state.connected_control_count().await < 3 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let cmd = StartRunCommand {
+        run_id: "run-missing-idx".to_string(),
+        target_url: spec.target.clone(),
+        rate_per_sec: 0,
+        vus: 3,
+        max_in_flight: 3,
+        max_rps: 0,
+        duration_ms: 2_000,
+        start_at_unix_ms: 0,
+        global_vu_offset: 0,
+        spec_yaml,
+        proto_bundle: None,
+        connections: None,
+        max_estimated_cost_nano_usd: None,
+        llm_operator_managed: false,
+        llm_operator_pricing: Vec::new(),
+        feeder_shards: Vec::new(),
+        feeder_secrets: Vec::new(),
+    };
+    let err = coord_state
+        .try_broadcast_start_run_scheduled(cmd)
+        .await
+        .expect_err("unique feeder without .idx must not start");
+    let msg = err.to_string();
+    assert!(msg.contains("feeder 'users'"), "{msg}");
+    assert!(msg.contains("cannot be sharded"), "{msg}");
+    assert!(!msg.contains(SECRET_KEY), "{msg}");
+    assert!(!msg.contains(ACCESS_KEY), "{msg}");
+
+    // Nothing was dispatched: no worker fetched data or hit the target.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seen = log.lock().unwrap().clone();
+    assert!(
+        seen.iter().all(|s| s.path == "/bucket/data.csv.idx"),
+        "unexpected requests after refused start: {seen:?}"
+    );
+
+    for h in handles {
+        h.abort();
     }
     let _ = coord_tx.send(true);
     let _ = coord_handle.await;

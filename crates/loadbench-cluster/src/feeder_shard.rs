@@ -154,36 +154,85 @@ pub fn feeder_base_seed(run_id: &str) -> u64 {
 ///
 /// Remote (`s3://`, `gs://`, `az://`, `http(s)://`) feeders need the `object-store` feature and
 /// a `<uri>.idx` sidecar, fetched with the feeder's own `object_store` credentials through
-/// `ssrf_policy`. Local feeders are indexed from the file. Feeders whose index cannot be loaded
-/// are skipped: every worker then opens them in full (pre-M9 behaviour).
+/// `ssrf_policy`. Local feeders are indexed from the file; local formats that cannot be indexed
+/// (e.g. compressed streams) are skipped and opened in full by every worker.
+///
+/// # Errors
+/// [`DataSyncError::InvalidConfig`] naming the feeder when a `unique` / `per_vu` feeder cannot
+/// be indexed (missing or invalid `.idx`, fetch failure, unreadable local file): opening it in
+/// full on every worker would hand the same rows to several workers, so the run start fails
+/// closed. The message is scrubbed of the feeder's credentials. `zipf` feeders fall back to
+/// full-range sampling on every worker with a warning instead (sampling is with replacement,
+/// so no row is "consumed" twice; only the per-worker seed mixing is lost).
 pub async fn load_feeder_shard_sources(
     spec: &Spec,
     ssrf_policy: &SsrfPolicy,
     redactor: &Redactor,
-) -> Vec<FeederShardSource> {
+) -> Result<Vec<FeederShardSource>, DataSyncError> {
     let mut out = Vec::new();
     for (name, cfg) in &spec.feeders {
         if !FeederShardPlan::is_sharded_mode(cfg.mode) {
             continue;
         }
-        if let Some((offsets, file_len)) = load_index(name, cfg, ssrf_policy, redactor).await {
-            out.push(FeederShardSource {
+        taint_feeder_credentials(cfg, redactor);
+        match load_index(name, cfg, ssrf_policy, redactor).await {
+            Ok(Some((offsets, file_len))) => out.push(FeederShardSource {
                 feeder_name: name.clone(),
                 mode: cfg.mode,
                 offsets: offsets.into(),
                 file_len,
-            });
+            }),
+            Ok(None) => {}
+            Err(reason) => {
+                let reason = redactor.scrub_str(&reason);
+                if cfg.mode == FeederMode::Zipf {
+                    eprintln!(
+                        "warning: zipf feeder '{name}' could not be indexed for sharding ({reason}); every worker samples the full range"
+                    );
+                    continue;
+                }
+                return Err(DataSyncError::InvalidConfig(format!(
+                    "feeder '{name}' ({} mode) cannot be sharded across workers: {reason}",
+                    mode_name(cfg.mode)
+                )));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
+fn taint_feeder_credentials(cfg: &FeederConfig, redactor: &Redactor) {
+    let Some(creds) = cfg
+        .object_store
+        .as_ref()
+        .and_then(|o| o.credentials.as_ref())
+    else {
+        return;
+    };
+    for value in [
+        &creds.access_key_id,
+        &creds.secret_access_key,
+        &creds.session_token,
+        &creds.access_token,
+        &creds.account_key,
+        &creds.sas_token,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !value.is_empty() {
+            redactor.add_global_secret(value);
+        }
+    }
+}
+
+/// `Ok(None)`: not indexable by design (stream-only local format). `Err`: indexing failed.
 async fn load_index(
     name: &str,
     cfg: &FeederConfig,
     ssrf_policy: &SsrfPolicy,
     redactor: &Redactor,
-) -> Option<(Vec<u64>, u64)> {
+) -> Result<Option<(Vec<u64>, u64)>, String> {
     #[cfg(feature = "object-store")]
     if loadbench_core::feeders::object_store::is_remote_uri(&cfg.path) {
         use loadbench_core::feeders::object_store::{HttpRangeStore, SidecarIndex};
@@ -197,24 +246,34 @@ async fn load_index(
             cfg.object_store.as_ref(),
             &auth,
         )
-        .ok()?;
+        .map_err(|e| format!("object store setup failed: {e}"))?;
         let sidecar = format!("{}.idx", cfg.path);
-        let raw = store.sibling(&sidecar).ok()?.get_all().await.ok()?;
-        let index = SidecarIndex::decode(&raw, std::path::Path::new(&sidecar)).ok()?;
-        return Some((index.offsets, index.file_len));
+        let raw = store
+            .sibling(&sidecar)
+            .map_err(|e| format!("invalid .idx sidecar URI: {e}"))?
+            .get_all()
+            .await
+            .map_err(|e| format!(".idx sidecar fetch failed: {e}"))?;
+        let index = SidecarIndex::decode(&raw, std::path::Path::new(&sidecar))
+            .map_err(|e| format!("invalid .idx sidecar: {e}"))?;
+        return Ok(Some((index.offsets, index.file_len)));
     }
     #[cfg(not(feature = "object-store"))]
     let _ = (ssrf_policy, redactor);
     if cfg.path.contains("://") {
-        return None;
+        return Err(
+            "remote feeders need a coordinator built with the object-store feature".to_string(),
+        );
     }
-    let file_len = std::fs::metadata(&cfg.path).ok()?.len();
+    let file_len = std::fs::metadata(&cfg.path)
+        .map_err(|e| format!("local feeder file unreadable: {e}"))?
+        .len();
     let mut index_cfg = cfg.clone();
     index_cfg.mode = FeederMode::PerVu;
     let feeder = Feeder::open_with_options(name, index_cfg, FeederOptions::default())
         .await
-        .ok()?;
-    Some((feeder.row_offsets()?.to_vec(), file_len))
+        .map_err(|e| format!("local feeder index failed: {e}"))?;
+    Ok(feeder.row_offsets().map(|o| (o.to_vec(), file_len)))
 }
 
 /// Plan every source across `slices` (workers ordered by `worker_id`, like

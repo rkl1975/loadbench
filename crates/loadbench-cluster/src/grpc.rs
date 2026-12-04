@@ -982,7 +982,9 @@ impl CoordinatorState {
     /// Called by the `try_broadcast_start_run*` entry points; public for inspection/tests.
     ///
     /// # Errors
-    /// [`ClusterError::DataSync`] when `spec_yaml` is not a valid serialized worker spec.
+    /// [`ClusterError::DataSync`] when `spec_yaml` is not a valid serialized worker spec, or a
+    /// `unique` / `per_vu` feeder cannot be indexed for sharding (fail closed: opening it in full
+    /// on every worker would duplicate rows; the message names the feeder, never a credential).
     pub async fn prepare_feeder_sharding(
         &self,
         cmd: &mut StartRunCommand,
@@ -1001,7 +1003,9 @@ impl CoordinatorState {
         let effective = self.operator_policy.intersect(&spec.safety);
         let ssrf = ssrf_policy_from_effective_policy(&effective);
         let redactor = loadbench_core::safety::Redactor::new();
-        let sources = crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor).await;
+        let sources = crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor)
+            .await
+            .map_err(ClusterError::DataSync)?;
         let secrets = crate::feeder_shard::strip_feeder_object_store_secrets(&mut spec);
         if !secrets.is_empty() {
             cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {

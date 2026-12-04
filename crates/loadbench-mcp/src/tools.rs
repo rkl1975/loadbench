@@ -570,6 +570,14 @@ async fn handle_run_test(
     if let Some(budget) = &llm_budget {
         runner_options = runner_options.with_cost_ledger(Arc::clone(budget.ledger()));
     }
+    sandbox
+        .attach_jailed_secret_files(&spec, &[], &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("auth secret file load failed: {e}")),
+                None,
+            )
+        })?;
     #[cfg(feature = "protocols")]
     {
         sandbox
@@ -1083,6 +1091,14 @@ async fn handle_find_limit(
     if let Some(budget) = &llm_budget {
         runner_options = runner_options.with_cost_ledger(Arc::clone(budget.ledger()));
     }
+    sandbox
+        .attach_jailed_secret_files(&spec, &[], &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("auth secret file load failed: {e}")),
+                None,
+            )
+        })?;
     #[cfg(feature = "protocols")]
     {
         sandbox

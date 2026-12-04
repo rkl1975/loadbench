@@ -49,6 +49,10 @@ const JAILED_PATH_KEYS: &[&str] = &[
     "file_path",
     "proto_files",
     "descriptor_set",
+    // M9 (ADR-0015): auth / object-store credential files, read only via the jail.
+    "private_key_path",
+    "web_identity_token_file",
+    "credentials_file",
 ];
 
 const JAILED_DIR_KEYS: &[&str] = &["include_paths"];
@@ -852,6 +856,46 @@ impl McpSandbox {
                 };
             }
         }
+        Ok(())
+    }
+
+    /// Collect every M9 auth secret file referenced by `spec` (`auth.jwt_assertion.private_key_path`,
+    /// `auth.mtls_client_rotation.client_cert` / `client_key`, `auth.aws_sigv4.web_identity_token_file`)
+    /// plus `extra_paths`, read each strictly through the [`WorkspaceJail`] (`read_bytes_capped`),
+    /// and install them as the runner's only secret-file source so it never calls `std::fs`
+    /// (ADR-0015). Always forbids filesystem secret reads, even when no paths are referenced.
+    pub fn attach_jailed_secret_files(
+        &self,
+        spec: &Spec,
+        extra_paths: &[String],
+        options: &mut loadbench_core::engine::RunnerOptions,
+    ) -> Result<(), SandboxError> {
+        let mut paths: BTreeSet<String> = extra_paths.iter().cloned().collect();
+        if let Some(auth) = &spec.auth {
+            if let Some(j) = &auth.jwt_assertion {
+                paths.insert(j.private_key_path.clone());
+            }
+            if let Some(m) = &auth.mtls_client_rotation {
+                paths.insert(m.client_cert.clone());
+                paths.insert(m.client_key.clone());
+            }
+            if let Some(a) = &auth.aws_sigv4
+                && let Some(p) = &a.web_identity_token_file
+            {
+                paths.insert(p.clone());
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        for path in paths {
+            let bytes = self.jail.read_bytes_capped(
+                &path,
+                false,
+                loadbench_core::engine::secret_files::MAX_SECRET_FILE_BYTES as usize,
+            )?;
+            files.insert(path, bytes);
+        }
+        let taken = std::mem::take(options);
+        *options = taken.with_preloaded_secret_files(files);
         Ok(())
     }
 

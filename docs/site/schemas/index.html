@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Schema registry: loadbench</title>
+<meta name="description" content="The loadbench spec JSON Schema registry. Version 1 is frozen at https://loadbench.dev/schemas/v1.json and only changes additively within 1.x.">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="../index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="../index.html">Home</a></li>
+<li><a href="../install.html">Install</a></li>
+<li><a href="../verify.html">Verify</a></li>
+<li><a href="index.html" aria-current="page">Schemas</a></li>
+<li><a href="../guides/index.html">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<h1>Schema registry</h1>
+<p class="lead">The JSON Schema for <code>loadbench.yaml</code> spec files, published at a stable URL for editors, CI and other tools.</p>
+
+<div class="table-scroll" role="region" aria-label="Published spec schemas" tabindex="0">
+<table>
+<caption>Published spec schemas</caption>
+<thead>
+<tr><th scope="col">Spec <code>version</code></th><th scope="col">Schema URL and <code>$id</code></th><th scope="col">Dialect</th><th scope="col">Status</th></tr>
+</thead>
+<tbody>
+<tr>
+<td><code>"1"</code></td>
+<td><a href="v1.json"><code>https://loadbench.dev/schemas/v1.json</code></a></td>
+<td>JSON Schema 2020-12</td>
+<td>Frozen since v1.0.0</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p>The file served here is a byte-for-byte copy of <a href="https://github.com/rkl1975/loadbench/blob/main/schemas/loadbench-spec.v1.json"><code>schemas/loadbench-spec.v1.json</code></a> in the repository, which is the schema compiled into the <code>loadbench</code> binary. CI fails if the two ever differ. It is served as <code>application/schema+json</code> with <code>Access-Control-Allow-Origin: *</code>, so browser-based tools can fetch it.</p>
+
+<h2 id="policy">Compatibility policy</h2>
+<ul>
+<li><strong>Frozen.</strong> The published <code>v1.json</code> is never rewritten in a breaking way, and its <code>$id</code> stays <code>https://loadbench.dev/schemas/v1.json</code>.</li>
+<li><strong>Additive only within 1.x.</strong> Later 1.x releases may add new optional fields. They never remove a field, rename one, make an optional field required, or narrow the values a field accepts. A spec that validates against an earlier 1.x schema keeps validating.</li>
+<li><strong>Breaking changes need a new version.</strong> They would ship as <code>version: "2"</code> with a separate <code>/schemas/v2.json</code>, while v1 stays available.</li>
+<li><strong>Strict objects.</strong> The schema sets <code>additionalProperties: false</code>, so typos and unknown keys fail validation. An older binary therefore rejects fields added by a newer 1.x release: upgrade the binary before using new fields.</li>
+<li><strong>Reports too.</strong> The <code>RunReport</code> JSON keeps <code>schema_version: "1.0"</code> under the same additive-only rule.</li>
+</ul>
+<p>The full policy, including exit codes and deprecations, is in <a href="https://github.com/rkl1975/loadbench/blob/main/docs/compatibility-v1.md">the v1 compatibility guarantee</a>.</p>
+
+<h2 id="usage">Using the schema</h2>
+<h3 id="editor">Editor completion</h3>
+<p>Editors that use the YAML language server (for example VS Code with the Red Hat YAML extension) pick the schema up from a comment on the first line:</p>
+<pre><code># yaml-language-server: $schema=https://loadbench.dev/schemas/v1.json
+version: "1"
+kind: "http"
+target: "https://staging.example.com"</code></pre>
+
+<h3 id="cli">Command line</h3>
+<p>You do not need network access to validate: <code>loadbench validate</code> uses the copy embedded in the binary and reports errors with exact <code>line:col</code> positions. It also runs checks a JSON Schema cannot express, such as hook compilation and feature availability.</p>
+<pre><code>loadbench validate loadbench.yaml
+loadbench validate --strict loadbench.yaml   # exit 3 on insecure patterns too</code></pre>
+
+<h3 id="download">Download</h3>
+<pre><code>curl -fsSL https://loadbench.dev/schemas/v1.json -o loadbench-spec.v1.json</code></pre>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

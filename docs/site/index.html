@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Mirrors the Content-Security-Policy in _headers. frame-ancestors is header-only (browsers ignore it in <meta>). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>loadbench: single-binary load testing for CI, AI and clusters</title>
+<meta name="description" content="loadbench is a zero-compile, single-binary Rust load testing engine for local AI-driven testing, CI/CD regression gates and distributed clusters. Version 1.0.0 freezes the v1 spec schema, report format and exit codes.">
+<link rel="stylesheet" href="assets/site.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="index.html">loadbench</a>
+<nav class="site-nav" aria-label="Primary">
+<ul>
+<li><a href="index.html" aria-current="page">Home</a></li>
+<li><a href="install.html">Install</a></li>
+<li><a href="verify.html">Verify</a></li>
+<li><a href="schemas/index.html">Schemas</a></li>
+<li><a href="guides/index.html">Guides</a></li>
+<li><a href="https://github.com/rkl1975/loadbench">GitHub</a></li>
+</ul>
+</nav>
+</div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+<h1>loadbench <span class="badge">v1.0.0 GA</span></h1>
+<p class="lead">A zero-compile, single-binary Rust load testing engine for local AI-driven testing, CI/CD regression gates and distributed clusters.</p>
+<p>You describe a test in one YAML file (<code>version: "1"</code>), validate it offline against an embedded JSON Schema, and run it with open-loop or closed-loop executors. Every outbound connection goes through a deny-by-default safety policy with SSRF IP pinning and secret redaction.</p>
+
+<h2 id="ga">What v1.0.0 guarantees</h2>
+<p>Version 1.0.0 freezes the public contracts. Within 1.x they only grow by additive, optional fields:</p>
+<ul>
+<li>The spec schema <a href="schemas/v1.json"><code>/schemas/v1.json</code></a> (<code>version: "1"</code>). See the <a href="schemas/index.html">schema registry</a>.</li>
+<li>The <code>RunReport</code> JSON format, <code>schema_version: "1.0"</code>.</li>
+<li>The process <a href="#exit-codes">exit codes</a> below, so CI pipelines can branch on them.</li>
+<li><code>loadbench validate --strict</code>, which flags insecure production patterns such as plaintext <code>http://</code> or <code>ws://</code> targets on non-loopback hosts.</li>
+</ul>
+
+<h2 id="install">Quick install</h2>
+<p>Linux (static <code>musl</code>) and macOS, on <code>x86_64</code> and <code>aarch64</code>:</p>
+<pre><code>curl -fsSL https://loadbench.dev/install.sh | bash</code></pre>
+<p>To read the script first, and to refuse any release that lacks a valid Sigstore signature:</p>
+<pre><code>curl -fsSLO https://loadbench.dev/install.sh
+less install.sh
+bash install.sh --require-cosign</code></pre>
+<p>Homebrew, Docker images and source builds are covered on the <a href="install.html">install page</a>. To check signatures and build provenance by hand, see <a href="verify.html">verifying releases</a>.</p>
+
+<h2 id="quickstart">Five-minute quickstart</h2>
+<pre><code># Scaffold a spec from a cURL command (also: --from-har, --from-openapi, --from-postman)
+loadbench init --from-curl "curl https://staging.example.com/health" -o loadbench.yaml
+
+# Validate against the embedded v1 schema; --strict also flags insecure patterns
+loadbench validate --strict loadbench.yaml
+
+# Dry run (no target traffic), then a single-VU smoke trace
+loadbench run --dry-run loadbench.yaml
+loadbench run --smoke loadbench.yaml
+
+# Full run with a JSON report, then gate a later run on it
+loadbench run --output-json baseline.json loadbench.yaml
+loadbench run --baseline baseline.json --output-json current.json loadbench.yaml</code></pre>
+
+<h2 id="exit-codes">Exit codes</h2>
+<p>These values are part of the v1 contract and apply to every subcommand.</p>
+<div class="table-scroll" role="region" aria-label="loadbench process exit codes" tabindex="0">
+<table>
+<caption>loadbench process exit codes</caption>
+<thead>
+<tr><th scope="col">Code</th><th scope="col">Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>0</code></td><td>Pass. Also returned when <code>loadbench compare</code> is inconclusive.</td></tr>
+<tr><td><code>1</code></td><td>A threshold or check failed, a feeder was exhausted with <code>on_exhausted: error</code>, or <code>diff</code> / <code>compare</code> found a regression.</td></tr>
+<tr><td><code>2</code></td><td>Aborted by a guardrail: the <code>abort_on</code> circuit breaker, the LLM cost cap (<code>--max-cost-usd</code>), or a cluster worker drop under <code>--on-worker-drop abort</code>.</td></tr>
+<tr><td><code>3</code></td><td>Configuration, schema, policy, SSRF or pre-flight error; a feature not compiled into this binary; invalid CLI arguments; or any <code>validate --strict</code> warning.</td></tr>
+<tr><td><code>4</code></td><td>Internal, I/O or cluster error.</td></tr>
+<tr><td><code>130</code></td><td>Interrupted by <code>SIGINT</code> (Ctrl-C) in <code>run</code>, <code>schedule</code>, <code>find-limit</code>, <code>replay</code> or the cluster commands (<code>coordinator</code>, <code>worker</code>).</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="explore">Explore</h2>
+<ul class="cards">
+<li>
+<h3><a href="guides/protocols.html">Protocols</a></h3>
+<p>HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSockets, SSE, LLM streaming and mixed journeys, plus sandboxed Rhai and WASM hooks.</p>
+</li>
+<li>
+<h3><a href="guides/operator.html">Clusters and Kubernetes</a></h3>
+<p>mTLS coordinator and workers, the live control plane, and the <code>loadbench-operator</code> custom resources.</p>
+</li>
+<li>
+<h3><a href="guides/auth.html">Authentication</a></h3>
+<p>OAuth2, JWT assertions, AWS SigV4, rotating client certificates, object-store credentials and OIDC dashboard access.</p>
+</li>
+<li>
+<h3><a href="schemas/index.html">Schema registry</a></h3>
+<p>The frozen v1 JSON Schema for editor completion and CI validation.</p>
+</li>
+</ul>
+<p>The full reference documentation lives in the repository under <a href="https://github.com/rkl1975/loadbench/tree/main/docs"><code>docs/</code></a>, including the <a href="https://github.com/rkl1975/loadbench/blob/main/docs/cli-reference.md">CLI reference</a> and the <a href="https://github.com/rkl1975/loadbench/blob/main/docs/yaml-reference.md">YAML reference</a>.</p>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
+</div>
+</footer>
+</body>
+</html>

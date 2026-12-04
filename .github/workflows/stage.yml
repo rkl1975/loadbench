@@ -432,7 +432,7 @@ jobs:
             ${{ steps.meta.outputs.image_ref }}:stage
 
       - name: Generate container SPDX SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.meta.outputs.image_ref }}@${{ steps.push.outputs.digest }}
           output-file: loadbench-container.spdx.json
@@ -538,7 +538,7 @@ jobs:
             ${{ steps.meta.outputs.image_ref }}:stage
 
       - name: Generate operator container SPDX SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.meta.outputs.image_ref }}@${{ steps.push.outputs.digest }}
           output-file: loadbench-operator-container.spdx.json

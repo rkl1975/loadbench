@@ -242,7 +242,7 @@ jobs:
           chmod +x stage-bins/amd64/loadbench stage-bins/arm64/loadbench
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build single-arch stage image for smoke & Trivy scan
         uses: docker/build-push-action@v6
@@ -327,7 +327,7 @@ jobs:
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build single-arch operator image for smoke & Trivy scan
         uses: docker/build-push-action@v6

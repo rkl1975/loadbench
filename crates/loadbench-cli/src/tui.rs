@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -14,9 +14,13 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Row, Sparkline, Table};
 use ratatui::{Frame, Terminal};
+use tokio::sync::watch;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
 const RPS_HISTORY_CAP: usize = 60;
+const FORCE_STOP_WINDOW: Duration = Duration::from_secs(2);
+const RATE_STEP_FRACTION: f64 = 0.10;
+const MIN_RATE_STEP_RPS: f64 = 1.0;
 
 /// Returns `true` when both stdout and stderr are attached to interactive TTYs.
 #[must_use]
@@ -54,6 +58,18 @@ pub struct TuiState {
     pub cpu_cores: usize,
     pub tick_lag_ms: f64,
     pub finished: bool,
+    pub view: View,
+    pub workers: Vec<TuiWorkerRow>,
+    /// Last status/feedback line (control outcome, clamp notice, error).
+    pub message: String,
+    /// Upstream stream staleness/disconnect warning (cleared when fresh metrics arrive).
+    pub connection_warning: Option<String>,
+    /// Set once the user asked to leave the TUI.
+    pub quit: bool,
+    stop_requested: bool,
+    last_stop_at: Option<Instant>,
+    requested_rps: Option<f64>,
+    pending_paused: Option<bool>,
     prev_reqs: u64,
     prev_elapsed: Duration,
 }
@@ -75,6 +91,15 @@ impl TuiState {
             cpu_cores,
             tick_lag_ms: 0.0,
             finished: false,
+            view: View::Overview,
+            workers: Vec::new(),
+            message: String::new(),
+            connection_warning: None,
+            quit: false,
+            stop_requested: false,
+            last_stop_at: None,
+            requested_rps: None,
+            pending_paused: None,
             prev_reqs: 0,
             prev_elapsed: Duration::ZERO,
         }
@@ -104,7 +129,193 @@ impl TuiState {
         self.prev_elapsed = elapsed;
         self.elapsed = elapsed;
         self.tick_lag_ms = tick_lag_ms;
+        if self.pending_paused == Some(snapshot.paused) {
+            self.pending_paused = None;
+        }
+        if snapshot.rate_override_rps.is_some() {
+            self.requested_rps = None;
+        }
         self.snapshot = snapshot;
+    }
+
+    /// Whether the run is (or is about to be) paused, including an unacknowledged toggle.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.pending_paused.unwrap_or(self.snapshot.paused)
+    }
+
+    /// Rate that `+`/`-` steps are computed from.
+    fn rate_base(&self) -> f64 {
+        self.requested_rps
+            .or(self.snapshot.rate_override_rps)
+            .or(self.snapshot.target_rps)
+            .or_else(|| self.snapshot.max_rps.map(|v| v as f64))
+            .unwrap_or_else(|| self.live_rps.round())
+            .max(MIN_RATE_STEP_RPS)
+    }
+
+    /// Handle a key event at the current time. See [`TuiState::handle_key_at`].
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<ControlAction> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    /// Pure key-to-action state machine (no terminal I/O; `now` injected for tests).
+    ///
+    /// Returns the control action the caller must apply, if any. View switching and
+    /// quit bookkeeping are applied to `self` directly.
+    pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<ControlAction> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c' | 'C') if ctrl => self.quit_action(now),
+            KeyCode::Char(_) if ctrl => None,
+            KeyCode::Char('+' | '=') => Some(self.step_rate(1.0)),
+            KeyCode::Char('-' | '_') => Some(self.step_rate(-1.0)),
+            KeyCode::Char('p' | 'P') => {
+                let pause = !self.is_paused();
+                self.pending_paused = Some(pause);
+                Some(if pause {
+                    ControlAction::Pause
+                } else {
+                    ControlAction::Resume
+                })
+            }
+            KeyCode::Char('1') => self.select(View::Overview),
+            KeyCode::Char('2') => self.select(View::Steps),
+            KeyCode::Char('3') => self.select(View::Workers),
+            KeyCode::Char('4') => self.select(View::Errors),
+            KeyCode::Tab => {
+                self.view = self.view.next();
+                None
+            }
+            KeyCode::BackTab => {
+                self.view = self.view.prev();
+                None
+            }
+            KeyCode::Char('x' | 'X') => {
+                let force = self
+                    .last_stop_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= FORCE_STOP_WINDOW);
+                self.stop_requested = true;
+                if force {
+                    self.last_stop_at = None;
+                    Some(ControlAction::ForceStop)
+                } else {
+                    self.last_stop_at = Some(now);
+                    Some(ControlAction::Stop)
+                }
+            }
+            KeyCode::Char('q' | 'Q') => self.quit_action(now),
+            _ => None,
+        }
+    }
+
+    fn select(&mut self, view: View) -> Option<ControlAction> {
+        self.view = view;
+        None
+    }
+
+    /// `q` / Ctrl+C: graceful stop first, hard stop when a stop is already in flight.
+    /// The TUI exits only once the hard stop was requested (or the run finishes).
+    fn quit_action(&mut self, now: Instant) -> Option<ControlAction> {
+        if self.stop_requested || self.snapshot.aborted_by_sigint {
+            self.quit = true;
+            Some(ControlAction::ForceStop)
+        } else {
+            self.stop_requested = true;
+            self.last_stop_at = Some(now);
+            Some(ControlAction::Stop)
+        }
+    }
+
+    fn step_rate(&mut self, sign: f64) -> ControlAction {
+        let base = self.rate_base();
+        let step = (base * RATE_STEP_FRACTION).max(MIN_RATE_STEP_RPS);
+        let rps = (base + sign * step).max(MIN_RATE_STEP_RPS);
+        self.requested_rps = Some(rps);
+        ControlAction::SetRate { rps }
+    }
+
+    /// Record the result of applying an action (updates the status line and rate base).
+    pub fn record_outcome(
+        &mut self,
+        action: ControlAction,
+        result: Result<ControlOutcome, String>,
+    ) {
+        match result {
+            Ok(out) => {
+                if let Some(rps) = out.applied_rps {
+                    self.requested_rps = Some(rps);
+                }
+                self.message = if out.message.is_empty() {
+                    match action {
+                        ControlAction::SetRate { rps } => {
+                            let applied = out.applied_rps.unwrap_or(rps);
+                            if out.clamped {
+                                format!("rate clamped to {applied:.0} req/s by policy")
+                            } else {
+                                format!("rate set to {applied:.0} req/s")
+                            }
+                        }
+                        ControlAction::Pause => "paused".to_string(),
+                        ControlAction::Resume => "resumed".to_string(),
+                        ControlAction::Stop => {
+                            "graceful stop requested (x again: force)".to_string()
+                        }
+                        ControlAction::ForceStop => "force stop requested".to_string(),
+                    }
+                } else {
+                    out.message
+                };
+            }
+            Err(err) => {
+                match action {
+                    ControlAction::SetRate { .. } => self.requested_rps = None,
+                    ControlAction::Pause | ControlAction::Resume => self.pending_paused = None,
+                    _ => {}
+                }
+                self.message = format!("control failed: {err}");
+            }
+        }
+    }
+}
+
+/// Which screen the TUI shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Overview,
+    Steps,
+    Workers,
+    Errors,
+}
+
+impl View {
+    const ALL: [Self; 4] = [Self::Overview, Self::Steps, Self::Workers, Self::Errors];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "1 Overview",
+            Self::Steps => "2 Steps",
+            Self::Workers => "3 Workers",
+            Self::Errors => "4 Errors/Breakers",
+        }
     }
 }
 
@@ -133,25 +344,831 @@ fn empty_snapshot() -> LiveMetricsSnapshot {
         max_rps: None,
         aborted_by_circuit_breaker: false,
         aborted_by_sigint: false,
+        ..Default::default()
     }
 }
 
-/// Render a single frame of the live loadbench TUI.
-pub fn render_frame(frame: &mut Frame<'_>, state: &TuiState) {
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(6),
-            Constraint::Min(8),
-            Constraint::Length(5),
-        ])
-        .split(frame.area());
+/// Live control action requested from the TUI (M8 #143).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ControlAction {
+    SetRate { rps: f64 },
+    Pause,
+    Resume,
+    Stop,
+    ForceStop,
+}
 
-    render_header(frame, root[0], state);
-    render_throughput(frame, root[1], state);
-    render_middle(frame, root[2], state);
-    render_health(frame, root[3], state);
+/// Result of applying a [`ControlAction`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ControlOutcome {
+    pub applied_rps: Option<f64>,
+    pub clamped: bool,
+    pub message: String,
+}
+
+/// One worker row in the cluster TUI view.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TuiWorkerRow {
+    pub worker_id: String,
+    pub state: String,
+    pub rps: f64,
+    pub active_vus: u64,
+    pub last_heartbeat_ms: u64,
+}
+
+/// Source of live metrics and sink for control actions (local runner or cluster attach).
+pub trait TuiController: Send + Sync {
+    fn label(&self) -> String;
+    fn snapshot(&self) -> LiveMetricsSnapshot;
+    fn workers(&self) -> Vec<TuiWorkerRow> {
+        Vec::new()
+    }
+    /// Synchronous; the cluster implementation queues to an mpsc task.
+    fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String>;
+    /// Drain asynchronous control outcomes (e.g., coordinator/RPC errors) since the last poll.
+    fn drain_outcomes(&self) -> Vec<(ControlAction, Result<ControlOutcome, String>)> {
+        Vec::new()
+    }
+    /// Upstream connection warning (`Some(...)` when the live stream is disconnected/stale).
+    fn connection_status(&self) -> Option<String> {
+        None
+    }
+}
+
+/// [`TuiController`] backed by an in-process [`ScenarioRunner`].
+pub struct LocalRunnerController {
+    runner: Arc<ScenarioRunner>,
+    label: String,
+}
+
+impl LocalRunnerController {
+    #[must_use]
+    pub fn new(runner: Arc<ScenarioRunner>, label: impl Into<String>) -> Self {
+        Self {
+            runner,
+            label: label.into(),
+        }
+    }
+}
+
+impl TuiController for LocalRunnerController {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+
+    fn snapshot(&self) -> LiveMetricsSnapshot {
+        self.runner.live_metrics()
+    }
+
+    fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String> {
+        match action {
+            ControlAction::SetRate { rps } => {
+                let out = self.runner.set_rate_override(Some(rps));
+                if out.rejected {
+                    return Err(format!("invalid rate: {rps}"));
+                }
+                Ok(ControlOutcome {
+                    applied_rps: out.applied_rps,
+                    clamped: out.clamped,
+                    message: String::new(),
+                })
+            }
+            ControlAction::Pause => {
+                self.runner.pause();
+                Ok(ControlOutcome::default())
+            }
+            ControlAction::Resume => {
+                self.runner.resume();
+                Ok(ControlOutcome::default())
+            }
+            ControlAction::Stop => {
+                self.runner.shutdown_signal().trigger_graceful_stop();
+                Ok(ControlOutcome::default())
+            }
+            ControlAction::ForceStop => {
+                self.runner.shutdown_signal().trigger_hard_stop();
+                Ok(ControlOutcome::default())
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cluster", feature = "dashboard"))]
+pub use cluster_controller::ClusterTuiController;
+#[cfg(feature = "cluster")]
+pub use cluster_controller::spawn_coordinator_tui_controller;
+
+/// Cluster [`TuiController`] for `coordinator --tui` and `ui --tui --attach` (M8 #143).
+#[cfg(feature = "cluster")]
+mod cluster_controller {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use loadbench_cluster::grpc::CoordinatorState;
+    use loadbench_cluster::observe::live_event_to_snapshot;
+    use loadbench_cluster::pb;
+    use loadbench_core::engine::LiveMetricsSnapshot;
+    use tokio::sync::{mpsc, watch};
+
+    use super::{ControlAction, ControlOutcome, TuiController, TuiWorkerRow};
+
+    const COORDINATOR_TUI_POLL: Duration = Duration::from_millis(250);
+
+    /// Clamp `requested` to an optional policy ceiling. Returns `(applied, clamped)`.
+    #[must_use]
+    pub fn clamp_to_policy(requested: u64, max_rps: Option<u64>) -> (u64, bool) {
+        match max_rps {
+            Some(cap) if requested > cap => (cap, true),
+            _ => (requested, false),
+        }
+    }
+
+    /// Snapshots come from the latest [`pb::ClusterLiveEvent`]; [`TuiController::apply`]
+    /// never blocks: actions are queued to an mpsc task that talks to the coordinator
+    /// (in-process state or remote RPCs). The returned outcome reports the clamp the
+    /// coordinator will apply (`policy_max_rps` from the latest event).
+    pub struct ClusterTuiController {
+        label: String,
+        latest: watch::Receiver<pb::ClusterLiveEvent>,
+        actions: mpsc::UnboundedSender<ControlAction>,
+        outcomes: std::sync::Mutex<
+            mpsc::UnboundedReceiver<(ControlAction, Result<ControlOutcome, String>)>,
+        >,
+        observe_error: Option<watch::Receiver<Option<String>>>,
+    }
+
+    impl ClusterTuiController {
+        #[must_use]
+        pub fn new(
+            label: impl Into<String>,
+            latest: watch::Receiver<pb::ClusterLiveEvent>,
+            actions: mpsc::UnboundedSender<ControlAction>,
+            outcomes: mpsc::UnboundedReceiver<(ControlAction, Result<ControlOutcome, String>)>,
+            observe_error: Option<watch::Receiver<Option<String>>>,
+        ) -> Self {
+            Self {
+                label: label.into(),
+                latest,
+                actions,
+                outcomes: std::sync::Mutex::new(outcomes),
+                observe_error,
+            }
+        }
+    }
+
+    impl TuiController for ClusterTuiController {
+        fn label(&self) -> String {
+            self.label.clone()
+        }
+
+        fn snapshot(&self) -> LiveMetricsSnapshot {
+            live_event_to_snapshot(&self.latest.borrow())
+        }
+
+        fn workers(&self) -> Vec<TuiWorkerRow> {
+            let ev = self.latest.borrow();
+            ev.workers
+                .iter()
+                .map(|w| TuiWorkerRow {
+                    worker_id: w.worker_id.clone(),
+                    state: w.state.clone(),
+                    rps: w.rate_per_sec as f64,
+                    active_vus: w.active_vus,
+                    last_heartbeat_ms: if w.last_heartbeat_unix_ms == 0 {
+                        0
+                    } else {
+                        ev.timestamp_unix_ms
+                            .saturating_sub(w.last_heartbeat_unix_ms)
+                    },
+                })
+                .collect()
+        }
+
+        fn apply(&self, action: ControlAction) -> Result<ControlOutcome, String> {
+            let outcome = match action {
+                ControlAction::SetRate { rps } => {
+                    if !rps.is_finite() || rps <= 0.0 {
+                        return Err(format!("invalid rate: {rps}"));
+                    }
+                    let requested = rps.round().max(1.0) as u64;
+                    let (applied, clamped) =
+                        clamp_to_policy(requested, self.latest.borrow().policy_max_rps);
+                    ControlOutcome {
+                        applied_rps: Some(applied as f64),
+                        clamped,
+                        message: String::new(),
+                    }
+                }
+                _ => ControlOutcome::default(),
+            };
+            self.actions
+                .send(action)
+                .map_err(|_| "cluster control channel closed".to_string())?;
+            Ok(outcome)
+        }
+
+        fn drain_outcomes(&self) -> Vec<(ControlAction, Result<ControlOutcome, String>)> {
+            let mut guard = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            while let Ok(item) = guard.try_recv() {
+                out.push(item);
+            }
+            out
+        }
+
+        fn connection_status(&self) -> Option<String> {
+            self.observe_error
+                .as_ref()
+                .and_then(|rx| rx.borrow().clone())
+        }
+    }
+
+    /// Apply a TUI action to an in-process coordinator. Returns the delivered-worker count.
+    pub async fn apply_coordinator_action(
+        state: &CoordinatorState,
+        action: ControlAction,
+    ) -> Result<u32, String> {
+        let run_id = state.run_id.as_str();
+        let require_active = |what: &str| -> Result<(), String> {
+            if state.is_stopped() {
+                Err("run is stopping".to_string())
+            } else if !state.is_run_dispatched() {
+                Err(format!("no active run to {what}"))
+            } else {
+                Ok(())
+            }
+        };
+        match action {
+            ControlAction::SetRate { rps } => {
+                if !rps.is_finite() || rps <= 0.0 {
+                    return Err(format!("invalid rate: {rps}"));
+                }
+                require_active("scale")?;
+                let (applied, _) = state.clamp_rate(rps.round().max(1.0) as u64);
+                Ok(state.broadcast_scale_rate(run_id, applied).await)
+            }
+            ControlAction::Pause => {
+                require_active("pause")?;
+                Ok(state.broadcast_pause(run_id, "operator pause (tui)").await)
+            }
+            ControlAction::Resume => {
+                require_active("resume")?;
+                Ok(state.broadcast_resume(run_id).await)
+            }
+            ControlAction::Stop => Ok(state.broadcast_stop(run_id, "operator stop (tui)").await),
+            ControlAction::ForceStop => Ok(state
+                .broadcast_stop(run_id, "operator force stop (tui)")
+                .await),
+        }
+    }
+
+    /// `coordinator --tui`: poll `CoordinatorState::live_event` and execute queued actions.
+    /// The task ends when the controller is dropped.
+    #[must_use]
+    pub fn spawn_coordinator_tui_controller(
+        state: Arc<CoordinatorState>,
+        label: impl Into<String>,
+    ) -> (Arc<ClusterTuiController>, tokio::task::JoinHandle<()>) {
+        let (latest_tx, latest_rx) = watch::channel(pb::ClusterLiveEvent::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(COORDINATOR_TUI_POLL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if latest_tx.send(state.live_event().await).is_err() {
+                            break;
+                        }
+                    }
+                    action = rx.recv() => match action {
+                        Some(action) => {
+                            if let Err(err) = apply_coordinator_action(&state, action).await {
+                                let _ = outcomes_tx.send((action, Err(err)));
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
+        (
+            Arc::new(ClusterTuiController::new(
+                label,
+                latest_rx,
+                tx,
+                outcomes_rx,
+                None,
+            )),
+            handle,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn event(policy_max_rps: Option<u64>) -> pb::ClusterLiveEvent {
+            pb::ClusterLiveEvent {
+                run_id: "r1".to_string(),
+                timestamp_unix_ms: 5_000,
+                status: "running".to_string(),
+                http_reqs_total: 77,
+                target_rate_per_sec: 40,
+                policy_max_rps,
+                paused: true,
+                workers: vec![pb::WorkerLiveStatus {
+                    worker_id: "w1".to_string(),
+                    state: "paused".to_string(),
+                    active_vus: 4,
+                    last_heartbeat_unix_ms: 4_900,
+                    rate_per_sec: 40,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn cluster_controller_snapshot_workers_and_clamped_apply() {
+            let (_latest_tx, latest_rx) = watch::channel(event(Some(50)));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
+            let ctl = ClusterTuiController::new("cluster test", latest_rx, tx, outcomes_rx, None);
+
+            let snap = ctl.snapshot();
+            assert_eq!(snap.http_reqs_total, 77);
+            assert!(snap.paused);
+            assert_eq!(snap.max_rps, Some(50));
+            assert_eq!(snap.target_rps, Some(40.0));
+
+            let rows = ctl.workers();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].worker_id, "w1");
+            assert_eq!(rows[0].active_vus, 4);
+            assert_eq!(rows[0].last_heartbeat_ms, 100);
+
+            let out = ctl.apply(ControlAction::SetRate { rps: 120.0 }).unwrap();
+            assert_eq!(out.applied_rps, Some(50.0));
+            assert!(out.clamped);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ControlAction::SetRate { rps: 120.0 }
+            );
+
+            let out = ctl.apply(ControlAction::SetRate { rps: 30.0 }).unwrap();
+            assert_eq!(out.applied_rps, Some(30.0));
+            assert!(!out.clamped);
+
+            assert!(ctl.apply(ControlAction::SetRate { rps: f64::NAN }).is_err());
+            assert!(ctl.apply(ControlAction::SetRate { rps: -1.0 }).is_err());
+
+            ctl.apply(ControlAction::Pause).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), ControlAction::SetRate { rps: 30.0 });
+            assert_eq!(rx.try_recv().unwrap(), ControlAction::Pause);
+
+            drop(rx);
+            assert!(ctl.apply(ControlAction::Resume).is_err());
+        }
+
+        #[tokio::test]
+        async fn coordinator_actions_require_dispatched_run_and_clamp() {
+            let state = Arc::new(
+                CoordinatorState::new("tui-run", Duration::from_secs(5), None)
+                    .with_operator_policy(loadbench_core::safety::OperatorPolicy {
+                        max_rps: Some(25),
+                        ..Default::default()
+                    }),
+            );
+            assert!(
+                apply_coordinator_action(&state, ControlAction::Pause)
+                    .await
+                    .unwrap_err()
+                    .contains("no active run")
+            );
+            assert!(
+                apply_coordinator_action(&state, ControlAction::SetRate { rps: 10.0 })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.clamp_rate(100), (25, true));
+            assert_eq!(
+                apply_coordinator_action(&state, ControlAction::Stop).await,
+                Ok(0)
+            );
+            assert!(state.is_stopped());
+        }
+
+        #[tokio::test]
+        async fn spawned_coordinator_controller_publishes_live_events() {
+            let state = Arc::new(CoordinatorState::new(
+                "tui-live",
+                Duration::from_secs(5),
+                None,
+            ));
+            let (ctl, handle) = spawn_coordinator_tui_controller(Arc::clone(&state), "coord");
+            let mut seen = false;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if ctl.latest.borrow().run_id == "tui-live" {
+                    seen = true;
+                    break;
+                }
+            }
+            assert!(seen, "controller never received a live event");
+            assert_eq!(ctl.label(), "coord");
+            ctl.apply(ControlAction::ForceStop).unwrap();
+            for _ in 0..40 {
+                if state.is_stopped() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(state.is_stopped());
+            drop(ctl);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("controller task ends when the controller is dropped")
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn coordinator_controller_pushes_err_outcome_on_failed_action() {
+            let state = Arc::new(CoordinatorState::new(
+                "tui-err",
+                Duration::from_secs(5),
+                None,
+            ));
+            let (ctl, handle) = spawn_coordinator_tui_controller(Arc::clone(&state), "coord");
+            ctl.apply(ControlAction::Pause).unwrap();
+            let mut drained = Vec::new();
+            for _ in 0..40 {
+                drained = ctl.drain_outcomes();
+                if !drained.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].0, ControlAction::Pause);
+            let err = drained[0]
+                .1
+                .as_ref()
+                .expect_err("pause without active run must surface error");
+            assert!(err.contains("no active run"), "unexpected error: {err}");
+            drop(ctl);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[test]
+        fn cluster_controller_drains_async_error_and_clears_pending_pause_and_rate() {
+            let (_latest_tx, latest_rx) = watch::channel(event(Some(100)));
+            let (actions_tx, mut actions_rx) = mpsc::unbounded_channel();
+            let (outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
+            let (err_tx, err_rx) = watch::channel(None::<String>);
+            let ctl = ClusterTuiController::new(
+                "cluster",
+                latest_rx,
+                actions_tx,
+                outcomes_rx,
+                Some(err_rx),
+            );
+
+            let mut state = crate::tui::TuiState::new("cluster");
+            state.snapshot = ctl.snapshot();
+            assert!(state.is_paused());
+
+            // Simulate 'p' (Resume) and '+' (SetRate) optimistic state changes.
+            let p_action = state
+                .handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('p'),
+                    crossterm::event::KeyModifiers::NONE,
+                ))
+                .unwrap();
+            assert_eq!(p_action, ControlAction::Resume);
+            let p_res = ctl.apply(p_action);
+            state.record_outcome(p_action, p_res);
+            assert!(!state.is_paused());
+
+            let r_action = state
+                .handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('+'),
+                    crossterm::event::KeyModifiers::NONE,
+                ))
+                .unwrap();
+            let r_res = ctl.apply(r_action);
+            state.record_outcome(r_action, r_res);
+            assert!(state.requested_rps.is_some());
+
+            assert_eq!(actions_rx.try_recv().unwrap(), ControlAction::Resume);
+            assert_eq!(actions_rx.try_recv().unwrap(), r_action);
+
+            // Async worker reports RPC failures back through outcomes_tx.
+            outcomes_tx
+                .send((p_action, Err("no active run".to_string())))
+                .unwrap();
+            outcomes_tx
+                .send((r_action, Err("rpc failed".to_string())))
+                .unwrap();
+            err_tx
+                .send(Some("ObserveCluster disconnected".to_string()))
+                .unwrap();
+
+            crate::tui::sync_controller_feedback(&mut state, &ctl);
+            assert!(
+                state.is_paused(),
+                "failed Resume should clear pending_paused back to snapshot.paused=true"
+            );
+            assert!(
+                state.requested_rps.is_none(),
+                "failed SetRate should clear optimistic requested_rps"
+            );
+            assert!(
+                state.message.contains("control failed: rpc failed"),
+                "unexpected message: {}",
+                state.message
+            );
+            assert_eq!(
+                state.connection_warning.as_deref(),
+                Some("ObserveCluster disconnected")
+            );
+            assert!(ctl.drain_outcomes().is_empty());
+
+            // Clearing the observe error clears connection_warning on next sync.
+            err_tx.send(None).unwrap();
+            crate::tui::sync_controller_feedback(&mut state, &ctl);
+            assert_eq!(state.connection_warning, None);
+        }
+    }
+}
+
+fn sync_controller_feedback(state: &mut TuiState, controller: &dyn TuiController) {
+    for (action, result) in controller.drain_outcomes() {
+        state.record_outcome(action, result);
+    }
+    state.connection_warning = controller.connection_status();
+}
+
+/// Interactive controlled TUI loop until `finished` flips to `true` or the user quits.
+pub async fn run_controlled_tui(
+    controller: Arc<dyn TuiController>,
+    mut finished: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let mut terminal = TerminalGuard::enter()?;
+    let _guard = TerminalGuard;
+
+    let mut state = TuiState::new(controller.label());
+    let start = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut ticker = tokio::time::interval(TICK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if *finished.borrow() {
+            state.finished = true;
+            sync_controller_feedback(&mut state, controller.as_ref());
+            state.update(controller.snapshot(), start.elapsed(), 0.0);
+            state.workers = controller.workers();
+            terminal.draw(|f| render_frame(f, &state))?;
+            return Ok(());
+        }
+        tokio::select! {
+            _ = finished.changed() => {}
+            _ = ticker.tick() => {
+                let now = Instant::now();
+                let lag_ms = now
+                    .duration_since(last_tick)
+                    .saturating_sub(TICK_INTERVAL)
+                    .as_secs_f64()
+                    * 1000.0;
+                last_tick = now;
+
+                sync_controller_feedback(&mut state, controller.as_ref());
+
+                while event::poll(Duration::ZERO).unwrap_or(false) {
+                    if let Ok(Event::Key(key)) = event::read()
+                        && let Some(action) = state.handle_key(key)
+                    {
+                        let result = controller.apply(action);
+                        state.record_outcome(action, result);
+                    }
+                }
+                if state.quit {
+                    return Ok(());
+                }
+
+                state.update(controller.snapshot(), start.elapsed(), lag_ms);
+                state.workers = controller.workers();
+                terminal.draw(|f| render_frame(f, &state))?;
+            }
+        }
+    }
+}
+
+/// Render a single frame of the live loadbench TUI (selected view plus footer).
+pub fn render_frame(frame: &mut Frame<'_>, state: &TuiState) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(10), Constraint::Length(1)])
+        .split(frame.area());
+    if state.view == View::Overview {
+        let root = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(6),
+                Constraint::Min(8),
+                Constraint::Length(5),
+            ])
+            .split(outer[0]);
+        render_header(frame, root[0], state);
+        render_throughput(frame, root[1], state);
+        render_middle(frame, root[2], state);
+        render_health(frame, root[3], state);
+    } else {
+        let root = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(5)])
+            .split(outer[0]);
+        render_header(frame, root[0], state);
+        match state.view {
+            View::Steps => render_steps(frame, root[1], state),
+            View::Workers => render_workers(frame, root[1], state),
+            _ => render_errors(frame, root[1], state),
+        }
+    }
+    render_footer(frame, outer[1], state);
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let help = "+/- rate  p pause  1-4/Tab view  x stop (xx force)  q quit";
+    let text = if !state.message.is_empty() {
+        format!("{}  |  {help}", state.message)
+    } else if let Some(warn) = &state.connection_warning {
+        format!("STALE: {warn}  |  {help}")
+    } else {
+        help.to_string()
+    };
+    frame.render_widget(Paragraph::new(text), area);
+}
+
+fn render_steps(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let rows: Vec<Row> = state
+        .snapshot
+        .steps
+        .iter()
+        .map(|s| {
+            Row::new([
+                format!("{}/{}", s.scenario, s.step),
+                s.count.to_string(),
+                s.errors.to_string(),
+                format!("{:.2}", s.p50_ms),
+                format!("{:.2}", s.p95_ms),
+                format!("{:.2}", s.p99_ms),
+                format!("{:.2}", s.max_ms),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(20),
+            Constraint::Length(10),
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(10),
+        ],
+    )
+    .header(
+        Row::new([
+            "Step", "Count", "Errors", "p50 ms", "p95 ms", "p99 ms", "max ms",
+        ])
+        .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Per-step latency"),
+    );
+    frame.render_widget(table, area);
+}
+
+fn render_workers(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let block = Block::default().borders(Borders::ALL).title("Workers");
+    if state.workers.is_empty() {
+        frame.render_widget(Paragraph::new("No workers (local run)").block(block), area);
+        return;
+    }
+    let rows: Vec<Row> = state
+        .workers
+        .iter()
+        .map(|w| {
+            Row::new([
+                w.worker_id.clone(),
+                w.state.clone(),
+                format!("{:.1}", w.rps),
+                w.active_vus.to_string(),
+                format!("{} ms", w.last_heartbeat_ms),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(16),
+            Constraint::Length(12),
+            Constraint::Length(10),
+            Constraint::Length(8),
+            Constraint::Length(14),
+        ],
+    )
+    .header(
+        Row::new(["Worker", "State", "RPS", "VUs", "Heartbeat age"])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
+    .block(block);
+    frame.render_widget(table, area);
+}
+
+fn render_errors(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let cols = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(8), Constraint::Min(4)])
+        .split(area);
+
+    let margin_rows: Vec<Row> = state
+        .snapshot
+        .breaker_margins
+        .iter()
+        .map(|m| {
+            let style = if m.tripped {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Row::new([
+                m.name.clone(),
+                format!("{:.3}", m.current),
+                format!("{:.3}", m.limit),
+                format!("{:.3}", m.margin),
+                if m.tripped { "TRIPPED" } else { "ok" }.to_string(),
+            ])
+            .style(style)
+        })
+        .collect();
+    let margins = Table::new(
+        margin_rows,
+        [
+            Constraint::Min(18),
+            Constraint::Length(12),
+            Constraint::Length(12),
+            Constraint::Length(12),
+            Constraint::Length(9),
+        ],
+    )
+    .header(
+        Row::new(["Breaker", "Current", "Limit", "Margin", "State"])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Breaker margins"),
+    );
+    frame.render_widget(margins, cols[0]);
+
+    let lines: Vec<Line> = state
+        .snapshot
+        .recent_errors
+        .iter()
+        .rev()
+        .map(|e| {
+            let status = e.status.map_or_else(|| "-".to_string(), |s| s.to_string());
+            Line::from(format!(
+                "{} {}/{} [{status}] {}",
+                e.timestamp_ms, e.scenario, e.step, e.error
+            ))
+        })
+        .collect();
+    let body = if lines.is_empty() {
+        vec![Line::from("no recent errors")]
+    } else {
+        lines
+    };
+    frame.render_widget(
+        Paragraph::new(body).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Recent errors"),
+        ),
+        cols[1],
+    );
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -161,6 +1178,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ("STOPPING (SIGINT)", Color::Yellow)
     } else if state.finished {
         ("COMPLETED", Color::Green)
+    } else if state.connection_warning.is_some() {
+        ("STALE (DISCONNECTED)", Color::Red)
+    } else if state.is_paused() {
+        ("PAUSED", Color::Yellow)
     } else {
         ("RUNNING", Color::Cyan)
     };
@@ -185,7 +1206,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 .fg(status_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  |  [q / Ctrl-C: stop]"),
+        Span::raw(format!("  |  [{}]", state.view.title())),
     ]);
 
     let block = Block::default().borders(Borders::ALL).title("Live Run");
@@ -359,6 +1380,16 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// After the TUI returned, give a still-running run the usual OS Ctrl+C listener (graceful,
+/// then hard stop): `run(false)` installs none because the TUI normally owns Ctrl+C, so a TUI
+/// that failed to start / draw (or closed early) would otherwise leave the run unstoppable.
+fn install_ctrl_c_fallback(
+    signal: &Arc<loadbench_core::engine::ShutdownSignal>,
+    run_finished: bool,
+) -> Option<tokio::task::JoinHandle<()>> {
+    (!run_finished).then(|| signal.spawn_ctrl_c_listener())
+}
+
 /// Execute `runner` while rendering the live `ratatui` dashboard.
 ///
 /// Falls back to non-TUI execution if stdout/stderr is not an interactive TTY.
@@ -373,69 +1404,30 @@ pub async fn run_with_tui(
             .map_err(crate::commands::run::RunOutcomeError::Runner);
     }
 
-    let mut terminal = match TerminalGuard::enter() {
-        Ok(t) => t,
-        Err(_) => {
-            return runner
-                .run(true)
-                .await
-                .map_err(crate::commands::run::RunOutcomeError::Runner);
-        }
-    };
-    let _guard = TerminalGuard;
-
+    let controller: Arc<dyn TuiController> =
+        Arc::new(LocalRunnerController::new(Arc::clone(&runner), target));
+    let (finished_tx, finished_rx) = watch::channel(false);
     let run_runner = Arc::clone(&runner);
-    let mut run_handle = tokio::spawn(async move { run_runner.run(false).await });
+    let run_handle = tokio::spawn(async move {
+        let res = run_runner.run(false).await;
+        let _ = finished_tx.send(true);
+        res
+    });
 
-    let mut state = TuiState::new(target);
-    let start = Instant::now();
-    let mut last_tick = Instant::now();
-    let mut ticker = tokio::time::interval(TICK_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Terminal setup / draw failures are non-fatal: the run proceeds without a UI.
+    let _ = run_controlled_tui(controller, finished_rx).await;
+    let ctrl_c_fallback =
+        install_ctrl_c_fallback(runner.shutdown_signal(), run_handle.is_finished());
 
-    loop {
-        tokio::select! {
-            res = &mut run_handle => {
-                state.finished = true;
-                let elapsed = start.elapsed();
-                state.update(runner.live_metrics(), elapsed, 0.0);
-                let _ = terminal.draw(|f| render_frame(f, &state));
-                break match res {
-                    Ok(inner) => inner.map_err(crate::commands::run::RunOutcomeError::Runner),
-                    Err(join_err) => Err(crate::commands::run::RunOutcomeError::Other(join_err.to_string())),
-                };
-            }
-            _ = ticker.tick() => {
-                let now = Instant::now();
-                let actual_dt = now.duration_since(last_tick);
-                let lag_ms = actual_dt
-                    .saturating_sub(TICK_INTERVAL)
-                    .as_secs_f64()
-                    * 1000.0;
-                last_tick = now;
-
-                while event::poll(Duration::ZERO).unwrap_or(false) {
-                    if let Ok(Event::Key(key)) = event::read()
-                        && key.kind == KeyEventKind::Press
-                    {
-                        let is_quit = key.code == KeyCode::Char('q')
-                            || (key.code == KeyCode::Char('c')
-                                && key.modifiers.contains(KeyModifiers::CONTROL));
-                        if is_quit {
-                            let sig = runner.shutdown_signal();
-                            if sig.stage() == 0 {
-                                sig.trigger_graceful_stop();
-                            } else {
-                                sig.trigger_hard_stop();
-                            }
-                        }
-                    }
-                }
-
-                state.update(runner.live_metrics(), start.elapsed(), lag_ms);
-                let _ = terminal.draw(|f| render_frame(f, &state));
-            }
-        }
+    let joined = run_handle.await;
+    if let Some(listener) = ctrl_c_fallback {
+        listener.abort();
+    }
+    match joined {
+        Ok(inner) => inner.map_err(crate::commands::run::RunOutcomeError::Runner),
+        Err(join_err) => Err(crate::commands::run::RunOutcomeError::Other(
+            join_err.to_string(),
+        )),
     }
 }
 
@@ -499,6 +1491,7 @@ mod tests {
             max_rps: Some(1000),
             aborted_by_circuit_breaker: false,
             aborted_by_sigint: false,
+            ..Default::default()
         };
         state.update(snap1, Duration::from_secs(2), 1.5);
 
@@ -536,6 +1529,278 @@ mod tests {
         assert!(
             screen.contains("Open Pool Sockets: 8"),
             "missing pool sockets:\n{screen}"
+        );
+    }
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    fn ch(c: char) -> KeyEvent {
+        key(KeyCode::Char(c))
+    }
+
+    fn state_with_rate(rps: f64) -> TuiState {
+        let mut s = TuiState::new("t");
+        s.snapshot.rate_override_rps = Some(rps);
+        s
+    }
+
+    #[test]
+    fn plus_minus_step_ten_percent() {
+        let mut s = state_with_rate(100.0);
+        match s.handle_key(ch('+')) {
+            Some(ControlAction::SetRate { rps }) => assert!((rps - 110.0).abs() < 1e-9),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut s = state_with_rate(100.0);
+        match s.handle_key(ch('-')) {
+            Some(ControlAction::SetRate { rps }) => assert!((rps - 90.0).abs() < 1e-9),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rate_min_step_one_and_floor() {
+        let mut s = state_with_rate(5.0);
+        assert_eq!(
+            s.handle_key(ch('+')),
+            Some(ControlAction::SetRate { rps: 6.0 })
+        );
+        let mut s = state_with_rate(1.0);
+        assert_eq!(
+            s.handle_key(ch('-')),
+            Some(ControlAction::SetRate { rps: 1.0 })
+        );
+    }
+
+    #[test]
+    fn rate_steps_compound_until_snapshot_catches_up() {
+        let mut s = state_with_rate(100.0);
+        s.handle_key(ch('+'));
+        match s.handle_key(ch('+')) {
+            Some(ControlAction::SetRate { rps }) => assert!((rps - 121.0).abs() < 1e-9),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clamp_outcome_is_reported_and_becomes_base() {
+        let mut s = state_with_rate(100.0);
+        let action = s.handle_key(ch('+')).unwrap();
+        s.record_outcome(
+            action,
+            Ok(ControlOutcome {
+                applied_rps: Some(105.0),
+                clamped: true,
+                message: String::new(),
+            }),
+        );
+        assert!(s.message.contains("clamped to 105"), "{}", s.message);
+        match s.handle_key(ch('+')) {
+            Some(ControlAction::SetRate { rps }) => assert!((rps - 115.5).abs() < 1e-9),
+            other => panic!("unexpected {other:?}"),
+        }
+        s.record_outcome(action, Err("boom".into()));
+        assert!(s.message.contains("boom"));
+    }
+
+    #[test]
+    fn p_toggles_pause_resume() {
+        let mut s = TuiState::new("t");
+        assert_eq!(s.handle_key(ch('p')), Some(ControlAction::Pause));
+        assert!(s.is_paused());
+        assert_eq!(s.handle_key(ch('p')), Some(ControlAction::Resume));
+        assert!(!s.is_paused());
+        // snapshot confirmation clears the pending toggle
+        assert_eq!(s.handle_key(ch('p')), Some(ControlAction::Pause));
+        let snap = LiveMetricsSnapshot {
+            paused: true,
+            ..Default::default()
+        };
+        s.update(snap, Duration::from_secs(1), 0.0);
+        assert!(s.is_paused());
+        assert_eq!(s.handle_key(ch('p')), Some(ControlAction::Resume));
+    }
+
+    #[test]
+    fn number_keys_and_tab_switch_views() {
+        let mut s = TuiState::new("t");
+        assert_eq!(s.view, View::Overview);
+        for (c, v) in [
+            ('2', View::Steps),
+            ('3', View::Workers),
+            ('4', View::Errors),
+            ('1', View::Overview),
+        ] {
+            assert_eq!(s.handle_key(ch(c)), None);
+            assert_eq!(s.view, v);
+        }
+        s.handle_key(key(KeyCode::Tab));
+        assert_eq!(s.view, View::Steps);
+        s.handle_key(key(KeyCode::Tab));
+        s.handle_key(key(KeyCode::Tab));
+        s.handle_key(key(KeyCode::Tab));
+        assert_eq!(s.view, View::Overview);
+        s.handle_key(key(KeyCode::BackTab));
+        assert_eq!(s.view, View::Errors);
+    }
+
+    #[test]
+    fn x_stops_then_force_stops_within_two_seconds() {
+        let mut s = TuiState::new("t");
+        let t0 = Instant::now();
+        assert_eq!(s.handle_key_at(ch('x'), t0), Some(ControlAction::Stop));
+        assert_eq!(
+            s.handle_key_at(ch('x'), t0 + Duration::from_millis(1500)),
+            Some(ControlAction::ForceStop)
+        );
+    }
+
+    #[test]
+    fn second_x_after_window_is_graceful_again() {
+        let mut s = TuiState::new("t");
+        let t0 = Instant::now();
+        assert_eq!(s.handle_key_at(ch('x'), t0), Some(ControlAction::Stop));
+        assert_eq!(
+            s.handle_key_at(ch('x'), t0 + Duration::from_millis(2500)),
+            Some(ControlAction::Stop)
+        );
+    }
+
+    #[test]
+    fn q_stops_gracefully_then_forces_and_quits() {
+        let mut s = TuiState::new("t");
+        assert_eq!(s.handle_key(ch('q')), Some(ControlAction::Stop));
+        assert!(!s.quit);
+        assert_eq!(s.handle_key(ch('q')), Some(ControlAction::ForceStop));
+        assert!(s.quit);
+    }
+
+    #[test]
+    fn ctrl_c_fallback_is_installed_only_while_the_run_is_still_going() {
+        use loadbench_core::transport::ShutdownController;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let signal = loadbench_core::engine::ShutdownSignal::new(
+                ShutdownController::new(),
+                ShutdownController::new(),
+            );
+            // TUI failed (or closed) while the run continues: a SIGINT listener is installed.
+            let listener = install_ctrl_c_fallback(&signal, false).expect("listener installed");
+            tokio::task::yield_now().await;
+            assert!(!listener.is_finished(), "listener waits for Ctrl+C");
+            listener.abort();
+            // Run already finished: nothing to install.
+            assert!(install_ctrl_c_fallback(&signal, true).is_none());
+            assert_eq!(signal.stage(), 0);
+        });
+    }
+
+    #[test]
+    fn ctrl_c_quits_like_q_and_other_ctrl_chars_are_ignored() {
+        let mut s = TuiState::new("t");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(s.handle_key(ctrl_c), Some(ControlAction::Stop));
+        assert_eq!(s.handle_key(ctrl_c), Some(ControlAction::ForceStop));
+        assert!(s.quit);
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(TuiState::new("t").handle_key(ctrl_p), None);
+    }
+
+    #[test]
+    fn release_events_and_unknown_keys_are_ignored() {
+        let mut s = TuiState::new("t");
+        let mut rel = ch('x');
+        rel.kind = KeyEventKind::Release;
+        assert_eq!(s.handle_key(rel), None);
+        assert_eq!(s.handle_key(ch('z')), None);
+        assert_eq!(s.view, View::Overview);
+    }
+
+    #[test]
+    fn new_views_render_snapshot_fields() {
+        use loadbench_core::engine::{BreakerMargin, ErrorTailEntry, StepLatencySnapshot};
+        let mut s = TuiState::new("t");
+        s.snapshot.steps = vec![StepLatencySnapshot {
+            scenario: "checkout".into(),
+            step: "pay".into(),
+            count: 77,
+            errors: 3,
+            p50_ms: 1.5,
+            p95_ms: 2.5,
+            p99_ms: 3.5,
+            max_ms: 9.5,
+        }];
+        s.snapshot.recent_errors = vec![ErrorTailEntry {
+            timestamp_ms: 5,
+            scenario: "checkout".into(),
+            step: "pay".into(),
+            status: Some(503),
+            error: "upstream unavailable".into(),
+        }];
+        s.snapshot.breaker_margins = vec![BreakerMargin {
+            name: "error_rate".into(),
+            current: 0.1,
+            limit: 0.5,
+            margin: 0.4,
+            tripped: false,
+        }];
+        s.workers = vec![TuiWorkerRow {
+            worker_id: "w-1".into(),
+            state: "running".into(),
+            rps: 12.5,
+            active_vus: 4,
+            last_heartbeat_ms: 30,
+        }];
+        let draw = |s: &TuiState| {
+            let mut t = Terminal::new(TestBackend::new(100, 26)).unwrap();
+            t.draw(|f| render_frame(f, s)).unwrap();
+            buffer_to_string(t.backend())
+        };
+        s.view = View::Steps;
+        assert!(draw(&s).contains("checkout/pay"));
+        s.view = View::Workers;
+        assert!(draw(&s).contains("w-1"));
+        s.view = View::Errors;
+        let screen = draw(&s);
+        assert!(screen.contains("error_rate"), "{screen}");
+        assert!(screen.contains("upstream unavailable"), "{screen}");
+        s.snapshot.paused = true;
+        s.view = View::Overview;
+        assert!(draw(&s).contains("PAUSED"));
+    }
+
+    #[test]
+    fn stale_connection_warning_renders_in_header_and_footer_and_clears() {
+        let mut s = TuiState::new("https://api.example.com");
+        s.connection_warning = Some("ObserveCluster disconnected".to_string());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal.draw(|f| render_frame(f, &s)).unwrap();
+        let screen = buffer_to_string(terminal.backend());
+        assert!(
+            screen.contains("STALE (DISCONNECTED)"),
+            "missing stale header badge:\n{screen}"
+        );
+        assert!(
+            screen.contains("STALE: ObserveCluster disconnected"),
+            "missing stale footer warning:\n{screen}"
+        );
+
+        s.connection_warning = None;
+        terminal.draw(|f| render_frame(f, &s)).unwrap();
+        let recovered = buffer_to_string(terminal.backend());
+        assert!(
+            !recovered.contains("STALE (DISCONNECTED)"),
+            "stale header badge should clear on recovery:\n{recovered}"
+        );
+        assert!(
+            recovered.contains("RUNNING"),
+            "expected RUNNING after recovery:\n{recovered}"
         );
     }
 }

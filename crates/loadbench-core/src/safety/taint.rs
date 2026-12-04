@@ -241,6 +241,15 @@ impl Redactor {
         added
     }
 
+    /// Remove every global secret taint (warm-pool worker reset, M8 #176).
+    /// Returns the number of taint variants removed.
+    pub fn clear_global_secrets(&self) -> usize {
+        let mut guard = self.global.write().expect("redactor lock poisoned");
+        let removed = guard.variants().len();
+        guard.clear();
+        removed
+    }
+
     /// Returns `true` if `raw` is currently in the global taint set.
     pub fn is_globally_tainted(&self, raw: &str) -> bool {
         let guard = self.global.read().expect("redactor lock poisoned");
@@ -1253,5 +1262,24 @@ mod tests {
             assert!(!scrubbed.contains(value), "{scrubbed}");
         }
         assert_eq!(scrubbed.matches(REDACTED).count(), LLM_HEADERS.len());
+    }
+
+    #[test]
+    fn clear_global_secrets_wipes_every_variant() {
+        let redactor = Redactor::new();
+        let secret = "sec\"ret+val/123";
+        assert!(redactor.add_env_secret("API_SECRET", secret));
+        assert!(redactor.add_global_secret("another_secret_456"));
+        assert!(redactor.is_globally_tainted(secret));
+        assert!(redactor.scrub_str(secret).contains(REDACTED));
+
+        let removed = redactor.clear_global_secrets();
+        assert!(removed >= 2);
+        assert!(!redactor.is_globally_tainted(secret));
+        assert!(!redactor.is_globally_tainted("another_secret_456"));
+        assert_eq!(redactor.scrub_str(secret), secret);
+        assert_eq!(redactor.clear_global_secrets(), 0);
+        // Re-adding after a clear works (seen-set was reset too).
+        assert!(redactor.add_global_secret("another_secret_456"));
     }
 }

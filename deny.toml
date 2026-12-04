@@ -4,6 +4,16 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
+# TODO(kube upgrade): remove this ignore once loadbench-operator moves to
+# kube >= 5.2 (or >= 4.2.1), where RUSTSEC-2026-0600 is fixed.
+ignore = [
+    # kube-client 0.98 `openssl-tls` connector trusts OpenSSL's default CA
+    # store. loadbench-operator enables only `rustls-tls` (ring), which trusts
+    # only the configured cluster CA; `openssl-sys` is banned below, so the
+    # affected connector can never be compiled in. Flagged only because
+    # [graph] all-features = true.
+    { id = "RUSTSEC-2026-0600", reason = "kube openssl-tls only; operator uses rustls-tls and openssl-sys is banned. Remove on kube >= 5.2." },
+]
 
 [licenses]
 version = 2
@@ -37,7 +47,11 @@ deny = [
     { name = "aws-lc-sys" },
     { name = "reqwest" },
     { name = "memmap2" },
-    { name = "serde_yaml" },
+    # TODO(kube upgrade): drop the wrapper once loadbench-operator moves to
+    # kube >= 5.x, which replaced serde_yaml with serde-saphyr. kube-client 0.98
+    # uses serde_yaml in its kubeconfig and auth code; loadbench code must still
+    # never depend on it directly.
+    { name = "serde_yaml", wrappers = ["kube-client"] },
     { name = "curl-sys" },
     { name = "onig_sys" },
     { name = "libz-sys" },

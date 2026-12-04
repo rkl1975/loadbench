@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+#
+# Linux-only image for the Kubernetes operator (loadbench-operator).
+# Separate from Dockerfile.package so the single-binary `loadbench` image stays small.
+# Builds a static musl binary natively per target platform (pure Rust, rustls + ring).
+
+FROM rust:1-alpine AS build
+RUN apk add --no-cache musl-dev build-base
+WORKDIR /src
+COPY . .
+ARG TARGETARCH
+RUN --mount=type=cache,id=loadbench-cargo-registry-${TARGETARCH:-default},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=loadbench-operator-target-${TARGETARCH:-default},target=/src/target,sharing=locked \
+    RUSTFLAGS="-C target-feature=+crt-static" \
+    cargo build --release --locked -p loadbench-operator --bin loadbench-operator \
+    && cp target/release/loadbench-operator /loadbench-operator
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /loadbench-operator /usr/local/bin/loadbench-operator
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/loadbench-operator"]

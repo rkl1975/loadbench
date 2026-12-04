@@ -28,6 +28,13 @@ service ClusterService {
   // Dynamic batch leasing for `unique` feeders with crashed-lease quarantine.
   rpc LeaseUniqueBatch(LeaseUniqueBatchRequest) returns (LeaseUniqueBatchResponse);
   rpc AckUniqueBatch(AckUniqueBatchRequest) returns (AckUniqueBatchResponse);
+
+  // M8 live control plane: pause / resume dispatch on every worker (operator OU only).
+  rpc Pause(PauseRequest) returns (ControlAck);
+  rpc Resume(ResumeRequest) returns (ControlAck);
+
+  // M8 live observation stream of aggregated cluster metrics (operator OU only).
+  rpc ObserveCluster(ObserveClusterRequest) returns (stream ClusterLiveEvent);
 }
 
 message CompiledFeatures {
@@ -58,6 +65,8 @@ message RegisterWorkerResponse {
   uint64 heartbeat_interval_ms = 4;
   uint64 lease_timeout_ms = 5;
   uint64 server_time_unix_ms = 6;
+  // Per-registration session token; empty unless the peer CN == "loadbench-worker-pool" (M8).
+  string worker_session_token = 7;
 }
 
 message HeartbeatRequest {
@@ -89,7 +98,18 @@ message ControlCommand {
     StopCommand stop = 4;
     HeartbeatPingCommand ping = 5;
     SecretSetUpdate secret_set = 6;
+    PauseRunCommand pause_run = 7;
+    ResumeRunCommand resume_run = 8;
   }
+}
+
+message PauseRunCommand {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message ResumeRunCommand {
+  string run_id = 1;
 }
 
 message ProtoBundle {
@@ -276,4 +296,75 @@ message AckUniqueBatchRequest {
 message AckUniqueBatchResponse {
   bool ok = 1;
   uint64 lease_ttl_ms = 2;
+}
+
+message PauseRequest {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message ResumeRequest {
+  string run_id = 1;
+}
+
+message ObserveClusterRequest {
+  string run_id = 1;
+  // 0 => 500 ms; otherwise clamped to 100..=5000 ms.
+  uint32 interval_ms = 2;
+}
+
+message StepLatency {
+  string scenario = 1;
+  string step = 2;
+  uint64 count = 3;
+  uint64 errors = 4;
+  double p50_ms = 5;
+  double p95_ms = 6;
+  double p99_ms = 7;
+  double max_ms = 8;
+}
+
+message WorkerLiveStatus {
+  string worker_id = 1;
+  string state = 2;
+  uint64 active_vus = 3;
+  uint64 sent_requests = 4;
+  uint64 last_heartbeat_unix_ms = 5;
+  uint64 rate_per_sec = 6;
+  bool finished = 7;
+}
+
+message BreakerMargin {
+  string name = 1;
+  double current = 2;
+  double limit = 3;
+  double margin = 4;
+  bool tripped = 5;
+}
+
+message ClusterLiveEvent {
+  string run_id = 1;
+  uint64 timestamp_unix_ms = 2;
+  uint64 elapsed_ms = 3;
+  // pending | running | paused | stopping | finished | aborted
+  string status = 4;
+  uint64 http_reqs_total = 5;
+  uint64 http_req_failed = 6;
+  double error_rate = 7;
+  double rps = 8;
+  uint64 target_rate_per_sec = 9;
+  optional uint64 policy_max_rps = 10;
+  double p50_ms = 11;
+  double p95_ms = 12;
+  double p99_ms = 13;
+  double max_ms = 14;
+  uint64 active_vus = 15;
+  uint64 in_flight_requests = 16;
+  repeated WorkerLiveStatus workers = 17;
+  repeated StepLatency steps = 18;
+  repeated BreakerMargin breaker_margins = 19;
+  uint64 llm_cost_nano_usd = 20;
+  bool llm_budget_exhausted = 21;
+  bool paused = 22;
+  string abort_reason = 23;
 }

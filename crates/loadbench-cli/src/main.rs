@@ -418,6 +418,7 @@ mod tests {
             key: None,
             token: Some("secret".to_string()),
             ca_pin: None,
+            max_runs: None,
             worker_id: Some("w1".to_string()),
             allow_insecure_http: false,
             policy: None,

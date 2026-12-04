@@ -387,6 +387,20 @@ async fn grpc_feeder_bundle_streaming_and_unique_batch_leasing_work_end_to_end()
         .into_inner();
     assert!(ack.ok);
 
+    // Another worker cannot complete (and so silently drop) w1's live lease.
+    let hijack = client
+        .ack_unique_batch(AckUniqueBatchRequest {
+            worker_id: "w2".to_string(),
+            run_id: "run-s6-3a-bundle".to_string(),
+            feeder_name: "accounts".to_string(),
+            lease_id: l2.lease_id,
+            consumed_rows: 0,
+            completed: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(hijack.code(), tonic::Code::PermissionDenied, "{hijack:?}");
+
     // Simulate worker-1 drop: in-flight [2, 5) is quarantined, unstarted [5, 10) is re-leased to w2.
     coord_state.handle_worker_drop("w1").await;
 

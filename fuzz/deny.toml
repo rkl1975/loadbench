@@ -1,0 +1,69 @@
+# cargo-deny policy for the isolated cargo-fuzz workspace (fuzz/, excluded from the root
+# workspace and checked separately by ci.yml:
+#   cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories
+# ). It is a copy of the root deny.toml plus one addition: NCSA is allowed for `libfuzzer-sys`
+# only (it vendors LLVM's libFuzzer, "(MIT OR Apache-2.0) AND NCSA"). Keep the rest in sync
+# with the root deny.toml.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "warn"
+# The root deny.toml ignores RUSTSEC-2026-0600 (kube-client, loadbench-operator only). kube is not
+# in the fuzz graph, so the ignore is omitted here (it would only raise advisory-not-detected).
+ignore = []
+
+[licenses]
+version = 2
+private = { ignore = true }
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "Unicode-DFS-2016",
+]
+
+[[licenses.exceptions]]
+allow = ["OpenSSL"]
+crate = "ring"
+
+# Fuzz workspace only: libfuzzer-sys bundles LLVM's libFuzzer (NCSA). Never allowed elsewhere.
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { name = "openssl-sys" },
+    { name = "aws-lc-sys" },
+    { name = "reqwest" },
+    { name = "memmap2" },
+    # TODO(kube upgrade): drop the wrapper once loadbench-operator moves to
+    # kube >= 5.x, which replaced serde_yaml with serde-saphyr. kube-client 0.98
+    # uses serde_yaml in its kubeconfig and auth code; loadbench code must still
+    # never depend on it directly.
+    { name = "serde_yaml", wrappers = ["kube-client"] },
+    { name = "curl-sys" },
+    { name = "onig_sys" },
+    { name = "libz-sys" },
+    { name = "libsqlite3-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

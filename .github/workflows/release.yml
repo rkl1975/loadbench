@@ -7,13 +7,23 @@ name: Promote Stage to Prod
 # - Least privilege: `permissions: {}` at the workflow level, per-job scopes below. `resolve`
 #   and `scan` only read; `homebrew` only reads and pushes the tap with the HOMEBREW_TAP_TOKEN
 #   secret, never GITHUB_TOKEN.
-# - Inputs are validated first: `version` must match ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.]+)?$, and
-#   a non-dry-run promotion must be dispatched from refs/heads/main (the Cosign signer identity
-#   pinned by install.sh). Both checks run as the first step of `resolve` and again as the first
-#   step of `promote`, the only job holding write scopes.
+# - Inputs are validated first: `stage_tag` must match ^[0-9A-Za-z._-]+$, `version` must match
+#   ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.]+)?$, and a non-dry-run promotion must be dispatched from
+#   refs/heads/main (the Cosign signer identity pinned by install.sh). These checks run as the
+#   first step of `resolve` and again as the first step of `promote`, the only job holding write
+#   scopes.
+# - Pre-releases: a `version` containing `-` (e.g. v1.1.0-rc.1) is published with
+#   `prerelease: true` and `make_latest: false`, gets no `:latest` image tags, and skips the
+#   Homebrew tap update.
+# - Stage must come from main: `resolve` fails unless the Stage manifest `sha` equals or is an
+#   ancestor of `main`, and verify-before-sign pins `--source-ref refs/heads/main`. Dispatch
+#   stage.yml from main.
 # - `stage-manifest.json` is resolved by the `resolve` job BEFORE any checkout; `promote` checks
 #   out the exact Stage commit (`stage_sha`) so Formula/loadbench.rb renders from the commit that
 #   was built, and re-checks that the downloaded manifest still names the same commit and digests.
+# - Non-attested Stage files are checked against the checked-out Stage commit: `install.sh` must
+#   be byte-identical to the repository `install.sh`, and `v1.json` / `loadbench-spec.v1.json` to
+#   `schemas/loadbench-spec.v1.json`, before anything is signed.
 # - `scan` runs the zero-rebuild Trivy digest scans in its own job (`contents: read`,
 #   `packages: read`), so the job holding `packages: write` / `id-token: write` never runs them.
 # - `environment: production` on `promote` and `homebrew`: configure required reviewers under
@@ -21,8 +31,9 @@ name: Promote Stage to Prod
 # - Promotion byte-copies the Stage tarballs (no re-tar), so the Stage `attest-build-provenance`
 #   attestations stay valid for the Prod tarballs and their extracted binaries.
 # - Verify before sign (public repositories): `gh attestation verify` checks every promoted
-#   tarball and both GHCR image digests against stage.yml provenance for exactly `stage_sha`
-#   before anything is signed.
+#   tarball, every SBOM (`*.cdx.json`, `*.spdx.json`, container SBOMs included) and both GHCR
+#   image digests against stage.yml provenance for exactly `stage_sha` built from
+#   refs/heads/main before anything is signed.
 # - Cosign keyless (Sigstore OIDC) signs every Prod tarball, SHA256SUMS.txt, install.sh and the
 #   SBOMs (`*.cdx.json`, `*.spdx.json`) as `*.bundle` release assets, plus both GHCR image digests
 #   (OCI signatures stored in GHCR, not release assets). Signing writes to the public Rekor
@@ -54,8 +65,15 @@ env:
   COSIGN_IDENTITY_REGEXP_MAIN: '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'
   # Production version tag format (SemVer core + optional pre-release; no build metadata).
   VERSION_REGEXP: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+  # Stage release tag format (stage.yml default: stage-<shortsha>).
+  STAGE_TAG_REGEXP: '^[0-9A-Za-z._-]+$'
 
 permissions: {}
+
+# One promotion at a time; a queued promotion never cancels one that is signing or publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   resolve:
@@ -64,18 +82,25 @@ jobs:
     permissions:
       contents: read # download stage-manifest.json from the Stage release
     outputs:
+      prerelease: ${{ steps.validate.outputs.prerelease }}
       stage_sha: ${{ steps.resolve.outputs.stage_sha }}
       image_ref: ${{ steps.resolve.outputs.image_ref }}
       image_digest: ${{ steps.resolve.outputs.image_digest }}
       operator_image_ref: ${{ steps.resolve.outputs.operator_image_ref }}
       operator_image_digest: ${{ steps.resolve.outputs.operator_image_digest }}
     steps:
-      - name: Validate version and dispatch ref
+      - name: Validate stage_tag, version and dispatch ref
+        id: validate
         env:
+          STAGE_TAG: ${{ inputs.stage_tag }}
           VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
           DISPATCH_REF: ${{ github.ref }}
         run: |
+          if [[ ! "${STAGE_TAG}" =~ ${STAGE_TAG_REGEXP} ]]; then
+            echo "::error::stage_tag '${STAGE_TAG}' does not match ${STAGE_TAG_REGEXP} (e.g. stage-eb4b8cf)"
+            exit 1
+          fi
           if [[ ! "${VERSION}" =~ ${VERSION_REGEXP} ]]; then
             echo "::error::version '${VERSION}' does not match ${VERSION_REGEXP} (e.g. v1.0.0, v1.1.0-rc.1)"
             exit 1
@@ -84,7 +109,14 @@ jobs:
             echo "::error::production promotions must be dispatched from refs/heads/main (got ${DISPATCH_REF}); use dry_run: true elsewhere"
             exit 1
           fi
-          echo "version=${VERSION} ref=${DISPATCH_REF} dry_run=${DRY_RUN}"
+          # A version with a pre-release suffix (contains '-') is a pre-release: no `latest`
+          # release, no `:latest` image tags, no Homebrew tap update.
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "stage_tag=${STAGE_TAG} version=${VERSION} prerelease=${PRERELEASE} ref=${DISPATCH_REF} dry_run=${DRY_RUN}"
 
       - name: Resolve Stage manifest (before any checkout)
         id: resolve
@@ -119,6 +151,29 @@ jobs:
                   f.write(f"{k}={v}\n")
           print(json.dumps(out, indent=2))
           PY
+
+      # Stage must come from main (the promoted commit is the one release consumers trust): the
+      # Stage commit must equal main or be one of its ancestors.
+      - name: Require the Stage commit to be on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          STAGE_SHA: ${{ steps.resolve.outputs.stage_sha }}
+        run: |
+          # compare/BASE...HEAD: `ahead` = main contains STAGE_SHA, `identical` = main is STAGE_SHA.
+          if ! STATUS=$(gh api "repos/${REPO}/compare/${STAGE_SHA}...main" --jq .status); then
+            echo "::error::could not compare Stage commit ${STAGE_SHA} with main (unknown commit?)"
+            exit 1
+          fi
+          case "${STATUS}" in
+            ahead|identical)
+              echo "Stage commit ${STAGE_SHA} is on main (compare status: ${STATUS})."
+              ;;
+            *)
+              echo "::error::Stage commit ${STAGE_SHA} is not main or an ancestor of main (compare status: '${STATUS}'); dispatch stage.yml from main"
+              exit 1
+              ;;
+          esac
 
   scan:
     name: Trivy scan Stage GHCR digests (zero rebuild)
@@ -185,18 +240,25 @@ jobs:
       contents: write # read Stage release, create Prod release + upload assets
       packages: write # retag GHCR digests, push cosign image signatures
       id-token: write # Sigstore keyless OIDC (cosign)
-      attestations: write # read the Stage attestations for verify-before-sign (gh attestation verify)
+      # `attestations: write` is required by ADR-0016/#164; this workflow currently only reads
+      # (verify) attestations.
+      attestations: write
     outputs:
       formula_ready: ${{ steps.prep.outputs.formula_ready }}
     steps:
-      - name: Enforce main for production releases & validate version
+      - name: Enforce main for production releases & validate inputs
         env:
+          STAGE_TAG: ${{ inputs.stage_tag }}
           VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
           DISPATCH_REF: ${{ github.ref }}
         run: |
           if [ "${DRY_RUN}" != "true" ] && [ "${DISPATCH_REF}" != "refs/heads/main" ]; then
             echo "::error::production promotions must be dispatched from refs/heads/main (got ${DISPATCH_REF})"
+            exit 1
+          fi
+          if [[ ! "${STAGE_TAG}" =~ ${STAGE_TAG_REGEXP} ]]; then
+            echo "::error::stage_tag '${STAGE_TAG}' does not match ${STAGE_TAG_REGEXP}"
             exit 1
           fi
           if [[ ! "${VERSION}" =~ ${VERSION_REGEXP} ]]; then
@@ -242,6 +304,15 @@ jobs:
                   sys.exit(f"ERROR: stage-manifest.json {key} changed between resolve ({resolved!r}) and download ({current!r})")
           print("stage-manifest.json matches the resolved commit and scanned digests.")
           PY
+
+      # install.sh and the schema copies are not covered by build provenance, so they must be
+      # byte-identical to the files at the checked-out Stage commit before they are signed.
+      - name: Verify non-attested Stage files match the Stage commit
+        run: |
+          cmp stage-dist/install.sh install.sh
+          cmp stage-dist/v1.json schemas/loadbench-spec.v1.json
+          cmp stage-dist/loadbench-spec.v1.json schemas/loadbench-spec.v1.json
+          echo "install.sh, v1.json and loadbench-spec.v1.json match the Stage commit."
 
       - name: Byte-Copy Stage Tarballs & Render Formula (Zero Re-Tarring)
         id: prep
@@ -328,9 +399,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # ---- Verify before sign (public repositories only; attestations exist only there, Q1) ----
-      # Every promoted tarball (byte-identical to its Stage tarball) and both image digests must
-      # carry stage.yml build provenance for exactly the resolved Stage commit before anything is
-      # signed.
+      # Every promoted tarball and SBOM (byte-identical to the Stage files) and both image digests
+      # must carry stage.yml build provenance for exactly the resolved Stage commit, built from
+      # refs/heads/main, before anything is signed.
       - name: Verify Stage build provenance (gh attestation verify)
         if: ${{ !github.event.repository.private }}
         env:
@@ -341,7 +412,8 @@ jobs:
           OPERATOR_IMAGE_REF: ${{ steps.prep.outputs.operator_image_ref }}
           OPERATOR_IMAGE_DIGEST: ${{ steps.prep.outputs.operator_image_digest }}
         run: |
-          SUBJECTS=(prod-dist/*.tar.gz)
+          shopt -s nullglob
+          SUBJECTS=(prod-dist/*.tar.gz prod-dist/*.cdx.json prod-dist/*.spdx.json)
           if [ -n "${IMAGE_DIGEST}" ]; then SUBJECTS+=("oci://${IMAGE_REF}@${IMAGE_DIGEST}"); fi
           if [ -n "${OPERATOR_IMAGE_DIGEST}" ]; then SUBJECTS+=("oci://${OPERATOR_IMAGE_REF}@${OPERATOR_IMAGE_DIGEST}"); fi
           for SUBJECT in "${SUBJECTS[@]}"; do
@@ -350,14 +422,18 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/stage.yml" \
               --source-digest "${STAGE_SHA}" \
+              --source-ref refs/heads/main \
               --deny-self-hosted-runners > /dev/null
           done
-          echo "Verified stage.yml provenance (source ${STAGE_SHA}) for ${#SUBJECTS[@]} subject(s)."
+          echo "Verified stage.yml provenance (source ${STAGE_SHA} on refs/heads/main) for ${#SUBJECTS[@]} subject(s)."
 
       # ---- Cosign keyless signing (public repositories only; decision Q2) ----
       - name: Install cosign
         if: ${{ !github.event.repository.private }}
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          # The installer's default at this pin; verifying users need cosign v3.0.0 or later.
+          cosign-release: v3.1.5
 
       - name: Cosign sign-blob tarballs, SHA256SUMS.txt, install.sh & SBOMs (keyless, .bundle)
         if: ${{ !github.event.repository.private }}
@@ -409,11 +485,14 @@ jobs:
           IMAGE_REF: ${{ steps.prep.outputs.image_ref }}
           IMAGE_DIGEST: ${{ steps.prep.outputs.image_digest }}
           PROD_TAG: ${{ inputs.version }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
-          docker buildx imagetools create \
-            -t "${IMAGE_REF}:${PROD_TAG}" \
-            -t "${IMAGE_REF}:latest" \
-            "${IMAGE_REF}@${IMAGE_DIGEST}"
+          TAGS=(-t "${IMAGE_REF}:${PROD_TAG}")
+          # Pre-releases never move `:latest`.
+          if [ "${PRERELEASE}" != "true" ]; then
+            TAGS+=(-t "${IMAGE_REF}:latest")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" "${IMAGE_REF}@${IMAGE_DIGEST}"
 
       - name: Promote exact Stage operator GHCR image digest to Prod tags
         if: steps.prep.outputs.operator_image_digest != '' && inputs.dry_run != true
@@ -421,11 +500,14 @@ jobs:
           IMAGE_REF: ${{ steps.prep.outputs.operator_image_ref }}
           IMAGE_DIGEST: ${{ steps.prep.outputs.operator_image_digest }}
           PROD_TAG: ${{ inputs.version }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
-          docker buildx imagetools create \
-            -t "${IMAGE_REF}:${PROD_TAG}" \
-            -t "${IMAGE_REF}:latest" \
-            "${IMAGE_REF}@${IMAGE_DIGEST}"
+          TAGS=(-t "${IMAGE_REF}:${PROD_TAG}")
+          # Pre-releases never move `:latest`.
+          if [ "${PRERELEASE}" != "true" ]; then
+            TAGS+=(-t "${IMAGE_REF}:latest")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" "${IMAGE_REF}@${IMAGE_DIGEST}"
 
       - name: Publish Prod GitHub Release
         if: inputs.dry_run != true
@@ -434,8 +516,8 @@ jobs:
           tag_name: ${{ inputs.version }}
           target_commitish: ${{ needs.resolve.outputs.stage_sha }}
           name: "loadbench ${{ inputs.version }}"
-          prerelease: false
-          make_latest: "true"
+          prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.resolve.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           files: prod-dist/*
 
@@ -448,8 +530,9 @@ jobs:
 
   homebrew:
     name: Update Homebrew Tap
-    needs: promote
-    if: inputs.dry_run != true && needs.promote.outputs.formula_ready == 'true'
+    needs: [resolve, promote]
+    # Pre-releases (version contains '-') never update the tap.
+    if: inputs.dry_run != true && needs.promote.outputs.formula_ready == 'true' && needs.resolve.outputs.prerelease != 'true'
     runs-on: ubuntu-latest
     environment: production
     permissions:

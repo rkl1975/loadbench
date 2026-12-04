@@ -10,13 +10,18 @@ name: Release to Stage
 #   `loadbench-<target>.cdx.json`) and an SPDX SBOM of the packaged binary (`syft` via
 #   anchore/sbom-action, `loadbench-<target>.spdx.json`) inside `stage-dist`, alongside the
 #   container SPDX SBOMs. release.yml copies all `*.cdx.json` / `*.spdx.json` to the Prod release.
-# - Provenance: `actions/attest-build-provenance` attests the raw `loadbench` binaries, the
-#   tag-agnostic tarballs (byte-copied unchanged to Prod, so the digest stays valid), and both
-#   GHCR image digests. This is SLSA Build provenance (L2; L3 planned via reusable workflow).
+# - Provenance: `actions/attest-build-provenance` attests the raw `loadbench` binaries (subject
+#   name `loadbench-<target>`), the tag-agnostic tarballs (byte-copied unchanged to Prod, so the
+#   digest stays valid), every SBOM (`*.cdx.json`, `*.spdx.json`, container SBOMs included) and
+#   both GHCR image digests. release.yml verifies all of them before signing. This is SLSA Build
+#   provenance (L2; L3 planned via reusable workflow).
+# - Dispatch this workflow from main: release.yml refuses to promote a Stage commit that is not
+#   main or an ancestor of main, and verifies provenance with `--source-ref refs/heads/main`.
 #   GitHub artifact attestations are unavailable for private repositories on personal accounts,
 #   so every attestation step is gated on `!github.event.repository.private` and activates
 #   automatically once the repository is public (maintainer decision Q1).
-# - Every `uses:` is pinned to a full 40-character commit SHA (Dependabot keeps the pins fresh).
+# - Every `uses:` is pinned to a full 40-character commit SHA (Dependabot keeps the pins fresh);
+#   cargo-cyclonedx is pinned in CARGO_CYCLONEDX_VERSION (bump deliberately).
 
 on:
   workflow_dispatch:
@@ -54,6 +59,8 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned cargo-cyclonedx release (bump deliberately; Dependabot does not track it).
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
 
 jobs:
   plan:
@@ -83,11 +90,14 @@ jobs:
           BUILD_CONTAINER: ${{ inputs.build_container }}
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
 
           sha = os.environ["GITHUB_SHA"]
           short_sha = sha[:7]
           stage_tag = os.environ.get("INPUT_STAGE_TAG", "").strip() or f"stage-{short_sha}"
+          if not re.fullmatch(r"[0-9A-Za-z._-]+", stage_tag):
+            print(f"ERROR: stage_tag {stage_tag!r} does not match ^[0-9A-Za-z._-]+$", file=sys.stderr)
+            sys.exit(1)
 
           b_mac_arm = os.environ.get("BUILD_MACOS_ARM64", "false") == "true"
           b_mac_x64 = os.environ.get("BUILD_MACOS_X64", "false") == "true"
@@ -148,7 +158,7 @@ jobs:
       - name: Install cargo-cyclonedx
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-cyclonedx
+          tool: cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
 
       - name: Install syft (SPDX SBOM generator)
         id: syft
@@ -178,9 +188,8 @@ jobs:
             chmod +x "${STAGE_DIR}/loadbench"
             tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
-            # Raw binary as an attestation subject (one directory per target, same file name).
-            mkdir -p "provenance/${TARGET}"
-            cp "target/${TARGET}/release/loadbench" "provenance/${TARGET}/loadbench"
+            # Raw binary as an attestation subject named loadbench-<target>.
+            cp "target/${TARGET}/release/loadbench" "provenance/loadbench-${TARGET}"
             echo "::endgroup::"
           done
 
@@ -208,14 +217,16 @@ jobs:
           find crates -maxdepth 2 -name '*.cdx.json' -delete
           ls -lh dist/
 
-      - name: Attest build provenance (raw binaries + tarballs)
+      - name: Attest build provenance (raw binaries + tarballs + SBOMs)
         # Activates automatically once the repository is public (decision Q1).
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            provenance/*/loadbench
+            provenance/loadbench-*
             dist/*.tar.gz
+            dist/*.cdx.json
+            dist/*.spdx.json
 
       - name: Upload macOS stage archive artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -251,7 +262,7 @@ jobs:
       - name: Install cargo-cyclonedx
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-cyclonedx
+          tool: cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
 
       - name: Install syft (SPDX SBOM generator)
         id: syft
@@ -280,14 +291,14 @@ jobs:
           STAGE_DIR="loadbench-${TARGET}"
           ARCHIVE="loadbench-${STAGE_TAG}-${TARGET}.tar.gz"
           rm -rf "${STAGE_DIR}" dist provenance
-          mkdir -p "${STAGE_DIR}" dist "provenance/${TARGET}"
+          mkdir -p "${STAGE_DIR}" dist provenance
           cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
           cp LICENSE README.md "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/loadbench"
           tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          # Raw binary as an attestation subject.
-          cp "target/${TARGET}/release/loadbench" "provenance/${TARGET}/loadbench"
+          # Raw binary as an attestation subject named loadbench-<target>.
+          cp "target/${TARGET}/release/loadbench" "provenance/loadbench-${TARGET}"
 
       - name: Generate CycloneDX + SPDX SBOMs
         env:
@@ -311,14 +322,16 @@ jobs:
             -o "spdx-json=dist/loadbench-${TARGET}.spdx.json"
           ls -lh dist/
 
-      - name: Attest build provenance (raw binary + tarball)
+      - name: Attest build provenance (raw binary + tarball + SBOMs)
         # Activates automatically once the repository is public (decision Q1).
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            provenance/*/loadbench
+            provenance/loadbench-*
             dist/*.tar.gz
+            dist/*.cdx.json
+            dist/*.spdx.json
 
       - name: Upload stage archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -436,6 +449,13 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
+      - name: Attest container SBOM build provenance
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: loadbench-container.spdx.json
+
       - name: Upload container SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -534,6 +554,13 @@ jobs:
           subject-name: ${{ steps.meta.outputs.image_ref }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - name: Attest operator container SBOM build provenance
+        # Activates automatically once the repository is public (decision Q1).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: loadbench-operator-container.spdx.json
 
       - name: Upload operator SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

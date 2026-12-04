@@ -1,5 +1,24 @@
 name: Promote Stage to Prod
 
+# Triggers: workflow_dispatch only while the repository is private (ADR-0017); promotion stays a
+# deliberate manual action after the repository goes public.
+#
+# Supply-chain hardening (ADR-0016 / #164):
+# - Least privilege: `permissions: {}` at the workflow level, per-job scopes below. `homebrew`
+#   only reads; it pushes the tap with the HOMEBREW_TAP_TOKEN secret, never GITHUB_TOKEN.
+# - `environment: production` on `promote` and `homebrew`: configure required reviewers under
+#   Settings -> Environments -> production so every promotion needs an explicit approval.
+# - `stage-manifest.json` is resolved BEFORE `actions/checkout`, which checks out the exact
+#   Stage commit (`stage_sha`) so Formula/loadbench.rb renders from the commit that was built.
+# - Promotion byte-copies the Stage tarballs (no re-tar), so the Stage `attest-build-provenance`
+#   attestations stay valid for the Prod tarballs and their extracted binaries.
+# - Cosign keyless (Sigstore OIDC) signs every Prod tarball and SHA256SUMS.txt (`*.bundle`
+#   release assets) plus both GHCR image digests. Signing writes to the public Rekor
+#   transparency log, so it is gated on `!github.event.repository.private` and activates
+#   automatically once the repository is public (maintainer decision Q2). install.sh pins the
+#   signer identity to this workflow on refs/heads/main: dispatch production releases from main.
+# - Every `uses:` is pinned to a full 40-character commit SHA (Dependabot keeps the pins fresh).
+
 on:
   workflow_dispatch:
     inputs:
@@ -18,30 +37,69 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: write
-  packages: write
+# Cosign signer identity pinned by install.sh and SECURITY.md (keep in sync).
+env:
+  COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  COSIGN_IDENTITY_REGEXP_MAIN: '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'
+
+permissions: {}
 
 jobs:
   promote:
     name: Promote Immutable Stage Build to Prod
     runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write # read Stage release, create Prod release + upload assets
+      packages: write # retag GHCR digests, push cosign image signatures
+      id-token: write # Sigstore keyless OIDC (cosign)
+      attestations: write # reserved for attestation APIs; Stage provenance covers byte-copied tarballs
     outputs:
       formula_ready: ${{ steps.prep.outputs.formula_ready }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Resolve Stage manifest (before checkout)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGE_TAG: ${{ inputs.stage_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          RESOLVE_DIR="${RUNNER_TEMP}/stage-resolve"
+          rm -rf "${RESOLVE_DIR}"
+          mkdir -p "${RESOLVE_DIR}"
+          gh release download "${STAGE_TAG}" --repo "${REPO}" --pattern stage-manifest.json --dir "${RESOLVE_DIR}"
+          STAGE_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "${RESOLVE_DIR}/stage-manifest.json")
+          if ! printf '%s' "${STAGE_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: stage-manifest.json sha is not a 40-character commit SHA: '${STAGE_SHA}'" >&2
+            exit 1
+          fi
+          echo "Resolved ${STAGE_TAG} -> ${STAGE_SHA}"
+          echo "stage_sha=${STAGE_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.stage_sha }}
+          persist-credentials: false
 
       - name: Download Stage Release Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STAGE_TAG: ${{ inputs.stage_tag }}
+          REPO: ${{ github.repository }}
         run: |
           mkdir -p stage-dist prod-dist
-          gh release download "${STAGE_TAG}" --dir stage-dist
+          gh release download "${STAGE_TAG}" --repo "${REPO}" --dir stage-dist
 
-      - name: Verify Stage SHA256 Checksums
+      - name: Verify Stage SHA256 Checksums & manifest consistency
+        env:
+          STAGE_SHA: ${{ steps.resolve.outputs.stage_sha }}
         run: |
           (cd stage-dist && sha256sum -c SHA256SUMS.txt)
+          MANIFEST_SHA=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json"))["sha"])')
+          if [ "${MANIFEST_SHA}" != "${STAGE_SHA}" ]; then
+            echo "ERROR: stage-manifest.json changed between resolve (${STAGE_SHA}) and download (${MANIFEST_SHA})" >&2
+            exit 1
+          fi
 
       - name: Byte-Copy Stage Tarballs & Render Formula (Zero Re-Tarring)
         id: prep
@@ -59,14 +117,14 @@ jobs:
 
           for STAGE_ARCHIVE in "${ARCHIVES[@]}"; do
             BASENAME="$(basename "${STAGE_ARCHIVE}")"
-            TARGET="${BASENAME#loadbench-${STAGE_TAG}-}"
+            TARGET="${BASENAME#"loadbench-${STAGE_TAG}-"}"
             TARGET="${TARGET%.tar.gz}"
             PROD_ARCHIVE="loadbench-${PROD_TAG}-${TARGET}.tar.gz"
             cp "${STAGE_ARCHIVE}" "prod-dist/${PROD_ARCHIVE}"
             (cd prod-dist && sha256sum "${PROD_ARCHIVE}" > "${PROD_ARCHIVE}.sha256")
           done
 
-          (cd prod-dist && cat *.sha256 > SHA256SUMS.txt)
+          (cd prod-dist && cat ./*.sha256 > SHA256SUMS.txt)
           cp stage-dist/install.sh prod-dist/install.sh
           chmod +x prod-dist/install.sh
           cp stage-dist/v1.json prod-dist/v1.json
@@ -103,22 +161,22 @@ jobs:
           IMAGE_DIGEST=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("image_digest", ""))')
           OPERATOR_IMAGE_REF=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("operator_image_ref", ""))')
           OPERATOR_IMAGE_DIGEST=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json")).get("operator_image_digest", ""))')
-          STAGE_SHA=$(python3 -c 'import json; print(json.load(open("stage-dist/stage-manifest.json"))["sha"])')
 
-          echo "formula_ready=${FORMULA_READY}" >> "$GITHUB_OUTPUT"
-          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
-          echo "image_digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "operator_image_ref=${OPERATOR_IMAGE_REF}" >> "$GITHUB_OUTPUT"
-          echo "operator_image_digest=${OPERATOR_IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "stage_sha=${STAGE_SHA}" >> "$GITHUB_OUTPUT"
+          {
+            echo "formula_ready=${FORMULA_READY}"
+            echo "image_ref=${IMAGE_REF}"
+            echo "image_digest=${IMAGE_DIGEST}"
+            echo "operator_image_ref=${OPERATOR_IMAGE_REF}"
+            echo "operator_image_digest=${OPERATOR_IMAGE_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         if: steps.prep.outputs.image_digest != '' || steps.prep.outputs.operator_image_digest != ''
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GitHub Container Registry
         if: (steps.prep.outputs.image_digest != '' || steps.prep.outputs.operator_image_digest != '') && (inputs.trivy_digest_scan == true || inputs.dry_run != true)
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -126,7 +184,7 @@ jobs:
 
       - name: Scan Stage GHCR image digest with Trivy (zero rebuild)
         if: steps.prep.outputs.image_digest != '' && inputs.trivy_digest_scan == true
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -136,6 +194,68 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: "CRITICAL,HIGH"
+
+      - name: Scan Stage operator GHCR image digest with Trivy (zero rebuild)
+        if: steps.prep.outputs.operator_image_digest != '' && inputs.trivy_digest_scan == true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: "${{ steps.prep.outputs.operator_image_ref }}@${{ steps.prep.outputs.operator_image_digest }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+
+      # ---- Cosign keyless signing (public repositories only; decision Q2) ----
+      - name: Install cosign
+        if: ${{ !github.event.repository.private }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Cosign sign-blob Prod tarballs + SHA256SUMS.txt (keyless, .bundle)
+        if: ${{ !github.event.repository.private }}
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          shopt -s nullglob
+          BLOBS=(prod-dist/*.tar.gz prod-dist/SHA256SUMS.txt)
+          for BLOB in "${BLOBS[@]}"; do
+            cosign sign-blob --yes --bundle "${BLOB}.bundle" "${BLOB}"
+          done
+          # Self-verify with the identity install.sh pins. Production releases must be dispatched
+          # from main; dry runs may be dispatched from any branch of this workflow.
+          IDENTITY_REGEXP="${COSIGN_IDENTITY_REGEXP_MAIN}"
+          if [ "${DRY_RUN}" = "true" ]; then
+            IDENTITY_REGEXP='^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/.+$'
+          fi
+          for BLOB in "${BLOBS[@]}"; do
+            cosign verify-blob \
+              --bundle "${BLOB}.bundle" \
+              --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
+              --certificate-identity-regexp "${IDENTITY_REGEXP}" \
+              "${BLOB}"
+          done
+          ls -l prod-dist/*.bundle
+
+      - name: Cosign sign GHCR image digests (keyless)
+        if: ${{ !github.event.repository.private && inputs.dry_run != true && (steps.prep.outputs.image_digest != '' || steps.prep.outputs.operator_image_digest != '') }}
+        env:
+          IMAGE_REF: ${{ steps.prep.outputs.image_ref }}
+          IMAGE_DIGEST: ${{ steps.prep.outputs.image_digest }}
+          OPERATOR_IMAGE_REF: ${{ steps.prep.outputs.operator_image_ref }}
+          OPERATOR_IMAGE_DIGEST: ${{ steps.prep.outputs.operator_image_digest }}
+        run: |
+          IMAGES=()
+          if [ -n "${IMAGE_DIGEST}" ]; then IMAGES+=("${IMAGE_REF}@${IMAGE_DIGEST}"); fi
+          if [ -n "${OPERATOR_IMAGE_DIGEST}" ]; then IMAGES+=("${OPERATOR_IMAGE_REF}@${OPERATOR_IMAGE_DIGEST}"); fi
+          for IMAGE in "${IMAGES[@]}"; do
+            cosign sign --yes "${IMAGE}"
+            cosign verify \
+              --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
+              --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP_MAIN}" \
+              "${IMAGE}" > /dev/null
+          done
 
       - name: Promote exact Stage GHCR image digest to Prod tags
         if: steps.prep.outputs.image_digest != '' && inputs.dry_run != true
@@ -148,19 +268,6 @@ jobs:
             -t "${IMAGE_REF}:${PROD_TAG}" \
             -t "${IMAGE_REF}:latest" \
             "${IMAGE_REF}@${IMAGE_DIGEST}"
-
-      - name: Scan Stage operator GHCR image digest with Trivy (zero rebuild)
-        if: steps.prep.outputs.operator_image_digest != '' && inputs.trivy_digest_scan == true
-        uses: aquasecurity/trivy-action@v0.36.0
-        env:
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          image-ref: "${{ steps.prep.outputs.operator_image_ref }}@${{ steps.prep.outputs.operator_image_digest }}"
-          format: "table"
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: "CRITICAL,HIGH"
 
       - name: Promote exact Stage operator GHCR image digest to Prod tags
         if: steps.prep.outputs.operator_image_digest != '' && inputs.dry_run != true
@@ -176,10 +283,10 @@ jobs:
 
       - name: Publish Prod GitHub Release
         if: inputs.dry_run != true
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.version }}
-          target_commitish: ${{ steps.prep.outputs.stage_sha }}
+          target_commitish: ${{ steps.resolve.outputs.stage_sha }}
           name: "loadbench ${{ inputs.version }}"
           prerelease: false
           make_latest: "true"
@@ -188,7 +295,7 @@ jobs:
 
       - name: Upload rendered formula artifact
         if: steps.prep.outputs.formula_ready == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: homebrew-formula
           path: prod-dist/loadbench.rb
@@ -198,6 +305,9 @@ jobs:
     needs: promote
     if: inputs.dry_run != true && needs.promote.outputs.formula_ready == 'true'
     runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read # GITHUB_TOKEN is not used to push; the tap is pushed with HOMEBREW_TAP_TOKEN
     steps:
       - name: Check Homebrew tap token
         id: tap
@@ -213,14 +323,14 @@ jobs:
 
       - name: Download rendered formula
         if: steps.tap.outputs.configured == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: homebrew-formula
           path: formula
 
       - name: Checkout rkl1975/homebrew-tap
         if: steps.tap.outputs.configured == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rkl1975/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}

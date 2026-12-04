@@ -265,6 +265,40 @@ fn validate_strict_treats_unresolved_env_hosts_as_unknown() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
+/// Release blocker regression (M10 review 2): a non-ASCII (IDN) plaintext host must warn, not
+/// panic, both with and without a placeholder elsewhere in the URL.
+#[test]
+fn validate_strict_warns_on_idn_plaintext_hosts_without_panicking() {
+    let tmp = TempDir::new("strict_idn");
+    let spec = tmp.write_file(
+        "idn.yaml",
+        "version: \"1\"\nkind: \"http\"\ntarget: \"http://müller.example\"\nphases:\n  - name: \"p\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s\"\n    steps:\n      - get: \"http://例え.example:8080/${LB_M10_UNSET_PATH_9999}\"\n      - get: \"/ok\"\n",
+    );
+    let spec_s = spec.to_str().unwrap();
+
+    let plain = run(&["validate", "--allow-unresolved-env", spec_s], &tmp.path);
+    assert_eq!(plain.status.code(), Some(0), "{}", describe(&plain));
+
+    let strict = run(
+        &["validate", "--strict", "--allow-unresolved-env", spec_s],
+        &tmp.path,
+    );
+    assert_eq!(strict.status.code(), Some(3), "{}", describe(&strict));
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(!stderr.contains("panicked"), "{}", describe(&strict));
+    let mut lines: Vec<&str> = stderr.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![
+            "warning[strict/plaintext-url]: /scenarios/0/steps/0/get uses plaintext http:// to non-loopback host xn--r8jz45g.example",
+            "warning[strict/plaintext-url]: /target uses plaintext http:// to non-loopback host xn--mller-kva.example",
+        ],
+        "{}",
+        describe(&strict)
+    );
+}
+
 #[test]
 fn every_example_spec_passes_validate_strict() {
     let root = repo_root();

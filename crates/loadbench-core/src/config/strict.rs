@@ -23,9 +23,13 @@
 //! `localhost` / `localhost.` (case-insensitive). A host that is still a `${ENV}` placeholder
 //! (with `--allow-unresolved-env`) or a `{{template}}` expression is unknown and never warned
 //! about; nor is a value whose scheme is itself a placeholder. A placeholder only in the
-//! userinfo, port or path does not make the host unknown. Only the host is ever printed (never
-//! userinfo, port, path or query); a host that came wholly or partly from a resolved `${ENV}`
-//! value is printed as `<redacted>`. Control characters in pointer segments are escaped.
+//! userinfo, port or path does not make the host unknown. A value without placeholders is parsed
+//! like the runtime does (WHATWG URL rules, e.g. `\` ends the authority); a value with one is
+//! split manually, also treating `\` as an authority terminator. Only the host is ever printed
+//! (never userinfo, port, path or query; IDN hosts as punycode); a host that came wholly or
+//! partly from a resolved `${ENV}` value — compared both as parsed and as written in the
+//! resolved value — is printed as `<redacted>`. Control and Unicode format / bidi characters in
+//! pointer segments are escaped.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -33,7 +37,6 @@ use std::net::IpAddr;
 use serde_json::Value;
 
 use super::ValidatedSpec;
-use super::env::redact_resolved_values;
 
 /// Rule id for plaintext `http://` / `ws://` / `grpc://` target, base URL, MCP and collector
 /// endpoints.
@@ -82,21 +85,16 @@ pub const DEPRECATED_FIELDS: &[DeprecatedField] = &[];
 /// Run every `--strict` lint over a validated spec.
 ///
 /// Lints the `${ENV}`-resolved document, so hosts supplied through resolved environment
-/// variables are checked too; any resolved value is redacted from the printed host.
+/// variables are checked too; a host that came from a resolved value is printed as
+/// `<redacted>`. Only the interpolated host is ever redacted: the fixed message text (rule
+/// wording, scheme) is never rewritten, even when an env value happens to equal it.
 #[must_use]
 pub fn lint_strict(validated: &ValidatedSpec) -> Vec<StrictWarning> {
-    let mut warnings = lint_document_inner(
+    lint_document_inner(
         &validated.document.value,
         DEPRECATED_FIELDS,
         &validated.resolved_secrets,
-    );
-    // Defense in depth: also scrub any resolved value that still appears verbatim.
-    if !validated.resolved_secrets.is_empty() {
-        for w in &mut warnings {
-            w.message = redact_resolved_values(&w.message, &validated.resolved_secrets);
-        }
-    }
-    warnings
+    )
 }
 
 /// Run every `--strict` lint over a raw (schema-valid) spec document with an explicit
@@ -122,8 +120,10 @@ fn lint_document_inner(
 }
 
 /// Escape a JSON object key for use as an RFC 6901 pointer segment. Control characters are
-/// additionally escaped (e.g. a newline becomes `\n`) so a crafted key cannot inject lines or
-/// terminal escape sequences into the printed warning.
+/// additionally escaped (e.g. a newline becomes `\n`), and so are Unicode format characters
+/// (General Category `Cf`, e.g. bidi overrides `U+202E` and zero-width `U+200B`) and the line /
+/// paragraph separators (`U+2028` / `U+2029`), so a crafted key cannot inject lines, terminal escape
+/// sequences or visually reordered text into the printed warning.
 fn escape_segment(key: &str) -> String {
     let mut escaped = String::with_capacity(key.len());
     for c in key.chars() {
@@ -131,22 +131,63 @@ fn escape_segment(key: &str) -> String {
             '~' => escaped.push_str("~0"),
             '/' => escaped.push_str("~1"),
             c if c.is_control() => escaped.extend(c.escape_debug()),
+            c if is_format_or_separator(c) => escaped.extend(c.escape_unicode()),
             c => escaped.push(c),
         }
     }
     escaped
 }
 
-/// `true` when `host` (as printed) came wholly or partly from a resolved `${ENV}` value:
-/// some resolved value contains the host, or the host contains a resolved value (of at least
-/// 3 bytes, like [`redact_resolved_values`]). Case-insensitive.
-fn host_from_resolved_env(host: &str, resolved_env: &[String]) -> bool {
-    let host = host.to_ascii_lowercase();
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+/// `true` for Unicode General Category `Cf` (format: bidi controls, zero-width characters,
+/// soft hyphen, BOM, tags, ...; Unicode 16.0) plus `U+2028` / `U+2029` (line / paragraph
+/// separator, which some terminals render as a line break).
+fn is_format_or_separator(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// `true` when a host came wholly or partly from a resolved `${ENV}` value. Each form of the
+/// host is checked — the normalised host as printed (punycode, compressed IPv6, dotted-quad
+/// IPv4) and the raw host as written in the resolved value (IDN, uncompressed IPv6, `10.1`,
+/// percent-encoding) — so normalisation cannot hide where it came from. A form matches when
+/// some resolved value contains it, or it contains a resolved value of at least 3 bytes (the
+/// threshold `redact_resolved_values` uses). Case-insensitive.
+fn host_from_resolved_env(forms: &[&str], resolved_env: &[String]) -> bool {
+    let forms: Vec<String> = forms
+        .iter()
+        .map(|f| f.trim().to_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
     resolved_env.iter().any(|value| {
-        let value = value.trim().to_ascii_lowercase();
+        let value = value.trim().to_lowercase();
         !value.is_empty()
-            && (value.contains(bare) || (value.len() >= 3 && host.contains(value.as_str())))
+            && forms.iter().any(|form| {
+                let bare = form.trim_start_matches('[').trim_end_matches(']');
+                (!bare.is_empty() && value.contains(bare))
+                    || (value.len() >= 3 && form.contains(value.as_str()))
+            })
     })
 }
 
@@ -263,16 +304,20 @@ impl UrlLint<'_> {
         let Some(raw) = value.and_then(Value::as_str) else {
             return;
         };
-        if let Some((scheme, host)) = plaintext_non_loopback_host(raw) {
-            let host = if host_from_resolved_env(&host, self.resolved_env) {
+        if let Some(found) = classify(raw) {
+            let host = if host_from_resolved_env(&[&found.host, found.raw_host], self.resolved_env)
+            {
                 "<redacted>".to_string()
             } else {
-                host
+                found.host
             };
             self.out.push(StrictWarning {
                 rule,
                 pointer: pointer.to_string(),
-                message: format!("uses plaintext {scheme}:// to non-loopback host {host}"),
+                message: format!(
+                    "uses plaintext {}:// to non-loopback host {host}",
+                    found.scheme
+                ),
             });
         }
     }
@@ -280,26 +325,86 @@ impl UrlLint<'_> {
 
 /// Classify `raw`: `Some((scheme, host))` when it is an `http://` / `ws://` / `grpc://` URL
 /// whose host is known and not loopback; `None` for TLS schemes, relative paths, non-URL
-/// values, loopback hosts, and hosts that are unresolved `${ENV}` / `{{template}}`
-/// placeholders. Placeholders only in the userinfo, port or path do not hide the host.
+/// values, unparseable URLs, loopback hosts, and hosts that are unresolved `${ENV}` /
+/// `{{template}}` placeholders. Placeholders only in the userinfo, port or path do not hide the
+/// host. Never panics, for any input.
 #[must_use]
 pub fn plaintext_non_loopback_host(raw: &str) -> Option<(&'static str, String)> {
-    let trimmed = raw.trim();
-    let (scheme_part, rest) = trimmed.split_once("://")?;
-    let scheme = ["http", "ws", "grpc"]
+    classify(raw).map(|found| (found.scheme, found.host))
+}
+
+/// A plaintext, non-loopback URL found by [`classify`].
+struct PlaintextHost<'a> {
+    scheme: &'static str,
+    /// Normalised host as printed (punycode domain, dotted-quad IPv4, `[compressed]` IPv6).
+    host: String,
+    /// The host exactly as written in `raw` (used only to decide redaction, never printed).
+    raw_host: &'a str,
+}
+
+const PLAINTEXT_SCHEMES: [&str; 3] = ["http", "ws", "grpc"];
+
+fn classify(raw: &str) -> Option<PlaintextHost<'_>> {
+    // WHATWG URL parsing strips leading/trailing C0 controls and spaces, and removes ASCII
+    // tab / newline anywhere; mirror that so `" ht\ttp://h"` is classified like the runtime
+    // parses it.
+    let trimmed = raw.trim_matches(|c: char| c <= ' ');
+    let has_tab_or_newline = trimmed.contains(['\t', '\n', '\r']);
+    let cleaned: std::borrow::Cow<'_, str> = if has_tab_or_newline {
+        trimmed.replace(['\t', '\n', '\r'], "").into()
+    } else {
+        trimmed.into()
+    };
+    let (scheme_part, after_colon) = cleaned.split_once(':')?;
+    let scheme = PLAINTEXT_SCHEMES
         .into_iter()
         .find(|s| scheme_part.eq_ignore_ascii_case(s))?;
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    // Userinfo ends at the last `@`; only the host decides whether the URL is "unknown".
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let host_raw = host_part(host_port);
-    if host_raw.is_empty() || host_raw.contains("${") || host_raw.contains("{{") {
+
+    let host = if cleaned.contains("${") || cleaned.contains("{{") {
+        // A placeholder is present: split the authority manually so a placeholder outside the
+        // host (userinfo / port / path) cannot hide a literal host, and one inside it can.
+        let host_raw = manual_host(after_colon)?;
+        if host_raw.contains("${") || host_raw.contains("{{") {
+            return None;
+        }
+        parse_host(host_raw)?
+    } else {
+        // No placeholder: parse the whole URL like the runtime does. `grpc` is dialled as
+        // cleartext HTTP/2, so every plaintext scheme is parsed with special-scheme (`http`)
+        // rules: `\` ends the authority, userinfo ends at the last `@`, the port must be numeric.
+        let parsed = url::Url::parse(&format!("http:{after_colon}")).ok()?;
+        parsed.host()?.to_owned()
+    };
+    if host_is_loopback(&host) {
         return None;
     }
-    let parsed = url::Url::parse(&format!("http://{host_raw}/")).ok()?;
-    let host = parsed.host()?;
-    let loopback = match &host {
+    let printed = match host {
+        url::Host::Domain(name) => name,
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
+    };
+    if printed.is_empty() {
+        return None;
+    }
+    // The raw host as written in `raw` (bytes, not normalised) for the redaction check. When
+    // tabs/newlines were removed the slice cannot borrow from `raw`; fall back to the whole value.
+    let raw_host = if has_tab_or_newline {
+        trimmed
+    } else {
+        trimmed
+            .split_once(':')
+            .and_then(|(_, rest)| raw_authority_host(rest))
+            .unwrap_or(trimmed)
+    };
+    Some(PlaintextHost {
+        scheme,
+        host: printed,
+        raw_host,
+    })
+}
+
+fn host_is_loopback(host: &url::Host<String>) -> bool {
+    match host {
         url::Host::Domain(name) => {
             let name = name.strip_suffix('.').unwrap_or(name);
             name.eq_ignore_ascii_case("localhost")
@@ -308,41 +413,108 @@ pub fn plaintext_non_loopback_host(raw: &str) -> Option<(&'static str, String)> 
         url::Host::Ipv6(ip) => {
             IpAddr::V6(*ip).is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
-    };
-    if loopback {
+    }
+}
+
+/// Parse a literal host (no placeholders) with WHATWG host rules.
+fn parse_host(host_raw: &str) -> Option<url::Host<String>> {
+    if host_raw.is_empty() {
         return None;
     }
-    let host = match host {
-        url::Host::Domain(name) => name.to_string(),
-        url::Host::Ipv4(ip) => ip.to_string(),
-        url::Host::Ipv6(ip) => format!("[{ip}]"),
-    };
-    if host.is_empty() {
+    let parsed = url::Url::parse(&format!("http://{host_raw}/")).ok()?;
+    parsed.host().map(|h| h.to_owned())
+}
+
+/// The authority of the text after `scheme:` — leading `/` / `\` are skipped, and the
+/// authority ends at the first `/`, `\`, `?` or `#` (special-scheme rules).
+fn authority(after_colon: &str) -> &str {
+    let rest = after_colon.trim_start_matches(['/', '\\']);
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The raw host of the text after `scheme:` as written (userinfo and port removed). Used only
+/// to decide redaction; `None` when there is no host.
+fn raw_authority_host(after_colon: &str) -> Option<&str> {
+    let authority = authority(after_colon);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = host_part(host_port);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Manual host extraction for values that contain a placeholder. Requires `//` (either slash
+/// may be `\`), strips the userinfo (up to the last `@`), and returns `None` when the port is
+/// neither numeric nor a placeholder (WHATWG would reject the URL, e.g. `http://user:pa/ss@h/` has the port `pa`).
+fn manual_host(after_colon: &str) -> Option<&str> {
+    let mut leading = after_colon.bytes();
+    if !(matches!(leading.next(), Some(b'/' | b'\\'))
+        && matches!(leading.next(), Some(b'/' | b'\\')))
+    {
         return None;
     }
-    Some((scheme, host))
+    let authority = authority(after_colon);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = host_part(host_port);
+    let port = &host_port[host.len()..];
+    if !(port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(port_is_numeric_or_placeholder))
+    {
+        return None;
+    }
+    (!host.is_empty()).then_some(host)
+}
+
+/// `true` when `port` (without the leading `:`) consists only of ASCII digits and complete
+/// `${…}` / `{{…}}` placeholders.
+fn port_is_numeric_or_placeholder(port: &str) -> bool {
+    let bytes = port.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = placeholder_len(&bytes[i..]) {
+            i += len;
+        } else if bytes[i].is_ascii_digit() {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Length in bytes of a complete `${…}` / `{{…}}` placeholder at the start of `bytes`.
+fn placeholder_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(b"${") {
+        bytes.iter().position(|&b| b == b'}').map(|end| end + 1)
+    } else if bytes.starts_with(b"{{") {
+        bytes.windows(2).position(|w| w == b"}}").map(|end| end + 2)
+    } else {
+        None
+    }
 }
 
 /// The host of a `host[:port]` authority (userinfo already stripped). A bracketed IPv6
 /// literal keeps its brackets; otherwise the host ends at the first `:` outside a `${…}` /
-/// `{{…}}` placeholder.
+/// `{{…}}` placeholder. An unterminated placeholder makes the whole input the host.
+///
+/// Scans bytes, never slicing inside a multibyte character: every delimiter it looks for is
+/// ASCII, so each index it slices at is a `char` boundary (IDN hosts such as `müller.de` or
+/// `例え.jp` must not panic).
 fn host_part(host_port: &str) -> &str {
-    if host_port.starts_with('[') {
-        return host_port
-            .find(']')
+    let bytes = host_port.as_bytes();
+    if bytes.first() == Some(&b'[') {
+        return bytes
+            .iter()
+            .position(|&b| b == b']')
             .map_or(host_port, |end| &host_port[..=end]);
     }
-    let bytes = host_port.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if host_port[i..].starts_with("${") {
-            match host_port[i..].find('}') {
-                Some(end) => i += end + 1,
-                None => return host_port,
-            }
-        } else if host_port[i..].starts_with("{{") {
-            match host_port[i..].find("}}") {
-                Some(end) => i += end + 2,
+        let rest = &bytes[i..];
+        if rest.starts_with(b"${") || rest.starts_with(b"{{") {
+            match placeholder_len(rest) {
+                Some(len) => i += len,
                 None => return host_port,
             }
         } else if bytes[i] == b':' {
@@ -467,6 +639,9 @@ mod tests {
                 "http",
                 "localhost.evil.example.",
             ),
+            // WHATWG special-scheme parsing (what the runtime uses) skips extra slashes, so
+            // this connects to `no-host`.
+            ("http:///no-host", "http", "no-host"),
         ] {
             assert_eq!(
                 plaintext_non_loopback_host(raw),
@@ -504,7 +679,6 @@ mod tests {
             "http://${HOST}:${PORT}/",
             "http://api.{{tenant}}.example.com/",
             "grpc://${GRPC_HOST}:50051",
-            "http:///no-host",
             "not a url",
             // D5 loopback additions: trailing-dot localhost, IPv4-mapped 127.0.0.0/8, grpc.
             "http://localhost.:8080/x",
@@ -853,5 +1027,181 @@ mod tests {
         );
         assert!(warnings[0].message.ends_with("host plain.example.com"));
         assert!(warnings[1].message.ends_with("host plain2.example.com"));
+    }
+
+    #[test]
+    fn non_ascii_hosts_never_panic_and_warn_as_punycode() {
+        for (raw, scheme, host) in [
+            ("http://müller.de", "http", "xn--mller-kva.de"),
+            ("http://müller.de/x", "http", "xn--mller-kva.de"),
+            ("http://例え.jp:80", "http", "xn--r8jz45g.jp"),
+            ("ws://bücher.example", "ws", "xn--bcher-kva.example"),
+            // With a placeholder the authority is split manually (byte scan; must not panic).
+            ("http://müller.de/${LB_PATH}", "http", "xn--mller-kva.de"),
+            ("http://例え.jp:${LB_PORT}/x", "http", "xn--r8jz45g.jp"),
+            (
+                "ws://ü${LB_X}@bücher.example/",
+                "ws",
+                "xn--bcher-kva.example",
+            ),
+            ("grpc://{{user}}@例え.jp:50051", "grpc", "xn--r8jz45g.jp"),
+        ] {
+            assert_eq!(
+                plaintext_non_loopback_host(raw),
+                Some((scheme, host.to_string())),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "http://${LB_HOST}ü例:80",
+            "http://ü${LB_HOST}",
+            "http://例{{host}}.jp/",
+            "http://ü${unterminated",
+            "http://例{{unterminated:80",
+            "http://[ü例",
+            "ws://例:ü${X}",
+        ] {
+            assert_eq!(plaintext_non_loopback_host(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn host_part_scans_bytes_inside_multibyte_hosts() {
+        assert_eq!(host_part("müller.de:80"), "müller.de");
+        assert_eq!(host_part("例え.jp"), "例え.jp");
+        assert_eq!(host_part("ü${A}例:${P}"), "ü${A}例");
+        assert_eq!(host_part("例{{a:b}}ü:1"), "例{{a:b}}ü");
+        assert_eq!(host_part("ü${unterminated:1"), "ü${unterminated:1");
+        assert_eq!(host_part("例{{x}:1"), "例{{x}:1");
+        assert_eq!(host_part("[ü]:1"), "[ü]");
+        assert_eq!(host_part("[例"), "[例");
+        assert_eq!(host_part(""), "");
+    }
+
+    #[test]
+    fn authority_follows_whatwg_backslash_and_userinfo_rules() {
+        for (raw, scheme) in [
+            // `\` ends the authority (special schemes): the runtime connects to evil.example.
+            ("http://evil.example\\@127.0.0.1/", "http"),
+            ("http://evil.example\\@127.0.0.1/${LB_PATH}", "http"),
+            ("ws://evil.example\\@[::1]/", "ws"),
+            ("http:\\\\evil.example\\x", "http"),
+            ("http:/\\evil.example/${LB_PATH}", "http"),
+            // WHATWG strips surrounding C0/space and tab/newline anywhere.
+            (" http://ev\til.example/ ", "http"),
+            ("ht\ntp://evil.example/${LB_PATH}", "http"),
+        ] {
+            assert_eq!(
+                plaintext_non_loopback_host(raw),
+                Some((scheme, "evil.example".to_string())),
+                "{raw}"
+            );
+        }
+        for raw in [
+            // The authority is `user:pa` (invalid port): never report `user` as the host.
+            "http://user:pa/ss@evil/",
+            "http://user:pa/ss@evil/${LB_PATH}",
+            "http://user:pa/ss@evil.example:${LB_PORT}/",
+            // `\` ends the authority, so the host really is loopback.
+            "http://127.0.0.1\\@evil.example/",
+            "http://localhost\\@evil.example/${LB_PATH}",
+        ] {
+            let got = plaintext_non_loopback_host(raw);
+            assert!(
+                got.as_ref().is_none_or(|(_, h)| h != "user"),
+                "{raw}: {got:?}"
+            );
+            assert_eq!(got, None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn pointer_segments_escape_format_and_bidi_characters() {
+        let doc = json!({
+            "feeders": {
+                "rtl\u{202e}gpj.exe": {"path": "http://x.example.com/a.csv"},
+                "zero\u{200b}width\u{feff}": {"path": "http://y.example.com/b.csv"},
+                "line\u{2028}sep\u{2029}": {"path": "http://z.example.com/c.csv"},
+                "tag\u{e0041}\u{ad}": {"path": "http://w.example.com/d.csv"},
+                "plain-ünïcödé-例": {"path": "http://v.example.com/e.csv"}
+            }
+        });
+        let warnings = lint(&doc);
+        assert_eq!(
+            pointers(&warnings),
+            vec![
+                "/feeders/line\\u{2028}sep\\u{2029}/path",
+                "/feeders/plain-ünïcödé-例/path",
+                "/feeders/rtl\\u{202e}gpj.exe/path",
+                "/feeders/tag\\u{e0041}\\u{ad}/path",
+                "/feeders/zero\\u{200b}width\\u{feff}/path",
+            ]
+        );
+        for w in &warnings {
+            let printed = w.to_string();
+            assert!(
+                !printed
+                    .chars()
+                    .any(|c| c.is_control() || is_format_or_separator(c)),
+                "{printed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lint_strict_redacts_normalised_hosts_by_their_raw_form() {
+        let yaml = spec_with_steps(
+            "https://api.example.com",
+            &[
+                "http://[${LB_V6}]:8080/a",
+                "http://${LB_IDN}/b",
+                "http://${LB_SHORT_V4}:9000/c",
+                "http://${LB_PCT}/d",
+                "${LB_SCHEME}://scheme-only.example.com/e",
+            ],
+        );
+        let warnings = lint_with_env(
+            &yaml,
+            &[
+                ("LB_V6", "2001:db8:0:0:0:0:0:7"),
+                ("LB_IDN", "müller-geheim.example"),
+                ("LB_SHORT_V4", "203.7"),
+                ("LB_PCT", "%73ecret-pct.example"),
+                ("LB_SCHEME", "http"),
+            ],
+        );
+        assert_eq!(
+            pointers(&warnings),
+            vec![
+                "/scenarios/0/steps/0/get",
+                "/scenarios/0/steps/1/get",
+                "/scenarios/0/steps/2/get",
+                "/scenarios/0/steps/3/get",
+                "/scenarios/0/steps/4/get",
+            ]
+        );
+        for w in &warnings[..4] {
+            assert!(w.message.ends_with("host <redacted>"), "{w}");
+        }
+        for w in &warnings {
+            let lower = w.to_string().to_lowercase();
+            for leaked in [
+                "2001",
+                "db8",
+                "xn--",
+                "geheim",
+                "203.0.0.7",
+                "secret-pct",
+                "%73",
+            ] {
+                assert!(!lower.contains(leaked), "{w}");
+            }
+        }
+        // The env value `http` only supplied the scheme: the fixed message text is intact and
+        // the literal host is printed.
+        assert_eq!(
+            warnings[4].to_string(),
+            "warning[strict/plaintext-url]: /scenarios/0/steps/4/get uses plaintext http:// to non-loopback host scheme-only.example.com"
+        );
     }
 }

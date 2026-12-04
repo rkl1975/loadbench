@@ -2,7 +2,8 @@
 //! interpolation / scalar coercion -> typed `Spec` (M10 #161).
 //!
 //! Invariants: never panics, never reads the process environment (a fixed fake env is used),
-//! and an accepted document stays accepted when re-validated with the same options.
+//! an accepted document stays accepted when re-validated with the same options, and the
+//! `validate --strict` lint over an accepted document never panics and prints one-line warnings.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -60,11 +61,22 @@ fuzz_target!(|data: &[u8]| {
         allow_unresolved_env: selector & 0x08 != 0,
     };
     let env_result = config::validate_str_with_env(yaml, fake_env(), options);
-    if env_result.is_ok() {
+    if let Ok(validated) = &env_result {
         // Anything the full pipeline accepts must also pass the raw (pre-env) stage.
         assert!(
             config::validate_str(yaml).is_ok(),
             "validate_str_with_env accepted a document validate_str rejects"
         );
+        // `validate --strict` lint: never panics, every warning prints as a single line.
+        for warning in config::strict::lint_strict(validated) {
+            let printed = warning.to_string();
+            assert!(
+                !printed.chars().any(char::is_control),
+                "strict warning must be one line without control characters: {printed:?}"
+            );
+        }
     }
+
+    // The strict URL classifier on the raw input (arbitrary, possibly multibyte text).
+    let _ = config::strict::plaintext_non_loopback_host(yaml);
 });

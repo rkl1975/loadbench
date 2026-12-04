@@ -13,14 +13,20 @@ Checks
 1. Byte parity: ``docs/site/schemas/v1.json`` == ``schemas/loadbench-spec.v1.json``
    and ``docs/site/install.sh`` == ``install.sh``.
 2. ``docs/site/_headers`` (Cloudflare Pages) sets a strict Content-Security-Policy
-   (``default-src 'none'``, ``frame-ancestors 'none'``) and the other security
-   headers for ``/*``; serves ``/install.sh`` as ``text/plain``; and serves every
-   ``docs/site/schemas/*.json`` file as JSON with ``Access-Control-Allow-Origin: *``.
+   (``default-src 'none'``, ``frame-ancestors 'none'``, ``base-uri 'none'``, and no
+   unsafe or broad sources: ``'unsafe-inline'``, ``'unsafe-eval'``,
+   ``'unsafe-hashes'``, ``'wasm-unsafe-eval'``, ``data:``, ``blob:``,
+   ``filesystem:``, ``http:``, ``https:`` or any wildcard such as ``*`` or
+   ``*.example.com``) and the other security headers for ``/*`` (including
+   ``X-Frame-Options: DENY``); serves ``/install.sh`` as ``text/plain``; and serves
+   every ``docs/site/schemas/*.json`` file as JSON with
+   ``Access-Control-Allow-Origin: *``.
 3. Every ``docs/site/**/*.html`` page is well-formed (balanced tags, checked with
    ``html.parser``) and has: ``<html lang>``, a ``<meta http-equiv=
-   "Content-Security-Policy">`` equal to the ``_headers`` policy minus the
-   directives ``<meta>`` cannot carry (``frame-ancestors``, ``report-uri``,
-   ``sandbox``), a ``<title>``, exactly one ``<h1>``, no skipped heading levels,
+   "Content-Security-Policy">`` inside ``<head>``, before the first ``<link>`` or
+   ``<style>`` (a policy only governs resources requested after it), equal to the
+   ``_headers`` policy minus the directives ``<meta>`` cannot carry
+   (``frame-ancestors``, ``report-uri``, ``sandbox``), a ``<title>``, exactly one ``<h1>``, no skipped heading levels,
    one ``<main id="main">`` landmark plus ``<header>``/``<footer>``, a skip link
    to ``#main``, labelled ``<nav>`` elements, ``alt`` on every ``<img>``, a
    ``<label for>`` for every ``<input>``/``<select>``/``<textarea>``, unique
@@ -33,8 +39,8 @@ Checks
    path that exists in this checkout. Site links must be relative;
    root-absolute paths (``/x``) are allowed only in ``404.html``, which Cloudflare
    Pages serves at arbitrary depths.
-5. Relative links in ``README.md``, ``SECURITY.md`` and ``docs/**/*.md``
-   (excluding ``docs/site``) resolve to files or directories inside the
+5. ``README.md`` and ``SECURITY.md`` exist, and relative links in them and in
+   ``docs/**/*.md`` (excluding ``docs/site``) resolve to files or directories inside the
    repository. ``#anchor`` fragments that point into Markdown files are checked
    against GitHub's heading-slug rules (and explicit ``<a id|name>`` anchors).
 
@@ -132,6 +138,12 @@ def check_parity(root: Path, rep: Report) -> None:
 # ---------------------------------------------------------------------------
 
 META_UNSUPPORTED_DIRECTIVES = {"frame-ancestors", "report-uri", "sandbox"}
+# Sources that defeat a strict policy. Any source containing "*" (a bare wildcard,
+# "*.example.com", "https://*", "example.com:*") is rejected separately.
+BAD_CSP_SOURCES = {
+    "'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "'wasm-unsafe-eval'",
+    "data:", "blob:", "filesystem:", "http:", "https:",
+}
 
 
 def parse_csp(value: str) -> dict[str, list[str]]:
@@ -191,7 +203,7 @@ def check_headers(site: Path, root: Path, rep: Report) -> dict[str, list[str]] |
     if csp.get("base-uri") != ["'none'"]:
         rep.error(where, "Content-Security-Policy must set base-uri 'none'")
     for directive, sources in csp.items():
-        bad = [s for s in sources if s.lower() in ("'unsafe-inline'", "'unsafe-eval'", "*", "data:", "http:", "https:")]
+        bad = [s for s in sources if s.lower() in BAD_CSP_SOURCES or "*" in s]
         if bad:
             rep.error(where, f"Content-Security-Policy {directive} allows {' '.join(bad)}")
     if "script-src" in csp and csp["script-src"] != ["'none'"]:
@@ -199,6 +211,7 @@ def check_headers(site: Path, root: Path, rep: Report) -> dict[str, list[str]] |
 
     required = {
         "x-content-type-options": lambda v: v.lower() == "nosniff",
+        "x-frame-options": lambda v: v.upper() == "DENY",  # legacy browsers ignore frame-ancestors
         "referrer-policy": lambda v: v.lower() == "no-referrer",
         "permissions-policy": lambda v: bool(v),
         "strict-transport-security": lambda v: re.search(r"max-age=(\d+)", v) is not None
@@ -253,6 +266,9 @@ class PageParser(HTMLParser):
         self.problems: list[str] = []
         self.lang: str | None = None
         self.meta_csp: list[str] = []
+        self.meta_csp_pos: list[tuple[int, int, bool]] = []  # (element index, line, inside <head>)
+        self.first_resource: tuple[int, int, str] | None = None  # first <link>/<style>: (index, line, tag)
+        self.element_index = 0
         self.has_title = False
         self.headings: list[tuple[int, int]] = []  # (level, line)
         self.mains: list[dict[str, str | None]] = []
@@ -273,6 +289,9 @@ class PageParser(HTMLParser):
     def _start(self, tag: str, attrs: list[tuple[str, str | None]], self_closing: bool) -> None:
         line = self.getpos()[0]
         a = {k.lower(): v for k, v in attrs}
+        self.element_index += 1
+        if tag in ("link", "style") and self.first_resource is None:
+            self.first_resource = (self.element_index, line, tag)
         if tag in ("script", "style"):
             self.problems.append(f"line {line}: <{tag}> is not allowed (blocked by the CSP; use assets/site.css)")
         for k in a:
@@ -290,6 +309,8 @@ class PageParser(HTMLParser):
             self.lang = a.get("lang")
         elif tag == "meta" and (a.get("http-equiv") or "").lower() == "content-security-policy":
             self.meta_csp.append(a.get("content") or "")
+            in_head = any(t == "head" for t, _ in self.stack)
+            self.meta_csp_pos.append((self.element_index, line, in_head))
         elif tag == "title":
             self.has_title = True
         elif re.fullmatch(r"h[1-6]", tag):
@@ -374,6 +395,12 @@ def check_site_html(site: Path, root: Path, header_csp: dict[str, list[str]] | N
             rep.error(where, "<html> has no lang attribute")
         if not p.has_title:
             rep.error(where, "missing <title>")
+        for idx, line, in_head in p.meta_csp_pos:
+            if not in_head:
+                rep.error(where, f"line {line}: CSP <meta> must be inside <head> (browsers ignore it elsewhere)")
+            if p.first_resource is not None and p.first_resource[0] < idx:
+                rep.error(where, f"line {line}: CSP <meta> must come before the first <{p.first_resource[2]}> "
+                                 f"(line {p.first_resource[1]}); it does not apply to resources requested before it")
         if len(p.meta_csp) != 1:
             rep.error(where, f"expected one <meta http-equiv=\"Content-Security-Policy\">, found {len(p.meta_csp)}")
         elif header_csp is not None:
@@ -565,7 +592,7 @@ def markdown_files(root: Path, rep: Report) -> list[Path]:
         if p.is_file():
             files.append(p)
         else:
-            rep.warn(name, "not present; skipped (expected to exist once all M10 work is merged)")
+            rep.error(name, "missing (required at the repository root)")
     docs = root / "docs"
     site = docs / "site"
     for p in sorted(docs.rglob("*.md")):

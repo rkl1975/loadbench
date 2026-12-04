@@ -100,7 +100,8 @@ $ echo $?
 - Plain `validate` (without `--strict`) is unchanged: exit `0` when valid, `3` when invalid.
 - `--strict` composes with `--allow-unresolved-env`.
 - Messages print only the scheme and host, never userinfo, port, path, or query. A host that came, wholly or partly, from a resolved `${ENV}` value is printed as `<redacted>` (matched case-insensitively, including when the variable held the whole URL).
-- Control characters in JSON-pointer segments (for example a newline in a feeder name) are printed escaped (`\n`), so each warning stays on one line.
+- Control characters in JSON-pointer segments (for example a newline in a feeder name) and invisible Unicode format characters (bidi overrides such as U+202E, zero-width characters, U+2028/U+2029) are printed escaped (`\n`, `\u{202e}`), so each warning stays on one line and reads as written.
+- URLs without a placeholder are parsed with the WHATWG URL rules the runtime uses, so the linted host is the host that would be dialled: `http://evil.example\@127.0.0.1/` warns about `evil.example`, extra slashes collapse (`http:///api.example.com` warns about `api.example.com`), and internationalized hosts are reported in punycode (`http://müller.de` warns about `xn--mller-kva.de`). A URL the parser rejects is not linted; plain validation reports it.
 
 ### Rules
 

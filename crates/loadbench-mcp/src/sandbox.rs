@@ -53,7 +53,15 @@ const JAILED_PATH_KEYS: &[&str] = &[
     "private_key_path",
     "web_identity_token_file",
     "credentials_file",
+    // M9 #155: `.wasm` hook modules, pre-loaded via the jail (`--allow-wasm` only).
+    "wasm_path",
 ];
+
+/// Hook keys that select the WASM runtime; rejected unless `--allow-wasm`.
+const WASM_HOOK_KEYS: &[&str] = &["wasm_path", "wasm_inline"];
+
+/// Maximum size of a jailed `.wasm` hook module read in MCP mode (4 MiB, the runtime cap).
+pub const MAX_JAILED_WASM_BYTES: usize = 4 * 1024 * 1024;
 
 const JAILED_DIR_KEYS: &[&str] = &["include_paths"];
 
@@ -74,6 +82,13 @@ pub enum SandboxError {
     ObjectStoreDisabled(String),
     #[error("rhai scripting hooks are rejected in MCP mode")]
     RhaiDisabled,
+    /// WASM hook values (`wasm_path` / `wasm_inline`) without `--allow-wasm`.
+    #[error("wasm hooks are rejected in MCP mode (McpSandboxRejected); enable with --allow-wasm")]
+    WasmDisabled,
+    /// A WASM hook module failed structural inspection (start fn, non-`loadbench` imports,
+    /// memory / table limits, size). Never contains module bytes.
+    #[error("wasm hook module rejected by MCP sandbox at {path}: {reason}")]
+    WasmModuleRejected { path: String, reason: String },
     #[error("setup and teardown blocks are disabled in MCP mode unless explicitly allowlisted")]
     SetupTeardownDisabled,
     #[error("telemetry.metrics_server is disabled in MCP mode unless explicitly allowlisted")]
@@ -123,6 +138,10 @@ pub struct McpSandboxConfig {
     pub allow_setup_teardown: bool,
     /// Allow `rhai` scripting hooks in MCP specs (default `false`).
     pub allow_rhai: bool,
+    /// Allow WASM hooks (`wasm_path` / `wasm_inline`) in MCP specs (default `false`,
+    /// `--allow-wasm`). Independent of `allow_rhai`: with only `allow_wasm`, Rhai hook values
+    /// (bare strings, `script`, `path`) are still rejected.
+    pub allow_wasm: bool,
     /// Allow remote `object_store` URIs in MCP specs (default `false`).
     pub allow_object_store: bool,
     /// Allow `telemetry.metrics_server` in MCP specs (default `false`).
@@ -142,6 +161,7 @@ impl Default for McpSandboxConfig {
             env_allow: BTreeSet::new(),
             allow_setup_teardown: false,
             allow_rhai: false,
+            allow_wasm: false,
             allow_object_store: false,
             allow_metrics_server: false,
             allow_external_llm: false,
@@ -788,10 +808,8 @@ impl McpSandbox {
     /// inline them into `RhaiScriptSource::script` so `ScenarioRunner` never opens `.rhai` paths
     /// with `std::fs`.
     pub fn resolve_jailed_hooks(&self, spec: &mut Spec) -> Result<(), SandboxError> {
+        self.check_hook_runtimes(spec)?;
         if !self.config.allow_rhai {
-            if spec_has_hooks(spec) {
-                return Err(SandboxError::RhaiDisabled);
-            }
             return Ok(());
         }
 
@@ -837,6 +855,7 @@ impl McpSandbox {
             ("after_response", &mut hooks.after_response),
         ] {
             if let Some(src) = slot
+                && !src.is_wasm()
                 && let Some(path) = src.path.as_deref()
             {
                 let script = self.jail.read_to_string_capped(
@@ -857,6 +876,64 @@ impl McpSandbox {
                 };
             }
         }
+        Ok(())
+    }
+
+    /// Structural Rhai-vs-WASM hook gate (ADR-0015): Rhai values (bare string, `script`,
+    /// `path`, or a block without any WASM value) need `allow_rhai`; `wasm_path` /
+    /// `wasm_inline` values need `allow_wasm`. The two switches are independent.
+    ///
+    /// # Errors
+    /// [`SandboxError::RhaiDisabled`] / [`SandboxError::WasmDisabled`].
+    pub fn check_hook_runtimes(&self, spec: &Spec) -> Result<(), SandboxError> {
+        for (_, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+            if !self.config.allow_rhai && hooks.needs_rhai() {
+                return Err(SandboxError::RhaiDisabled);
+            }
+            if !self.config.allow_wasm && hooks.has_wasm() {
+                return Err(SandboxError::WasmDisabled);
+            }
+        }
+        Ok(())
+    }
+
+    /// Load every WASM hook module referenced by `spec` strictly through the [`WorkspaceJail`]
+    /// (`read_bytes_capped`, <= [`MAX_JAILED_WASM_BYTES`]), structurally inspect each module
+    /// (no `start` function, only `loadbench` ABI imports, memory / table limits) and install
+    /// them as the runner's only WASM source, so `wasm_path` never touches `std::fs`. Also sets
+    /// `RunnerOptions::allow_wasm` from `--allow-wasm`. Always forbids filesystem module reads,
+    /// even when no modules are referenced.
+    ///
+    /// # Errors
+    /// [`SandboxError::WasmDisabled`], jail errors, or [`SandboxError::WasmModuleRejected`].
+    pub fn attach_jailed_wasm_modules(
+        &self,
+        spec: &Spec,
+        options: &mut loadbench_core::engine::RunnerOptions,
+    ) -> Result<(), SandboxError> {
+        self.check_hook_runtimes(spec)?;
+        options.allow_wasm = self.config.allow_wasm;
+        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for (block_path, hooks) in loadbench_core::config::spec_hooks_blocks(spec) {
+            for (field, src) in hooks.sources() {
+                let path = format!("{block_path}/{field}");
+                if let Some(raw) = &src.wasm_path {
+                    if modules.contains_key(raw) {
+                        continue;
+                    }
+                    let bytes = self.jail.read_bytes_capped(
+                        raw,
+                        self.config.allow_object_store,
+                        MAX_JAILED_WASM_BYTES,
+                    )?;
+                    inspect_wasm_module(&bytes, &format!("{path}/wasm_path"))?;
+                    modules.insert(raw.clone(), Arc::from(bytes));
+                } else if let Some(inline) = &src.wasm_inline {
+                    inspect_inline_wasm_module(inline, &format!("{path}/wasm_inline"))?;
+                }
+            }
+        }
+        options.preloaded_wasm_modules = Some(Arc::new(modules));
         Ok(())
     }
 
@@ -1135,9 +1212,7 @@ impl McpSandbox {
             return Err(SandboxError::SetupTeardownDisabled);
         }
 
-        if !self.config.allow_rhai && spec_has_hooks(spec) {
-            return Err(SandboxError::RhaiDisabled);
-        }
+        self.check_hook_runtimes(spec)?;
 
         if self.config.allow_rhai {
             self.validate_spec_hook_paths(spec)?;
@@ -1332,9 +1407,11 @@ impl McpSandbox {
             serde_json::Value::Object(map) => {
                 for (key, v) in map {
                     let key_lower = key.to_ascii_lowercase();
-                    if !self.config.allow_rhai && RHAI_FORBIDDEN_KEYS.contains(&key_lower.as_str())
+                    self.check_hook_key(&key_lower, hook_ctx)?;
+                    if hook_ctx == HookScanCtx::InHooksObject
+                        && (key_lower == "before_request" || key_lower == "after_response")
                     {
-                        return Err(SandboxError::RhaiDisabled);
+                        self.check_json_hook_value(v)?;
                     }
                     if JAILED_PATH_KEYS.contains(&key_lower.as_str()) {
                         if matches!(key_lower.as_str(), "proto_files" | "descriptor_set") {
@@ -1463,26 +1540,113 @@ impl McpSandbox {
     }
 
     fn scan_yaml_node(&self, node: &MarkedYaml<'_>) -> Result<(), SandboxError> {
+        self.scan_yaml_node_ctx(node, HookScanCtx::None)
+    }
+
+    fn scan_yaml_node_ctx(
+        &self,
+        node: &MarkedYaml<'_>,
+        hook_ctx: HookScanCtx,
+    ) -> Result<(), SandboxError> {
         match &node.data {
             YamlData::Mapping(map) => {
                 for (k, v) in map {
+                    let mut next_ctx = HookScanCtx::None;
                     if let YamlData::Value(Scalar::String(key)) = &k.data {
                         let key_lower = key.to_ascii_lowercase();
-                        if !self.config.allow_rhai
-                            && RHAI_FORBIDDEN_KEYS.contains(&key_lower.as_str())
+                        self.check_hook_key(&key_lower, hook_ctx)?;
+                        if key_lower == "hooks" {
+                            next_ctx = HookScanCtx::InHooksObject;
+                        } else if hook_ctx == HookScanCtx::InHooksObject
+                            && (key_lower == "before_request" || key_lower == "after_response")
                         {
-                            return Err(SandboxError::RhaiDisabled);
+                            self.check_yaml_hook_value(v)?;
+                            next_ctx = HookScanCtx::InHookSourceObject;
                         }
                     }
-                    self.scan_yaml_node(v)?;
+                    self.scan_yaml_node_ctx(v, next_ctx)?;
                 }
             }
             YamlData::Sequence(items) => {
                 for item in items {
-                    self.scan_yaml_node(item)?;
+                    self.scan_yaml_node_ctx(item, HookScanCtx::None)?;
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Key-level hook gate shared by the YAML pre-flight and JSON scans.
+    fn check_hook_key(&self, key_lower: &str, hook_ctx: HookScanCtx) -> Result<(), SandboxError> {
+        if WASM_HOOK_KEYS.contains(&key_lower) {
+            if !self.config.allow_wasm {
+                return Err(SandboxError::WasmDisabled);
+            }
+            return Ok(());
+        }
+        if self.config.allow_rhai {
+            return Ok(());
+        }
+        if key_lower == "rhai" {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        if RHAI_FORBIDDEN_KEYS.contains(&key_lower) && !self.config.allow_wasm {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        // `--allow-wasm` without `--allow-rhai`: Rhai source keys inside a hook value.
+        if hook_ctx == HookScanCtx::InHookSourceObject
+            && (key_lower == "script" || key_lower == "path")
+        {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        Ok(())
+    }
+
+    /// Structural hook value check: a bare string or `{script|path}` is Rhai.
+    fn check_json_hook_value(&self, value: &serde_json::Value) -> Result<(), SandboxError> {
+        let (rhai, wasm) = match value {
+            serde_json::Value::Object(map) => (
+                map.keys().any(|k| {
+                    let k = k.to_ascii_lowercase();
+                    k == "script" || k == "path"
+                }),
+                map.keys()
+                    .any(|k| WASM_HOOK_KEYS.contains(&k.to_ascii_lowercase().as_str())),
+            ),
+            serde_json::Value::Null => (false, false),
+            _ => (true, false),
+        };
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    fn check_yaml_hook_value(&self, node: &MarkedYaml<'_>) -> Result<(), SandboxError> {
+        let (rhai, wasm) = match &node.data {
+            YamlData::Mapping(map) => {
+                let keys: Vec<String> = map
+                    .keys()
+                    .filter_map(|k| match &k.data {
+                        YamlData::Value(Scalar::String(key)) => Some(key.to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    keys.iter().any(|k| k == "script" || k == "path"),
+                    keys.iter().any(|k| WASM_HOOK_KEYS.contains(&k.as_str())),
+                )
+            }
+            YamlData::Value(Scalar::Null) => (false, false),
+            _ => (true, false),
+        };
+        self.check_hook_value_kinds(rhai, wasm)
+    }
+
+    fn check_hook_value_kinds(&self, rhai: bool, wasm: bool) -> Result<(), SandboxError> {
+        if rhai && !self.config.allow_rhai {
+            return Err(SandboxError::RhaiDisabled);
+        }
+        if wasm && !self.config.allow_wasm {
+            return Err(SandboxError::WasmDisabled);
         }
         Ok(())
     }
@@ -1495,6 +1659,43 @@ enum HookScanCtx {
     InHookSourceObject,
 }
 
+/// Structurally inspect a WASM hook module with the ABI v1 compiler (no `start` function,
+/// only `loadbench` imports, memory / table limits). Errors never contain module bytes.
+#[cfg(feature = "wasm-hooks")]
+fn inspect_wasm_module(bytes: &[u8], path: &str) -> Result<(), SandboxError> {
+    loadbench_core::scripting::WasmHook::compile(
+        bytes,
+        loadbench_core::scripting::WasmHookConfig::default(),
+    )
+    .map(|_| ())
+    .map_err(|err| SandboxError::WasmModuleRejected {
+        path: path.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+#[cfg(not(feature = "wasm-hooks"))]
+fn inspect_wasm_module(_bytes: &[u8], _path: &str) -> Result<(), SandboxError> {
+    Err(SandboxError::WasmDisabled)
+}
+
+#[cfg(feature = "wasm-hooks")]
+fn inspect_inline_wasm_module(b64: &str, path: &str) -> Result<(), SandboxError> {
+    let bytes = loadbench_core::scripting::WasmHook::decode_inline(b64).map_err(|err| {
+        SandboxError::WasmModuleRejected {
+            path: path.to_string(),
+            reason: err.to_string(),
+        }
+    })?;
+    inspect_wasm_module(&bytes, path)
+}
+
+#[cfg(not(feature = "wasm-hooks"))]
+fn inspect_inline_wasm_module(_b64: &str, _path: &str) -> Result<(), SandboxError> {
+    Err(SandboxError::WasmDisabled)
+}
+
+#[allow(dead_code)]
 fn spec_has_hooks(spec: &Spec) -> bool {
     spec.hooks.is_some()
         || spec.setup.iter().any(|s| s.hooks.is_some())

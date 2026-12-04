@@ -578,6 +578,14 @@ async fn handle_run_test(
                 None,
             )
         })?;
+    sandbox
+        .attach_jailed_wasm_modules(&spec, &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("wasm hook rejected by MCP sandbox: {e}")),
+                None,
+            )
+        })?;
     #[cfg(feature = "protocols")]
     {
         sandbox
@@ -1096,6 +1104,14 @@ async fn handle_find_limit(
         .map_err(|e| {
             McpError::invalid_params(
                 redactor.scrub_str(&format!("auth secret file load failed: {e}")),
+                None,
+            )
+        })?;
+    sandbox
+        .attach_jailed_wasm_modules(&spec, &mut runner_options)
+        .map_err(|e| {
+            McpError::invalid_params(
+                redactor.scrub_str(&format!("wasm hook rejected by MCP sandbox: {e}")),
                 None,
             )
         })?;

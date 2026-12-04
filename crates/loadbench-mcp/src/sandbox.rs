@@ -885,6 +885,17 @@ impl McpSandbox {
                 paths.insert(p.clone());
             }
         }
+        // Feeder `object_store.credentials_file` (GCP service-account JSON / S3 web-identity
+        // token) is read by the feeder through `SecretFileSource`, never `std::fs`.
+        for feeder in spec.feeders.values() {
+            if let Some(p) = feeder
+                .object_store
+                .as_ref()
+                .and_then(|o| o.credentials_file.as_ref())
+            {
+                paths.insert(p.clone());
+            }
+        }
         let mut files = std::collections::BTreeMap::new();
         for path in paths {
             let bytes = self.jail.read_bytes_capped(

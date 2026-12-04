@@ -101,7 +101,8 @@ Certificates without an `OU`, or with the wrong role, are rejected. The join tok
 - **Work & Connection Sharding & Rebalancing (`--on-worker-drop`, `--connections`):**
   - Splits `rate`, `vus`, `max_in_flight`, `safety.max_rps`, and `--connections` (`ClusterWorkload.connections` for gRPC/WS pools) evenly across $W$ active workers ($N/W$ with remainder distributed across the lowest indices).
   - When `--connections < W` leaves a surplus worker with `0` gRPC or WebSocket connections (`max_grpc_connections == Some(0)` or `max_ws_connections == Some(0)`), that worker skips phases for any spec requiring `grpc` or `ws` (including `kind: "mixed"`) rather than running partial journeys that would distort metrics.
-  - Supports `--on-worker-drop` policies: `abort` (default), `continue`, or `rebalance` (dynamically resharding across surviving workers and pushing updated `ScaleRate` control RPCs).
+  - Supports `--on-worker-drop` policies: `abort` (default; the coordinator exits `2`), `continue`, or `rebalance` (dynamically resharding across surviving workers and pushing updated `ScaleRate` control RPCs).
+  - Ctrl-C (`SIGINT`) on `coordinator --spec` stops the cluster run and exits `130`, distinct from a breaker or cost-cap abort (`2`); a standing `coordinator` without `--spec` and a `worker` shut down gracefully and exit `0`; see the [exit codes](./getting-started.md#deterministic-exit-codes-frozen-in-v100).
 - **Lossless `hdrhistogram` & Series Delta Merging ([`merge.rs`](../crates/loadbench-cluster/src/merge.rs)):**
   - Workers serialize per-interval `Histogram<u32>` shards and protocol sub-series (`SeriesMetricsDelta` in `MetricsDeltaMsg.series_deltas`) using `V2DeflateSerializer` tagged with `(worker_id, bucket_seq)`.
   - Coordinator deduplicates retried deltas by `(worker_id, bucket_seq)` and merges losslessly into a `Histogram<u64>` run aggregate and coordinator `HistogramAggregator` without double-counting `run_total`.

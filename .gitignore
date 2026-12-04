@@ -10,3 +10,7 @@ SPEC.md
 node_modules/
 .DS_Store
 logs/
+# cargo-fuzz outputs (fuzz/ is an isolated workspace)
+fuzz/target
+fuzz/artifacts
+fuzz/coverage

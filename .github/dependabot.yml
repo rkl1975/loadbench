@@ -1,12 +1,18 @@
 version: 2
 updates:
+  # Root workspace and the isolated cargo-fuzz workspace (fuzz/, its own Cargo.lock).
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/fuzz"
     schedule:
       interval: "weekly"
 
+  # Workflows under .github/workflows (/) and the composite action in action/action.yml.
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/action"
     schedule:
       interval: "weekly"
 

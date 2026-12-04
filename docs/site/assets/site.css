@@ -1,0 +1,428 @@
+/*
+ * loadbench.dev stylesheet.
+ *
+ * Hand-written, no build step, no web fonts, no JavaScript. Served under a strict
+ * Content-Security-Policy (`style-src 'self'`), so every style lives in this file:
+ * pages must not use inline <style> blocks or style="" attributes.
+ *
+ * Colour pairs were chosen for WCAG 2.2 AA contrast (body text >= 7:1, links and
+ * muted text >= 4.5:1, focus ring >= 3:1) in both the light and dark schemes.
+ */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1b1f24;
+  --muted: #4a5561;
+  --link: #0b57d0;
+  --link-visited: #6d28b8;
+  --surface: #f3f5f7;
+  --border: #c9d1d9;
+  --accent: #0b57d0;
+  --accent-fg: #ffffff;
+  --focus: #b4380a;
+  --note-bg: #eef4fe;
+  --note-border: #0b57d0;
+  --warn-bg: #fff6e5;
+  --warn-border: #a35a00;
+  --max: 60rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1419;
+    --fg: #e6e9ec;
+    --muted: #a9b4be;
+    --link: #8ab4f8;
+    --link-visited: #c9a7fa;
+    --surface: #1a2129;
+    --border: #3b4652;
+    --accent: #8ab4f8;
+    --accent-fg: #0f1419;
+    --focus: #ffb366;
+    --note-bg: #14233a;
+    --note-border: #8ab4f8;
+    --warn-bg: #2b2112;
+    --warn-border: #ffb366;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+
+/* ---------- Skip link & focus ---------- */
+
+.skip-link {
+  position: absolute;
+  left: 0.5rem;
+  top: -4rem;
+  z-index: 10;
+  padding: 0.5rem 1rem;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+  text-decoration: none;
+  border-radius: 0 0 0.375rem 0.375rem;
+}
+
+.skip-link:focus {
+  top: 0;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+main:focus {
+  outline: none;
+}
+
+/* ---------- Layout ---------- */
+
+.wrap {
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+.site-header {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.site-header .wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+  padding-top: 0.75rem;
+  padding-bottom: 0.75rem;
+}
+
+.brand {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+.brand:hover {
+  text-decoration: underline;
+}
+
+.site-nav ul,
+.sub-nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.site-nav a,
+.sub-nav a {
+  display: inline-block;
+  padding: 0.25rem 0.125rem;
+  color: var(--link);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.site-nav a:hover,
+.sub-nav a:hover {
+  text-decoration: underline;
+}
+
+.site-nav a[aria-current="page"],
+.site-nav a[aria-current="true"],
+.sub-nav a[aria-current="page"] {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-thickness: 3px;
+  text-underline-offset: 0.35em;
+}
+
+.sub-nav {
+  margin: 1rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+}
+
+main {
+  display: block;
+  padding-top: 1.5rem;
+  padding-bottom: 3rem;
+}
+
+.site-footer {
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.site-footer .wrap {
+  padding-top: 1rem;
+  padding-bottom: 1.5rem;
+}
+
+.site-footer p {
+  margin: 0.25rem 0;
+}
+
+/* ---------- Typography ---------- */
+
+h1,
+h2,
+h3 {
+  line-height: 1.25;
+  margin: 2rem 0 0.75rem;
+}
+
+h1 {
+  font-size: 2rem;
+  margin-top: 0.5rem;
+}
+
+h2 {
+  font-size: 1.5rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+h3 {
+  font-size: 1.1875rem;
+}
+
+p,
+ul,
+ol,
+dl,
+table,
+pre {
+  margin: 0 0 1rem;
+}
+
+li + li {
+  margin-top: 0.25rem;
+}
+
+a {
+  color: var(--link);
+  text-underline-offset: 0.15em;
+}
+
+a:visited {
+  color: var(--link-visited);
+}
+
+.lead {
+  font-size: 1.1875rem;
+  color: var(--fg);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.0625rem 0.5rem;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--fg);
+  font-size: 0.875rem;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+dt {
+  font-weight: 600;
+}
+
+dd {
+  margin: 0 0 0.75rem 1.25rem;
+}
+
+/* ---------- Code ---------- */
+
+code,
+pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.9em;
+}
+
+code {
+  padding: 0.0625rem 0.3rem;
+  background: var(--surface);
+  border-radius: 0.25rem;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  padding: 0.875rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  /* Wrap instead of scrolling so no scrollable region needs keyboard focus. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+pre code {
+  padding: 0;
+  background: none;
+  font-size: 1em;
+}
+
+/* ---------- Tables ---------- */
+
+/*
+ * Tables sit in a labelled, keyboard-focusable region (role="region", tabindex="0")
+ * so that a table wider than a phone screen scrolls sideways instead of squeezing
+ * code tokens into one character per line.
+ */
+.table-scroll {
+  overflow-x: auto;
+  margin: 0 0 1rem;
+}
+
+.table-scroll table {
+  margin: 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th code,
+td code {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
+caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 0.5rem;
+}
+
+th,
+td {
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+thead th {
+  background: var(--surface);
+}
+
+/* ---------- Callouts ---------- */
+
+.note,
+.warn {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  border-left: 4px solid var(--note-border);
+  background: var(--note-bg);
+  border-radius: 0 0.375rem 0.375rem 0;
+}
+
+.warn {
+  border-left-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.note p:last-child,
+.warn p:last-child {
+  margin-bottom: 0;
+}
+
+/* ---------- Cards ---------- */
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 1rem;
+  margin: 0 0 1.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.cards li {
+  margin: 0;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.cards h3 {
+  margin-top: 0;
+}
+
+.cards p {
+  margin-bottom: 0;
+}
+
+/* ---------- Small screens & motion ---------- */
+
+@media (max-width: 40rem) {
+  body {
+    font-size: 1rem;
+  }
+
+  h1 {
+    font-size: 1.625rem;
+  }
+
+  h2 {
+    font-size: 1.3125rem;
+  }
+
+  th,
+  td {
+    padding: 0.375rem 0.5rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+    transition: none !important;
+  }
+}
+
+@media print {
+  .site-header,
+  .site-footer,
+  .skip-link,
+  .sub-nav {
+    display: none;
+  }
+}

@@ -5391,6 +5391,7 @@ async fn workers_without_llm_are_refused_for_llm_specs() {
                 telemetry: true,
                 scripting: true,
                 m5_spec: true,
+                wasm_hooks: false,
                 llm: false,
             }),
         })
@@ -5491,6 +5492,7 @@ async fn required_spec_features_and_policy_parity_enforce_llm_for_cost_controls(
                 telemetry: true,
                 scripting: true,
                 m5_spec: true,
+                wasm_hooks: false,
                 llm: false,
             }),
         })

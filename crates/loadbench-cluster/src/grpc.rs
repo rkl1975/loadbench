@@ -1469,6 +1469,7 @@ impl ClusterService for CoordinatorService {
                 scripting: f.scripting,
                 llm: f.llm,
                 m5_spec: f.m5_spec,
+                wasm_hooks: f.wasm_hooks,
             })
             .unwrap_or_default();
 
@@ -2632,6 +2633,7 @@ pub async fn run_worker_session_with_options(
             scripting: compiled.scripting,
             llm: compiled.llm,
             m5_spec: compiled.m5_spec,
+            wasm_hooks: compiled.wasm_hooks,
         }),
     });
     if !token.is_empty()

@@ -531,7 +531,8 @@ pub fn validate_step(step: &StepConfig, instance_path: &str) -> Result<(), Confi
     validate_step_for_kind(SpecKind::Http, step, instance_path)
 }
 
-/// Validate [`HooksConfig`] (`max_operations > 0` and mutually exclusive, non-empty script/path sources).
+/// Validate [`HooksConfig`] (`max_operations > 0` and exactly one non-empty
+/// `script`/`path`/`wasm_path`/`wasm_inline` source per hook value; Rhai/WASM hybrids rejected).
 pub fn validate_hooks(hooks: &HooksConfig, instance_path: &str) -> Result<(), ConfigError> {
     if hooks.max_operations == Some(0) {
         return Err(ConfigError::SemanticValidation {
@@ -549,25 +550,12 @@ pub fn validate_hooks(hooks: &HooksConfig, instance_path: &str) -> Result<(), Co
 }
 
 fn validate_rhai_source(src: &RhaiScriptSource, instance_path: &str) -> Result<(), ConfigError> {
-    match (&src.script, &src.path) {
-        (Some(_), Some(_)) => Err(ConfigError::SemanticValidation {
-            instance_path: instance_path.to_string(),
-            message: "rhai script source cannot specify both 'script' and 'path'".to_string(),
-        }),
-        (None, None) => Err(ConfigError::SemanticValidation {
-            instance_path: instance_path.to_string(),
-            message: "rhai script source must specify either 'script' or 'path'".to_string(),
-        }),
-        (Some(s), None) if s.trim().is_empty() => Err(ConfigError::SemanticValidation {
-            instance_path: format!("{instance_path}/script"),
-            message: "rhai script source 'script' cannot be empty".to_string(),
-        }),
-        (None, Some(p)) if p.trim().is_empty() => Err(ConfigError::SemanticValidation {
-            instance_path: format!("{instance_path}/path"),
-            message: "rhai script source 'path' cannot be empty".to_string(),
-        }),
-        _ => Ok(()),
-    }
+    src.check_shape()
+        .map(|_| ())
+        .map_err(|(suffix, message)| ConfigError::SemanticValidation {
+            instance_path: format!("{instance_path}{suffix}"),
+            message: message.to_string(),
+        })
 }
 
 /// Validate `sse.profile` / `sse.custom` (LLM decoding options) for an SSE-shaped step.
@@ -1681,10 +1669,12 @@ mod tests {
             before_request: Some(RhaiScriptSource {
                 script: Some("fn before_request(req) {}".to_string()),
                 path: None,
+                ..Default::default()
             }),
             after_response: Some(RhaiScriptSource {
                 script: None,
                 path: Some("scripts/after.rhai".to_string()),
+                ..Default::default()
             }),
             max_operations: Some(5000),
         };
@@ -1704,6 +1694,7 @@ mod tests {
             before_request: Some(RhaiScriptSource {
                 script: Some("a".to_string()),
                 path: Some("b.rhai".to_string()),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1716,6 +1707,7 @@ mod tests {
             after_response: Some(RhaiScriptSource {
                 script: None,
                 path: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1728,6 +1720,7 @@ mod tests {
             before_request: Some(RhaiScriptSource {
                 script: Some("   ".to_string()),
                 path: None,
+                ..Default::default()
             }),
             ..Default::default()
         };

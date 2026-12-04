@@ -28,15 +28,16 @@ pub use types::{
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN, ExecutorKind, ExtractConfig,
     ExtractFailurePolicy, ExtractSource, FeederConfig, FeederMode, FeederObjectStoreConfig,
     GraphQlRequestConfig, GrpcMode, GrpcSpecConfig, GrpcStepConfig, GrpcToolHandlerConfig,
-    HooksConfig, HttpToolHandlerConfig, LlmCustomPaths, LlmProfile, LlmRequestConfig,
-    LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS, MAX_LLM_TEMPERATURE,
-    MAX_LLM_TOOLS, MAX_REPLAY_SPEED, MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_HANDLERS,
-    MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED, McpToolHandlerConfig, MetricsServerSpecConfig,
-    MockToolHandlerConfig, OBJECT_STORE_SECRET_CREDENTIAL_KEYS, ObjectStoreCredentials,
-    ObjectStoreScheme, OnExhausted, OtlpSpecConfig, PhaseConfig, RemoteWriteSpecConfig,
-    ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig, ScenarioConfig, Spec,
-    SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol, TOOL_HANDLER_WILDCARD,
-    TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig, WsSubprotocol, parse_duration,
+    HookSource, HookSourceKind, HooksConfig, HttpToolHandlerConfig, LlmCustomPaths, LlmProfile,
+    LlmRequestConfig, LlmToolConfig, MAX_AGENTIC_CONTEXT_TOKENS, MAX_AGENTIC_TURNS,
+    MAX_LLM_TEMPERATURE, MAX_LLM_TOOLS, MAX_REPLAY_SPEED, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_HANDLERS, MAX_TOOL_PAYLOAD_BYTES, MIN_REPLAY_SPEED, McpToolHandlerConfig,
+    MetricsServerSpecConfig, MockToolHandlerConfig, OBJECT_STORE_SECRET_CREDENTIAL_KEYS,
+    ObjectStoreCredentials, ObjectStoreScheme, OnExhausted, OtlpSpecConfig, PhaseConfig,
+    RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
+    ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
+    TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig,
+    WsSubprotocol, parse_duration,
 };
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
@@ -332,6 +333,8 @@ pub struct CompiledFeatures {
     /// Understands v0.5 spec fields; always `true` in this build. Cluster workers older than
     /// v0.5 report `false` and are refused for specs that need it.
     pub m5_spec: bool,
+    /// Built with the `wasm-hooks` feature (fuel-metered `wasmi` hook runtime, M9).
+    pub wasm_hooks: bool,
 }
 
 impl CompiledFeatures {
@@ -345,10 +348,12 @@ impl CompiledFeatures {
             scripting: cfg!(feature = "scripting"),
             llm: cfg!(feature = "llm"),
             m5_spec: true,
+            wasm_hooks: cfg!(feature = "wasm-hooks"),
         }
     }
 
-    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm"`) is enabled.
+    /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm" |
+    /// "m5-spec" | "wasm-hooks"`) is enabled.
     #[must_use]
     pub fn supports(&self, feature: &str) -> bool {
         match feature {
@@ -358,6 +363,7 @@ impl CompiledFeatures {
             "scripting" => self.scripting,
             "llm" => self.llm,
             "m5-spec" => self.m5_spec,
+            "wasm-hooks" => self.wasm_hooks,
             _ => false,
         }
     }
@@ -471,49 +477,25 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
         required.push(("telemetry", capability, path.to_string()));
     }
 
-    // 4. scripting
-    let mut script_path: Option<String> = if spec.hooks.is_some() {
-        Some("/hooks".to_string())
-    } else {
-        None
-    };
-    if script_path.is_none() {
-        for (idx, step) in spec.setup.iter().enumerate() {
-            if step.hooks.is_some() {
-                script_path = Some(format!("/setup/{idx}/hooks"));
-                break;
-            }
-        }
+    // 4. scripting (Rhai hook values) and wasm-hooks (WASM hook values)
+    let blocks = spec_hooks_blocks(spec);
+    if let Some((path, _)) = blocks.iter().find(|(_, hooks)| hooks.needs_rhai()) {
+        required.push(("scripting", "hooks", path.clone()));
     }
-    if script_path.is_none() {
-        for (idx, step) in spec.teardown.iter().enumerate() {
-            if step.hooks.is_some() {
-                script_path = Some(format!("/teardown/{idx}/hooks"));
-                break;
-            }
-        }
-    }
-    if script_path.is_none()
-        && spec
-            .auth
-            .as_ref()
-            .and_then(|a| a.step.as_ref())
-            .is_some_and(|st| st.hooks.is_some())
-    {
-        script_path = Some("/auth/step/hooks".to_string());
-    }
-    if script_path.is_none() {
-        'scenarios_script: for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
-            for (st_idx, step) in scenario.steps.iter().enumerate() {
-                if step.hooks.is_some() {
-                    script_path = Some(format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"));
-                    break 'scenarios_script;
-                }
-            }
-        }
-    }
-    if let Some(path) = script_path {
-        required.push(("scripting", "hooks", path));
+    if let Some(path) = blocks.iter().find_map(|(path, hooks)| {
+        hooks
+            .sources()
+            .find(|(_, src)| src.is_wasm())
+            .map(|(field, src)| {
+                let key = if src.wasm_path.is_some() {
+                    "wasm_path"
+                } else {
+                    "wasm_inline"
+                };
+                format!("{path}/{field}/{key}")
+            })
+    }) {
+        required.push(("wasm-hooks", "wasm_hooks", path));
     }
 
     // 5. v0.5 spec fields, which older cluster workers would silently ignore.
@@ -522,6 +504,48 @@ pub fn required_spec_features(spec: &Spec) -> Vec<(&'static str, &'static str, S
     }
 
     required
+}
+
+/// Every `hooks` block in `spec` with its JSON pointer, in document order (spec-wide, setup,
+/// teardown, auth step, scenario steps).
+#[must_use]
+pub fn spec_hooks_blocks(spec: &Spec) -> Vec<(String, &HooksConfig)> {
+    let mut out = Vec::new();
+    if let Some(hooks) = &spec.hooks {
+        out.push(("/hooks".to_string(), hooks));
+    }
+    for (idx, step) in spec.setup.iter().enumerate() {
+        if let Some(hooks) = &step.hooks {
+            out.push((format!("/setup/{idx}/hooks"), hooks));
+        }
+    }
+    for (idx, step) in spec.teardown.iter().enumerate() {
+        if let Some(hooks) = &step.hooks {
+            out.push((format!("/teardown/{idx}/hooks"), hooks));
+        }
+    }
+    if let Some(hooks) = spec
+        .auth
+        .as_ref()
+        .and_then(|a| a.step.as_ref())
+        .and_then(|st| st.hooks.as_ref())
+    {
+        out.push(("/auth/step/hooks".to_string(), hooks));
+    }
+    for (s_idx, scenario) in spec.scenarios.iter().enumerate() {
+        for (st_idx, step) in scenario.steps.iter().enumerate() {
+            if let Some(hooks) = &step.hooks {
+                out.push((format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"), hooks));
+            }
+        }
+    }
+    out
+}
+
+/// Whether any hook value in `spec` is a WASM module (`wasm_path` / `wasm_inline`).
+#[must_use]
+pub fn spec_has_wasm_hooks(spec: &Spec) -> bool {
+    spec_hooks_blocks(spec).iter().any(|(_, h)| h.has_wasm())
 }
 
 /// First v0.5-only construct in `spec`, as `(capability, json_pointer)`.
@@ -1136,66 +1160,97 @@ pub fn check_value_features(value: &Value) -> Result<(), ConfigError> {
         });
     }
 
-    if !cfg!(feature = "scripting") {
-        if value.get("hooks").is_some_and(|v| !v.is_null()) {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: "/hooks".to_string(),
-            });
-        }
-        if let Some(setup) = value.get("setup").and_then(Value::as_array) {
-            for (idx, step) in setup.iter().enumerate() {
-                if step.get("hooks").is_some_and(|v| !v.is_null()) {
-                    return Err(ConfigError::UnsupportedFeature {
-                        feature: "scripting",
-                        capability: "hooks",
-                        path: format!("/setup/{idx}/hooks"),
-                    });
-                }
+    if !cfg!(feature = "scripting") || !cfg!(feature = "wasm-hooks") {
+        for (path, hooks) in value_hooks_blocks(value) {
+            let (needs_rhai, wasm_key) = classify_hooks_value(hooks);
+            if !cfg!(feature = "scripting") && needs_rhai {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "scripting",
+                    capability: "hooks",
+                    path,
+                });
             }
-        }
-        if let Some(teardown) = value.get("teardown").and_then(Value::as_array) {
-            for (idx, step) in teardown.iter().enumerate() {
-                if step.get("hooks").is_some_and(|v| !v.is_null()) {
-                    return Err(ConfigError::UnsupportedFeature {
-                        feature: "scripting",
-                        capability: "hooks",
-                        path: format!("/teardown/{idx}/hooks"),
-                    });
-                }
-            }
-        }
-        if value
-            .get("auth")
-            .and_then(|a| a.get("step"))
-            .and_then(|s| s.get("hooks"))
-            .is_some_and(|v| !v.is_null())
-        {
-            return Err(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: "/auth/step/hooks".to_string(),
-            });
-        }
-        if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
-            for (s_idx, scenario) in scenarios.iter().enumerate() {
-                if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
-                    for (st_idx, step) in steps.iter().enumerate() {
-                        if step.get("hooks").is_some_and(|v| !v.is_null()) {
-                            return Err(ConfigError::UnsupportedFeature {
-                                feature: "scripting",
-                                capability: "hooks",
-                                path: format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"),
-                            });
-                        }
-                    }
-                }
+            if !cfg!(feature = "wasm-hooks")
+                && let Some(suffix) = wasm_key
+            {
+                return Err(ConfigError::UnsupportedFeature {
+                    feature: "wasm-hooks",
+                    capability: "wasm_hooks",
+                    path: format!("{path}{suffix}"),
+                });
             }
         }
     }
 
     Ok(())
+}
+
+/// Every non-null raw `hooks` value with its JSON pointer, in document order.
+fn value_hooks_blocks(value: &Value) -> Vec<(String, &Value)> {
+    let mut out = Vec::new();
+    fn non_null(v: Option<&Value>) -> Option<&Value> {
+        v.filter(|v| !v.is_null())
+    }
+    if let Some(h) = non_null(value.get("hooks")) {
+        out.push(("/hooks".to_string(), h));
+    }
+    for section in ["setup", "teardown"] {
+        if let Some(steps) = value.get(section).and_then(Value::as_array) {
+            for (idx, step) in steps.iter().enumerate() {
+                if let Some(h) = non_null(step.get("hooks")) {
+                    out.push((format!("/{section}/{idx}/hooks"), h));
+                }
+            }
+        }
+    }
+    if let Some(h) = non_null(
+        value
+            .get("auth")
+            .and_then(|a| a.get("step"))
+            .and_then(|s| s.get("hooks")),
+    ) {
+        out.push(("/auth/step/hooks".to_string(), h));
+    }
+    if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
+        for (s_idx, scenario) in scenarios.iter().enumerate() {
+            if let Some(steps) = scenario.get("steps").and_then(Value::as_array) {
+                for (st_idx, step) in steps.iter().enumerate() {
+                    if let Some(h) = non_null(step.get("hooks")) {
+                        out.push((format!("/scenarios/{s_idx}/steps/{st_idx}/hooks"), h));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Structurally classify a raw `hooks` block: `(needs_rhai, first_wasm_key_suffix)`.
+///
+/// A bare string or `{script|path}` value is Rhai; `{wasm_path|wasm_inline}` is WASM. A block
+/// without any WASM value keeps the historical `scripting` requirement.
+fn classify_hooks_value(hooks: &Value) -> (bool, Option<String>) {
+    let mut has_rhai = false;
+    let mut wasm_key = None;
+    for field in ["before_request", "after_response"] {
+        let Some(v) = hooks.get(field).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match v {
+            Value::Object(map) => {
+                if map.contains_key("script") || map.contains_key("path") {
+                    has_rhai = true;
+                }
+                for key in ["wasm_path", "wasm_inline"] {
+                    if map.contains_key(key) && wasm_key.is_none() {
+                        wasm_key = Some(format!("/{field}/{key}"));
+                    }
+                }
+            }
+            _ => has_rhai = true,
+        }
+    }
+    (has_rhai || wasm_key.is_none(), wasm_key)
 }
 
 fn check_value_step_protocol_features(step: &Value, step_path: &str) -> Result<(), ConfigError> {
@@ -2620,6 +2675,7 @@ scenarios:
             Some(RhaiScriptSource {
                 script: Some("fn before_request(req) {}".to_string()),
                 path: None,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -2627,6 +2683,7 @@ scenarios:
             Some(RhaiScriptSource {
                 script: None,
                 path: Some("scripts/after.rhai".to_string()),
+                ..Default::default()
             })
         );
 
@@ -4157,6 +4214,7 @@ replay:
             scripting: true,
             llm: false,
             m5_spec: true,
+            wasm_hooks: false,
         };
         assert!(matches!(
             check_spec_features_against(&s, slim),
@@ -4254,5 +4312,122 @@ replay:
             1,
             "{merged:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wasm_hook_config_tests {
+    use super::*;
+
+    const BASE: &str = "\
+version: \"1\"
+kind: \"http\"
+target: \"https://api.example.com\"
+phases:
+  - name: \"p\"
+    executor: \"constant-arrival-rate\"
+    rate: 1
+    duration: \"1s\"
+";
+
+    fn spec_with_hooks(hooks: &str) -> String {
+        format!("{BASE}{hooks}scenarios:\n  - name: \"s\"\n    steps:\n      - get: \"/\"\n")
+    }
+
+    #[test]
+    fn wasm_hook_values_pass_schema_and_deserialize() {
+        for hooks in [
+            "hooks:\n  before_request:\n    wasm_path: \"hooks/sign.wasm\"\n",
+            "hooks:\n  after_response:\n    wasm_inline: \"AGFzbQEAAAA=\"\n",
+        ] {
+            let yaml = spec_with_hooks(hooks);
+            let doc = validate_str(&yaml).expect("wasm hook value must pass schema");
+            let spec: Spec = serde_json::from_value(doc.value).expect("deserialize");
+            let blocks = spec_hooks_blocks(&spec);
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks[0].1.has_wasm());
+            assert!(!blocks[0].1.needs_rhai());
+            assert!(spec_has_wasm_hooks(&spec));
+            let required = required_spec_features(&spec);
+            assert!(
+                required.iter().any(|(f, c, p)| *f == "wasm-hooks"
+                    && *c == "wasm_hooks"
+                    && p.starts_with("/hooks/")),
+                "{required:?}"
+            );
+            assert!(!required.iter().any(|(f, _, _)| *f == "scripting"));
+            let no_wasm = CompiledFeatures {
+                wasm_hooks: false,
+                ..CompiledFeatures::current()
+            };
+            assert!(matches!(
+                check_spec_features_against(&spec, no_wasm),
+                Err(ConfigError::UnsupportedFeature {
+                    feature: "wasm-hooks",
+                    ..
+                })
+            ));
+            let with_wasm = CompiledFeatures {
+                wasm_hooks: true,
+                ..CompiledFeatures::current()
+            };
+            assert!(with_wasm.supports("wasm-hooks"));
+        }
+    }
+
+    #[test]
+    fn hybrid_and_double_wasm_values_are_rejected() {
+        for hooks in [
+            "hooks:\n  before_request:\n    script: \"x\"\n    wasm_path: \"a.wasm\"\n",
+            "hooks:\n  before_request:\n    path: \"a.rhai\"\n    wasm_inline: \"AGFzbQEAAAA=\"\n",
+            "hooks:\n  before_request:\n    wasm_path: \"a.wasm\"\n    wasm_inline: \"AGFzbQEAAAA=\"\n",
+            "hooks:\n  before_request:\n    wasm_path: \"\"\n",
+        ] {
+            let yaml = spec_with_hooks(hooks);
+            assert!(
+                matches!(validate_str(&yaml), Err(ConfigError::SchemaValidation(_))),
+                "schema must reject {hooks}"
+            );
+        }
+        for value in [
+            serde_json::json!({"script": "x", "wasm_path": "a.wasm"}),
+            serde_json::json!({"path": "a.rhai", "wasm_inline": "AGFz"}),
+            serde_json::json!({"wasm_path": "a.wasm", "wasm_inline": "AGFz"}),
+            serde_json::json!({"wasm_inline": ""}),
+        ] {
+            assert!(
+                serde_json::from_value::<RhaiScriptSource>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+        let hybrid = RhaiScriptSource {
+            script: Some("x".into()),
+            wasm_path: Some("a.wasm".into()),
+            ..Default::default()
+        };
+        let hooks = HooksConfig {
+            before_request: Some(hybrid),
+            ..Default::default()
+        };
+        assert!(matches!(
+            lifecycle::validate_hooks(&hooks, "/hooks"),
+            Err(ConfigError::SemanticValidation { ref instance_path, ref message })
+                if instance_path == "/hooks/before_request" && message.contains("cannot mix")
+        ));
+    }
+
+    #[test]
+    fn mixed_rhai_and_wasm_blocks_require_both_features() {
+        let yaml = spec_with_hooks(
+            "hooks:\n  before_request: \"fn before_request(req) {}\"\n  after_response:\n    wasm_path: \"a.wasm\"\n",
+        );
+        let doc = validate_str(&yaml).expect("schema");
+        let spec: Spec = serde_json::from_value(doc.value).expect("deserialize");
+        let features: Vec<&str> = required_spec_features(&spec)
+            .into_iter()
+            .map(|(f, _, _)| f)
+            .collect();
+        assert!(features.contains(&"scripting"));
+        assert!(features.contains(&"wasm-hooks"));
     }
 }

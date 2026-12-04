@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-#[cfg(any(feature = "protocols", feature = "scripting"))]
+#[cfg(any(feature = "protocols", feature = "scripting", feature = "wasm-hooks"))]
 use bytes::Bytes;
 use hdrhistogram::Histogram;
 use http::HeaderMap;
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 use http::{HeaderName, HeaderValue, Method, Uri};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -67,18 +67,21 @@ use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
     is_sensitive_field_name, is_sensitive_header_name, ssrf_policy_from_effective,
 };
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 use crate::scripting::{
-    BranchAction, DEFAULT_MAX_OPERATIONS, HookRequest, HookResponse, RhaiHook, RhaiHookConfig,
-    RhaiHookError,
+    BranchAction, CompiledHook, DEFAULT_MAX_OPERATIONS, HookRequest, HookResponse,
 };
+#[cfg(feature = "scripting")]
+use crate::scripting::{RhaiHook, RhaiHookConfig, RhaiHookError};
+#[cfg(feature = "wasm-hooks")]
+use crate::scripting::{WasmHook, WasmHookConfig, WasmHookError};
 #[cfg(feature = "telemetry")]
 use crate::telemetry::{
     GeneratorHealth, MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig,
     RemoteWriteExporter, TelemetryError, TelemetrySnapshot, validate_collector_url,
 };
 use crate::thresholds::{ThresholdExpr, ThresholdMetric, ThresholdValue};
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 use crate::transport::RequestBody;
 #[cfg(feature = "protocols")]
 use crate::transport::TimeoutPhase;
@@ -112,6 +115,10 @@ pub enum RunnerError {
     #[cfg(feature = "scripting")]
     #[error(transparent)]
     Scripting(#[from] RhaiHookError),
+    /// WASM hook compile / load / sandbox error (never contains module bytes).
+    #[cfg(feature = "wasm-hooks")]
+    #[error(transparent)]
+    WasmHook(#[from] WasmHookError),
     #[error("scenario list must not be empty")]
     EmptyScenarios,
     #[error("histogram initialization error: {0}")]
@@ -224,10 +231,10 @@ fn split_two_args<'a>(
 struct CompiledScenarioStep {
     compiled: CompiledStep,
     think_time: Option<ThinkTime>,
-    #[cfg(feature = "scripting")]
-    before_request: Option<Arc<RhaiHook>>,
-    #[cfg(feature = "scripting")]
-    after_response: Option<Arc<RhaiHook>>,
+    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+    before_request: Option<Arc<CompiledHook>>,
+    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+    after_response: Option<Arc<CompiledHook>>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +244,10 @@ struct CompiledScenario {
     on_extract_failure: ExtractFailurePolicy,
     retry_policy: Option<RetryPolicy>,
     steps: Vec<CompiledScenarioStep>,
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
     step_index_by_name: HashMap<String, usize>,
 }
 
@@ -649,6 +659,13 @@ pub struct RunnerOptions {
     pub allow_telemetry_export: bool,
     /// Whether Rhai scripting hooks are permitted (`true` by default; `false` in MCP sandbox).
     pub allow_scripting: bool,
+    /// Whether WASM hooks (`wasm_path` / `wasm_inline`) are permitted (`true` by default;
+    /// `false` in the MCP sandbox unless `--allow-wasm`). Independent of `allow_scripting`.
+    pub allow_wasm: bool,
+    /// Pre-loaded `.wasm` hook modules keyed by the spec's `wasm_path` string (MCP jail reads or
+    /// cluster `StreamWasmBundle`). When `Some`, `wasm_path` hooks never read the filesystem and
+    /// any path missing from the map is an error.
+    pub preloaded_wasm_modules: Option<Arc<BTreeMap<String, Arc<[u8]>>>>,
     /// Optional operator ceiling on `hooks.max_operations`.
     pub max_hook_operations: Option<u64>,
     /// Optional cap on pooled gRPC client connections per worker slice.
@@ -676,6 +693,8 @@ impl Default for RunnerOptions {
             allow_metrics_server: true,
             allow_telemetry_export: true,
             allow_scripting: true,
+            allow_wasm: true,
+            preloaded_wasm_modules: None,
             max_hook_operations: None,
             max_grpc_connections: None,
             max_ws_connections: None,
@@ -713,6 +732,21 @@ impl RunnerOptions {
     #[must_use]
     pub const fn with_allow_scripting(mut self, allow: bool) -> Self {
         self.allow_scripting = allow;
+        self
+    }
+
+    /// Control whether WASM hooks are permitted (independent of Rhai `allow_scripting`).
+    #[must_use]
+    pub const fn with_allow_wasm(mut self, allow: bool) -> Self {
+        self.allow_wasm = allow;
+        self
+    }
+
+    /// Install pre-loaded `.wasm` modules keyed by `wasm_path`; forbids filesystem reads of
+    /// `wasm_path` hooks (MCP mode, cluster workers).
+    #[must_use]
+    pub fn with_preloaded_wasm_modules(mut self, modules: BTreeMap<String, Arc<[u8]>>) -> Self {
+        self.preloaded_wasm_modules = Some(Arc::new(modules));
         self
     }
 
@@ -1007,8 +1041,17 @@ struct RunnerRuntime {
     #[cfg(feature = "telemetry")]
     telemetry: Option<TelemetryRuntime>,
     allow_scripting: AtomicBool,
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-    has_hooks: bool,
+    allow_wasm: AtomicBool,
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
+    has_rhai_hooks: bool,
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
+    has_wasm_hooks: bool,
     max_grpc_connections: Option<usize>,
     max_ws_connections: Option<usize>,
     graceful_stop: Duration,
@@ -1194,10 +1237,12 @@ impl ScenarioRunner {
         options: RunnerOptions,
     ) -> Result<Self, RunnerError> {
         crate::config::check_spec_features(&spec)?;
-        #[cfg(feature = "scripting")]
-        if !options.allow_scripting && spec_has_hooks(&spec) {
-            return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
-        }
+        hooks_sandbox_check(
+            spec_has_rhai_hooks(&spec),
+            options.allow_scripting,
+            crate::config::spec_has_wasm_hooks(&spec),
+            options.allow_wasm,
+        )?;
 
         let feeder_ssrf = ssrf_policy
             .clone()
@@ -1274,8 +1319,10 @@ impl ScenarioRunner {
         let _ = &options;
         crate::config::check_spec_features(&spec)?;
 
-        let has_hooks = spec_has_hooks(&spec);
+        let has_rhai_hooks = spec_has_rhai_hooks(&spec);
+        let has_wasm_hooks = crate::config::spec_has_wasm_hooks(&spec);
         let allow_scripting = options.allow_scripting;
+        let allow_wasm = options.allow_wasm;
 
         if effective_policy.max_hook_operations == Some(0) {
             return Err(RunnerError::Config(ConfigError::SemanticValidation {
@@ -1290,10 +1337,7 @@ impl ScenarioRunner {
             }));
         }
 
-        #[cfg(feature = "scripting")]
-        if !allow_scripting && has_hooks {
-            return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
-        }
+        hooks_sandbox_check(has_rhai_hooks, allow_scripting, has_wasm_hooks, allow_wasm)?;
 
         if let Some(hooks) = &spec.hooks {
             crate::config::validate_hooks(hooks, "/hooks")?;
@@ -1313,9 +1357,14 @@ impl ScenarioRunner {
 
         register_spec_sensitive_headers(&spec, &redactor);
 
-        #[cfg(feature = "scripting")]
-        let mut hook_cache: HashMap<(String, u64), Arc<RhaiHook>> = HashMap::new();
-        #[cfg(feature = "scripting")]
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut hook_cache = HookCompileCtx::new(
+            &redactor,
+            HookKindFilter::All,
+            #[cfg(feature = "wasm-hooks")]
+            options.preloaded_wasm_modules.as_deref(),
+        );
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
         let policy_hook_cap = min_option_u64(
             effective_policy.max_hook_operations,
             options.max_hook_operations,
@@ -1366,7 +1415,7 @@ impl ScenarioRunner {
                     .map(|raw| ThinkTime::parse(raw, &format!("{path}/think_time")))
                     .transpose()?;
 
-                #[cfg(feature = "scripting")]
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 let CompiledStepHooks {
                     before_request,
                     after_response,
@@ -1377,16 +1426,15 @@ impl ScenarioRunner {
                     &path,
                     &sc.name,
                     &step_index_by_name,
-                    &redactor,
                     &mut hook_cache,
                 )?;
 
                 steps.push(CompiledScenarioStep {
                     compiled,
                     think_time,
-                    #[cfg(feature = "scripting")]
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                     before_request,
-                    #[cfg(feature = "scripting")]
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                     after_response,
                 });
             }
@@ -1757,7 +1805,9 @@ impl ScenarioRunner {
             #[cfg(feature = "telemetry")]
             telemetry,
             allow_scripting: AtomicBool::new(allow_scripting),
-            has_hooks,
+            allow_wasm: AtomicBool::new(allow_wasm),
+            has_rhai_hooks,
+            has_wasm_hooks,
             max_grpc_connections,
             max_ws_connections,
             graceful_stop,
@@ -1783,12 +1833,24 @@ impl ScenarioRunner {
         self
     }
 
+    /// Control whether WASM hooks are permitted (`true` by default, independent of Rhai).
+    ///
+    /// When `false`, specs containing WASM hook values fail with
+    /// `RunnerError::WasmHook(WasmHookError::McpSandboxRejected)` in `dry_run`, `run_smoke`,
+    /// and `run`.
+    #[must_use]
+    pub fn with_allow_wasm(self, allow: bool) -> Self {
+        self.runtime.allow_wasm.store(allow, Ordering::SeqCst);
+        self
+    }
+
     fn ensure_scripting_allowed(&self) -> Result<(), RunnerError> {
-        #[cfg(feature = "scripting")]
-        if self.runtime.has_hooks && !self.runtime.allow_scripting.load(Ordering::SeqCst) {
-            return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
-        }
-        Ok(())
+        hooks_sandbox_check(
+            self.runtime.has_rhai_hooks,
+            self.runtime.allow_scripting.load(Ordering::SeqCst),
+            self.runtime.has_wasm_hooks,
+            self.runtime.allow_wasm.load(Ordering::SeqCst),
+        )
     }
 
     /// Access the run-level [`HistogramAggregator`] (e.g. for telemetry snapshots and testing).
@@ -2495,7 +2557,7 @@ impl ScenarioRunner {
             let cookies = self.runtime.cookies.get_or_create(0);
 
             let mut step_idx = 0usize;
-            #[cfg(feature = "scripting")]
+            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             let mut jump_count = 0usize;
             while step_idx < sc.steps.len() {
                 let st = &sc.steps[step_idx];
@@ -2531,7 +2593,7 @@ impl ScenarioRunner {
                         let mut req_hdrs = header_map_to_pairs(&req.headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &st.before_request {
                             let orig_path = req
                                 .uri
@@ -2676,13 +2738,13 @@ impl ScenarioRunner {
                                 Ok(resp) => {
                                     let status = resp.status.as_u16();
                                     let resp_hdrs = header_map_to_pairs(&resp.headers);
-                                    #[cfg(feature = "scripting")]
+                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     let mut after_jump: Option<
                                         usize,
                                     > = None;
-                                    #[cfg(feature = "scripting")]
+                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     let mut after_skip = false;
-                                    #[cfg(feature = "scripting")]
+                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     if let Some(hook) = &st.after_response {
                                         // Hooks can abort before extraction runs; taint secret extracts first.
                                         taint_secret_extracts(
@@ -2760,9 +2822,12 @@ impl ScenarioRunner {
                                         }
                                     }
 
-                                    #[cfg(feature = "scripting")]
+                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     let skip_eval = after_skip || after_jump.is_some();
-                                    #[cfg(not(feature = "scripting"))]
+                                    #[cfg(not(any(
+                                        feature = "scripting",
+                                        feature = "wasm-hooks"
+                                    )))]
                                     let skip_eval = false;
 
                                     let mut step_err = None;
@@ -2835,7 +2900,7 @@ impl ScenarioRunner {
                                         response_body_snippet: body_snip,
                                         error: step_err,
                                     });
-                                    #[cfg(feature = "scripting")]
+                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     if let Some(next_idx) = after_jump {
                                         step_idx = next_idx;
                                         continue;
@@ -2880,11 +2945,11 @@ impl ScenarioRunner {
                             Ok(resp) => {
                                 let status = resp.status.as_u16();
                                 let resp_hdrs = header_map_to_pairs(&resp.headers);
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(hook) = &st.after_response {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
@@ -2954,9 +3019,9 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(feature = "scripting"))]
+                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
                                 let skip_eval = false;
 
                                 let mut step_err = None;
@@ -3012,7 +3077,7 @@ impl ScenarioRunner {
                                     response_body_snippet: body_snip,
                                     error: step_err,
                                 });
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -3106,7 +3171,7 @@ impl ScenarioRunner {
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &st.before_request {
                             let orig_path = rpc_method.clone();
                             let orig_body = serde_json::to_string(&req_json)
@@ -3276,11 +3341,11 @@ impl ScenarioRunner {
                                     }
                                 };
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(hook) = &st.after_response {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
@@ -3355,9 +3420,9 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(feature = "scripting"))]
+                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
                                 let skip_eval = false;
 
                                 let mut step_err = None;
@@ -3412,7 +3477,7 @@ impl ScenarioRunner {
                                     response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -3474,7 +3539,7 @@ impl ScenarioRunner {
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &st.before_request {
                             let orig_path = uri
                                 .path_and_query()
@@ -3620,11 +3685,11 @@ impl ScenarioRunner {
                                         .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
                                 };
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(hook) = &st.after_response {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
@@ -3710,9 +3775,9 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(feature = "scripting"))]
+                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
                                 let skip_eval = false;
 
                                 let mut step_err = None;
@@ -3771,7 +3836,7 @@ impl ScenarioRunner {
                                     response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -3861,7 +3926,7 @@ impl ScenarioRunner {
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &st.before_request {
                             let orig_path = uri
                                 .path_and_query()
@@ -4031,11 +4096,11 @@ impl ScenarioRunner {
                                         .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
                                 };
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(hook) = &st.after_response {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
@@ -4117,9 +4182,9 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(feature = "scripting"))]
+                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
                                 let skip_eval = false;
 
                                 let mut step_err = None;
@@ -4168,7 +4233,7 @@ impl ScenarioRunner {
                                     response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
-                                #[cfg(feature = "scripting")]
+                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -4538,7 +4603,7 @@ async fn execute_iteration(
     }
 
     let mut step_idx = 0usize;
-    #[cfg(feature = "scripting")]
+    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     while step_idx < scenario.steps.len() {
         let step = &scenario.steps[step_idx];
@@ -4606,7 +4671,7 @@ async fn execute_iteration(
                 let mut req_hdrs = header_map_to_pairs(&req.headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
-                #[cfg(feature = "scripting")]
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 if let Some(hook) = &step.before_request {
                     let orig_path = req
                         .uri
@@ -4831,7 +4896,7 @@ async fn execute_iteration(
 
                             let resp_hdrs = header_map_to_pairs(&resp.headers);
 
-                            #[cfg(feature = "scripting")]
+                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                             if let Some(hook) = &step.after_response {
                                 // Hooks can abort before extraction runs; taint secret extracts first.
                                 taint_secret_extracts(
@@ -5203,7 +5268,7 @@ async fn execute_iteration(
 
                             let resp_hdrs = header_map_to_pairs(&resp.headers);
 
-                            #[cfg(feature = "scripting")]
+                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                             if let Some(hook) = &step.after_response {
                                 // Hooks can abort before extraction runs; taint secret extracts first.
                                 taint_secret_extracts(
@@ -5513,9 +5578,9 @@ async fn execute_iteration(
                             return;
                         }
                     };
-                #[cfg(feature = "scripting")]
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 let has_after_hook = step.after_response.is_some();
-                #[cfg(not(feature = "scripting"))]
+                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
                 let has_after_hook = false;
                 let collect_messages = has_after_hook
                     || !step.compiled.extracts.is_empty()
@@ -5561,7 +5626,7 @@ async fn execute_iteration(
                 #[allow(unused_mut)]
                 let mut req_body_vec = serde_json::to_vec(&req_json).ok();
 
-                #[cfg(feature = "scripting")]
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 if let Some(hook) = &step.before_request {
                     let orig_path = rpc_method.clone();
                     let orig_body = req_body_vec
@@ -5812,7 +5877,7 @@ async fn execute_iteration(
                             });
                         let resp_body_bytes = resp_body_vec.as_deref();
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &step.after_response {
                             // Hooks can abort before extraction runs; taint secret extracts first.
                             taint_secret_extracts(
@@ -6134,7 +6199,7 @@ async fn execute_iteration(
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
-                #[cfg(feature = "scripting")]
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 if let Some(hook) = &step.before_request {
                     let orig_path = uri
                         .path_and_query()
@@ -6379,7 +6444,7 @@ async fn execute_iteration(
                         let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
                         let resp_body_bytes = ws_out.last_frame_payload.as_deref();
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &step.after_response {
                             // Hooks can abort before extraction runs; taint secret extracts first.
                             taint_secret_extracts(
@@ -6774,7 +6839,7 @@ async fn execute_iteration(
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
-                #[cfg(feature = "scripting")]
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 if let Some(hook) = &step.before_request {
                     let orig_path = uri
                         .path_and_query()
@@ -7031,7 +7096,7 @@ async fn execute_iteration(
                             .or_else(|| summary.events.last().map(|ev| ev.data.to_vec()));
                         let resp_body_bytes = resp_body_vec.as_deref();
 
-                        #[cfg(feature = "scripting")]
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         if let Some(hook) = &step.after_response {
                             // Hooks can abort before extraction runs; taint secret extracts first.
                             taint_secret_extracts(
@@ -7619,7 +7684,10 @@ fn ws_payload_text(payload: &WsFramePayload) -> String {
 }
 
 /// Apply a hook-mutated body to a WebSocket payload.
-#[cfg(all(feature = "protocols", feature = "scripting"))]
+#[cfg(all(
+    feature = "protocols",
+    any(feature = "scripting", feature = "wasm-hooks")
+))]
 fn replace_ws_payload(
     payload: &WsFramePayload,
     body: String,
@@ -8513,7 +8581,7 @@ fn taint_and_apply_extracts(
 
 /// Taint secret extract values without binding them, for paths that may record an error before
 /// extraction runs.
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn taint_secret_extracts(
     taint_guard: &mut EphemeralTaintGuard<'_>,
     extracts: &[CompiledExtractor],
@@ -9140,6 +9208,35 @@ fn record_latency(hist: &Mutex<Histogram<u64>>, d: Duration) {
     let _ = guard.record(us);
 }
 
+/// Reject hook runtimes disabled by the MCP sandbox (Rhai via `allow_scripting`, WASM via
+/// `allow_wasm`, independently).
+#[allow(clippy::fn_params_excessive_bools, unused_variables)]
+fn hooks_sandbox_check(
+    has_rhai: bool,
+    allow_scripting: bool,
+    has_wasm: bool,
+    allow_wasm: bool,
+) -> Result<(), RunnerError> {
+    #[cfg(feature = "scripting")]
+    if has_rhai && !allow_scripting {
+        return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
+    }
+    #[cfg(feature = "wasm-hooks")]
+    if has_wasm && !allow_wasm {
+        return Err(RunnerError::WasmHook(WasmHookError::McpSandboxRejected));
+    }
+    Ok(())
+}
+
+/// Whether any `hooks` block needs the Rhai runtime (any Rhai value, or a block with no WASM
+/// value at all).
+fn spec_has_rhai_hooks(spec: &Spec) -> bool {
+    crate::config::spec_hooks_blocks(spec)
+        .iter()
+        .any(|(_, hooks)| hooks.needs_rhai())
+}
+
+#[allow(dead_code)]
 fn spec_has_hooks(spec: &Spec) -> bool {
     spec.hooks.is_some()
         || spec.setup.iter().any(|s| s.hooks.is_some())
@@ -9155,7 +9252,7 @@ fn spec_has_hooks(spec: &Spec) -> bool {
             .any(|sc| sc.steps.iter().any(|st| st.hooks.is_some()))
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn min_option_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
@@ -9165,7 +9262,7 @@ fn min_option_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn resolve_effective_max_hook_operations(
     operator_cap: Option<u64>,
     spec_cap: Option<u64>,
@@ -9261,8 +9358,173 @@ fn load_rhai_script_source(
     }
 }
 
-#[cfg(feature = "scripting")]
-#[allow(clippy::too_many_arguments)]
+/// Pre-loaded `.wasm` hook modules keyed by the spec's `wasm_path` value (MCP jail reads,
+/// cluster `StreamWasmBundle`). When present, `wasm_path` never touches the filesystem.
+#[cfg(feature = "wasm-hooks")]
+type PreloadedWasmModules = BTreeMap<String, Arc<[u8]>>;
+
+/// Load the bytes of a WASM hook value (`wasm_inline` or `wasm_path`). Errors never contain
+/// module bytes.
+#[cfg(feature = "wasm-hooks")]
+fn load_wasm_module_bytes(
+    src: &crate::config::RhaiScriptSource,
+    instance_path: &str,
+    preloaded: Option<&PreloadedWasmModules>,
+) -> Result<Arc<[u8]>, RunnerError> {
+    if let Some(inline) = &src.wasm_inline {
+        let bytes = WasmHook::decode_inline(inline)?;
+        return Ok(Arc::from(bytes));
+    }
+    let Some(path) = src.wasm_path.as_deref() else {
+        return Err(RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: instance_path.to_string(),
+            message: "wasm hook source must specify either 'wasm_path' or 'wasm_inline'"
+                .to_string(),
+        }));
+    };
+    let path_err = |message: String| {
+        RunnerError::Config(ConfigError::SemanticValidation {
+            instance_path: format!("{instance_path}/wasm_path"),
+            message,
+        })
+    };
+    if let Some(modules) = preloaded {
+        return modules.get(path).cloned().ok_or_else(|| {
+            path_err(format!(
+                "wasm hook module '{path}' was not pre-loaded (filesystem reads are disabled)"
+            ))
+        });
+    }
+    let limit = crate::scripting::MAX_WASM_MODULE_BYTES;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| path_err(format!("failed to stat wasm hook module '{path}': {e}")))?;
+    if meta.len() > limit as u64 {
+        return Err(RunnerError::WasmHook(WasmHookError::ModuleTooLarge {
+            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            limit,
+        }));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| path_err(format!("failed to read wasm hook module '{path}': {e}")))?;
+    Ok(Arc::from(bytes))
+}
+
+/// Which hook runtimes a compile pass should load.
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookKindFilter {
+    All,
+    #[cfg(feature = "scripting")]
+    RhaiOnly,
+    #[cfg(feature = "wasm-hooks")]
+    WasmOnly,
+}
+
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+impl HookKindFilter {
+    fn includes(self, src: &crate::config::RhaiScriptSource) -> bool {
+        match self {
+            Self::All => true,
+            #[cfg(feature = "scripting")]
+            Self::RhaiOnly => !src.is_wasm(),
+            #[cfg(feature = "wasm-hooks")]
+            Self::WasmOnly => src.is_wasm(),
+        }
+    }
+}
+
+/// Shared inputs for compiling every hook in a spec.
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+struct HookCompileCtx<'a> {
+    redactor: &'a Redactor,
+    filter: HookKindFilter,
+    #[cfg(feature = "wasm-hooks")]
+    preloaded_wasm: Option<&'a PreloadedWasmModules>,
+    cache: HashMap<(String, u64), Arc<CompiledHook>>,
+}
+
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+impl<'a> HookCompileCtx<'a> {
+    fn new(
+        redactor: &'a Redactor,
+        filter: HookKindFilter,
+        #[cfg(feature = "wasm-hooks")] preloaded_wasm: Option<&'a PreloadedWasmModules>,
+    ) -> Self {
+        Self {
+            redactor,
+            filter,
+            #[cfg(feature = "wasm-hooks")]
+            preloaded_wasm,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Compile one hook value (cached by source / module hash and fuel budget).
+    fn compile_source(
+        &mut self,
+        src: &crate::config::RhaiScriptSource,
+        hook_path: &str,
+        effective_max_ops: u64,
+    ) -> Result<Arc<CompiledHook>, RunnerError> {
+        src.check_shape().map_err(|(suffix, message)| {
+            RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: format!("{hook_path}{suffix}"),
+                message: message.to_string(),
+            })
+        })?;
+        if src.is_wasm() {
+            #[cfg(feature = "wasm-hooks")]
+            {
+                let bytes = load_wasm_module_bytes(src, hook_path, self.preloaded_wasm)?;
+                let key = (
+                    format!("wasm:{}", crate::scripting::sha256_hex_bytes(&bytes)),
+                    effective_max_ops,
+                );
+                if let Some(cached) = self.cache.get(&key) {
+                    return Ok(Arc::clone(cached));
+                }
+                let compiled =
+                    WasmHook::compile(&bytes, WasmHookConfig::with_max_fuel(effective_max_ops))?;
+                let arc = Arc::new(CompiledHook::Wasm(compiled));
+                self.cache.insert(key, Arc::clone(&arc));
+                return Ok(arc);
+            }
+            #[cfg(not(feature = "wasm-hooks"))]
+            return Err(RunnerError::Config(ConfigError::UnsupportedFeature {
+                feature: "wasm-hooks",
+                capability: "wasm_hooks",
+                path: hook_path.to_string(),
+            }));
+        }
+        #[cfg(feature = "scripting")]
+        {
+            let script = load_rhai_script_source(src, hook_path)?;
+            let key = (format!("rhai:{script}"), effective_max_ops);
+            if let Some(cached) = self.cache.get(&key) {
+                return Ok(Arc::clone(cached));
+            }
+            let compiled = RhaiHook::compile(
+                &script,
+                RhaiHookConfig::with_max_operations(effective_max_ops),
+            )
+            .map_err(|e| RunnerError::Scripting(scrub_rhai_error(e, self.redactor)))?;
+            let arc = Arc::new(CompiledHook::Rhai(compiled));
+            self.cache.insert(key, Arc::clone(&arc));
+            Ok(arc)
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            let _ = (self.redactor, effective_max_ops);
+            Err(RunnerError::Config(ConfigError::UnsupportedFeature {
+                feature: "scripting",
+                capability: "hooks",
+                path: hook_path.to_string(),
+            }))
+        }
+    }
+}
+
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn compile_single_hook(
     src_opt: Option<&crate::config::RhaiScriptSource>,
     hook_field: &str,
@@ -9270,26 +9532,13 @@ fn compile_single_hook(
     step_path: &str,
     scenario_name: &str,
     step_index_by_name: &HashMap<String, usize>,
-    redactor: &Redactor,
-    cache: &mut HashMap<(String, u64), Arc<RhaiHook>>,
-) -> Result<Option<Arc<RhaiHook>>, RunnerError> {
-    let Some(src) = src_opt else {
+    hooks: &mut HookCompileCtx<'_>,
+) -> Result<Option<Arc<CompiledHook>>, RunnerError> {
+    let Some(src) = src_opt.filter(|src| hooks.filter.includes(src)) else {
         return Ok(None);
     };
     let hook_path = format!("{step_path}/hooks/{hook_field}");
-    let script = load_rhai_script_source(src, &hook_path)?;
-    let hook = if let Some(cached) = cache.get(&(script.clone(), effective_max_ops)) {
-        Arc::clone(cached)
-    } else {
-        let compiled = RhaiHook::compile(
-            &script,
-            RhaiHookConfig::with_max_operations(effective_max_ops),
-        )
-        .map_err(|e| RunnerError::Scripting(scrub_rhai_error(e, redactor)))?;
-        let arc = Arc::new(compiled);
-        cache.insert((script, effective_max_ops), Arc::clone(&arc));
-        arc
-    };
+    let hook = hooks.compile_source(src, &hook_path, effective_max_ops)?;
     for target in hook.static_jump_targets() {
         if !step_index_by_name.contains_key(&target) {
             return Err(RunnerError::Config(ConfigError::SemanticValidation {
@@ -9303,14 +9552,13 @@ fn compile_single_hook(
     Ok(Some(hook))
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 struct CompiledStepHooks {
-    before_request: Option<Arc<RhaiHook>>,
-    after_response: Option<Arc<RhaiHook>>,
+    before_request: Option<Arc<CompiledHook>>,
+    after_response: Option<Arc<CompiledHook>>,
 }
 
-#[cfg(feature = "scripting")]
-#[allow(clippy::too_many_arguments)]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn compile_step_hooks(
     spec_hooks: Option<&crate::config::HooksConfig>,
     step_hooks: Option<&crate::config::HooksConfig>,
@@ -9318,8 +9566,7 @@ fn compile_step_hooks(
     step_path: &str,
     scenario_name: &str,
     step_index_by_name: &HashMap<String, usize>,
-    redactor: &Redactor,
-    cache: &mut HashMap<(String, u64), Arc<RhaiHook>>,
+    hooks: &mut HookCompileCtx<'_>,
 ) -> Result<CompiledStepHooks, RunnerError> {
     let before_src = step_hooks
         .and_then(|h| h.before_request.as_ref())
@@ -9341,8 +9588,7 @@ fn compile_step_hooks(
         step_path,
         scenario_name,
         step_index_by_name,
-        redactor,
-        cache,
+        hooks,
     )?;
     let after_response = compile_single_hook(
         after_src,
@@ -9351,8 +9597,7 @@ fn compile_step_hooks(
         step_path,
         scenario_name,
         step_index_by_name,
-        redactor,
-        cache,
+        hooks,
     )?;
     Ok(CompiledStepHooks {
         before_request,
@@ -9360,11 +9605,11 @@ fn compile_step_hooks(
     })
 }
 
-/// Compile and statically validate all Rhai hooks (including `.rhai` file readability/size
-/// and `jump_to` target step names) across `spec` without creating a full [`ScenarioRunner`].
-#[cfg(feature = "scripting")]
-pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
-    let mut hook_cache: HashMap<(String, u64), Arc<RhaiHook>> = HashMap::new();
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+fn validate_spec_hooks_filtered(
+    spec: &Spec,
+    hooks: &mut HookCompileCtx<'_>,
+) -> Result<(), RunnerError> {
     for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
         let mut step_index_by_name = HashMap::with_capacity(sc.steps.len());
         for (st_idx, st) in sc.steps.iter().enumerate() {
@@ -9381,15 +9626,42 @@ pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), 
                 &path,
                 &sc.name,
                 &step_index_by_name,
-                redactor,
-                &mut hook_cache,
+                hooks,
             )?;
         }
     }
     Ok(())
 }
 
+/// Compile and statically validate all Rhai hooks (including `.rhai` file readability/size
+/// and `jump_to` target step names) across `spec` without creating a full [`ScenarioRunner`].
+/// WASM hook values are skipped (see [`validate_spec_wasm_hooks`]).
 #[cfg(feature = "scripting")]
+pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
+    let mut hooks = HookCompileCtx::new(
+        redactor,
+        HookKindFilter::RhaiOnly,
+        #[cfg(feature = "wasm-hooks")]
+        None,
+    );
+    validate_spec_hooks_filtered(spec, &mut hooks)
+}
+
+/// Load and compile every WASM hook value (`wasm_path` file readability / size, `wasm_inline`
+/// base64 and 1 MiB cap, ABI v1 imports/exports, store limits) across `spec` without creating a
+/// full [`ScenarioRunner`]. Rhai hook values are skipped (see `validate_spec_rhai_hooks`).
+///
+/// # Errors
+///
+/// [`RunnerError::WasmHook`] for module errors (never containing module bytes) or
+/// [`RunnerError::Config`] for unreadable paths / invalid hook shapes.
+#[cfg(feature = "wasm-hooks")]
+pub fn validate_spec_wasm_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
+    let mut hooks = HookCompileCtx::new(redactor, HookKindFilter::WasmOnly, None);
+    validate_spec_hooks_filtered(spec, &mut hooks)
+}
+
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 enum HookStepControl {
     Proceed,
     SkipStep,
@@ -9397,7 +9669,7 @@ enum HookStepControl {
     AbortIteration(String),
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn resolve_hook_branch_control(
     branch: BranchAction,
     scenario: &CompiledScenario,
@@ -9425,7 +9697,7 @@ fn resolve_hook_branch_control(
     }
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn template_ctx_to_btree(
     ctx: &crate::feeders::template::TemplateContext,
 ) -> BTreeMap<String, String> {
@@ -9434,7 +9706,7 @@ fn template_ctx_to_btree(
         .collect()
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn pairs_to_btree(pairs: &[(String, String)]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in pairs {
@@ -9443,7 +9715,7 @@ fn pairs_to_btree(pairs: &[(String, String)]) -> BTreeMap<String, String> {
     map
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn btree_to_header_map(headers: &BTreeMap<String, String>) -> Result<HeaderMap, LifecycleError> {
     let mut out = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
@@ -9461,7 +9733,7 @@ fn btree_to_header_map(headers: &BTreeMap<String, String>) -> Result<HeaderMap, 
     Ok(out)
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn taint_hook_vars(
     prev_vars: &BTreeMap<String, String>,
     new_vars: &BTreeMap<String, String>,
@@ -9474,7 +9746,7 @@ fn taint_hook_vars(
     }
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn sync_hook_vars_into_ctx(
     prev_vars: &BTreeMap<String, String>,
     new_vars: &BTreeMap<String, String>,
@@ -9489,7 +9761,7 @@ fn sync_hook_vars_into_ctx(
     }
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn taint_hook_headers(
     headers: &BTreeMap<String, String>,
     taint_guard: &mut EphemeralTaintGuard<'_>,
@@ -9499,19 +9771,37 @@ fn taint_hook_headers(
     }
 }
 
-#[cfg(feature = "scripting")]
+/// Runtime re-check of the MCP sandbox toggles for the hook's runtime.
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+fn hook_runtime_allowed(rt: &RunnerRuntime, hook: &CompiledHook) -> Result<(), String> {
+    match hook {
+        #[cfg(feature = "scripting")]
+        CompiledHook::Rhai(_) => {
+            if !rt.allow_scripting.load(Ordering::Relaxed) {
+                return Err(RhaiHookError::McpSandboxRejected.to_string());
+            }
+        }
+        #[cfg(feature = "wasm-hooks")]
+        CompiledHook::Wasm(_) => {
+            if !rt.allow_wasm.load(Ordering::Relaxed) {
+                return Err(WasmHookError::McpSandboxRejected.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn invoke_before_request(
     rt: &RunnerRuntime,
     scenario: &CompiledScenario,
-    hook: &RhaiHook,
+    hook: &CompiledHook,
     mut hook_req: HookRequest,
     ctx: &mut crate::feeders::template::TemplateContext,
     taint_guard: &mut EphemeralTaintGuard<'_>,
     jump_count: &mut usize,
 ) -> Result<(HookRequest, HookStepControl), String> {
-    if !rt.allow_scripting.load(Ordering::Relaxed) {
-        return Err(RhaiHookError::McpSandboxRejected.to_string());
-    }
+    hook_runtime_allowed(rt, hook)?;
     let prev_vars = hook_req.vars.clone();
     match hook.run_before_request(&mut hook_req) {
         Ok(branch) => {
@@ -9528,19 +9818,17 @@ fn invoke_before_request(
     }
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn invoke_after_response(
     rt: &RunnerRuntime,
     scenario: &CompiledScenario,
-    hook: &RhaiHook,
+    hook: &CompiledHook,
     mut hook_resp: HookResponse,
     ctx: &mut crate::feeders::template::TemplateContext,
     taint_guard: &mut EphemeralTaintGuard<'_>,
     jump_count: &mut usize,
 ) -> Result<HookStepControl, String> {
-    if !rt.allow_scripting.load(Ordering::Relaxed) {
-        return Err(RhaiHookError::McpSandboxRejected.to_string());
-    }
+    hook_runtime_allowed(rt, hook)?;
     let prev_vars = hook_resp.vars.clone();
     match hook.run_after_response(&mut hook_resp) {
         Ok(branch) => {
@@ -9554,7 +9842,7 @@ fn invoke_after_response(
     }
 }
 
-#[cfg(feature = "scripting")]
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 #[allow(clippy::too_many_arguments)]
 fn record_pre_dispatch_hook_error(
     rt: &RunnerRuntime,

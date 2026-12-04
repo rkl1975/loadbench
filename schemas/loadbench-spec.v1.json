@@ -424,6 +424,28 @@
           "properties": {
             "path": { "$ref": "#/$defs/stringOrEnv" }
           }
+        },
+        {
+          "type": "object",
+          "description": "WASM hook module (ABI v1) loaded from a .wasm file; requires the wasm-hooks feature.",
+          "additionalProperties": false,
+          "required": ["wasm_path"],
+          "properties": {
+            "wasm_path": { "$ref": "#/$defs/stringOrEnv" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Standard-base64 WASM hook module (ABI v1, at most 1 MiB decoded); requires the wasm-hooks feature.",
+          "additionalProperties": false,
+          "required": ["wasm_inline"],
+          "properties": {
+            "wasm_inline": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9+/=\\s]+$"
+            }
+          }
         }
       ]
     },

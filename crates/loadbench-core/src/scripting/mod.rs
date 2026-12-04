@@ -2,10 +2,13 @@
 //! mutation, HMAC-SHA256 signing, and dynamic scenario branching.
 //!
 //! - [`common`] holds feature-neutral hook types and pure helpers (always compiled).
+//! - `compiled` wraps either runtime behind one [`CompiledHook`](compiled::CompiledHook) enum.
 //! - `rhai_hook` provides the Rhai runtime (`scripting` feature, ADR-0008).
 //! - `wasm_hook` provides the fuel-metered `wasmi` runtime (`wasm-hooks` feature, ADR-0015).
 
 pub mod common;
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+pub mod compiled;
 #[cfg(feature = "scripting")]
 pub mod rhai_hook;
 #[cfg(feature = "wasm-hooks")]
@@ -16,6 +19,8 @@ pub use common::{
     base64_encode_bytes, hmac_sha256_base64, hmac_sha256_base64_bytes, hmac_sha256_hex,
     hmac_sha256_hex_bytes, sha256_hex, sha256_hex_bytes, unix_timestamp_ms,
 };
+#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+pub use compiled::{CompiledHook, HookError};
 #[cfg(feature = "scripting")]
 pub use rhai_hook::{RhaiHook, RhaiHookConfig, RhaiHookError};
 #[cfg(feature = "wasm-hooks")]

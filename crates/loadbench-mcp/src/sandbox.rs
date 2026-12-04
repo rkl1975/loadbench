@@ -853,6 +853,7 @@ impl McpSandbox {
                 *src = RhaiScriptSource {
                     script: Some(script),
                     path: None,
+                    ..Default::default()
                 };
             }
         }

@@ -29,7 +29,8 @@ dir, and bound their own allocations and iteration counts.
 
 ## Running locally
 
-Requires a nightly toolchain and `cargo-fuzz` (AddressSanitizer is the default sanitizer):
+Requires a nightly toolchain and `cargo-fuzz` (AddressSanitizer is the default sanitizer). CI pins
+the dated nightly in `FUZZ_TOOLCHAIN` (`.github/workflows/fuzz.yml`); any recent nightly works locally:
 
 ```sh
 rustup toolchain install nightly --profile minimal

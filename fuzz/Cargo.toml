@@ -1,7 +1,8 @@
 # Isolated cargo-fuzz (libFuzzer) workspace (ADR-0016 Driver 1, M10 #161 / #182).
 #
 # Excluded from the main workspace (`exclude = ["fuzz"]` in the root `Cargo.toml`) so
-# `libfuzzer-sys` / `arbitrary` never enter the release dependency graph or `cargo deny check`.
+# `libfuzzer-sys` / `arbitrary` never enter the release dependency graph. The fuzz workspace has
+# its own `cargo deny` policy (`fuzz/deny.toml`, NCSA allowed for `libfuzzer-sys` only).
 # Build/run with a nightly toolchain: `cargo +nightly fuzz run <target>` (see README.md).
 [package]
 name = "loadbench-fuzz"

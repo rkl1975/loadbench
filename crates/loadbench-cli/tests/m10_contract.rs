@@ -450,15 +450,60 @@ fn wait_for_hits(mock: &MockServer, child: &mut Child, what: &str) {
     }
 }
 
+/// Reads a child's piped stdout / stderr to the end on background threads from the moment it is
+/// attached, so a chatty child can never block on a full pipe while a test polls `try_wait`.
+struct PipeDrain {
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+impl PipeDrain {
+    /// Take and drain whichever of the child's stdout / stderr are still piped.
+    fn attach(child: &mut Child) -> Self {
+        Self {
+            stdout: child.stdout.take().map(drain_pipe),
+            stderr: child.stderr.take().map(drain_pipe),
+        }
+    }
+
+    /// Reap the child and collect the drained output.
+    fn collect(self, child: &mut Child) -> Output {
+        let status = child.wait().expect("wait for child");
+        let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+            h.map(|h| h.join().expect("pipe drain thread"))
+                .unwrap_or_default()
+        };
+        Output {
+            status,
+            stdout: join(self.stdout),
+            stderr: join(self.stderr),
+        }
+    }
+}
+
+fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
 fn wait_with_timeout(mut child: Child, timeout: Duration, what: &str) -> Output {
+    let drain = PipeDrain::attach(&mut child);
+    wait_drained(child, drain, timeout, what)
+}
+
+/// [`wait_with_timeout`] for a child whose pipes are already being drained.
+fn wait_drained(mut child: Child, drain: PipeDrain, timeout: Duration, what: &str) -> Output {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().expect("collect output"),
+            Ok(Some(_)) => return drain.collect(&mut child),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
                 let _ = child.kill();
-                let out = child.wait_with_output().expect("collect output");
+                let out = drain.collect(&mut child);
                 panic!("{what}: did not exit in time\n{}", describe(&out));
             }
         }
@@ -471,11 +516,14 @@ struct StderrWatcher {
     lines: mpsc::Receiver<String>,
     all: Arc<Mutex<String>>,
     reader: std::thread::JoinHandle<()>,
+    /// Drains stdout meanwhile (stderr is taken by the watcher itself).
+    stdout: PipeDrain,
 }
 
 impl StderrWatcher {
     fn attach(child: &mut Child) -> Self {
         let stderr = child.stderr.take().expect("stderr piped");
+        let stdout = PipeDrain::attach(child);
         let (tx, lines) = mpsc::channel();
         let all = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&all);
@@ -486,7 +534,12 @@ impl StderrWatcher {
                 let _ = tx.send(line);
             }
         });
-        Self { lines, all, reader }
+        Self {
+            lines,
+            all,
+            reader,
+            stdout,
+        }
     }
 
     /// Block until a stderr line contains `needle` (panics after `timeout` or on early exit).
@@ -516,7 +569,7 @@ impl StderrWatcher {
 
     /// Wait for the child to exit (bounded) and return its output with the full stderr.
     fn finish(self, child: Child, timeout: Duration, what: &str) -> Output {
-        let mut out = wait_with_timeout(child, timeout, what);
+        let mut out = wait_drained(child, self.stdout, timeout, what);
         self.reader.join().expect("stderr reader");
         out.stderr = self.all.lock().unwrap().clone().into_bytes();
         out
@@ -542,11 +595,13 @@ fn interrupt(args: &[&str], cwd: &Path, mock: &MockServer, what: &str) -> Output
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn loadbench");
+    // Drain from spawn on: the child must never block on a full pipe while we wait for traffic.
+    let drain = PipeDrain::attach(&mut child);
     wait_for_hits(mock, &mut child, what);
     // Let the run settle past start-up so the SIGINT lands in the load phase.
     std::thread::sleep(Duration::from_millis(200));
     send_sigint(&child);
-    wait_with_timeout(child, Duration::from_secs(20), what)
+    wait_drained(child, drain, Duration::from_secs(20), what)
 }
 
 fn long_http_spec(addr: SocketAddr) -> String {
@@ -676,7 +731,7 @@ fn schedule_cron_sigint_while_waiting_for_trigger_exits_130() {
         .args([
             "schedule",
             "--cron",
-            "0 0 1 1 *",
+            "0 0 29 2 *",
             "--allow-loopback",
             spec.to_str().unwrap(),
         ])
@@ -686,10 +741,11 @@ fn schedule_cron_sigint_while_waiting_for_trigger_exits_130() {
         .spawn()
         .expect("spawn loadbench");
     let stderr = StderrWatcher::attach(&mut child);
-    // Observable readiness: pre-flight passed and the loop is sleeping until next New Year.
+    // Observable readiness: pre-flight passed and the loop is sleeping until the next leap day
+    // (2028-02-29 at the earliest), so the trigger can never fire during the test.
     stderr.wait_for(
         &mut child,
-        "schedule: next run for '0 0 1 1 *'",
+        "schedule: next run for '0 0 29 2 *'",
         Duration::from_secs(30),
         "schedule --cron",
     );
@@ -758,10 +814,11 @@ teardown:
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn loadbench");
+    let drain = PipeDrain::attach(&mut child);
     let deadline = Instant::now() + Duration::from_secs(30);
     while mock.slow_hits.load(Ordering::SeqCst) == 0 {
         if let Ok(Some(status)) = child.try_wait() {
-            let out = child.wait_with_output().expect("collect output");
+            let out = drain.collect(&mut child);
             panic!(
                 "exited with {status:?} before teardown reached the mock\n{}",
                 describe(&out)
@@ -769,7 +826,7 @@ teardown:
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            let out = child.wait_with_output().expect("collect output");
+            let out = drain.collect(&mut child);
             panic!("teardown never reached the mock\n{}", describe(&out));
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -779,8 +836,15 @@ teardown:
         "breaker needs min_samples requests before teardown"
     );
     send_sigint(&child);
-    // Well under SLOW_PATH_HOLD: the SIGINT hard-stops the in-flight teardown.
-    let out = wait_with_timeout(child, Duration::from_secs(20), "breaker + sigint run");
+    // D11: a SIGINT that arrives after the run is already stopping (here: the breaker trip)
+    // forces a hard stop that skips the remaining teardown, so the exit comes well under
+    // SLOW_PATH_HOLD. The exit code is 130 either way.
+    let out = wait_drained(
+        child,
+        drain,
+        Duration::from_secs(20),
+        "breaker + sigint run",
+    );
     assert_eq!(out.status.code(), Some(130), "{}", describe(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr)

@@ -474,7 +474,10 @@ async fn run_single_iteration(
     let started_at = Instant::now();
     let run_result = runner.run_with_details(false).await;
     drop(forwarder);
-    let sigint = runner.shutdown_signal().sigint_triggered();
+    // The latch also covers a SIGINT that landed after the run returned but before the
+    // forwarder was dropped (it would not have reached the runner any more).
+    let sigint = runner.shutdown_signal().sigint_triggered()
+        || sigint_latch.is_some_and(SigintLatch::triggered);
 
     let detailed = match run_result {
         Ok(d) => d,
@@ -596,11 +599,15 @@ async fn evaluate_iteration_outcome(
                 .await
             {
                 eprintln!("error: failed to dispatch webhook alert: {err}");
-                return exit_codes::exit(if sigint {
-                    exit_codes::SIGINT
-                } else {
-                    exit_codes::INTERNAL
-                });
+                if sigint {
+                    // D2: the 130 below also supersedes a breaker trip's 2.
+                    exit_codes::print_sigint_supersedes_abort_note(
+                        sigint,
+                        summary.aborted_by_circuit_breaker,
+                    );
+                    return exit_codes::exit(exit_codes::SIGINT);
+                }
+                return exit_codes::exit(exit_codes::INTERNAL);
             }
         }
     }
@@ -1077,6 +1084,81 @@ mod tests {
         target_handle.abort();
         hook_handle.abort();
         ok_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_webhook_after_breaker_trip_exits_130_on_sigint_and_4_otherwise() {
+        // A webhook endpoint that refuses connections: dispatch fails.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let spec = build_spec("http://127.0.0.1:9", "http_req_failed < 0.5");
+        let op_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        });
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let redactor = Redactor::new();
+        let dispatcher = AlertDispatcher::new(
+            TransportPool::new(TransportConfig::default(), dns, ShutdownController::new())
+                .unwrap()
+                .with_ssrf_policy(build_webhook_ssrf_policy(&op_policy)),
+            redactor.clone(),
+        );
+        let args = ScheduleArgs {
+            max_cost_nano_usd: None,
+            spec: PathBuf::from("loadbench.yaml"),
+            cron: None,
+            webhook: Some(format!("http://127.0.0.1:{closed_port}/alert")),
+            alert_format: "generic".to_string(),
+            baseline: None,
+            once: true,
+            policy: None,
+            allow_loopback: true,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            min_samples: 100,
+            tls_ca: None,
+            allow_non_loopback_metrics: false,
+        };
+        // The breaker tripped (so an alert is attempted even under SIGINT).
+        let detailed = DetailedRunSummary {
+            summary: loadbench_core::engine::RunSummary {
+                aborted_by_circuit_breaker: true,
+                ..Default::default()
+            },
+            service_latency: loadbench_core::engine::LatencyStatsMs::default(),
+            co_latency: loadbench_core::engine::LatencyStatsMs::default(),
+            scenario_stats: std::collections::BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: Vec::new(),
+        };
+        // SIGINT wins (130, with the D2 note on stderr) even when the alert dispatch fails.
+        let code = evaluate_iteration_outcome(
+            &args,
+            &spec,
+            &detailed,
+            true,
+            0.1,
+            &redactor,
+            &dispatcher,
+            AlertFormat::Generic,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(130));
+        // Without SIGINT the failed dispatch is an internal error.
+        let code = evaluate_iteration_outcome(
+            &args,
+            &spec,
+            &detailed,
+            false,
+            0.1,
+            &redactor,
+            &dispatcher,
+            AlertFormat::Generic,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(4));
     }
 
     #[test]

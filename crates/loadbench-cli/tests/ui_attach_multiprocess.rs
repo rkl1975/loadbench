@@ -525,10 +525,12 @@ scenarios:
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // An operator Stop is reported like any coordinator-initiated stop (exit 2).
+    // An operator Stop is not a safety abort: exit 2 is reserved for the circuit breaker, the
+    // LLM cost cap and `--on-worker-drop abort`; the coordinator evaluates no thresholds, so an
+    // operator-stopped run exits 0 (v1 exit-code contract, `docs/compatibility-v1.md` §3).
     assert_eq!(
         coord_status.and_then(|s| s.code()),
-        Some(2),
+        Some(0),
         "coordinator should exit after an operator stop"
     );
     assert!(

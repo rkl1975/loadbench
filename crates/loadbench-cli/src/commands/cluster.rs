@@ -41,6 +41,7 @@ use crate::commands::run::{
     load_tls_ca_pem, print_config_error, print_unsupported_feature_error,
     validate_metrics_server_bind,
 };
+use crate::exit_codes::SigintLatch;
 
 /// Arguments for `loadbench coordinator`.
 #[derive(Debug, Clone, Args)]
@@ -218,15 +219,41 @@ pub struct WorkerArgs {
     pub tls_ca: Option<PathBuf>,
 }
 
-/// Coordinator run verdict: `SIGINT` (`130`) wins over a breaker / worker-drop abort (`2`),
-/// matching [`crate::exit_codes::load_run_exit_code`].
-fn coordinator_exit_code(ctrl_c_aborted: bool, aborted_by_breaker: bool) -> ExitCode {
-    crate::exit_codes::exit(crate::exit_codes::load_run_exit_code(
-        ctrl_c_aborted,
-        aborted_by_breaker,
-        None,
+/// Coordinator `--spec` run verdict, matching [`crate::exit_codes::load_run_exit_code`]:
+/// `SIGINT` (`130`, incl. the TUI's Ctrl+C key) wins over a safety abort (`2`: global `abort_on`
+/// circuit breaker, LLM cost cap, `--on-worker-drop abort`), which wins over losing every worker
+/// mid-run (`4`, cluster error). Anything else — a normal finish or an operator stop (`Stop`
+/// RPC, dashboard, TUI `q`/`x`) — exits `0`: the coordinator evaluates no thresholds.
+fn coordinator_exit_code(sigint: bool, safety_aborted: bool, all_workers_lost: bool) -> u8 {
+    crate::exit_codes::load_run_exit_code(
+        sigint,
+        safety_aborted,
+        all_workers_lost.then_some(crate::exit_codes::INTERNAL),
         false,
-    ))
+    )
+}
+
+/// Why [`wait_for_pruned_min_workers`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MinWorkersWait {
+    /// Enough workers are connected: continue towards dispatch.
+    Ready,
+    /// A `SIGINT` arrived (now or earlier, via the latch): the run was stopped.
+    Sigint,
+    /// The run was stopped before dispatch by an operator (`Stop` RPC, dashboard, TUI).
+    Stopped,
+}
+
+/// Exit code for a coordinator that stopped while waiting for `--min-workers`, or `None` to
+/// continue. A `SIGINT` (or the TUI's Ctrl+C key, which stops the run as a `SIGINT`) exits
+/// `130`; an operator stop exits `0` (operator stops exit by results, and nothing ran).
+fn min_workers_wait_exit_code(wait: MinWorkersWait, tui_ctrl_c: bool) -> Option<u8> {
+    match wait {
+        MinWorkersWait::Ready => None,
+        MinWorkersWait::Sigint => Some(crate::exit_codes::SIGINT),
+        MinWorkersWait::Stopped if tui_ctrl_c => Some(crate::exit_codes::SIGINT),
+        MinWorkersWait::Stopped => Some(crate::exit_codes::SUCCESS),
+    }
 }
 
 fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
@@ -866,26 +893,30 @@ impl CoordinatorConsole {
     }
 }
 
+/// Wait until `min_workers` workers are connected. A `SIGINT` seen by `sigint` (also one that
+/// arrived before this call, e.g. during setup) stops the run; an operator stop ends the wait.
 async fn wait_for_pruned_min_workers(
     state: &CoordinatorState,
     min_workers: usize,
     run_id: &str,
-) -> bool {
+    sigint: &SigintLatch,
+) -> MinWorkersWait {
     loop {
+        if sigint.triggered() {
+            let _ = state.broadcast_stop(run_id, "operator ctrl-c").await;
+            return MinWorkersWait::Sigint;
+        }
         // An operator Stop (RPC, dashboard, or TUI) before dispatch ends the wait.
         if state.is_stopped() {
-            return false;
+            return MinWorkersWait::Stopped;
         }
         let _ = state.prune_prerun_dropped_workers().await;
         if state.connected_control_count().await >= min_workers {
-            return true;
+            return MinWorkersWait::Ready;
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-            _ = tokio::signal::ctrl_c() => {
-                let _ = state.broadcast_stop(run_id, "operator ctrl-c").await;
-                return false;
-            }
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+            () = sigint.wait() => {}
         }
     }
 }
@@ -1167,6 +1198,9 @@ async fn execute_coordinator_with_spec(
         };
     println!("coordinator listening on {bound_addr}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
+    // One process-wide SIGINT latch (exit 130): unlike a per-poll `ctrl_c()`, it also records a
+    // SIGINT that arrives between polls (setup, auth, parity checks, ...), so none is missed.
+    let sigint_latch = SigintLatch::spawn();
     let console = match CoordinatorConsole::start(
         &args.ui,
         ui_config,
@@ -1199,13 +1233,15 @@ async fn execute_coordinator_with_spec(
     };
 
     let min_workers = args.min_workers.max(1);
-    if !wait_for_pruned_min_workers(&state, min_workers, &run_id).await {
+    let wait = wait_for_pruned_min_workers(&state, min_workers, &run_id, &sigint_latch).await;
+    if let Some(code) = min_workers_wait_exit_code(wait, console.interrupted()) {
+        console.finish().await;
         #[cfg(feature = "telemetry")]
         if let Some(h) = telemetry_handle {
             h.finish(&state, timeouts.graceful_stop).await;
         }
         shutdown_coordinator_server(shutdown_tx, server_handle).await;
-        return crate::exit_codes::exit(crate::exit_codes::SIGINT);
+        return crate::exit_codes::exit(code);
     }
 
     if let Err(err) = state
@@ -1302,16 +1338,18 @@ async fn execute_coordinator_with_spec(
         None
     };
 
-    if !wait_for_pruned_min_workers(&state, min_workers, &run_id).await {
+    let wait = wait_for_pruned_min_workers(&state, min_workers, &run_id, &sigint_latch).await;
+    if let Some(code) = min_workers_wait_exit_code(wait, console.interrupted()) {
         if let Some(auth) = auth_handle {
             auth.stop().await;
         }
+        console.finish().await;
         #[cfg(feature = "telemetry")]
         if let Some(h) = telemetry_handle {
             h.finish(&state, timeouts.graceful_stop).await;
         }
         shutdown_coordinator_server(shutdown_tx, server_handle).await;
-        return crate::exit_codes::exit(crate::exit_codes::SIGINT);
+        return crate::exit_codes::exit(code);
     }
 
     if let Err(err) = state
@@ -1336,16 +1374,18 @@ async fn execute_coordinator_with_spec(
 
     let _ = state.prune_prerun_dropped_workers().await;
     if state.connected_control_count().await < min_workers {
-        if !wait_for_pruned_min_workers(&state, min_workers, &run_id).await {
+        let wait = wait_for_pruned_min_workers(&state, min_workers, &run_id, &sigint_latch).await;
+        if let Some(code) = min_workers_wait_exit_code(wait, console.interrupted()) {
             if let Some(auth) = auth_handle {
                 auth.stop().await;
             }
+            console.finish().await;
             #[cfg(feature = "telemetry")]
             if let Some(h) = telemetry_handle {
                 h.finish(&state, timeouts.graceful_stop).await;
             }
             shutdown_coordinator_server(shutdown_tx, server_handle).await;
-            return crate::exit_codes::exit(crate::exit_codes::SIGINT);
+            return crate::exit_codes::exit(code);
         }
         if let Err(err) = state
             .check_worker_feature_parity_with_policy(&spec, &effective)
@@ -1413,11 +1453,15 @@ async fn execute_coordinator_with_spec(
         + Duration::from_secs(30);
 
     let mut ctrl_c_aborted = false;
+    // Tracked explicitly: only these stops map to exit `2` / `4`, never "any stop".
+    let mut worker_drop_aborted = false;
+    let mut all_workers_lost = false;
     loop {
         let dropped = state.reap_dropped_workers().await;
         for (worker_id, action) in dropped {
             match action {
                 WorkerDropAction::Abort { reason } => {
+                    worker_drop_aborted = true;
                     eprintln!("error: {reason}");
                 }
                 WorkerDropAction::Continue { remaining_workers } => {
@@ -1438,6 +1482,7 @@ async fn execute_coordinator_with_spec(
         }
         if state.worker_count().await == 0 {
             eprintln!("error: all active workers dropped before run completion");
+            all_workers_lost = true;
             let _ = state.broadcast_stop(&run_id, "all workers dropped").await;
             break;
         }
@@ -1445,8 +1490,8 @@ async fn execute_coordinator_with_spec(
             break;
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-            _ = tokio::signal::ctrl_c() => {
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+            () = sigint_latch.wait() => {
                 ctrl_c_aborted = true;
                 let _ = state.broadcast_stop(&run_id, "operator ctrl-c").await;
                 break;
@@ -1457,8 +1502,9 @@ async fn execute_coordinator_with_spec(
     if let Some(auth) = auth_handle {
         auth.stop().await;
     }
-    // The TUI's Ctrl+C key is a SIGINT (D1): it stops the run and exits 130, not 2.
-    ctrl_c_aborted |= console.interrupted();
+    // The TUI's Ctrl+C key is a SIGINT (D1): it stops the run and exits 130, not 2. The latch
+    // also covers a SIGINT that raced the loop's own exit (workers finished, operator stop).
+    let sigint = ctrl_c_aborted || sigint_latch.triggered() || console.interrupted();
     console.finish().await;
 
     if !spec.teardown.is_empty() {
@@ -1482,7 +1528,9 @@ async fn execute_coordinator_with_spec(
                 .map_or_else(|| "none".to_string(), |c| c.to_string())
         );
     }
-    let aborted_by_breaker = !ctrl_c_aborted && state.is_stopped();
+    // Exit 2 only for an actual safety abort (breaker / cost cap / `--on-worker-drop abort`),
+    // never for an operator stop.
+    let safety_aborted = worker_drop_aborted || state.safety_aborted().await;
     if !state.is_stopped() {
         let _ = state.broadcast_stop(&run_id, "run completed").await;
     }
@@ -1491,7 +1539,12 @@ async fn execute_coordinator_with_spec(
         .await;
     shutdown_coordinator_server(shutdown_tx, server_handle).await;
 
-    coordinator_exit_code(ctrl_c_aborted, aborted_by_breaker)
+    crate::exit_codes::print_sigint_supersedes_abort_note(sigint, safety_aborted);
+    crate::exit_codes::exit(coordinator_exit_code(
+        sigint,
+        safety_aborted,
+        all_workers_lost,
+    ))
 }
 
 /// Execute `loadbench worker`.
@@ -1930,10 +1983,100 @@ scenarios:
 
     #[test]
     fn coordinator_exit_code_distinguishes_ctrl_c_130_from_breaker_2() {
-        assert_eq!(coordinator_exit_code(false, false), ExitCode::SUCCESS);
-        assert_eq!(coordinator_exit_code(false, true), ExitCode::from(2));
-        assert_eq!(coordinator_exit_code(true, false), ExitCode::from(130));
-        assert_eq!(coordinator_exit_code(true, true), ExitCode::from(130));
+        // (sigint, safety_aborted, all_workers_lost)
+        // Normal finish or operator stop (`Stop` RPC, dashboard, TUI `q`/`x`): 0.
+        assert_eq!(coordinator_exit_code(false, false, false), 0);
+        // Breaker / cost cap / `--on-worker-drop abort`: 2.
+        assert_eq!(coordinator_exit_code(false, true, false), 2);
+        assert_eq!(coordinator_exit_code(false, true, true), 2);
+        // Every worker lost mid-run without a safety abort: cluster error 4.
+        assert_eq!(coordinator_exit_code(false, false, true), 4);
+        // SIGINT (incl. the TUI's Ctrl+C key) wins over everything.
+        assert_eq!(coordinator_exit_code(true, false, false), 130);
+        assert_eq!(coordinator_exit_code(true, true, false), 130);
+        assert_eq!(coordinator_exit_code(true, false, true), 130);
+        // D2: the superseded safety abort is reported on stderr.
+        assert_eq!(
+            crate::exit_codes::sigint_supersedes_abort_note(true, true),
+            Some(crate::exit_codes::SIGINT_SUPERSEDES_ABORT_NOTE)
+        );
+    }
+
+    #[test]
+    fn min_workers_wait_maps_operator_stop_to_0_and_sigint_to_130() {
+        assert_eq!(
+            min_workers_wait_exit_code(MinWorkersWait::Ready, false),
+            None
+        );
+        assert_eq!(
+            min_workers_wait_exit_code(MinWorkersWait::Ready, true),
+            None
+        );
+        assert_eq!(
+            min_workers_wait_exit_code(MinWorkersWait::Sigint, false),
+            Some(130)
+        );
+        // Operator stop (RPC / dashboard / TUI `q`/`x`) before dispatch: nothing ran, exit 0.
+        assert_eq!(
+            min_workers_wait_exit_code(MinWorkersWait::Stopped, false),
+            Some(0)
+        );
+        // The TUI's Ctrl+C key stops the run as a SIGINT (D1): 130.
+        assert_eq!(
+            min_workers_wait_exit_code(MinWorkersWait::Stopped, true),
+            Some(130)
+        );
+    }
+
+    #[tokio::test]
+    async fn min_workers_wait_reports_sigint_operator_stop_and_ready() {
+        // Operator stop while waiting.
+        let state = CoordinatorState::new("run-wait", Duration::from_millis(100), None);
+        let latch = SigintLatch::spawn();
+        let _ = state.broadcast_stop("run-wait", "operator stop").await;
+        assert_eq!(
+            wait_for_pruned_min_workers(&state, 1, "run-wait", &latch).await,
+            MinWorkersWait::Stopped
+        );
+        assert!(
+            !state.safety_aborted().await,
+            "operator stop is no safety abort"
+        );
+
+        // A SIGINT received before the wait (e.g. during setup) is not missed.
+        let state = CoordinatorState::new("run-wait", Duration::from_millis(100), None);
+        let latch = SigintLatch::spawn();
+        latch.signal().handle_sigint();
+        assert_eq!(
+            wait_for_pruned_min_workers(&state, 1, "run-wait", &latch).await,
+            MinWorkersWait::Sigint
+        );
+        assert!(state.is_stopped(), "SIGINT broadcasts a stop");
+
+        // A SIGINT arriving while waiting wakes the wait promptly.
+        let state = CoordinatorState::new("run-wait", Duration::from_millis(100), None);
+        let latch = SigintLatch::spawn();
+        let signal = Arc::clone(latch.signal());
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            signal.handle_sigint();
+        });
+        let wait = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_pruned_min_workers(&state, 1, "run-wait", &latch),
+        )
+        .await
+        .expect("SIGINT ends the wait");
+        assert_eq!(wait, MinWorkersWait::Sigint);
+        trigger.await.expect("trigger task");
+
+        // Enough workers (trivially: none required) and no stop: ready to dispatch.
+        let state = CoordinatorState::new("run-wait", Duration::from_millis(100), None);
+        let latch = SigintLatch::spawn();
+        assert_eq!(
+            wait_for_pruned_min_workers(&state, 0, "run-wait", &latch).await,
+            MinWorkersWait::Ready
+        );
     }
 
     #[cfg(feature = "http3")]

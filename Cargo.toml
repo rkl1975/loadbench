@@ -21,11 +21,11 @@ repository = "https://github.com/rkl1975/loadbench"
 
 [workspace.dependencies]
 arc-swap = "1.7"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1.10"
-cap-std = "3.4"
+cap-std = "4.0"
 clap = { version = "4.5", features = ["derive"] }
-cookie_store = "0.21"
+cookie_store = "0.22"
 crossterm = { version = "0.28", default-features = false, features = ["events"] }
 csv = "1.4"
 fake = { version = "5.1", default-features = false }
@@ -38,10 +38,10 @@ http = "1.3"
 http-body-util = "0.1"
 hyper = { version = "1.6", features = ["client", "http1", "http2"] }
 ipnet = "2.12"
-jsonschema = { version = "0.63", default-features = false }
-k8s-openapi = { version = "0.24", features = ["v1_32", "schemars"] }
-# `rustls-tls` uses ring via hyper-rustls; never enable aws-lc-rs / openssl-tls (ADR-0014 / M8).
-kube = { version = "0.98", default-features = false, features = ["runtime", "client", "derive", "rustls-tls"] }
+jsonschema = { version = "0.64", default-features = false }
+k8s-openapi = { version = "0.29", features = ["v1_33", "schemars"] }
+# `rustls-tls` + explicit `ring` via hyper-rustls; never enable aws-lc-rs / openssl-tls (ADR-0014 / M8).
+kube = { version = "5.2", default-features = false, features = ["runtime", "client", "derive", "rustls-tls", "ring"] }
 percent-encoding = "2.3"
 # Test-only property testing (dev-dependencies only, ADR-0016 Driver 1 / M10 #162); no fork/timeout
 # features so no subprocess or tempfile machinery enters the test graph.
@@ -54,7 +54,7 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.11"
 saphyr = "0.4"
-schemars = "0.8"
+schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_json_path = "0.7.2"

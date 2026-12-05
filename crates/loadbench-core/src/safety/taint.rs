@@ -313,6 +313,18 @@ impl Redactor {
         guard.contains_raw(raw)
     }
 
+    /// Maximum byte length across all currently registered global taint variants (or `0` when empty).
+    pub fn max_variant_bytes(&self) -> usize {
+        self.global
+            .read()
+            .expect("redactor lock poisoned")
+            .variants()
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Create a per-iteration [`EphemeralTaintGuard`] that drops its iteration-scoped taints
     /// when dropped.
     pub fn ephemeral_guard(&self) -> EphemeralTaintGuard<'_> {
@@ -327,6 +339,88 @@ impl Redactor {
     pub fn scrub_str(&self, input: &str) -> String {
         let guard = self.global.read().expect("redactor lock poisoned");
         scrub_text_with_variants(input, guard.variants(), &[])
+    }
+
+    /// Scrub a stream-truncated text payload where trailing bytes near the end of `input` may be
+    /// an incomplete prefix of a secret sliced off at a byte cap.
+    ///
+    /// Complete matches anywhere in `input` (including matches crossing `unsafe_start`) are
+    /// replaced with `[REDACTED]`, while any unredacted original bytes starting at or after
+    /// `unsafe_start` are discarded so a sliced secret tail cannot leak even if earlier shrinking
+    /// replacements pull it inside a caller's display limit.
+    pub fn scrub_truncated_str(&self, input: &str) -> String {
+        let guard = self.global.read().expect("redactor lock poisoned");
+        let variants = guard.variants();
+        let max_v = variants.iter().map(String::len).max().unwrap_or(0);
+        if max_v <= 1 {
+            return scrub_text_with_variants(input, variants, &[]);
+        }
+
+        // `+ 3` accounts for a split trailing UTF-8 char turned into U+FFFD by `from_utf8_lossy`.
+        let mut unsafe_start = input
+            .len()
+            .saturating_sub(max_v.saturating_sub(1).saturating_add(3));
+        while unsafe_start > 0 && !input.is_char_boundary(unsafe_start) {
+            unsafe_start -= 1;
+        }
+
+        #[derive(Clone, Copy)]
+        enum Seg {
+            Orig(usize, usize),
+            Redacted,
+        }
+
+        let mut segments = vec![Seg::Orig(0, input.len())];
+        for variant in variants {
+            let v_len = variant.len();
+            let mut next_segments = Vec::with_capacity(segments.len());
+            for seg in segments {
+                match seg {
+                    Seg::Redacted => next_segments.push(Seg::Redacted),
+                    Seg::Orig(start, end) => {
+                        let mut cur = start;
+                        while let Some(rel) = input[cur..end].find(variant.as_str()) {
+                            let m_start = cur + rel;
+                            let m_end = m_start + v_len;
+                            if m_start > cur {
+                                next_segments.push(Seg::Orig(cur, m_start));
+                            }
+                            next_segments.push(Seg::Redacted);
+                            cur = m_end;
+                        }
+                        if cur < end {
+                            next_segments.push(Seg::Orig(cur, end));
+                        }
+                    }
+                }
+            }
+            segments = next_segments;
+        }
+
+        let mut out = String::with_capacity(input.len().min(unsafe_start + REDACTED.len()));
+        for seg in segments {
+            match seg {
+                Seg::Redacted => out.push_str(REDACTED),
+                Seg::Orig(start, end) => {
+                    if end <= unsafe_start {
+                        out.push_str(&input[start..end]);
+                    } else {
+                        if start < unsafe_start {
+                            let mut safe_end = unsafe_start;
+                            while safe_end > start && !input.is_char_boundary(safe_end) {
+                                safe_end -= 1;
+                            }
+                            out.push_str(&input[start..safe_end]);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out = scrub_url_userinfo_in_text(&out);
+        out = scrub_query_params_in_text(&out);
+        out = scrub_inline_headers_in_text(&out);
+        out
     }
 
     /// Scrub a URL string: redacts sensitive query parameters (`key`, `api_key`, `token`, `sig`)
@@ -1474,5 +1568,42 @@ mod tests {
             "{scrubbed}"
         );
         assert!(scrubbed.contains("Action=AssumeRoleWithWebIdentity"));
+    }
+
+    #[test]
+    fn max_variant_bytes_tracks_longest_registered_variant() {
+        let r = Redactor::new();
+        assert_eq!(r.max_variant_bytes(), 0);
+        assert!(r.add_global_secret("secret_value_123"));
+        let max_len = r.max_variant_bytes();
+        // Base64 / percent-encoded variants are at least as long as the raw 16-byte secret.
+        assert!(max_len >= "secret_value_123".len(), "got {max_len}");
+        r.clear_global_secrets();
+        assert_eq!(r.max_variant_bytes(), 0);
+    }
+
+    #[test]
+    fn scrub_truncated_str_redacts_crossing_secret_and_drops_sliced_tail() {
+        let sec_a = format!("sk_alpha_{}", "a".repeat(91));
+        let sec_b = format!("sk_beta_{}", "b".repeat(92));
+        let r = Redactor::new();
+        assert!(r.add_global_secret(&sec_a));
+        assert!(r.add_global_secret(&sec_b));
+
+        // Case 1: `sec_a` crosses `unsafe_start` (redacted intact), sliced `sec_b` starts after
+        // `unsafe_start` (dropped cleanly, zero prefix leaked).
+        let compact = format!("0123456789{sec_a}_pad_{}", &sec_b[..50]);
+        let scrubbed_compact = r.scrub_truncated_str(&compact);
+        assert_eq!(scrubbed_compact, format!("0123456789{REDACTED}"));
+        assert!(!scrubbed_compact.contains("sk_alpha"));
+        assert!(!scrubbed_compact.contains("sk_beta"));
+
+        // Case 2: safe prefix between `sec_a` and `unsafe_start` survives while sliced `sec_b`
+        // inside the unsafe tail window is discarded.
+        let padded = format!("0123456789{sec_a}{}x{}", "_pad_".repeat(30), &sec_b[..50]);
+        let scrubbed_padded = r.scrub_truncated_str(&padded);
+        assert!(scrubbed_padded.starts_with(&format!("0123456789{REDACTED}_pad_")));
+        assert!(!scrubbed_padded.contains("sk_alpha"));
+        assert!(!scrubbed_padded.contains("sk_beta"));
     }
 }

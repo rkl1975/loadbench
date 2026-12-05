@@ -13,7 +13,7 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use k8s_openapi::chrono::Utc;
+use k8s_openapi::jiff::Timestamp;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
@@ -645,7 +645,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
                     LoadTestPhase::Failed,
                     "PolicyConfigMapError",
                     &msg,
-                    Utc::now(),
+                    Timestamp::now(),
                 );
                 patch_loadtest_status(api, &name, &status).await?;
                 stop_status_sync(ctx, &status_key(&ns, &name));
@@ -668,7 +668,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             LoadTestPhase::Failed,
             "InvalidSpec",
             &msg,
-            Utc::now(),
+            Timestamp::now(),
         );
         patch_loadtest_status(api, &name, &status).await?;
         stop_status_sync(ctx, &status_key(&ns, &name));
@@ -704,7 +704,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             LoadTestPhase::Pending,
             "WaitingForPool",
             &msg,
-            Utc::now(),
+            Timestamp::now(),
         );
         patch_loadtest_status(api, &name, &status).await?;
         return Ok(requeue);
@@ -735,7 +735,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             LoadTestPhase::Provisioning,
             "Provisioning",
             "coordinator and workers created",
-            Utc::now(),
+            Timestamp::now(),
         );
         patch_loadtest_status(api, &name, &status).await?;
     }

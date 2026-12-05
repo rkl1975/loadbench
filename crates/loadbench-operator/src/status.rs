@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use k8s_openapi::chrono::{DateTime, SecondsFormat, Utc};
+use k8s_openapi::jiff::Timestamp;
 use kube::{Api, ResourceExt};
 use loadbench_cluster::EndpointSecurityConfig;
 use loadbench_cluster::grpc::connect_coordinator_client;
@@ -216,18 +216,18 @@ pub async fn observe_once(
     Ok(false)
 }
 
-fn format_rfc3339(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn format_rfc3339(ts: Timestamp) -> String {
+    Timestamp::from_second(ts.as_second()).map_or_else(|_| ts.to_string(), |t| t.to_string())
 }
 
-fn event_timestamp(ev: &pb::ClusterLiveEvent) -> DateTime<Utc> {
+fn event_timestamp(ev: &pb::ClusterLiveEvent) -> Timestamp {
     if ev.timestamp_unix_ms > 0
         && let Ok(ms) = i64::try_from(ev.timestamp_unix_ms)
-        && let Some(ts) = DateTime::from_timestamp_millis(ms)
+        && let Ok(ts) = Timestamp::from_millisecond(ms)
     {
         return ts;
     }
-    Utc::now()
+    Timestamp::now()
 }
 
 /// Insert or update a Kubernetes condition in `conditions`, preserving `last_transition_time`
@@ -239,7 +239,7 @@ pub fn upsert_condition(
     reason: &str,
     message: &str,
     observed_generation: Option<i64>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     if let Some(existing) = conditions.iter_mut().find(|c| c.type_ == type_) {
         if existing.status != status {
@@ -268,7 +268,7 @@ pub fn apply_phase_transition(
     phase: LoadTestPhase,
     reason: &str,
     message: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     status.phase = phase;
     match phase {

@@ -21,8 +21,9 @@ pub use jwt::{
     sign_jwt, verify_jws,
 };
 pub use oidc::{
-    DEFAULT_ROLE_CLAIM, JwksCache, MAX_JWKS_BYTES, MAX_OIDC_LEEWAY, MIN_JWKS_REFRESH_COOLDOWN,
-    OidcConfig, OidcError, Role, VerifiedIdentity, extract_role, validate_claims,
+    DEFAULT_ROLE_CLAIM, JwksCache, JwksFetchFn, JwksFetchFuture, MAX_JWKS_BYTES, MAX_OIDC_LEEWAY,
+    MIN_JWKS_REFRESH_COOLDOWN, OidcConfig, OidcError, Role, VerifiedIdentity, extract_role,
+    transport_jwks_fetcher, validate_claims, validate_oidc_config,
 };
 pub use policy::{
     CidrPermissions, EffectivePolicy, IDP_DENY_ALL_SENTINEL_HOST, MaxRpsLimiter,

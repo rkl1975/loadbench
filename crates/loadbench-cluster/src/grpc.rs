@@ -13,9 +13,9 @@ use loadbench_core::config::{
 };
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Role, SsrfPolicy};
+use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Redactor, Role, SsrfPolicy};
 #[cfg(feature = "telemetry")]
-use loadbench_core::safety::{Redactor, canonicalize_ip, ssrf_policy_for_telemetry};
+use loadbench_core::safety::{canonicalize_ip, ssrf_policy_for_telemetry};
 #[cfg(feature = "telemetry")]
 use loadbench_core::telemetry::{
     MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig, RemoteWriteExporter,
@@ -52,7 +52,9 @@ use crate::data_sync::{
     SECRET_KEY_MTLS_CLIENT_KEY_PEM, SecretSet, UniqueBatchLeaser, WasmBundle, WorkerSecretStore,
     assign_global_vu_offsets, shard_cost_cap_nano, worker_spec_wasm_hashes,
 };
-use crate::merge::{ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor};
+use crate::merge::{
+    ClusterMetricsMerger, MergeOutcome, WorkerMetricsDeltaExtractor, sanitize_error_tail_entry,
+};
 use crate::pb::cluster_service_client::ClusterServiceClient;
 use crate::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::pb::{
@@ -125,6 +127,7 @@ pub struct CoordinatorState {
     run_dispatched: AtomicBool,
     secret_set: RwLock<SecretSet>,
     base_taint_secrets: RwLock<Vec<String>>,
+    redactor: Redactor,
     bound_spec_features: RwLock<Option<Vec<(&'static str, &'static str)>>>,
     feeder_bundles: RwLock<HashMap<String, FeederBundle>>,
     proto_bundles: RwLock<HashMap<String, ProtoBundleData>>,
@@ -201,6 +204,7 @@ impl CoordinatorState {
             run_dispatched: AtomicBool::new(false),
             secret_set: RwLock::new(SecretSet::default()),
             base_taint_secrets: RwLock::new(Vec::new()),
+            redactor: Redactor::new(),
             bound_spec_features: RwLock::new(None),
             feeder_bundles: RwLock::new(HashMap::new()),
             proto_bundles: RwLock::new(HashMap::new()),
@@ -335,6 +339,7 @@ impl CoordinatorState {
         let merger = self.merger.lock().await;
         let (p50, p95, p99, max) = merger.latency_quantiles_ms();
         let steps = merger.step_latencies();
+        let raw_recent_errors = merger.recent_errors();
         let rps = merger.recent_rps(now);
         let elapsed_ms = merger.max_elapsed_ms();
         let active_vus = merger.active_vus();
@@ -403,6 +408,11 @@ impl CoordinatorState {
             });
         }
 
+        let recent_errors = raw_recent_errors
+            .iter()
+            .map(|e| sanitize_error_tail_entry(e, Some(&self.redactor), ""))
+            .collect();
+
         ClusterLiveEvent {
             run_id: self.run_id.clone(),
             timestamp_unix_ms: unix_ms_now(),
@@ -436,6 +446,7 @@ impl CoordinatorState {
                 .ok()
                 .and_then(|g| g.clone())
                 .unwrap_or_default(),
+            recent_errors,
         }
     }
 
@@ -553,6 +564,9 @@ impl CoordinatorState {
                 deduped.push(secret);
             }
         }
+        for secret in &deduped {
+            self.redactor.add_global_secret(secret);
+        }
         {
             let mut base_guard = self.base_taint_secrets.write().await;
             *base_guard = deduped.clone();
@@ -584,6 +598,14 @@ impl CoordinatorState {
             let mut guard = self.secret_set.write().await;
             if secret_set.version < guard.version {
                 return 0;
+            }
+            for s in &secret_set.taint_secrets {
+                self.redactor.add_global_secret(s);
+            }
+            for entry in &secret_set.entries {
+                if entry.is_secret {
+                    self.redactor.add_global_secret(&entry.value);
+                }
             }
             let proto = secret_set.to_proto();
             *guard = secret_set;
@@ -1046,6 +1068,11 @@ impl CoordinatorState {
             &coord_auth.secret_files,
             &redactor,
         );
+        crate::feeder_shard::taint_all_feeder_credentials(
+            &spec,
+            &coord_auth.secret_files,
+            &self.redactor,
+        );
         let sources =
             crate::feeder_shard::load_feeder_shard_sources(&spec, &ssrf, &redactor, &coord_auth)
                 .await
@@ -1062,6 +1089,11 @@ impl CoordinatorState {
         })?;
         secrets.extend(stripped_files);
         if !secrets.is_empty() {
+            for entry in &secrets {
+                if entry.is_secret {
+                    self.redactor.add_global_secret(&entry.value);
+                }
+            }
             cmd.spec_yaml = serde_json::to_string(&spec).map_err(|e| {
                 ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
                     "failed to serialize worker spec: {e}"
@@ -1421,7 +1453,7 @@ impl CoordinatorState {
         pruned
     }
 
-    /// Broadcast a `StopCommand` to all connected workers over `ControlStream`.
+    /// Broadcast a `StopCommand` (`force: false`) to all connected workers over `ControlStream`.
     pub async fn broadcast_stop(&self, run_id: &str, reason: &str) -> u32 {
         self.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.abort_reason.lock() {
@@ -1430,6 +1462,21 @@ impl CoordinatorState {
         self.broadcast_control(control_command::Payload::Stop(StopCommand {
             run_id: run_id.to_string(),
             reason: reason.to_string(),
+            force: false,
+        }))
+        .await
+    }
+
+    /// Broadcast a hard `StopCommand` (`force: true`) to all connected workers over `ControlStream`.
+    pub async fn broadcast_force_stop(&self, run_id: &str, reason: &str) -> u32 {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.abort_reason.lock() {
+            *guard = Some(reason.to_string());
+        }
+        self.broadcast_control(control_command::Payload::Stop(StopCommand {
+            run_id: run_id.to_string(),
+            reason: reason.to_string(),
+            force: true,
         }))
         .await
     }
@@ -1867,7 +1914,7 @@ impl ClusterService for CoordinatorService {
             let outcome = {
                 let mut merger = self.state.merger.lock().await;
                 merger
-                    .merge_delta(&msg)
+                    .merge_delta_with_redactor(&msg, Some(&self.state.redactor))
                     .map_err(|e| Status::invalid_argument(e.to_string()))?
             };
             if outcome == MergeOutcome::Merged {
@@ -1964,6 +2011,31 @@ impl ClusterService for CoordinatorService {
         Ok(Response::new(ControlAck {
             ok: true,
             message: format!("stopped: {reason}"),
+            delivered_workers: delivered,
+        }))
+    }
+
+    async fn force_stop(
+        &self,
+        request: Request<StopRequest>,
+    ) -> Result<Response<ControlAck>, Status> {
+        self.authorize_control(&request, Role::Operator, "ForceStop")
+            .await?;
+        let req = request.into_inner();
+        let run_id = if req.run_id.is_empty() {
+            self.state.run_id.as_str()
+        } else {
+            req.run_id.as_str()
+        };
+        let reason = if req.reason.is_empty() {
+            "operator force stop"
+        } else {
+            req.reason.as_str()
+        };
+        let delivered = self.state.broadcast_force_stop(run_id, reason).await;
+        Ok(Response::new(ControlAck {
+            ok: true,
+            message: format!("force stopped: {reason}"),
             delivered_workers: delivered,
         }))
     }
@@ -3048,6 +3120,9 @@ pub async fn run_worker_session_with_options(
 
     let (run_err_tx, mut run_err_rx) = mpsc::channel::<ClusterError>(4);
     let mut active_run_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut draining_grace_deadline: Option<tokio::time::Instant> = None;
+    let mut force_stop_requested = false;
+    let mut control_stream_closed = false;
     let mut result = Ok(());
     loop {
         tokio::select! {
@@ -3058,7 +3133,26 @@ pub async fn run_worker_session_with_options(
                 result = Err(err);
                 break;
             }
-            msg = control_stream.message() => {
+            _ = async {
+                if let Some(handle) = active_run_task.as_mut() {
+                    let _ = handle.await;
+                }
+            }, if draining_grace_deadline.is_some() && active_run_task.is_some() => {
+                active_run_task = None;
+                break;
+            }
+            _ = async {
+                if let Some(deadline) = draining_grace_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if draining_grace_deadline.is_some() => {
+                if let Some(handle) = active_run_task.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                break;
+            }
+            msg = control_stream.message(), if !control_stream_closed => {
                 match msg {
                     Ok(Some(cmd)) => {
                         match cmd.payload {
@@ -3141,9 +3235,25 @@ pub async fn run_worker_session_with_options(
                             }
                             Some(control_command::Payload::Stop(stop)) => {
                                 runtime_state.set_stopped(stop.reason, false);
+                                if stop.force || active_run_task.is_none() {
+                                    force_stop_requested |= stop.force;
+                                    if stop.force {
+                                        trigger_active_runner_hard_stop(&runtime_state);
+                                    } else {
+                                        trigger_active_runner_stop(&runtime_state);
+                                    }
+                                    let _ = abort_tx.send(true);
+                                    break;
+                                }
+                                // Keep `control_stream` open during the graceful drain window so
+                                // a follow-up `StopCommand { force: true }` can escalate to a
+                                // hard stop immediately.
                                 trigger_active_runner_stop(&runtime_state);
+                                if draining_grace_deadline.is_none() {
+                                    draining_grace_deadline =
+                                        Some(tokio::time::Instant::now() + RUN_TASK_STOP_GRACE);
+                                }
                                 let _ = abort_tx.send(true);
-                                break;
                             }
                             Some(control_command::Payload::SecretSet(update)) => {
                                 let has_mtls_update = update.entries.iter().any(|e| {
@@ -3169,8 +3279,8 @@ pub async fn run_worker_session_with_options(
                         }
                     }
                     Ok(None) => {
-                        // Stream closed; wait for dead-man lease or external shutdown.
-                        tokio::time::sleep(poll_step).await;
+                        // Stream closed; keep waiting for dead-man lease, drain completion, or external shutdown.
+                        control_stream_closed = true;
                     }
                     Err(_) => {
                         tokio::time::sleep(poll_step).await;
@@ -3179,11 +3289,24 @@ pub async fn run_worker_session_with_options(
             }
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
-                    trigger_active_runner_stop(&runtime_state);
                     if runtime_state.lease_expired.load(Ordering::SeqCst) {
+                        trigger_active_runner_stop(&runtime_state);
                         result = Err(ClusterError::LeaseExpired(lease.lease_timeout()));
+                        break;
                     }
-                    break;
+                    if active_run_task.is_none() || force_stop_requested {
+                        if force_stop_requested {
+                            trigger_active_runner_hard_stop(&runtime_state);
+                        } else {
+                            trigger_active_runner_stop(&runtime_state);
+                        }
+                        break;
+                    }
+                    trigger_active_runner_stop(&runtime_state);
+                    if draining_grace_deadline.is_none() {
+                        draining_grace_deadline =
+                            Some(tokio::time::Instant::now() + RUN_TASK_STOP_GRACE);
+                    }
                 }
             }
             _ = external_shutdown.changed() => {
@@ -3198,9 +3321,16 @@ pub async fn run_worker_session_with_options(
     }
 
     let _ = abort_tx.send(true);
-    trigger_active_runner_stop(&runtime_state);
+    if force_stop_requested {
+        trigger_active_runner_hard_stop(&runtime_state);
+    } else {
+        trigger_active_runner_stop(&runtime_state);
+    }
     if let Some(handle) = active_run_task {
-        join_run_task(handle, RUN_TASK_STOP_GRACE).await;
+        let grace = draining_grace_deadline.map_or(RUN_TASK_STOP_GRACE, |d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+        });
+        join_run_task(handle, grace).await;
     }
     let _ = hb_task.await;
     let _ = watchdog_task.await;
@@ -3235,6 +3365,14 @@ fn trigger_active_runner_stop(runtime_state: &WorkerRuntimeState) {
         && let Some(runner) = guard.as_ref()
     {
         runner.shutdown_signal().trigger_graceful_stop();
+    }
+}
+
+fn trigger_active_runner_hard_stop(runtime_state: &WorkerRuntimeState) {
+    if let Ok(guard) = runtime_state.active_runner.lock()
+        && let Some(runner) = guard.as_ref()
+    {
+        runner.shutdown_signal().trigger_hard_stop();
     }
 }
 

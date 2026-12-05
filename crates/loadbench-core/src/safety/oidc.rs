@@ -12,16 +12,24 @@
 
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use http::{HeaderMap, HeaderValue, Method, Uri, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
 
+use crate::safety::SsrfPolicy;
 use crate::safety::jwt::{
     Jwk, JwkSet, JwtAlg, JwtError, decode_unverified_header, unix_secs, verify_jws,
+};
+use crate::transport::{
+    DnsMode, DnsResolver, RequestBody, ShutdownController, TlsOptions, TransportConfig,
+    TransportPool, TransportRequest, TransportTimeouts,
 };
 
 /// Maximum accepted JWKS response body (256 KiB).
@@ -454,6 +462,123 @@ impl JwksCache {
         let claims = self.verify(token, fetch).await?;
         validate_claims(&claims, cfg, now)
     }
+}
+
+/// Boxed future returned by a [`JwksFetchFn`] (raw JWKS body or an error message).
+pub type JwksFetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
+
+/// Injected JWKS fetcher. Production fetchers come from [`transport_jwks_fetcher`].
+pub type JwksFetchFn = Arc<dyn Fn() -> JwksFetchFuture + Send + Sync>;
+
+fn parse_http_url(what: &str, raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw.trim()).map_err(|e| format!("invalid {what} URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{what} must be an http(s) URL"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{what} URL has no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{what} URL must not contain credentials"));
+    }
+    Ok(url)
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Validate an [`OidcConfig`]: http(s) issuer, `https://` JWKS URL (plain `http://` only for
+/// loopback hosts), non-empty audience and role claim.
+pub fn validate_oidc_config(cfg: &OidcConfig) -> Result<(), String> {
+    parse_http_url("--oidc-issuer", &cfg.issuer)?;
+    let jwks = parse_http_url("--jwks-url", &cfg.jwks_url)?;
+    if jwks.scheme() != "https" && !is_loopback_host(&jwks) {
+        return Err(
+            "--jwks-url must use https:// (http:// is only accepted for loopback hosts)"
+                .to_string(),
+        );
+    }
+    if cfg.audience.trim().is_empty() {
+        return Err("--oidc-audience must not be empty".to_string());
+    }
+    if cfg.role_claim.trim().is_empty() {
+        return Err("--oidc-role-claim must not be empty".to_string());
+    }
+    Ok(())
+}
+
+/// Build a JWKS fetcher that performs a single `GET jwks_url` through a fresh
+/// [`TransportPool`] with `ssrf` attached (no redirects are followed: any non-2xx, including
+/// 3xx, is an error) and a [`MAX_JWKS_BYTES`] response cap.
+///
+/// The URL is checked against `ssrf` up front, so a JWKS host outside the pinned set is
+/// refused at construction time as well as at fetch time.
+pub fn transport_jwks_fetcher(
+    jwks_url: &str,
+    ssrf: SsrfPolicy,
+    tls: TlsOptions,
+) -> Result<JwksFetchFn, String> {
+    let url = parse_http_url("--jwks-url", jwks_url)?;
+    ssrf.validate_url_pre_dns(&url)
+        .map_err(|e| format!("JWKS URL refused by IdP SSRF policy: {e}"))?;
+    let uri: Uri = url
+        .as_str()
+        .parse()
+        .map_err(|e| format!("invalid --jwks-url: {e}"))?;
+    Ok(Arc::new(move || {
+        let uri = uri.clone();
+        let ssrf = ssrf.clone();
+        let tls = tls.clone();
+        Box::pin(async move { fetch_jwks_once(uri, ssrf, tls).await })
+    }))
+}
+
+async fn fetch_jwks_once(uri: Uri, ssrf: SsrfPolicy, tls: TlsOptions) -> Result<Vec<u8>, String> {
+    let dns =
+        Arc::new(DnsResolver::new(DnsMode::Cache).map_err(|e| format!("DNS resolver init: {e}"))?);
+    let config = TransportConfig {
+        timeouts: TransportTimeouts {
+            connect: Duration::from_secs(5),
+            tls: Duration::from_secs(5),
+            request: Duration::from_secs(10),
+            graceful_stop: Duration::from_secs(1),
+        },
+        tls,
+        ..TransportConfig::default()
+    };
+    let pool = TransportPool::new(config, dns, ShutdownController::new())
+        .map_err(|e| e.to_string())?
+        .with_ssrf_policy(ssrf)
+        .with_max_response_bytes(MAX_JWKS_BYTES);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    let resp = pool
+        .execute(
+            0,
+            0,
+            TransportRequest {
+                method: Method::GET,
+                uri,
+                headers,
+                body: RequestBody::Empty,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status.is_success() {
+        return Err(format!(
+            "JWKS endpoint returned HTTP {} (redirects are never followed)",
+            resp.status.as_u16()
+        ));
+    }
+    Ok(resp.body.to_vec())
 }
 
 #[cfg(test)]
@@ -890,5 +1015,225 @@ mod tests {
     fn jwks_cache_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<JwksCache>();
+    }
+
+    #[test]
+    fn validate_oidc_config_accepts_https_and_loopback_and_rejects_invalid() {
+        for ok in [
+            OidcConfig::new(
+                "https://idp.example.com",
+                "https://idp.example.com/jwks",
+                "lb",
+            ),
+            OidcConfig::new("http://127.0.0.1:8080", "http://127.0.0.1:8080/jwks", "lb"),
+            OidcConfig::new("http://[::1]:8080", "http://[::1]:8080/jwks", "lb"),
+            OidcConfig::new("http://localhost:8080", "http://localhost:8080/jwks", "lb"),
+        ] {
+            assert!(validate_oidc_config(&ok).is_ok(), "{ok:?}");
+        }
+
+        for bad in [
+            OidcConfig::new(
+                "https://idp.example.com",
+                "http://idp.example.com/jwks",
+                "lb",
+            ),
+            OidcConfig::new(
+                "ftp://idp.example.com",
+                "https://idp.example.com/jwks",
+                "lb",
+            ),
+            OidcConfig::new(
+                "https://idp.example.com",
+                "ftp://idp.example.com/jwks",
+                "lb",
+            ),
+            OidcConfig::new(
+                "https://u:p@idp.example.com",
+                "https://idp.example.com/jwks",
+                "lb",
+            ),
+            OidcConfig::new(
+                "https://idp.example.com",
+                "https://u:p@idp.example.com/k",
+                "lb",
+            ),
+            OidcConfig::new("https://", "https://idp.example.com/jwks", "lb"),
+            OidcConfig::new(
+                "https://idp.example.com",
+                "https://idp.example.com/jwks",
+                "   ",
+            ),
+            OidcConfig::new(
+                "https://idp.example.com",
+                "https://idp.example.com/jwks",
+                "lb",
+            )
+            .with_role_claim("   "),
+        ] {
+            assert!(validate_oidc_config(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn transport_jwks_fetcher_enforces_pinned_ssrf_policy() {
+        use crate::safety::{OperatorPolicy, ssrf_policy_for_idp};
+
+        let pinned = ssrf_policy_for_idp(&OperatorPolicy::default(), &["idp.example.com".into()]);
+        assert_eq!(pinned.max_redirects, 0);
+        let err = transport_jwks_fetcher(
+            "https://evil.example.net/jwks",
+            pinned.clone(),
+            TlsOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("refused"), "{err}");
+        assert!(
+            transport_jwks_fetcher(
+                "https://idp.example.com/jwks",
+                pinned,
+                TlsOptions::default()
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_jwks_fetcher_fetches_json_and_rejects_non_2xx_and_oversized() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::safety::{CidrPermissions, OperatorPolicy, ssrf_policy_for_idp};
+
+        struct TokioIo(TcpStream);
+
+        impl hyper::rt::Read for TokioIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let n = unsafe {
+                    let mut tbuf = ReadBuf::uninit(buf.as_mut());
+                    match Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
+                        Poll::Ready(Ok(())) => tbuf.filled().len(),
+                        other => return other,
+                    }
+                };
+                unsafe { buf.advance(n) };
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl hyper::rt::Write for TokioIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_body = jwks_body(vec![ed_key().public_jwk(Some("k1"))]);
+        let ok_body_srv = ok_body.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ok_body = ok_body_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let ok_body = ok_body.clone();
+                        async move {
+                            let resp = match req.uri().path() {
+                                "/jwks" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(ok_body)))
+                                    .unwrap(),
+                                "/redirect" => Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header("location", "/jwks")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                "/oversized" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(vec![b'x'; MAX_JWKS_BYTES + 1])))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let policy = OperatorPolicy {
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![addr.port()],
+                ..CidrPermissions::default()
+            },
+            ..OperatorPolicy::default()
+        };
+        let ssrf = ssrf_policy_for_idp(&policy, &["127.0.0.1".to_string()]);
+
+        let fetch_ok = transport_jwks_fetcher(
+            &format!("http://127.0.0.1:{}/jwks", addr.port()),
+            ssrf.clone(),
+            TlsOptions::default(),
+        )
+        .unwrap();
+        let got = fetch_ok().await.unwrap();
+        assert_eq!(got, ok_body);
+
+        for (path, expected_err) in [
+            ("/redirect", "HTTP 302 (redirects are never followed)"),
+            ("/missing", "HTTP 404 (redirects are never followed)"),
+            ("/oversized", "exceeds maximum allowed size"),
+        ] {
+            let fetch = transport_jwks_fetcher(
+                &format!("http://127.0.0.1:{}{path}", addr.port()),
+                ssrf.clone(),
+                TlsOptions::default(),
+            )
+            .unwrap();
+            let err = fetch().await.unwrap_err();
+            assert!(err.contains(expected_err), "path={path} err={err}");
+        }
+
+        server.abort();
     }
 }

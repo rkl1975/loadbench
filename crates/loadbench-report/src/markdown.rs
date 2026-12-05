@@ -46,6 +46,40 @@ pub fn render_run_summary(report: &RunReport, redactor: &Redactor) -> String {
         d.samples, d.min, d.mean, d.p50, d.p90, d.p95, d.p99, d.max
     );
 
+    if let Some(cost) = &r.summary.llm_cost {
+        md.push_str("### LLM Cost\n\n");
+        if cost.budget_exhausted {
+            md.push_str(
+                "> [!WARNING]\n> LLM cost cap was exhausted (`budget_exhausted = true`).\n\n",
+            );
+        }
+        let cap_str = match (
+            cost.max_estimated_cost_usd,
+            cost.max_estimated_cost_nano_usd,
+        ) {
+            (Some(usd), Some(nano)) => format!("${usd:.6} ({nano} nano-USD)"),
+            (None, Some(nano)) => format!("{nano} nano-USD"),
+            (Some(usd), None) => format!("${usd:.6}"),
+            (None, None) => "none".to_string(),
+        };
+        md.push_str("| Metric | Value |\n");
+        md.push_str("| --- | --- |\n");
+        let _ = writeln!(
+            md,
+            "| Estimated Spend | ${:.6} ({} nano-USD) |",
+            cost.estimated_cost_usd, cost.estimated_cost_nano_usd
+        );
+        let _ = writeln!(md, "| Cost Cap | {cap_str} |");
+        let _ = writeln!(md, "| Calls Settled | {} |", cost.calls_settled);
+        let _ = writeln!(md, "| Reservations Denied | {} |", cost.reservations_denied);
+        let _ = writeln!(
+            md,
+            "| Outstanding Reserved | {} nano-USD |",
+            cost.reserved_nano_usd
+        );
+        let _ = writeln!(md, "| Budget Exhausted | {} |\n", cost.budget_exhausted);
+    }
+
     if !r.thresholds.is_empty() {
         md.push_str("### Thresholds\n\n");
         md.push_str("| Expression | Status | Actual |\n");
@@ -358,5 +392,98 @@ mod tests {
         assert!(md.contains("**FAIL**"));
         assert!(md.contains("+30.0%"));
         assert!(md.contains("inconclusive: http_req_duration p99"));
+    }
+
+    fn base_run_report() -> RunReport {
+        RunReport {
+            schema_version: SCHEMA_VERSION.to_string(),
+            run_id: "run-md-cost".to_string(),
+            timestamp: "2026-12-04T00:00:00Z".to_string(),
+            target: "https://api.example.com".to_string(),
+            duration_secs: 10.0,
+            environment: EnvironmentFingerprint::default(),
+            generator_health: GeneratorHealth::default(),
+            summary: RunSummary {
+                http_reqs_total: 10,
+                http_req_failed: 0,
+                error_rate: 0.0,
+                rps: 1.0,
+                iterations_total: 10,
+                retries_total: 0,
+                http_req_duration_ms: LatencyStats {
+                    samples: 10,
+                    min: 5.0,
+                    mean: 10.0,
+                    p50: 10.0,
+                    p90: 15.0,
+                    p95: 18.0,
+                    p99: 20.0,
+                    max: 20.0,
+                },
+                metrics: BTreeMap::new(),
+                llm_cost: None,
+            },
+            thresholds: vec![],
+            errors: vec![],
+            series: vec![],
+            repeat_runs: vec![],
+            capacity: None,
+        }
+    }
+
+    #[test]
+    fn markdown_run_summary_omits_llm_cost_when_none() {
+        let report = base_run_report();
+        let md = render_run_summary(&report, &Redactor::new());
+        assert!(!md.contains("### LLM Cost"));
+        assert!(!md.contains("Estimated Spend"));
+    }
+
+    #[test]
+    fn markdown_run_summary_renders_llm_cost_capped_exhausted_and_uncapped() {
+        use loadbench_core::safety::LlmCostSummary;
+
+        let mut capped = base_run_report();
+        capped.summary.llm_cost = Some(LlmCostSummary {
+            estimated_cost_nano_usd: 123_456,
+            estimated_cost_usd: 0.000_123_456,
+            max_estimated_cost_nano_usd: Some(200_000),
+            max_estimated_cost_usd: Some(0.000_200),
+            reserved_nano_usd: 5_000,
+            calls_settled: 4,
+            reservations_denied: 2,
+            budget_exhausted: true,
+        });
+        let md_capped = render_run_summary(&capped, &Redactor::new());
+        assert!(md_capped.contains("### LLM Cost"));
+        assert!(md_capped.contains("> [!WARNING]"));
+        assert!(md_capped.contains("exhausted"));
+        assert!(md_capped.contains("$0.000123 (123456 nano-USD)"));
+        assert!(md_capped.contains("$0.000200 (200000 nano-USD)"));
+        assert!(md_capped.contains("| Calls Settled | 4 |"));
+        assert!(md_capped.contains("| Reservations Denied | 2 |"));
+        assert!(md_capped.contains("| Outstanding Reserved | 5000 nano-USD |"));
+        assert!(md_capped.contains("| Budget Exhausted | true |"));
+
+        let mut uncapped = base_run_report();
+        uncapped.summary.llm_cost = Some(LlmCostSummary {
+            estimated_cost_nano_usd: 42_000,
+            estimated_cost_usd: 0.000_042,
+            max_estimated_cost_nano_usd: None,
+            max_estimated_cost_usd: None,
+            reserved_nano_usd: 0,
+            calls_settled: 3,
+            reservations_denied: 0,
+            budget_exhausted: false,
+        });
+        let md_uncapped = render_run_summary(&uncapped, &Redactor::new());
+        assert!(md_uncapped.contains("### LLM Cost"));
+        assert!(!md_uncapped.contains("> [!WARNING]"));
+        assert!(md_uncapped.contains("$0.000042 (42000 nano-USD)"));
+        assert!(md_uncapped.contains("| Cost Cap | none |"));
+        assert!(md_uncapped.contains("| Calls Settled | 3 |"));
+        assert!(md_uncapped.contains("| Reservations Denied | 0 |"));
+        assert!(md_uncapped.contains("| Outstanding Reserved | 0 nano-USD |"));
+        assert!(md_uncapped.contains("| Budget Exhausted | false |"));
     }
 }

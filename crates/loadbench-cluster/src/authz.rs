@@ -14,22 +14,21 @@
 //!   (lead decision L1); regenerate them with `loadbench certs`.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use loadbench_core::safety::{
-    JwksCache, MAX_JWKS_BYTES, OidcConfig, OidcError, OperatorPolicy, Role, SsrfPolicy,
-    VerifiedIdentity, ssrf_policy_for_idp,
+    JwksCache, OidcConfig, OidcError, OperatorPolicy, Role, VerifiedIdentity, ssrf_policy_for_idp,
 };
-use loadbench_core::transport::{
-    DnsMode, DnsResolver, RequestBody, ShutdownController, TlsOptions, TransportConfig,
-    TransportPool, TransportRequest, TransportTimeouts,
-};
+use loadbench_core::transport::TlsOptions;
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
+use subtle::ConstantTimeEq;
 use x509_parser::prelude::{FromDer, X509Certificate};
+
+pub use loadbench_core::safety::{
+    JwksFetchFn, JwksFetchFuture, transport_jwks_fetcher, validate_oidc_config,
+};
 
 use crate::certs::sha256_hex;
 
@@ -283,16 +282,6 @@ fn token_hash(token: &str) -> [u8; 32] {
     out
 }
 
-/// Constant-time equality of two fixed-size digests (no early exit; `black_box` keeps the
-/// optimizer from short-circuiting the accumulator).
-pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut acc = 0u8;
-    for i in 0..32 {
-        acc |= std::hint::black_box(a[i] ^ b[i]);
-    }
-    std::hint::black_box(acc) == 0
-}
-
 /// Constant-time verification of a presented session token against a binding's peer cert and
 /// token hash (without checking `worker_id`, for pre-frame stream gates).
 #[must_use]
@@ -303,7 +292,7 @@ pub fn verify_session_token_for_peer(
 ) -> bool {
     // cert fingerprint is not secret; the token comparison is constant-time on SHA-256 digests
     // so neither content nor length of the presented token leaks via timing.
-    let token_ok = ct_eq_32(&b.token_hash, &token_hash(presented));
+    let token_ok = bool::from(b.token_hash.ct_eq(&token_hash(presented)));
     let cert_ok = b.peer_cert_sha256 == peer.cert_sha256;
     token_ok & cert_ok
 }
@@ -332,12 +321,6 @@ pub fn session_token_from_metadata(md: &tonic::metadata::MetadataMap) -> Option<
 
 /// gRPC metadata key carrying `Bearer <jwt>` for OIDC-authorized control RPCs.
 pub const AUTHORIZATION_METADATA: &str = "authorization";
-
-/// Boxed future returned by a [`JwksFetchFn`] (raw JWKS body or an error message).
-pub type JwksFetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
-
-/// Injected JWKS fetcher. Production fetchers come from [`transport_jwks_fetcher`].
-pub type JwksFetchFn = Arc<dyn Fn() -> JwksFetchFuture + Send + Sync>;
 
 /// OIDC bearer-token verifier: pinned [`OidcConfig`] + [`JwksCache`] (unknown-`kid` cooldown,
 /// 256 KiB body cap) + an injected JWKS fetcher.
@@ -398,123 +381,6 @@ impl OidcVerifier {
             .verify_and_authorize(token, &self.config, SystemTime::now(), move || fetch())
             .await
     }
-}
-
-fn parse_http_url(what: &str, raw: &str) -> Result<url::Url, String> {
-    let url = url::Url::parse(raw.trim()).map_err(|e| format!("invalid {what} URL: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!("{what} must be an http(s) URL"));
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err(format!("{what} URL has no host"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(format!("{what} URL must not contain credentials"));
-    }
-    Ok(url)
-}
-
-fn is_loopback_host(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
-}
-
-/// Validate an [`OidcConfig`]: http(s) issuer, `https://` JWKS URL (plain `http://` only for
-/// loopback hosts), non-empty audience and role claim.
-pub fn validate_oidc_config(cfg: &OidcConfig) -> Result<(), String> {
-    parse_http_url("--oidc-issuer", &cfg.issuer)?;
-    let jwks = parse_http_url("--jwks-url", &cfg.jwks_url)?;
-    if jwks.scheme() != "https" && !is_loopback_host(&jwks) {
-        return Err(
-            "--jwks-url must use https:// (http:// is only accepted for loopback hosts)"
-                .to_string(),
-        );
-    }
-    if cfg.audience.trim().is_empty() {
-        return Err("--oidc-audience must not be empty".to_string());
-    }
-    if cfg.role_claim.trim().is_empty() {
-        return Err("--oidc-role-claim must not be empty".to_string());
-    }
-    Ok(())
-}
-
-/// Build a JWKS fetcher that performs a single `GET jwks_url` through a fresh
-/// [`TransportPool`] with `ssrf` attached (no redirects are followed: any non-2xx, including
-/// 3xx, is an error) and a [`MAX_JWKS_BYTES`] response cap.
-///
-/// The URL is checked against `ssrf` up front, so a JWKS host outside the pinned set is
-/// refused at construction time as well as at fetch time.
-pub fn transport_jwks_fetcher(
-    jwks_url: &str,
-    ssrf: SsrfPolicy,
-    tls: TlsOptions,
-) -> Result<JwksFetchFn, String> {
-    let url = parse_http_url("--jwks-url", jwks_url)?;
-    ssrf.validate_url_pre_dns(&url)
-        .map_err(|e| format!("JWKS URL refused by IdP SSRF policy: {e}"))?;
-    let uri: tonic::codegen::http::Uri = url
-        .as_str()
-        .parse()
-        .map_err(|e| format!("invalid --jwks-url: {e}"))?;
-    Ok(Arc::new(move || {
-        let uri = uri.clone();
-        let ssrf = ssrf.clone();
-        let tls = tls.clone();
-        Box::pin(async move { fetch_jwks_once(uri, ssrf, tls).await })
-    }))
-}
-
-async fn fetch_jwks_once(
-    uri: tonic::codegen::http::Uri,
-    ssrf: SsrfPolicy,
-    tls: TlsOptions,
-) -> Result<Vec<u8>, String> {
-    use tonic::codegen::http::{HeaderMap, HeaderValue, Method, header};
-
-    let dns =
-        Arc::new(DnsResolver::new(DnsMode::Cache).map_err(|e| format!("DNS resolver init: {e}"))?);
-    let config = TransportConfig {
-        timeouts: TransportTimeouts {
-            connect: Duration::from_secs(5),
-            tls: Duration::from_secs(5),
-            request: Duration::from_secs(10),
-            graceful_stop: Duration::from_secs(1),
-        },
-        tls,
-        ..TransportConfig::default()
-    };
-    let pool = TransportPool::new(config, dns, ShutdownController::new())
-        .map_err(|e| e.to_string())?
-        .with_ssrf_policy(ssrf)
-        .with_max_response_bytes(MAX_JWKS_BYTES);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    let resp = pool
-        .execute(
-            0,
-            0,
-            TransportRequest {
-                method: Method::GET,
-                uri,
-                headers,
-                body: RequestBody::Empty,
-            },
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status.is_success() {
-        return Err(format!(
-            "JWKS endpoint returned HTTP {} (redirects are never followed)",
-            resp.status.as_u16()
-        ));
-    }
-    Ok(resp.body.to_vec())
 }
 
 /// Read a `Bearer` token from [`AUTHORIZATION_METADATA`].

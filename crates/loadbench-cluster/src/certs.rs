@@ -51,7 +51,7 @@ pub struct WrittenClusterCerts {
     pub operator_certs: Vec<(String, PathBuf, PathBuf)>,
 }
 
-const REDACTED: &str = "<redacted>";
+const REDACTED: &str = loadbench_core::safety::REDACTED;
 
 impl std::fmt::Debug for CaBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

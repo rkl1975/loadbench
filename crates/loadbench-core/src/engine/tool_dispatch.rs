@@ -249,6 +249,7 @@ impl HttpHandler {
         connector: &ProtocolConnector,
         arguments: &str,
         max_result_bytes: usize,
+        redactor: Option<&crate::safety::Redactor>,
     ) -> ToolOutput {
         let args = match parse_arguments(arguments) {
             Ok(a) => a,
@@ -296,21 +297,38 @@ impl HttpHandler {
         headers
             .entry(ACCEPT)
             .or_insert(HeaderValue::from_static("application/json"));
+        let read_cap = redactor.map_or(max_result_bytes, |r| {
+            max_result_bytes
+                .max(MAX_TOOL_PAYLOAD_BYTES as usize)
+                .saturating_add(r.max_variant_bytes().min(64 * 1024))
+        });
         match connector
             .request_capped(
                 self.method.clone(),
                 &uri,
                 headers,
                 body,
-                max_result_bytes,
+                read_cap,
                 self.timeout,
             )
             .await
         {
-            Ok(resp) => ToolOutput {
-                content: String::from_utf8_lossy(&resp.body).into_owned(),
-                is_error: !resp.status.is_success(),
-            },
+            Ok(resp) => {
+                let raw = String::from_utf8_lossy(&resp.body);
+                let mut content = match redactor {
+                    Some(r) if resp.truncated => r.scrub_truncated_str(&raw),
+                    Some(r) => r.scrub_str(&raw),
+                    None => raw.into_owned(),
+                };
+                crate::protocols::llm_conversation::truncate_on_char_boundary(
+                    &mut content,
+                    max_result_bytes,
+                );
+                ToolOutput {
+                    content,
+                    is_error: !resp.status.is_success(),
+                }
+            }
             Err(e) => error_output(format!("http tool call failed: {e}")),
         }
     }
@@ -407,6 +425,7 @@ impl GrpcHandler {
         vu_id: u64,
         arguments: &str,
         max_result_bytes: usize,
+        redactor: Option<&crate::safety::Redactor>,
     ) -> ToolOutput {
         let args = match parse_arguments(arguments) {
             Ok(a) => a,
@@ -447,18 +466,25 @@ impl GrpcHandler {
             }
         };
         if outcome.status_code != 0 {
+            let mut content = json!({
+                "error": outcome.status_message,
+                "grpc_status": outcome.status_code,
+            })
+            .to_string();
+            if let Some(r) = redactor {
+                content = r.scrub_str(&content);
+            }
             return ToolOutput {
-                content: json!({
-                    "error": outcome.status_message,
-                    "grpc_status": outcome.status_code,
-                })
-                .to_string(),
+                content,
                 is_error: true,
             };
         }
         let mut content = outcome
             .response_json
             .map_or_else(|| "{}".to_string(), |v| v.to_string());
+        if let Some(r) = redactor {
+            content = r.scrub_str(&content);
+        }
         crate::protocols::llm_conversation::truncate_on_char_boundary(
             &mut content,
             max_result_bytes,
@@ -507,6 +533,7 @@ impl McpHandler {
         called: &str,
         arguments: &str,
         max_result_bytes: usize,
+        redactor: Option<&crate::safety::Redactor>,
     ) -> ToolOutput {
         let args = match parse_arguments(arguments) {
             Ok(a) => a,
@@ -536,7 +563,7 @@ impl McpHandler {
         }
         match self
             .client
-            .call_tool(connector, vu_id, name, payload, max_result_bytes)
+            .call_tool_redacted(connector, vu_id, name, payload, max_result_bytes, redactor)
             .await
         {
             Ok(result) => ToolOutput {
@@ -666,26 +693,46 @@ pub struct ToolDispatcher<'a> {
     /// The run's SSRF-pinned connector (`EffectivePolicy`).
     pub connector: &'a Arc<ProtocolConnector>,
     pub vu_id: u64,
+    /// Optional secret-value redactor applied to every `ToolOutput.content` before returning.
+    pub redactor: Option<&'a crate::safety::Redactor>,
 }
 
 impl ToolDispatcher<'_> {
     async fn dispatch(&self, call: ToolInvocation<'_>) -> ToolOutput {
-        let Some(handler) = self.handlers.handler_for(call.name) else {
-            return error_output(format!("no tool_handlers entry for tool '{}'", call.name));
-        };
         let cap = self.handlers.max_result_bytes;
-        match handler {
-            CompiledToolHandler::Mock(m) => m.call(self.vu_id).await,
-            CompiledToolHandler::Http(h) => h.call(self.connector, call.arguments, cap).await,
-            CompiledToolHandler::Grpc(g) => {
-                g.call(self.connector, self.vu_id, call.arguments, cap)
+        let mut out = match self.handlers.handler_for(call.name) {
+            None => error_output(format!("no tool_handlers entry for tool '{}'", call.name)),
+            Some(CompiledToolHandler::Mock(m)) => m.call(self.vu_id).await,
+            Some(CompiledToolHandler::Http(h)) => {
+                h.call(self.connector, call.arguments, cap, self.redactor)
                     .await
             }
-            CompiledToolHandler::Mcp(m) => {
-                m.call(self.connector, self.vu_id, call.name, call.arguments, cap)
-                    .await
+            Some(CompiledToolHandler::Grpc(g)) => {
+                g.call(
+                    self.connector,
+                    self.vu_id,
+                    call.arguments,
+                    cap,
+                    self.redactor,
+                )
+                .await
             }
+            Some(CompiledToolHandler::Mcp(m)) => {
+                m.call(
+                    self.connector,
+                    self.vu_id,
+                    call.name,
+                    call.arguments,
+                    cap,
+                    self.redactor,
+                )
+                .await
+            }
+        };
+        if let Some(redactor) = self.redactor {
+            out.content = redactor.scrub_str(&out.content);
         }
+        out
     }
 }
 
@@ -758,6 +805,7 @@ mod tests {
             handlers: &h,
             connector: &connector,
             vu_id: 3,
+            redactor: None,
         };
         let started = std::time::Instant::now();
         let out = d
@@ -803,6 +851,7 @@ mod tests {
             handlers: &h,
             connector: &connector,
             vu_id: 0,
+            redactor: None,
         };
         let call = |name: &'static str, arguments: &'static str| ToolInvocation {
             turn: 1,
@@ -850,6 +899,7 @@ mod tests {
             handlers: &h,
             connector: &connector,
             vu_id: 0,
+            redactor: None,
         };
         // 20 KiB argument x 4 references = ~80 KiB rendered payload (> 64 KiB).
         let arguments = json!({ "q": "x".repeat(20 * 1024) }).to_string();
@@ -898,6 +948,7 @@ mod tests {
             handlers: &h,
             connector: &connector,
             vu_id: 0,
+            redactor: None,
         };
         let long = "a".repeat(crate::config::tool_handlers::MAX_MCP_TOOL_NAME_LEN + 1);
         for bad in ["bad name", "../etc", long.as_str()] {
@@ -916,5 +967,547 @@ mod tests {
                 out.content
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tool_dispatcher_scrubs_secrets_from_mock_http_and_error_outputs() {
+        use std::convert::Infallible;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use tokio::net::TcpListener;
+
+        struct TestHyperIo<T>(T);
+
+        impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TestHyperIo<T> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                let n = unsafe {
+                    let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
+                    match Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
+                        Poll::Ready(Ok(())) => tbuf.filled().len(),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                };
+                unsafe {
+                    buf.advance(n);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for TestHyperIo<T> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, std::io::Error>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let secret = "sk_tool_dispatch_secret_987654";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(
+                        move |_req: http::Request<hyper::body::Incoming>| async move {
+                            let body = format!(r#"{{"token":"{secret}"}}"#);
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = http1::Builder::new()
+                        .serve_connection(TestHyperIo(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let cfg: AgenticLoopConfig = serde_json::from_value(json!({
+            "max_turns": 2,
+            "max_context_tokens": 1000,
+            "max_tool_result_bytes": 256,
+            "tool_handlers": {
+                "mock_tool": { "mock": { "result": format!("mock leaked {secret}") } },
+                "http_tool": { "http": { "url": format!("http://{addr}/tool"), "method": "GET" } }
+            },
+        }))
+        .unwrap();
+        let h = CompiledToolHandlers::compile(&cfg, "/a").unwrap().unwrap();
+        let ssrf = crate::safety::SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                ssrf,
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let redactor = crate::safety::Redactor::new();
+        redactor.add_global_secret(secret);
+        let d = ToolDispatcher {
+            handlers: &h,
+            connector: &connector,
+            vu_id: 1,
+            redactor: Some(&redactor),
+        };
+
+        let mock_out = d
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c1",
+                name: "mock_tool",
+                arguments: "{}",
+            })
+            .await;
+        assert!(!mock_out.is_error);
+        assert!(!mock_out.content.contains(secret));
+        assert!(mock_out.content.contains(crate::safety::REDACTED));
+
+        let http_out = d
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c2",
+                name: "http_tool",
+                arguments: "{}",
+            })
+            .await;
+        assert!(!http_out.is_error);
+        assert!(!http_out.content.contains(secret));
+        assert!(http_out.content.contains(crate::safety::REDACTED));
+
+        let err_name = format!("missing_{secret}");
+        let err_out = d
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c3",
+                name: &err_name,
+                arguments: "{}",
+            })
+            .await;
+        assert!(err_out.is_error);
+        assert!(!err_out.content.contains(secret));
+        assert!(err_out.content.contains(crate::safety::REDACTED));
+    }
+
+    #[tokio::test]
+    async fn http_and_mcp_tool_dispatch_scrubs_secrets_spanning_max_tool_result_bytes() {
+        use std::convert::Infallible;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use tokio::net::TcpListener;
+
+        struct TestHyperIo<T>(T);
+
+        impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TestHyperIo<T> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                let n = unsafe {
+                    let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
+                    match Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
+                        Poll::Ready(Ok(())) => tbuf.filled().len(),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                };
+                unsafe {
+                    buf.advance(n);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for TestHyperIo<T> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, std::io::Error>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let secret = "sk_boundary_leak_secret_123456";
+        let secret_prefix = &secret[..15];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| async move {
+                            let path = req.uri().path().to_string();
+                            if path == "/http" {
+                                // 22-byte prefix + 30-byte secret spans max_tool_result_bytes=32.
+                                let body = format!("prefix_pad_0123456789_{secret}_tail");
+                                return Ok::<_, Infallible>(
+                                    http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", "text/plain")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let msg: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                            let id = msg.get("id").cloned();
+                            if method == "initialize" {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": crate::protocols::mcp_client::MCP_PROTOCOL_VERSION,
+                                        "capabilities": {}
+                                    }
+                                });
+                                return Ok(http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .header(
+                                        crate::protocols::mcp_client::MCP_SESSION_ID_HEADER,
+                                        "sess-1",
+                                    )
+                                    .body(Full::new(Bytes::from(resp.to_string())))
+                                    .unwrap());
+                            }
+                            if method == "notifications/initialized" {
+                                return Ok(http::Response::builder()
+                                    .status(http::StatusCode::ACCEPTED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": format!("prefix_pad_0123456789_{secret}_tail")
+                                    }],
+                                    "isError": false
+                                }
+                            });
+                            Ok(http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(resp.to_string())))
+                                .unwrap())
+                        },
+                    );
+                    let _ = http1::Builder::new()
+                        .serve_connection(TestHyperIo(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let cfg: AgenticLoopConfig = serde_json::from_value(json!({
+            "max_turns": 2,
+            "max_context_tokens": 1000,
+            "max_tool_result_bytes": 32,
+            "tool_handlers": {
+                "http_tool": { "http": { "url": format!("http://{addr}/http"), "method": "GET" } },
+                "mcp_tool": { "mcp": { "url": format!("http://{addr}/mcp"), "tool": "fetch" } }
+            },
+        }))
+        .unwrap();
+        let h = CompiledToolHandlers::compile(&cfg, "/a").unwrap().unwrap();
+        let ssrf = crate::safety::SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                ssrf,
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let redactor = crate::safety::Redactor::new();
+        redactor.add_global_secret(secret);
+        let d = ToolDispatcher {
+            handlers: &h,
+            connector: &connector,
+            vu_id: 1,
+            redactor: Some(&redactor),
+        };
+
+        for tool in ["http_tool", "mcp_tool"] {
+            let out = d
+                .execute(ToolInvocation {
+                    turn: 1,
+                    call_id: "c1",
+                    name: tool,
+                    arguments: "{}",
+                })
+                .await;
+            assert!(!out.is_error, "{tool}: {}", out.content);
+            assert!(out.content.len() <= 32, "{tool}: {}", out.content);
+            assert!(!out.content.contains(secret), "{tool}: {}", out.content);
+            assert!(
+                !out.content.contains(secret_prefix),
+                "{tool}: {}",
+                out.content
+            );
+            assert_eq!(
+                out.content,
+                format!("prefix_pad_0123456789_{}", crate::safety::REDACTED),
+                "{tool}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_tool_dispatch_scrubs_shrinking_secrets_and_truncated_tail() {
+        use std::convert::Infallible;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use tokio::net::TcpListener;
+
+        struct TestHyperIo<T>(T);
+
+        impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for TestHyperIo<T> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                let n = unsafe {
+                    let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
+                    match Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
+                        Poll::Ready(Ok(())) => tbuf.filled().len(),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                };
+                unsafe {
+                    buf.advance(n);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for TestHyperIo<T> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, std::io::Error>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), std::io::Error>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let sec_a = format!("sk_alpha_{}", "a".repeat(91));
+        let sec_b = format!("sk_beta_{}", "b".repeat(92));
+        let sec_a_srv = sec_a.clone();
+        let sec_b_srv = sec_b.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let a = sec_a_srv.clone();
+                let b = sec_b_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let a = a.clone();
+                        let b = b.clone();
+                        async move {
+                            let body = if req.uri().path() == "/pair" {
+                                format!("0123456789{a}_pad_{b}")
+                            } else {
+                                // Exceeds 64 KiB + slack so `resp.truncated == true`; 656 copies of
+                                // `a` shrink from 65.6 KiB to ~6.56 KiB (< 8192), while `b` sits
+                                // across `read_cap` and gets sliced.
+                                let mut s = String::with_capacity(66_000);
+                                for _ in 0..656 {
+                                    s.push_str(&a);
+                                }
+                                s.push_str("_pad_");
+                                s.push_str(&b);
+                                s.push_str("_end");
+                                s
+                            };
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-type", "text/plain")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TestHyperIo(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let ssrf = crate::safety::SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+        let connector = Arc::new(
+            ProtocolConnector::with_ssrf_policy(
+                Arc::new(
+                    crate::transport::DnsResolver::new(crate::transport::DnsMode::Cache).unwrap(),
+                ),
+                ssrf,
+                crate::transport::TransportTimeouts::default(),
+                &crate::transport::TlsOptions::default(),
+            )
+            .unwrap(),
+        );
+        let redactor = crate::safety::Redactor::new();
+        redactor.add_global_secret(&sec_a);
+        redactor.add_global_secret(&sec_b);
+
+        // 1. Two 100-byte secrets with `max_tool_result_bytes = 52`.
+        let cfg_small: AgenticLoopConfig = serde_json::from_value(json!({
+            "max_turns": 2,
+            "max_context_tokens": 1000,
+            "max_tool_result_bytes": 52,
+            "tool_handlers": {
+                "pair": { "http": { "url": format!("http://{addr}/pair"), "method": "GET" } }
+            },
+        }))
+        .unwrap();
+        let h_small = CompiledToolHandlers::compile(&cfg_small, "/a")
+            .unwrap()
+            .unwrap();
+        let d_small = ToolDispatcher {
+            handlers: &h_small,
+            connector: &connector,
+            vu_id: 1,
+            redactor: Some(&redactor),
+        };
+        let out_small = d_small
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c1",
+                name: "pair",
+                arguments: "{}",
+            })
+            .await;
+        assert!(!out_small.is_error);
+        assert!(out_small.content.len() <= 52, "{}", out_small.content);
+        assert_eq!(
+            out_small.content,
+            format!(
+                "0123456789{}_pad_{}",
+                crate::safety::REDACTED,
+                crate::safety::REDACTED
+            )
+        );
+        assert!(!out_small.content.contains("sk_alpha"));
+        assert!(!out_small.content.contains("sk_beta"));
+
+        // 2. > 64 KiB body hitting `resp.truncated == true` packed with shrinking secrets and a
+        // sliced tail secret at `read_cap`, with `max_tool_result_bytes = 8192` (> shrunk prefix).
+        let cfg_big: AgenticLoopConfig = serde_json::from_value(json!({
+            "max_turns": 2,
+            "max_context_tokens": 4096,
+            "max_tool_result_bytes": 8192,
+            "tool_handlers": {
+                "huge": { "http": { "url": format!("http://{addr}/huge"), "method": "GET" } }
+            },
+        }))
+        .unwrap();
+        let h_big = CompiledToolHandlers::compile(&cfg_big, "/a")
+            .unwrap()
+            .unwrap();
+        let d_big = ToolDispatcher {
+            handlers: &h_big,
+            connector: &connector,
+            vu_id: 1,
+            redactor: Some(&redactor),
+        };
+        let out_big = d_big
+            .execute(ToolInvocation {
+                turn: 1,
+                call_id: "c2",
+                name: "huge",
+                arguments: "{}",
+            })
+            .await;
+        assert!(!out_big.is_error);
+        assert!(out_big.content.len() <= 8192);
+        assert!(out_big.content.contains(crate::safety::REDACTED));
+        assert!(!out_big.content.contains("sk_alpha"));
+        assert!(!out_big.content.contains("sk_beta"));
     }
 }

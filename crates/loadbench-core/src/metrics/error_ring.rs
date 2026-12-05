@@ -220,6 +220,21 @@ impl ErrorRingBuffer {
             .cloned()
             .collect()
     }
+
+    /// Atomically return `(total_recorded, records)` containing up to `limit` newest redacted
+    /// records added since `prev_total` (oldest first), bounded by the currently retained ring.
+    #[must_use]
+    pub fn snapshot_since(&self, prev_total: u64, limit: usize) -> (u64, Vec<ErrorRecord>) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let new_count = state.total_recorded.saturating_sub(prev_total);
+        let take = usize::try_from(new_count)
+            .unwrap_or(usize::MAX)
+            .min(state.entries.len())
+            .min(limit);
+        let skip = state.entries.len().saturating_sub(take);
+        let entries = state.entries.iter().skip(skip).cloned().collect();
+        (state.total_recorded, entries)
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -424,5 +439,56 @@ mod tests {
         assert!(ring.is_empty());
         assert_eq!(ring.total_recorded(), 1);
         assert_eq!(ring.total_dropped(), 1);
+    }
+
+    #[test]
+    fn snapshot_since_tracks_cursor_bursts_and_wraparound() {
+        let ring = ErrorRingBuffer::new(4);
+        let redactor = Redactor::new();
+
+        assert_eq!(ring.snapshot_since(0, 20), (0, Vec::new()));
+
+        let push = |label: &str| {
+            ring.record(
+                RawErrorSample {
+                    scenario: "s",
+                    step: label,
+                    method: "GET",
+                    url: "https://example.com/",
+                    status: Some(500),
+                    error: label,
+                    request_headers: &[],
+                    request_body: None,
+                    response_headers: &[],
+                    response_body: None,
+                },
+                &redactor,
+            );
+        };
+
+        push("e1");
+        push("e2");
+        let (cursor, batch1) = ring.snapshot_since(0, 20);
+        assert_eq!(cursor, 2);
+        let steps1: Vec<&str> = batch1.iter().map(|r| r.step.as_str()).collect();
+        assert_eq!(steps1, vec!["e1", "e2"]);
+
+        // Re-reading at the returned cursor yields empty.
+        assert_eq!(ring.snapshot_since(cursor, 20), (2, Vec::new()));
+
+        // Burst of 5 entries overflows capacity=4; snapshot_since returns at most min(new, len, limit).
+        for label in ["e3", "e4", "e5", "e6", "e7"] {
+            push(label);
+        }
+        let (cursor2, batch2) = ring.snapshot_since(cursor, 20);
+        assert_eq!(cursor2, 7);
+        let steps2: Vec<&str> = batch2.iter().map(|r| r.step.as_str()).collect();
+        assert_eq!(steps2, vec!["e4", "e5", "e6", "e7"]);
+
+        // Limit smaller than available returns the newest `limit` entries oldest-first.
+        let (cursor3, capped) = ring.snapshot_since(0, 2);
+        assert_eq!(cursor3, 7);
+        let steps3: Vec<&str> = capped.iter().map(|r| r.step.as_str()).collect();
+        assert_eq!(steps3, vec!["e6", "e7"]);
     }
 }

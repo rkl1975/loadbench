@@ -12,7 +12,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Row, Sparkline, Table};
+use ratatui::widgets::{Block, Borders, Paragraph, Row, Sparkline, Table, TableState};
 use ratatui::{Frame, Terminal};
 use tokio::sync::watch;
 
@@ -60,6 +60,9 @@ pub struct TuiState {
     pub finished: bool,
     pub view: View,
     pub workers: Vec<TuiWorkerRow>,
+    pub steps_scroll: usize,
+    pub workers_scroll: usize,
+    pub errors_scroll: usize,
     /// Last status/feedback line (control outcome, clamp notice, error).
     pub message: String,
     /// Upstream stream staleness/disconnect warning (cleared when fresh metrics arrive).
@@ -93,6 +96,9 @@ impl TuiState {
             finished: false,
             view: View::Overview,
             workers: Vec::new(),
+            steps_scroll: 0,
+            workers_scroll: 0,
+            errors_scroll: 0,
             message: String::new(),
             connection_warning: None,
             quit: false,
@@ -136,6 +142,52 @@ impl TuiState {
             self.requested_rps = None;
         }
         self.snapshot = snapshot;
+        self.clamp_scrolls();
+    }
+
+    /// Current vertical scroll offset for `view` (`0` on `View::Overview`), clamped to valid bounds.
+    #[must_use]
+    pub fn scroll_offset(&self, view: View) -> usize {
+        match view {
+            View::Overview => 0,
+            View::Steps => self
+                .steps_scroll
+                .min(self.snapshot.steps.len().saturating_sub(1)),
+            View::Workers => self
+                .workers_scroll
+                .min(self.workers.len().saturating_sub(1)),
+            View::Errors => self
+                .errors_scroll
+                .min(self.snapshot.recent_errors.len().saturating_sub(1)),
+        }
+    }
+
+    fn clamp_scrolls(&mut self) {
+        self.steps_scroll = self
+            .steps_scroll
+            .min(self.snapshot.steps.len().saturating_sub(1));
+        self.workers_scroll = self
+            .workers_scroll
+            .min(self.workers.len().saturating_sub(1));
+        self.errors_scroll = self
+            .errors_scroll
+            .min(self.snapshot.recent_errors.len().saturating_sub(1));
+    }
+
+    fn scroll_view(&mut self, delta: isize) {
+        let (slot, len) = match self.view {
+            View::Overview => return,
+            View::Steps => (&mut self.steps_scroll, self.snapshot.steps.len()),
+            View::Workers => (&mut self.workers_scroll, self.workers.len()),
+            View::Errors => (&mut self.errors_scroll, self.snapshot.recent_errors.len()),
+        };
+        let max_idx = len.saturating_sub(1);
+        let current = (*slot).min(max_idx);
+        *slot = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current.saturating_add(delta as usize).min(max_idx)
+        };
     }
 
     /// Whether the run is (or is about to be) paused, including an unacknowledged toggle.
@@ -186,6 +238,14 @@ impl TuiState {
             KeyCode::Char('2') => self.select(View::Steps),
             KeyCode::Char('3') => self.select(View::Workers),
             KeyCode::Char('4') => self.select(View::Errors),
+            KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+                self.scroll_view(-1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+                self.scroll_view(1);
+                None
+            }
             KeyCode::Tab => {
                 self.view = self.view.next();
                 None
@@ -647,13 +707,12 @@ mod cluster_controller {
                 require_active("resume")?;
                 Ok(state.broadcast_resume(run_id).await)
             }
-            ControlAction::Stop => Ok(state.broadcast_stop(run_id, "operator stop (tui)").await),
-            ControlAction::ForceStop => Ok(state
-                .broadcast_stop(run_id, "operator force stop (tui)")
-                .await),
-            ControlAction::Interrupt { .. } => {
-                Ok(state.broadcast_stop(run_id, "operator ctrl-c (tui)").await)
+            ControlAction::Stop | ControlAction::Interrupt { hard: false } => {
+                Ok(state.broadcast_stop(run_id, "operator stop (tui)").await)
             }
+            ControlAction::ForceStop | ControlAction::Interrupt { hard: true } => Ok(state
+                .broadcast_force_stop(run_id, "operator force stop (tui)")
+                .await),
         }
     }
 
@@ -1013,6 +1072,7 @@ pub async fn run_controlled_tui(
             sync_controller_feedback(&mut state, controller.as_ref());
             state.update(controller.snapshot(), start.elapsed(), 0.0);
             state.workers = controller.workers();
+            state.clamp_scrolls();
             terminal.draw(|f| render_frame(f, &state))?;
             return Ok(());
         }
@@ -1043,6 +1103,7 @@ pub async fn run_controlled_tui(
 
                 state.update(controller.snapshot(), start.elapsed(), lag_ms);
                 state.workers = controller.workers();
+                state.clamp_scrolls();
                 terminal.draw(|f| render_frame(f, &state))?;
             }
         }
@@ -1136,7 +1197,8 @@ fn render_steps(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .borders(Borders::ALL)
             .title("Per-step latency"),
     );
-    frame.render_widget(table, area);
+    let mut table_state = TableState::default().with_offset(state.scroll_offset(View::Steps));
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 fn render_workers(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -1173,7 +1235,8 @@ fn render_workers(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .style(Style::default().add_modifier(Modifier::BOLD)),
     )
     .block(block);
-    frame.render_widget(table, area);
+    let mut table_state = TableState::default().with_offset(state.scroll_offset(View::Workers));
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 fn render_errors(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -1241,12 +1304,15 @@ fn render_errors(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     } else {
         lines
     };
+    let offset = state.scroll_offset(View::Errors);
     frame.render_widget(
-        Paragraph::new(body).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Recent errors"),
-        ),
+        Paragraph::new(body)
+            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Recent errors"),
+            ),
         cols[1],
     );
 }
@@ -1897,5 +1963,172 @@ mod tests {
             recovered.contains("RUNNING"),
             "expected RUNNING after recovery:\n{recovered}"
         );
+    }
+
+    #[test]
+    fn scroll_keys_update_clamp_and_ignore_overview_and_ctrl() {
+        use loadbench_core::engine::{ErrorTailEntry, StepLatencySnapshot};
+
+        let mut s = TuiState::new("t");
+        s.snapshot.steps = (0..3)
+            .map(|i| StepLatencySnapshot {
+                scenario: "s".into(),
+                step: format!("step-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        s.workers = (0..2)
+            .map(|i| TuiWorkerRow {
+                worker_id: format!("w-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        s.snapshot.recent_errors = (0..4)
+            .map(|i| ErrorTailEntry {
+                timestamp_ms: i,
+                scenario: "s".into(),
+                step: format!("err-{i}"),
+                status: Some(500),
+                error: format!("msg-{i}"),
+            })
+            .collect();
+
+        // Overview: Up/Down/j/k are no-ops.
+        assert_eq!(s.view, View::Overview);
+        for ev in [key(KeyCode::Down), ch('j'), key(KeyCode::Up), ch('k')] {
+            assert_eq!(s.handle_key(ev), None);
+        }
+        assert_eq!(s.scroll_offset(View::Overview), 0);
+        assert_eq!(s.scroll_offset(View::Steps), 0);
+        assert_eq!(s.scroll_offset(View::Workers), 0);
+        assert_eq!(s.scroll_offset(View::Errors), 0);
+
+        // Steps: Down / j increment, clamp at len - 1 (2), Up / k decrement, clamp at 0.
+        s.view = View::Steps;
+        assert_eq!(s.handle_key(key(KeyCode::Down)), None);
+        assert_eq!(s.scroll_offset(View::Steps), 1);
+        assert_eq!(s.handle_key(ch('j')), None);
+        assert_eq!(s.scroll_offset(View::Steps), 2);
+        assert_eq!(s.handle_key(ch('j')), None);
+        assert_eq!(s.scroll_offset(View::Steps), 2);
+        // Ctrl+j / Ctrl+k stay ignored.
+        assert_eq!(
+            s.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            None
+        );
+        assert_eq!(
+            s.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            None
+        );
+        assert_eq!(s.scroll_offset(View::Steps), 2);
+        assert_eq!(s.handle_key(key(KeyCode::Up)), None);
+        assert_eq!(s.scroll_offset(View::Steps), 1);
+        assert_eq!(s.handle_key(ch('k')), None);
+        assert_eq!(s.scroll_offset(View::Steps), 0);
+        assert_eq!(s.handle_key(ch('k')), None);
+        assert_eq!(s.scroll_offset(View::Steps), 0);
+
+        // Workers & Errors maintain independent offsets.
+        s.view = View::Workers;
+        s.handle_key(ch('j'));
+        s.handle_key(ch('j'));
+        assert_eq!(s.scroll_offset(View::Workers), 1);
+
+        s.view = View::Errors;
+        s.handle_key(key(KeyCode::Down));
+        s.handle_key(key(KeyCode::Down));
+        assert_eq!(s.scroll_offset(View::Errors), 2);
+        assert_eq!(s.scroll_offset(View::Steps), 0);
+        assert_eq!(s.scroll_offset(View::Workers), 1);
+
+        // Shrinking snapshot via update() clamps offsets (and empty clamps to 0).
+        s.update(LiveMetricsSnapshot::default(), Duration::from_secs(1), 0.0);
+        assert_eq!(s.scroll_offset(View::Steps), 0);
+        assert_eq!(s.scroll_offset(View::Errors), 0);
+        s.view = View::Steps;
+        s.handle_key(ch('j'));
+        assert_eq!(s.scroll_offset(View::Steps), 0);
+    }
+
+    #[test]
+    fn test_backend_renders_scrolled_steps_workers_and_errors() {
+        use loadbench_core::engine::{ErrorTailEntry, StepLatencySnapshot};
+
+        let mut s = TuiState::new("t");
+        s.snapshot.steps = (0..10)
+            .map(|i| StepLatencySnapshot {
+                scenario: "scn".into(),
+                step: format!("step_{i:02}"),
+                count: i as u64 + 1,
+                ..Default::default()
+            })
+            .collect();
+        s.workers = (0..10)
+            .map(|i| TuiWorkerRow {
+                worker_id: format!("worker_{i:02}"),
+                state: "running".into(),
+                rps: 10.0,
+                active_vus: 1,
+                last_heartbeat_ms: 5,
+            })
+            .collect();
+        // recent_errors are rendered in reverse order (newest first), so entry 9 is top, 0 is bottom.
+        s.snapshot.recent_errors = (0..10)
+            .map(|i| ErrorTailEntry {
+                timestamp_ms: i as u64,
+                scenario: "scn".into(),
+                step: format!("st_{i:02}"),
+                status: Some(500),
+                error: format!("err_msg_{i:02}"),
+            })
+            .collect();
+
+        let draw = |state: &TuiState| {
+            // Small height (15 rows) so only a handful of rows/lines fit in the body pane.
+            let mut t = Terminal::new(TestBackend::new(100, 15)).unwrap();
+            t.draw(|f| render_frame(f, state)).unwrap();
+            buffer_to_string(t.backend())
+        };
+
+        // Steps view: initially shows step_00, not step_09; after scrolling down 5, hides step_00 and shows step_08.
+        s.view = View::Steps;
+        let top_steps = draw(&s);
+        assert!(top_steps.contains("step_00"), "{top_steps}");
+        assert!(!top_steps.contains("step_09"), "{top_steps}");
+        for _ in 0..5 {
+            s.handle_key(ch('j'));
+        }
+        let scrolled_steps = draw(&s);
+        assert!(!scrolled_steps.contains("step_00"), "{scrolled_steps}");
+        assert!(scrolled_steps.contains("step_05"), "{scrolled_steps}");
+        assert!(scrolled_steps.contains("step_09"), "{scrolled_steps}");
+
+        // Workers view: initially shows worker_00; after scrolling down 5, hides worker_00 and shows worker_09.
+        s.view = View::Workers;
+        let top_workers = draw(&s);
+        assert!(top_workers.contains("worker_00"), "{top_workers}");
+        assert!(!top_workers.contains("worker_09"), "{top_workers}");
+        for _ in 0..5 {
+            s.handle_key(key(KeyCode::Down));
+        }
+        let scrolled_workers = draw(&s);
+        assert!(
+            !scrolled_workers.contains("worker_00"),
+            "{scrolled_workers}"
+        );
+        assert!(scrolled_workers.contains("worker_05"), "{scrolled_workers}");
+        assert!(scrolled_workers.contains("worker_09"), "{scrolled_workers}");
+
+        // Errors view: reversed order means err_msg_09 is line 0; scrolling down 5 hides err_msg_09 and reveals err_msg_04.
+        s.view = View::Errors;
+        let top_errors = draw(&s);
+        assert!(top_errors.contains("err_msg_09"), "{top_errors}");
+        assert!(!top_errors.contains("err_msg_00"), "{top_errors}");
+        for _ in 0..5 {
+            s.handle_key(ch('j'));
+        }
+        let scrolled_errors = draw(&s);
+        assert!(!scrolled_errors.contains("err_msg_09"), "{scrolled_errors}");
+        assert!(scrolled_errors.contains("err_msg_04"), "{scrolled_errors}");
     }
 }

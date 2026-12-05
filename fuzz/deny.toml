@@ -31,12 +31,7 @@ allow = [
     "MPL-2.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
-    "Unicode-DFS-2016",
 ]
-
-[[licenses.exceptions]]
-allow = ["OpenSSL"]
-crate = "ring"
 
 # Fuzz workspace only: libfuzzer-sys bundles LLVM's libFuzzer (NCSA). Never allowed elsewhere.
 [[licenses.exceptions]]
@@ -52,11 +47,7 @@ deny = [
     { name = "aws-lc-sys" },
     { name = "reqwest" },
     { name = "memmap2" },
-    # TODO(kube upgrade): drop the wrapper once loadbench-operator moves to
-    # kube >= 5.x, which replaced serde_yaml with serde-saphyr. kube-client 0.98
-    # uses serde_yaml in its kubeconfig and auth code; loadbench code must still
-    # never depend on it directly.
-    { name = "serde_yaml", wrappers = ["kube-client"] },
+    { name = "serde_yaml" },
     { name = "curl-sys" },
     { name = "onig_sys" },
     { name = "libz-sys" },

@@ -76,6 +76,11 @@ pub trait LlmOutcomeSink: Send + Sync {
     fn stop_watch(&self) -> Option<tokio::sync::watch::Receiver<u8>> {
         None
     }
+
+    /// Optional secret-value redactor applied before appending tool outputs to `ConversationState`.
+    fn redactor(&self) -> Option<&crate::safety::Redactor> {
+        None
+    }
 }
 
 /// Wraps a sink with a [`CostLedger`] and a trip callback (the runner's graceful stop).
@@ -105,6 +110,10 @@ impl LlmOutcomeSink for BudgetedSink<'_> {
 
     fn stop_watch(&self) -> Option<tokio::sync::watch::Receiver<u8>> {
         self.inner.stop_watch()
+    }
+
+    fn redactor(&self) -> Option<&crate::safety::Redactor> {
+        self.inner.redactor()
     }
 }
 
@@ -421,6 +430,10 @@ pub struct PhasedLlmSink<'a> {
 impl LlmOutcomeSink for PhasedLlmSink<'_> {
     fn record(&self, outcome: &LlmCallOutcome) {
         self.stats.record_phased(outcome, self.record_distributions);
+    }
+
+    fn redactor(&self) -> Option<&crate::safety::Redactor> {
+        self.stats.redactor()
     }
 }
 

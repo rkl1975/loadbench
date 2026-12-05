@@ -10,23 +10,17 @@
 //! * The TLS listener uses `rustls` (ring provider) + `tokio-rustls` + `hyper-util`.
 
 use std::fmt;
-use std::future::Future;
-use std::net::IpAddr;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
-use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
+use axum::http::Method;
 use loadbench_core::safety::{
-    JwksCache, MAX_JWKS_BYTES, OidcConfig, OidcError, OperatorPolicy, Role, SsrfPolicy,
-    VerifiedIdentity, ssrf_policy_for_idp, validate_claims,
+    JwksCache, OidcConfig, OidcError, OperatorPolicy, Role, VerifiedIdentity, ssrf_policy_for_idp,
+    validate_claims,
 };
-use loadbench_core::transport::{
-    DnsMode, DnsResolver, RequestBody, ShutdownController, TlsOptions, TransportConfig,
-    TransportPool, TransportRequest, TransportTimeouts,
-};
+use loadbench_core::transport::TlsOptions;
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -34,11 +28,10 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-/// Boxed future returned by a [`JwksFetchFn`].
-pub type JwksFetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
-
-/// Injected JWKS fetcher (raw body or error message).
-pub type JwksFetchFn = Arc<dyn Fn() -> JwksFetchFuture + Send + Sync>;
+#[allow(unused_imports)]
+pub use loadbench_core::safety::{
+    JwksFetchFn, JwksFetchFuture, transport_jwks_fetcher, validate_oidc_config,
+};
 
 /// OIDC bearer verifier for the dashboard: pinned config + JWKS cache + fetcher.
 pub struct UiOidcVerifier {
@@ -92,79 +85,6 @@ impl UiOidcVerifier {
     }
 }
 
-fn parse_http_url(what: &str, raw: &str) -> Result<Uri, String> {
-    let uri: Uri = raw
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid {what} URL: {e}"))?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
-        return Err(format!("{what} must be an http(s) URL"));
-    }
-    let authority = uri
-        .authority()
-        .ok_or_else(|| format!("{what} URL has no host"))?;
-    if authority.as_str().contains('@') {
-        return Err(format!("{what} URL must not contain credentials"));
-    }
-    if authority.host().is_empty() {
-        return Err(format!("{what} URL has no host"));
-    }
-    Ok(uri)
-}
-
-fn host_ip(uri: &Uri) -> Option<IpAddr> {
-    uri.host()?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse()
-        .ok()
-}
-
-fn is_loopback_host(uri: &Uri) -> bool {
-    match host_ip(uri) {
-        Some(ip) => ip.is_loopback(),
-        None => uri
-            .host()
-            .is_some_and(|h| h.eq_ignore_ascii_case("localhost")),
-    }
-}
-
-/// Pre-DNS IdP SSRF check: pinned host allow-list plus CIDR rules for IP literals.
-fn validate_idp_uri(ssrf: &SsrfPolicy, uri: &Uri) -> Result<(), String> {
-    let host = uri.host().unwrap_or_default();
-    ssrf.validate_host(host.trim_start_matches('[').trim_end_matches(']'))
-        .map_err(|e| format!("JWKS URL refused by IdP SSRF policy: {e}"))?;
-    if let Some(ip) = host_ip(uri) {
-        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-            Some("https") => 443,
-            _ => 80,
-        });
-        ssrf.validate_ip(ip, port)
-            .map_err(|e| format!("JWKS URL refused by IdP SSRF policy: {e}"))?;
-    }
-    Ok(())
-}
-
-/// Validate an [`OidcConfig`]: http(s) issuer, `https://` JWKS URL (plain `http://` only for
-/// loopback hosts), non-empty audience and role claim.
-pub fn validate_oidc_config(cfg: &OidcConfig) -> Result<(), String> {
-    parse_http_url("--oidc-issuer", &cfg.issuer)?;
-    let jwks = parse_http_url("--jwks-url", &cfg.jwks_url)?;
-    if jwks.scheme_str() != Some("https") && !is_loopback_host(&jwks) {
-        return Err(
-            "--jwks-url must use https:// (http:// is only accepted for loopback hosts)"
-                .to_string(),
-        );
-    }
-    if cfg.audience.trim().is_empty() {
-        return Err("--oidc-audience must not be empty".to_string());
-    }
-    if cfg.role_claim.trim().is_empty() {
-        return Err("--oidc-role-claim must not be empty".to_string());
-    }
-    Ok(())
-}
-
 /// Build the [`OidcConfig`] from the `--oidc-*` / `--jwks-url` flags.
 ///
 /// `Ok(None)` when none is set; every flag but `--oidc-role-claim` is then mandatory
@@ -191,66 +111,6 @@ pub fn oidc_config_from_flags(
                 .to_string(),
         ),
     }
-}
-
-/// Build a JWKS fetcher performing one `GET` through a fresh `TransportPool` with `ssrf`
-/// attached (redirects are never followed; any non-2xx is an error) and a 256 KiB cap.
-/// The URL is checked against `ssrf` up front, so an unpinned host is refused immediately.
-pub fn transport_jwks_fetcher(
-    jwks_url: &str,
-    ssrf: SsrfPolicy,
-    tls: TlsOptions,
-) -> Result<JwksFetchFn, String> {
-    let uri = parse_http_url("--jwks-url", jwks_url)?;
-    validate_idp_uri(&ssrf, &uri)?;
-    Ok(Arc::new(move || {
-        let uri = uri.clone();
-        let ssrf = ssrf.clone();
-        let tls = tls.clone();
-        Box::pin(async move { fetch_jwks_once(uri, ssrf, tls).await })
-    }))
-}
-
-async fn fetch_jwks_once(uri: Uri, ssrf: SsrfPolicy, tls: TlsOptions) -> Result<Vec<u8>, String> {
-    let dns =
-        Arc::new(DnsResolver::new(DnsMode::Cache).map_err(|e| format!("DNS resolver init: {e}"))?);
-    let config = TransportConfig {
-        timeouts: TransportTimeouts {
-            connect: Duration::from_secs(5),
-            tls: Duration::from_secs(5),
-            request: Duration::from_secs(10),
-            graceful_stop: Duration::from_secs(1),
-        },
-        tls,
-        ..TransportConfig::default()
-    };
-    let pool = TransportPool::new(config, dns, ShutdownController::new())
-        .map_err(|e| e.to_string())?
-        .with_ssrf_policy(ssrf)
-        .with_max_response_bytes(MAX_JWKS_BYTES);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    let resp = pool
-        .execute(
-            0,
-            0,
-            TransportRequest {
-                method: Method::GET,
-                uri,
-                headers,
-                body: RequestBody::Empty,
-            },
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status.is_success() {
-        return Err(format!(
-            "JWKS endpoint returned HTTP {} (redirects are never followed)",
-            resp.status.as_u16()
-        ));
-    }
-    Ok(resp.body.to_vec())
 }
 
 /// Minimum role for a dashboard route: `GET`/`HEAD` are read/observe (`viewer`); every other

@@ -216,6 +216,17 @@ impl ClusterControl {
                 .map(|a| a.delivered_workers),
         }
     }
+
+    /// Immediately force-stop the run. Returns the delivered-worker count.
+    pub async fn force_stop(&self, reason: &str) -> Result<u32, ControlError> {
+        match self {
+            Self::Coordinator(state) => Ok(state.broadcast_force_stop(&state.run_id, reason).await),
+            Self::Attach(remote) => remote
+                .call(RemoteOp::ForceStop(reason.to_string()))
+                .await
+                .map(|a| a.delivered_workers),
+        }
+    }
 }
 
 /// Parse the applied rate out of the coordinator's `ScaleRate` ack
@@ -234,6 +245,7 @@ enum RemoteOp {
     Pause(String),
     Resume,
     Stop(String),
+    ForceStop(String),
 }
 
 struct RemoteRequest {
@@ -438,6 +450,9 @@ pub async fn connect_remote(
                 RemoteOp::Pause(reason) => client.pause(pb::PauseRequest { run_id, reason }).await,
                 RemoteOp::Resume => client.resume(pb::ResumeRequest { run_id }).await,
                 RemoteOp::Stop(reason) => client.stop(pb::StopRequest { run_id, reason }).await,
+                RemoteOp::ForceStop(reason) => {
+                    client.force_stop(pb::StopRequest { run_id, reason }).await
+                }
             };
             let res = res
                 .map(|r| r.into_inner())
@@ -675,14 +690,13 @@ pub async fn apply_tui_action(
         }
         ControlAction::Pause => control.pause("operator pause (tui)").await,
         ControlAction::Resume => control.resume().await,
-        // No remote hard-stop RPC exists: ForceStop is a (repeated) graceful Stop.
         // `ui --attach` is a server mode: the Ctrl+C key stops the attached run like `q` and
         // the process still exits 0 (only load-running subcommands report SIGINT as 130).
         ControlAction::Stop | ControlAction::Interrupt { hard: false } => {
             control.stop("operator stop (tui)").await
         }
         ControlAction::ForceStop | ControlAction::Interrupt { hard: true } => {
-            control.stop("operator force stop (tui)").await
+            control.force_stop("operator force stop (tui)").await
         }
     }
 }
@@ -837,6 +851,7 @@ mod tests {
 
         pub(super) struct MockCluster {
             pub stop_calls: Arc<AtomicUsize>,
+            pub force_stop_calls: Arc<AtomicUsize>,
             pub stop_delay: Duration,
             pub pause_error: Option<String>,
             pub observe_calls: Arc<AtomicUsize>,
@@ -848,6 +863,7 @@ mod tests {
             fn default() -> Self {
                 Self {
                     stop_calls: Arc::new(AtomicUsize::new(0)),
+                    force_stop_calls: Arc::new(AtomicUsize::new(0)),
                     stop_delay: Duration::ZERO,
                     pause_error: None,
                     observe_calls: Arc::new(AtomicUsize::new(0)),
@@ -912,6 +928,18 @@ mod tests {
                     ok: true,
                     delivered_workers: 1,
                     message: "stopped".to_string(),
+                }))
+            }
+
+            async fn force_stop(
+                &self,
+                _: Request<pb::StopRequest>,
+            ) -> Result<Response<pb::ControlAck>, Status> {
+                self.force_stop_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(pb::ControlAck {
+                    ok: true,
+                    delivered_workers: 1,
+                    message: "force stopped".to_string(),
                 }))
             }
 
@@ -1260,6 +1288,61 @@ mod tests {
             .await
             .expect("ObserveCluster stream must close when RemoteCluster is dropped");
 
+        held_senders.lock().unwrap().clear();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server task panicked");
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn apply_tui_action_force_stop_dispatches_force_stop_rpc() {
+        use std::sync::atomic::Ordering;
+
+        let svc = mock_mtls::MockCluster::default();
+        let stop_calls = Arc::clone(&svc.stop_calls);
+        let force_stop_calls = Arc::clone(&svc.force_stop_calls);
+        let held_senders = Arc::clone(&svc.held_senders);
+        let (security, shutdown_tx, server_handle) = mock_mtls::spawn_mock_mtls_server(svc).await;
+
+        let remote = connect_remote(&security, "mock-run".to_string())
+            .await
+            .expect("connect_remote");
+        let control = ClusterControl::Attach(remote);
+
+        assert_eq!(
+            apply_tui_action(&control, crate::tui::ControlAction::Stop)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(force_stop_calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            apply_tui_action(&control, crate::tui::ControlAction::ForceStop)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(force_stop_calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            apply_tui_action(
+                &control,
+                crate::tui::ControlAction::Interrupt { hard: true }
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(force_stop_calls.load(Ordering::SeqCst), 2);
+
+        drop(control);
         held_senders.lock().unwrap().clear();
         let _ = shutdown_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), server_handle)

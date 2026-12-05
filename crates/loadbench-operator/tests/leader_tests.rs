@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{Request, Response};
-use k8s_openapi::chrono::{self, Utc};
+use k8s_openapi::jiff::Timestamp;
 use kube::client::Body;
 use loadbench_operator::leader::{LeaderConfig, spawn_leader_election};
 use serde_json::{Value, json};
@@ -22,8 +22,9 @@ fn cfg() -> LeaderConfig {
 }
 
 fn lease_json(holder: &str, age_secs: i64, rv: &str) -> Value {
-    let t = Utc::now() - chrono::Duration::seconds(age_secs);
-    let ts = t.format("%Y-%m-%dT%H:%M:%S.000000Z").to_string();
+    let age = Duration::from_secs(u64::try_from(age_secs.max(0)).unwrap_or(0));
+    let t = Timestamp::now().checked_sub(age).unwrap_or(Timestamp::MIN);
+    let ts = t.to_string();
     json!({
         "apiVersion": "coordination.k8s.io/v1",
         "kind": "Lease",

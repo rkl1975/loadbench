@@ -457,7 +457,8 @@ Every LLM step (`kind: llm`, or any step with `sse.profile`) records, from the `
 | `llm_itl` | Gap between consecutive token-bearing deltas (content, reasoning or tool call); deltas framed from one network read give `0` gaps |
 | `llm_tpot` | `(e2e - ttft) / (output_tokens - 1)`, recorded only for cleanly completed streams with `output_tokens > 1` (omitted otherwise) |
 | `llm_e2e` | Request start to the clean end of the response stream |
-| `llm_{input,output,cached}_tokens_per_sec` | Run token totals divided by the LLM activity window (first LLM request start to last LLM response end) |
+| `llm_tokens_per_sec` | Alias for `llm_output_tokens_per_sec` (`tok/s`) emitted in `RunReport.summary.metrics` (in §7 `thresholds`, defaults to `type:output` and also accepts `type:input` / `type:cached`) |
+| `llm_{input,output,cached}_tokens_per_sec` | Run token totals divided by the LLM activity window (first LLM request start to last LLM response end) (`tok/s`) |
 | `llm_finish_reason:<reason>` | Normalised `finish_reason` counts (`stop`, `length`, `tool_calls`, `content_filter`, ...; at most 16 distinct labels matching `^[a-z0-9_.-]{1,64}$`, everything else folds into `other`) |
 | `llm_tool_call_valid_rate` | Share of assembled tool calls whose arguments validate against the step's `sse.llm.tools[]` (or request-body `tools`) JSON Schemas |
 | `llm_rate_limited` | HTTP `429` responses |
@@ -701,7 +702,7 @@ Grammar: `<metric>{<tag_filter>} <op> <value>` (operators `<`, `<=`, `>`, `>=`, 
 | `llm_ttft` | `llm_ttft{quantile:p95} < 500ms` | LLM time to first token (`--features llm`, §6c) |
 | `llm_itl` | `llm_itl{quantile:p99} < 80ms` | LLM inter-token latency |
 | `llm_tpot` | `llm_tpot{quantile:p50} < 40ms` | LLM time per output token |
-| `llm_tokens_per_sec` | `llm_tokens_per_sec{type:output} > 50` | LLM token throughput (tokens/sec) |
+| `llm_tokens_per_sec` | `llm_tokens_per_sec{type:output} > 50` | LLM token throughput (`tok/s`; `type:output` matches `llm_tokens_per_sec` / `llm_output_tokens_per_sec`) |
 | `llm_tool_call_valid_rate` | `llm_tool_call_valid_rate >= 0.99` | Share of tool calls with schema-valid arguments (ratio or `%`) |
 | `llm_rate_limited` | `llm_rate_limited == 0` | LLM `429` responses |
 
@@ -711,6 +712,6 @@ Supported tag filters per metric:
 - `baseline_diff`: `metric:<name>` and `quantile:<name>`.
 - `dropped_iterations`, `policy_throttled_total`: no tags allowed.
 - `llm_ttft`, `llm_itl`, `llm_tpot`: `quantile` (default `p95`); the value is a duration (a bare number means milliseconds).
-- `llm_tokens_per_sec`: `type:output` (default), `type:input` or `type:cached`; the value is a plain number.
+- `llm_tokens_per_sec`: `type:output` (default — matches `llm_tokens_per_sec` / `llm_output_tokens_per_sec` in `RunReport.summary.metrics`), `type:input` (`llm_input_tokens_per_sec`), or `type:cached` (`llm_cached_tokens_per_sec`); the value is a plain number (evaluated in `tok/s`).
 - `llm_tool_call_valid_rate`, `llm_rate_limited`: no tags allowed.
 - The `llm_*` thresholds fail closed when the metric has no samples (for example a run with no LLM calls, no completed multi-token stream for `llm_tpot`, or no tool calls for `llm_tool_call_valid_rate`); `llm_rate_limited` is `0` when no LLM calls were made. `baseline_diff{metric:llm_ttft,quantile:p95} < +15%` also works.

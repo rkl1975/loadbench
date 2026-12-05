@@ -10,17 +10,55 @@ use hdrhistogram::serialization::{
     Deserializer, Serializer, V2DeflateSerializeError, V2DeflateSerializer,
 };
 use loadbench_core::engine::ScenarioRunner;
+use loadbench_core::engine::runner::{LIVE_ERROR_MESSAGE_MAX_CHARS, LIVE_ERROR_TAIL_CAP};
 use loadbench_core::metrics::histogram::{HistogramAggregator, HistogramError, new_u64_aggregate};
 use loadbench_core::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
+use loadbench_core::safety::Redactor;
 use thiserror::Error;
 
-use crate::pb::{MetricsDeltaMsg, SeriesMetricsDelta, StepLatency};
+use crate::pb::{ErrorTailEntry, MetricsDeltaMsg, SeriesMetricsDelta, StepLatency};
 
 /// Sliding window over which [`ClusterMetricsMerger::recent_rps`] measures throughput.
 pub const LIVE_RPS_WINDOW: Duration = Duration::from_secs(5);
 
 fn us_to_ms(us: u64) -> f64 {
     us as f64 / 1000.0
+}
+
+fn truncate_error_message(s: &str) -> String {
+    s.chars().take(LIVE_ERROR_MESSAGE_MAX_CHARS).collect()
+}
+
+pub(crate) fn sanitize_error_tail_entry(
+    entry: &ErrorTailEntry,
+    redactor: Option<&Redactor>,
+    fallback_worker_id: &str,
+) -> ErrorTailEntry {
+    let (scenario, step, error) = match redactor {
+        Some(r) => (
+            r.scrub_str(&entry.scenario),
+            r.scrub_url(&entry.step),
+            truncate_error_message(&r.scrub_str(&entry.error)),
+        ),
+        None => (
+            entry.scenario.clone(),
+            entry.step.clone(),
+            truncate_error_message(&entry.error),
+        ),
+    };
+    let worker_id = if entry.worker_id.is_empty() {
+        fallback_worker_id.to_string()
+    } else {
+        entry.worker_id.clone()
+    };
+    ErrorTailEntry {
+        timestamp_unix_ms: entry.timestamp_unix_ms,
+        scenario,
+        step,
+        status: entry.status,
+        error,
+        worker_id,
+    }
 }
 
 /// Default capacity of the worker-side unacked `MetricsDeltaMsg` ring buffer.
@@ -99,6 +137,7 @@ pub struct ClusterMetricsMerger {
     finished_workers: HashSet<String>,
     max_elapsed_ms: u64,
     rate_samples: VecDeque<(Instant, u64)>,
+    recent_errors: VecDeque<ErrorTailEntry>,
 }
 
 impl ClusterMetricsMerger {
@@ -122,6 +161,7 @@ impl ClusterMetricsMerger {
             finished_workers: HashSet::new(),
             max_elapsed_ms: 0,
             rate_samples: VecDeque::new(),
+            recent_errors: VecDeque::with_capacity(LIVE_ERROR_TAIL_CAP),
         })
     }
 
@@ -130,6 +170,16 @@ impl ClusterMetricsMerger {
     /// Deserializes all `V2DeflateSerializer` payloads and validates all `status_class` labels
     /// before mutating any state so a corrupt payload cannot poison deduplication or counters.
     pub fn merge_delta(&mut self, msg: &MetricsDeltaMsg) -> Result<MergeOutcome, MergeError> {
+        self.merge_delta_with_redactor(msg, None)
+    }
+
+    /// Merge a worker [`MetricsDeltaMsg`] idempotently, optionally scrubbing incoming error-tail
+    /// entries through `redactor` before storing them in the bounded tail buffer.
+    pub fn merge_delta_with_redactor(
+        &mut self,
+        msg: &MetricsDeltaMsg,
+        redactor: Option<&Redactor>,
+    ) -> Result<MergeOutcome, MergeError> {
         if msg.worker_id.trim().is_empty() {
             return Err(MergeError::EmptyWorkerId);
         }
@@ -255,7 +305,24 @@ impl ClusterMetricsMerger {
             );
         }
 
+        for entry in &msg.recent_errors {
+            if self.recent_errors.len() >= LIVE_ERROR_TAIL_CAP {
+                self.recent_errors.pop_front();
+            }
+            self.recent_errors.push_back(sanitize_error_tail_entry(
+                entry,
+                redactor,
+                &msg.worker_id,
+            ));
+        }
+
         Ok(MergeOutcome::Merged)
+    }
+
+    /// Bounded tail of up to [`LIVE_ERROR_TAIL_CAP`] newest merged error entries (oldest first).
+    #[must_use]
+    pub fn recent_errors(&self) -> Vec<ErrorTailEntry> {
+        self.recent_errors.iter().cloned().collect()
     }
 
     /// Largest `elapsed_ms` reported by any worker bucket (live run elapsed time).
@@ -577,6 +644,7 @@ pub struct WorkerMetricsDeltaExtractor {
     prev_interrupted: u64,
     prev_llm_cost_nano_usd: u64,
     llm_budget_exhausted_sent: bool,
+    prev_errors_recorded: u64,
     last_gauges: (u64, u64),
     next_bucket_seq: u64,
 }
@@ -600,6 +668,7 @@ impl WorkerMetricsDeltaExtractor {
             prev_interrupted: 0,
             prev_llm_cost_nano_usd: 0,
             llm_budget_exhausted_sent: false,
+            prev_errors_recorded: 0,
             last_gauges: (0, 0),
             next_bucket_seq: 1,
         }
@@ -680,6 +749,21 @@ impl WorkerMetricsDeltaExtractor {
         let delta_llm_cost = llm_cost_total.saturating_sub(self.prev_llm_cost_nano_usd);
         let report_exhausted = llm_budget_exhausted && !self.llm_budget_exhausted_sent;
 
+        let (total_errors_recorded, error_tail) =
+            runner.error_tail_since(self.prev_errors_recorded);
+        let runner_redactor = runner.redactor();
+        let recent_errors: Vec<ErrorTailEntry> = error_tail
+            .into_iter()
+            .map(|e| ErrorTailEntry {
+                timestamp_unix_ms: e.timestamp_ms,
+                scenario: runner_redactor.scrub_str(&e.scenario),
+                step: runner_redactor.scrub_url(&e.step),
+                status: e.status.map(u32::from),
+                error: truncate_error_message(&runner_redactor.scrub_str(&e.error)),
+                worker_id: worker_id.to_string(),
+            })
+            .collect();
+
         let gauges = (active_vus, in_flight_requests);
         let has_changes = delta_reqs > 0
             || delta_failed > 0
@@ -690,6 +774,7 @@ impl WorkerMetricsDeltaExtractor {
             || delta_llm_cost > 0
             || report_exhausted
             || !series_deltas.is_empty()
+            || !recent_errors.is_empty()
             || gauges != self.last_gauges;
 
         if !is_final && !has_changes {
@@ -704,6 +789,7 @@ impl WorkerMetricsDeltaExtractor {
         self.prev_interrupted = interrupted_total;
         self.prev_llm_cost_nano_usd = llm_cost_total;
         self.llm_budget_exhausted_sent |= llm_budget_exhausted;
+        self.prev_errors_recorded = total_errors_recorded;
         self.last_gauges = gauges;
 
         let bucket_seq = self.next_bucket_seq;
@@ -729,6 +815,7 @@ impl WorkerMetricsDeltaExtractor {
             is_final,
             llm_cost_nano_usd: delta_llm_cost,
             llm_budget_exhausted,
+            recent_errors,
         }))
     }
 }
@@ -771,6 +858,7 @@ mod tests {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         };
         let msg2 = MetricsDeltaMsg {
             worker_id: "worker-2".to_string(),
@@ -792,6 +880,7 @@ mod tests {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         };
 
         assert_eq!(merger.merge_delta(&msg1).unwrap(), MergeOutcome::Merged);
@@ -834,6 +923,7 @@ mod tests {
                 is_final: false,
                 llm_cost_nano_usd: 0,
                 llm_budget_exhausted: false,
+                recent_errors: Vec::new(),
             });
             assert!(outcome.buffered_len <= 3);
         }
@@ -897,6 +987,7 @@ mod tests {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         };
         assert_eq!(
             merger.merge_delta(&msg_series_only).unwrap(),
@@ -938,6 +1029,7 @@ mod tests {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         };
         assert_eq!(merger.merge_delta(&msg_both).unwrap(), MergeOutcome::Merged);
         assert_eq!(merger.histogram().len(), 4);
@@ -984,6 +1076,7 @@ mod tests {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         };
         assert!(matches!(
             merger.merge_delta(&msg_bad).unwrap_err(),
@@ -1116,5 +1209,84 @@ scenarios:
         assert_eq!(merger.total_http_reqs(), 2);
         assert_eq!(merger.histogram().len(), 2);
         assert_eq!(merger.finished_worker_count(), 1);
+    }
+
+    #[test]
+    fn recent_errors_merge_idempotently_scrub_secrets_and_enforce_bounds() {
+        let redactor = Redactor::new();
+        redactor.add_global_secret("super_secret_token_999");
+
+        let mut merger = ClusterMetricsMerger::new().unwrap();
+        assert!(merger.recent_errors().is_empty());
+
+        let long_err = format!("{} super_secret_token_999", "x".repeat(600));
+        let msg_w1 = MetricsDeltaMsg {
+            worker_id: "w1".to_string(),
+            run_id: "r1".to_string(),
+            bucket_seq: 1,
+            elapsed_ms: 100,
+            recent_errors: vec![ErrorTailEntry {
+                timestamp_unix_ms: 10,
+                scenario: "scn super_secret_token_999".to_string(),
+                step: "/items?token=secret123&ok=1".to_string(),
+                status: Some(502),
+                error: long_err,
+                worker_id: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            merger
+                .merge_delta_with_redactor(&msg_w1, Some(&redactor))
+                .unwrap(),
+            MergeOutcome::Merged
+        );
+        // Duplicate bucket must not duplicate recent_errors.
+        assert_eq!(
+            merger
+                .merge_delta_with_redactor(&msg_w1, Some(&redactor))
+                .unwrap(),
+            MergeOutcome::DuplicateIgnored
+        );
+        let tail = merger.recent_errors();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].worker_id, "w1");
+        assert!(!tail[0].scenario.contains("super_secret_token_999"));
+        assert!(tail[0].scenario.contains("[REDACTED]"));
+        assert!(!tail[0].step.contains("secret123"));
+        assert!(tail[0].step.contains("[REDACTED]"));
+        assert_eq!(tail[0].error.chars().count(), LIVE_ERROR_MESSAGE_MAX_CHARS);
+        assert!(!tail[0].error.contains("super_secret_token_999"));
+
+        // Push 25 more entries across w2 to verify 20-entry FIFO bound retaining newest 20.
+        let batch: Vec<ErrorTailEntry> = (1..=25)
+            .map(|i| ErrorTailEntry {
+                timestamp_unix_ms: 100 + i,
+                scenario: "s".to_string(),
+                step: format!("step-{i}"),
+                status: Some(500),
+                error: format!("err-{i}"),
+                worker_id: "w2".to_string(),
+            })
+            .collect();
+        let msg_w2 = MetricsDeltaMsg {
+            worker_id: "w2".to_string(),
+            run_id: "r1".to_string(),
+            bucket_seq: 1,
+            elapsed_ms: 200,
+            recent_errors: batch,
+            ..Default::default()
+        };
+        assert_eq!(
+            merger
+                .merge_delta_with_redactor(&msg_w2, Some(&redactor))
+                .unwrap(),
+            MergeOutcome::Merged
+        );
+        let bounded = merger.recent_errors();
+        assert_eq!(bounded.len(), LIVE_ERROR_TAIL_CAP);
+        assert_eq!(bounded[0].step, "step-6");
+        assert_eq!(bounded[19].step, "step-25");
+        assert_eq!(bounded[19].worker_id, "w2");
     }
 }

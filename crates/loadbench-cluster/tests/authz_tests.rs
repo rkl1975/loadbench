@@ -426,13 +426,14 @@ fn cert_structs_debug_is_redacted() {
     let dbg = format!("{ca:?} {ca:#?}");
     assert_no_secret_text(&dbg, &[&ca.cert_pem, &ca.key_pem]);
     assert!(dbg.contains(&ca.fingerprint_sha256));
-    assert!(dbg.contains("<redacted>"));
+    assert!(dbg.contains("[REDACTED]"));
 
     let pair =
         generate_leaf_cert_with_ou(&ca_cert, &ca_key, "w1", OU_WORKER, &[], &[], false, true)
             .unwrap();
     let dbg = format!("{pair:?} {pair:#?}");
     assert_no_secret_text(&dbg, &[&pair.cert_pem, &pair.key_pem]);
+    assert!(dbg.contains("[REDACTED]"));
 
     let pki = generate_cluster_pki_in_memory(&[]).unwrap();
     let dbg = format!("{pki:?} {pki:#?}");
@@ -445,6 +446,7 @@ fn cert_structs_debug_is_redacted() {
             &pki.operator.key_pem,
         ],
     );
+    assert!(dbg.contains("[REDACTED]"));
 
     let dir = temp_dir("dbg");
     let written = write_cluster_certs(&dir, &[], &["w1".to_string()]).unwrap();

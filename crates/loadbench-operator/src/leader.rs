@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
-use k8s_openapi::chrono::{self, Utc};
+use k8s_openapi::jiff::Timestamp;
 use kube::api::PostParams;
 use kube::{Api, Client};
 use tokio::sync::watch;
@@ -43,7 +43,7 @@ fn lease_spec(
     prev: Option<&LeaseSpec>,
     takeover: bool,
 ) -> LeaseSpec {
-    let now = MicroTime(Utc::now());
+    let now = MicroTime(Timestamp::now());
     let secs = i32::try_from(cfg.lease_duration.as_secs().max(1)).unwrap_or(i32::MAX);
     let prev_transitions = prev.and_then(|p| p.lease_transitions).unwrap_or(0);
     let same_holder = prev.and_then(|p| p.holder_identity.as_deref()) == Some(identity);
@@ -66,12 +66,12 @@ fn lease_spec(
     }
 }
 
-fn is_expired(spec: &LeaseSpec, fallback: chrono::Duration) -> bool {
-    let dur = spec
-        .lease_duration_seconds
-        .map_or(fallback, |s| chrono::Duration::seconds(i64::from(s)));
+fn is_expired(spec: &LeaseSpec, fallback: Duration) -> bool {
+    let dur = spec.lease_duration_seconds.map_or(fallback, |s| {
+        Duration::from_secs(u64::try_from(s).unwrap_or(0))
+    });
     match spec.renew_time.as_ref().or(spec.acquire_time.as_ref()) {
-        Some(t) => Utc::now() > t.0 + dur,
+        Some(t) => t.0.checked_add(dur).is_ok_and(|exp| Timestamp::now() > exp),
         None => true,
     }
 }
@@ -90,8 +90,7 @@ async fn try_acquire_or_renew(
     identity: &str,
     cfg: &LeaderConfig,
 ) -> Result<Attempt, kube::Error> {
-    let fallback =
-        chrono::Duration::from_std(cfg.lease_duration).unwrap_or(chrono::Duration::seconds(15));
+    let fallback = cfg.lease_duration;
     let existing = match api.get(lease).await {
         Ok(l) => l,
         Err(e) if api_code(&e) == Some(404) => {

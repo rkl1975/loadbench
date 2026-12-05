@@ -361,6 +361,7 @@ pub fn validate_endpoint_security(
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use ring::digest::{SHA256, digest};
+    use subtle::ConstantTimeEq;
 
     let da = digest(&SHA256, a);
     let db = digest(&SHA256, b);
@@ -368,7 +369,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut hb = [0u8; 32];
     ha.copy_from_slice(da.as_ref());
     hb.copy_from_slice(db.as_ref());
-    authz::ct_eq_32(&ha, &hb)
+    bool::from(ha.ct_eq(&hb))
 }
 
 /// Worker-side `3 * heartbeat_interval` dead-man lease tracker.

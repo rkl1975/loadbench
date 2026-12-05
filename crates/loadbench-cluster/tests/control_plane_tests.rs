@@ -1341,3 +1341,420 @@ async fn mtls_pool_session_binding_is_pruned_on_worker_drop_and_prerun_prune() {
         .unwrap();
     assert_rejected_unauth(&mut pool, "pool-stale", &tok_stale).await;
 }
+
+#[tokio::test]
+async fn force_stop_rpc_broadcasts_force_true_and_escalates_draining_worker() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use loadbench_cluster::data_sync::prepare_worker_spec;
+    use loadbench_cluster::pb::cluster_service_server::{ClusterService, ClusterServiceServer};
+    use loadbench_cluster::pb::{
+        AckUniqueBatchRequest, AckUniqueBatchResponse, ClusterLiveEvent, ControlAck,
+        ControlCommand, FeederBundleChunk, FeederBundleRequest, HeartbeatRequest,
+        HeartbeatResponse, LeaseUniqueBatchRequest, LeaseUniqueBatchResponse, MetricsAck,
+        MetricsDeltaMsg, ObserveClusterRequest, ProtoBundleChunk, ProtoBundleRequest,
+        RegisterWorkerResponse, WasmBundleChunk, WasmBundleRequest,
+    };
+    use loadbench_core::config::{EnvOptions, validate_str_with_env};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+
+    // 1. Direct ForceStop RPC sets StopCommand { force: true } (and Stop sets force: false).
+    let h_rpc = start_coordinator(CoordinatorState::new(
+        "run-force-rpc",
+        Duration::from_millis(100),
+        None,
+    ))
+    .await;
+    let mut c_rpc = client(&h_rpc).await;
+    let mut ctrl_stream = register_and_subscribe(&mut c_rpc, "w-rpc").await;
+
+    let stop_ack = c_rpc
+        .stop(StopRequest {
+            run_id: String::new(),
+            reason: "graceful".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stop_ack.ok);
+    assert_eq!(stop_ack.delivered_workers, 1);
+    match next_command(&mut ctrl_stream).await {
+        control_command::Payload::Stop(cmd) => {
+            assert!(!cmd.force, "Stop must emit force=false");
+            assert_eq!(cmd.reason, "graceful");
+        }
+        other => panic!("expected Stop, got {other:?}"),
+    }
+
+    let force_ack = c_rpc
+        .force_stop(StopRequest {
+            run_id: String::new(),
+            reason: "immediate".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(force_ack.ok);
+    assert_eq!(force_ack.delivered_workers, 1);
+    assert!(force_ack.message.contains("force stopped"));
+    match next_command(&mut ctrl_stream).await {
+        control_command::Payload::Stop(cmd) => {
+            assert!(cmd.force, "ForceStop must emit force=true");
+            assert_eq!(cmd.reason, "immediate");
+        }
+        other => panic!("expected ForceStop, got {other:?}"),
+    }
+    let _ = h_rpc.shutdown.send(true);
+
+    // 2. Live worker session (works in all feature builds, including --no-default-features):
+    //    `Stop { force: false }` triggers stage 1 while keeping `control_stream` open during the
+    //    active run task's drain window; a subsequent `Stop { force: true }` arrives on
+    //    `control_stream` and calls `trigger_hard_stop()` (stage == 2).
+    struct DrainMockCoordinator {
+        ctrl_tx: std::sync::Mutex<Option<mpsc::Sender<Result<ControlCommand, tonic::Status>>>>,
+        ctrl_ready: Arc<Notify>,
+        metrics_draining: Arc<AtomicBool>,
+        release_metrics: Arc<Notify>,
+        heartbeat_calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl ClusterService for DrainMockCoordinator {
+        async fn register_worker(
+            &self,
+            _: tonic::Request<RegisterWorkerRequest>,
+        ) -> Result<tonic::Response<RegisterWorkerResponse>, tonic::Status> {
+            Ok(tonic::Response::new(RegisterWorkerResponse {
+                accepted: true,
+                reason: "ok".to_string(),
+                run_id: "run-drain".to_string(),
+                heartbeat_interval_ms: 30,
+                lease_timeout_ms: 5_000,
+                server_time_unix_ms: 1,
+                worker_session_token: String::new(),
+            }))
+        }
+
+        async fn heartbeat(
+            &self,
+            _: tonic::Request<HeartbeatRequest>,
+        ) -> Result<tonic::Response<HeartbeatResponse>, tonic::Status> {
+            self.heartbeat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(tonic::Response::new(HeartbeatResponse {
+                ok: true,
+                server_time_unix_ms: 1,
+                lease_extended: true,
+                abort: false,
+                abort_reason: String::new(),
+            }))
+        }
+
+        type ControlStreamStream = ReceiverStream<Result<ControlCommand, tonic::Status>>;
+        async fn control_stream(
+            &self,
+            _: tonic::Request<ControlSubscribeRequest>,
+        ) -> Result<tonic::Response<Self::ControlStreamStream>, tonic::Status> {
+            let (tx, rx) = mpsc::channel(16);
+            *self.ctrl_tx.lock().unwrap() = Some(tx);
+            self.ctrl_ready.notify_one();
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+
+        async fn stream_metrics(
+            &self,
+            request: tonic::Request<tonic::Streaming<MetricsDeltaMsg>>,
+        ) -> Result<tonic::Response<MetricsAck>, tonic::Status> {
+            let mut stream = request.into_inner();
+            let mut last_seq = 0;
+            while let Some(msg) = stream.message().await? {
+                last_seq = msg.bucket_seq;
+                if msg.is_final {
+                    self.metrics_draining.store(true, Ordering::SeqCst);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.release_metrics.notified(),
+                    )
+                    .await;
+                }
+            }
+            Ok(tonic::Response::new(MetricsAck {
+                last_bucket_seq: last_seq,
+                accepted: true,
+            }))
+        }
+
+        async fn scale_rate(
+            &self,
+            _: tonic::Request<ScaleRateRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn stop(
+            &self,
+            _: tonic::Request<StopRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn force_stop(
+            &self,
+            _: tonic::Request<StopRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, tonic::Status>>;
+        async fn stream_feeder_bundle(
+            &self,
+            _: tonic::Request<FeederBundleRequest>,
+        ) -> Result<tonic::Response<Self::StreamFeederBundleStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type StreamProtoBundleStream = ReceiverStream<Result<ProtoBundleChunk, tonic::Status>>;
+        async fn stream_proto_bundle(
+            &self,
+            _: tonic::Request<ProtoBundleRequest>,
+        ) -> Result<tonic::Response<Self::StreamProtoBundleStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type StreamWasmBundleStream = ReceiverStream<Result<WasmBundleChunk, tonic::Status>>;
+        async fn stream_wasm_bundle(
+            &self,
+            _: tonic::Request<WasmBundleRequest>,
+        ) -> Result<tonic::Response<Self::StreamWasmBundleStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn lease_unique_batch(
+            &self,
+            _: tonic::Request<LeaseUniqueBatchRequest>,
+        ) -> Result<tonic::Response<LeaseUniqueBatchResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn ack_unique_batch(
+            &self,
+            _: tonic::Request<AckUniqueBatchRequest>,
+        ) -> Result<tonic::Response<AckUniqueBatchResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn pause(
+            &self,
+            _: tonic::Request<PauseRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn resume(
+            &self,
+            _: tonic::Request<ResumeRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type ObserveClusterStream = ReceiverStream<Result<ClusterLiveEvent, tonic::Status>>;
+        async fn observe_cluster(
+            &self,
+            _: tonic::Request<ObserveClusterRequest>,
+        ) -> Result<tonic::Response<Self::ObserveClusterStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "30s"
+scenarios:
+  - name: "s1"
+    steps:
+      - name: "hit"
+        get: "/ok"
+"#
+    );
+    let validated = validate_str_with_env(
+        &yaml,
+        &std::collections::BTreeMap::<String, String>::new(),
+        EnvOptions {
+            allow_unresolved_env: false,
+        },
+    )
+    .unwrap();
+    let worker_spec = prepare_worker_spec(&validated.spec.unwrap()).unwrap();
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let ctrl_ready = Arc::new(Notify::new());
+    let metrics_draining = Arc::new(AtomicBool::new(false));
+    let release_metrics = Arc::new(Notify::new());
+    let heartbeat_calls = Arc::new(AtomicUsize::new(0));
+    let mock_svc = Arc::new(DrainMockCoordinator {
+        ctrl_tx: std::sync::Mutex::new(None),
+        ctrl_ready: Arc::clone(&ctrl_ready),
+        metrics_draining: Arc::clone(&metrics_draining),
+        release_metrics: Arc::clone(&release_metrics),
+        heartbeat_calls: Arc::clone(&heartbeat_calls),
+    });
+    let (mock_tx, mut mock_rx) = watch::channel(false);
+    let svc_clone = Arc::clone(&mock_svc);
+    let mock_server = tokio::spawn(async move {
+        let incoming = TcpListenerStream::new(mock_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(ClusterServiceServer::from_arc(svc_clone))
+            .serve_with_incoming_shutdown(incoming, async move {
+                while !*mock_rx.borrow() {
+                    if mock_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+        None,
+        &OperatorCliOverrides {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w_state = Arc::new(WorkerRuntimeState::new("w-drain"));
+    let (w_tx, w_rx) = watch::channel(false);
+    let mock_sec = plaintext_security(mock_addr);
+    let w_handle = tokio::spawn({
+        let w_state = Arc::clone(&w_state);
+        async move { run_worker_session(&mock_sec, "w-drain".to_string(), ceiling, w_state, w_rx).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), ctrl_ready.notified())
+        .await
+        .expect("worker subscribed to control_stream");
+    let ctrl_tx = mock_svc.ctrl_tx.lock().unwrap().take().unwrap();
+
+    let mut cmd = start_cmd("run-drain");
+    cmd.spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+    cmd.target_url = worker_spec.target.clone();
+    cmd.rate_per_sec = 0;
+    cmd.vus = 1;
+    cmd.max_in_flight = 4;
+    cmd.max_rps = 0;
+    cmd.duration_ms = 30_000;
+    ctrl_tx
+        .send(Ok(loadbench_cluster::pb::ControlCommand {
+            command_seq: 1,
+            payload: Some(control_command::Payload::StartRun(cmd)),
+        }))
+        .await
+        .unwrap();
+
+    let shutdown_signal = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(sig) = w_state
+                .active_runner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|r| Arc::clone(r.shutdown_signal()))
+            {
+                break sig;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("active runner installed");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Send graceful Stop { force: false }.
+    ctrl_tx
+        .send(Ok(loadbench_cluster::pb::ControlCommand {
+            command_seq: 2,
+            payload: Some(control_command::Payload::Stop(
+                loadbench_cluster::pb::StopCommand {
+                    run_id: "run-drain".to_string(),
+                    reason: "graceful".to_string(),
+                    force: false,
+                },
+            )),
+        }))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shutdown_signal.stage() < 1 || !metrics_draining.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("graceful stop reached stage 1 while run task is draining");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(shutdown_signal.stage(), 1);
+    assert!(
+        !w_handle.is_finished(),
+        "control_stream must remain open while active_run_task drains within 5s grace window"
+    );
+
+    // Send ForceStop { force: true } on the still-open control_stream.
+    ctrl_tx
+        .send(Ok(loadbench_cluster::pb::ControlCommand {
+            command_seq: 3,
+            payload: Some(control_command::Payload::Stop(
+                loadbench_cluster::pb::StopCommand {
+                    run_id: "run-drain".to_string(),
+                    reason: "force".to_string(),
+                    force: true,
+                },
+            )),
+        }))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shutdown_signal.stage() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("StopCommand { force: true } must call trigger_hard_stop() (stage 2)");
+
+    release_metrics.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), w_handle)
+        .await
+        .expect("worker exited cleanly after ForceStop")
+        .unwrap()
+        .unwrap();
+
+    let _ = w_tx.send(true);
+    let _ = mock_tx.send(true);
+    let _ = mock_server.await;
+    target_task.abort();
+}

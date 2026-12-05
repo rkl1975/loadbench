@@ -342,8 +342,15 @@ async fn plaintext_coordinator_enforces_oidc_rbac_matrix_on_control_rpcs() {
             Code::PermissionDenied
         ]
     );
+    // Stop & ForceStop with viewer are rejected (PermissionDenied).
     let err = c
         .stop(with_bearer(stop_req(), Some(&viewer)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert!(!err.message().contains(&viewer), "token must not be echoed");
+    let err = c
+        .force_stop(with_bearer(stop_req(), Some(&viewer)))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::PermissionDenied);
@@ -406,9 +413,16 @@ async fn plaintext_coordinator_enforces_oidc_rbac_matrix_on_control_rpcs() {
         Code::Unauthenticated
     );
 
-    // Stop with operator/admin succeeds.
+    // Stop and ForceStop with operator/admin succeed.
     let op = idp.token(json!(["operator"]));
     c.stop(with_bearer(stop_req(), Some(&op))).await.unwrap();
+    c.force_stop(with_bearer(stop_req(), Some(&op)))
+        .await
+        .unwrap();
+    let admin = idp.token(json!(["admin"]));
+    c.force_stop(with_bearer(stop_req(), Some(&admin)))
+        .await
+        .unwrap();
 
     // Worker RPCs are unaffected by OIDC (plaintext: no bearer needed).
     let reg = c
@@ -544,12 +558,20 @@ async fn mtls_coordinator_with_oidc_keeps_operator_cert_admin_and_worker_isolati
         control_codes(&mut op, None).await,
         [Code::Ok, Code::Ok, fp, fp]
     );
+    op.force_stop(stop_req()).await.unwrap();
 
     // Worker certificate never authorizes control RPCs, even with an admin bearer token.
     let mut w = m.with_cert(&m.worker).await;
     assert_eq!(
         control_codes(&mut w, Some(&admin)).await,
         [Code::PermissionDenied; 4]
+    );
+    assert_eq!(
+        w.force_stop(with_bearer(stop_req(), Some(&admin)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
     );
     // ...and worker RPCs keep working for it without any bearer token.
     let reg = w

@@ -80,6 +80,7 @@ pub fn render_html_report_with_baseline(
     render_header(&mut out, &scrubbed_report);
     render_summary_cards(&mut out, &scrubbed_report);
     render_health_section(&mut out, &scrubbed_report);
+    render_llm_cost_section(&mut out, &scrubbed_report);
     render_timeseries_section(&mut out, &scrubbed_report, scrubbed_baseline.is_some());
     render_metrics_table(&mut out, &scrubbed_report);
     render_thresholds_section(&mut out, &scrubbed_report);
@@ -308,6 +309,74 @@ fn render_health_section(out: &mut String, report: &RunReport) {
     let _ = writeln!(out, "</div>");
     for w in warnings {
         let _ = writeln!(out, "<div class=\"alert-warn\">{}</div>", escape_html(&w));
+    }
+    let _ = writeln!(out, "</section>");
+}
+
+fn render_llm_cost_section(out: &mut String, report: &RunReport) {
+    let Some(cost) = &report.summary.llm_cost else {
+        return;
+    };
+    let spend = format!(
+        "${:.6} ({} nano-USD)",
+        cost.estimated_cost_usd, cost.estimated_cost_nano_usd
+    );
+    let cap = match (
+        cost.max_estimated_cost_usd,
+        cost.max_estimated_cost_nano_usd,
+    ) {
+        (Some(usd), Some(nano)) => format!("${usd:.6} ({nano} nano-USD)"),
+        (None, Some(nano)) => format!("{nano} nano-USD"),
+        (Some(usd), None) => format!("${usd:.6}"),
+        (None, None) => "none".to_string(),
+    };
+    let reserved = format!("{} nano-USD", cost.reserved_nano_usd);
+    let exhausted_cls = if cost.budget_exhausted {
+        " class=\"status-fail\""
+    } else {
+        ""
+    };
+
+    let _ = writeln!(out, "<section class=\"panel\">");
+    let _ = writeln!(out, "<h2>LLM Cost Summary</h2>");
+    let _ = writeln!(out, "<div class=\"health-grid\">");
+    let _ = writeln!(
+        out,
+        "<div><span class=\"muted\">Estimated Spend:</span> <strong>{}</strong></div>",
+        escape_html(&spend)
+    );
+    let _ = writeln!(
+        out,
+        "<div><span class=\"muted\">Cost Cap:</span> <strong>{}</strong></div>",
+        escape_html(&cap)
+    );
+    let _ = writeln!(
+        out,
+        "<div><span class=\"muted\">Calls Settled:</span> <strong>{}</strong></div>",
+        cost.calls_settled
+    );
+    let _ = writeln!(
+        out,
+        "<div><span class=\"muted\">Reservations Denied:</span> <strong>{}</strong></div>",
+        cost.reservations_denied
+    );
+    let _ = writeln!(
+        out,
+        "<div><span class=\"muted\">Outstanding Reserved:</span> <strong>{}</strong></div>",
+        escape_html(&reserved)
+    );
+    let _ = writeln!(
+        out,
+        "<div><span class=\"muted\">Budget Exhausted:</span> <strong{}>{}</strong></div>",
+        exhausted_cls, cost.budget_exhausted
+    );
+    let _ = writeln!(out, "</div>");
+    if cost.budget_exhausted {
+        let _ = writeln!(
+            out,
+            "<div class=\"alert-warn\">{}</div>",
+            escape_html("LLM cost cap was exhausted; run stopped gracefully.")
+        );
     }
     let _ = writeln!(out, "</section>");
 }
@@ -836,5 +905,56 @@ mod tests {
         // Tooltip rendering must not interpolate untrusted timestamp via innerHTML.
         assert!(!html.contains("tooltip.innerHTML"));
         assert!(html.contains("tooltip.replaceChildren"));
+        assert!(!html.contains("LLM Cost Summary"));
+    }
+
+    #[test]
+    fn html_report_renders_llm_cost_panel_when_present_and_omits_when_none() {
+        use loadbench_core::safety::LlmCostSummary;
+
+        let redactor = Redactor::new();
+
+        let none_report = sample_report();
+        let html_none = render_html_report(&none_report, None, &redactor).unwrap();
+        assert!(!html_none.contains("LLM Cost Summary"));
+
+        let mut capped = sample_report();
+        capped.summary.llm_cost = Some(LlmCostSummary {
+            estimated_cost_nano_usd: 150_000,
+            estimated_cost_usd: 0.000_150,
+            max_estimated_cost_nano_usd: Some(200_000),
+            max_estimated_cost_usd: Some(0.000_200),
+            reserved_nano_usd: 1_250,
+            calls_settled: 6,
+            reservations_denied: 2,
+            budget_exhausted: true,
+        });
+        let html_capped = render_html_report(&capped, None, &redactor).unwrap();
+        assert!(html_capped.contains("LLM Cost Summary"));
+        assert!(html_capped.contains("$0.000150 (150000 nano-USD)"));
+        assert!(html_capped.contains("$0.000200 (200000 nano-USD)"));
+        assert!(html_capped.contains("Calls Settled:</span> <strong>6</strong>"));
+        assert!(html_capped.contains("Reservations Denied:</span> <strong>2</strong>"));
+        assert!(html_capped.contains("1250 nano-USD"));
+        assert!(html_capped.contains("class=\"status-fail\">true</strong>"));
+        assert!(html_capped.contains("LLM cost cap was exhausted"));
+
+        let mut uncapped = sample_report();
+        uncapped.summary.llm_cost = Some(LlmCostSummary {
+            estimated_cost_nano_usd: 42_000,
+            estimated_cost_usd: 0.000_042,
+            max_estimated_cost_nano_usd: None,
+            max_estimated_cost_usd: None,
+            reserved_nano_usd: 0,
+            calls_settled: 3,
+            reservations_denied: 0,
+            budget_exhausted: false,
+        });
+        let html_uncapped = render_html_report(&uncapped, None, &redactor).unwrap();
+        assert!(html_uncapped.contains("LLM Cost Summary"));
+        assert!(html_uncapped.contains("$0.000042 (42000 nano-USD)"));
+        assert!(html_uncapped.contains("Cost Cap:</span> <strong>none</strong>"));
+        assert!(html_uncapped.contains("Budget Exhausted:</span> <strong>false</strong>"));
+        assert!(!html_uncapped.contains("LLM cost cap was exhausted"));
     }
 }

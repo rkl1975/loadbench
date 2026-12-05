@@ -18,6 +18,7 @@ service ClusterService {
   // Separate control RPCs to adjust rate or stop an active run immediately.
   rpc ScaleRate(ScaleRateRequest) returns (ControlAck);
   rpc Stop(StopRequest) returns (ControlAck);
+  rpc ForceStop(StopRequest) returns (ControlAck);
 
   // Stream a local feeder bundle in <= 1 MB chunks to a worker.
   rpc StreamFeederBundle(FeederBundleRequest) returns (stream FeederBundleChunk);
@@ -244,6 +245,7 @@ message ScaleRateCommand {
 message StopCommand {
   string run_id = 1;
   string reason = 2;
+  bool force = 3;
 }
 
 message HeartbeatPingCommand {
@@ -257,6 +259,15 @@ message SeriesMetricsDelta {
   string status_class = 3; // "1xx" | "2xx" | "3xx" | "4xx" | "5xx" | "error"
   bytes hdr_histogram_v2_deflate = 4;
   uint64 overflow_count = 5;
+}
+
+message ErrorTailEntry {
+  uint64 timestamp_unix_ms = 1;
+  string scenario = 2;
+  string step = 3;
+  optional uint32 status = 4;
+  string error = 5;
+  string worker_id = 6;
 }
 
 message MetricsDeltaMsg {
@@ -281,6 +292,7 @@ message MetricsDeltaMsg {
   uint64 llm_cost_nano_usd = 18;
   // The worker's sharded LLM cost cap is exhausted (its cost circuit breaker tripped).
   bool llm_budget_exhausted = 19;
+  repeated ErrorTailEntry recent_errors = 20;
 }
 
 message MetricsAck {
@@ -421,4 +433,5 @@ message ClusterLiveEvent {
   bool llm_budget_exhausted = 21;
   bool paused = 22;
   string abort_reason = 23;
+  repeated ErrorTailEntry recent_errors = 24;
 }

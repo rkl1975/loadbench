@@ -78,6 +78,7 @@ fn cost_delta(
         is_final: false,
         llm_cost_nano_usd: cost,
         llm_budget_exhausted: exhausted,
+        recent_errors: Vec::new(),
     }
 }
 

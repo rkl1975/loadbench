@@ -691,6 +691,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         },
         // Duplicate (worker-1, 1) packet
         MetricsDeltaMsg {
@@ -713,6 +714,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         },
     ];
     let deltas_w2 = vec![
@@ -737,6 +739,7 @@ async fn multi_worker_stream_metrics_dedup_and_global_abort_on() {
             is_final: false,
             llm_cost_nano_usd: 0,
             llm_budget_exhausted: false,
+            recent_errors: Vec::new(),
         },
     ];
 
@@ -3959,6 +3962,12 @@ async fn truncated_proto_bundle_stream_returns_incomplete_bundle_error() {
         ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
+        async fn force_stop(
+            &self,
+            _: tonic::Request<StopRequest>,
+        ) -> Result<tonic::Response<ControlAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
         type StreamFeederBundleStream = ReceiverStream<Result<FeederBundleChunk, tonic::Status>>;
         async fn stream_feeder_bundle(
             &self,
@@ -4530,6 +4539,7 @@ async fn reap_dropped_workers_handles_lease_expiry_closed_stream_and_ignores_fin
         is_final: true,
         llm_cost_nano_usd: 0,
         llm_budget_exhausted: false,
+        recent_errors: Vec::new(),
     };
     c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
         .await
@@ -4927,6 +4937,7 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
         is_final: true,
         llm_cost_nano_usd: 0,
         llm_budget_exhausted: false,
+        recent_errors: Vec::new(),
     };
     c_live
         .stream_metrics(tokio_stream::iter(vec![final_msg]))
@@ -5136,6 +5147,7 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
         is_final: true,
         llm_cost_nano_usd: 0,
         llm_budget_exhausted: false,
+        recent_errors: Vec::new(),
     };
     c_live
         .stream_metrics(tokio_stream::iter(vec![final_msg]))
@@ -5287,6 +5299,7 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
         is_final: true,
         llm_cost_nano_usd: 0,
         llm_budget_exhausted: false,
+        recent_errors: Vec::new(),
     };
     c1.stream_metrics(tokio_stream::iter(vec![final_msg]))
         .await
@@ -6640,6 +6653,137 @@ async fn mtls_reload_ignores_stale_or_out_of_order_secret_set_versions_and_coord
         other => panic!("expected SecretSet v3, got {other:?}"),
     }
     drop((client, ctrl));
+    let _ = coord_tx.send(true);
+    let _ = coord_handle.await;
+}
+
+#[tokio::test]
+async fn cross_worker_redacted_error_tails_stream_into_live_event_and_snapshot() {
+    use loadbench_cluster::observe::live_event_to_snapshot;
+    use loadbench_cluster::pb::{
+        ErrorTailEntry as PbErrorTailEntry, MetricsDeltaMsg, RegisterWorkerRequest,
+    };
+
+    let coord_state = Arc::new(CoordinatorState::new(
+        "run-err-tail",
+        Duration::from_millis(100),
+        None,
+    ));
+    coord_state
+        .set_env_taint_secrets(vec!["cluster_super_secret_token_42".to_string()])
+        .await;
+
+    let (coord_tx, coord_rx) = watch::channel(false);
+    let (addr, coord_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        None,
+        coord_rx,
+    )
+    .await
+    .unwrap();
+
+    let sec = EndpointSecurityConfig {
+        endpoint: format!("http://{addr}"),
+        token: None,
+        allow_insecure_http: true,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        ca_pin_sha256: None,
+    };
+    let (mut c1, _) = connect_coordinator_client(&sec).await.unwrap();
+    let (mut c2, _) = connect_coordinator_client(&sec).await.unwrap();
+    for (c, id) in [(&mut c1, "w-tail-1"), (&mut c2, "w-tail-2")] {
+        assert!(
+            c.register_worker(RegisterWorkerRequest {
+                worker_id: id.to_string(),
+                join_token: String::new(),
+                max_rps_cap: 0,
+                max_in_flight_cap: 0,
+                client_time_unix_ms: 1,
+                features: None,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+        );
+    }
+
+    let delta_1 = MetricsDeltaMsg {
+        worker_id: "w-tail-1".to_string(),
+        run_id: "run-err-tail".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 100,
+        http_reqs: 1,
+        http_req_failed: 1,
+        recent_errors: vec![PbErrorTailEntry {
+            timestamp_unix_ms: 1_001,
+            scenario: "checkout".to_string(),
+            step: "pay?token=cluster_super_secret_token_42".to_string(),
+            status: Some(502),
+            error: "gateway rejected cluster_super_secret_token_42".to_string(),
+            worker_id: String::new(),
+        }],
+        ..Default::default()
+    };
+    let delta_2 = MetricsDeltaMsg {
+        worker_id: "w-tail-2".to_string(),
+        run_id: "run-err-tail".to_string(),
+        bucket_seq: 1,
+        elapsed_ms: 120,
+        http_reqs: 1,
+        http_req_failed: 1,
+        recent_errors: vec![PbErrorTailEntry {
+            timestamp_unix_ms: 1_002,
+            scenario: "browse".to_string(),
+            step: "list".to_string(),
+            status: Some(503),
+            error: "upstream busy".to_string(),
+            worker_id: "w-tail-2".to_string(),
+        }],
+        ..Default::default()
+    };
+
+    c1.stream_metrics(tokio_stream::iter(vec![delta_1]))
+        .await
+        .unwrap();
+    c2.stream_metrics(tokio_stream::iter(vec![delta_2]))
+        .await
+        .unwrap();
+
+    let ev = coord_state.live_event().await;
+    assert_eq!(ev.recent_errors.len(), 2);
+    assert_eq!(ev.recent_errors[0].worker_id, "w-tail-1");
+    assert!(
+        !ev.recent_errors[0]
+            .step
+            .contains("cluster_super_secret_token_42")
+    );
+    assert!(ev.recent_errors[0].step.contains("[REDACTED]"));
+    assert!(
+        !ev.recent_errors[0]
+            .error
+            .contains("cluster_super_secret_token_42")
+    );
+    assert!(ev.recent_errors[0].error.contains("[REDACTED]"));
+    assert_eq!(ev.recent_errors[1].worker_id, "w-tail-2");
+    assert_eq!(ev.recent_errors[1].error, "upstream busy");
+
+    let snap = live_event_to_snapshot(&ev);
+    assert_eq!(snap.recent_errors.len(), 2);
+    assert_eq!(snap.recent_errors[0].status, Some(502));
+    assert!(snap.recent_errors[0].error.contains("[REDACTED]"));
+    assert!(
+        !snap.recent_errors[0]
+            .error
+            .contains("cluster_super_secret_token_42")
+    );
+    assert_eq!(snap.recent_errors[1].status, Some(503));
+    assert_eq!(snap.recent_errors[1].error, "upstream busy");
+
+    drop((c1, c2));
     let _ = coord_tx.send(true);
     let _ = coord_handle.await;
 }

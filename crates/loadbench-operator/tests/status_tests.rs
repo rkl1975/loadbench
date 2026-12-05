@@ -373,7 +373,7 @@ fn phase_transitions_populate_timestamps_and_conditions() {
     assert_eq!(s2.start_time.as_deref(), Some("2023-11-14T22:13:20Z"));
     let ready2 = s2.conditions.iter().find(|c| c.type_ == "Ready").unwrap();
     assert_eq!(ready2.status, "True");
-    assert_eq!(ready2.last_transition_time.0.timestamp(), 1_700_000_010);
+    assert_eq!(ready2.last_transition_time.0.as_second(), 1_700_000_010);
 
     let mut e_running2 = ev("running", false);
     e_running2.timestamp_unix_ms = 1_700_000_020_000;

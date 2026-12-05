@@ -1173,9 +1173,9 @@ struct RunnerRuntime {
 }
 
 /// Maximum number of error-ring tail entries exposed in [`LiveMetricsSnapshot::recent_errors`].
-const LIVE_ERROR_TAIL_CAP: usize = 20;
+pub const LIVE_ERROR_TAIL_CAP: usize = 20;
 /// Maximum characters of a redacted error message exposed in a live error-tail entry.
-const LIVE_ERROR_MESSAGE_MAX_CHARS: usize = 512;
+pub const LIVE_ERROR_MESSAGE_MAX_CHARS: usize = 512;
 
 /// Per-step live latency accumulator: merged histogram and error-class sample count.
 type StepAccumulator = (Option<Histogram<u64>>, u64);
@@ -2055,6 +2055,33 @@ impl ScenarioRunner {
     #[must_use]
     pub fn shutdown_signal(&self) -> &Arc<ShutdownSignal> {
         &self.runtime.shutdown_signal
+    }
+
+    /// Access the runner's [`Redactor`] for defense-in-depth scrubbing of exported telemetry.
+    #[must_use]
+    pub fn redactor(&self) -> &Redactor {
+        &self.runtime.redactor
+    }
+
+    /// Atomically read up to [`LIVE_ERROR_TAIL_CAP`] newest redacted error-tail entries added
+    /// since `prev_total`, returning `(total_recorded, entries)` (oldest first).
+    #[must_use]
+    pub fn error_tail_since(&self, prev_total: u64) -> (u64, Vec<ErrorTailEntry>) {
+        let (total, records) = self
+            .runtime
+            .error_ring
+            .snapshot_since(prev_total, LIVE_ERROR_TAIL_CAP);
+        let entries = records
+            .into_iter()
+            .map(|r| ErrorTailEntry {
+                timestamp_ms: r.timestamp_ms,
+                scenario: r.scenario,
+                step: r.step,
+                status: r.status,
+                error: r.error.chars().take(LIVE_ERROR_MESSAGE_MAX_CHARS).collect(),
+            })
+            .collect();
+        (total, entries)
     }
 
     /// Access the rotating mTLS client certificate resolver (`auth.mtls_client_rotation`),
@@ -7694,6 +7721,7 @@ async fn run_sse_or_llm(
                         handlers,
                         connector: &rt.protocol_connector,
                         vu_id,
+                        redactor: Some(&rt.redactor),
                     });
             let tools: &dyn crate::engine::agentic::ToolExecutor = match &dispatcher {
                 Some(d) => d,
@@ -7777,6 +7805,10 @@ impl crate::engine::llm_exec::LlmOutcomeSink for RunnerLlmSink<'_> {
 
     fn stop_watch(&self) -> Option<watch::Receiver<u8>> {
         Some(self.rt.shutdown_signal.subscribe())
+    }
+
+    fn redactor(&self) -> Option<&crate::safety::Redactor> {
+        Some(&self.rt.redactor)
     }
 }
 

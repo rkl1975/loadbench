@@ -200,10 +200,33 @@ impl McpClient {
         arguments: Value,
         max_result_bytes: usize,
     ) -> Result<McpToolResult, McpClientError> {
+        self.call_tool_redacted(connector, vu_id, name, arguments, max_result_bytes, None)
+            .await
+    }
+
+    /// Call MCP tool `name` with `arguments`, scrubbing the flattened result via `redactor`
+    /// (when `Some`) *before* cutting to `max_result_bytes` so secrets spanning the truncation
+    /// boundary cannot be sliced into an unmatchable prefix.
+    pub async fn call_tool_redacted(
+        &self,
+        connector: &ProtocolConnector,
+        vu_id: u64,
+        name: &str,
+        arguments: Value,
+        max_result_bytes: usize,
+        redactor: Option<&crate::safety::Redactor>,
+    ) -> Result<McpToolResult, McpClientError> {
         let limit = self.timeout.unwrap_or_else(|| connector.timeouts().request);
         tokio::time::timeout(
             limit,
-            self.call_tool_inner(connector, vu_id, name, arguments, max_result_bytes),
+            self.call_tool_inner(
+                connector,
+                vu_id,
+                name,
+                arguments,
+                max_result_bytes,
+                redactor,
+            ),
         )
         .await
         .map_err(|_| McpClientError::Timeout {
@@ -218,6 +241,7 @@ impl McpClient {
         name: &str,
         arguments: Value,
         max_result_bytes: usize,
+        redactor: Option<&crate::safety::Redactor>,
     ) -> Result<McpToolResult, McpClientError> {
         let params = json!({ "name": name, "arguments": arguments });
         let mut retried = false;
@@ -246,7 +270,9 @@ impl McpClient {
                     self.reset_session(&session).await;
                 }
                 Err(e) => return Err(e),
-                Ok((_, result)) => return tool_result_text(&result, max_result_bytes),
+                Ok((_, result)) => {
+                    return tool_result_text_redacted(&result, max_result_bytes, redactor);
+                }
             }
         }
     }
@@ -526,6 +552,16 @@ pub fn tool_result_text(
     result: &Value,
     max_result_bytes: usize,
 ) -> Result<McpToolResult, McpClientError> {
+    tool_result_text_redacted(result, max_result_bytes, None)
+}
+
+/// Flatten a `tools/call` result, scrubbing through `redactor` (if `Some`) *before* cutting
+/// to `max_result_bytes` so secrets spanning the truncation boundary are redacted intact.
+pub fn tool_result_text_redacted(
+    result: &Value,
+    max_result_bytes: usize,
+    redactor: Option<&crate::safety::Redactor>,
+) -> Result<McpToolResult, McpClientError> {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -555,8 +591,10 @@ pub fn tool_result_text(
             (Some("text"), Some(Value::String(text))) => content.push_str(text),
             _ => content.push_str(&part.to_string()),
         }
-        // Stop early: no need to build more than the cap (plus one char to detect truncation).
-        if content.len() > max_result_bytes {
+        // Without a redactor, stop early once the cap is exceeded. With a redactor, flatten
+        // the full (already `max_response_bytes`-bounded) result so secrets spanning
+        // `max_result_bytes` are scrubbed intact before truncation.
+        if redactor.is_none() && content.len() > max_result_bytes {
             break;
         }
     }
@@ -564,6 +602,9 @@ pub fn tool_result_text(
         && let Some(structured) = result.get("structuredContent")
     {
         content = structured.to_string();
+    }
+    if let Some(r) = redactor {
+        content = r.scrub_str(&content);
     }
     let truncated = truncate_on_char_boundary(&mut content, max_result_bytes);
     Ok(McpToolResult {
@@ -708,6 +749,29 @@ mod tests {
         assert_eq!(
             media_type("Text/Event-Stream; charset=utf-8"),
             "text/event-stream"
+        );
+    }
+
+    #[test]
+    fn tool_result_text_redacted_scrubs_secrets_spanning_cap() {
+        let secret = "sk_mcp_boundary_secret_12345678";
+        let redactor = crate::safety::Redactor::new();
+        redactor.add_global_secret(secret);
+        let res = tool_result_text_redacted(
+            &json!({ "content": [
+                { "type": "text", "text": "prefix_012345678_" },
+                { "type": "text", "text": format!("mid_{secret}_tail") }
+            ]}),
+            32,
+            Some(&redactor),
+        )
+        .unwrap();
+        assert!(res.truncated);
+        assert!(res.content.len() <= 32, "{}", res.content);
+        assert!(!res.content.contains("sk_mcp_"), "{}", res.content);
+        assert_eq!(
+            res.content,
+            format!("prefix_012345678_\nmid_{}", crate::safety::REDACTED)
         );
     }
 }

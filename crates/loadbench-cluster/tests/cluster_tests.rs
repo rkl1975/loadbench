@@ -1586,7 +1586,7 @@ mod protocol_cluster_tests {
                             })
                         }
                     }
-                    let codec = tonic::codec::ProstCodec::<EchoMsg, EchoMsg>::default();
+                    let codec = tonic_prost::ProstCodec::<EchoMsg, EchoMsg>::default();
                     let mut grpc = tonic::server::Grpc::new(codec);
                     let resp = grpc.unary(UnaryImpl(calls), req).await;
                     Ok(resp)

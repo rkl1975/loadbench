@@ -404,6 +404,74 @@ def check_docs_and_agents(errors: list[str]) -> None:
         )
 
 
+def check_feature_matrix_parity(errors: list[str], root: Path = ROOT) -> None:
+    cli_manifest = root / "crates" / "loadbench-cli" / "Cargo.toml"
+    justfile_path = root / "justfile"
+    ci_path = root / ".github" / "workflows" / "ci.yml"
+
+    if not cli_manifest.is_file():
+        errors.append("crates/loadbench-cli/Cargo.toml: missing manifest for feature parity check")
+        return
+    cli_data = tomllib.loads(cli_manifest.read_text(encoding="utf-8"))
+    features_tbl = cli_data.get("features")
+    if not isinstance(features_tbl, dict):
+        errors.append("crates/loadbench-cli/Cargo.toml: missing [features] table")
+        return
+    cli_features = {k for k in features_tbl.keys() if k != "default"}
+
+    if not justfile_path.is_file():
+        errors.append("justfile: missing file for feature parity check")
+    else:
+        just_text = justfile_path.read_text(encoding="utf-8")
+        jm = re.search(r'(?m)^optional_features\s*:=\s*"([^"]+)"', just_text)
+        if not jm:
+            errors.append('justfile: missing `optional_features := "..."` variable')
+        else:
+            just_tokens = jm.group(1).split()
+            just_features = set(just_tokens)
+            if len(just_tokens) != len(just_features):
+                errors.append("justfile: duplicate entries in optional_features")
+            missing_just = sorted(cli_features - just_features)
+            extra_just = sorted(just_features - cli_features)
+            if missing_just:
+                errors.append(
+                    f"justfile: optional_features missing loadbench-cli features {missing_just}"
+                )
+            if extra_just:
+                errors.append(
+                    f"justfile: optional_features has unknown features not in loadbench-cli {extra_just}"
+                )
+            if just_text.count("{{optional_features}}") < 2:
+                errors.append(
+                    "justfile: verify recipe must loop {{optional_features}} for both clippy and test"
+                )
+
+    if not ci_path.is_file():
+        errors.append(".github/workflows/ci.yml: missing file for feature parity check")
+    else:
+        ci_text = ci_path.read_text(encoding="utf-8")
+        cm = re.search(r"(?m)^\s*for feat in ([^;\n]+);\s*do\s*$", ci_text)
+        if not cm:
+            errors.append(
+                ".github/workflows/ci.yml: missing `for feat in ...; do` loop in feature-clippy"
+            )
+        else:
+            ci_tokens = cm.group(1).split()
+            ci_features = set(ci_tokens)
+            if len(ci_tokens) != len(ci_features):
+                errors.append(".github/workflows/ci.yml: duplicate entries in feature-clippy loop")
+            missing_ci = sorted(cli_features - ci_features)
+            extra_ci = sorted(ci_features - cli_features)
+            if missing_ci:
+                errors.append(
+                    f".github/workflows/ci.yml: feature-clippy missing loadbench-cli features {missing_ci}"
+                )
+            if extra_ci:
+                errors.append(
+                    f".github/workflows/ci.yml: feature-clippy has unknown features not in loadbench-cli {extra_ci}"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_rust_toolchain_and_cargo(errors)
@@ -411,6 +479,7 @@ def main() -> int:
     check_yaml_and_workflows(errors)
     check_dependabot(errors)
     check_docs_and_agents(errors)
+    check_feature_matrix_parity(errors)
 
     if errors:
         for err in errors:
@@ -423,6 +492,7 @@ def main() -> int:
     print("ok   GitHub workflows & action.yml (40-char SHA pins, permissions: {}, manual release/bench triggers)")
     print("ok   .github/dependabot.yml (cargo, github-actions, docker ecosystems complete)")
     print("ok   active docs & AGENTS.md (no stale hardcoded versions, build-safety & toolchain rules documented)")
+    print("ok   feature-matrix parity (loadbench-cli [features], justfile, .github/workflows/ci.yml)")
     print("check-hygiene passed: 0 error(s)")
     return 0
 

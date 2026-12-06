@@ -1,4 +1,5 @@
 export RUST_TEST_THREADS := env("RUST_TEST_THREADS", "1")
+optional_features := "protocols http3 telemetry scripting wasm-hooks object-store mcp cluster llm dashboard tui"
 
 default:
     @just --list
@@ -41,45 +42,19 @@ verify:
     cargo fmt --all -- --check
     cargo clippy --workspace --exclude loadbench-operator --all-targets -- -D warnings
     cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features protocols -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features http3 -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features telemetry -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features scripting -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features wasm-hooks -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features object-store -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features mcp -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features cluster -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features llm -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features dashboard -- -D warnings
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features tui -- -D warnings
+    for feat in {{optional_features}}; do
+      cargo clippy --workspace --exclude loadbench-operator --all-targets --features "${feat}" -- -D warnings
+    done
     cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
     cargo clippy -p loadbench-operator --all-targets -- -D warnings
     rm -f "${bin_path}"
     cargo test --workspace --exclude loadbench-operator --no-default-features
     rm -f "${bin_path}"
     cargo test --workspace --exclude loadbench-operator
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features protocols
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features http3
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features telemetry
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features scripting
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features wasm-hooks
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features object-store
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features mcp
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features cluster
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features llm
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features dashboard
-    rm -f "${bin_path}"
-    cargo test --workspace --exclude loadbench-operator --features tui
+    for feat in {{optional_features}}; do
+      rm -f "${bin_path}"
+      cargo test --workspace --exclude loadbench-operator --features "${feat}"
+    done
     rm -f "${bin_path}"
     cargo test --workspace --exclude loadbench-operator --all-features
     rm -f "${bin_path}"

@@ -356,7 +356,12 @@ fn repeat_values_for(report: &RunReport, metric: &str, quantile: &str) -> Vec<f6
     report
         .repeat_runs
         .iter()
-        .filter_map(|r| r.metric_stats(metric)?.quantile(quantile))
+        .filter_map(|r| {
+            let stats = r.metric_stats(metric)?;
+            (stats.samples > 0)
+                .then(|| stats.quantile(quantile))
+                .flatten()
+        })
         .collect()
 }
 
@@ -639,6 +644,7 @@ mod tests {
                 },
                 metrics: BTreeMap::new(),
                 error_rate: None,
+                http_reqs_total: Some(200),
             })
             .collect();
 
@@ -654,6 +660,7 @@ mod tests {
                 },
                 metrics: BTreeMap::new(),
                 error_rate: None,
+                http_reqs_total: Some(200),
             })
             .collect();
 
@@ -666,5 +673,45 @@ mod tests {
         let ci = diff.comparisons[0].bootstrap_ci.as_ref().unwrap();
         assert!(ci.lower_pct > 10.0 && ci.upper_pct < 30.0);
         assert!(ci.lower_pct <= ci.upper_pct);
+    }
+
+    #[test]
+    fn repeat_values_for_excludes_zero_sample_entries() {
+        let mut report = make_report("rep", 100.0, 200, 30.0, 0);
+        report.repeat_runs = vec![
+            RepeatRunSample {
+                run_index: 0,
+                http_req_duration_ms: LatencyStats::default(),
+                metrics: BTreeMap::new(),
+                error_rate: None,
+                http_reqs_total: Some(0),
+            },
+            RepeatRunSample {
+                run_index: 1,
+                http_req_duration_ms: LatencyStats {
+                    samples: 50,
+                    p95: 99.0,
+                    ..Default::default()
+                },
+                metrics: BTreeMap::new(),
+                error_rate: None,
+                http_reqs_total: Some(50),
+            },
+            RepeatRunSample {
+                run_index: 2,
+                http_req_duration_ms: LatencyStats {
+                    samples: 50,
+                    p95: 0.0,
+                    ..Default::default()
+                },
+                metrics: BTreeMap::new(),
+                error_rate: None,
+                http_reqs_total: Some(50),
+            },
+        ];
+        assert_eq!(
+            repeat_values_for(&report, "http_req_duration", "p95"),
+            vec![99.0, 0.0]
+        );
     }
 }

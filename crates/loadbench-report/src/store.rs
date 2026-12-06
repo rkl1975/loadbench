@@ -1,7 +1,7 @@
 //! Pure-Rust persistent run-history store backed by an atomic JSON index
 //! (`history-index.json`) and individual `RunReport` JSON files.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,6 +12,11 @@ use crate::{ReportError, RunReport, SCHEMA_VERSION};
 
 /// Filename of the atomic JSON index stored inside the runs directory.
 pub const HISTORY_INDEX_FILE: &str = "history-index.json";
+
+/// Sidecar advisory lock file used to serialize mutations to `history-index.json`
+/// across concurrent `RunHistoryStore` instances and processes without binding to
+/// the replaced inode of `history-index.json`.
+const HISTORY_INDEX_LOCK_FILE: &str = ".history-index.lock";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -204,6 +209,9 @@ impl RunHistoryStore {
             return Ok(false);
         }
 
+        let _lock = self.acquire_index_lock()?;
+        self.reload_index_from_disk()?;
+
         let mut changed = false;
         let before_len = self.index.runs.len();
         self.index.runs.retain(|entry| {
@@ -218,7 +226,8 @@ impl RunHistoryStore {
         // Deduplicate any pre-existing duplicate run_ids deterministically, preferring
         // canonical `{run_id}.json` when present, else first seen.
         let mut deduped: Vec<RunIndexEntry> = Vec::with_capacity(self.index.runs.len());
-        let mut seen_run_ids: HashMap<String, usize> = HashMap::new();
+        let mut seen_run_ids: HashMap<String, usize> =
+            HashMap::with_capacity(self.index.runs.len());
         for entry in self.index.runs.drain(..) {
             let canonical = format!("{}.json", entry.run_id);
             if let Some(&pos) = seen_run_ids.get(&entry.run_id) {
@@ -238,11 +247,14 @@ impl RunHistoryStore {
         self.index.runs = deduped;
 
         if let Some(pinned) = &self.index.pinned_baseline
-            && !self.index.runs.iter().any(|r| &r.run_id == pinned)
+            && !seen_run_ids.contains_key(pinned)
         {
             self.index.pinned_baseline = None;
             changed = true;
         }
+
+        let mut indexed_files: HashSet<String> =
+            self.index.runs.iter().map(|r| r.file.clone()).collect();
 
         let entries = std::fs::read_dir(&self.runs_dir)?;
         let mut files: Vec<PathBuf> = entries
@@ -263,7 +275,7 @@ impl RunHistoryStore {
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if self.index.runs.iter().any(|r| r.file == file_name) {
+            if indexed_files.contains(file_name) {
                 continue;
             }
             let Ok(report) = RunReport::from_json_file(&path) else {
@@ -274,21 +286,20 @@ impl RunHistoryStore {
                 continue;
             }
             let canonical = format!("{}.json", scrubbed.run_id);
-            if let Some(pos) = self
-                .index
-                .runs
-                .iter()
-                .position(|r| r.run_id == scrubbed.run_id)
-            {
+            if let Some(&pos) = seen_run_ids.get(&scrubbed.run_id) {
                 if file_name == canonical && self.index.runs[pos].file != canonical {
                     let existing_tags = self.index.runs[pos].tags.clone();
                     self.index.runs[pos] =
                         RunIndexEntry::from_report(&scrubbed, file_name.to_string(), existing_tags);
+                    indexed_files.insert(file_name.to_string());
                     changed = true;
                 }
                 continue;
             }
             let entry = RunIndexEntry::from_report(&scrubbed, file_name.to_string(), Vec::new());
+            let idx = self.index.runs.len();
+            seen_run_ids.insert(scrubbed.run_id, idx);
+            indexed_files.insert(file_name.to_string());
             self.index.runs.push(entry);
             changed = true;
         }
@@ -310,6 +321,8 @@ impl RunHistoryStore {
         validate_run_id(&scrubbed.run_id)?;
 
         std::fs::create_dir_all(&self.runs_dir)?;
+        let _lock = self.acquire_index_lock()?;
+        self.reload_index_from_disk()?;
 
         let existing = self
             .index
@@ -346,6 +359,12 @@ impl RunHistoryStore {
         tags: Vec<String>,
     ) -> Result<RunIndexEntry, ReportError> {
         let normalized = normalize_tags(tags);
+        if !self.runs_dir.is_dir() {
+            return Err(ReportError::RunNotFound(run_id.to_string()));
+        }
+        let _lock = self.acquire_index_lock()?;
+        self.reload_index_from_disk()?;
+
         let idx = self
             .index
             .runs
@@ -360,6 +379,12 @@ impl RunHistoryStore {
 
     /// Pin an existing run as the baseline for comparisons and trend charts.
     pub fn pin_baseline(&mut self, run_id: &str) -> Result<RunIndexEntry, ReportError> {
+        if !self.runs_dir.is_dir() {
+            return Err(ReportError::RunNotFound(run_id.to_string()));
+        }
+        let _lock = self.acquire_index_lock()?;
+        self.reload_index_from_disk()?;
+
         let entry = self
             .index
             .runs
@@ -458,6 +483,33 @@ impl RunHistoryStore {
                 .cmp(&b.timestamp)
                 .then_with(|| a.run_id.cmp(&b.run_id))
         });
+    }
+
+    fn acquire_index_lock(&self) -> Result<std::fs::File, ReportError> {
+        let lock_path = self.runs_dir.join(HISTORY_INDEX_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn reload_index_from_disk(&mut self) -> Result<(), ReportError> {
+        let index_path = self.runs_dir.join(HISTORY_INDEX_FILE);
+        if !index_path.is_file() {
+            return Ok(());
+        }
+        let contents = std::fs::read_to_string(&index_path)?;
+        let parsed: HistoryIndex = serde_json::from_str(&contents)?;
+        if parsed.schema_version != SCHEMA_VERSION {
+            return Err(ReportError::UnsupportedSchemaVersion(parsed.schema_version));
+        }
+        self.index = parsed;
+        self.sort_runs();
+        Ok(())
     }
 
     fn persist_index(&self) -> Result<(), ReportError> {
@@ -984,6 +1036,195 @@ mod tests {
             ids(reopened.baseline_window("main", 3, &[])),
             vec!["run-c", "run-d", "run-e"]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_stores_preserve_tags_and_pinned_baseline() {
+        let dir = temp_store_dir("concurrent_ab");
+        let redactor = Redactor::new();
+
+        let mut store_a = RunHistoryStore::open(&dir, &redactor).unwrap();
+        let r1 = sample_report(
+            "run-1",
+            "2026-11-27T10:00:00Z",
+            "https://api.example.com/v1",
+            100.0,
+            10.0,
+        );
+        let r2 = sample_report(
+            "run-2",
+            "2026-11-27T11:00:00Z",
+            "https://api.example.com/v1",
+            110.0,
+            11.0,
+        );
+        store_a.upsert_run(&r1, &redactor).unwrap();
+        store_a.upsert_run(&r2, &redactor).unwrap();
+
+        let mut store_b = RunHistoryStore::open(&dir, &redactor).unwrap();
+        store_b.tag_run("run-1", vec!["prod".to_string()]).unwrap();
+        store_b.pin_baseline("run-1").unwrap();
+
+        // Store A writes a new run_2 tag and syncs; Store B's run-1 tag and pinned_baseline
+        // must be preserved on disk and in Store A's in-memory index.
+        store_a
+            .tag_run("run-2", vec!["canary".to_string()])
+            .unwrap();
+        assert_eq!(store_a.pinned_baseline_id(), Some("run-1"));
+        assert_eq!(
+            store_a
+                .list_runs()
+                .iter()
+                .find(|r| r.run_id == "run-1")
+                .unwrap()
+                .tags,
+            vec!["prod"]
+        );
+        assert_eq!(
+            store_a
+                .list_runs()
+                .iter()
+                .find(|r| r.run_id == "run-2")
+                .unwrap()
+                .tags,
+            vec!["canary"]
+        );
+
+        // Add an unindexed report file and call sync_dir on Store A; B's pin/tags remain intact.
+        let r3 = sample_report(
+            "run-3",
+            "2026-11-27T12:00:00Z",
+            "https://api.example.com/v1",
+            120.0,
+            12.0,
+        );
+        std::fs::write(
+            dir.join("run-3.json"),
+            r3.to_json_string(&redactor).unwrap(),
+        )
+        .unwrap();
+        assert!(store_a.sync_dir(&redactor).unwrap());
+        assert_eq!(store_a.pinned_baseline_id(), Some("run-1"));
+        assert_eq!(
+            store_a
+                .list_runs()
+                .iter()
+                .find(|r| r.run_id == "run-1")
+                .unwrap()
+                .tags,
+            vec!["prod"]
+        );
+
+        let reopened = RunHistoryStore::open(&dir, &redactor).unwrap();
+        assert_eq!(reopened.pinned_baseline_id(), Some("run-1"));
+        assert_eq!(reopened.list_runs().len(), 3);
+        assert_eq!(
+            reopened
+                .list_runs()
+                .iter()
+                .find(|r| r.run_id == "run-1")
+                .unwrap()
+                .tags,
+            vec!["prod"]
+        );
+        assert_eq!(
+            reopened
+                .list_runs()
+                .iter()
+                .find(|r| r.run_id == "run-2")
+                .unwrap()
+                .tags,
+            vec!["canary"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multithreaded_store_mutations_preserve_all_runs_and_tags() {
+        let dir = temp_store_dir("mt_stress");
+        let redactor = Redactor::new();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let threads = 4;
+        let runs_per_thread = 10;
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let dir_clone = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let r = Redactor::new();
+                let mut store = RunHistoryStore::open(&dir_clone, &r).unwrap();
+                for idx in 0..runs_per_thread {
+                    let run_id = format!("t{tid}-r{idx:02}");
+                    let ts = format!("2026-11-27T10:{tid:02}:{idx:02}Z");
+                    let report =
+                        sample_report(&run_id, &ts, "https://api.example.com", 100.0, 10.0);
+                    store.upsert_run(&report, &r).unwrap();
+                    store.tag_run(&run_id, vec![format!("t{tid}")]).unwrap();
+                    if idx == 0 {
+                        store.pin_baseline(&run_id).unwrap();
+                    }
+                    let _ = store.sync_dir(&r).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_store = RunHistoryStore::open(&dir, &redactor).unwrap();
+        assert_eq!(final_store.list_runs().len(), threads * runs_per_thread);
+        assert!(final_store.pinned_baseline_id().is_some());
+        for tid in 0..threads {
+            for idx in 0..runs_per_thread {
+                let run_id = format!("t{tid}-r{idx:02}");
+                let entry = final_store
+                    .list_runs()
+                    .iter()
+                    .find(|e| e.run_id == run_id)
+                    .unwrap_or_else(|| panic!("missing {run_id}"));
+                assert_eq!(entry.tags, vec![format!("t{tid}")]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_dir_1000_entries_is_linear_and_idempotent() {
+        let dir = temp_store_dir("scale_1000");
+        let redactor = Redactor::new();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let count = 1_050;
+        for i in 0..count {
+            let run_id = format!("run-{i:04}");
+            let mins = i / 60;
+            let secs = i % 60;
+            let ts = format!("2026-11-27T{:02}:{:02}:{:02}Z", mins / 60, mins % 60, secs);
+            let report = sample_report(&run_id, &ts, "https://api.example.com", 100.0, 10.0);
+            let json = serde_json::to_string(&report).unwrap();
+            std::fs::write(dir.join(format!("{run_id}.json")), json).unwrap();
+        }
+
+        let start = std::time::Instant::now();
+        let mut store = RunHistoryStore::open(&dir, &redactor).unwrap();
+        let first_elapsed = start.elapsed();
+        assert_eq!(store.list_runs().len(), count);
+        assert!(
+            first_elapsed < std::time::Duration::from_secs(10),
+            "initial sync_dir of {count} entries took too long: {first_elapsed:?}"
+        );
+
+        let second_start = std::time::Instant::now();
+        let changed = store.sync_dir(&redactor).unwrap();
+        let second_elapsed = second_start.elapsed();
+        assert!(!changed, "second sync_dir must be idempotent");
+        assert!(
+            second_elapsed < std::time::Duration::from_secs(2),
+            "idempotent sync_dir of {count} entries took too long: {second_elapsed:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

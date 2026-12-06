@@ -191,21 +191,29 @@ fn constant_value(values: &[f64]) -> Option<f64> {
 pub fn run_samples(report: &RunReport, metric: &str, quantile: &str) -> Vec<f64> {
     if metric == "error_rate" {
         // Per-repeat error rates when every repeat run carries one (v0.7.0+ reports).
-        let per_run: Option<Vec<f64>> = report.repeat_runs.iter().map(|r| r.error_rate).collect();
-        return match per_run {
-            Some(v) if !v.is_empty() => v,
-            _ => vec![report.summary.error_rate],
-        };
+        if !report.repeat_runs.is_empty()
+            && report.repeat_runs.iter().all(|r| r.error_rate.is_some())
+        {
+            return report
+                .repeat_runs
+                .iter()
+                .filter(|r| r.http_reqs_total.unwrap_or(1) > 0)
+                .filter_map(|r| r.error_rate)
+                .collect();
+        }
+        return vec![report.summary.error_rate];
     }
     if !report.repeat_runs.is_empty() {
-        let v: Vec<f64> = report
+        return report
             .repeat_runs
             .iter()
-            .filter_map(|r| r.metric_stats(metric)?.quantile(quantile))
+            .filter_map(|r| {
+                let stats = r.metric_stats(metric)?;
+                (stats.samples > 0)
+                    .then(|| stats.quantile(quantile))
+                    .flatten()
+            })
             .collect();
-        if !v.is_empty() {
-            return v;
-        }
     }
     let stats = if metric == "http_req_duration" {
         Some(report.summary.http_req_duration_ms.clone())
@@ -213,6 +221,7 @@ pub fn run_samples(report: &RunReport, metric: &str, quantile: &str) -> Vec<f64>
         report.summary.metrics.get(metric).map(|m| m.stats.clone())
     };
     stats
+        .filter(|s| s.samples > 0)
         .and_then(|s| s.quantile(quantile))
         .into_iter()
         .collect()
@@ -466,6 +475,7 @@ mod tests {
                         http_req_duration_ms: lat(*v),
                         metrics: BTreeMap::new(),
                         error_rate: None,
+                        http_reqs_total: None,
                     })
                     .collect()
             } else {
@@ -502,6 +512,7 @@ mod tests {
                 http_req_duration_ms: lat(100.0),
                 metrics: BTreeMap::new(),
                 error_rate: Some(*e),
+                http_reqs_total: None,
             })
             .collect();
         r
@@ -691,5 +702,85 @@ mod tests {
         assert_eq!(r.results[0].adjusted_p, Some(alpha));
         assert_eq!(r.results[0].status, HypothesisStatus::Regression);
         assert_eq!(r.verdict, CompareVerdict::Regression);
+    }
+
+    #[test]
+    fn zero_sample_repeats_return_empty_and_inconclusive_without_summary_fallback() {
+        let mut r = report("empty-lat", &[55.0]);
+        r.repeat_runs = (0..3)
+            .map(|i| RepeatRunSample {
+                run_index: i,
+                http_req_duration_ms: LatencyStats::default(),
+                metrics: BTreeMap::new(),
+                error_rate: Some(0.0),
+                http_reqs_total: Some(0),
+            })
+            .collect();
+        assert!(run_samples(&r, "http_req_duration", "p95").is_empty());
+        assert!(run_samples(&r, "error_rate", "value").is_empty());
+
+        let mut empty_summary = report("empty-summary", &[]);
+        empty_summary.summary.http_req_duration_ms = LatencyStats::default();
+        assert!(run_samples(&empty_summary, "http_req_duration", "p95").is_empty());
+
+        let cmp = compare_runs(&base_window(), &[r], &CompareOptions::default());
+        assert_eq!(cmp.verdict, CompareVerdict::Inconclusive);
+        assert!(
+            cmp.results
+                .iter()
+                .all(|h| h.status == HypothesisStatus::Inconclusive)
+        );
+    }
+
+    #[test]
+    fn positive_sample_zero_latency_is_preserved() {
+        let mut r = report("zero-lat", &[0.0]);
+        r.repeat_runs = (0..3)
+            .map(|i| RepeatRunSample {
+                run_index: i,
+                http_req_duration_ms: LatencyStats {
+                    samples: 10,
+                    p95: 0.0,
+                    ..Default::default()
+                },
+                metrics: BTreeMap::new(),
+                error_rate: Some(0.0),
+                http_reqs_total: Some(10),
+            })
+            .collect();
+        assert_eq!(
+            run_samples(&r, "http_req_duration", "p95"),
+            vec![0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn transport_error_repeat_keeps_error_rate_while_zero_request_repeat_excluded() {
+        let mut r = report("transport-err", &[100.0]);
+        r.repeat_runs = vec![
+            RepeatRunSample {
+                run_index: 0,
+                http_req_duration_ms: LatencyStats::default(),
+                metrics: BTreeMap::new(),
+                error_rate: Some(1.0),
+                http_reqs_total: Some(50),
+            },
+            RepeatRunSample {
+                run_index: 1,
+                http_req_duration_ms: LatencyStats::default(),
+                metrics: BTreeMap::new(),
+                error_rate: Some(0.0),
+                http_reqs_total: Some(0),
+            },
+        ];
+        assert_eq!(run_samples(&r, "error_rate", "value"), vec![1.0]);
+        assert!(run_samples(&r, "http_req_duration", "p95").is_empty());
+
+        // Legacy v1.0 JSON without http_reqs_total deserializes to None and keeps error_rate.
+        let legacy_json = r#"{"run_index":0,"http_req_duration_ms":{"samples":0,"min":0.0,"mean":0.0,"p50":0.0,"p90":0.0,"p95":0.0,"p99":0.0,"max":0.0},"error_rate":0.75}"#;
+        let legacy: RepeatRunSample = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.http_reqs_total, None);
+        r.repeat_runs = vec![legacy];
+        assert_eq!(run_samples(&r, "error_rate", "value"), vec![0.75]);
     }
 }

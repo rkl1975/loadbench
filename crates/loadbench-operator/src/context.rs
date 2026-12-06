@@ -10,7 +10,7 @@ use loadbench_core::safety::OperatorPolicy;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::crd::{LoadTest, LoadTestStatus};
+use crate::crd::{LoadTest, LoadTestPhase, LoadTestStatus};
 use crate::error::Result;
 
 /// Static operator configuration from CLI flags / env.
@@ -38,27 +38,94 @@ pub struct Context {
     pub status_tasks: tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
-/// Merge-patch `LoadTest` `/status` subresource.
+fn build_status_merge_patch(
+    status_value: serde_json::Value,
+    resource_version: Option<&str>,
+) -> serde_json::Value {
+    match resource_version.filter(|rv| !rv.is_empty()) {
+        Some(rv) => serde_json::json!({
+            "metadata": { "resourceVersion": rv },
+            "status": status_value,
+        }),
+        None => serde_json::json!({ "status": status_value }),
+    }
+}
+
+/// Merge-patch `LoadTest` `/status` subresource using an explicit `resourceVersion` and
+/// current phase guard. Returns `Ok(None)` without patching if `current_phase` is already
+/// terminal.
+pub async fn patch_loadtest_status_with_rv(
+    api: &Api<LoadTest>,
+    name: &str,
+    s: &LoadTestStatus,
+    resource_version: Option<&str>,
+    current_phase: Option<LoadTestPhase>,
+) -> Result<Option<LoadTest>> {
+    if current_phase.is_some_and(LoadTestPhase::is_terminal) {
+        return Ok(None);
+    }
+    let patch = build_status_merge_patch(serde_json::to_value(s)?, resource_version);
+    let updated = api
+        .patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(Some(updated))
+}
+
+/// Merge-patch `LoadTest` `/status` subresource after fetching the current `LoadTest` to
+/// enforce `resourceVersion` optimistic concurrency and reject overwrites of terminal phases.
 pub async fn patch_loadtest_status(
     api: &Api<LoadTest>,
     name: &str,
     s: &LoadTestStatus,
 ) -> Result<()> {
-    let patch = serde_json::json!({ "status": s });
-    api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
-        .await?;
+    let cur = api.get(name).await?;
+    let _ = patch_loadtest_status_with_rv(
+        api,
+        name,
+        s,
+        cur.metadata.resource_version.as_deref(),
+        cur.status.as_ref().map(|st| st.phase),
+    )
+    .await?;
     Ok(())
 }
 
-/// Merge-patch specific `LoadTest` `/status` fields without overwriting unrelated status fields.
+/// Merge-patch specific `LoadTest` `/status` fields using an explicit `resourceVersion` and
+/// current phase guard. Returns `Ok(None)` without patching if `current_phase` is already
+/// terminal.
+pub async fn patch_loadtest_status_fields_with_rv(
+    api: &Api<LoadTest>,
+    name: &str,
+    status_patch: serde_json::Value,
+    resource_version: Option<&str>,
+    current_phase: Option<LoadTestPhase>,
+) -> Result<Option<LoadTest>> {
+    if current_phase.is_some_and(LoadTestPhase::is_terminal) {
+        return Ok(None);
+    }
+    let patch = build_status_merge_patch(status_patch, resource_version);
+    let updated = api
+        .patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(Some(updated))
+}
+
+/// Merge-patch specific `LoadTest` `/status` fields without overwriting unrelated status fields,
+/// guarded by `resourceVersion` and terminal-phase checks.
 pub async fn patch_loadtest_status_fields(
     api: &Api<LoadTest>,
     name: &str,
     status_patch: serde_json::Value,
 ) -> Result<()> {
-    let patch = serde_json::json!({ "status": status_patch });
-    api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
-        .await?;
+    let cur = api.get(name).await?;
+    let _ = patch_loadtest_status_fields_with_rv(
+        api,
+        name,
+        status_patch,
+        cur.metadata.resource_version.as_deref(),
+        cur.status.as_ref().map(|st| st.phase),
+    )
+    .await?;
     Ok(())
 }
 

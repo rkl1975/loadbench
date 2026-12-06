@@ -145,3 +145,134 @@ async fn loses_leadership_on_conflict() {
     assert!(wait_for(&mut rx, true).await);
     assert!(wait_for(&mut rx, false).await);
 }
+
+#[tokio::test(start_paused = true)]
+async fn demotes_before_lease_expiry_when_renewal_stalls() {
+    let (svc, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+    let client = kube::Client::new(svc, "ns");
+    let cfg = LeaderConfig {
+        lease_duration: Duration::from_secs(15),
+        renew_interval: Duration::from_secs(5),
+        retry_interval: Duration::from_secs(2),
+    };
+    let (mut rx, _h) = spawn_leader_election(client, "ns".into(), "lb".into(), ME.into(), cfg);
+
+    let (req1, send1) = handle.next_request().await.unwrap();
+    assert_eq!(req1.method(), "GET");
+    let (code, resp) = status_404();
+    send1.send_response(
+        Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap(),
+    );
+
+    let (req2, send2) = handle.next_request().await.unwrap();
+    assert_eq!(req2.method(), "POST");
+    let body = req2.into_body().collect_bytes().await.unwrap();
+    send2.send_response(
+        Response::builder()
+            .status(201)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    );
+
+    rx.wait_for(|v| *v).await.unwrap();
+    assert!(*rx.borrow());
+
+    // Advance past renew_interval so the next renewal GET is issued, then hold it open forever.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let (_stalled_req, stalled_send) = handle.next_request().await.unwrap();
+
+    // Advance the remaining 10s to reach lease_duration (15s total since last_renew).
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !*rx.borrow_and_update(),
+        "must demote at monotonic lease_duration deadline even when renewal HTTP call stalls"
+    );
+    drop(stalled_send);
+}
+
+#[tokio::test(start_paused = true)]
+async fn demotes_at_expiry_when_transient_errors_occur_near_deadline() {
+    let (svc, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+    let client = kube::Client::new(svc, "ns");
+    // 10s lease, 4s renew:
+    // t=0: acquire -> last_renew = 0, sleep 4s
+    // t=4: 500 -> fresh (6s left), sleep min(4s, 6s) = 4s
+    // t=8: 500 -> fresh (2s left), sleep min(4s, 2s) = 2s (clamped!)
+    // t=10: demotes immediately at expiry (NOT t=12!)
+    let cfg = LeaderConfig {
+        lease_duration: Duration::from_secs(10),
+        renew_interval: Duration::from_secs(4),
+        retry_interval: Duration::from_secs(2),
+    };
+    let (mut rx, _h) = spawn_leader_election(client, "ns".into(), "lb".into(), ME.into(), cfg);
+
+    let err_500 = || {
+        Response::builder()
+            .status(500)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                br#"{"kind":"Status","apiVersion":"v1","status":"Failure","code":500,"message":"err"}"#
+                    .to_vec(),
+            ))
+            .unwrap()
+    };
+
+    tokio::spawn(async move {
+        let mut req_idx = 0usize;
+        while let Some((req, send)) = handle.next_request().await {
+            req_idx += 1;
+            if req_idx == 1 {
+                send.send_response(
+                    Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&status_404().1).unwrap()))
+                        .unwrap(),
+                );
+            } else if req_idx == 2 {
+                let body = req.into_body().collect_bytes().await.unwrap();
+                send.send_response(
+                    Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                );
+            } else {
+                send.send_response(err_500());
+            }
+        }
+    });
+
+    rx.wait_for(|v| *v).await.unwrap();
+    assert!(*rx.borrow());
+
+    // t=4s: first transient error, still leading.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::task::yield_now().await;
+    assert!(*rx.borrow_and_update());
+
+    // t=8s: second transient error (2s remaining < 4s renew_interval), still leading.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::task::yield_now().await;
+    assert!(*rx.borrow_and_update());
+
+    // t=9.5s: still just before 10s expiry.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    tokio::task::yield_now().await;
+    assert!(*rx.borrow_and_update());
+
+    // t=10.0s: clamped sleep wakes at expiry and demotes immediately.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !*rx.borrow_and_update(),
+        "must demote at lease_duration expiry instead of sleeping full renew_interval past expiry"
+    );
+}

@@ -18,9 +18,11 @@ use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
 use kube::{Api, Resource, ResourceExt};
-use loadbench_core::safety::OperatorPolicy;
+use loadbench_core::safety::{OperatorPolicy, Redactor};
 
-use crate::context::{Context, patch_loadtest_status, patch_loadtest_status_fields};
+use crate::context::{
+    Context, patch_loadtest_status_fields_with_rv, patch_loadtest_status_with_rv,
+};
 use crate::crd::{LoadTest, LoadTestCluster, LoadTestPhase};
 use crate::error::{OperatorError, Result};
 use crate::naming::{
@@ -598,6 +600,53 @@ fn job_belongs_to_other_or_terminating(lt: &LoadTest, job: &Job) -> bool {
         .is_some_and(|label| label != &lt_name)
 }
 
+const MAX_JOB_DIAGNOSTIC_BYTES: usize = 512;
+
+fn sanitize_job_diagnostic(raw: &str) -> String {
+    let scrubbed = Redactor::default().scrub_truncated_str(raw);
+    if scrubbed.len() <= MAX_JOB_DIAGNOSTIC_BYTES {
+        scrubbed
+    } else {
+        let mut end = MAX_JOB_DIAGNOSTIC_BYTES;
+        while end > 0 && !scrubbed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &scrubbed[..end])
+    }
+}
+
+fn job_condition_true<'a>(
+    job: &'a Job,
+    cond_type: &str,
+) -> Option<&'a k8s_openapi::api::batch::v1::JobCondition> {
+    job.status
+        .as_ref()?
+        .conditions
+        .as_deref()?
+        .iter()
+        .find(|c| c.type_ == cond_type && c.status == "True")
+}
+
+fn job_failure_message(role: &str, cond: &k8s_openapi::api::batch::v1::JobCondition) -> String {
+    let reason = cond.reason.as_deref().unwrap_or("Failed").trim();
+    let msg = cond.message.as_deref().unwrap_or("").trim();
+    let raw = if msg.is_empty() {
+        format!("{role} job failed ({reason})")
+    } else {
+        format!("{role} job failed ({reason}): {msg}")
+    };
+    sanitize_job_diagnostic(&raw)
+}
+
+fn job_complete_message(cond: &k8s_openapi::api::batch::v1::JobCondition) -> String {
+    let msg = cond.message.as_deref().unwrap_or("").trim();
+    if msg.is_empty() {
+        "coordinator job completed".to_string()
+    } else {
+        sanitize_job_diagnostic(msg)
+    }
+}
+
 /// Delete `{cluster}-coordinator` Job/Service and release the pool iff `lt_name` still holds it.
 ///
 /// Deleting the shared coordinator resources *before* `release_pool` prevents a queued
@@ -691,6 +740,9 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         return Ok(Action::await_change());
     }
 
+    let current_rv = lt.metadata.resource_version.as_deref();
+    let current_phase = lt.status.as_ref().map(|s| s.phase);
+
     // `policyConfigMapRef` can only narrow the operator policy (strict intersection).
     let narrowing = match &lt.spec.policy_config_map_ref {
         Some(cm) => match load_operator_policy(&ctx.client, &ns, cm).await {
@@ -707,7 +759,9 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
                     &msg,
                     Timestamp::now(),
                 );
-                patch_loadtest_status(api, &name, &status).await?;
+                let _ =
+                    patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase)
+                        .await?;
                 stop_status_sync(ctx, &status_key(&ns, &name)).await;
                 if let Some(cluster) = &lt.spec.cluster_ref {
                     release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
@@ -730,7 +784,8 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             &msg,
             Timestamp::now(),
         );
-        patch_loadtest_status(api, &name, &status).await?;
+        let _ =
+            patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase).await?;
         stop_status_sync(ctx, &status_key(&ns, &name)).await;
         if let Some(cluster) = &lt.spec.cluster_ref {
             release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
@@ -766,7 +821,8 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             &msg,
             Timestamp::now(),
         );
-        patch_loadtest_status(api, &name, &status).await?;
+        let _ =
+            patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase).await?;
         return Ok(requeue);
     }
 
@@ -778,6 +834,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
     let jobs: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
     let _ = create_if_missing(&svcs, &build_coordinator_service(lt, ctx, &policy)?).await?;
     let coord_job = build_coordinator_job(lt, ctx, &policy)?;
+    let mut existing_coord_job: Option<Job> = None;
     let resolved_run_id = if create_if_missing(&jobs, &coord_job).await? {
         loadtest_run_id(lt)
     } else {
@@ -787,10 +844,63 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         if job_belongs_to_other_or_terminating(lt, &existing) {
             return Ok(requeue);
         }
-        coordinator_job_run_id(&existing).unwrap_or_else(|| loadtest_run_id(lt))
+        let run_id = coordinator_job_run_id(&existing).unwrap_or_else(|| loadtest_run_id(lt));
+        existing_coord_job = Some(existing);
+        run_id
     };
-    if lt.spec.cluster_ref.is_none() {
-        let _ = create_if_missing(&jobs, &build_worker_job(lt, ctx, &policy)?).await?;
+    let mut existing_worker_job: Option<Job> = None;
+    if lt.spec.cluster_ref.is_none()
+        && !create_if_missing(&jobs, &build_worker_job(lt, ctx, &policy)?).await?
+        && let Some(existing) = jobs.get_opt(&loadtest_workers_job(&name)).await?
+        && !job_belongs_to_other_or_terminating(lt, &existing)
+    {
+        existing_worker_job = Some(existing);
+    }
+
+    let terminal_from_jobs = if let Some(cond) = existing_coord_job
+        .as_ref()
+        .and_then(|j| job_condition_true(j, "Failed"))
+    {
+        Some((
+            LoadTestPhase::Failed,
+            "CoordinatorJobFailed",
+            job_failure_message("coordinator", cond),
+        ))
+    } else if let Some(cond) = existing_worker_job
+        .as_ref()
+        .and_then(|j| job_condition_true(j, "Failed"))
+    {
+        Some((
+            LoadTestPhase::Failed,
+            "WorkerJobFailed",
+            job_failure_message("worker", cond),
+        ))
+    } else {
+        existing_coord_job
+            .as_ref()
+            .and_then(|j| job_condition_true(j, "Complete"))
+            .map(|cond| {
+                (
+                    LoadTestPhase::Succeeded,
+                    "CoordinatorJobComplete",
+                    job_complete_message(cond),
+                )
+            })
+    };
+
+    if let Some((target_phase, reason, msg)) = terminal_from_jobs {
+        let mut status = lt.status.clone().unwrap_or_default();
+        status.observed_generation = lt.metadata.generation;
+        status.run_id.get_or_insert_with(|| resolved_run_id.clone());
+        status.message = Some(msg.clone());
+        apply_phase_transition(&mut status, target_phase, reason, &msg, Timestamp::now());
+        let _ =
+            patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase).await?;
+        stop_status_sync(ctx, &status_key(&ns, &name)).await;
+        if let Some(cluster) = &lt.spec.cluster_ref {
+            release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
+        }
+        return Ok(Action::await_change());
     }
 
     let phase = lt.status.as_ref().map(|s| s.phase).unwrap_or_default();
@@ -806,7 +916,8 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             "coordinator and workers created",
             Timestamp::now(),
         );
-        patch_loadtest_status(api, &name, &status).await?;
+        let _ =
+            patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase).await?;
     } else if lt.status.as_ref().and_then(|s| s.run_id.as_deref()) != Some(resolved_run_id.as_str())
     {
         stop_status_sync(ctx, &status_key(&ns, &name)).await;
@@ -818,7 +929,14 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             );
         }
         status_patch.insert("runId".to_string(), serde_json::json!(resolved_run_id));
-        patch_loadtest_status_fields(api, &name, serde_json::Value::Object(status_patch)).await?;
+        let _ = patch_loadtest_status_fields_with_rv(
+            api,
+            &name,
+            serde_json::Value::Object(status_patch),
+            current_rv,
+            current_phase,
+        )
+        .await?;
     }
 
     ensure_status_sync(ctx, lt).await?;

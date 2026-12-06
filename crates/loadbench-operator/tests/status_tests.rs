@@ -14,8 +14,8 @@ use loadbench_operator::crd::{LoadTest, LoadTestPhase, LoadTestStatus};
 use loadbench_operator::error::OperatorError;
 use loadbench_operator::secrets::build_mtls_secret;
 use loadbench_operator::status::{
-    build_observe_security, ensure_status_sync, observe_once, observe_target,
-    spawn_leader_demotion_cleanup, status_from_event, stop_status_sync,
+    build_observe_security, ensure_status_sync, format_bounded_observe_error, observe_once,
+    observe_target, spawn_leader_demotion_cleanup, status_from_event, stop_status_sync,
 };
 use tokio::sync::{Notify, watch};
 use tower_test::mock::Handle;
@@ -508,4 +508,21 @@ async fn ensure_and_stop_status_sync_use_ctx_namespace_fallback() {
     );
     stop_status_sync(&ctx, "ns/lt1").await;
     assert!(!ctx.status_tasks.lock().await.contains_key("ns/lt1"));
+}
+
+#[test]
+fn format_bounded_observe_error_scrubs_secrets_and_bounds_length() {
+    let raw = format!(
+        "rpc failed:\nAuthorization: Bearer synthetic-tok-9999999999999999\nhttps://coord.ns.svc?token=synthetic-q-12345 {}",
+        "é".repeat(300)
+    );
+    let err = OperatorError::Rpc(raw);
+    let formatted = format_bounded_observe_error("ns", "lt1", &err);
+    assert!(formatted.starts_with("loadtest ns/lt1 observe error: "));
+    assert!(!formatted.contains("synthetic-tok-9999999999999999"));
+    assert!(!formatted.contains("synthetic-q-12345"));
+    assert!(formatted.contains("[REDACTED]"));
+    assert!(formatted.ends_with("..."));
+    // Prefix ("loadtest ns/lt1 observe error: ") + 256 bytes + "..."
+    assert!(formatted.len() <= "loadtest ns/lt1 observe error: ".len() + 256 + 3);
 }

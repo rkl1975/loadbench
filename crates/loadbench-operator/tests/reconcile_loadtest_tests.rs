@@ -5,15 +5,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{Request, Response};
+use kube::Api;
 use kube::client::Body;
 use loadbench_core::safety::OperatorPolicy;
-use loadbench_operator::context::{Context, OperatorConfig};
-use loadbench_operator::crd::LoadTest;
+use loadbench_operator::context::{
+    Context, OperatorConfig, patch_loadtest_status, patch_loadtest_status_with_rv,
+};
+use loadbench_operator::crd::{LoadTest, LoadTestPhase, LoadTestStatus};
 use loadbench_operator::policy::POLICY_CONFIGMAP_KEY;
 use loadbench_operator::reconcile_loadtest::{
     FINALIZER, build_coordinator_job, build_coordinator_service, build_policy_configmap,
     build_worker_job, coordinator_job_run_id, loadtest_run_id, reconcile,
 };
+use loadbench_operator::status::stop_all_status_sync;
 use tokio::sync::{Notify, watch};
 
 type Handle = tower_test::mock::Handle<Request<Body>, Response<Body>>;
@@ -819,7 +823,19 @@ fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>>
                         .unwrap();
                     let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     s.status_patches.push((name.to_string(), patch.clone()));
+                    let next_rv = {
+                        s.rv += 1;
+                        s.rv.to_string()
+                    };
                     if let Some(lt) = s.loadtests.get_mut(name) {
+                        if let Some(req_rv) = patch["metadata"]["resourceVersion"].as_str()
+                            && let Some(cur_rv) = lt["metadata"]["resourceVersion"].as_str()
+                            && req_rv != cur_rv
+                        {
+                            send.send_response(status_err(409, "Conflict"));
+                            continue;
+                        }
+                        lt["metadata"]["resourceVersion"] = serde_json::json!(next_rv);
                         if let Some(patch_st) = patch["status"].as_object() {
                             if !lt["status"].is_object() {
                                 lt["status"] = serde_json::json!({});
@@ -1868,4 +1884,262 @@ async fn e2e_unified_run_id_observe_once_and_warm_pool_release() {
     let _ = tokio::time::timeout(Duration::from_secs(5), server_handle)
         .await
         .expect("coordinator server shutdown timed out");
+}
+
+#[tokio::test]
+async fn reconcile_coordinator_job_failed_transitions_loadtest_and_releases_pool() {
+    let (ctx, handle) = make_ctx(true);
+    let state = spawn_stateful_pool_api(handle);
+
+    let lt_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+            "resourceVersion": "10",
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 1,
+            "clusterRef": "pool1"
+        },
+        "status": {
+            "phase": "Running",
+            "runId": "uid-1"
+        }
+    });
+    let mut coord_job = serde_json::to_value(
+        build_coordinator_job(
+            &serde_json::from_value::<LoadTest>(lt_val.clone()).unwrap(),
+            &ctx,
+            &OperatorPolicy::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    coord_job["status"] = serde_json::json!({
+        "conditions": [{
+            "type": "Failed",
+            "status": "True",
+            "reason": "BackoffLimitExceeded",
+            "message": "dial https://coord.ns.svc?token=synthetic-job-secret-9999999999999999 failed"
+        }]
+    });
+    {
+        let mut s = state.lock().unwrap();
+        s.cluster["status"]["activeLoadTest"] = serde_json::json!("lt1");
+        s.cluster["status"]["phase"] = serde_json::json!("Busy");
+        s.jobs.insert("pool1-coordinator".to_string(), coord_job);
+        s.services.insert(
+            "pool1-coordinator".to_string(),
+            serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "pool1-coordinator"}}),
+        );
+        s.loadtests.insert("lt1".to_string(), lt_val.clone());
+    }
+
+    let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+    reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+    stop_all_status_sync(&ctx).await;
+
+    let s = state.lock().unwrap();
+    assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Failed");
+    let msg = s.loadtests["lt1"]["status"]["message"].as_str().unwrap();
+    assert!(msg.contains("coordinator job failed (BackoffLimitExceeded)"));
+    assert!(msg.contains("[REDACTED]"));
+    assert!(!msg.contains("synthetic-job-secret-9999999999999999"));
+    assert!(s.loadtests["lt1"]["status"]["completionTime"].is_string());
+    assert!(s.jobs.is_empty());
+    assert!(s.services.is_empty());
+    assert!(s.cluster["status"]["activeLoadTest"].is_null());
+    assert_eq!(s.cluster["status"]["phase"], "Ready");
+    assert_eq!(s.cluster["status"]["runsCompleted"], 1);
+}
+
+#[tokio::test]
+async fn reconcile_worker_job_failed_transitions_non_pooled_loadtest_to_failed() {
+    let (ctx, handle) = make_ctx(true);
+    let state = spawn_stateful_pool_api(handle);
+
+    let lt_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+            "resourceVersion": "10",
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 2
+        },
+        "status": {
+            "phase": "Running",
+            "runId": "uid-1"
+        }
+    });
+    let lt: LoadTest = serde_json::from_value(lt_val.clone()).unwrap();
+    let coord_job =
+        serde_json::to_value(build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).unwrap())
+            .unwrap();
+    let mut worker_job =
+        serde_json::to_value(build_worker_job(&lt, &ctx, &OperatorPolicy::default()).unwrap())
+            .unwrap();
+    worker_job["status"] = serde_json::json!({
+        "conditions": [{
+            "type": "Failed",
+            "status": "True",
+            "reason": "BackoffLimitExceeded",
+            "message": "worker pod OOMKilled"
+        }]
+    });
+    {
+        let mut s = state.lock().unwrap();
+        s.jobs.insert("lt1-coordinator".to_string(), coord_job);
+        s.jobs.insert("lt1-workers".to_string(), worker_job);
+        s.loadtests.insert("lt1".to_string(), lt_val);
+    }
+
+    reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+    stop_all_status_sync(&ctx).await;
+
+    let s = state.lock().unwrap();
+    assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Failed");
+    let msg = s.loadtests["lt1"]["status"]["message"].as_str().unwrap();
+    assert!(msg.contains("worker job failed (BackoffLimitExceeded): worker pod OOMKilled"));
+}
+
+#[tokio::test]
+async fn reconcile_coordinator_job_complete_recovers_succeeded_only_when_non_terminal() {
+    for (initial_phase, want_phase) in [
+        ("Running", "Succeeded"),
+        ("Failed", "Failed"),
+        ("Stopped", "Stopped"),
+    ] {
+        let (ctx, handle) = make_ctx(true);
+        let state = spawn_stateful_pool_api(handle);
+
+        let lt_val = serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTest",
+            "metadata": {
+                "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+                "resourceVersion": "10",
+                "finalizers": [FINALIZER]
+            },
+            "spec": {
+                "specConfigMapRef": { "name": "my-spec" },
+                "workers": 1,
+                "clusterRef": "pool1"
+            },
+            "status": {
+                "phase": initial_phase,
+                "runId": "uid-1"
+            }
+        });
+        let lt: LoadTest = serde_json::from_value(lt_val.clone()).unwrap();
+        let mut coord_job = serde_json::to_value(
+            build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).unwrap(),
+        )
+        .unwrap();
+        coord_job["status"] = serde_json::json!({
+            "conditions": [{
+                "type": "Complete",
+                "status": "True",
+                "message": "coordinator finished"
+            }]
+        });
+        {
+            let mut s = state.lock().unwrap();
+            s.cluster["status"]["activeLoadTest"] = serde_json::json!("lt1");
+            s.cluster["status"]["phase"] = serde_json::json!("Busy");
+            s.jobs.insert("pool1-coordinator".to_string(), coord_job);
+            s.services.insert(
+                "pool1-coordinator".to_string(),
+                serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "pool1-coordinator"}}),
+            );
+            s.loadtests.insert("lt1".to_string(), lt_val);
+        }
+
+        reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+        stop_all_status_sync(&ctx).await;
+
+        let s = state.lock().unwrap();
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], want_phase);
+        if initial_phase != "Running" {
+            assert!(
+                s.status_patches.is_empty(),
+                "terminal phase {initial_phase} must not be patched"
+            );
+        }
+        assert!(s.cluster["status"]["activeLoadTest"].is_null());
+        assert_eq!(s.cluster["status"]["phase"], "Ready");
+    }
+}
+
+#[tokio::test]
+async fn patch_loadtest_status_rejects_stale_rv_and_noops_on_terminal() {
+    let (ctx, handle) = make_ctx(true);
+    let state = spawn_stateful_pool_api(handle);
+    let api: Api<LoadTest> = Api::namespaced(ctx.client.clone(), "ns");
+
+    let lt_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+            "resourceVersion": "20",
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 1
+        },
+        "status": {
+            "phase": "Failed",
+            "runId": "uid-1",
+            "message": "original failure"
+        }
+    });
+    state
+        .lock()
+        .unwrap()
+        .loadtests
+        .insert("lt1".to_string(), lt_val);
+
+    let non_terminal = LoadTestStatus {
+        phase: LoadTestPhase::Running,
+        run_id: Some("uid-1".to_string()),
+        message: Some("late event".to_string()),
+        ..Default::default()
+    };
+
+    // 1. patch_loadtest_status fetches current LoadTest, sees terminal Failed, and no-ops.
+    patch_loadtest_status(&api, "lt1", &non_terminal)
+        .await
+        .expect("terminal LoadTest patch must no-op cleanly");
+    {
+        let s = state.lock().unwrap();
+        assert!(s.status_patches.is_empty());
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Failed");
+        assert_eq!(s.loadtests["lt1"]["status"]["message"], "original failure");
+    }
+
+    // 2. patch_loadtest_status_with_rv with stale RV ("10" vs server "20") is rejected with 409
+    //    and does not clobber terminal state.
+    let err = patch_loadtest_status_with_rv(
+        &api,
+        "lt1",
+        &non_terminal,
+        Some("10"),
+        Some(LoadTestPhase::Running),
+    )
+    .await
+    .expect_err("stale resourceVersion must be rejected with 409");
+    assert!(err.to_string().contains("Conflict") || err.to_string().contains("409"));
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Failed");
+        assert_eq!(s.loadtests["lt1"]["status"]["message"], "original failure");
+    }
 }

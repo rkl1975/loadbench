@@ -139,31 +139,79 @@ pub fn spawn_leader_election(
         let mut last_renew: Option<tokio::time::Instant> = None;
         loop {
             let leading = *tx.borrow();
-            match try_acquire_or_renew(&api, &lease, &identity, &cfg).await {
-                Ok(Attempt::Held) => {
-                    last_renew = Some(tokio::time::Instant::now());
-                    let _ = tx.send_replace(true);
+            let attempt = if leading {
+                if let Some(t) = last_renew {
+                    let deadline = t + cfg.lease_duration;
+                    tokio::select! {
+                        biased;
+                        () = tx.closed() => return,
+                        () = tokio::time::sleep_until(deadline) => {
+                            last_renew = None;
+                            let _ = tx.send_replace(false);
+                            None
+                        }
+                        res = try_acquire_or_renew(&api, &lease, &identity, &cfg) => Some(res),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = tx.closed() => return,
+                        res = try_acquire_or_renew(&api, &lease, &identity, &cfg) => Some(res),
+                    }
                 }
-                Ok(Attempt::NotHeld) => {
-                    last_renew = None;
-                    let _ = tx.send_replace(false);
+            } else {
+                tokio::select! {
+                    biased;
+                    () = tx.closed() => return,
+                    res = try_acquire_or_renew(&api, &lease, &identity, &cfg) => Some(res),
                 }
-                Err(_) => {
-                    // Transient API error: keep leading only until our lease would expire.
-                    let fresh = last_renew.is_some_and(|t| t.elapsed() < cfg.lease_duration);
-                    if !fresh {
+            };
+
+            if let Some(res) = attempt {
+                match res {
+                    Ok(Attempt::Held) => {
+                        last_renew = Some(tokio::time::Instant::now());
+                        let _ = tx.send_replace(true);
+                    }
+                    Ok(Attempt::NotHeld) => {
+                        last_renew = None;
                         let _ = tx.send_replace(false);
+                    }
+                    Err(_) => {
+                        // Transient API error: keep leading only until our lease would expire.
+                        let now = tokio::time::Instant::now();
+                        let fresh = last_renew.is_some_and(|t| now < t + cfg.lease_duration);
+                        if !fresh {
+                            last_renew = None;
+                            let _ = tx.send_replace(false);
+                        }
                     }
                 }
             }
-            let delay = if leading || *tx.borrow() {
-                cfg.renew_interval
+
+            let delay = if *tx.borrow() {
+                let remaining = last_renew.map_or(Duration::ZERO, |t| {
+                    (t + cfg.lease_duration).saturating_duration_since(tokio::time::Instant::now())
+                });
+                if remaining.is_zero() {
+                    last_renew = None;
+                    let _ = tx.send_replace(false);
+                    cfg.retry_interval
+                } else {
+                    cfg.renew_interval.min(remaining)
+                }
             } else {
                 cfg.retry_interval
             };
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = tx.closed() => return,
+            }
+            if *tx.borrow()
+                && last_renew.is_none_or(|t| tokio::time::Instant::now() >= t + cfg.lease_duration)
+            {
+                last_renew = None;
+                let _ = tx.send_replace(false);
             }
         }
     });

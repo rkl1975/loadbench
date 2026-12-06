@@ -11,11 +11,12 @@ use loadbench_cluster::EndpointSecurityConfig;
 use loadbench_cluster::grpc::connect_coordinator_client;
 use loadbench_cluster::observe::observe_cluster;
 use loadbench_cluster::pb;
+use loadbench_core::safety::Redactor;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::context::{Context, patch_loadtest_status};
+use crate::context::{Context, patch_loadtest_status_with_rv};
 use crate::crd::{LoadTest, LoadTestPhase, LoadTestStatus};
 use crate::error::{OperatorError, Result};
 use crate::naming::{
@@ -26,6 +27,23 @@ use crate::warm_pool::{pool_coordinator_service, pool_secret_name};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_OBSERVE_ERROR_BYTES: usize = 256;
+
+/// Scrub secrets and bound `observe_once` error diagnostics for `sync_loop` logging.
+#[must_use]
+pub fn format_bounded_observe_error(ns: &str, name: &str, err: &OperatorError) -> String {
+    let scrubbed = Redactor::default().scrub_truncated_str(&err.to_string());
+    let bounded = if scrubbed.len() <= MAX_OBSERVE_ERROR_BYTES {
+        scrubbed
+    } else {
+        let mut end = MAX_OBSERVE_ERROR_BYTES;
+        while end > 0 && !scrubbed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &scrubbed[..end])
+    };
+    format!("loadtest {ns}/{name} observe error: {bounded}")
+}
 
 fn lt_key(ctx: &Context, lt: &LoadTest) -> String {
     let ns = lt.namespace().unwrap_or_else(|| ctx.namespace.clone());
@@ -127,7 +145,10 @@ async fn sync_loop(ctx: Arc<Context>, ns: String, name: String) {
                     backoff = INITIAL_BACKOFF;
                     false
                 }
-                Err(_) => false,
+                Err(e) => {
+                    eprintln!("{}", format_bounded_observe_error(&ns, &name, &e));
+                    false
+                }
             }
         };
         if done {
@@ -200,6 +221,8 @@ pub async fn observe_once_with_endpoint(
     if is_terminal(status.phase) {
         return Ok(true);
     }
+    let mut current_rv = lt.metadata.resource_version.clone();
+    let mut current_phase = Some(status.phase);
     status.observed_generation = lt.metadata.generation.or(status.observed_generation);
     let run_id = status
         .run_id
@@ -226,7 +249,21 @@ pub async fn observe_once_with_endpoint(
         status = status_from_event(&ev, &status);
         let terminal = is_terminal(status.phase);
         if terminal || last_patch.is_none_or(|t| t.elapsed() >= ctx.config.observe_interval) {
-            patch_loadtest_status(api, name, &status).await?;
+            match patch_loadtest_status_with_rv(
+                api,
+                name,
+                &status,
+                current_rv.as_deref(),
+                current_phase,
+            )
+            .await?
+            {
+                Some(updated) => {
+                    current_rv = updated.metadata.resource_version;
+                    current_phase = updated.status.as_ref().map(|s| s.phase);
+                }
+                None => return Ok(true),
+            }
             last_patch = Some(Instant::now());
         }
         if terminal {

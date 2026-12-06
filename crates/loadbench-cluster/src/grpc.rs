@@ -3981,12 +3981,7 @@ async fn execute_worker_spec_run(
     // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
     crate::data_sync::apply_worker_llm_policy(&mut effective, &start);
     let ssrf_policy = ssrf_policy_from_effective(&effective);
-    let timeouts = TransportTimeouts {
-        connect: worker_spec.timeouts.connect_duration()?,
-        tls: worker_spec.timeouts.tls_duration()?,
-        request: worker_spec.timeouts.request_duration()?,
-        graceful_stop: worker_spec.timeouts.graceful_stop_duration()?,
-    };
+    let timeouts = TransportTimeouts::try_from(&worker_spec.timeouts)?;
     let mut transport_config = TransportConfig {
         pool_mode: PoolMode::PerVu,
         timeouts,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use loadbench_core::config::{EnvOptions, ProcessEnv, Spec, validate_str_with_env};
 use loadbench_core::engine::ScenarioRunner;
 use loadbench_core::engine::find_limit::{
-    FindLimitConfig, FindLimitStopReason, ProbeExecutor, ProbeRequest, RunnerFuture,
+    FailureClass, FindLimitConfig, FindLimitStopReason, ProbeExecutor, ProbeRequest, RunnerFuture,
     RunnerProbeExecutor, run_find_limit,
 };
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
@@ -190,4 +190,35 @@ async fn runner_executor_enforces_probe_deadline() {
     assert!(obs.elapsed < Duration::from_secs(5));
     assert!(hits.load(Ordering::SeqCst) < 100);
     assert_eq!(executor.details().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_executor_zero_measured_load_fails_without_promoting_lo() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_server(Arc::clone(&hits)).await;
+    let config = FindLimitConfig {
+        start_rate: 10,
+        max_rate: 100,
+        policy_max_rps: None,
+        step_duration: Duration::from_millis(300),
+        warmup: Duration::from_millis(100),
+        cooldown: Duration::from_millis(20),
+        max_total_duration: Duration::from_secs(10),
+        ..FindLimitConfig::default()
+    };
+    // Enforce max_rps = 0 at the runner policy layer so all iterations are shed
+    // even though completed_iterations increments.
+    let mut executor = RunnerProbeExecutor::new(spec_for(addr), factory(Some(0)), false);
+    let outcome = run_find_limit(&config, &mut executor)
+        .await
+        .expect("search runs");
+
+    assert_eq!(outcome.max_sustainable_rps, None);
+    assert_eq!(outcome.stop_reason, FindLimitStopReason::FailedAtStart);
+    assert_eq!(outcome.bottleneck, Some(FailureClass::GeneratorSaturation));
+    assert_eq!(outcome.probes.len(), 1);
+    assert!(!outcome.probes[0].verdict.passed);
+    assert_eq!(outcome.probes[0].observation.measured_requests, 0);
+    assert_eq!(outcome.probes[0].observation.achieved_rps, 0.0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

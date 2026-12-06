@@ -45,6 +45,7 @@
       "additionalProperties": false,
       "properties": {
         "allow_hosts": {
+          "description": "Optional target host allowlist (exact hostnames, IP literals, or *.domain wildcards). When omitted, the spec imposes no host restriction; when non-empty, it is intersected with the operator policy and CLI --allow-hosts, failing closed if the intersection is empty.",
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },

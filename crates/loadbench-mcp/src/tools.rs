@@ -16,7 +16,9 @@ use loadbench_core::engine::{
     DetailedRunSummary, LiveMetricsSnapshot, RunnerOptions, ScenarioRunner,
 };
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{Redactor, SsrfPolicy, ssrf_policy_for_telemetry};
+use loadbench_core::safety::{
+    Redactor, SsrfPolicy, ssrf_policy_for_telemetry, ssrf_policy_from_effective,
+};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
     TransportTimeouts,
@@ -489,6 +491,7 @@ fn handle_validate_spec(params: ValidateSpecParams, sandbox: &McpSandbox) -> Cal
             "violations": [],
             "effective_policy": {
                 "allow_hosts": res.effective_policy.allow_hosts,
+                "deny_all_hosts": res.effective_policy.deny_all_hosts,
                 "max_rps": res.effective_policy.max_rps,
                 "max_in_flight": res.effective_policy.max_in_flight,
                 "allow_loopback": res.effective_policy.cidrs.allow_loopback,
@@ -543,7 +546,7 @@ async fn handle_run_test(
         ));
     }
 
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
     let timeouts = transport_timeouts(&spec.timeouts, &redactor)?;
 
     let transport_config = TransportConfig {
@@ -688,6 +691,7 @@ async fn handle_run_test(
         "target": target,
         "effective_policy": {
             "allow_hosts": effective.allow_hosts,
+            "deny_all_hosts": effective.deny_all_hosts,
             "max_rps": effective.max_rps,
             "max_in_flight": effective.max_in_flight,
             "max_estimated_cost_nano_usd": effective.max_estimated_cost_usd,
@@ -914,21 +918,6 @@ async fn handle_diff_baseline(
     }
 }
 
-fn build_ssrf_policy(effective: &loadbench_core::safety::EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: effective.allow_hosts.clone(),
-        allow_loopback: if effective.cidrs.allow_loopback {
-            Some(effective.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
-        allow_metadata: effective.cidrs.allow_metadata,
-        respect_proxy_env: effective.cidrs.allow_proxy_env,
-        ..SsrfPolicy::default()
-    }
-}
-
 fn transport_timeouts(
     timeouts: &loadbench_core::config::Timeouts,
     redactor: &Redactor,
@@ -1078,7 +1067,7 @@ async fn handle_find_limit(
         .validate()
         .map_err(|msg| McpError::invalid_params(msg, None))?;
 
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
     let transport_config = TransportConfig {
         pool_mode: PoolMode::PerVu,
         timeouts: transport_timeouts(&spec.timeouts, &redactor)?,
@@ -1197,7 +1186,7 @@ async fn handle_replay(
         }
         effective.max_rps = Some(sandbox.clamp_rate(&effective, requested).applied_rate);
     }
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
 
     let mut options = ReplayOptions::new(Some(&params.target))
         .map_err(|e| McpError::invalid_params(redactor.scrub_str(&e.to_string()), None))?;

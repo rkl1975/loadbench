@@ -475,11 +475,15 @@ fn parse_endpoint(raw: &str, redactor: Option<&Redactor>) -> Result<Url, AwsCred
 /// Derive the credential-fetch SSRF policy: the effective policy's CIDR opt-ins, with
 /// `allow_hosts` pinned to the endpoint host and redirects disabled.
 fn credential_policy(base: &SsrfPolicy, endpoint: &Url) -> SsrfPolicy {
+    let allow_hosts = endpoint
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
+        .filter(|h| !h.trim().is_empty())
+        .into_iter()
+        .collect::<Vec<_>>();
     SsrfPolicy {
-        allow_hosts: endpoint
-            .host_str()
-            .map(|h| vec![h.trim_start_matches('[').trim_end_matches(']').to_owned()])
-            .unwrap_or_default(),
+        deny_all_hosts: base.deny_all_hosts || allow_hosts.is_empty(),
+        allow_hosts,
         allow_loopback: base.allow_loopback.clone(),
         allow_private_cidrs: base.allow_private_cidrs,
         allow_metadata: base.allow_metadata,
@@ -739,8 +743,21 @@ mod tests {
         };
         let p = credential_policy(&base, &Url::parse("http://169.254.169.254").unwrap());
         assert_eq!(p.allow_hosts, vec!["169.254.169.254".to_owned()]);
+        assert!(!p.deny_all_hosts);
         assert!(p.allow_metadata);
         assert_eq!(p.max_redirects, 0);
+
+        let deny_all_base = SsrfPolicy {
+            deny_all_hosts: true,
+            allow_metadata: true,
+            ..Default::default()
+        };
+        let p_denied = credential_policy(
+            &deny_all_base,
+            &Url::parse("http://169.254.169.254").unwrap(),
+        );
+        assert!(p_denied.deny_all_hosts);
+        assert!(p_denied.validate_host("169.254.169.254").is_err());
     }
 
     #[test]

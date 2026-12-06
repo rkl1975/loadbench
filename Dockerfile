@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.100-alpine AS builder
+FROM rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 RUN apk add --no-cache build-base musl-dev
 WORKDIR /src
 COPY . .
@@ -27,7 +27,7 @@ RUN --mount=type=cache,id=loadbench-cargo-registry-${TARGETARCH:-default},target
     && (! ldd /usr/local/bin/loadbench 2>&1 | grep -q '=>') \
     && mkdir -p /data /certs && chown 65532:65532 /data /certs
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=builder /usr/local/bin/loadbench /usr/local/bin/loadbench
 COPY --from=builder --chown=65532:65532 /data /data
 COPY --from=builder --chown=65532:65532 /certs /certs

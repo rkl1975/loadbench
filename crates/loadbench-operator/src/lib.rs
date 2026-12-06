@@ -14,7 +14,7 @@ pub mod secrets;
 pub mod status;
 pub mod warm_pool;
 
-pub use context::{Context, OperatorConfig, patch_loadtest_status};
+pub use context::{Context, OperatorConfig, patch_loadtest_status, patch_loadtest_status_fields};
 pub use crd::{
     ClusterPhase, LoadTest, LoadTestCluster, LoadTestClusterSpec, LoadTestClusterStatus,
     LoadTestPhase, LoadTestSpec, LoadTestStatus, SpecRef, crd_manifest_json,

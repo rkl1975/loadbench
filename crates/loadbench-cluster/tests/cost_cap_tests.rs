@@ -37,6 +37,8 @@ fn start_cmd(run_id: &str, cap: Option<u64>) -> StartRunCommand {
         vus: 3,
         max_in_flight: 3,
         max_rps: 0,
+        max_in_flight_limit: Some(3),
+        max_rps_limit: None,
         duration_ms: 1_000,
         start_at_unix_ms: 0,
         global_vu_offset: 0,
@@ -129,6 +131,7 @@ async fn fake_workers(
     let features = PbCompiledFeatures {
         llm: true,
         m5_spec: true,
+        ceiling_presence: true,
         ..Default::default()
     };
     let workers: Vec<(&str, PbCompiledFeatures)> = ids.iter().map(|id| (*id, features)).collect();
@@ -493,6 +496,8 @@ scenarios:
             vus: 2,
             max_in_flight: 2,
             max_rps: 0,
+            max_in_flight_limit: Some(2),
+            max_rps_limit: None,
             duration_ms: 20_000,
             start_at_unix_ms: 0,
             global_vu_offset: 0,
@@ -814,11 +819,13 @@ scenarios:
     let full_feat = PbCompiledFeatures {
         llm: true,
         m5_spec: true,
+        ceiling_presence: true,
         ..Default::default()
     };
     let slim_feat = PbCompiledFeatures {
         llm: false,
         m5_spec: true,
+        ceiling_presence: true,
         ..Default::default()
     };
     let (mut client, mut streams) =

@@ -453,6 +453,7 @@ impl BearerTokenSource {
             FeederError::ObjectStore("gs:// service account token_uri is invalid".to_string())
         })?;
         let policy = SsrfPolicy {
+            deny_all_hosts: token_host.is_empty(),
             allow_hosts: vec![token_host],
             allow_loopback: base.allow_loopback.clone(),
             allow_private_cidrs: base.allow_private_cidrs,

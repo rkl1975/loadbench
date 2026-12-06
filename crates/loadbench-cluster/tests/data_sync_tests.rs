@@ -257,6 +257,8 @@ async fn coordinator_setup_auth_teardown_and_secret_set_propagate_to_workers() {
             vus: 10,
             max_in_flight: 10,
             max_rps: 100,
+            max_in_flight_limit: Some(10),
+            max_rps_limit: Some(100),
             duration_ms: 1000,
             start_at_unix_ms: 0,
             global_vu_offset: 0,

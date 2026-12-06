@@ -70,11 +70,14 @@ impl CidrPermissions {
     /// Intersect two [`CidrPermissions`] values so neither can widen the other.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
-        let allow_loopback = self.allow_loopback && other.allow_loopback;
-        let allow_loopback_ports = if !allow_loopback {
-            Vec::new()
+        let (allow_loopback, allow_loopback_ports) = if self.allow_loopback && other.allow_loopback
+        {
+            match intersect_u16_lists(&self.allow_loopback_ports, &other.allow_loopback_ports) {
+                Some(ports) => (true, ports),
+                None => (false, Vec::new()),
+            }
         } else {
-            intersect_u16_lists(&self.allow_loopback_ports, &other.allow_loopback_ports)
+            (false, Vec::new())
         };
 
         Self {
@@ -281,11 +284,12 @@ impl OperatorPolicy {
     /// but can never widen any bound or CIDR permission set by the operator.
     #[must_use]
     pub fn intersect(&self, spec: &SafetyConfig) -> EffectivePolicy {
-        let allow_hosts =
+        let (allow_hosts, deny_all_hosts) =
             intersect_operator_and_spec_hosts(self.allow_hosts.as_deref(), &spec.allow_hosts);
 
         EffectivePolicy {
             allow_hosts,
+            deny_all_hosts,
             max_rps: min_option(self.max_rps, spec.max_rps),
             max_in_flight: min_option(self.max_in_flight, spec.max_in_flight),
             max_hook_operations: self.max_hook_operations,
@@ -300,6 +304,21 @@ impl OperatorPolicy {
             operator_managed: self.operator_managed,
         }
     }
+
+    /// Returns `true` if `host` is permitted by `self.allow_hosts`, matching
+    /// [`EffectivePolicy::is_host_allowed`] and [`SsrfPolicy::validate_host`] semantics.
+    #[must_use]
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        match &self.allow_hosts {
+            None => crate::safety::ssrf::is_host_allowed_by(host, &[], false),
+            Some(allowed_hosts) => {
+                let deny_all = allowed_hosts
+                    .iter()
+                    .all(|h| crate::safety::ssrf::normalize_host(h).is_empty());
+                crate::safety::ssrf::is_host_allowed_by(host, allowed_hosts, deny_all)
+            }
+        }
+    }
 }
 
 /// Build an [`SsrfPolicy`] from an [`EffectivePolicy`] (`operator_policy ∩ spec`).
@@ -307,6 +326,7 @@ impl OperatorPolicy {
 pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
     SsrfPolicy {
         allow_hosts: policy.allow_hosts.clone(),
+        deny_all_hosts: policy.deny_all_hosts,
         allow_loopback: if policy.cidrs.allow_loopback {
             Some(policy.cidrs.allow_loopback_ports.clone())
         } else {
@@ -323,8 +343,17 @@ pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
 /// [`OperatorPolicy`] (`allow_hosts` + `cidrs`), never from `spec.safety.allow_hosts` (Swarm Note N1).
 #[must_use]
 pub fn ssrf_policy_for_telemetry(op_policy: &OperatorPolicy) -> SsrfPolicy {
+    let (allow_hosts, deny_all_hosts) = match &op_policy.allow_hosts {
+        None => (Vec::new(), false),
+        Some(hosts) => {
+            let norm = normalize_host_list(hosts);
+            let deny = norm.is_empty();
+            (norm, deny)
+        }
+    };
     SsrfPolicy {
-        allow_hosts: op_policy.allow_hosts.clone().unwrap_or_default(),
+        allow_hosts,
+        deny_all_hosts,
         allow_loopback: if op_policy.cidrs.allow_loopback {
             Some(op_policy.cidrs.allow_loopback_ports.clone())
         } else {
@@ -357,11 +386,13 @@ pub fn ssrf_policy_for_idp(op_policy: &OperatorPolicy, idp_hosts: &[String]) -> 
         hosts.extend(extra.iter().cloned());
     }
     let mut allow_hosts = normalize_host_list(&hosts);
-    if allow_hosts.is_empty() {
+    let was_empty = allow_hosts.is_empty();
+    if was_empty {
         allow_hosts.push(IDP_DENY_ALL_SENTINEL_HOST.to_string());
     }
     SsrfPolicy {
         allow_hosts,
+        deny_all_hosts: was_empty,
         allow_loopback: if op_policy.cidrs.allow_loopback {
             Some(op_policy.cidrs.allow_loopback_ports.clone())
         } else {
@@ -378,6 +409,9 @@ pub fn ssrf_policy_for_idp(op_policy: &OperatorPolicy, idp_hosts: &[String]) -> 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectivePolicy {
     pub allow_hosts: Vec<String>,
+    /// When `true`, every host is denied even though `allow_hosts` is empty
+    /// (for example, when intersecting disjoint host allowlists).
+    pub deny_all_hosts: bool,
     pub max_rps: Option<u64>,
     pub max_in_flight: Option<u64>,
     pub max_hook_operations: Option<u64>,
@@ -394,16 +428,17 @@ pub struct EffectivePolicy {
 }
 
 impl EffectivePolicy {
-    /// Returns `true` if `host` matches at least one entry in `self.allow_hosts`.
+    /// Returns `true` when hostnames are restricted (`deny_all_hosts` or non-empty `allow_hosts`).
+    #[must_use]
+    pub fn has_host_restrictions(&self) -> bool {
+        self.deny_all_hosts || !self.allow_hosts.is_empty()
+    }
+
+    /// Returns `true` if `host` is allowed by `(self.allow_hosts, self.deny_all_hosts)`,
+    /// matching [`SsrfPolicy::validate_host`] semantics.
     #[must_use]
     pub fn is_host_allowed(&self, host: &str) -> bool {
-        let normalized = host.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
-            return false;
-        }
-        self.allow_hosts
-            .iter()
-            .any(|pattern| host_pattern_matches(pattern, &normalized))
+        crate::safety::ssrf::is_host_allowed_by(host, &self.allow_hosts, self.deny_all_hosts)
     }
 
     /// Build a non-blocking `governor` `max_rps` ceiling guard for this effective policy.
@@ -567,7 +602,7 @@ fn normalize_host_list(hosts: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(hosts.len());
     for host in hosts {
-        let norm = host.trim().to_ascii_lowercase();
+        let norm = crate::safety::ssrf::normalize_host(host);
         if !norm.is_empty() && seen.insert(norm.clone()) {
             out.push(norm);
         }
@@ -575,16 +610,42 @@ fn normalize_host_list(hosts: &[String]) -> Vec<String> {
     out
 }
 
-fn intersect_operator_and_spec_hosts(operator: Option<&[String]>, spec: &[String]) -> Vec<String> {
-    let spec_norm = normalize_host_list(spec);
-    let Some(op_raw) = operator else {
-        return spec_norm;
-    };
-    let op_norm = normalize_host_list(op_raw);
-    if spec_norm.is_empty() {
-        return op_norm;
+fn intersect_operator_and_spec_hosts(
+    operator: Option<&[String]>,
+    spec: &[String],
+) -> (Vec<String>, bool) {
+    match operator {
+        Some(op_raw) => {
+            let op_norm = normalize_host_list(op_raw);
+            if op_norm.is_empty() {
+                return (Vec::new(), true);
+            }
+            if spec.is_empty() {
+                return (op_norm, false);
+            }
+            let spec_norm = normalize_host_list(spec);
+            if spec_norm.is_empty() {
+                return (Vec::new(), true);
+            }
+            let inter = intersect_host_lists(&op_norm, &spec_norm);
+            if inter.is_empty() {
+                (Vec::new(), true)
+            } else {
+                (inter, false)
+            }
+        }
+        None => {
+            if spec.is_empty() {
+                return (Vec::new(), false);
+            }
+            let spec_norm = normalize_host_list(spec);
+            if spec_norm.is_empty() {
+                (Vec::new(), true)
+            } else {
+                (spec_norm, false)
+            }
+        }
     }
-    intersect_host_lists(&op_norm, &spec_norm)
 }
 
 fn intersect_host_lists(a: &[String], b: &[String]) -> Vec<String> {
@@ -610,31 +671,34 @@ fn pattern_covers(general: &str, specific: &str) -> bool {
     if general == specific {
         return true;
     }
-    host_pattern_matches(general, specific)
+    crate::safety::ssrf::host_matches_pattern(specific, general)
 }
 
-fn host_pattern_matches(pattern: &str, host: &str) -> bool {
-    if pattern == host {
-        return true;
+fn dedup_u16(ports: &[u16]) -> Vec<u16> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ports.len());
+    for &p in ports {
+        if seen.insert(p) {
+            out.push(p);
+        }
     }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        // `*.example.com` matches `a.example.com` and `x.y.example.com`,
-        // but not bare `example.com` or `evil-example.com`.
-        return host.len() > suffix.len() + 1
-            && host.ends_with(suffix)
-            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.';
-    }
-    false
+    out
 }
 
-fn intersect_u16_lists(a: &[u16], b: &[u16]) -> Vec<u16> {
+fn intersect_u16_lists(a: &[u16], b: &[u16]) -> Option<Vec<u16>> {
     match (a.is_empty(), b.is_empty()) {
-        (true, true) => Vec::new(),
-        (true, false) => b.to_vec(),
-        (false, true) => a.to_vec(),
+        (true, true) => Some(Vec::new()),
+        (true, false) => Some(dedup_u16(b)),
+        (false, true) => Some(dedup_u16(a)),
         (false, false) => {
             let set: HashSet<u16> = b.iter().copied().collect();
-            a.iter().copied().filter(|p| set.contains(p)).collect()
+            let mut seen = HashSet::new();
+            let inter: Vec<u16> = a
+                .iter()
+                .copied()
+                .filter(|p| set.contains(p) && seen.insert(*p))
+                .collect();
+            if inter.is_empty() { None } else { Some(inter) }
         }
     }
 }
@@ -1186,5 +1250,275 @@ cidrs:
         assert!(eff.operator_managed);
         assert_eq!(EffectivePolicy::default().max_estimated_cost_usd, None);
         assert!(!EffectivePolicy::default().operator_managed);
+    }
+
+    #[test]
+    fn disjoint_host_allowlists_fail_closed_across_cli_spec_and_telemetry() {
+        // operator intersect cli -> Some(vec![]) -> deny_all_hosts
+        let op = OperatorPolicy::from_yaml_str("allow_hosts:\n  - \"a.example.com\"\n").unwrap();
+        let cli_disjoint = OperatorCliOverrides {
+            allow_hosts: Some(vec!["b.example.com".to_string()]),
+            ..Default::default()
+        };
+        let narrowed = op.intersect_cli(&cli_disjoint);
+        assert_eq!(narrowed.allow_hosts, Some(Vec::new()));
+
+        // Subsequent narrowing preserves deny-all even when spec omits allow_hosts or names hosts.
+        let eff_omitted = narrowed.intersect(&SafetyConfig::default());
+        assert!(eff_omitted.deny_all_hosts);
+        assert!(eff_omitted.allow_hosts.is_empty());
+        assert!(eff_omitted.has_host_restrictions());
+        assert!(!eff_omitted.is_host_allowed("a.example.com"));
+        assert!(!eff_omitted.is_host_allowed("b.example.com"));
+
+        let eff_with_spec = narrowed.intersect(&SafetyConfig {
+            allow_hosts: vec!["a.example.com".to_string()],
+            ..Default::default()
+        });
+        assert!(eff_with_spec.deny_all_hosts);
+        assert!(!eff_with_spec.is_host_allowed("a.example.com"));
+
+        // operator intersect spec (disjoint) -> deny_all_hosts: true
+        let eff_disjoint_spec = op.intersect(&SafetyConfig {
+            allow_hosts: vec!["c.example.com".to_string()],
+            ..Default::default()
+        });
+        assert!(eff_disjoint_spec.deny_all_hosts);
+        assert!(eff_disjoint_spec.allow_hosts.is_empty());
+        assert!(!eff_disjoint_spec.is_host_allowed("a.example.com"));
+        assert!(!eff_disjoint_spec.is_host_allowed("c.example.com"));
+        let ssrf = ssrf_policy_from_effective(&eff_disjoint_spec);
+        assert!(ssrf.deny_all_hosts);
+        assert!(ssrf.has_host_restrictions());
+        assert!(ssrf.validate_host("a.example.com").is_err());
+
+        // Subsequent CLI narrowing after Some(vec![]) stays Some(vec![]).
+        let narrowed_again = narrowed.intersect_cli(&OperatorCliOverrides {
+            allow_hosts: Some(vec!["a.example.com".to_string()]),
+            ..Default::default()
+        });
+        assert_eq!(narrowed_again.allow_hosts, Some(Vec::new()));
+        let narrowed_none = narrowed.intersect_cli(&OperatorCliOverrides::default());
+        assert_eq!(narrowed_none.allow_hosts, Some(Vec::new()));
+
+        // Telemetry fails closed when OperatorPolicy has Some(vec![]).
+        let tel_deny = ssrf_policy_for_telemetry(&narrowed);
+        assert!(tel_deny.deny_all_hosts);
+        assert!(tel_deny.has_host_restrictions());
+        assert!(tel_deny.validate_host("otel.internal.example.com").is_err());
+    }
+
+    #[test]
+    fn wildcard_host_allowlist_overlaps_and_ipv6_normalization() {
+        let op = OperatorPolicy {
+            allow_hosts: Some(vec!["*.example.com".to_string()]),
+            ..Default::default()
+        };
+        let sub_wild = op.intersect(&SafetyConfig {
+            allow_hosts: vec!["*.staging.example.com".to_string()],
+            ..Default::default()
+        });
+        assert!(!sub_wild.deny_all_hosts);
+        assert_eq!(
+            sub_wild.allow_hosts,
+            vec!["*.staging.example.com".to_string()]
+        );
+
+        let op_staging = OperatorPolicy {
+            allow_hosts: Some(vec!["*.staging.example.com".to_string()]),
+            ..Default::default()
+        };
+        let exact_sub = op_staging.intersect(&SafetyConfig {
+            allow_hosts: vec!["api.staging.example.com".to_string()],
+            ..Default::default()
+        });
+        assert!(!exact_sub.deny_all_hosts);
+        assert_eq!(
+            exact_sub.allow_hosts,
+            vec!["api.staging.example.com".to_string()]
+        );
+
+        let op_a = OperatorPolicy {
+            allow_hosts: Some(vec!["*.a.example".to_string()]),
+            ..Default::default()
+        };
+        let disjoint_wild = op_a.intersect(&SafetyConfig {
+            allow_hosts: vec!["*.b.example".to_string()],
+            ..Default::default()
+        });
+        assert!(disjoint_wild.deny_all_hosts);
+        assert!(disjoint_wild.allow_hosts.is_empty());
+
+        // Bracketed IPv6 literal normalization matches ssrf.rs.
+        let op_v6 = OperatorPolicy::from_yaml_str("allow_hosts: [\"[2001:DB8::1]\"]\n").unwrap();
+        assert_eq!(op_v6.allow_hosts, Some(vec!["2001:db8::1".to_string()]));
+        let eff_v6 = op_v6.intersect(&SafetyConfig {
+            allow_hosts: vec!["2001:db8::1".to_string()],
+            ..Default::default()
+        });
+        assert!(!eff_v6.deny_all_hosts);
+        assert!(eff_v6.is_host_allowed("[2001:db8::1]"));
+        assert!(eff_v6.is_host_allowed("2001:DB8::1"));
+    }
+
+    #[test]
+    fn operator_policy_yaml_and_json_roundtrip_preserves_none_vs_empty_allow_hosts() {
+        let omitted = OperatorPolicy::from_yaml_str("{}\n").unwrap();
+        assert_eq!(omitted.allow_hosts, None);
+        let omitted_json = serde_json::to_string_pretty(&omitted).unwrap();
+        let omitted_rt = OperatorPolicy::from_yaml_str(&omitted_json).unwrap();
+        assert_eq!(omitted_rt.allow_hosts, None);
+        assert!(
+            !omitted_rt
+                .intersect(&SafetyConfig::default())
+                .deny_all_hosts
+        );
+
+        let null_hosts = OperatorPolicy::from_yaml_str("allow_hosts: null\n").unwrap();
+        assert_eq!(null_hosts.allow_hosts, None);
+
+        let explicit_empty = OperatorPolicy::from_yaml_str("allow_hosts: []\n").unwrap();
+        assert_eq!(explicit_empty.allow_hosts, Some(Vec::new()));
+        let empty_json = serde_json::to_string_pretty(&explicit_empty).unwrap();
+        let empty_rt = OperatorPolicy::from_yaml_str(&empty_json).unwrap();
+        assert_eq!(empty_rt.allow_hosts, Some(Vec::new()));
+        let eff_empty = empty_rt.intersect(&SafetyConfig::default());
+        assert!(eff_empty.deny_all_hosts);
+        assert!(!eff_empty.is_host_allowed("api.example.com"));
+
+        let whitespace_only = OperatorPolicy::from_yaml_str("allow_hosts: [\"   \"]\n").unwrap();
+        assert_eq!(whitespace_only.allow_hosts, Some(Vec::new()));
+        assert!(
+            whitespace_only
+                .intersect(&SafetyConfig::default())
+                .deny_all_hosts
+        );
+    }
+
+    #[test]
+    fn disjoint_loopback_ports_close_loopback_and_stay_closed() {
+        let op = CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![8080],
+            ..Default::default()
+        };
+        let disjoint = CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![9090],
+            ..Default::default()
+        };
+        let closed = op.intersect(&disjoint);
+        assert!(!closed.allow_loopback);
+        assert!(closed.allow_loopback_ports.is_empty());
+
+        // Subsequent narrowing cannot reopen loopback.
+        let still_closed = closed.intersect(&op);
+        assert!(!still_closed.allow_loopback);
+        assert!(still_closed.allow_loopback_ports.is_empty());
+
+        // Overlapping port lists keep intersection (deduped, ordered).
+        let a = CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![8080, 8443, 8080],
+            ..Default::default()
+        };
+        let b = CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![8443, 9090],
+            ..Default::default()
+        };
+        let inter = a.intersect(&b);
+        assert!(inter.allow_loopback);
+        assert_eq!(inter.allow_loopback_ports, vec![8443]);
+
+        // Unrestricted loopback intersected with specific ports narrows to specific ports.
+        let any_port = CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            any_port.intersect(&b).allow_loopback_ports,
+            vec![8443, 9090]
+        );
+        assert!(any_port.intersect(&any_port).allow_loopback);
+        assert!(
+            any_port
+                .intersect(&any_port)
+                .allow_loopback_ports
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn effective_is_host_allowed_matches_ssrf_validate_host() {
+        let op_cases = [
+            OperatorPolicy::default(),
+            OperatorPolicy {
+                allow_hosts: Some(Vec::new()),
+                ..Default::default()
+            },
+            OperatorPolicy {
+                allow_hosts: Some(vec!["   ".to_string()]),
+                ..Default::default()
+            },
+            OperatorPolicy {
+                allow_hosts: Some(vec![
+                    "api.example.com".to_string(),
+                    "*.staging.example.com".to_string(),
+                    "[2001:DB8::1]".to_string(),
+                ]),
+                ..Default::default()
+            },
+        ];
+
+        let mut cases: Vec<EffectivePolicy> = op_cases
+            .iter()
+            .map(|op| op.intersect(&SafetyConfig::default()))
+            .collect();
+        cases.push(
+            OperatorPolicy {
+                allow_hosts: Some(vec!["a.example.com".to_string()]),
+                ..Default::default()
+            }
+            .intersect(&SafetyConfig {
+                allow_hosts: vec!["b.example.com".to_string()],
+                ..Default::default()
+            }),
+        );
+
+        let probe_hosts = [
+            "api.example.com",
+            "API.EXAMPLE.COM",
+            "v1.staging.example.com",
+            "staging.example.com",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "a.example.com",
+            "b.example.com",
+            "",
+            "   ",
+        ];
+
+        for (op, eff) in op_cases.iter().zip(cases.iter()) {
+            for host in probe_hosts {
+                assert_eq!(
+                    op.is_host_allowed(host),
+                    eff.is_host_allowed(host),
+                    "OperatorPolicy vs EffectivePolicy mismatch for host '{host}' under {op:?}"
+                );
+            }
+        }
+
+        for eff in &cases {
+            let ssrf = ssrf_policy_from_effective(eff);
+            for host in probe_hosts {
+                assert_eq!(
+                    eff.is_host_allowed(host),
+                    ssrf.validate_host(host).is_ok(),
+                    "mismatch for host '{host}' under {eff:?}"
+                );
+            }
+        }
     }
 }

@@ -18,7 +18,9 @@ use loadbench_core::config::{
 use loadbench_core::engine::replay::{
     DEFAULT_MAX_IN_FLIGHT, ReplayError, ReplayOptions, ReplaySummary, percentile, run_replay,
 };
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor};
+use loadbench_core::safety::{
+    EffectivePolicy, OperatorCliOverrides, OperatorPolicy, Redactor, ssrf_policy_from_effective,
+};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
     TransportTimeouts,
@@ -27,9 +29,7 @@ use loadbench_report::{
     ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RunHistoryStore, RunReport,
 };
 
-use super::run::{
-    build_ssrf_policy, load_tls_ca_pem, post_run_error_exit_code, print_config_error,
-};
+use super::run::{load_tls_ca_pem, post_run_error_exit_code, print_config_error};
 use crate::exit_codes::{self, SigintLatch};
 
 /// Arguments for `loadbench replay`.
@@ -248,14 +248,13 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
     };
     let effective = op_policy.intersect(&resolved.safety);
 
-    if resolved.replay_recorded_hosts && effective.allow_hosts.is_empty() {
-        eprintln!(
-            "error: --replay-recorded-hosts requires an allow_hosts list (spec `safety.allow_hosts`, --allow-hosts, or the operator policy)"
-        );
+    if let Err(msg) = check_replay_recorded_hosts_policy(resolved.replay_recorded_hosts, &effective)
+    {
+        eprintln!("error: {msg}");
         return ExitCode::from(3);
     }
 
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
 
     let timeouts = match (
         resolved.timeouts.connect_duration(),
@@ -690,6 +689,26 @@ fn print_summaries(resolved: &Resolved, summary: &ReplaySummary, redactor: &Reda
     }
 }
 
+fn check_replay_recorded_hosts_policy(
+    replay_recorded_hosts: bool,
+    effective: &EffectivePolicy,
+) -> Result<(), &'static str> {
+    if !replay_recorded_hosts {
+        return Ok(());
+    }
+    if effective.deny_all_hosts {
+        return Err(
+            "--replay-recorded-hosts cannot run under a deny-all allow_hosts policy (the intersected allow_hosts lists are empty or disjoint)",
+        );
+    }
+    if effective.allow_hosts.is_empty() {
+        return Err(
+            "--replay-recorded-hosts requires an allow_hosts list (spec `safety.allow_hosts`, --allow-hosts, or the operator policy)",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,5 +820,51 @@ mod tests {
             post_run_error_exit_code(false, exit_codes::CONFIG),
             exit_codes::CONFIG
         );
+    }
+
+    #[test]
+    fn replay_recorded_hosts_fails_closed_on_deny_all_and_unrestricted_policies() {
+        let unrestricted = EffectivePolicy::default();
+        assert!(check_replay_recorded_hosts_policy(true, &unrestricted).is_err());
+        assert!(check_replay_recorded_hosts_policy(false, &unrestricted).is_ok());
+
+        let op = OperatorPolicy::from_yaml_str("allow_hosts: [\"a.example.com\"]\n").unwrap();
+        let disjoint = op.intersect(&SafetyConfig {
+            allow_hosts: vec!["b.example.com".to_string()],
+            ..Default::default()
+        });
+        assert!(disjoint.deny_all_hosts);
+        let msg = check_replay_recorded_hosts_policy(true, &disjoint).unwrap_err();
+        assert!(msg.contains("deny-all"), "unexpected message: {msg}");
+
+        let allowed = op.intersect(&SafetyConfig::default());
+        assert!(check_replay_recorded_hosts_policy(true, &allowed).is_ok());
+
+        // End-to-end CLI invocation with disjoint --policy + --allow-hosts fails with exit 3.
+        let dir = std::env::temp_dir().join(format!(
+            "loadbench_replay_disjoint_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("policy.yaml");
+        let trace_path = dir.join("trace.ndjson");
+        std::fs::write(&policy_path, "allow_hosts:\n  - \"a.example.com\"\n").unwrap();
+        std::fs::write(&trace_path, "").unwrap();
+        let cli = Cli::try_parse_from([
+            "replay",
+            trace_path.to_str().unwrap(),
+            "--replay-recorded-hosts",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--allow-hosts",
+            "b.example.com",
+        ])
+        .unwrap();
+        assert_eq!(execute_replay(&cli.args), ExitCode::from(3));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

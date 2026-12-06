@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Integrity checks for the loadbench.dev static site and the repository Markdown.
 
-Standard library only (Python 3.9+). Run from anywhere:
+Python 3 standard library only. Run from anywhere:
 
     python3 scripts/check-site.py [--root PATH] [--warn-anchors] [--quiet]
 

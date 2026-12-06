@@ -366,7 +366,7 @@ impl HttpRangeStore {
                 .await
                 .map_err(|e| self.transport_err(e))?;
                 if hop == RedirectHop::CrossOrigin && sign {
-                    if self.auth.is_authenticated() && self.ssrf_policy.allow_hosts.is_empty() {
+                    if self.auth.is_authenticated() && !self.ssrf_policy.has_host_restrictions() {
                         return Err(FeederError::ObjectStore(format!(
                             "cross-origin redirect to host '{}' refused for authenticated feeder '{}' (add it to allow_hosts to permit an unsigned hop)",
                             next_url.host_str().unwrap_or_default(),
@@ -2220,5 +2220,53 @@ mod tests {
             matches!(err, FeederError::InvalidIndex { .. }),
             "expected InvalidIndex, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn deny_all_hosts_blocks_object_store_and_redirects() {
+        let mut routes = HashMap::new();
+        routes.insert("/data.csv".to_string(), b"id\n1\n".to_vec());
+        let srv = spawn_mock_range_server(routes).await;
+
+        let deny_policy = SsrfPolicy {
+            deny_all_hosts: true,
+            allow_loopback: Some(vec![srv.addr.port()]),
+            ..SsrfPolicy::default()
+        };
+        assert!(deny_policy.has_host_restrictions());
+
+        let err = Feeder::open_with_options(
+            "deny_all_remote",
+            FeederConfig {
+                path: format!("http://127.0.0.1:{}/data.csv", srv.addr.port()),
+                mode: FeederMode::Unique,
+                on_exhausted: OnExhausted::Stop,
+                sensitive_columns: vec![],
+                object_store: None,
+            },
+            FeederOptions {
+                ssrf_policy: Some(deny_policy.clone()),
+                ..FeederOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("deny_all_hosts must block object_store fetch");
+        assert_eq!(err.exit_code(), 3);
+        assert_eq!(srv.range_requests.load(Ordering::Relaxed), 0);
+
+        let cur =
+            url::Url::parse(&format!("http://127.0.0.1:{}/data.csv", srv.addr.port())).unwrap();
+        let redir_err = deny_policy
+            .validate_redirect_url(
+                &cur,
+                &format!("http://localhost:{}/other.csv", srv.addr.port()),
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            redir_err,
+            crate::safety::SsrfError::HostNotAllowed { .. }
+        ));
     }
 }

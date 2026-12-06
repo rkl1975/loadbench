@@ -237,6 +237,7 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 1);
@@ -516,6 +517,7 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 3);
@@ -1475,6 +1477,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 2);
@@ -1815,6 +1818,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -1951,6 +1955,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -2112,6 +2117,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -2469,6 +2475,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -2636,6 +2643,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -2741,6 +2749,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2989,6 +2998,7 @@ scenarios:
                     llm_operator_pricing: Vec::new(),
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
+                    ..StartRunCommand::default()
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3065,6 +3075,7 @@ scenarios:
                     llm_operator_pricing: Vec::new(),
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
+                    ..StartRunCommand::default()
                 })
                 .await;
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -3216,6 +3227,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -3359,6 +3371,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -3620,6 +3633,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                ..StartRunCommand::default()
             })
             .await;
 
@@ -3879,6 +3893,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4349,6 +4364,7 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 3);
@@ -4631,7 +4647,10 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
                 max_rps_cap: 0,
                 max_in_flight_cap: 0,
                 client_time_unix_ms: 1,
-                features: Some(PbCompiledFeatures::default()),
+                features: Some(PbCompiledFeatures {
+                    ceiling_presence: true,
+                    ..Default::default()
+                }),
             })
             .await
             .unwrap();
@@ -4723,6 +4742,7 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 2);
@@ -4806,7 +4826,10 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             max_rps_cap: 0,
             max_in_flight_cap: 0,
             client_time_unix_ms: 1,
-            features: Some(PbCompiledFeatures::default()),
+            features: Some(PbCompiledFeatures {
+                ceiling_presence: true,
+                ..Default::default()
+            }),
         })
         .await
         .unwrap()
@@ -4823,7 +4846,10 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             max_rps_cap: 0,
             max_in_flight_cap: 0,
             client_time_unix_ms: 2,
-            features: Some(PbCompiledFeatures::default()),
+            features: Some(PbCompiledFeatures {
+                ceiling_presence: true,
+                ..Default::default()
+            }),
         })
         .await
         .unwrap()
@@ -4860,6 +4886,7 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 1);
@@ -4888,7 +4915,10 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             max_rps_cap: 0,
             max_in_flight_cap: 0,
             client_time_unix_ms: 3,
-            features: Some(PbCompiledFeatures::default()),
+            features: Some(PbCompiledFeatures {
+                ceiling_presence: true,
+                ..Default::default()
+            }),
         })
         .await
         .unwrap();
@@ -4997,7 +5027,10 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             max_rps_cap: 0,
             max_in_flight_cap: 0,
             client_time_unix_ms: 1,
-            features: Some(PbCompiledFeatures::default()),
+            features: Some(PbCompiledFeatures {
+                ceiling_presence: true,
+                ..Default::default()
+            }),
         })
         .await
         .unwrap()
@@ -5032,6 +5065,7 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 1);
@@ -5209,7 +5243,10 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
                 max_rps_cap: 0,
                 max_in_flight_cap: 0,
                 client_time_unix_ms: 1,
-                features: Some(PbCompiledFeatures::default()),
+                features: Some(PbCompiledFeatures {
+                    ceiling_presence: true,
+                    ..Default::default()
+                }),
             })
             .await
             .unwrap()
@@ -5253,6 +5290,7 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await;
     assert_eq!(delivered, 2);
@@ -5456,6 +5494,7 @@ async fn workers_without_llm_are_refused_for_llm_specs() {
                 llm: false,
                 feeder_sharding: true,
                 object_store: false,
+                ceiling_presence: true,
             }),
         })
         .await
@@ -5559,6 +5598,7 @@ async fn required_spec_features_and_policy_parity_enforce_llm_for_cost_controls(
                 llm: false,
                 feeder_sharding: true,
                 object_store: false,
+                ceiling_presence: true,
             }),
         })
         .await
@@ -5712,6 +5752,7 @@ scenarios:
                 wasm_hooks: true,
                 feeder_sharding: true,
                 object_store: false,
+                ceiling_presence: true,
             }),
         })
         .await
@@ -5770,6 +5811,7 @@ scenarios:
                 wasm_hooks: true,
                 feeder_sharding: true,
                 object_store: true,
+                ceiling_presence: true,
             }),
         })
         .await
@@ -6070,6 +6112,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            ..StartRunCommand::default()
         })
         .await
         .unwrap();
@@ -6264,6 +6307,7 @@ scenarios:
         llm_operator_pricing: Vec::new(),
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
+        ..StartRunCommand::default()
     };
     let cmd_dbg = format!("{cmd:?}");
     assert!(

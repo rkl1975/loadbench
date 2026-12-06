@@ -4269,6 +4269,7 @@ scenarios:
                 telemetry: cfg!(feature = "telemetry"),
                 scripting: false,
                 object_store: false,
+                ceiling_presence: true,
                 ..Default::default()
             }),
         })

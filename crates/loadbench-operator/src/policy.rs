@@ -199,4 +199,52 @@ mod tests {
         assert!(validate_rate(10, 10, &op()).is_ok());
         assert!(validate_rate(10, u64::MAX, &op()).is_err());
     }
+
+    #[test]
+    fn disjoint_allow_hosts_and_loopback_ports_fail_closed_and_stay_closed() {
+        let base = OperatorPolicy {
+            allow_hosts: Some(vec!["a.example".into()]),
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![8080],
+                ..Default::default()
+            },
+            operator_managed: true,
+            ..Default::default()
+        };
+        let disjoint = OperatorPolicy {
+            allow_hosts: Some(vec!["b.example".into()]),
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![9090],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let eff = effective_policy_for(&base, Some(&disjoint));
+        assert_eq!(eff.allow_hosts, Some(Vec::new()));
+        assert!(!eff.cidrs.allow_loopback);
+        assert!(eff.cidrs.allow_loopback_ports.is_empty());
+
+        // Subsequent narrowing cannot reopen hosts or loopback ports.
+        let reopen = OperatorPolicy {
+            allow_hosts: None,
+            cidrs: CidrPermissions {
+                allow_loopback: true,
+                allow_loopback_ports: vec![8080],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let eff2 = effective_policy_for(&eff, Some(&reopen));
+        assert_eq!(eff2.allow_hosts, Some(Vec::new()));
+        assert!(!eff2.cidrs.allow_loopback);
+        assert!(eff2.cidrs.allow_loopback_ports.is_empty());
+
+        let eff3 = effective_policy_for(&eff, Some(&base));
+        assert_eq!(eff3.allow_hosts, Some(Vec::new()));
+        assert!(!eff3.cidrs.allow_loopback);
+        assert!(eff3.cidrs.allow_loopback_ports.is_empty());
+    }
 }

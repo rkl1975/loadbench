@@ -83,7 +83,7 @@ brew install loadbench</code></pre>
 <p>The Kubernetes operator ships separately as <code>ghcr.io/rkl1975/loadbench-operator</code>; see the <a href="guides/operator.html">operator guide</a>. For production, pin images by digest and verify them as described in <a href="verify.html#images">verifying images</a>.</p>
 
 <h2 id="source">Build from source</h2>
-<p>Requires Rust 1.90 or newer (current stable recommended). No OpenSSL, <code>protoc</code> or other system libraries are needed; TLS uses <code>rustls</code> with <code>ring</code>, which only needs a C compiler.</p>
+<p>Requires the latest stable Rust toolchain (<code>edition = 2024</code>). No OpenSSL, <code>protoc</code> or other system libraries are needed; TLS uses <code>rustls</code> with <code>ring</code>, which only needs a C compiler.</p>
 <pre><code>git clone https://github.com/rkl1975/loadbench.git
 cd loadbench
 

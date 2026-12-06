@@ -61,6 +61,10 @@ message CompiledFeatures {
   bool feeder_sharding = 7;
   // Worker built with the `object-store` Cargo feature (SSRF-pinned remote feeders, M9).
   bool object_store = 8;
+  // Worker understands `StartRunCommand.max_in_flight_limit` / `max_rps_limit` (`Some(0)` vs
+  // absent); older workers leaving it `false` are refused when a `max_rps` or `max_in_flight`
+  // ceiling is active.
+  bool ceiling_presence = 9;
 }
 
 message RegisterWorkerRequest {
@@ -197,6 +201,11 @@ message StartRunCommand {
   // coordinator. Names are `feeders/<feeder>/object_store/credentials/<key>`; workers re-inject
   // them before opening feeders and taint them in their Redactor. Never logged.
   repeated SecretEntry feeder_secrets = 17;
+  // Optional explicit ceiling limits distinguishing `Some(0)` (zero ceiling) from absent (`None`).
+  // Legacy tags 5 (`max_in_flight`) and 6 (`max_rps`) remain populated (`unwrap_or(0)`) for wire
+  // compatibility.
+  optional uint64 max_in_flight_limit = 18;
+  optional uint64 max_rps_limit = 19;
 }
 
 // One worker's shard of an indexed feeder (M9 #151). Mirrors `loadbench_core::feeders::FeederShard`.

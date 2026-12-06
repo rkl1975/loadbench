@@ -8,8 +8,8 @@ use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec};
 use loadbench_core::engine::{DetailedRunSummary, RunnerError, RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{
-    OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy, canonicalize_ip,
-    ssrf_policy_for_telemetry,
+    OperatorCliOverrides, OperatorPolicy, Redactor, canonicalize_ip, ssrf_policy_for_telemetry,
+    ssrf_policy_from_effective,
 };
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
@@ -300,7 +300,7 @@ async fn run_async(args: &RunArgs, spec: Spec) -> ExitCode {
     let effective = op_policy.intersect(&spec.safety);
     let max_duration_secs = effective.max_duration;
 
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
 
     let timeouts = match (
         spec.timeouts.connect_duration(),
@@ -861,21 +861,6 @@ async fn run_once(
         .map_err(RunOutcomeError::Runner)
 }
 
-pub(crate) fn build_ssrf_policy(effective: &loadbench_core::safety::EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: effective.allow_hosts.clone(),
-        allow_loopback: if effective.cidrs.allow_loopback {
-            Some(effective.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
-        allow_metadata: effective.cidrs.allow_metadata,
-        respect_proxy_env: effective.cidrs.allow_proxy_env,
-        ..SsrfPolicy::default()
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn build_run_report(
     spec: &Spec,
@@ -1310,7 +1295,7 @@ pub(crate) mod tests {
         };
         let op_policy = OperatorPolicy::from_cli(&cli_overrides);
         let effective = op_policy.intersect(&spec.safety);
-        let ssrf_policy = build_ssrf_policy(&effective);
+        let ssrf_policy = ssrf_policy_from_effective(&effective);
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let runner = ScenarioRunner::new(
             spec.clone(),

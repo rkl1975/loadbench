@@ -103,8 +103,12 @@ pub enum SsrfError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsrfPolicy {
     /// Optional host allow-list (exact hostnames, IP literals, or `*.domain` wildcards).
-    /// When empty, all hostnames are permitted subject to IP/CIDR validation.
+    /// When empty and `deny_all_hosts` is `false`, all hostnames are permitted subject to
+    /// IP/CIDR validation.
     pub allow_hosts: Vec<String>,
+    /// When `true`, fail closed and reject every host even when `allow_hosts` is empty
+    /// (for example, when intersecting disjoint host allow-lists).
+    pub deny_all_hosts: bool,
     /// Opt-in for loopback (`127.0.0.0/8`, `::1`):
     /// - `None`: denied (default)
     /// - `Some(vec![])`: allowed on any port (`--allow-loopback`)
@@ -127,6 +131,7 @@ impl Default for SsrfPolicy {
     fn default() -> Self {
         Self {
             allow_hosts: Vec::new(),
+            deny_all_hosts: false,
             allow_loopback: None,
             allow_private_cidrs: false,
             allow_metadata: false,
@@ -167,19 +172,33 @@ pub fn parse_allow_loopback_ports(raw: &str) -> Result<Vec<u16>, SsrfError> {
     Ok(ports)
 }
 
-impl SsrfPolicy {
-    /// Check whether `host` is permitted by `allow_hosts`.
-    pub fn validate_host(&self, host: &str) -> Result<(), SsrfError> {
-        if self.allow_hosts.is_empty() {
-            return Ok(());
-        }
-        let norm_host = normalize_host(host);
-        let allowed = self
-            .allow_hosts
-            .iter()
-            .any(|pattern| host_matches_pattern(&norm_host, &normalize_host(pattern)));
+/// Check whether `host` is allowed by `(allow_hosts, deny_all_hosts)`.
+///
+/// Empty/whitespace hosts and `deny_all_hosts == true` always return `false`.
+/// When `deny_all_hosts` is `false` and `allow_hosts` is empty, any non-empty host is allowed.
+pub(crate) fn is_host_allowed_by(host: &str, allow_hosts: &[String], deny_all_hosts: bool) -> bool {
+    let norm_host = normalize_host(host);
+    if norm_host.is_empty() || deny_all_hosts {
+        return false;
+    }
+    if allow_hosts.is_empty() {
+        return true;
+    }
+    allow_hosts
+        .iter()
+        .any(|pattern| host_matches_pattern(&norm_host, &normalize_host(pattern)))
+}
 
-        if allowed {
+impl SsrfPolicy {
+    /// Returns `true` when hostnames are restricted (`deny_all_hosts` or non-empty `allow_hosts`).
+    #[must_use]
+    pub fn has_host_restrictions(&self) -> bool {
+        self.deny_all_hosts || !self.allow_hosts.is_empty()
+    }
+
+    /// Check whether `host` is permitted by `allow_hosts` and `deny_all_hosts`.
+    pub fn validate_host(&self, host: &str) -> Result<(), SsrfError> {
+        if is_host_allowed_by(host, &self.allow_hosts, self.deny_all_hosts) {
             Ok(())
         } else {
             Err(SsrfError::HostNotAllowed {
@@ -415,16 +434,20 @@ fn embedded_ipv4_from_last_32(segs: [u16; 8]) -> Ipv4Addr {
     embedded_ipv4_from_pair(segs[6], segs[7])
 }
 
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     host.trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase()
 }
 
-fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+pub(crate) fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        host.len() > suffix.len() + 1
+        !suffix.is_empty()
+            && host.len() > suffix.len() + 1
             && host.ends_with(suffix)
             && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
     } else {
@@ -956,5 +979,56 @@ mod tests {
                 "allow_private_cidrs must still block {ip_str}"
             );
         }
+    }
+
+    #[test]
+    fn deny_all_hosts_fails_closed_even_when_allow_hosts_is_empty() {
+        let unrestricted = SsrfPolicy::default();
+        assert!(!unrestricted.has_host_restrictions());
+        assert!(unrestricted.validate_host("api.example.com").is_ok());
+        assert!(matches!(
+            unrestricted.validate_host("   "),
+            Err(SsrfError::HostNotAllowed { .. })
+        ));
+
+        let deny_all = SsrfPolicy {
+            deny_all_hosts: true,
+            ..Default::default()
+        };
+        assert!(deny_all.has_host_restrictions());
+        assert!(matches!(
+            deny_all.validate_host("api.example.com"),
+            Err(SsrfError::HostNotAllowed { .. })
+        ));
+        let url = Url::parse("https://api.example.com/v1").unwrap();
+        assert!(matches!(
+            deny_all.validate_url_pre_dns(&url),
+            Err(SsrfError::HostNotAllowed { .. })
+        ));
+        assert!(matches!(
+            deny_all.validate_redirect_url(&url, "https://api.example.com/v2", 1),
+            Err(SsrfError::HostNotAllowed { .. })
+        ));
+
+        // Even if allow_hosts is populated, deny_all_hosts still denies.
+        let deny_all_with_list = SsrfPolicy {
+            allow_hosts: vec!["api.example.com".to_owned()],
+            deny_all_hosts: true,
+            ..Default::default()
+        };
+        assert!(deny_all_with_list.has_host_restrictions());
+        assert!(matches!(
+            deny_all_with_list.validate_host("api.example.com"),
+            Err(SsrfError::HostNotAllowed { .. })
+        ));
+
+        // Bracketed IPv6 literal hostnames normalize identically.
+        let v6_policy = SsrfPolicy {
+            allow_hosts: vec!["[2001:DB8::1]".to_owned()],
+            ..Default::default()
+        };
+        assert!(v6_policy.has_host_restrictions());
+        assert!(v6_policy.validate_host("2001:db8::1").is_ok());
+        assert!(v6_policy.validate_host("[2001:db8::1]").is_ok());
     }
 }

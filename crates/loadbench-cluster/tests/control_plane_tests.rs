@@ -13,8 +13,9 @@ use loadbench_cluster::grpc::{
 use loadbench_cluster::observe::{live_event_to_snapshot, observe_cluster};
 use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
 use loadbench_cluster::pb::{
-    ControlSubscribeRequest, PauseRequest, RegisterWorkerRequest, ResumeRequest, ScaleRateRequest,
-    StartRunCommand, StopRequest, control_command,
+    CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, PauseRequest,
+    RegisterWorkerRequest, ResumeRequest, ScaleRateRequest, StartRunCommand, StopRequest,
+    control_command,
 };
 use loadbench_cluster::{EndpointSecurityConfig, WorkerPolicyCeiling};
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};
@@ -73,7 +74,10 @@ async fn register_and_subscribe(
             max_rps_cap: 0,
             max_in_flight_cap: 0,
             client_time_unix_ms: 1,
-            features: None,
+            features: Some(PbCompiledFeatures {
+                ceiling_presence: true,
+                ..Default::default()
+            }),
         })
         .await
         .unwrap()
@@ -112,6 +116,8 @@ fn start_cmd(run_id: &str) -> StartRunCommand {
         vus: 1,
         max_in_flight: 1,
         max_rps: 0,
+        max_in_flight_limit: Some(1),
+        max_rps_limit: None,
         duration_ms: 1000,
         start_at_unix_ms: 0,
         global_vu_offset: 0,
@@ -292,8 +298,14 @@ async fn observe_cluster_streams_live_events_at_clamped_interval() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let t0 = Instant::now();
     let second = tokio::time::timeout(Duration::from_secs(2), obs.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // Measure steady-state cadence once initial HTTP/2 response delayed-ACK settles.
+    let t0 = Instant::now();
+    let third = tokio::time::timeout(Duration::from_secs(2), obs.message())
         .await
         .unwrap()
         .unwrap()
@@ -302,6 +314,15 @@ async fn observe_cluster_streams_live_events_at_clamped_interval() {
         t0.elapsed() >= Duration::from_millis(80),
         "interval below 100ms must be clamped, got {:?}",
         t0.elapsed()
+    );
+    assert!(
+        third
+            .timestamp_unix_ms
+            .saturating_sub(first.timestamp_unix_ms)
+            >= 180,
+        "two clamped 100ms server intervals must span >= 180ms (first={}, third={})",
+        first.timestamp_unix_ms,
+        third.timestamp_unix_ms
     );
     assert_eq!(first.run_id, "run-observe");
     assert_eq!(first.status, "pending");

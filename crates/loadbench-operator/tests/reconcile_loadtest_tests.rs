@@ -9,8 +9,10 @@ use kube::client::Body;
 use loadbench_core::safety::OperatorPolicy;
 use loadbench_operator::context::{Context, OperatorConfig};
 use loadbench_operator::crd::LoadTest;
+use loadbench_operator::policy::POLICY_CONFIGMAP_KEY;
 use loadbench_operator::reconcile_loadtest::{
-    FINALIZER, build_coordinator_job, build_coordinator_service, build_worker_job, reconcile,
+    FINALIZER, build_coordinator_job, build_coordinator_service, build_policy_configmap,
+    build_worker_job, coordinator_job_run_id, loadtest_run_id, reconcile,
 };
 use tokio::sync::{Notify, watch};
 
@@ -639,8 +641,10 @@ struct StatefulPoolServer {
     rv: u64,
     jobs: HashMap<String, serde_json::Value>,
     services: HashMap<String, serde_json::Value>,
+    secrets: HashMap<String, serde_json::Value>,
     loadtests: HashMap<String, serde_json::Value>,
     log: Vec<(String, String)>,
+    status_patches: Vec<(String, serde_json::Value)>,
 }
 
 fn json_resp(code: u16, body: &serde_json::Value) -> Response<Body> {
@@ -682,8 +686,10 @@ fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>>
         rv: 1,
         jobs: HashMap::new(),
         services: HashMap::new(),
+        secrets: HashMap::new(),
         loadtests: HashMap::new(),
         log: Vec::new(),
+        status_patches: Vec::new(),
     }));
     let st = Arc::clone(&state);
     tokio::spawn(async move {
@@ -723,6 +729,13 @@ fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>>
                     }
                     json_resp(200, &s.cluster)
                 }
+                ("GET", p) if p.starts_with("/apis/batch/v1/namespaces/ns/jobs/") => {
+                    let name = p.rsplit('/').next().unwrap();
+                    match s.jobs.get(name) {
+                        Some(job) => json_resp(200, job),
+                        None => status_err(404, "NotFound"),
+                    }
+                }
                 ("POST", "/apis/batch/v1/namespaces/ns/jobs") => {
                     let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let name = obj["metadata"]["name"].as_str().unwrap().to_string();
@@ -744,6 +757,23 @@ fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>>
                         )
                     } else {
                         status_err(404, "NotFound")
+                    }
+                }
+                ("GET", p) if p.starts_with("/api/v1/namespaces/ns/secrets/") => {
+                    let name = p.rsplit('/').next().unwrap();
+                    match s.secrets.get(name) {
+                        Some(sec) => json_resp(200, sec),
+                        None => status_err(404, "NotFound"),
+                    }
+                }
+                ("POST", "/api/v1/namespaces/ns/secrets") => {
+                    let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let name = obj["metadata"]["name"].as_str().unwrap().to_string();
+                    if let std::collections::hash_map::Entry::Vacant(e) = s.secrets.entry(name) {
+                        e.insert(obj.clone());
+                        json_resp(201, &obj)
+                    } else {
+                        status_err(409, "AlreadyExists")
                     }
                 }
                 ("POST", "/api/v1/namespaces/ns/services") => {
@@ -788,8 +818,23 @@ fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>>
                         .strip_suffix("/status")
                         .unwrap();
                     let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    s.status_patches.push((name.to_string(), patch.clone()));
                     if let Some(lt) = s.loadtests.get_mut(name) {
-                        lt["status"] = patch["status"].clone();
+                        if let Some(patch_st) = patch["status"].as_object() {
+                            if !lt["status"].is_object() {
+                                lt["status"] = serde_json::json!({});
+                            }
+                            let dst = lt["status"].as_object_mut().unwrap();
+                            for (k, v) in patch_st {
+                                if v.is_null() {
+                                    dst.remove(k);
+                                } else {
+                                    dst.insert(k.clone(), v.clone());
+                                }
+                            }
+                        } else {
+                            lt["status"] = patch["status"].clone();
+                        }
                         json_resp(200, lt)
                     } else {
                         status_err(404, "NotFound")
@@ -1046,4 +1091,781 @@ async fn pooled_terminal_phases_failed_and_stopped_release_cluster() {
         assert_eq!(s.cluster["status"]["phase"], "Ready", "phase={phase}");
         assert_eq!(s.cluster["status"]["runsCompleted"], 1, "phase={phase}");
     }
+}
+
+#[tokio::test]
+async fn build_policy_configmap_preserves_none_vs_empty_allow_hosts_roundtrip() {
+    use loadbench_core::config::SafetyConfig;
+    use loadbench_operator::policy::effective_policy_for;
+
+    let lt = make_lt(serde_json::json!({}));
+    let (ctx, _handle) = make_ctx(true);
+
+    // 1. allow_hosts: None stays None (unrestricted) across ConfigMap serialization and reload.
+    let unrestricted = OperatorPolicy {
+        allow_hosts: None,
+        operator_managed: true,
+        ..Default::default()
+    };
+    let cm_none = build_policy_configmap(&lt, &ctx, &unrestricted).unwrap();
+    let yaml_none = cm_none.data.unwrap().remove(POLICY_CONFIGMAP_KEY).unwrap();
+    let parsed_none = OperatorPolicy::from_yaml_str(&yaml_none).unwrap();
+    assert_eq!(parsed_none.allow_hosts, None);
+    assert!(
+        !parsed_none
+            .intersect(&SafetyConfig::default())
+            .deny_all_hosts
+    );
+
+    // 2. Disjoint narrowing produces Some(vec![]) and stays Some(vec![]) (deny-all) after round-trip.
+    let base = OperatorPolicy {
+        allow_hosts: Some(vec!["a.example".to_string()]),
+        operator_managed: true,
+        ..Default::default()
+    };
+    let narrow = OperatorPolicy {
+        allow_hosts: Some(vec!["b.example".to_string()]),
+        ..Default::default()
+    };
+    let disjoint = effective_policy_for(&base, Some(&narrow));
+    assert_eq!(disjoint.allow_hosts, Some(Vec::new()));
+
+    let cm_empty = build_policy_configmap(&lt, &ctx, &disjoint).unwrap();
+    let yaml_empty = cm_empty.data.unwrap().remove(POLICY_CONFIGMAP_KEY).unwrap();
+    let parsed_empty = OperatorPolicy::from_yaml_str(&yaml_empty).unwrap();
+    assert_eq!(parsed_empty.allow_hosts, Some(Vec::new()));
+    let effective = parsed_empty.intersect(&SafetyConfig::default());
+    assert!(effective.deny_all_hosts);
+    assert!(!effective.is_host_allowed("a.example"));
+}
+
+#[test]
+fn loadtest_run_id_prefers_uid_and_falls_back_to_name() {
+    let with_uid = make_lt(serde_json::json!({}));
+    assert_eq!(loadtest_run_id(&with_uid), "uid-1");
+
+    let padded_uid = make_lt(serde_json::json!({ "metadata": { "uid": "  uid-trimmed  " } }));
+    assert_eq!(loadtest_run_id(&padded_uid), "uid-trimmed");
+
+    let empty_uid = make_lt(serde_json::json!({ "metadata": { "uid": "   " } }));
+    assert_eq!(loadtest_run_id(&empty_uid), "lt1");
+
+    let mut none_uid = make_lt(serde_json::json!({}));
+    none_uid.metadata.uid = None;
+    assert_eq!(loadtest_run_id(&none_uid), "lt1");
+}
+
+#[test]
+fn coordinator_job_run_id_parses_both_flag_forms() {
+    use k8s_openapi::api::batch::v1::{Job, JobSpec};
+    use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
+
+    let make_job = |containers: Vec<Container>| Job {
+        spec: Some(JobSpec {
+            template: PodTemplateSpec {
+                spec: Some(PodSpec {
+                    containers,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let split_form = make_job(vec![Container {
+        name: "coordinator".to_string(),
+        args: Some(vec![
+            "coordinator".to_string(),
+            "--run-id".to_string(),
+            "  legacy-split  ".to_string(),
+        ]),
+        ..Default::default()
+    }]);
+    assert_eq!(
+        coordinator_job_run_id(&split_form).as_deref(),
+        Some("legacy-split")
+    );
+
+    let eq_form = make_job(vec![Container {
+        name: "other".to_string(),
+        args: Some(vec!["--run-id=legacy-eq".to_string()]),
+        ..Default::default()
+    }]);
+    assert_eq!(
+        coordinator_job_run_id(&eq_form).as_deref(),
+        Some("legacy-eq")
+    );
+
+    let prefers_coordinator = make_job(vec![
+        Container {
+            name: "sidecar".to_string(),
+            args: Some(vec!["--run-id=wrong".to_string()]),
+            ..Default::default()
+        },
+        Container {
+            name: "coordinator".to_string(),
+            args: Some(vec!["--run-id".to_string(), "right".to_string()]),
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(
+        coordinator_job_run_id(&prefers_coordinator).as_deref(),
+        Some("right")
+    );
+
+    let empty_vals = make_job(vec![Container {
+        name: "coordinator".to_string(),
+        args: Some(vec![
+            "--run-id".to_string(),
+            "   ".to_string(),
+            "--run-id=".to_string(),
+        ]),
+        ..Default::default()
+    }]);
+    assert_eq!(coordinator_job_run_id(&empty_vals), None);
+}
+
+#[tokio::test]
+async fn reconcile_unifies_coordinator_job_run_id_and_status_run_id() {
+    let (ctx, handle) = make_ctx(true);
+    let lt = make_lt(serde_json::json!({
+        "metadata": { "name": "lt1", "uid": "uid-1", "finalizers": [FINALIZER] }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+
+    let reqs = rec.lock().unwrap().clone();
+    let coord_post = reqs
+        .iter()
+        .find(|(m, p, b)| m == "POST" && p.ends_with("/jobs") && b.contains("lt1-coordinator"))
+        .expect("coordinator Job POST");
+    let job: k8s_openapi::api::batch::v1::Job = serde_json::from_str(&coord_post.2).unwrap();
+    let job_run_id = coordinator_job_run_id(&job).expect("coordinator Job --run-id");
+    assert_eq!(job_run_id, "uid-1");
+
+    let st_patch = reqs
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p.ends_with("/loadtests/lt1/status"))
+        .expect("status PATCH");
+    let st_json: serde_json::Value = serde_json::from_str(&st_patch.2).unwrap();
+    assert_eq!(st_json["status"]["runId"], "uid-1");
+    assert_eq!(
+        st_json["status"]["runId"].as_str(),
+        Some(job_run_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn reconcile_recovers_run_id_from_existing_immutable_coordinator_job() {
+    struct DropNotify(Arc<Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let make_existing_job = || {
+        serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": "pool1-coordinator", "namespace": "ns" },
+            "spec": {
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{
+                            "name": "coordinator",
+                            "args": ["coordinator", "--run-id", "legacy-run-id"]
+                        }]
+                    }
+                }
+            }
+        })
+    };
+
+    // Case 1: Pending LoadTest hits 409 on existing immutable Job -> transitions to Provisioning
+    // with status.runId == "legacy-run-id" BEFORE status_tasks is spawned.
+    {
+        let (ctx, handle) = make_ctx(true);
+        let state = spawn_stateful_pool_api(handle);
+        let lt_val = serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTest",
+            "metadata": {
+                "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+                "finalizers": [FINALIZER]
+            },
+            "spec": {
+                "specConfigMapRef": { "name": "my-spec" },
+                "workers": 3,
+                "clusterRef": "pool1"
+            }
+        });
+        {
+            let mut s = state.lock().unwrap();
+            s.jobs
+                .insert("pool1-coordinator".to_string(), make_existing_job());
+            s.loadtests.insert("lt1".to_string(), lt_val.clone());
+        }
+
+        let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+        reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+
+        tokio::task::yield_now().await;
+        assert!(ctx.status_tasks.lock().await.contains_key("ns/lt1"));
+        let s = state.lock().unwrap();
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Provisioning");
+        assert_eq!(s.loadtests["lt1"]["status"]["runId"], "legacy-run-id");
+        let patch_idx = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "PATCH" && p.ends_with("/loadtests/lt1/status"))
+            .expect("status PATCH");
+        if let Some(get_lt_idx) = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "GET" && p.ends_with("/loadtests/lt1"))
+        {
+            assert!(
+                patch_idx < get_lt_idx,
+                "status PATCH must happen before status sync reads LoadTest"
+            );
+        }
+    }
+
+    // Case 2: Already-Provisioning LoadTest with missing or mismatched status.runId recovers
+    // to "legacy-run-id", keeps phase Provisioning, and restarts status sync.
+    for initial_status in [
+        serde_json::json!({ "phase": "Provisioning" }),
+        serde_json::json!({ "phase": "Provisioning", "runId": "uid-1" }),
+    ] {
+        let (ctx, handle) = make_ctx(true);
+        let state = spawn_stateful_pool_api(handle);
+        let lt_val = serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTest",
+            "metadata": {
+                "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+                "finalizers": [FINALIZER]
+            },
+            "spec": {
+                "specConfigMapRef": { "name": "my-spec" },
+                "workers": 3,
+                "clusterRef": "pool1"
+            },
+            "status": initial_status
+        });
+        {
+            let mut s = state.lock().unwrap();
+            s.jobs
+                .insert("pool1-coordinator".to_string(), make_existing_job());
+            s.loadtests.insert("lt1".to_string(), lt_val.clone());
+        }
+
+        let dropped = Arc::new(Notify::new());
+        let guard = DropNotify(Arc::clone(&dropped));
+        let stale_task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        ctx.status_tasks
+            .lock()
+            .await
+            .insert("ns/lt1".to_string(), stale_task);
+
+        let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+        reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("stale status sync task must be aborted on runId recovery");
+        assert!(ctx.status_tasks.lock().await.contains_key("ns/lt1"));
+
+        let s = state.lock().unwrap();
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Provisioning");
+        assert_eq!(s.loadtests["lt1"]["status"]["runId"], "legacy-run-id");
+    }
+
+    // Case 3: Running LoadTest with existing metrics (`rps: 42.5`) and mismatched `runId`
+    // aborts stale status sync BEFORE sending a narrow merge patch updating ONLY `runId` and
+    // `observedGeneration`, preserving `phase == "Running"` and `rps == 42.5`, then restarts sync.
+    {
+        let (ctx, handle) = make_ctx(true);
+        let state = spawn_stateful_pool_api(handle);
+        let lt_val = serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTest",
+            "metadata": {
+                "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 2,
+                "finalizers": [FINALIZER]
+            },
+            "spec": {
+                "specConfigMapRef": { "name": "my-spec" },
+                "workers": 3,
+                "clusterRef": "pool1"
+            },
+            "status": {
+                "phase": "Running",
+                "rps": 42.5,
+                "runId": "wrong",
+                "observedGeneration": 1
+            }
+        });
+        {
+            let mut s = state.lock().unwrap();
+            s.jobs
+                .insert("pool1-coordinator".to_string(), make_existing_job());
+            s.loadtests.insert("lt1".to_string(), lt_val.clone());
+        }
+
+        let dropped = Arc::new(Notify::new());
+        let guard = DropNotify(Arc::clone(&dropped));
+        let stale_task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        ctx.status_tasks
+            .lock()
+            .await
+            .insert("ns/lt1".to_string(), stale_task);
+
+        let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+        reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("stale status sync task must be aborted before narrow patch");
+        tokio::task::yield_now().await;
+        assert!(ctx.status_tasks.lock().await.contains_key("ns/lt1"));
+
+        let s = state.lock().unwrap();
+        assert_eq!(s.status_patches.len(), 1);
+        let (patched_name, patch_body) = &s.status_patches[0];
+        assert_eq!(patched_name, "lt1");
+        let patch_fields = patch_body["status"].as_object().unwrap();
+        assert_eq!(
+            patch_fields.len(),
+            2,
+            "unexpected fields in narrow patch: {patch_body}"
+        );
+        assert_eq!(patch_fields["runId"], "legacy-run-id");
+        assert_eq!(patch_fields["observedGeneration"], 2);
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Running");
+        assert_eq!(s.loadtests["lt1"]["status"]["rps"], 42.5);
+        assert_eq!(s.loadtests["lt1"]["status"]["runId"], "legacy-run-id");
+        assert_eq!(s.loadtests["lt1"]["status"]["observedGeneration"], 2);
+        let patch_idx = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "PATCH" && p.ends_with("/loadtests/lt1/status"))
+            .expect("status PATCH");
+        if let Some(get_lt_idx) = s
+            .log
+            .iter()
+            .position(|(m, p)| m == "GET" && p.ends_with("/loadtests/lt1"))
+        {
+            assert!(
+                patch_idx < get_lt_idx,
+                "narrow status PATCH must happen before restarted status sync reads LoadTest"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconcile_409_terminating_coordinator_job_requeues_without_adopting_run_id() {
+    let (ctx, handle) = make_ctx(true);
+    let state = spawn_stateful_pool_api(handle);
+    let lt2_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt2", "namespace": "ns", "uid": "uid-2", "generation": 1,
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 3,
+            "clusterRef": "pool1"
+        }
+    });
+    let terminating_job = serde_json::json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": "pool1-coordinator",
+            "namespace": "ns",
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+            "ownerReferences": [{
+                "apiVersion": "loadbench.dev/v1alpha1",
+                "kind": "LoadTest",
+                "name": "lt1",
+                "uid": "uid-1",
+                "controller": true
+            }],
+            "labels": {
+                "loadbench.dev/loadtest": "lt1"
+            }
+        },
+        "spec": {
+            "template": {
+                "spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{
+                        "name": "coordinator",
+                        "args": ["coordinator", "--run-id", "lt1-old"]
+                    }]
+                }
+            }
+        }
+    });
+    {
+        let mut s = state.lock().unwrap();
+        s.jobs
+            .insert("pool1-coordinator".to_string(), terminating_job);
+        s.loadtests.insert("lt2".to_string(), lt2_val.clone());
+    }
+
+    let lt2: LoadTest = serde_json::from_value(lt2_val).unwrap();
+    let action = reconcile(Arc::new(lt2), Arc::clone(&ctx)).await.unwrap();
+    assert_eq!(
+        action,
+        kube::runtime::controller::Action::requeue(ctx.config.requeue_interval)
+    );
+    assert!(!ctx.status_tasks.lock().await.contains_key("ns/lt2"));
+    let s = state.lock().unwrap();
+    assert!(
+        s.status_patches.is_empty(),
+        "must not transition lt2 status"
+    );
+    assert!(s.loadtests["lt2"].get("status").is_none());
+}
+
+#[tokio::test]
+async fn reconcile_409_foreign_owned_coordinator_job_requeues_without_adopting_run_id() {
+    let cases = [
+        (
+            "foreign ownerReference",
+            serde_json::json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "pool1-coordinator",
+                    "namespace": "ns",
+                    "ownerReferences": [{
+                        "apiVersion": "loadbench.dev/v1alpha1",
+                        "kind": "LoadTest",
+                        "name": "lt-other",
+                        "uid": "uid-other",
+                        "controller": true
+                    }]
+                },
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{
+                                "name": "coordinator",
+                                "args": ["coordinator", "--run-id", "foreign-run-id"]
+                            }]
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "foreign loadbench.dev/loadtest label",
+            serde_json::json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "pool1-coordinator",
+                    "namespace": "ns",
+                    "labels": {
+                        "loadbench.dev/loadtest": "lt-other"
+                    }
+                },
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{
+                                "name": "coordinator",
+                                "args": ["coordinator", "--run-id", "foreign-run-id"]
+                            }]
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, foreign_job) in cases {
+        let (ctx, handle) = make_ctx(true);
+        let state = spawn_stateful_pool_api(handle);
+        let lt2_val = serde_json::json!({
+            "apiVersion": "loadbench.dev/v1alpha1",
+            "kind": "LoadTest",
+            "metadata": {
+                "name": "lt2", "namespace": "ns", "uid": "uid-2", "generation": 1,
+                "finalizers": [FINALIZER]
+            },
+            "spec": {
+                "specConfigMapRef": { "name": "my-spec" },
+                "workers": 3,
+                "clusterRef": "pool1"
+            }
+        });
+        {
+            let mut s = state.lock().unwrap();
+            s.jobs.insert("pool1-coordinator".to_string(), foreign_job);
+            s.loadtests.insert("lt2".to_string(), lt2_val.clone());
+        }
+
+        let lt2: LoadTest = serde_json::from_value(lt2_val).unwrap();
+        let action = reconcile(Arc::new(lt2), Arc::clone(&ctx)).await.unwrap();
+        assert_eq!(
+            action,
+            kube::runtime::controller::Action::requeue(ctx.config.requeue_interval),
+            "{label}"
+        );
+        assert!(
+            !ctx.status_tasks.lock().await.contains_key("ns/lt2"),
+            "{label}: must not start status_tasks"
+        );
+        let s = state.lock().unwrap();
+        assert!(
+            s.status_patches.is_empty(),
+            "{label}: must not patch lt2 status"
+        );
+        assert!(s.loadtests["lt2"].get("status").is_none(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_unified_run_id_observe_once_and_warm_pool_release() {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+    use kube::Api;
+    use loadbench_cluster::EndpointSecurityConfig;
+    use loadbench_cluster::authz::SESSION_TOKEN_METADATA;
+    use loadbench_cluster::grpc::{
+        CoordinatorState, CoordinatorTlsConfig, connect_coordinator_client,
+        spawn_coordinator_server,
+    };
+    use loadbench_cluster::pb::{
+        CompiledFeatures, ControlSubscribeRequest, MetricsDeltaMsg, RegisterWorkerRequest,
+        StartRunCommand,
+    };
+    use loadbench_operator::secrets::build_mtls_secret;
+    use loadbench_operator::status::{observe_once_with_endpoint, stop_all_status_sync};
+
+    loadbench_core::transport::install_rustls_ring_provider();
+
+    // 1. Build synthetic pool mTLS Secret covering 127.0.0.1 for the in-process gRPC server.
+    let pool_owner = OwnerReference {
+        api_version: "loadbench.dev/v1alpha1".to_string(),
+        kind: "LoadTestCluster".to_string(),
+        name: "pool1".to_string(),
+        uid: "uid-pool".to_string(),
+        controller: Some(true),
+        block_owner_deletion: Some(true),
+    };
+    let secret = build_mtls_secret(
+        "pool1-mtls",
+        "ns",
+        pool_owner,
+        &[
+            "127.0.0.1".to_string(),
+            "pool1-coordinator.ns.svc".to_string(),
+        ],
+    )
+    .unwrap();
+    let secret_data = secret.data.as_ref().unwrap();
+    let ca_crt = secret_data["ca.crt"].0.clone();
+    let coord_crt = secret_data["coordinator.crt"].0.clone();
+    let coord_key = secret_data["coordinator.key"].0.clone();
+    let worker_crt = secret_data["worker.crt"].0.clone();
+    let worker_key = secret_data["worker.key"].0.clone();
+    let ca_pin = String::from_utf8(secret_data["ca.pin"].0.clone()).unwrap();
+    let join_token = String::from_utf8(secret_data["join-token"].0.clone()).unwrap();
+
+    // 2. Reconcile LoadTest (name="lt1", uid="uid-1", clusterRef="pool1").
+    let (ctx, handle) = make_ctx(true);
+    let state = spawn_stateful_pool_api(handle);
+    let lt_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+            "finalizers": [FINALIZER]
+        },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 1,
+            "clusterRef": "pool1"
+        }
+    });
+    {
+        let mut s = state.lock().unwrap();
+        s.secrets.insert(
+            "pool1-mtls".to_string(),
+            serde_json::to_value(&secret).unwrap(),
+        );
+        s.loadtests.insert("lt1".to_string(), lt_val.clone());
+    }
+
+    let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+    reconcile(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+    // Stop background sync_loop (which targets pool1-coordinator.ns.svc) so we drive observe_once
+    // deterministically against the loopback listener below.
+    stop_all_status_sync(&ctx).await;
+
+    let resolved_run_id = {
+        let s = state.lock().unwrap();
+        let job: k8s_openapi::api::batch::v1::Job =
+            serde_json::from_value(s.jobs["pool1-coordinator"].clone()).unwrap();
+        let job_run_id = coordinator_job_run_id(&job).expect("coordinator Job --run-id");
+        assert_eq!(job_run_id, "uid-1");
+        assert_eq!(s.loadtests["lt1"]["status"]["runId"], "uid-1");
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Provisioning");
+        assert_eq!(s.cluster["status"]["activeLoadTest"], "lt1");
+        job_run_id
+    };
+
+    // 3. Start real in-process mTLS CoordinatorState using the unified run_id from the Job.
+    let coord_state = Arc::new(CoordinatorState::new(
+        &resolved_run_id,
+        Duration::from_millis(100),
+        Some(join_token.clone()),
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr, server_handle) = spawn_coordinator_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&coord_state),
+        Some(CoordinatorTlsConfig {
+            ca_cert_pem: ca_crt.clone(),
+            server_cert_pem: coord_crt,
+            server_key_pem: coord_key,
+        }),
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    let endpoint = format!("https://{addr}");
+
+    // 4. Drive a worker registration, run dispatch, and final metrics delta so coordinator
+    //    transitions to status == "finished".
+    let worker_sec = EndpointSecurityConfig {
+        endpoint: endpoint.clone(),
+        token: Some(join_token.clone()),
+        allow_insecure_http: false,
+        ca_cert_pem: Some(ca_crt),
+        client_cert_pem: Some(worker_crt),
+        client_key_pem: Some(worker_key),
+        ca_pin_sha256: Some(ca_pin),
+    };
+    let (mut worker_client, _) = connect_coordinator_client(&worker_sec).await.unwrap();
+    let reg = worker_client
+        .register_worker(RegisterWorkerRequest {
+            worker_id: "w-1".to_string(),
+            join_token: join_token.clone(),
+            max_rps_cap: 0,
+            max_in_flight_cap: 0,
+            client_time_unix_ms: 1,
+            features: Some(CompiledFeatures {
+                ceiling_presence: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reg.accepted);
+    let session_header: tonic::metadata::MetadataValue<_> =
+        reg.worker_session_token.parse().unwrap();
+
+    let mut sub_req = tonic::Request::new(ControlSubscribeRequest {
+        worker_id: "w-1".to_string(),
+        join_token: join_token.clone(),
+    });
+    sub_req
+        .metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, session_header.clone());
+    let _control_stream = worker_client.control_stream(sub_req).await.unwrap();
+
+    let delivered = coord_state
+        .try_broadcast_start_run(StartRunCommand {
+            run_id: resolved_run_id.clone(),
+            target_url: "http://127.0.0.1:1".to_string(),
+            rate_per_sec: 10,
+            vus: 1,
+            max_in_flight: 1,
+            duration_ms: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(delivered, 1);
+
+    let mut metrics_req = tonic::Request::new(futures_util::stream::iter(vec![MetricsDeltaMsg {
+        worker_id: "w-1".to_string(),
+        bucket_seq: 1,
+        http_reqs: 10,
+        http_req_failed: 0,
+        is_final: true,
+        ..Default::default()
+    }]));
+    metrics_req
+        .metadata_mut()
+        .insert(SESSION_TOKEN_METADATA, session_header);
+    let ack = worker_client
+        .stream_metrics(metrics_req)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ack.accepted);
+    assert_eq!(coord_state.live_event().await.status, "finished");
+
+    // 5. Run observe_once against the real mTLS server: ObserveCluster succeeds (not NotFound),
+    //    streams the finished event, and patches LoadTest.status.phase == "Succeeded".
+    let api: Api<LoadTest> = Api::namespaced(ctx.client.clone(), "ns");
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(5),
+        observe_once_with_endpoint(&ctx, &api, "ns", "lt1", Some(&endpoint)),
+    )
+    .await
+    .expect("observe_once timed out")
+    .expect("observe_once must match unified run_id and succeed");
+    assert!(terminal);
+
+    let lt_done: LoadTest = {
+        let s = state.lock().unwrap();
+        assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Succeeded");
+        assert_eq!(s.loadtests["lt1"]["status"]["runId"], "uid-1");
+        serde_json::from_value(s.loadtests["lt1"].clone()).unwrap()
+    };
+
+    // 6. Subsequent reconcile releases the warm pool via release_cluster_if_held.
+    reconcile(Arc::new(lt_done), Arc::clone(&ctx))
+        .await
+        .unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert!(s.jobs.is_empty());
+        assert!(s.services.is_empty());
+        assert!(s.cluster["status"]["activeLoadTest"].is_null());
+        assert_eq!(s.cluster["status"]["phase"], "Ready");
+        assert_eq!(s.cluster["status"]["runsCompleted"], 1);
+    }
+
+    drop(_control_stream);
+    drop(worker_client);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("coordinator server shutdown timed out");
 }

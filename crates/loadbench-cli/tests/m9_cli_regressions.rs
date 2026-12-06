@@ -803,6 +803,7 @@ scenarios:
                 wasm_hooks: true,
                 feeder_sharding: true,
                 object_store: false,
+                ceiling_presence: true,
             }),
         })
         .await;

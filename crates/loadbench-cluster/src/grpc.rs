@@ -13,7 +13,11 @@ use loadbench_core::config::{
 };
 use loadbench_core::engine::{RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
-use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Redactor, Role, SsrfPolicy};
+#[cfg(feature = "protocols")]
+use loadbench_core::safety::SsrfPolicy;
+use loadbench_core::safety::{
+    EffectivePolicy, OperatorPolicy, Redactor, Role, ssrf_policy_from_effective,
+};
 #[cfg(feature = "telemetry")]
 use loadbench_core::safety::{canonicalize_ip, ssrf_policy_for_telemetry};
 #[cfg(feature = "telemetry")]
@@ -118,6 +122,7 @@ pub struct CoordinatorState {
     pub heartbeat_interval: Duration,
     expected_token: Option<String>,
     stopped: AtomicBool,
+    terminal_aborted: AtomicBool,
     abort_reason: std::sync::Mutex<Option<String>>,
     command_seq: AtomicU64,
     workers: RwLock<HashMap<String, RegisteredWorker>>,
@@ -195,6 +200,7 @@ impl CoordinatorState {
             heartbeat_interval,
             expected_token,
             stopped: AtomicBool::new(false),
+            terminal_aborted: AtomicBool::new(false),
             abort_reason: std::sync::Mutex::new(None),
             command_seq: AtomicU64::new(1),
             workers: RwLock::new(HashMap::new()),
@@ -374,8 +380,11 @@ impl CoordinatorState {
             .collect();
         drop(merger);
 
+        let terminal_aborted = self.terminal_aborted.load(Ordering::SeqCst);
         let aborted = planner_aborted || self.llm_budget_exhausted.load(Ordering::SeqCst);
-        let status = if dispatched && all_finished {
+        let status = if terminal_aborted {
+            "aborted"
+        } else if dispatched && all_finished {
             if aborted { "aborted" } else { "finished" }
         } else if stopped {
             "stopping"
@@ -542,6 +551,17 @@ impl CoordinatorState {
         self.planner.lock().await.is_aborted() || self.llm_budget_exhausted()
     }
 
+    /// Mark the run as terminally aborted (e.g. all workers dropped or completion deadline
+    /// expired with missing final metrics). Emits `"aborted"` in [`Self::live_event`] and sets
+    /// `stopped` and `abort_reason` without altering [`Self::safety_aborted`].
+    pub fn mark_terminal_aborted(&self, reason: impl Into<String>) {
+        if let Ok(mut guard) = self.abort_reason.lock() {
+            *guard = Some(reason.into());
+        }
+        self.stopped.store(true, Ordering::SeqCst);
+        self.terminal_aborted.store(true, Ordering::SeqCst);
+    }
+
     /// Clone of the merged `Histogram<u64>` run-total aggregate.
     pub async fn merged_histogram(&self) -> Histogram<u64> {
         self.merger.lock().await.histogram_clone()
@@ -654,11 +674,50 @@ impl CoordinatorState {
         spec: &Spec,
         effective: &EffectivePolicy,
     ) -> Result<(), ClusterError> {
+        let require_ceiling_presence =
+            effective.max_rps.is_some() || effective.max_in_flight.is_some();
+        self.check_worker_feature_parity_with_workload(spec, effective, require_ceiling_presence)
+            .await
+    }
+
+    /// Verify coordinator and every registered worker's compiled features against all optional
+    /// capabilities required by `spec`, `effective` policy, and optional workload-derived
+    /// `ceiling-presence`.
+    pub async fn check_worker_feature_parity_with_workload(
+        &self,
+        spec: &Spec,
+        effective: &EffectivePolicy,
+        require_ceiling_presence: bool,
+    ) -> Result<(), ClusterError> {
         loadbench_core::config::check_spec_features(spec)?;
         loadbench_core::config::check_policy_features(effective)?;
-        let required = loadbench_core::config::required_run_features(spec, effective);
+        let mut required = loadbench_core::config::required_run_features(spec, effective);
+        if require_ceiling_presence
+            && !required
+                .iter()
+                .any(|(feature, _, _)| *feature == "ceiling-presence")
+        {
+            required.push((
+                "ceiling-presence",
+                "max_rps/max_in_flight ceiling presence",
+                "/safety".to_string(),
+            ));
+        }
         if required.is_empty() {
             return Ok(());
+        }
+
+        let coordinator_features = CompiledFeatures::current();
+        for (feature, capability, path) in &required {
+            if !coordinator_features.supports(feature) {
+                return Err(ClusterError::Config(
+                    loadbench_core::config::ConfigError::UnsupportedFeature {
+                        feature,
+                        capability,
+                        path: path.clone(),
+                    },
+                ));
+            }
         }
 
         let mut registered: Vec<(String, CompiledFeatures)> = {
@@ -700,9 +759,48 @@ impl CoordinatorState {
         spec: &Spec,
         effective: &EffectivePolicy,
     ) -> Result<(), ClusterError> {
+        let require_ceiling_presence =
+            effective.max_rps.is_some() || effective.max_in_flight.is_some();
+        self.check_and_bind_feature_parity_with_workload(spec, effective, require_ceiling_presence)
+            .await
+    }
+
+    /// Atomically verify worker feature parity against `spec`, `effective` policy, and optional
+    /// workload-derived `ceiling-presence`, then bind the required features so late-joining
+    /// workers missing any required feature are rejected at `register_worker` and `control_stream`.
+    pub async fn check_and_bind_feature_parity_with_workload(
+        &self,
+        spec: &Spec,
+        effective: &EffectivePolicy,
+        require_ceiling_presence: bool,
+    ) -> Result<(), ClusterError> {
         loadbench_core::config::check_spec_features(spec)?;
         loadbench_core::config::check_policy_features(effective)?;
-        let required = loadbench_core::config::required_run_features(spec, effective);
+        let mut required = loadbench_core::config::required_run_features(spec, effective);
+        if require_ceiling_presence
+            && !required
+                .iter()
+                .any(|(feature, _, _)| *feature == "ceiling-presence")
+        {
+            required.push((
+                "ceiling-presence",
+                "max_rps/max_in_flight ceiling presence",
+                "/safety".to_string(),
+            ));
+        }
+
+        let coordinator_features = CompiledFeatures::current();
+        for (feature, capability, path) in &required {
+            if !coordinator_features.supports(feature) {
+                return Err(ClusterError::Config(
+                    loadbench_core::config::ConfigError::UnsupportedFeature {
+                        feature,
+                        capability,
+                        path: path.clone(),
+                    },
+                ));
+            }
+        }
 
         let mut bound_guard = self.bound_spec_features.write().await;
         let workers_guard = self.workers.read().await;
@@ -786,6 +884,25 @@ impl CoordinatorState {
             return false;
         }
         worker_ids.iter().all(|id| merger.is_worker_finished(id))
+    }
+
+    /// Number of tracked active/dispatched workers that have not yet emitted `is_final = true`.
+    pub async fn missing_final_frame_count(&self) -> usize {
+        let (worker_ids, merger) = if self.run_dispatched.load(Ordering::SeqCst) {
+            let merger = self.merger.lock().await;
+            let dispatched = self.dispatched_workers.read().await;
+            let ids: Vec<String> = dispatched.iter().cloned().collect();
+            (ids, merger)
+        } else {
+            let workers = self.workers.read().await;
+            let merger = self.merger.lock().await;
+            let ids: Vec<String> = workers.keys().cloned().collect();
+            (ids, merger)
+        };
+        worker_ids
+            .iter()
+            .filter(|id| !merger.is_worker_finished(id))
+            .count()
     }
 
     /// Read the merged [`ClusterMetricsMerger`] state via closure.
@@ -968,6 +1085,22 @@ impl CoordinatorState {
             }
         }
 
+        if workload.max_rps.is_some() || workload.max_in_flight.is_some() {
+            let mut lacking: Vec<&String> = workers
+                .iter()
+                .filter(|(_, w)| !w.features.ceiling_presence)
+                .map(|(id, _)| id)
+                .collect();
+            lacking.sort();
+            if let Some(worker_id) = lacking.first() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id: (*worker_id).clone(),
+                    feature: "ceiling-presence".to_string(),
+                    capability: "max_rps/max_in_flight ceiling presence".to_string(),
+                });
+            }
+        }
+
         planner.set_workload(workload);
         let slices = planner.compute_slices();
         let schedule = planner.compute_start_schedule(now_ms);
@@ -1005,8 +1138,8 @@ impl CoordinatorState {
                 ClusterWorkload {
                     rate_per_sec: cmd.rate_per_sec,
                     vus: cmd.vus,
-                    max_in_flight: cmd.max_in_flight,
-                    max_rps: cmd.max_rps,
+                    max_in_flight: start_run_max_in_flight(&cmd),
+                    max_rps: start_run_max_rps(&cmd),
                     connections: cmd.connections,
                 },
                 unix_ms_now(),
@@ -1049,7 +1182,7 @@ impl CoordinatorState {
             return Ok(Vec::new());
         }
         let effective = self.operator_policy.intersect(&spec.safety);
-        let ssrf = ssrf_policy_from_effective_policy(&effective);
+        let ssrf = ssrf_policy_from_effective(&effective);
         let redactor = loadbench_core::safety::Redactor::new();
         // M5: preload `object_store.credentials_file` bytes and taint all feeder credentials
         // (all modes) BEFORE `load_feeder_shard_sources` / `load_index`, then strip into
@@ -1122,8 +1255,8 @@ impl CoordinatorState {
                 ClusterWorkload {
                     rate_per_sec: cmd.rate_per_sec,
                     vus: cmd.vus,
-                    max_in_flight: cmd.max_in_flight,
-                    max_rps: cmd.max_rps,
+                    max_in_flight: start_run_max_in_flight(&cmd),
+                    max_rps: start_run_max_rps(&cmd),
                     connections: cmd.connections,
                 },
                 now_ms,
@@ -1203,8 +1336,10 @@ impl CoordinatorState {
                     target_url: template.target_url.clone(),
                     rate_per_sec: slice.rate_per_sec,
                     vus: slice.vus,
-                    max_in_flight: slice.max_in_flight,
-                    max_rps: slice.max_rps,
+                    max_in_flight: slice.max_in_flight.unwrap_or(0),
+                    max_rps: slice.max_rps.unwrap_or(0),
+                    max_in_flight_limit: slice.max_in_flight,
+                    max_rps_limit: slice.max_rps,
                     duration_ms: template.duration_ms,
                     start_at_unix_ms,
                     global_vu_offset,
@@ -1455,10 +1590,10 @@ impl CoordinatorState {
 
     /// Broadcast a `StopCommand` (`force: false`) to all connected workers over `ControlStream`.
     pub async fn broadcast_stop(&self, run_id: &str, reason: &str) -> u32 {
-        self.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.abort_reason.lock() {
             *guard = Some(reason.to_string());
         }
+        self.stopped.store(true, Ordering::SeqCst);
         self.broadcast_control(control_command::Payload::Stop(StopCommand {
             run_id: run_id.to_string(),
             reason: reason.to_string(),
@@ -1469,10 +1604,10 @@ impl CoordinatorState {
 
     /// Broadcast a hard `StopCommand` (`force: true`) to all connected workers over `ControlStream`.
     pub async fn broadcast_force_stop(&self, run_id: &str, reason: &str) -> u32 {
-        self.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.abort_reason.lock() {
             *guard = Some(reason.to_string());
         }
+        self.stopped.store(true, Ordering::SeqCst);
         self.broadcast_control(control_command::Payload::Stop(StopCommand {
             run_id: run_id.to_string(),
             reason: reason.to_string(),
@@ -1671,6 +1806,7 @@ impl ClusterService for CoordinatorService {
                 m5_spec: f.m5_spec,
                 wasm_hooks: f.wasm_hooks,
                 object_store: f.object_store,
+                ceiling_presence: f.ceiling_presence,
             })
             .unwrap_or_default();
 
@@ -2987,6 +3123,7 @@ pub async fn run_worker_session_with_options(
             wasm_hooks: compiled.wasm_hooks,
             feeder_sharding: true,
             object_store: compiled.object_store,
+            ceiling_presence: compiled.ceiling_presence,
         }),
     });
     if !token.is_empty()
@@ -3177,15 +3314,25 @@ pub async fn run_worker_session_with_options(
                                     break;
                                 }
                                 let clamped_rate = policy_ceiling.clamp_rate(start.rate_per_sec);
-                                let clamped_in_flight = policy_ceiling.clamp_in_flight(start.max_in_flight);
-                                let clamped_max_rps = policy_ceiling.clamp_rate(start.max_rps);
+                                let clamped_in_flight = clamp_optional_u64(
+                                    start_run_max_in_flight(&start),
+                                    policy_ceiling.policy.max_in_flight,
+                                );
+                                let clamped_max_rps = clamp_optional_u64(
+                                    start_run_max_rps(&start),
+                                    policy_ceiling.policy.max_rps,
+                                );
                                 let clamped_connections = start
                                     .connections
                                     .map(|c| policy_ceiling.clamp_in_flight(c));
                                 runtime_state.effective_rate_per_sec.store(clamped_rate, Ordering::SeqCst);
                                 runtime_state.effective_vus.store(start.vus, Ordering::SeqCst);
-                                runtime_state.effective_max_in_flight.store(clamped_in_flight, Ordering::SeqCst);
-                                runtime_state.effective_max_rps.store(clamped_max_rps, Ordering::SeqCst);
+                                runtime_state
+                                    .effective_max_in_flight
+                                    .store(clamped_in_flight.unwrap_or(0), Ordering::SeqCst);
+                                runtime_state
+                                    .effective_max_rps
+                                    .store(clamped_max_rps.unwrap_or(0), Ordering::SeqCst);
                                 runtime_state
                                     .effective_connections
                                     .store(clamped_connections.unwrap_or(0), Ordering::SeqCst);
@@ -3376,21 +3523,6 @@ fn trigger_active_runner_hard_stop(runtime_state: &WorkerRuntimeState) {
     }
 }
 
-fn ssrf_policy_from_effective_policy(effective: &EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: effective.allow_hosts.clone(),
-        allow_loopback: if effective.cidrs.allow_loopback {
-            Some(effective.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
-        allow_metadata: effective.cidrs.allow_metadata,
-        respect_proxy_env: effective.cidrs.allow_proxy_env,
-        max_redirects: 10,
-    }
-}
-
 fn scale_phase_value(orig: u64, peak: u64, slice: u64) -> u64 {
     if slice == 0 || orig == 0 {
         return 0;
@@ -3402,12 +3534,30 @@ fn scale_phase_value(orig: u64, peak: u64, slice: u64) -> u64 {
         .min(u128::from(slice)) as u64
 }
 
-fn apply_slice_to_worker_spec(
+fn start_run_max_in_flight(cmd: &StartRunCommand) -> Option<u64> {
+    cmd.max_in_flight_limit
+        .or_else(|| (cmd.max_in_flight > 0).then_some(cmd.max_in_flight))
+}
+
+fn start_run_max_rps(cmd: &StartRunCommand) -> Option<u64> {
+    cmd.max_rps_limit
+        .or_else(|| (cmd.max_rps > 0).then_some(cmd.max_rps))
+}
+
+fn clamp_optional_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+pub fn apply_slice_to_worker_spec(
     spec: &mut Spec,
     clamped_rate: u64,
     vus: u64,
-    clamped_in_flight: u64,
-    clamped_max_rps: u64,
+    clamped_in_flight: Option<u64>,
+    clamped_max_rps: Option<u64>,
 ) {
     use loadbench_core::config::ExecutorKind;
 
@@ -3457,30 +3607,19 @@ fn apply_slice_to_worker_spec(
                 phase.end_rate = Some(scale_phase_value(orig_e, peak_rate, clamped_rate));
             }
         }
-        if clamped_in_flight > 0
-            || phase.max_in_flight.is_some()
-            || spec.safety.max_in_flight.is_some()
-        {
-            phase.max_in_flight = Some(
-                phase
-                    .max_in_flight
-                    .map_or(clamped_in_flight, |v| v.min(clamped_in_flight)),
-            );
+        if let Some(in_flight) = clamped_in_flight {
+            phase.max_in_flight = Some(phase.max_in_flight.map_or(in_flight, |v| v.min(in_flight)));
         }
     }
 
-    if spec.safety.max_rps.is_some() || clamped_max_rps > 0 {
-        spec.safety.max_rps = Some(
-            spec.safety
-                .max_rps
-                .map_or(clamped_max_rps, |v| v.min(clamped_max_rps)),
-        );
+    if let Some(max_rps) = clamped_max_rps {
+        spec.safety.max_rps = Some(spec.safety.max_rps.map_or(max_rps, |v| v.min(max_rps)));
     }
-    if spec.safety.max_in_flight.is_some() || clamped_in_flight > 0 {
+    if let Some(in_flight) = clamped_in_flight {
         spec.safety.max_in_flight = Some(
             spec.safety
                 .max_in_flight
-                .map_or(clamped_in_flight, |v| v.min(clamped_in_flight)),
+                .map_or(in_flight, |v| v.min(in_flight)),
         );
     }
 }
@@ -3493,8 +3632,8 @@ async fn execute_worker_spec_run(
     runtime_state: Arc<WorkerRuntimeState>,
     start: StartRunCommand,
     clamped_rate: u64,
-    clamped_in_flight: u64,
-    clamped_max_rps: u64,
+    clamped_in_flight: Option<u64>,
+    clamped_max_rps: Option<u64>,
     clamped_connections: Option<u64>,
     session_options: WorkerSessionOptions,
     mut abort_rx: watch::Receiver<bool>,
@@ -3697,7 +3836,7 @@ async fn execute_worker_spec_run(
     // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors, and
     // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
     crate::data_sync::apply_worker_llm_policy(&mut effective, &start);
-    let ssrf_policy = ssrf_policy_from_effective_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
     let timeouts = TransportTimeouts {
         connect: worker_spec.timeouts.connect_duration()?,
         tls: worker_spec.timeouts.tls_duration()?,
@@ -4625,6 +4764,8 @@ scenarios:
                     vus: 1,
                     max_in_flight: 1,
                     max_rps: 1,
+                    max_in_flight_limit: Some(1),
+                    max_rps_limit: Some(1),
                     duration_ms: 1_000,
                     start_at_unix_ms: 0,
                     global_vu_offset: 0,
@@ -4638,8 +4779,8 @@ scenarios:
                     feeder_secrets: Vec::new(),
                 },
                 1,
-                1,
-                1,
+                Some(1),
+                Some(1),
                 None,
                 WorkerSessionOptions::default(),
                 rx,
@@ -4760,5 +4901,122 @@ mod safety_abort_tests {
             .expect("abort_on configured");
         assert!(decision.tripped);
         assert!(s.safety_aborted().await);
+    }
+
+    #[tokio::test]
+    async fn terminal_abort_emits_aborted_live_event_without_safety_abort() {
+        let s = state(OnWorkerDrop::Continue, None);
+        {
+            let mut dispatched = s.dispatched_workers.write().await;
+            dispatched.insert("w-1".to_string());
+            dispatched.insert("w-2".to_string());
+            s.run_dispatched.store(true, Ordering::SeqCst);
+        }
+        {
+            let mut merger = s.merger.lock().await;
+            merger
+                .merge_delta(&MetricsDeltaMsg {
+                    worker_id: "w-1".to_string(),
+                    run_id: "run-safety".to_string(),
+                    bucket_seq: 1,
+                    is_final: true,
+                    ..MetricsDeltaMsg::default()
+                })
+                .expect("merge final delta for w-1");
+        }
+
+        assert!(!s.all_workers_finished().await);
+        let missing = s.missing_final_frame_count().await;
+        assert_eq!(missing, 1);
+
+        let reason =
+            format!("completion deadline exceeded: {missing} worker(s) missing final metrics");
+        s.mark_terminal_aborted(reason.clone());
+
+        assert!(s.is_stopped());
+        assert!(!s.safety_aborted().await);
+        assert!(!s.all_workers_finished().await);
+
+        let ev = s.live_event().await;
+        assert_eq!(ev.status, "aborted");
+        assert_eq!(ev.abort_reason, reason);
+    }
+}
+
+#[cfg(test)]
+mod ceiling_presence_tests {
+    use super::*;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+
+    fn parse_http_spec(extra: &str) -> Spec {
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:8080\"\n{extra}phases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 4\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n"
+        );
+        validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap()
+    }
+
+    #[test]
+    fn start_run_ceiling_helpers_distinguish_some_zero_from_absent() {
+        let absent = StartRunCommand::default();
+        assert_eq!(start_run_max_in_flight(&absent), None);
+        assert_eq!(start_run_max_rps(&absent), None);
+
+        let legacy = StartRunCommand {
+            max_in_flight: 10,
+            max_rps: 20,
+            ..StartRunCommand::default()
+        };
+        assert_eq!(start_run_max_in_flight(&legacy), Some(10));
+        assert_eq!(start_run_max_rps(&legacy), Some(20));
+
+        let explicit_zero = StartRunCommand {
+            max_in_flight: 0,
+            max_rps: 0,
+            max_in_flight_limit: Some(0),
+            max_rps_limit: Some(0),
+            ..StartRunCommand::default()
+        };
+        assert_eq!(start_run_max_in_flight(&explicit_zero), Some(0));
+        assert_eq!(start_run_max_rps(&explicit_zero), Some(0));
+
+        assert_eq!(clamp_optional_u64(None, None), None);
+        assert_eq!(clamp_optional_u64(Some(0), None), Some(0));
+        assert_eq!(clamp_optional_u64(None, Some(0)), Some(0));
+        assert_eq!(clamp_optional_u64(Some(5), Some(2)), Some(2));
+        assert_eq!(clamp_optional_u64(Some(0), Some(10)), Some(0));
+    }
+
+    #[test]
+    fn apply_slice_to_worker_spec_preserves_none_zero_and_positive_ceilings() {
+        // 1. None leaves spec and phase ceilings untouched (absent remains absent).
+        let mut uncapped = parse_http_spec("");
+        apply_slice_to_worker_spec(&mut uncapped, 0, 2, None, None);
+        assert_eq!(uncapped.phases[0].max_in_flight, None);
+        assert_eq!(uncapped.safety.max_in_flight, None);
+        assert_eq!(uncapped.safety.max_rps, None);
+
+        // 2. None does not erase existing spec-level ceilings.
+        let mut spec_capped = parse_http_spec("safety:\n  max_in_flight: 8\n  max_rps: 50\n");
+        apply_slice_to_worker_spec(&mut spec_capped, 0, 2, None, None);
+        assert_eq!(spec_capped.phases[0].max_in_flight, None);
+        assert_eq!(spec_capped.safety.max_in_flight, Some(8));
+        assert_eq!(spec_capped.safety.max_rps, Some(50));
+
+        // 3. Some(0) enforces zero ceiling on phases and spec safety even when spec has none.
+        let mut zero_capped = parse_http_spec("");
+        apply_slice_to_worker_spec(&mut zero_capped, 0, 2, Some(0), Some(0));
+        assert_eq!(zero_capped.phases[0].max_in_flight, Some(0));
+        assert_eq!(zero_capped.safety.max_in_flight, Some(0));
+        assert_eq!(zero_capped.safety.max_rps, Some(0));
+
+        // 4. Some(n) clamps against tighter spec limits and sets missing ones.
+        let mut positive_capped = parse_http_spec("safety:\n  max_in_flight: 10\n  max_rps: 3\n");
+        apply_slice_to_worker_spec(&mut positive_capped, 0, 2, Some(4), Some(12));
+        assert_eq!(positive_capped.phases[0].max_in_flight, Some(4));
+        assert_eq!(positive_capped.safety.max_in_flight, Some(4));
+        assert_eq!(positive_capped.safety.max_rps, Some(3));
     }
 }

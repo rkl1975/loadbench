@@ -11,6 +11,7 @@ use loadbench_core::engine::{DetailedRunSummary, RunnerError, RunnerOptions, Sce
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{
     OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy, ssrf_policy_for_telemetry,
+    ssrf_policy_from_effective,
 };
 use loadbench_core::schedule::{AlertDispatcher, AlertEvent, AlertFormat, CronExpr};
 use loadbench_core::transport::{
@@ -20,8 +21,8 @@ use loadbench_core::transport::{
 
 use crate::commands::diff::DiffFormat;
 use crate::commands::run::{
-    build_run_report_with_details, build_ssrf_policy, evaluate_baseline_diff, load_tls_ca_pem,
-    print_config_error, print_unsupported_feature_error, validate_metrics_server_bind,
+    build_run_report_with_details, evaluate_baseline_diff, load_tls_ca_pem, print_config_error,
+    print_unsupported_feature_error, validate_metrics_server_bind,
 };
 use crate::exit_codes::{self, SigintLatch};
 
@@ -227,7 +228,7 @@ async fn schedule_async(
         OperatorPolicy::from_cli(&cli_overrides)
     };
     let effective = op_policy.intersect(&spec.safety);
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
     let telemetry_ssrf_policy = ssrf_policy_for_telemetry(&op_policy);
     let webhook_ssrf_policy = build_webhook_ssrf_policy(&op_policy);
 
@@ -798,7 +799,7 @@ mod tests {
             ..Default::default()
         });
         let effective = op_policy.intersect(&spec.safety);
-        let target_ssrf_policy = build_ssrf_policy(&effective);
+        let target_ssrf_policy = ssrf_policy_from_effective(&effective);
         let webhook_ssrf_policy = build_webhook_ssrf_policy(&op_policy);
 
         // Confirm target policy WOULD have blocked the external webhook host, while webhook policy allows it.
@@ -896,7 +897,7 @@ mod tests {
             ..Default::default()
         });
         let effective = op_policy.intersect(&spec.safety);
-        let ssrf_policy = build_ssrf_policy(&effective);
+        let ssrf_policy = ssrf_policy_from_effective(&effective);
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let redactor = Redactor::new();
         let dispatcher = AlertDispatcher::new(
@@ -1029,7 +1030,7 @@ mod tests {
             ..Default::default()
         });
         let effective = op_policy.intersect(&sigint_spec.safety);
-        let ssrf_policy = build_ssrf_policy(&effective);
+        let ssrf_policy = ssrf_policy_from_effective(&effective);
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let runner = ScenarioRunner::new(
             sigint_spec.clone(),

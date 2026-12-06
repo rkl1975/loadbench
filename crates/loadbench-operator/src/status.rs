@@ -27,8 +27,9 @@ use crate::warm_pool::{pool_coordinator_service, pool_secret_name};
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-fn lt_key(lt: &LoadTest) -> String {
-    format!("{}/{}", lt.namespace().unwrap_or_default(), lt.name_any())
+fn lt_key(ctx: &Context, lt: &LoadTest) -> String {
+    let ns = lt.namespace().unwrap_or_else(|| ctx.namespace.clone());
+    format!("{ns}/{}", lt.name_any())
 }
 
 /// Ensure a background status sync task (keyed `"ns/name"`) is running for `lt`.
@@ -36,7 +37,7 @@ pub async fn ensure_status_sync(ctx: &Arc<Context>, lt: &LoadTest) -> Result<()>
     if !*ctx.is_leader.borrow() {
         return Ok(());
     }
-    let key = lt_key(lt);
+    let key = lt_key(ctx, lt);
     let mut tasks = ctx.status_tasks.lock().await;
     if let Some(h) = tasks.get(&key)
         && !h.is_finished()
@@ -52,10 +53,12 @@ pub async fn ensure_status_sync(ctx: &Arc<Context>, lt: &LoadTest) -> Result<()>
 }
 
 /// Abort and forget the status sync task for `key` (`"ns/name"`), if any.
-pub fn stop_status_sync(ctx: &Context, key: &str) {
-    if let Ok(mut tasks) = ctx.status_tasks.try_lock()
-        && let Some(handle) = tasks.remove(key)
-    {
+pub async fn stop_status_sync(ctx: &Context, key: &str) {
+    let handle = {
+        let mut tasks = ctx.status_tasks.lock().await;
+        tasks.remove(key)
+    };
+    if let Some(handle) = handle {
         handle.abort();
     }
 }
@@ -181,6 +184,17 @@ pub async fn observe_once(
     ns: &str,
     name: &str,
 ) -> Result<bool> {
+    observe_once_with_endpoint(ctx, api, ns, name, None).await
+}
+
+/// Same as [`observe_once`], optionally overriding the coordinator endpoint URL (for tests).
+pub async fn observe_once_with_endpoint(
+    ctx: &Context,
+    api: &Api<LoadTest>,
+    ns: &str,
+    name: &str,
+    endpoint_override: Option<&str>,
+) -> Result<bool> {
     let lt = api.get(name).await?;
     let mut status = lt.status.clone().unwrap_or_default();
     if is_terminal(status.phase) {
@@ -189,10 +203,16 @@ pub async fn observe_once(
     status.observed_generation = lt.metadata.generation.or(status.observed_generation);
     let run_id = status
         .run_id
-        .clone()
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
         .ok_or(OperatorError::MissingField("status.runId"))?;
 
-    let security = build_observe_security(ctx, &lt, ns).await?;
+    let mut security = build_observe_security(ctx, &lt, ns).await?;
+    if let Some(ep) = endpoint_override {
+        security.endpoint = ep.to_string();
+    }
     let (mut client, _) = connect_coordinator_client(&security)
         .await
         .map_err(|e| OperatorError::Rpc(e.to_string()))?;
@@ -347,8 +367,9 @@ pub fn status_from_event(ev: &pb::ClusterLiveEvent, prev: &LoadTestStatus) -> Lo
         _ => prev.phase,
     };
     s.paused = ev.paused || ev.status == "paused";
-    if !ev.run_id.is_empty() {
-        s.run_id = Some(ev.run_id.clone());
+    let trimmed_run_id = ev.run_id.trim();
+    if !trimmed_run_id.is_empty() {
+        s.run_id = Some(trimmed_run_id.to_string());
     }
     s.ready_workers = u32::try_from(ev.workers.len()).unwrap_or(u32::MAX);
     s.http_reqs_total = ev.http_reqs_total;

@@ -55,8 +55,8 @@ cidrs:
   - `max_hook_operations` = `min(policy, spec.hooks.max_operations).clamp(1, 10_000)` (caps Rhai execution per hook invocation).
   - `max_duration` = `min(policy, cli)` in whole seconds (`loadbench mcp --max-duration`); spec YAML cannot set or widen it. It bounds the `find-limit` total budget (together with `--max-total-duration`; a probe's graceful drain never extends past it), stops a `replay` when it elapses (CLI and MCP), and stops `run --repeat` from starting further repeats.
   - `max_estimated_cost_usd` = `min(policy, --max-cost-usd, spec.safety.max_estimated_cost_usd)`, stored as `Option<u64>` nano-USD (see [LLM cost guardrails](#llm-cost-guardrails---features-llm)).
-  - `allow_hosts` = normalized pattern intersection (`EffectivePolicy::is_host_allowed` rejects all hosts when empty; `SsrfPolicy::validate_host` only restricts hostnames when `allow_hosts` is non-empty).
-  - `cidrs.*` = logical `AND` (`allow_private_cidrs: true` **never** implies `allow_metadata: true`).
+  - `allow_hosts` = normalized pattern intersection (`EffectivePolicy::is_host_allowed` and `SsrfPolicy::validate_host` share identical semantics: unrestricted when omitted everywhere, pattern-matched when restricted, and fail-closed via `deny_all_hosts` when explicit lists are empty or disjoint).
+  - `cidrs.*` = logical `AND` (disjoint `allow_loopback_ports` closes `allow_loopback`; `allow_private_cidrs: true` **never** implies `allow_metadata: true`).
 - **Non-blocking `MaxRpsLimiter`:** Uses `governor` wait-free `check()`, immediately shedding excess traffic and incrementing `policy_throttled_total` without distorting latency histograms. Assert `policy_throttled_total == 0` in CI thresholds to catch over-throttled runs.
 
 ### Capacity & Replay Guardrails (`v0.7.0`, [ADR-0013](./adr/0013-m7-capacity-discovery-regression-gates-and-replay.md))

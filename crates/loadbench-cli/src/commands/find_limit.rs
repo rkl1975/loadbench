@@ -29,6 +29,7 @@ use loadbench_core::engine::{RunnerError, RunnerOptions, ScenarioRunner};
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{
     OperatorCliOverrides, OperatorPolicy, Redactor, ssrf_policy_for_telemetry,
+    ssrf_policy_from_effective,
 };
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
@@ -36,7 +37,7 @@ use loadbench_core::transport::{
 use loadbench_report::capacity::build_capacity_report;
 
 use crate::commands::run::{
-    build_run_report_with_details, build_ssrf_policy, exit_code_for_runner_error, load_tls_ca_pem,
+    build_run_report_with_details, exit_code_for_runner_error, load_tls_ca_pem,
     post_run_error_exit_code, print_config_error, print_unsupported_feature_error,
     validate_metrics_server_bind,
 };
@@ -299,7 +300,7 @@ async fn find_limit_async(
         return ExitCode::from(3);
     }
 
-    let ssrf_policy = build_ssrf_policy(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
     let timeouts = match (
         spec.timeouts.connect_duration(),
         spec.timeouts.tls_duration(),

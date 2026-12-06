@@ -901,6 +901,26 @@ impl Timeouts {
     pub fn graceful_stop_duration(&self) -> Result<Duration, ConfigError> {
         parse_duration(&self.graceful_stop, "/timeouts/graceful_stop")
     }
+
+    /// Convert all four timeout fields into [`crate::transport::TransportTimeouts`].
+    pub fn to_transport_timeouts(
+        &self,
+    ) -> Result<crate::transport::TransportTimeouts, ConfigError> {
+        Ok(crate::transport::TransportTimeouts {
+            connect: self.connect_duration()?,
+            tls: self.tls_duration()?,
+            request: self.request_duration()?,
+            graceful_stop: self.graceful_stop_duration()?,
+        })
+    }
+}
+
+impl TryFrom<&Timeouts> for crate::transport::TransportTimeouts {
+    type Error = ConfigError;
+
+    fn try_from(timeouts: &Timeouts) -> Result<Self, Self::Error> {
+        timeouts.to_transport_timeouts()
+    }
 }
 
 fn default_connect_timeout() -> String {
@@ -1996,5 +2016,65 @@ mod tests {
             err,
             ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/replay/source"
         ));
+    }
+
+    #[test]
+    fn timeouts_to_transport_timeouts_valid_and_invalid_fields() {
+        let valid = Timeouts {
+            connect: "2s".to_string(),
+            tls: "3s".to_string(),
+            request: "15s".to_string(),
+            graceful_stop: "7s".to_string(),
+        };
+        let converted = crate::transport::TransportTimeouts::try_from(&valid)
+            .expect("valid timeouts should convert");
+        assert_eq!(converted.connect, Duration::from_secs(2));
+        assert_eq!(converted.tls, Duration::from_secs(3));
+        assert_eq!(converted.request, Duration::from_secs(15));
+        assert_eq!(converted.graceful_stop, Duration::from_secs(7));
+        assert_eq!(valid.to_transport_timeouts().unwrap(), converted);
+
+        let cases = [
+            (
+                Timeouts {
+                    connect: "not-a-duration".to_string(),
+                    ..Timeouts::default()
+                },
+                "/timeouts/connect",
+            ),
+            (
+                Timeouts {
+                    tls: "invalid-tls".to_string(),
+                    ..Timeouts::default()
+                },
+                "/timeouts/tls",
+            ),
+            (
+                Timeouts {
+                    request: "-5s".to_string(),
+                    ..Timeouts::default()
+                },
+                "/timeouts/request",
+            ),
+            (
+                Timeouts {
+                    graceful_stop: "abc".to_string(),
+                    ..Timeouts::default()
+                },
+                "/timeouts/graceful_stop",
+            ),
+        ];
+
+        for (bad, expected_path) in cases {
+            let err = crate::transport::TransportTimeouts::try_from(&bad)
+                .expect_err("invalid timeout field must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == expected_path
+                ),
+                "expected {expected_path}, got {err:?}"
+            );
+        }
     }
 }

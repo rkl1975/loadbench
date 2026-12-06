@@ -16,7 +16,7 @@ use loadbench_core::config::{
     self, EnvOptions, ProcessEnv, ReplayConfig, ReplayFormat, SafetyConfig, SpecKind, Timeouts,
 };
 use loadbench_core::engine::replay::{
-    DEFAULT_MAX_IN_FLIGHT, ReplayError, ReplayOptions, ReplaySummary, percentile, run_replay,
+    DEFAULT_MAX_IN_FLIGHT, ReplayError, ReplayOptions, ReplaySummary, run_replay,
 };
 use loadbench_core::safety::{
     EffectivePolicy, OperatorCliOverrides, OperatorPolicy, Redactor, ssrf_policy_from_effective,
@@ -256,19 +256,9 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
 
     let ssrf_policy = ssrf_policy_from_effective(&effective);
 
-    let timeouts = match (
-        resolved.timeouts.connect_duration(),
-        resolved.timeouts.tls_duration(),
-        resolved.timeouts.request_duration(),
-        resolved.timeouts.graceful_stop_duration(),
-    ) {
-        (Ok(connect), Ok(tls), Ok(request), Ok(graceful_stop)) => TransportTimeouts {
-            connect,
-            tls,
-            request,
-            graceful_stop,
-        },
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+    let timeouts = match TransportTimeouts::try_from(&resolved.timeouts) {
+        Ok(t) => t,
+        Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(3);
         }
@@ -458,29 +448,20 @@ fn build_replay_report(
     summary: &ReplaySummary,
 ) -> RunReport {
     let elapsed_secs = summary.elapsed.as_secs_f64().max(0.001);
-    let lat = &summary.latencies_ms;
-    let stats = LatencyStats {
-        samples: lat.len() as u64,
-        min: lat
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min)
-            .min(f64::MAX),
-        mean: if lat.is_empty() {
-            0.0
-        } else {
-            lat.iter().sum::<f64>() / lat.len() as f64
-        },
-        p50: percentile(lat, 50.0),
-        p90: percentile(lat, 90.0),
-        p95: percentile(lat, 95.0),
-        p99: percentile(lat, 99.0),
-        max: lat.iter().copied().fold(0.0, f64::max),
-    };
-    let stats = if lat.is_empty() {
+    let lat = &summary.latency;
+    let stats = if lat.samples == 0 {
         LatencyStats::default()
     } else {
-        stats
+        LatencyStats {
+            samples: lat.samples,
+            min: lat.min_ms,
+            mean: lat.mean_ms,
+            p50: lat.p50_ms,
+            p90: lat.p90_ms,
+            p95: lat.p95_ms,
+            p99: lat.p99_ms,
+            max: lat.max_ms,
+        }
     };
 
     let mut metrics: BTreeMap<String, MetricSummary> = BTreeMap::new();
@@ -639,7 +620,6 @@ fn format_read_error(err: &str, redactor: &Redactor) -> String {
 }
 
 fn print_summaries(resolved: &Resolved, summary: &ReplaySummary, redactor: &Redactor) {
-    let lat = &summary.latencies_ms;
     let total = summary.requests_sent;
     println!(
         "reqs={} failed={} err_rate={:.2}% p50={:.2}ms p95={:.2}ms p99={:.2}ms",
@@ -650,9 +630,9 @@ fn print_summaries(resolved: &Resolved, summary: &ReplaySummary, redactor: &Reda
         } else {
             summary.failed as f64 / total as f64 * 100.0
         },
-        percentile(lat, 50.0),
-        percentile(lat, 95.0),
-        percentile(lat, 99.0),
+        summary.latency.p50_ms,
+        summary.latency.p95_ms,
+        summary.latency.p99_ms,
     );
     eprintln!(
         "replay: events={} sent={} skipped_mutations={} skipped_invalid={} ssrf_blocked={} policy_throttled={} stripped_headers={} stripped_query_params={} trace={:.2}s speed={} elapsed={:.2}s dispatch_lag_p99={:.1}ms",
@@ -866,5 +846,49 @@ mod tests {
         .unwrap();
         assert_eq!(execute_replay(&cli.args), ExitCode::from(3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_replay_report_preserves_streaming_latency_percentiles() {
+        let resolved = Resolved {
+            source: PathBuf::from("trace.har"),
+            format: ReplayFormat::Auto,
+            target: Some("https://staging.example.com".to_string()),
+            speed: 1.0,
+            allow_mutations: false,
+            preserve_auth: false,
+            replay_recorded_hosts: false,
+            safety: SafetyConfig::default(),
+            timeouts: Timeouts::default(),
+        };
+        let options = ReplayOptions::new(resolved.target.as_deref()).unwrap();
+        let summary = ReplaySummary {
+            events_read: 5,
+            requests_sent: 5,
+            succeeded: 5,
+            elapsed: std::time::Duration::from_secs(1),
+            latency: loadbench_core::engine::LatencyStatsMs {
+                samples: 5,
+                min_ms: 1.0,
+                mean_ms: 5.5,
+                p50_ms: 5.0,
+                p90_ms: 9.0,
+                p95_ms: 9.5,
+                p99_ms: 10.0,
+                p999_ms: 10.0,
+                max_ms: 10.0,
+            },
+            ..ReplaySummary::default()
+        };
+        let report = build_replay_report(&resolved, &options, &summary);
+        let lat = &report.summary.http_req_duration_ms;
+        assert_eq!(lat.samples, 5);
+        assert_eq!(lat.min, 1.0);
+        assert_eq!(lat.mean, 5.5);
+        assert_eq!(lat.p50, 5.0);
+        assert_eq!(lat.p90, 9.0);
+        assert_eq!(lat.p95, 9.5);
+        assert_eq!(lat.p99, 10.0);
+        assert_eq!(lat.max, 10.0);
     }
 }

@@ -225,6 +225,7 @@ mod tests {
                 dropped_iterations: 0,
                 dispatch_lag_p99_ms: 1.5,
                 elapsed: Duration::from_millis(1_500),
+                measured_requests: rate,
                 thresholds_passed: passed,
                 threshold_failures: Vec::new(),
                 aborted: false,

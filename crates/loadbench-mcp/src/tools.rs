@@ -9,9 +9,7 @@ use loadbench_core::config::{ConfigError, ReplayFormat, Spec, SpecKind, parse_du
 use loadbench_core::engine::find_limit::{
     FindLimitConfig, FindLimitError, RunnerFuture, RunnerProbeExecutor, run_find_limit,
 };
-use loadbench_core::engine::replay::{
-    DEFAULT_MAX_IN_FLIGHT, ReplayOptions, percentile as replay_percentile, run_replay_file,
-};
+use loadbench_core::engine::replay::{DEFAULT_MAX_IN_FLIGHT, ReplayOptions, run_replay_file};
 use loadbench_core::engine::{
     DetailedRunSummary, LiveMetricsSnapshot, RunnerOptions, ScenarioRunner,
 };
@@ -922,22 +920,8 @@ fn transport_timeouts(
     timeouts: &loadbench_core::config::Timeouts,
     redactor: &Redactor,
 ) -> Result<TransportTimeouts, McpError> {
-    match (
-        timeouts.connect_duration(),
-        timeouts.tls_duration(),
-        timeouts.request_duration(),
-        timeouts.graceful_stop_duration(),
-    ) {
-        (Ok(connect), Ok(tls), Ok(request), Ok(graceful_stop)) => Ok(TransportTimeouts {
-            connect,
-            tls,
-            request,
-            graceful_stop,
-        }),
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => Err(
-            McpError::invalid_params(redactor.scrub_str(&e.to_string()), None),
-        ),
-    }
+    TransportTimeouts::try_from(timeouts)
+        .map_err(|e| McpError::invalid_params(redactor.scrub_str(&e.to_string()), None))
 }
 
 fn opt_duration(raw: Option<&str>, field: &str, default: Duration) -> Result<Duration, McpError> {
@@ -1265,8 +1249,9 @@ async fn handle_replay(
         "interrupted": summary.interrupted,
         "trace_duration_secs": summary.trace_duration.as_secs_f64(),
         "elapsed_secs": summary.elapsed.as_secs_f64(),
-        "latency_p50_ms": replay_percentile(&summary.latencies_ms, 50.0),
-        "latency_p99_ms": replay_percentile(&summary.latencies_ms, 99.0),
+        "latency_p50_ms": summary.latency.p50_ms,
+        "latency_p99_ms": summary.latency.p99_ms,
+        "task_panics": summary.task_panics,
         "status_counts": summary.status_counts,
         "error_counts": scrub_error_counts(&summary.error_counts, &redactor),
         "dispatch_lag_p99_ms": summary.dispatch_lag_p99_ms,

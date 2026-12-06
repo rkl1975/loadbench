@@ -5083,328 +5083,81 @@ async fn execute_iteration(
                     })
                     .await;
 
-                    if matches!(retry_res.final_output, Err(H3AttemptError::Interrupted)) {
-                        break;
-                    }
-
-                    if retry_res.retries_total > 0 {
-                        rt.retries_total
-                            .fetch_add(retry_res.retries_total, Ordering::Relaxed);
-                    }
-                    rt.http_reqs_total
-                        .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-                    sc_metrics
-                        .http_reqs_total
-                        .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-
-                    match retry_res.final_output {
-                        Ok(resp) => {
-                            let sample =
-                                iter_ctx.clock.record_step(step_idx, resp.request_duration);
-                            if record_metrics {
-                                record_latency(&rt.service_hist, sample.service_latency);
-                                record_latency(&rt.co_hist, sample.co_corrected_latency);
-                                record_latency(&sc_metrics.service_hist, sample.service_latency);
-                                record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
-                            }
-
+                    let outcome = match retry_res.final_output {
+                        Ok(ref resp) => {
                             let status = resp.status.as_u16();
-                            let status_class = StatusClass::from_status(Some(status));
-                            increment_status_class_counter(&rt, status_class);
-
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: step.compiled.label.clone(),
-                                    status_class,
-                                    phase_id: None,
-                                },
-                                sample.service_latency,
-                            );
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: format!("{}:quic_handshake", step.compiled.label),
-                                    status_class,
-                                    phase_id: None,
-                                },
-                                resp.quic_handshake_duration,
-                            );
-
                             let resp_hdrs = header_map_to_pairs(&resp.headers);
-
-                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                            if let Some(hook) = &step.after_response {
-                                // Hooks can abort before extraction runs; taint secret extracts first.
-                                taint_secret_extracts(
-                                    &mut taint_guard,
-                                    &step.compiled.extracts,
-                                    &resp_hdrs,
-                                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
-                                );
-                                let hook_resp = HookResponse {
-                                    status,
-                                    headers: pairs_to_btree(&resp_hdrs),
-                                    body: String::from_utf8_lossy(&resp.body).into_owned(),
-                                    vars: template_ctx_to_btree(&ctx),
-                                };
-                                match invoke_after_response(
-                                    &rt,
-                                    scenario,
-                                    hook,
-                                    hook_resp,
-                                    &mut ctx,
-                                    &mut taint_guard,
-                                    &mut jump_count,
-                                ) {
-                                    Ok(HookStepControl::Proceed) => {}
-                                    Ok(HookStepControl::SkipStep) => {
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 0,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(false)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                            break;
-                                        }
-                                        step_idx += 1;
-                                        continue;
-                                    }
-                                    Ok(HookStepControl::JumpTo(next_idx)) => {
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 0,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(false)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                            break;
-                                        }
-                                        step_idx = next_idx;
-                                        continue;
-                                    }
-                                    Ok(HookStepControl::AbortIteration(reason)) => {
-                                        record_step_error(
-                                            &rt,
-                                            scenario_idx,
-                                            &taint_guard,
-                                            &scenario.name,
-                                            &step.compiled.label,
-                                            &req_method_str,
-                                            &url,
-                                            Some(status),
-                                            &reason,
-                                            &req_hdrs,
-                                            req_body_bytes,
-                                            &resp_hdrs,
-                                            Some(&resp.body),
-                                        );
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 1,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(true)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                        }
-                                        break;
-                                    }
-                                    Err(err_msg) => {
-                                        record_step_error(
-                                            &rt,
-                                            scenario_idx,
-                                            &taint_guard,
-                                            &scenario.name,
-                                            &step.compiled.label,
-                                            &req_method_str,
-                                            &url,
-                                            Some(status),
-                                            &err_msg,
-                                            &req_hdrs,
-                                            req_body_bytes,
-                                            &resp_hdrs,
-                                            Some(&resp.body),
-                                        );
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 1,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(true)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-
                             let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
-                            // Extract and taint `secret: true` fields before recording any step errors
-                            // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
-                            let extract_err = taint_and_apply_extracts(
-                                &mut taint_guard,
-                                &mut ctx,
-                                &step.compiled.label,
-                                &step.compiled.extracts,
-                                json_body.as_ref(),
-                                &resp_hdrs,
-                            );
-
-                            if let Err(chk_err) = evaluate_compiled_checks(
-                                &step.compiled.checks,
-                                status,
-                                json_body.as_ref(),
-                            ) {
-                                step_failed = true;
-                                rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
-                                record_step_error(
-                                    &rt,
-                                    scenario_idx,
-                                    &taint_guard,
-                                    &scenario.name,
-                                    &step.compiled.label,
-                                    &req_method_str,
-                                    &url,
-                                    Some(status),
-                                    &chk_err.to_string(),
-                                    &req_hdrs,
-                                    req_body_bytes,
-                                    &resp_hdrs,
-                                    Some(&resp.body),
-                                );
-                            } else if step.compiled.checks.is_empty() && status >= 400 {
-                                step_failed = true;
-                                record_step_error(
-                                    &rt,
-                                    scenario_idx,
-                                    &taint_guard,
-                                    &scenario.name,
-                                    &step.compiled.label,
-                                    &req_method_str,
-                                    &url,
-                                    Some(status),
-                                    &format!("HTTP status {status}"),
-                                    &req_hdrs,
-                                    req_body_bytes,
-                                    &resp_hdrs,
-                                    Some(&resp.body),
-                                );
-                            }
-
-                            if let Some(ext_err) = extract_err {
-                                let count_failure = !step_failed;
-                                step_failed = true;
-                                rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
-                                record_step_error_with_count(
-                                    &rt,
-                                    scenario_idx,
-                                    count_failure,
-                                    &taint_guard,
-                                    &scenario.name,
-                                    &step.compiled.label,
-                                    &req_method_str,
-                                    &url,
-                                    Some(status),
-                                    &ext_err.to_string(),
-                                    &req_hdrs,
-                                    req_body_bytes,
-                                    &resp_hdrs,
-                                    Some(&resp.body),
-                                );
-                                if scenario.on_extract_failure
-                                    == ExtractFailurePolicy::AbortIteration
-                                {
-                                    aborted_by_extract = true;
-                                }
-                            }
-
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: retry_res.http_reqs_total,
-                                    retries_total: retry_res.retries_total,
-                                    http_req_failed: u64::from(step_failed),
-                                    policy_throttled_total: 0,
+                            StepOutcome::Success(StepSuccessOutcome {
+                                latencies: PrimaryLatencies::Single(resp.request_duration),
+                                status_class: StatusClass::from_status(Some(status)),
+                                status_for_error: Some(status),
+                                hook_status: status,
+                                extra_series: ExtraSeries::QuicHandshake(
+                                    resp.quic_handshake_duration,
+                                ),
+                                resp_hdrs,
+                                resp_body_bytes: Some(&resp.body),
+                                err_resp_body: Some(&resp.body),
+                                json_body,
+                                hook_taint_json_override: None,
+                                hook_body_override: None,
+                                check_fn: move |jb: Option<&Value>| {
+                                    if let Err(chk_err) =
+                                        evaluate_compiled_checks(&step.compiled.checks, status, jb)
+                                    {
+                                        StepCheckResult::CheckFailed(chk_err.to_string())
+                                    } else if step.compiled.checks.is_empty() && status >= 400 {
+                                        StepCheckResult::ProtocolStatusFailed(format!(
+                                            "HTTP status {status}"
+                                        ))
+                                    } else {
+                                        StepCheckResult::Passed
+                                    }
                                 },
-                            );
+                            })
                         }
-                        Err(H3AttemptError::Interrupted) => {
-                            break;
-                        }
-                        Err(H3AttemptError::Protocol(err)) => {
-                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            step_failed = true;
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: step.compiled.label.clone(),
-                                    status_class: StatusClass::TransportError,
-                                    phase_id: None,
-                                },
-                                attempt_start.elapsed(),
-                            );
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: retry_res.http_reqs_total,
-                                    retries_total: retry_res.retries_total,
-                                    http_req_failed: 1,
-                                    policy_throttled_total: 0,
-                                },
-                            );
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                &req_method_str,
-                                &url,
-                                None,
-                                &err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &[],
-                                None,
-                            );
-                        }
+                        Err(H3AttemptError::Interrupted) => StepOutcome::Interrupted,
+                        Err(H3AttemptError::Protocol(ref err)) => StepOutcome::ProtocolError {
+                            status: None,
+                            status_class: StatusClass::TransportError,
+                            message: err.to_string(),
+                            resp_hdrs: Vec::new(),
+                            resp_body: None,
+                        },
+                    };
+                    match account_step_outcome(
+                        StepAccountingCtx {
+                            rt: &rt,
+                            scenario_idx,
+                            scenario,
+                            sc_metrics,
+                            step,
+                            stamp,
+                            record_metrics,
+                            url: &url,
+                            req_method: &req_method_str,
+                            req_hdrs: &req_hdrs,
+                            req_body_bytes,
+                            attempt_start,
+                            http_reqs_total: retry_res.http_reqs_total,
+                            retries_total: retry_res.retries_total,
+                        },
+                        StepAccountingState {
+                            iter_ctx: &mut iter_ctx,
+                            ctx: &mut ctx,
+                            taint_guard: &mut taint_guard,
+                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                            jump_count: &mut jump_count,
+                            step_idx: &mut step_idx,
+                            step_failed: &mut step_failed,
+                            aborted_by_extract: &mut aborted_by_extract,
+                        },
+                        outcome,
+                    ) {
+                        StepPostOutcome::Continue => {}
+                        StepPostOutcome::NextStep => continue,
+                        StepPostOutcome::BreakLoop => break,
                     }
                     None
                 } else {
@@ -5455,328 +5208,79 @@ async fn execute_iteration(
                         })
                         .await;
 
-                    if retry_res.retries_total > 0 {
-                        rt.retries_total
-                            .fetch_add(retry_res.retries_total, Ordering::Relaxed);
-                    }
-                    rt.http_reqs_total
-                        .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-                    sc_metrics
-                        .http_reqs_total
-                        .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-                    let outcome = retry_res.final_output;
-
-                    match outcome {
-                        Ok(resp) => {
-                            let sample = iter_ctx.clock.record_step(step_idx, resp.duration);
-                            if record_metrics {
-                                record_latency(&rt.service_hist, sample.service_latency);
-                                record_latency(&rt.co_hist, sample.co_corrected_latency);
-                                record_latency(&sc_metrics.service_hist, sample.service_latency);
-                                record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
-                            }
-
+                    let outcome = match retry_res.final_output {
+                        Ok(ref resp) => {
                             let status = resp.status.as_u16();
-                            match status {
-                                100..=199 => {
-                                    rt.status_1xx.fetch_add(1, Ordering::Relaxed);
-                                }
-                                200..=299 => {
-                                    rt.status_2xx.fetch_add(1, Ordering::Relaxed);
-                                }
-                                300..=399 => {
-                                    rt.status_3xx.fetch_add(1, Ordering::Relaxed);
-                                }
-                                400..=499 => {
-                                    rt.status_4xx.fetch_add(1, Ordering::Relaxed);
-                                }
-                                500..=599 => {
-                                    rt.status_5xx.fetch_add(1, Ordering::Relaxed);
-                                }
-                                _ => {}
-                            }
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: step.compiled.label.clone(),
-                                    status_class: StatusClass::from_status(Some(status)),
-                                    phase_id: None,
-                                },
-                                sample.service_latency,
-                            );
-
                             let resp_hdrs = header_map_to_pairs(&resp.headers);
-
-                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                            if let Some(hook) = &step.after_response {
-                                // Hooks can abort before extraction runs; taint secret extracts first.
-                                taint_secret_extracts(
-                                    &mut taint_guard,
-                                    &step.compiled.extracts,
-                                    &resp_hdrs,
-                                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
-                                );
-                                let hook_resp = HookResponse {
-                                    status,
-                                    headers: pairs_to_btree(&resp_hdrs),
-                                    body: String::from_utf8_lossy(&resp.body).into_owned(),
-                                    vars: template_ctx_to_btree(&ctx),
-                                };
-                                match invoke_after_response(
-                                    &rt,
-                                    scenario,
-                                    hook,
-                                    hook_resp,
-                                    &mut ctx,
-                                    &mut taint_guard,
-                                    &mut jump_count,
-                                ) {
-                                    Ok(HookStepControl::Proceed) => {}
-                                    Ok(HookStepControl::SkipStep) => {
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 0,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(false)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                            break;
-                                        }
-                                        step_idx += 1;
-                                        continue;
-                                    }
-                                    Ok(HookStepControl::JumpTo(next_idx)) => {
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 0,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(false)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                            break;
-                                        }
-                                        step_idx = next_idx;
-                                        continue;
-                                    }
-                                    Ok(HookStepControl::AbortIteration(reason)) => {
-                                        record_step_error(
-                                            &rt,
-                                            scenario_idx,
-                                            &taint_guard,
-                                            &scenario.name,
-                                            &step.compiled.label,
-                                            &req_method_str,
-                                            &url,
-                                            Some(status),
-                                            &reason,
-                                            &req_hdrs,
-                                            req_body_bytes,
-                                            &resp_hdrs,
-                                            Some(&resp.body),
-                                        );
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 1,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(true)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                        }
-                                        break;
-                                    }
-                                    Err(err_msg) => {
-                                        record_step_error(
-                                            &rt,
-                                            scenario_idx,
-                                            &taint_guard,
-                                            &scenario.name,
-                                            &step.compiled.label,
-                                            &req_method_str,
-                                            &url,
-                                            Some(status),
-                                            &err_msg,
-                                            &req_hdrs,
-                                            req_body_bytes,
-                                            &resp_hdrs,
-                                            Some(&resp.body),
-                                        );
-                                        record_agg_counters(
-                                            &rt.histogram_aggregator,
-                                            stamp,
-                                            CounterDelta {
-                                                http_reqs_total: retry_res.http_reqs_total,
-                                                retries_total: retry_res.retries_total,
-                                                http_req_failed: 1,
-                                                policy_throttled_total: 0,
-                                            },
-                                        );
-                                        if let Some(tracker) = &rt.abort_on
-                                            && tracker.record(true)
-                                        {
-                                            rt.shutdown_signal.trigger_graceful_stop();
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-
                             let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
-                            // Extract and taint `secret: true` fields before recording any step errors
-                            // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
-                            let extract_err = taint_and_apply_extracts(
-                                &mut taint_guard,
-                                &mut ctx,
-                                &step.compiled.label,
-                                &step.compiled.extracts,
-                                json_body.as_ref(),
-                                &resp_hdrs,
-                            );
-
-                            if let Err(chk_err) = evaluate_compiled_checks(
-                                &step.compiled.checks,
-                                status,
-                                json_body.as_ref(),
-                            ) {
-                                step_failed = true;
-                                rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
-                                record_step_error(
-                                    &rt,
-                                    scenario_idx,
-                                    &taint_guard,
-                                    &scenario.name,
-                                    &step.compiled.label,
-                                    &req_method_str,
-                                    &url,
-                                    Some(status),
-                                    &chk_err.to_string(),
-                                    &req_hdrs,
-                                    req_body_bytes,
-                                    &resp_hdrs,
-                                    Some(&resp.body),
-                                );
-                            } else if step.compiled.checks.is_empty() && status >= 400 {
-                                step_failed = true;
-                                record_step_error(
-                                    &rt,
-                                    scenario_idx,
-                                    &taint_guard,
-                                    &scenario.name,
-                                    &step.compiled.label,
-                                    &req_method_str,
-                                    &url,
-                                    Some(status),
-                                    &format!("HTTP status {status}"),
-                                    &req_hdrs,
-                                    req_body_bytes,
-                                    &resp_hdrs,
-                                    Some(&resp.body),
-                                );
-                            }
-
-                            if let Some(ext_err) = extract_err {
-                                let count_failure = !step_failed;
-                                step_failed = true;
-                                rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
-                                record_step_error_with_count(
-                                    &rt,
-                                    scenario_idx,
-                                    count_failure,
-                                    &taint_guard,
-                                    &scenario.name,
-                                    &step.compiled.label,
-                                    &req_method_str,
-                                    &url,
-                                    Some(status),
-                                    &ext_err.to_string(),
-                                    &req_hdrs,
-                                    req_body_bytes,
-                                    &resp_hdrs,
-                                    Some(&resp.body),
-                                );
-                                if scenario.on_extract_failure
-                                    == ExtractFailurePolicy::AbortIteration
-                                {
-                                    aborted_by_extract = true;
-                                }
-                            }
-
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: retry_res.http_reqs_total,
-                                    retries_total: retry_res.retries_total,
-                                    http_req_failed: u64::from(step_failed),
-                                    policy_throttled_total: 0,
+                            StepOutcome::Success(StepSuccessOutcome {
+                                latencies: PrimaryLatencies::Single(resp.duration),
+                                status_class: StatusClass::from_status(Some(status)),
+                                status_for_error: Some(status),
+                                hook_status: status,
+                                extra_series: ExtraSeries::None,
+                                resp_hdrs,
+                                resp_body_bytes: Some(&resp.body),
+                                err_resp_body: Some(&resp.body),
+                                json_body,
+                                hook_taint_json_override: None,
+                                hook_body_override: None,
+                                check_fn: move |jb: Option<&Value>| {
+                                    if let Err(chk_err) =
+                                        evaluate_compiled_checks(&step.compiled.checks, status, jb)
+                                    {
+                                        StepCheckResult::CheckFailed(chk_err.to_string())
+                                    } else if step.compiled.checks.is_empty() && status >= 400 {
+                                        StepCheckResult::ProtocolStatusFailed(format!(
+                                            "HTTP status {status}"
+                                        ))
+                                    } else {
+                                        StepCheckResult::Passed
+                                    }
                                 },
-                            );
+                            })
                         }
-                        Err(TransportError::Interrupted) => {
-                            break;
-                        }
-                        Err(err) => {
-                            rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            step_failed = true;
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: step.compiled.label.clone(),
-                                    status_class: StatusClass::TransportError,
-                                    phase_id: None,
-                                },
-                                attempt_start.elapsed(),
-                            );
-                            record_agg_counters(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                CounterDelta {
-                                    http_reqs_total: retry_res.http_reqs_total,
-                                    retries_total: retry_res.retries_total,
-                                    http_req_failed: 1,
-                                    policy_throttled_total: 0,
-                                },
-                            );
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                &req_method_str,
-                                &url,
-                                None,
-                                &err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &[],
-                                None,
-                            );
-                        }
+                        Err(TransportError::Interrupted) => StepOutcome::Interrupted,
+                        Err(ref err) => StepOutcome::ProtocolError {
+                            status: None,
+                            status_class: StatusClass::TransportError,
+                            message: err.to_string(),
+                            resp_hdrs: Vec::new(),
+                            resp_body: None,
+                        },
+                    };
+                    match account_step_outcome(
+                        StepAccountingCtx {
+                            rt: &rt,
+                            scenario_idx,
+                            scenario,
+                            sc_metrics,
+                            step,
+                            stamp,
+                            record_metrics,
+                            url: &url,
+                            req_method: &req_method_str,
+                            req_hdrs: &req_hdrs,
+                            req_body_bytes,
+                            attempt_start,
+                            http_reqs_total: retry_res.http_reqs_total,
+                            retries_total: retry_res.retries_total,
+                        },
+                        StepAccountingState {
+                            iter_ctx: &mut iter_ctx,
+                            ctx: &mut ctx,
+                            taint_guard: &mut taint_guard,
+                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                            jump_count: &mut jump_count,
+                            step_idx: &mut step_idx,
+                            step_failed: &mut step_failed,
+                            aborted_by_extract: &mut aborted_by_extract,
+                        },
+                        outcome,
+                    ) {
+                        StepPostOutcome::Continue => {}
+                        StepPostOutcome::NextStep => continue,
+                        StepPostOutcome::BreakLoop => break,
                     }
                 }
             }
@@ -6037,78 +5541,16 @@ async fn execute_iteration(
                 })
                 .await;
 
-                if matches!(retry_res.final_output, Err(GrpcAttemptError::Interrupted)) {
-                    break;
-                }
-
-                if retry_res.retries_total > 0 {
-                    rt.retries_total
-                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
-                }
-                rt.http_reqs_total
-                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-                sc_metrics
-                    .http_reqs_total
-                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-
-                match retry_res.final_output {
-                    Ok(GrpcCallResult { call, stream }) => {
-                        let sample = iter_ctx.clock.record_step(step_idx, call.latency);
-                        if record_metrics {
-                            record_latency(&rt.service_hist, sample.service_latency);
-                            record_latency(&rt.co_hist, sample.co_corrected_latency);
-                            record_latency(&sc_metrics.service_hist, sample.service_latency);
-                            record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
-                        }
-
+                let grpc_resp_body_vec: Option<Vec<u8>>;
+                let outcome = match retry_res.final_output {
+                    Ok(GrpcCallResult {
+                        ref call,
+                        ref stream,
+                    }) => {
                         let status_class = grpc_code_to_status_class(call.status_code);
-                        match status_class {
-                            StatusClass::Info1xx => {
-                                rt.status_1xx.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StatusClass::Success2xx => {
-                                rt.status_2xx.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StatusClass::Redirect3xx => {
-                                rt.status_3xx.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StatusClass::ClientError4xx => {
-                                rt.status_4xx.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StatusClass::ServerError5xx => {
-                                rt.status_5xx.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StatusClass::TransportError => {
-                                rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-
-                        record_agg_sample(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            MetricKey {
-                                scenario: scenario.name.clone(),
-                                step: step.compiled.label.clone(),
-                                status_class,
-                                phase_id: None,
-                            },
-                            sample.service_latency,
-                        );
-
-                        if let Some(stream) = &stream {
-                            record_grpc_stream_series(
-                                &rt,
-                                stamp,
-                                &scenario.name,
-                                &step.compiled.label,
-                                status_class,
-                                stream,
-                            );
-                        }
-
                         let status_u16 = u16::try_from(call.status_code).ok();
                         let resp_hdrs = header_map_to_pairs(&call.metadata);
-                        let resp_body_vec = call
+                        grpc_resp_body_vec = call
                             .response_json
                             .as_ref()
                             .and_then(|v| serde_json::to_vec(v).ok())
@@ -6116,280 +5558,86 @@ async fn execute_iteration(
                                 (!call.status_message.is_empty())
                                     .then(|| call.status_message.as_bytes().to_vec())
                             });
-                        let resp_body_bytes = resp_body_vec.as_deref();
-
+                        let resp_body_bytes = grpc_resp_body_vec.as_deref();
+                        StepOutcome::Success(StepSuccessOutcome {
+                            latencies: PrimaryLatencies::Single(call.latency),
+                            status_class,
+                            status_for_error: status_u16,
+                            hook_status: status_u16.unwrap_or(u16::MAX),
+                            extra_series: match stream {
+                                Some(s) => ExtraSeries::GrpcStream(s),
+                                None => ExtraSeries::None,
+                            },
+                            resp_hdrs,
+                            resp_body_bytes,
+                            err_resp_body: resp_body_bytes,
+                            json_body: call.response_json.clone(),
+                            hook_taint_json_override: None,
+                            hook_body_override: None,
+                            check_fn: move |_jb: Option<&Value>| {
+                                if let Err(chk_err) = evaluate_grpc_result_checks(
+                                    &step.compiled.checks,
+                                    call,
+                                    stream.as_ref(),
+                                ) {
+                                    StepCheckResult::CheckFailed(chk_err.to_string())
+                                } else if step.compiled.checks.is_empty() && call.status_code != 0 {
+                                    let msg = if call.status_message.is_empty() {
+                                        format!("gRPC status {}", call.status_code)
+                                    } else {
+                                        format!(
+                                            "gRPC status {}: {}",
+                                            call.status_code, call.status_message
+                                        )
+                                    };
+                                    StepCheckResult::ProtocolStatusFailed(msg)
+                                } else {
+                                    StepCheckResult::Passed
+                                }
+                            },
+                        })
+                    }
+                    Err(GrpcAttemptError::Interrupted) => StepOutcome::Interrupted,
+                    Err(GrpcAttemptError::Protocol(ref err)) => StepOutcome::ProtocolError {
+                        status: None,
+                        status_class: StatusClass::TransportError,
+                        message: err.to_string(),
+                        resp_hdrs: Vec::new(),
+                        resp_body: None,
+                    },
+                };
+                match account_step_outcome(
+                    StepAccountingCtx {
+                        rt: &rt,
+                        scenario_idx,
+                        scenario,
+                        sc_metrics,
+                        step,
+                        stamp,
+                        record_metrics,
+                        url: &url,
+                        req_method: "GRPC",
+                        req_hdrs: &req_hdrs,
+                        req_body_bytes,
+                        attempt_start,
+                        http_reqs_total: retry_res.http_reqs_total,
+                        retries_total: retry_res.retries_total,
+                    },
+                    StepAccountingState {
+                        iter_ctx: &mut iter_ctx,
+                        ctx: &mut ctx,
+                        taint_guard: &mut taint_guard,
                         #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &step.after_response {
-                            // Hooks can abort before extraction runs; taint secret extracts first.
-                            taint_secret_extracts(
-                                &mut taint_guard,
-                                &step.compiled.extracts,
-                                &resp_hdrs,
-                                call.response_json.as_ref(),
-                            );
-                            let hook_resp = HookResponse {
-                                status: status_u16.unwrap_or(u16::MAX),
-                                headers: pairs_to_btree(&resp_hdrs),
-                                body: resp_body_bytes
-                                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                                    .unwrap_or_default(),
-                                vars: template_ctx_to_btree(&ctx),
-                            };
-                            match invoke_after_response(
-                                &rt,
-                                scenario,
-                                hook,
-                                hook_resp,
-                                &mut ctx,
-                                &mut taint_guard,
-                                &mut jump_count,
-                            ) {
-                                Ok(HookStepControl::Proceed) => {}
-                                Ok(HookStepControl::SkipStep) => {
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 0,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(false)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                        break;
-                                    }
-                                    step_idx += 1;
-                                    continue;
-                                }
-                                Ok(HookStepControl::JumpTo(next_idx)) => {
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 0,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(false)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                        break;
-                                    }
-                                    step_idx = next_idx;
-                                    continue;
-                                }
-                                Ok(HookStepControl::AbortIteration(reason)) => {
-                                    record_step_error(
-                                        &rt,
-                                        scenario_idx,
-                                        &taint_guard,
-                                        &scenario.name,
-                                        &step.compiled.label,
-                                        "GRPC",
-                                        &url,
-                                        status_u16,
-                                        &reason,
-                                        &req_hdrs,
-                                        req_body_bytes,
-                                        &resp_hdrs,
-                                        resp_body_bytes,
-                                    );
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 1,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(true)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                    }
-                                    break;
-                                }
-                                Err(err_msg) => {
-                                    record_step_error(
-                                        &rt,
-                                        scenario_idx,
-                                        &taint_guard,
-                                        &scenario.name,
-                                        &step.compiled.label,
-                                        "GRPC",
-                                        &url,
-                                        status_u16,
-                                        &err_msg,
-                                        &req_hdrs,
-                                        req_body_bytes,
-                                        &resp_hdrs,
-                                        resp_body_bytes,
-                                    );
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 1,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(true)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Extract and taint `secret: true` fields before recording any step errors
-                        // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
-                        let extract_err = taint_and_apply_extracts(
-                            &mut taint_guard,
-                            &mut ctx,
-                            &step.compiled.label,
-                            &step.compiled.extracts,
-                            call.response_json.as_ref(),
-                            &resp_hdrs,
-                        );
-
-                        if let Err(chk_err) = evaluate_grpc_result_checks(
-                            &step.compiled.checks,
-                            &call,
-                            stream.as_ref(),
-                        ) {
-                            step_failed = true;
-                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "GRPC",
-                                &url,
-                                status_u16,
-                                &chk_err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                        } else if step.compiled.checks.is_empty() && call.status_code != 0 {
-                            step_failed = true;
-                            let msg = if call.status_message.is_empty() {
-                                format!("gRPC status {}", call.status_code)
-                            } else {
-                                format!("gRPC status {}: {}", call.status_code, call.status_message)
-                            };
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "GRPC",
-                                &url,
-                                status_u16,
-                                &msg,
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                        }
-
-                        if let Some(ext_err) = extract_err {
-                            let count_failure = !step_failed;
-                            step_failed = true;
-                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
-                            record_step_error_with_count(
-                                &rt,
-                                scenario_idx,
-                                count_failure,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "GRPC",
-                                &url,
-                                status_u16,
-                                &ext_err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
-                                aborted_by_extract = true;
-                            }
-                        }
-
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: u64::from(step_failed),
-                                policy_throttled_total: 0,
-                            },
-                        );
-                    }
-                    Err(GrpcAttemptError::Interrupted) => {
-                        break;
-                    }
-                    Err(GrpcAttemptError::Protocol(err)) => {
-                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                        step_failed = true;
-                        record_agg_sample(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            MetricKey {
-                                scenario: scenario.name.clone(),
-                                step: step.compiled.label.clone(),
-                                status_class: StatusClass::TransportError,
-                                phase_id: None,
-                            },
-                            attempt_start.elapsed(),
-                        );
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: 1,
-                                policy_throttled_total: 0,
-                            },
-                        );
-                        record_step_error(
-                            &rt,
-                            scenario_idx,
-                            &taint_guard,
-                            &scenario.name,
-                            &step.compiled.label,
-                            "GRPC",
-                            &url,
-                            None,
-                            &err.to_string(),
-                            &req_hdrs,
-                            req_body_bytes,
-                            &[],
-                            None,
-                        );
-                    }
+                        jump_count: &mut jump_count,
+                        step_idx: &mut step_idx,
+                        step_failed: &mut step_failed,
+                        aborted_by_extract: &mut aborted_by_extract,
+                    },
+                    outcome,
+                ) {
+                    StepPostOutcome::Continue => {}
+                    StepPostOutcome::NextStep => continue,
+                    StepPostOutcome::BreakLoop => break,
                 }
             }
             #[cfg(feature = "protocols")]
@@ -6616,420 +5864,137 @@ async fn execute_iteration(
                 })
                 .await;
 
-                if matches!(retry_res.final_output, Err(WsAttemptError::Interrupted)) {
-                    break;
-                }
-
-                if retry_res.retries_total > 0 {
-                    rt.retries_total
-                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
-                }
-                rt.http_reqs_total
-                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-                sc_metrics
-                    .http_reqs_total
-                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-
-                match retry_res.final_output {
-                    Ok(ws_out) => {
+                let gql_err_body_buf: Option<String>;
+                let outcome = match retry_res.final_output {
+                    Ok(ref ws_out) => {
                         let status_class = if ws_out.graphql.as_ref().is_some_and(|g| g.errored) {
                             StatusClass::ServerError5xx
                         } else {
                             StatusClass::Success2xx
                         };
-                        for frame_rtt in &ws_out.frame_rtts {
-                            let sample = iter_ctx.clock.record_step(step_idx, *frame_rtt);
-                            if record_metrics {
-                                record_latency(&rt.service_hist, sample.service_latency);
-                                record_latency(&rt.co_hist, sample.co_corrected_latency);
-                                record_latency(&sc_metrics.service_hist, sample.service_latency);
-                                record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
-                            }
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: step.compiled.label.clone(),
-                                    status_class,
-                                    phase_id: None,
-                                },
-                                sample.service_latency,
-                            );
-                        }
-                        if let Some(graphql) = &ws_out.graphql {
-                            record_subscription_series(
-                                &rt,
-                                stamp,
-                                &scenario.name,
-                                &step.compiled.label,
-                                status_class,
-                                graphql,
-                            );
-                        }
-                        for ping_rtt in &ws_out.ping_rtts {
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: format!("{}:ping", step.compiled.label),
-                                    status_class,
-                                    phase_id: None,
-                                },
-                                *ping_rtt,
-                            );
-                        }
-                        increment_status_class_counter(&rt, status_class);
-
                         let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
                         let resp_body_bytes = ws_out.last_frame_payload.as_deref();
-
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &step.after_response {
-                            // Hooks can abort before extraction runs; taint secret extracts first.
-                            taint_secret_extracts(
-                                &mut taint_guard,
-                                &step.compiled.extracts,
-                                &resp_hdrs,
-                                ws_out
-                                    .last_frame_text
-                                    .as_deref()
-                                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                                    .as_ref(),
-                            );
-                            let resp_body_str = ws_out
-                                .last_frame_text
-                                .clone()
-                                .or_else(|| {
-                                    resp_body_bytes.map(|b| String::from_utf8_lossy(b).into_owned())
-                                })
-                                .unwrap_or_default();
-                            let hook_resp = HookResponse {
-                                status: 101,
-                                headers: pairs_to_btree(&resp_hdrs),
-                                body: resp_body_str,
-                                vars: template_ctx_to_btree(&ctx),
-                            };
-                            match invoke_after_response(
-                                &rt,
-                                scenario,
-                                hook,
-                                hook_resp,
-                                &mut ctx,
-                                &mut taint_guard,
-                                &mut jump_count,
-                            ) {
-                                Ok(HookStepControl::Proceed) => {}
-                                Ok(HookStepControl::SkipStep) => {
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 0,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(false)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                        break;
-                                    }
-                                    step_idx += 1;
-                                    continue;
-                                }
-                                Ok(HookStepControl::JumpTo(next_idx)) => {
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 0,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(false)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                        break;
-                                    }
-                                    step_idx = next_idx;
-                                    continue;
-                                }
-                                Ok(HookStepControl::AbortIteration(reason)) => {
-                                    record_step_error(
-                                        &rt,
-                                        scenario_idx,
-                                        &taint_guard,
-                                        &scenario.name,
-                                        &step.compiled.label,
-                                        "WS",
-                                        &url,
-                                        Some(101),
-                                        &reason,
-                                        &req_hdrs,
-                                        req_body_bytes,
-                                        &resp_hdrs,
-                                        resp_body_bytes,
-                                    );
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 1,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(true)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                    }
-                                    break;
-                                }
-                                Err(err_msg) => {
-                                    record_step_error(
-                                        &rt,
-                                        scenario_idx,
-                                        &taint_guard,
-                                        &scenario.name,
-                                        &step.compiled.label,
-                                        "WS",
-                                        &url,
-                                        Some(101),
-                                        &err_msg,
-                                        &req_hdrs,
-                                        req_body_bytes,
-                                        &resp_hdrs,
-                                        resp_body_bytes,
-                                    );
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 1,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(true)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
                         let json_body: Option<Value> =
                             resp_body_bytes.and_then(|b| serde_json::from_slice(b).ok());
-                        // Extract and taint `secret: true` fields before recording any step errors.
-                        let extract_err = taint_and_apply_extracts(
-                            &mut taint_guard,
-                            &mut ctx,
-                            &step.compiled.label,
-                            &step.compiled.extracts,
-                            json_body.as_ref(),
-                            &resp_hdrs,
-                        );
-
-                        let gql_err_body: Option<String> = ws_out
+                        gql_err_body_buf = ws_out
                             .graphql
                             .as_ref()
                             .filter(|g| g.errored)
                             .and_then(|g| g.error_payload.as_ref())
                             .map(ToString::to_string);
-                        let err_resp_body = gql_err_body
+                        let err_resp_body = gql_err_body_buf
                             .as_deref()
                             .map(str::as_bytes)
                             .or(resp_body_bytes);
-                        let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
-                            evaluate_compiled_ws_subscription_checks(
-                                &step.compiled.checks,
-                                gql.events_total,
-                                gql.errored,
-                                gql.error_payload.as_ref(),
-                                json_body.as_ref(),
-                            )
-                        } else {
-                            evaluate_compiled_ws_checks(
-                                &step.compiled.checks,
-                                None,
-                                json_body.as_ref(),
-                            )
-                        };
-                        if let Err(chk_err) = gql_check_res {
-                            step_failed = true;
-                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "WS",
-                                &url,
-                                Some(101),
-                                &chk_err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                err_resp_body,
-                            );
-                        } else if let Some(msg) = subscription_error(&ws_out) {
-                            step_failed = true;
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "WS",
-                                &url,
-                                Some(101),
-                                &msg,
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                err_resp_body,
-                            );
-                        }
-
-                        if let Some(ext_err) = extract_err {
-                            let count_failure = !step_failed;
-                            step_failed = true;
-                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
-                            record_step_error_with_count(
-                                &rt,
-                                scenario_idx,
-                                count_failure,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                "WS",
-                                &url,
-                                Some(101),
-                                &ext_err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
-                                aborted_by_extract = true;
-                            }
-                        }
-
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: u64::from(step_failed),
-                                policy_throttled_total: 0,
-                            },
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                        let hook_taint_json_override = ws_out
+                            .last_frame_text
+                            .as_deref()
+                            .and_then(|t| serde_json::from_str::<Value>(t).ok());
+                        #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
+                        let hook_taint_json_override = None;
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                        let hook_body_override = Some(
+                            ws_out
+                                .last_frame_text
+                                .clone()
+                                .or_else(|| {
+                                    resp_body_bytes.map(|b| String::from_utf8_lossy(b).into_owned())
+                                })
+                                .unwrap_or_default(),
                         );
+                        #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
+                        let hook_body_override = None;
+                        StepOutcome::Success(StepSuccessOutcome {
+                            latencies: PrimaryLatencies::Slice(&ws_out.frame_rtts),
+                            status_class,
+                            status_for_error: Some(101),
+                            hook_status: 101,
+                            extra_series: ExtraSeries::Ws {
+                                graphql: ws_out.graphql.as_ref(),
+                                ping_rtts: &ws_out.ping_rtts,
+                            },
+                            resp_hdrs,
+                            resp_body_bytes,
+                            err_resp_body,
+                            json_body,
+                            hook_taint_json_override,
+                            hook_body_override,
+                            check_fn: move |jb: Option<&Value>| {
+                                let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
+                                    evaluate_compiled_ws_subscription_checks(
+                                        &step.compiled.checks,
+                                        gql.events_total,
+                                        gql.errored,
+                                        gql.error_payload.as_ref(),
+                                        jb,
+                                    )
+                                } else {
+                                    evaluate_compiled_ws_checks(&step.compiled.checks, None, jb)
+                                };
+                                if let Err(chk_err) = gql_check_res {
+                                    StepCheckResult::CheckFailed(chk_err.to_string())
+                                } else if let Some(msg) = subscription_error(ws_out) {
+                                    StepCheckResult::ProtocolStatusFailed(msg)
+                                } else {
+                                    StepCheckResult::Passed
+                                }
+                            },
+                        })
                     }
-                    Err(WsAttemptError::Interrupted) => {
-                        break;
-                    }
+                    Err(WsAttemptError::Interrupted) => StepOutcome::Interrupted,
                     Err(WsAttemptError::Protocol(ProtocolError::WsUpgradeHttp {
                         status,
-                        headers,
-                        body_snippet,
-                        message,
-                    })) => {
-                        let status_class = StatusClass::from_status(Some(status));
-                        increment_status_class_counter(&rt, status_class);
-                        step_failed = true;
-                        record_agg_sample(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            MetricKey {
-                                scenario: scenario.name.clone(),
-                                step: step.compiled.label.clone(),
-                                status_class,
-                                phase_id: None,
-                            },
-                            attempt_start.elapsed(),
-                        );
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: 1,
-                                policy_throttled_total: 0,
-                            },
-                        );
-                        let resp_hdrs = header_map_to_pairs(&headers);
-                        record_step_error(
-                            &rt,
-                            scenario_idx,
-                            &taint_guard,
-                            &scenario.name,
-                            &step.compiled.label,
-                            "WS",
-                            &url,
-                            Some(status),
-                            &message,
-                            &req_hdrs,
-                            req_body_bytes,
-                            &resp_hdrs,
-                            body_snippet.as_deref().map(str::as_bytes),
-                        );
-                    }
-                    Err(WsAttemptError::Protocol(err)) => {
-                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                        step_failed = true;
-                        record_agg_sample(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            MetricKey {
-                                scenario: scenario.name.clone(),
-                                step: step.compiled.label.clone(),
-                                status_class: StatusClass::TransportError,
-                                phase_id: None,
-                            },
-                            attempt_start.elapsed(),
-                        );
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: 1,
-                                policy_throttled_total: 0,
-                            },
-                        );
-                        record_step_error(
-                            &rt,
-                            scenario_idx,
-                            &taint_guard,
-                            &scenario.name,
-                            &step.compiled.label,
-                            "WS",
-                            &url,
-                            None,
-                            &err.to_string(),
-                            &req_hdrs,
-                            req_body_bytes,
-                            &[],
-                            None,
-                        );
-                    }
+                        ref headers,
+                        ref body_snippet,
+                        ref message,
+                    })) => StepOutcome::ProtocolError {
+                        status: Some(status),
+                        status_class: StatusClass::from_status(Some(status)),
+                        message: message.clone(),
+                        resp_hdrs: header_map_to_pairs(headers),
+                        resp_body: body_snippet.as_deref().map(str::as_bytes),
+                    },
+                    Err(WsAttemptError::Protocol(ref err)) => StepOutcome::ProtocolError {
+                        status: None,
+                        status_class: StatusClass::TransportError,
+                        message: err.to_string(),
+                        resp_hdrs: Vec::new(),
+                        resp_body: None,
+                    },
+                };
+                match account_step_outcome(
+                    StepAccountingCtx {
+                        rt: &rt,
+                        scenario_idx,
+                        scenario,
+                        sc_metrics,
+                        step,
+                        stamp,
+                        record_metrics,
+                        url: &url,
+                        req_method: "WS",
+                        req_hdrs: &req_hdrs,
+                        req_body_bytes,
+                        attempt_start,
+                        http_reqs_total: retry_res.http_reqs_total,
+                        retries_total: retry_res.retries_total,
+                    },
+                    StepAccountingState {
+                        iter_ctx: &mut iter_ctx,
+                        ctx: &mut ctx,
+                        taint_guard: &mut taint_guard,
+                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                        jump_count: &mut jump_count,
+                        step_idx: &mut step_idx,
+                        step_failed: &mut step_failed,
+                        aborted_by_extract: &mut aborted_by_extract,
+                    },
+                    outcome,
+                ) {
+                    StepPostOutcome::Continue => {}
+                    StepPostOutcome::NextStep => continue,
+                    StepPostOutcome::BreakLoop => break,
                 }
             }
             #[cfg(feature = "protocols")]
@@ -7255,372 +6220,97 @@ async fn execute_iteration(
                 })
                 .await;
 
-                if matches!(retry_res.final_output, Err(SseAttemptError::Interrupted)) {
-                    break;
-                }
-
-                if retry_res.retries_total > 0 {
-                    rt.retries_total
-                        .fetch_add(retry_res.retries_total, Ordering::Relaxed);
-                }
-                rt.http_reqs_total
-                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-                sc_metrics
-                    .http_reqs_total
-                    .fetch_add(retry_res.http_reqs_total, Ordering::Relaxed);
-
-                match retry_res.final_output {
-                    Ok(summary) => {
-                        let sample = iter_ctx
-                            .clock
-                            .record_step(step_idx, summary.stream_duration);
-                        if record_metrics {
-                            record_latency(&rt.service_hist, sample.service_latency);
-                            record_latency(&rt.co_hist, sample.co_corrected_latency);
-                            record_latency(&sc_metrics.service_hist, sample.service_latency);
-                            record_latency(&sc_metrics.co_hist, sample.co_corrected_latency);
-                        }
-
+                let sse_resp_body_vec: Option<Vec<u8>>;
+                let outcome = match retry_res.final_output {
+                    Ok(ref summary) => {
                         let status = summary.status.as_u16();
-                        let status_class = StatusClass::from_status(Some(status));
-                        increment_status_class_counter(&rt, status_class);
-
-                        record_agg_sample(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            MetricKey {
-                                scenario: scenario.name.clone(),
-                                step: step.compiled.label.clone(),
-                                status_class,
-                                phase_id: None,
-                            },
-                            sample.service_latency,
-                        );
-                        if let Some(ttfe) = summary.ttfe {
-                            record_agg_sample(
-                                &rt.histogram_aggregator,
-                                stamp,
-                                MetricKey {
-                                    scenario: scenario.name.clone(),
-                                    step: format!("{}:ttfe", step.compiled.label),
-                                    status_class,
-                                    phase_id: None,
-                                },
-                                ttfe,
-                            );
-                        }
-                        for iv in summary.inter_event_shard.histogram().iter_recorded() {
-                            let count = iv.count_at_value();
-                            let us = iv.value_iterated_to();
-                            for _ in 0..count {
-                                record_agg_sample(
-                                    &rt.histogram_aggregator,
-                                    stamp,
-                                    MetricKey {
-                                        scenario: scenario.name.clone(),
-                                        step: format!("{}:inter_event", step.compiled.label),
-                                        status_class,
-                                        phase_id: None,
-                                    },
-                                    Duration::from_micros(us),
-                                );
-                            }
-                        }
-
                         let resp_hdrs = header_map_to_pairs(&summary.response_headers);
-                        let json_body = sse_summary_to_json(&summary);
-                        let resp_body_vec = summary
+                        let json_body = sse_summary_to_json(summary);
+                        sse_resp_body_vec = summary
                             .raw_error_body
                             .as_ref()
                             .map(|b| b.to_vec())
                             .or_else(|| json_body.as_ref().and_then(|v| serde_json::to_vec(v).ok()))
                             .or_else(|| summary.events.last().map(|ev| ev.data.to_vec()));
-                        let resp_body_bytes = resp_body_vec.as_deref();
-
+                        let resp_body_bytes = sse_resp_body_vec.as_deref();
+                        StepOutcome::Success(StepSuccessOutcome {
+                            latencies: PrimaryLatencies::Single(summary.stream_duration),
+                            status_class: StatusClass::from_status(Some(status)),
+                            status_for_error: Some(status),
+                            hook_status: status,
+                            extra_series: ExtraSeries::Sse {
+                                ttfe: summary.ttfe,
+                                inter_event_shard: &summary.inter_event_shard,
+                            },
+                            resp_hdrs,
+                            resp_body_bytes,
+                            err_resp_body: resp_body_bytes,
+                            json_body,
+                            hook_taint_json_override: None,
+                            hook_body_override: None,
+                            check_fn: move |jb: Option<&Value>| {
+                                if let Err(chk_err) = evaluate_compiled_sse_checks(
+                                    &step.compiled.checks,
+                                    status,
+                                    summary.events_total as usize,
+                                    jb,
+                                ) {
+                                    StepCheckResult::CheckFailed(chk_err.to_string())
+                                } else if !summary.completed_cleanly {
+                                    StepCheckResult::ProtocolStatusFailed(
+                                        "SSE stream terminated prematurely".to_string(),
+                                    )
+                                } else if step.compiled.checks.is_empty() && status >= 400 {
+                                    StepCheckResult::ProtocolStatusFailed(format!(
+                                        "HTTP status {status}"
+                                    ))
+                                } else {
+                                    StepCheckResult::Passed
+                                }
+                            },
+                        })
+                    }
+                    Err(SseAttemptError::Interrupted) => StepOutcome::Interrupted,
+                    Err(SseAttemptError::Protocol(ref err)) => StepOutcome::ProtocolError {
+                        status: None,
+                        status_class: StatusClass::TransportError,
+                        message: err.to_string(),
+                        resp_hdrs: Vec::new(),
+                        resp_body: None,
+                    },
+                };
+                match account_step_outcome(
+                    StepAccountingCtx {
+                        rt: &rt,
+                        scenario_idx,
+                        scenario,
+                        sc_metrics,
+                        step,
+                        stamp,
+                        record_metrics,
+                        url: &url,
+                        req_method: &req_method_str,
+                        req_hdrs: &req_hdrs,
+                        req_body_bytes,
+                        attempt_start,
+                        http_reqs_total: retry_res.http_reqs_total,
+                        retries_total: retry_res.retries_total,
+                    },
+                    StepAccountingState {
+                        iter_ctx: &mut iter_ctx,
+                        ctx: &mut ctx,
+                        taint_guard: &mut taint_guard,
                         #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &step.after_response {
-                            // Hooks can abort before extraction runs; taint secret extracts first.
-                            taint_secret_extracts(
-                                &mut taint_guard,
-                                &step.compiled.extracts,
-                                &resp_hdrs,
-                                json_body.as_ref(),
-                            );
-                            let hook_resp = HookResponse {
-                                status,
-                                headers: pairs_to_btree(&resp_hdrs),
-                                body: resp_body_bytes
-                                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                                    .unwrap_or_default(),
-                                vars: template_ctx_to_btree(&ctx),
-                            };
-                            match invoke_after_response(
-                                &rt,
-                                scenario,
-                                hook,
-                                hook_resp,
-                                &mut ctx,
-                                &mut taint_guard,
-                                &mut jump_count,
-                            ) {
-                                Ok(HookStepControl::Proceed) => {}
-                                Ok(HookStepControl::SkipStep) => {
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 0,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(false)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                        break;
-                                    }
-                                    step_idx += 1;
-                                    continue;
-                                }
-                                Ok(HookStepControl::JumpTo(next_idx)) => {
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 0,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(false)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                        break;
-                                    }
-                                    step_idx = next_idx;
-                                    continue;
-                                }
-                                Ok(HookStepControl::AbortIteration(reason)) => {
-                                    record_step_error(
-                                        &rt,
-                                        scenario_idx,
-                                        &taint_guard,
-                                        &scenario.name,
-                                        &step.compiled.label,
-                                        &req_method_str,
-                                        &url,
-                                        Some(status),
-                                        &reason,
-                                        &req_hdrs,
-                                        req_body_bytes,
-                                        &resp_hdrs,
-                                        resp_body_bytes,
-                                    );
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 1,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(true)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                    }
-                                    break;
-                                }
-                                Err(err_msg) => {
-                                    record_step_error(
-                                        &rt,
-                                        scenario_idx,
-                                        &taint_guard,
-                                        &scenario.name,
-                                        &step.compiled.label,
-                                        &req_method_str,
-                                        &url,
-                                        Some(status),
-                                        &err_msg,
-                                        &req_hdrs,
-                                        req_body_bytes,
-                                        &resp_hdrs,
-                                        resp_body_bytes,
-                                    );
-                                    record_agg_counters(
-                                        &rt.histogram_aggregator,
-                                        stamp,
-                                        CounterDelta {
-                                            http_reqs_total: retry_res.http_reqs_total,
-                                            retries_total: retry_res.retries_total,
-                                            http_req_failed: 1,
-                                            policy_throttled_total: 0,
-                                        },
-                                    );
-                                    if let Some(tracker) = &rt.abort_on
-                                        && tracker.record(true)
-                                    {
-                                        rt.shutdown_signal.trigger_graceful_stop();
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Extract and taint `secret: true` fields before recording any step errors.
-                        let extract_err = taint_and_apply_extracts(
-                            &mut taint_guard,
-                            &mut ctx,
-                            &step.compiled.label,
-                            &step.compiled.extracts,
-                            json_body.as_ref(),
-                            &resp_hdrs,
-                        );
-
-                        if let Err(chk_err) = evaluate_compiled_sse_checks(
-                            &step.compiled.checks,
-                            status,
-                            summary.events_total as usize,
-                            json_body.as_ref(),
-                        ) {
-                            step_failed = true;
-                            rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                &req_method_str,
-                                &url,
-                                Some(status),
-                                &chk_err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                        } else if !summary.completed_cleanly {
-                            step_failed = true;
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                &req_method_str,
-                                &url,
-                                Some(status),
-                                "SSE stream terminated prematurely",
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                        } else if step.compiled.checks.is_empty() && status >= 400 {
-                            step_failed = true;
-                            record_step_error(
-                                &rt,
-                                scenario_idx,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                &req_method_str,
-                                &url,
-                                Some(status),
-                                &format!("HTTP status {status}"),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                        }
-
-                        if let Some(ext_err) = extract_err {
-                            let count_failure = !step_failed;
-                            step_failed = true;
-                            rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
-                            record_step_error_with_count(
-                                &rt,
-                                scenario_idx,
-                                count_failure,
-                                &taint_guard,
-                                &scenario.name,
-                                &step.compiled.label,
-                                &req_method_str,
-                                &url,
-                                Some(status),
-                                &ext_err.to_string(),
-                                &req_hdrs,
-                                req_body_bytes,
-                                &resp_hdrs,
-                                resp_body_bytes,
-                            );
-                            if scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
-                                aborted_by_extract = true;
-                            }
-                        }
-
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: u64::from(step_failed),
-                                policy_throttled_total: 0,
-                            },
-                        );
-                    }
-                    Err(SseAttemptError::Interrupted) => {
-                        break;
-                    }
-                    Err(SseAttemptError::Protocol(err)) => {
-                        rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-                        step_failed = true;
-                        record_agg_sample(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            MetricKey {
-                                scenario: scenario.name.clone(),
-                                step: step.compiled.label.clone(),
-                                status_class: StatusClass::TransportError,
-                                phase_id: None,
-                            },
-                            attempt_start.elapsed(),
-                        );
-                        record_agg_counters(
-                            &rt.histogram_aggregator,
-                            stamp,
-                            CounterDelta {
-                                http_reqs_total: retry_res.http_reqs_total,
-                                retries_total: retry_res.retries_total,
-                                http_req_failed: 1,
-                                policy_throttled_total: 0,
-                            },
-                        );
-                        record_step_error(
-                            &rt,
-                            scenario_idx,
-                            &taint_guard,
-                            &scenario.name,
-                            &step.compiled.label,
-                            &req_method_str,
-                            &url,
-                            None,
-                            &err.to_string(),
-                            &req_hdrs,
-                            req_body_bytes,
-                            &[],
-                            None,
-                        );
-                    }
+                        jump_count: &mut jump_count,
+                        step_idx: &mut step_idx,
+                        step_failed: &mut step_failed,
+                        aborted_by_extract: &mut aborted_by_extract,
+                    },
+                    outcome,
+                ) {
+                    StepPostOutcome::Continue => {}
+                    StepPostOutcome::NextStep => continue,
+                    StepPostOutcome::BreakLoop => break,
                 }
             }
             #[cfg(not(feature = "protocols"))]
@@ -8294,7 +6984,526 @@ fn sse_summary_to_json(summary: &SseStreamSummary) -> Option<Value> {
     }
 }
 
-#[cfg(any(feature = "protocols", feature = "http3"))]
+enum StepPostOutcome {
+    Continue,
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
+    NextStep,
+    BreakLoop,
+}
+
+enum PrimaryLatencies<'a> {
+    Single(Duration),
+    #[cfg(feature = "protocols")]
+    Slice(&'a [Duration]),
+    #[cfg(not(feature = "protocols"))]
+    _Phantom(std::marker::PhantomData<&'a ()>),
+}
+
+enum ExtraSeries<'a> {
+    None,
+    #[cfg(feature = "http3")]
+    QuicHandshake(Duration),
+    #[cfg(feature = "protocols")]
+    GrpcStream(&'a GrpcStreamOutcome),
+    #[cfg(feature = "protocols")]
+    Ws {
+        graphql: Option<&'a GraphQlWsOutcome>,
+        ping_rtts: &'a [Duration],
+    },
+    #[cfg(feature = "protocols")]
+    Sse {
+        ttfe: Option<Duration>,
+        inter_event_shard: &'a crate::metrics::histogram::LatencyShard,
+    },
+    #[cfg(not(feature = "protocols"))]
+    _Phantom(std::marker::PhantomData<&'a ()>),
+}
+
+enum StepCheckResult {
+    Passed,
+    CheckFailed(String),
+    ProtocolStatusFailed(String),
+}
+
+struct StepSuccessOutcome<'a, F>
+where
+    F: FnOnce(Option<&Value>) -> StepCheckResult,
+{
+    latencies: PrimaryLatencies<'a>,
+    status_class: StatusClass,
+    status_for_error: Option<u16>,
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
+    hook_status: u16,
+    extra_series: ExtraSeries<'a>,
+    resp_hdrs: Vec<(String, String)>,
+    resp_body_bytes: Option<&'a [u8]>,
+    err_resp_body: Option<&'a [u8]>,
+    json_body: Option<Value>,
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
+    hook_taint_json_override: Option<Value>,
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
+    hook_body_override: Option<String>,
+    check_fn: F,
+}
+
+enum StepOutcome<'a, F>
+where
+    F: FnOnce(Option<&Value>) -> StepCheckResult,
+{
+    Success(StepSuccessOutcome<'a, F>),
+    Interrupted,
+    ProtocolError {
+        status: Option<u16>,
+        status_class: StatusClass,
+        message: String,
+        resp_hdrs: Vec<(String, String)>,
+        resp_body: Option<&'a [u8]>,
+    },
+}
+
+struct StepAccountingCtx<'a> {
+    rt: &'a RunnerRuntime,
+    scenario_idx: usize,
+    scenario: &'a CompiledScenario,
+    sc_metrics: &'a ScenarioMetricsRuntime,
+    step: &'a CompiledScenarioStep,
+    stamp: PhaseStamp,
+    record_metrics: bool,
+    url: &'a str,
+    req_method: &'a str,
+    req_hdrs: &'a [(String, String)],
+    req_body_bytes: Option<&'a [u8]>,
+    attempt_start: Instant,
+    http_reqs_total: u64,
+    retries_total: u64,
+}
+
+struct StepAccountingState<'a, 't> {
+    iter_ctx: &'a mut crate::engine::pacer::IterationContext,
+    ctx: &'a mut crate::feeders::template::TemplateContext,
+    taint_guard: &'a mut EphemeralTaintGuard<'t>,
+    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+    jump_count: &'a mut usize,
+    step_idx: &'a mut usize,
+    step_failed: &'a mut bool,
+    aborted_by_extract: &'a mut bool,
+}
+
+fn account_step_outcome<'a, F>(
+    ac: StepAccountingCtx<'a>,
+    state: StepAccountingState<'a, '_>,
+    outcome: StepOutcome<'a, F>,
+) -> StepPostOutcome
+where
+    F: FnOnce(Option<&Value>) -> StepCheckResult,
+{
+    if matches!(outcome, StepOutcome::Interrupted) {
+        return StepPostOutcome::BreakLoop;
+    }
+
+    if ac.retries_total > 0 {
+        ac.rt
+            .retries_total
+            .fetch_add(ac.retries_total, Ordering::Relaxed);
+    }
+    ac.rt
+        .http_reqs_total
+        .fetch_add(ac.http_reqs_total, Ordering::Relaxed);
+    ac.sc_metrics
+        .http_reqs_total
+        .fetch_add(ac.http_reqs_total, Ordering::Relaxed);
+
+    let ok = match outcome {
+        StepOutcome::Interrupted => unreachable!("handled above"),
+        StepOutcome::ProtocolError {
+            status,
+            status_class,
+            message,
+            resp_hdrs,
+            resp_body,
+        } => {
+            increment_status_class_counter(ac.rt, status_class);
+            *state.step_failed = true;
+            record_agg_sample(
+                &ac.rt.histogram_aggregator,
+                ac.stamp,
+                MetricKey {
+                    scenario: ac.scenario.name.clone(),
+                    step: ac.step.compiled.label.clone(),
+                    status_class,
+                    phase_id: None,
+                },
+                ac.attempt_start.elapsed(),
+            );
+            record_agg_counters(
+                &ac.rt.histogram_aggregator,
+                ac.stamp,
+                CounterDelta {
+                    http_reqs_total: ac.http_reqs_total,
+                    retries_total: ac.retries_total,
+                    http_req_failed: 1,
+                    policy_throttled_total: 0,
+                },
+            );
+            record_step_error(
+                ac.rt,
+                ac.scenario_idx,
+                state.taint_guard,
+                &ac.scenario.name,
+                &ac.step.compiled.label,
+                ac.req_method,
+                ac.url,
+                status,
+                &message,
+                ac.req_hdrs,
+                ac.req_body_bytes,
+                &resp_hdrs,
+                resp_body,
+            );
+            return StepPostOutcome::Continue;
+        }
+        StepOutcome::Success(ok) => ok,
+    };
+
+    let record_one = |dur: Duration, iter_ctx: &mut crate::engine::pacer::IterationContext| {
+        let sample = iter_ctx.clock.record_step(*state.step_idx, dur);
+        if ac.record_metrics {
+            record_latency(&ac.rt.service_hist, sample.service_latency);
+            record_latency(&ac.rt.co_hist, sample.co_corrected_latency);
+            record_latency(&ac.sc_metrics.service_hist, sample.service_latency);
+            record_latency(&ac.sc_metrics.co_hist, sample.co_corrected_latency);
+        }
+        record_agg_sample(
+            &ac.rt.histogram_aggregator,
+            ac.stamp,
+            MetricKey {
+                scenario: ac.scenario.name.clone(),
+                step: ac.step.compiled.label.clone(),
+                status_class: ok.status_class,
+                phase_id: None,
+            },
+            sample.service_latency,
+        );
+    };
+    match ok.latencies {
+        PrimaryLatencies::Single(dur) => record_one(dur, state.iter_ctx),
+        #[cfg(feature = "protocols")]
+        PrimaryLatencies::Slice(durs) => {
+            for dur in durs {
+                record_one(*dur, state.iter_ctx);
+            }
+        }
+        #[cfg(not(feature = "protocols"))]
+        PrimaryLatencies::_Phantom(_) => {}
+    }
+
+    increment_status_class_counter(ac.rt, ok.status_class);
+
+    match ok.extra_series {
+        ExtraSeries::None => {}
+        #[cfg(feature = "http3")]
+        ExtraSeries::QuicHandshake(dur) => {
+            record_agg_sample(
+                &ac.rt.histogram_aggregator,
+                ac.stamp,
+                MetricKey {
+                    scenario: ac.scenario.name.clone(),
+                    step: format!("{}:quic_handshake", ac.step.compiled.label),
+                    status_class: ok.status_class,
+                    phase_id: None,
+                },
+                dur,
+            );
+        }
+        #[cfg(feature = "protocols")]
+        ExtraSeries::GrpcStream(stream) => {
+            record_grpc_stream_series(
+                ac.rt,
+                ac.stamp,
+                &ac.scenario.name,
+                &ac.step.compiled.label,
+                ok.status_class,
+                stream,
+            );
+        }
+        #[cfg(feature = "protocols")]
+        ExtraSeries::Ws { graphql, ping_rtts } => {
+            if let Some(graphql) = graphql {
+                record_subscription_series(
+                    ac.rt,
+                    ac.stamp,
+                    &ac.scenario.name,
+                    &ac.step.compiled.label,
+                    ok.status_class,
+                    graphql,
+                );
+            }
+            for ping_rtt in ping_rtts {
+                record_agg_sample(
+                    &ac.rt.histogram_aggregator,
+                    ac.stamp,
+                    MetricKey {
+                        scenario: ac.scenario.name.clone(),
+                        step: format!("{}:ping", ac.step.compiled.label),
+                        status_class: ok.status_class,
+                        phase_id: None,
+                    },
+                    *ping_rtt,
+                );
+            }
+        }
+        #[cfg(feature = "protocols")]
+        ExtraSeries::Sse {
+            ttfe,
+            inter_event_shard,
+        } => {
+            if let Some(ttfe) = ttfe {
+                record_agg_sample(
+                    &ac.rt.histogram_aggregator,
+                    ac.stamp,
+                    MetricKey {
+                        scenario: ac.scenario.name.clone(),
+                        step: format!("{}:ttfe", ac.step.compiled.label),
+                        status_class: ok.status_class,
+                        phase_id: None,
+                    },
+                    ttfe,
+                );
+            }
+            for iv in inter_event_shard.histogram().iter_recorded() {
+                let count = iv.count_at_value();
+                let us = iv.value_iterated_to();
+                for _ in 0..count {
+                    record_agg_sample(
+                        &ac.rt.histogram_aggregator,
+                        ac.stamp,
+                        MetricKey {
+                            scenario: ac.scenario.name.clone(),
+                            step: format!("{}:inter_event", ac.step.compiled.label),
+                            status_class: ok.status_class,
+                            phase_id: None,
+                        },
+                        Duration::from_micros(us),
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "protocols"))]
+        ExtraSeries::_Phantom(_) => {}
+    }
+
+    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+    if let Some(hook) = &ac.step.after_response {
+        // Hooks can abort before extraction runs; taint secret extracts first.
+        let taint_json = ok
+            .hook_taint_json_override
+            .as_ref()
+            .or(ok.json_body.as_ref());
+        taint_secret_extracts(
+            state.taint_guard,
+            &ac.step.compiled.extracts,
+            &ok.resp_hdrs,
+            taint_json,
+        );
+        let body_str = ok.hook_body_override.unwrap_or_else(|| {
+            ok.resp_body_bytes
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default()
+        });
+        let hook_resp = HookResponse {
+            status: ok.hook_status,
+            headers: pairs_to_btree(&ok.resp_hdrs),
+            body: body_str,
+            vars: template_ctx_to_btree(state.ctx),
+        };
+        match invoke_after_response(
+            ac.rt,
+            ac.scenario,
+            hook,
+            hook_resp,
+            state.ctx,
+            state.taint_guard,
+            state.jump_count,
+        ) {
+            Ok(HookStepControl::Proceed) => {}
+            Ok(HookStepControl::SkipStep) => {
+                record_agg_counters(
+                    &ac.rt.histogram_aggregator,
+                    ac.stamp,
+                    CounterDelta {
+                        http_reqs_total: ac.http_reqs_total,
+                        retries_total: ac.retries_total,
+                        http_req_failed: 0,
+                        policy_throttled_total: 0,
+                    },
+                );
+                if let Some(tracker) = &ac.rt.abort_on
+                    && tracker.record(false)
+                {
+                    ac.rt.shutdown_signal.trigger_graceful_stop();
+                    return StepPostOutcome::BreakLoop;
+                }
+                *state.step_idx += 1;
+                return StepPostOutcome::NextStep;
+            }
+            Ok(HookStepControl::JumpTo(next_idx)) => {
+                record_agg_counters(
+                    &ac.rt.histogram_aggregator,
+                    ac.stamp,
+                    CounterDelta {
+                        http_reqs_total: ac.http_reqs_total,
+                        retries_total: ac.retries_total,
+                        http_req_failed: 0,
+                        policy_throttled_total: 0,
+                    },
+                );
+                if let Some(tracker) = &ac.rt.abort_on
+                    && tracker.record(false)
+                {
+                    ac.rt.shutdown_signal.trigger_graceful_stop();
+                    return StepPostOutcome::BreakLoop;
+                }
+                *state.step_idx = next_idx;
+                return StepPostOutcome::NextStep;
+            }
+            Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
+                record_step_error(
+                    ac.rt,
+                    ac.scenario_idx,
+                    state.taint_guard,
+                    &ac.scenario.name,
+                    &ac.step.compiled.label,
+                    ac.req_method,
+                    ac.url,
+                    ok.status_for_error,
+                    &reason,
+                    ac.req_hdrs,
+                    ac.req_body_bytes,
+                    &ok.resp_hdrs,
+                    ok.resp_body_bytes,
+                );
+                record_agg_counters(
+                    &ac.rt.histogram_aggregator,
+                    ac.stamp,
+                    CounterDelta {
+                        http_reqs_total: ac.http_reqs_total,
+                        retries_total: ac.retries_total,
+                        http_req_failed: 1,
+                        policy_throttled_total: 0,
+                    },
+                );
+                if let Some(tracker) = &ac.rt.abort_on
+                    && tracker.record(true)
+                {
+                    ac.rt.shutdown_signal.trigger_graceful_stop();
+                }
+                return StepPostOutcome::BreakLoop;
+            }
+        }
+    }
+
+    // Extract and taint `secret: true` fields before recording any step errors
+    // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
+    let extract_err = taint_and_apply_extracts(
+        state.taint_guard,
+        state.ctx,
+        &ac.step.compiled.label,
+        &ac.step.compiled.extracts,
+        ok.json_body.as_ref(),
+        &ok.resp_hdrs,
+    );
+
+    match (ok.check_fn)(ok.json_body.as_ref()) {
+        StepCheckResult::Passed => {}
+        StepCheckResult::CheckFailed(msg) => {
+            *state.step_failed = true;
+            ac.rt.check_failures_total.fetch_add(1, Ordering::Relaxed);
+            record_step_error(
+                ac.rt,
+                ac.scenario_idx,
+                state.taint_guard,
+                &ac.scenario.name,
+                &ac.step.compiled.label,
+                ac.req_method,
+                ac.url,
+                ok.status_for_error,
+                &msg,
+                ac.req_hdrs,
+                ac.req_body_bytes,
+                &ok.resp_hdrs,
+                ok.err_resp_body,
+            );
+        }
+        StepCheckResult::ProtocolStatusFailed(msg) => {
+            *state.step_failed = true;
+            record_step_error(
+                ac.rt,
+                ac.scenario_idx,
+                state.taint_guard,
+                &ac.scenario.name,
+                &ac.step.compiled.label,
+                ac.req_method,
+                ac.url,
+                ok.status_for_error,
+                &msg,
+                ac.req_hdrs,
+                ac.req_body_bytes,
+                &ok.resp_hdrs,
+                ok.err_resp_body,
+            );
+        }
+    }
+
+    if let Some(ext_err) = extract_err {
+        let count_failure = !*state.step_failed;
+        *state.step_failed = true;
+        ac.rt.extract_failures_total.fetch_add(1, Ordering::Relaxed);
+        record_step_error_with_count(
+            ac.rt,
+            ac.scenario_idx,
+            count_failure,
+            state.taint_guard,
+            &ac.scenario.name,
+            &ac.step.compiled.label,
+            ac.req_method,
+            ac.url,
+            ok.status_for_error,
+            &ext_err.to_string(),
+            ac.req_hdrs,
+            ac.req_body_bytes,
+            &ok.resp_hdrs,
+            ok.resp_body_bytes,
+        );
+        if ac.scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
+            *state.aborted_by_extract = true;
+        }
+    }
+
+    record_agg_counters(
+        &ac.rt.histogram_aggregator,
+        ac.stamp,
+        CounterDelta {
+            http_reqs_total: ac.http_reqs_total,
+            retries_total: ac.retries_total,
+            http_req_failed: u64::from(*state.step_failed),
+            policy_throttled_total: 0,
+        },
+    );
+    StepPostOutcome::Continue
+}
+
 fn increment_status_class_counter(rt: &RunnerRuntime, status_class: StatusClass) {
     match status_class {
         StatusClass::Info1xx => {
@@ -11919,5 +11128,961 @@ scenarios:
             "zero-work phase sleep must cancel promptly on shutdown, took {:?}",
             t2.elapsed()
         );
+    }
+
+    async fn build_accounting_test_runner(spec: Spec) -> ScenarioRunner {
+        use crate::safety::OperatorPolicy;
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut op = OperatorPolicy::default();
+        op.cidrs.allow_loopback = true;
+        let policy = op.intersect(&spec.safety);
+        ScenarioRunner::new(
+            spec,
+            policy,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn make_accounting_ctx<'a>(
+        runner: &'a ScenarioRunner,
+        stamp: PhaseStamp,
+        attempt_start: Instant,
+        http_reqs_total: u64,
+        retries_total: u64,
+    ) -> StepAccountingCtx<'a> {
+        let scenario = &runner.runtime.scenarios[0];
+        StepAccountingCtx {
+            rt: &runner.runtime,
+            scenario_idx: 0,
+            scenario,
+            sc_metrics: &runner.runtime.scenario_metrics[0],
+            step: &scenario.steps[0],
+            stamp,
+            record_metrics: true,
+            url: "http://127.0.0.1:8080/healthz",
+            req_method: "GET",
+            req_hdrs: &[],
+            req_body_bytes: None,
+            attempt_start,
+            http_reqs_total,
+            retries_total,
+        }
+    }
+
+    #[tokio::test]
+    async fn account_step_outcome_interrupted_breaks_without_incrementing_counters() {
+        use crate::engine::pacer::{IterationClock, IterationContext};
+
+        let runner = build_accounting_test_runner(base_runner_spec()).await;
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let now = Instant::now();
+        let mut iter_ctx = IterationContext {
+            vu_id: 0,
+            iter_index: 0,
+            scheduled_at: None,
+            iter_start: now,
+            clock: IterationClock::new(None, now),
+        };
+        let mut ctx = crate::feeders::template::TemplateContext::new();
+        let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut jump_count = 0usize;
+        let mut step_idx = 0usize;
+        let mut step_failed = false;
+        let mut aborted_by_extract = false;
+
+        let post = account_step_outcome::<fn(Option<&Value>) -> StepCheckResult>(
+            make_accounting_ctx(&runner, stamp, now, 1, 2),
+            StepAccountingState {
+                iter_ctx: &mut iter_ctx,
+                ctx: &mut ctx,
+                taint_guard: &mut taint_guard,
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                jump_count: &mut jump_count,
+                step_idx: &mut step_idx,
+                step_failed: &mut step_failed,
+                aborted_by_extract: &mut aborted_by_extract,
+            },
+            StepOutcome::Interrupted,
+        );
+
+        assert!(matches!(post, StepPostOutcome::BreakLoop));
+        assert_eq!(runner.runtime.http_reqs_total.load(Ordering::Relaxed), 0);
+        assert_eq!(runner.runtime.retries_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            runner.runtime.scenario_metrics[0]
+                .http_reqs_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        let agg = runner.runtime.histogram_aggregator.lock().unwrap();
+        let counters = agg.recorded_counters();
+        assert_eq!(counters.http_reqs_total, 0);
+        assert_eq!(counters.retries_total, 0);
+        assert_eq!(counters.http_req_failed, 0);
+    }
+
+    #[tokio::test]
+    async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
+        use crate::engine::pacer::{IterationClock, IterationContext};
+
+        let runner = build_accounting_test_runner(base_runner_spec()).await;
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let now = Instant::now();
+        let mut iter_ctx = IterationContext {
+            vu_id: 0,
+            iter_index: 0,
+            scheduled_at: None,
+            iter_start: now,
+            clock: IterationClock::new(None, now),
+        };
+        let mut ctx = crate::feeders::template::TemplateContext::new();
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut jump_count = 0usize;
+        let mut step_idx = 0usize;
+        let mut aborted_by_extract = false;
+
+        // 1. Success (2xx)
+        {
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut step_failed = false;
+            let post = account_step_outcome(
+                make_accounting_ctx(&runner, stamp, now, 1, 0),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::Success(StepSuccessOutcome {
+                    latencies: PrimaryLatencies::Single(Duration::from_millis(5)),
+                    status_class: StatusClass::Success2xx,
+                    status_for_error: Some(200),
+                    hook_status: 200,
+                    extra_series: ExtraSeries::None,
+                    resp_hdrs: Vec::new(),
+                    resp_body_bytes: None,
+                    err_resp_body: None,
+                    json_body: None,
+                    hook_taint_json_override: None,
+                    hook_body_override: None,
+                    check_fn: |_| StepCheckResult::Passed,
+                }),
+            );
+            assert!(matches!(post, StepPostOutcome::Continue));
+            assert!(!step_failed);
+        }
+
+        // 2. ProtocolStatusFailed (4xx)
+        {
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut step_failed = false;
+            let post = account_step_outcome(
+                make_accounting_ctx(&runner, stamp, now, 1, 1),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::Success(StepSuccessOutcome {
+                    latencies: PrimaryLatencies::Single(Duration::from_millis(7)),
+                    status_class: StatusClass::ClientError4xx,
+                    status_for_error: Some(404),
+                    hook_status: 404,
+                    extra_series: ExtraSeries::None,
+                    resp_hdrs: Vec::new(),
+                    resp_body_bytes: None,
+                    err_resp_body: None,
+                    json_body: None,
+                    hook_taint_json_override: None,
+                    hook_body_override: None,
+                    check_fn: |_| StepCheckResult::ProtocolStatusFailed("unexpected 404".into()),
+                }),
+            );
+            assert!(matches!(post, StepPostOutcome::Continue));
+            assert!(step_failed);
+        }
+
+        // 3. CheckFailed (2xx status, check failure increments check_failures_total)
+        {
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut step_failed = false;
+            let post = account_step_outcome(
+                make_accounting_ctx(&runner, stamp, now, 1, 0),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::Success(StepSuccessOutcome {
+                    latencies: PrimaryLatencies::Single(Duration::from_millis(9)),
+                    status_class: StatusClass::Success2xx,
+                    status_for_error: Some(200),
+                    hook_status: 200,
+                    extra_series: ExtraSeries::None,
+                    resp_hdrs: Vec::new(),
+                    resp_body_bytes: None,
+                    err_resp_body: None,
+                    json_body: None,
+                    hook_taint_json_override: None,
+                    hook_body_override: None,
+                    check_fn: |_| StepCheckResult::CheckFailed("body mismatch".into()),
+                }),
+            );
+            assert!(matches!(post, StepPostOutcome::Continue));
+            assert!(step_failed);
+        }
+
+        // 4. ProtocolError with HTTP status (e.g. WsUpgradeHttp 403)
+        {
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut step_failed = false;
+            let post = account_step_outcome::<fn(Option<&Value>) -> StepCheckResult>(
+                make_accounting_ctx(&runner, stamp, now, 1, 0),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::ProtocolError {
+                    status: Some(403),
+                    status_class: StatusClass::ClientError4xx,
+                    message: "ws upgrade rejected".to_string(),
+                    resp_hdrs: Vec::new(),
+                    resp_body: Some(b"forbidden"),
+                },
+            );
+            assert!(matches!(post, StepPostOutcome::Continue));
+            assert!(step_failed);
+        }
+
+        // 5. ProtocolError generic TransportError
+        {
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut step_failed = false;
+            let post = account_step_outcome::<fn(Option<&Value>) -> StepCheckResult>(
+                make_accounting_ctx(&runner, stamp, now, 1, 2),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::ProtocolError {
+                    status: None,
+                    status_class: StatusClass::TransportError,
+                    message: "connection reset".to_string(),
+                    resp_hdrs: Vec::new(),
+                    resp_body: None,
+                },
+            );
+            assert!(matches!(post, StepPostOutcome::Continue));
+            assert!(step_failed);
+        }
+
+        assert_eq!(runner.runtime.status_2xx.load(Ordering::Relaxed), 2);
+        assert_eq!(runner.runtime.status_4xx.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            runner
+                .runtime
+                .status_transport_error
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(runner.runtime.http_reqs_total.load(Ordering::Relaxed), 5);
+        assert_eq!(runner.runtime.retries_total.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            runner.runtime.check_failures_total.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(runner.runtime.error_ring.len(), 4);
+
+        let agg = runner.runtime.histogram_aggregator.lock().unwrap();
+        let counters = agg.recorded_counters();
+        assert_eq!(counters.http_reqs_total, 5);
+        assert_eq!(counters.retries_total, 3);
+        assert_eq!(counters.http_req_failed, 4);
+        assert_eq!(agg.run_total().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn account_step_outcome_taints_secret_extracts_before_error_recording() {
+        use crate::config::ExtractConfig;
+        use crate::engine::pacer::{IterationClock, IterationContext};
+
+        let mut spec = base_runner_spec();
+        spec.scenarios[0].steps[0].extract.insert(
+            "session_val".to_string(),
+            ExtractConfig::json_path("$.secret_field", true),
+        );
+        let runner = build_accounting_test_runner(spec).await;
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let now = Instant::now();
+        let mut iter_ctx = IterationContext {
+            vu_id: 0,
+            iter_index: 0,
+            scheduled_at: None,
+            iter_start: now,
+            clock: IterationClock::new(None, now),
+        };
+        let mut ctx = crate::feeders::template::TemplateContext::new();
+        let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut jump_count = 0usize;
+        let mut step_idx = 0usize;
+        let mut step_failed = false;
+        let mut aborted_by_extract = false;
+
+        let secret_val = "synthetic-tainted-value-for-test";
+        let body = format!("{{\"secret_field\":\"{secret_val}\"}}");
+        let json_val: Value = serde_json::from_str(&body).unwrap();
+
+        let post = account_step_outcome(
+            make_accounting_ctx(&runner, stamp, now, 1, 0),
+            StepAccountingState {
+                iter_ctx: &mut iter_ctx,
+                ctx: &mut ctx,
+                taint_guard: &mut taint_guard,
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                jump_count: &mut jump_count,
+                step_idx: &mut step_idx,
+                step_failed: &mut step_failed,
+                aborted_by_extract: &mut aborted_by_extract,
+            },
+            StepOutcome::Success(StepSuccessOutcome {
+                latencies: PrimaryLatencies::Single(Duration::from_millis(4)),
+                status_class: StatusClass::Success2xx,
+                status_for_error: Some(200),
+                hook_status: 200,
+                extra_series: ExtraSeries::None,
+                resp_hdrs: Vec::new(),
+                resp_body_bytes: Some(body.as_bytes()),
+                err_resp_body: Some(body.as_bytes()),
+                json_body: Some(json_val),
+                hook_taint_json_override: None,
+                hook_body_override: None,
+                check_fn: |_| StepCheckResult::CheckFailed("check failed".into()),
+            }),
+        );
+        assert!(matches!(post, StepPostOutcome::Continue));
+        assert!(step_failed);
+        let entries = runner.runtime.error_ring.snapshot();
+        assert_eq!(entries.len(), 1);
+        let snippet = entries[0].response_body_snippet.as_deref().unwrap_or("");
+        assert!(
+            !snippet.contains(secret_val),
+            "raw secret leaked: {snippet}"
+        );
+        assert!(
+            snippet.contains("[REDACTED]"),
+            "expected [REDACTED] in snippet: {snippet}"
+        );
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    async fn account_step_outcome_records_quic_handshake_series() {
+        use crate::engine::pacer::{IterationClock, IterationContext};
+
+        let runner = build_accounting_test_runner(base_runner_spec()).await;
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let now = Instant::now();
+        let mut iter_ctx = IterationContext {
+            vu_id: 0,
+            iter_index: 0,
+            scheduled_at: None,
+            iter_start: now,
+            clock: IterationClock::new(None, now),
+        };
+        let mut ctx = crate::feeders::template::TemplateContext::new();
+        let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut jump_count = 0usize;
+        let mut step_idx = 0usize;
+        let mut step_failed = false;
+        let mut aborted_by_extract = false;
+
+        let step_label = runner.runtime.scenarios[0].steps[0].compiled.label.clone();
+        let post = account_step_outcome(
+            make_accounting_ctx(&runner, stamp, now, 1, 0),
+            StepAccountingState {
+                iter_ctx: &mut iter_ctx,
+                ctx: &mut ctx,
+                taint_guard: &mut taint_guard,
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                jump_count: &mut jump_count,
+                step_idx: &mut step_idx,
+                step_failed: &mut step_failed,
+                aborted_by_extract: &mut aborted_by_extract,
+            },
+            StepOutcome::Success(StepSuccessOutcome {
+                latencies: PrimaryLatencies::Single(Duration::from_millis(12)),
+                status_class: StatusClass::Success2xx,
+                status_for_error: Some(200),
+                hook_status: 200,
+                extra_series: ExtraSeries::QuicHandshake(Duration::from_millis(4)),
+                resp_hdrs: Vec::new(),
+                resp_body_bytes: None,
+                err_resp_body: None,
+                json_body: None,
+                hook_taint_json_override: None,
+                hook_body_override: None,
+                check_fn: |_| StepCheckResult::Passed,
+            }),
+        );
+        assert!(matches!(post, StepPostOutcome::Continue));
+
+        let agg = runner.runtime.histogram_aggregator.lock().unwrap();
+        let primary_key = MetricKey {
+            scenario: "s1".to_string(),
+            step: step_label.clone(),
+            status_class: StatusClass::Success2xx,
+            phase_id: None,
+        };
+        let hs_key = MetricKey {
+            scenario: "s1".to_string(),
+            step: format!("{step_label}:quic_handshake"),
+            status_class: StatusClass::Success2xx,
+            phase_id: None,
+        };
+        assert_eq!(agg.by_key(&primary_key).map(|h| h.len()), Some(1));
+        assert_eq!(agg.by_key(&hs_key).map(|h| h.len()), Some(1));
+    }
+
+    #[cfg(feature = "protocols")]
+    #[tokio::test]
+    async fn account_step_outcome_records_ws_sse_and_grpc_extra_series() {
+        use crate::engine::pacer::{IterationClock, IterationContext};
+        use crate::metrics::histogram::LatencyShard;
+        use crate::protocols::GraphQlWsOutcome;
+
+        let runner = build_accounting_test_runner(base_runner_spec()).await;
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let now = Instant::now();
+        let mut iter_ctx = IterationContext {
+            vu_id: 0,
+            iter_index: 0,
+            scheduled_at: None,
+            iter_start: now,
+            clock: IterationClock::new(None, now),
+        };
+        let mut ctx = crate::feeders::template::TemplateContext::new();
+        let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut jump_count = 0usize;
+        let mut step_idx = 0usize;
+        let mut step_failed = false;
+        let mut aborted_by_extract = false;
+
+        let step_label = runner.runtime.scenarios[0].steps[0].compiled.label.clone();
+
+        // 1. WebSocket: PrimaryLatencies::Slice + ping_rtts + GraphQlWsOutcome
+        let frame_rtts = [Duration::from_millis(2), Duration::from_millis(3)];
+        let ping_rtts = [Duration::from_millis(1)];
+        let gql = GraphQlWsOutcome {
+            events: Vec::new(),
+            events_total: 2,
+            ttfe: Some(Duration::from_millis(6)),
+            inter_event: vec![Duration::from_millis(2)],
+            duration: Duration::from_millis(10),
+            errored: false,
+            error_payload: None,
+        };
+        let post_ws = account_step_outcome(
+            make_accounting_ctx(&runner, stamp, now, 1, 0),
+            StepAccountingState {
+                iter_ctx: &mut iter_ctx,
+                ctx: &mut ctx,
+                taint_guard: &mut taint_guard,
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                jump_count: &mut jump_count,
+                step_idx: &mut step_idx,
+                step_failed: &mut step_failed,
+                aborted_by_extract: &mut aborted_by_extract,
+            },
+            StepOutcome::Success(StepSuccessOutcome {
+                latencies: PrimaryLatencies::Slice(&frame_rtts),
+                status_class: StatusClass::Success2xx,
+                status_for_error: None,
+                hook_status: 101,
+                extra_series: ExtraSeries::Ws {
+                    graphql: Some(&gql),
+                    ping_rtts: &ping_rtts,
+                },
+                resp_hdrs: Vec::new(),
+                resp_body_bytes: None,
+                err_resp_body: None,
+                json_body: None,
+                hook_taint_json_override: None,
+                hook_body_override: None,
+                check_fn: |_| StepCheckResult::Passed,
+            }),
+        );
+        assert!(matches!(post_ws, StepPostOutcome::Continue));
+
+        // 2. SSE: ttfe + inter_event LatencyShard
+        let mut shard = LatencyShard::new().unwrap();
+        shard.record_us(1500);
+        shard.record_us(2500);
+        let post_sse = account_step_outcome(
+            make_accounting_ctx(&runner, stamp, now, 1, 0),
+            StepAccountingState {
+                iter_ctx: &mut iter_ctx,
+                ctx: &mut ctx,
+                taint_guard: &mut taint_guard,
+                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                jump_count: &mut jump_count,
+                step_idx: &mut step_idx,
+                step_failed: &mut step_failed,
+                aborted_by_extract: &mut aborted_by_extract,
+            },
+            StepOutcome::Success(StepSuccessOutcome {
+                latencies: PrimaryLatencies::Single(Duration::from_millis(8)),
+                status_class: StatusClass::Success2xx,
+                status_for_error: Some(200),
+                hook_status: 200,
+                extra_series: ExtraSeries::Sse {
+                    ttfe: Some(Duration::from_millis(4)),
+                    inter_event_shard: &shard,
+                },
+                resp_hdrs: Vec::new(),
+                resp_body_bytes: None,
+                err_resp_body: None,
+                json_body: None,
+                hook_taint_json_override: None,
+                hook_body_override: None,
+                check_fn: |_| StepCheckResult::Passed,
+            }),
+        );
+        assert!(matches!(post_sse, StepPostOutcome::Continue));
+
+        {
+            let agg = runner.runtime.histogram_aggregator.lock().unwrap();
+            let mk = |suffix: Option<&str>| MetricKey {
+                scenario: "s1".to_string(),
+                step: match suffix {
+                    Some(s) => format!("{step_label}:{s}"),
+                    None => step_label.clone(),
+                },
+                status_class: StatusClass::Success2xx,
+                phase_id: None,
+            };
+            // 2 frame RTTs + 1 SSE duration
+            assert_eq!(agg.by_key(&mk(None)).map(|h| h.len()), Some(3));
+            assert_eq!(agg.by_key(&mk(Some("ping"))).map(|h| h.len()), Some(1));
+            // 1 GraphQL ttfe + 1 SSE ttfe
+            assert_eq!(agg.by_key(&mk(Some("ttfe"))).map(|h| h.len()), Some(2));
+            // 1 GraphQL inter_event + 2 SSE inter_event
+            assert_eq!(
+                agg.by_key(&mk(Some("inter_event"))).map(|h| h.len()),
+                Some(3)
+            );
+        }
+
+        // 3. gRPC server-streaming end-to-end through ScenarioRunner (exercises ExtraSeries::GrpcStream)
+        {
+            use crate::config::{GrpcMode, GrpcSpecConfig, GrpcStepConfig, SpecKind, StepConfig};
+            use crate::safety::OperatorPolicy;
+            use crate::transport::pool::{TokioExecutor, TokioIo};
+            use crate::transport::{DnsMode, DnsResolver};
+            use http_body_util::StreamBody;
+            use hyper::body::Frame;
+            use hyper::server::conn::http2;
+            use hyper::service::service_fn;
+            use hyper::{HeaderMap, Response};
+            use tokio::net::TcpListener;
+
+            const PROTO: &str = "syntax = \"proto3\"; package t; message M {} \
+                                 service S { rpc Stream (M) returns (stream M); }";
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(sock);
+                        let svc = service_fn(|_req| async {
+                            let frame1: Vec<u8> = vec![0, 0, 0, 0, 0];
+                            let frame2: Vec<u8> = vec![0, 0, 0, 0, 0];
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            let items = vec![
+                                Ok::<_, std::convert::Infallible>(Frame::data(
+                                    hyper::body::Bytes::from(frame1),
+                                )),
+                                Ok(Frame::data(hyper::body::Bytes::from(frame2))),
+                                Ok(Frame::trailers(trailers)),
+                            ];
+                            let body = StreamBody::new(futures_util::stream::iter(items));
+                            let resp = Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(body)
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        });
+                        let _ = http2::Builder::new(TokioExecutor)
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+
+            let mut grpc_spec = base_runner_spec();
+            grpc_spec.kind = SpecKind::Grpc;
+            grpc_spec.target = format!("http://{addr}");
+            grpc_spec.grpc = Some(GrpcSpecConfig::default());
+            grpc_spec.phases[0].executor = ExecutorKind::ConstantVus;
+            grpc_spec.phases[0].rate = None;
+            grpc_spec.phases[0].vus = Some(1);
+            grpc_spec.phases[0].duration = "120ms".to_string();
+            grpc_spec.scenarios[0].steps = vec![StepConfig {
+                name: Some("stream_step".to_string()),
+                grpc: Some(GrpcStepConfig {
+                    method: "t.S/Stream".to_string(),
+                    json: Some(serde_json::json!({})),
+                    mode: GrpcMode::ServerStreaming,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+
+            let mut op = OperatorPolicy::default();
+            op.cidrs.allow_loopback = true;
+            let policy = op.intersect(&grpc_spec.safety);
+            let options = RunnerOptions {
+                grpc_descriptor_pool: Some(
+                    crate::protocols::load_descriptor_pool_from_proto_source("t.proto", PROTO)
+                        .unwrap(),
+                ),
+                ..Default::default()
+            };
+            let grpc_runner = ScenarioRunner::new_with_options(
+                grpc_spec,
+                policy,
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+                4,
+                options,
+            )
+            .await
+            .unwrap();
+            let summary = grpc_runner.run(false).await.unwrap();
+            assert!(summary.http_reqs_total >= 1);
+            let agg = grpc_runner.runtime.histogram_aggregator.lock().unwrap();
+            let ttfm_key = MetricKey {
+                scenario: "s1".to_string(),
+                step: "stream_step:ttfm".to_string(),
+                status_class: StatusClass::Success2xx,
+                phase_id: None,
+            };
+            let inter_key = MetricKey {
+                scenario: "s1".to_string(),
+                step: "stream_step:inter_msg".to_string(),
+                status_class: StatusClass::Success2xx,
+                phase_id: None,
+            };
+            assert!(
+                agg.by_key(&ttfm_key).is_some_and(|h| !h.is_empty()),
+                "expected stream_step:ttfm samples"
+            );
+            assert!(
+                agg.by_key(&inter_key).is_some_and(|h| !h.is_empty()),
+                "expected stream_step:inter_msg samples"
+            );
+            srv.abort();
+        }
+    }
+
+    #[cfg(feature = "scripting")]
+    #[tokio::test]
+    async fn account_step_outcome_after_response_skip_jump_and_abort() {
+        use crate::config::{
+            AbortOnConfig, ExtractConfig, HooksConfig, RhaiScriptSource, StepConfig,
+        };
+        use crate::engine::pacer::{IterationClock, IterationContext};
+
+        let make_hook_spec = |script: &str| {
+            let mut spec = base_runner_spec();
+            spec.safety.abort_on = Some(AbortOnConfig {
+                error_rate: 0.5,
+                window: "10s".to_string(),
+                min_samples: Some(2),
+            });
+            spec.scenarios[0].steps = vec![
+                StepConfig {
+                    name: Some("first".to_string()),
+                    get: Some("/first".to_string()),
+                    extract: [(
+                        "secret_tok".to_string(),
+                        ExtractConfig::json_path("$.secret_field", true),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    hooks: Some(HooksConfig {
+                        before_request: None,
+                        after_response: Some(RhaiScriptSource {
+                            script: Some(script.to_string()),
+                            path: None,
+                            wasm_path: None,
+                            wasm_inline: None,
+                        }),
+                        max_operations: None,
+                    }),
+                    ..Default::default()
+                },
+                StepConfig {
+                    name: Some("target_step".to_string()),
+                    get: Some("/target".to_string()),
+                    ..Default::default()
+                },
+            ];
+            spec
+        };
+
+        let stamp = PhaseStamp {
+            phase_id: 0,
+            record_metrics: true,
+        };
+        let now = Instant::now();
+
+        // 1. SkipStep: advances step_idx, records http_req_failed=0, calls abort_on.record(false)
+        {
+            let runner = build_accounting_test_runner(make_hook_spec("resp.skip();")).await;
+            let mut iter_ctx = IterationContext {
+                vu_id: 0,
+                iter_index: 0,
+                scheduled_at: None,
+                iter_start: now,
+                clock: IterationClock::new(None, now),
+            };
+            let mut ctx = crate::feeders::template::TemplateContext::new();
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut jump_count = 0usize;
+            let mut step_idx = 0usize;
+            let mut step_failed = false;
+            let mut aborted_by_extract = false;
+
+            let post = account_step_outcome(
+                make_accounting_ctx(&runner, stamp, now, 1, 0),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::Success(StepSuccessOutcome {
+                    latencies: PrimaryLatencies::Single(Duration::from_millis(3)),
+                    status_class: StatusClass::Success2xx,
+                    status_for_error: Some(200),
+                    hook_status: 200,
+                    extra_series: ExtraSeries::None,
+                    resp_hdrs: Vec::new(),
+                    resp_body_bytes: None,
+                    err_resp_body: None,
+                    json_body: None,
+                    hook_taint_json_override: None,
+                    hook_body_override: None,
+                    check_fn: |_| StepCheckResult::Passed,
+                }),
+            );
+            assert!(matches!(post, StepPostOutcome::NextStep));
+            assert_eq!(step_idx, 1);
+            assert_eq!(
+                runner
+                    .runtime
+                    .histogram_aggregator
+                    .lock()
+                    .unwrap()
+                    .recorded_counters()
+                    .http_req_failed,
+                0
+            );
+            // Because abort_on.record(false) recorded 1 success, 1 failure (1/2 = 0.5, not > 0.5) must not trip.
+            let tracker = runner.runtime.abort_on.as_ref().unwrap();
+            assert!(!tracker.record(true));
+        }
+
+        // 2. JumpTo: sets step_idx to target_step (1), records http_req_failed=0
+        {
+            let runner =
+                build_accounting_test_runner(make_hook_spec("resp.jump_to(\"target_step\");"))
+                    .await;
+            let mut iter_ctx = IterationContext {
+                vu_id: 0,
+                iter_index: 0,
+                scheduled_at: None,
+                iter_start: now,
+                clock: IterationClock::new(None, now),
+            };
+            let mut ctx = crate::feeders::template::TemplateContext::new();
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut jump_count = 0usize;
+            let mut step_idx = 0usize;
+            let mut step_failed = false;
+            let mut aborted_by_extract = false;
+
+            let post = account_step_outcome(
+                make_accounting_ctx(&runner, stamp, now, 1, 0),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::Success(StepSuccessOutcome {
+                    latencies: PrimaryLatencies::Single(Duration::from_millis(3)),
+                    status_class: StatusClass::Success2xx,
+                    status_for_error: Some(200),
+                    hook_status: 200,
+                    extra_series: ExtraSeries::None,
+                    resp_hdrs: Vec::new(),
+                    resp_body_bytes: None,
+                    err_resp_body: None,
+                    json_body: None,
+                    hook_taint_json_override: None,
+                    hook_body_override: None,
+                    check_fn: |_| StepCheckResult::Passed,
+                }),
+            );
+            assert!(matches!(post, StepPostOutcome::NextStep));
+            assert_eq!(step_idx, 1);
+            assert_eq!(
+                runner
+                    .runtime
+                    .histogram_aggregator
+                    .lock()
+                    .unwrap()
+                    .recorded_counters()
+                    .http_req_failed,
+                0
+            );
+        }
+
+        // 3. Hook abort: scrubs tainted secret extract from ErrorRingBuffer and records http_req_failed=1
+        {
+            let runner = build_accounting_test_runner(make_hook_spec(
+                "resp.abort_iteration(\"hook_abort\");",
+            ))
+            .await;
+            let mut iter_ctx = IterationContext {
+                vu_id: 0,
+                iter_index: 0,
+                scheduled_at: None,
+                iter_start: now,
+                clock: IterationClock::new(None, now),
+            };
+            let mut ctx = crate::feeders::template::TemplateContext::new();
+            let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
+            let mut jump_count = 0usize;
+            let mut step_idx = 0usize;
+            let mut step_failed = false;
+            let mut aborted_by_extract = false;
+
+            let secret_val = "synthetic-hook-abort-secret-val";
+            let body = format!("{{\"secret_field\":\"{secret_val}\"}}");
+            let json_val: Value = serde_json::from_str(&body).unwrap();
+
+            let post = account_step_outcome(
+                make_accounting_ctx(&runner, stamp, now, 1, 0),
+                StepAccountingState {
+                    iter_ctx: &mut iter_ctx,
+                    ctx: &mut ctx,
+                    taint_guard: &mut taint_guard,
+                    jump_count: &mut jump_count,
+                    step_idx: &mut step_idx,
+                    step_failed: &mut step_failed,
+                    aborted_by_extract: &mut aborted_by_extract,
+                },
+                StepOutcome::Success(StepSuccessOutcome {
+                    latencies: PrimaryLatencies::Single(Duration::from_millis(3)),
+                    status_class: StatusClass::Success2xx,
+                    status_for_error: Some(200),
+                    hook_status: 200,
+                    extra_series: ExtraSeries::None,
+                    resp_hdrs: Vec::new(),
+                    resp_body_bytes: Some(body.as_bytes()),
+                    err_resp_body: Some(body.as_bytes()),
+                    json_body: Some(json_val),
+                    hook_taint_json_override: None,
+                    hook_body_override: None,
+                    check_fn: |_| StepCheckResult::Passed,
+                }),
+            );
+            assert!(matches!(post, StepPostOutcome::BreakLoop));
+            assert_eq!(
+                runner
+                    .runtime
+                    .histogram_aggregator
+                    .lock()
+                    .unwrap()
+                    .recorded_counters()
+                    .http_req_failed,
+                1
+            );
+            let entries = runner.runtime.error_ring.snapshot();
+            assert_eq!(entries.len(), 1);
+            let snippet = entries[0].response_body_snippet.as_deref().unwrap_or("");
+            assert!(
+                !snippet.contains(secret_val),
+                "raw secret leaked: {snippet}"
+            );
+            assert!(
+                snippet.contains("[REDACTED]"),
+                "expected [REDACTED] in snippet: {snippet}"
+            );
+        }
     }
 }

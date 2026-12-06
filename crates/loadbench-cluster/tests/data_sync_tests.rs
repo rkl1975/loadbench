@@ -270,6 +270,7 @@ async fn coordinator_setup_auth_teardown_and_secret_set_propagate_to_workers() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
         })
         .await;
 

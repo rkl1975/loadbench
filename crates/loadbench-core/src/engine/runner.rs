@@ -700,6 +700,11 @@ pub struct RunnerOptions {
     /// `EffectivePolicy::max_estimated_cost_usd`.
     #[cfg(feature = "llm")]
     pub cost_ledger: Option<Arc<crate::safety::CostLedger>>,
+    /// Whether zero-work phases (e.g. `vus: 0`, `rate: 0`, `max_in_flight: Some(0)`, or `0`
+    /// gRPC/WS connections) should sleep for `schedule.duration()` (cancellable on shutdown)
+    /// instead of skipping immediately (`false` by default; enabled on cluster workers so
+    /// multi-phase timelines remain synchronized across workers).
+    pub sleep_zero_work_phases: bool,
 }
 
 impl std::fmt::Debug for RunnerOptions {
@@ -731,7 +736,8 @@ impl std::fmt::Debug for RunnerOptions {
             .field("disable_cert_watcher", &self.disable_cert_watcher)
             .field("has_aws_env", &self.aws_env.is_some())
             .field("feeder_shards", &self.feeder_shards)
-            .field("feeder_secret_files", &self.feeder_secret_files);
+            .field("feeder_secret_files", &self.feeder_secret_files)
+            .field("sleep_zero_work_phases", &self.sleep_zero_work_phases);
         #[cfg(feature = "llm")]
         s.field("has_cost_ledger", &self.cost_ledger.is_some());
         s.finish()
@@ -761,11 +767,19 @@ impl Default for RunnerOptions {
             feeder_secret_files: None,
             #[cfg(feature = "llm")]
             cost_ledger: None,
+            sleep_zero_work_phases: false,
         }
     }
 }
 
 impl RunnerOptions {
+    /// Set whether zero-work phases sleep for `schedule.duration()` instead of fast-skipping.
+    #[must_use]
+    pub const fn with_sleep_zero_work_phases(mut self, enabled: bool) -> Self {
+        self.sleep_zero_work_phases = enabled;
+        self
+    }
+
     /// Set the telemetry collector SSRF policy (Swarm Note N1).
     #[must_use]
     pub fn with_telemetry_ssrf_policy(mut self, policy: SsrfPolicy) -> Self {
@@ -1308,6 +1322,7 @@ pub struct ScenarioRunner {
     spec: Spec,
     effective_policy: EffectivePolicy,
     runtime: Arc<RunnerRuntime>,
+    sleep_zero_work_phases: bool,
 }
 
 impl ScenarioRunner {
@@ -1976,10 +1991,12 @@ impl ScenarioRunner {
             live_clock: Mutex::new(LiveRunClock::default()),
         });
 
+        let sleep_zero_work_phases = options.sleep_zero_work_phases;
         Ok(Self {
             spec,
             effective_policy,
             runtime,
+            sleep_zero_work_phases,
         })
     }
 
@@ -4615,6 +4632,35 @@ impl ScenarioRunner {
                 || (crate::config::spec_requires_ws(&self.spec)
                     && self.runtime.max_ws_connections == Some(0))
             {
+                if self.sleep_zero_work_phases {
+                    let phase_dur = schedule.duration();
+                    if !phase_dur.is_zero() {
+                        self.runtime.live_clock_mut().begin_phase(schedule);
+                        let mut d_rx = dispatch_cancel_rx.clone();
+                        let mut f_rx = force_cancel_rx.clone();
+                        if !*d_rx.borrow() && !*f_rx.borrow() {
+                            tokio::select! {
+                                biased;
+                                _ = tokio::time::sleep(phase_dur) => {}
+                                () = async {
+                                    while !*d_rx.borrow() {
+                                        if d_rx.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => {}
+                                () = async {
+                                    while !*f_rx.borrow() {
+                                        if f_rx.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => {}
+                            }
+                        }
+                        self.runtime.live_clock_mut().end_phase();
+                    }
+                }
                 continue;
             }
             let record_metrics = phase.record_metrics;
@@ -11778,5 +11824,100 @@ scenarios:
             .expect("signer constructed");
         let creds = signer.credentials().await.unwrap();
         assert_eq!(creds.access_key_id, "AKIDFILTERED00000001");
+    }
+
+    #[tokio::test]
+    async fn zero_work_phase_sleep_opt_in_preserves_default_fast_skip_and_cancels_on_shutdown() {
+        use crate::transport::{DnsMode, DnsResolver};
+
+        let mut spec = base_runner_spec();
+        spec.phases = vec![PhaseConfig {
+            name: "zero".to_owned(),
+            executor: ExecutorKind::ConstantVus,
+            vus: Some(1),
+            start_vus: None,
+            end_vus: None,
+            rate: None,
+            start_rate: None,
+            end_rate: None,
+            max_in_flight: Some(0),
+            duration: "200ms".to_owned(),
+            record_metrics: true,
+        }];
+        let policy = crate::safety::OperatorPolicy::default().intersect(&spec.safety);
+
+        // 1. Default RunnerOptions (`sleep_zero_work_phases: false`) fast-skips `max_in_flight: 0`.
+        let default_runner = ScenarioRunner::new_with_options(
+            spec.clone(),
+            policy.clone(),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let t0 = Instant::now();
+        let summary = default_runner.run(false).await.unwrap();
+        assert_eq!(summary.http_reqs_total, 0);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "default RunnerOptions must fast-skip zero-work phase, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Opt-in `with_sleep_zero_work_phases(true)` sleeps `schedule.duration()`.
+        let sleep_runner = ScenarioRunner::new_with_options(
+            spec.clone(),
+            policy.clone(),
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default().with_sleep_zero_work_phases(true),
+        )
+        .await
+        .unwrap();
+        let t1 = Instant::now();
+        let summary = sleep_runner.run(false).await.unwrap();
+        assert_eq!(summary.http_reqs_total, 0);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(150),
+            "sleep_zero_work_phases(true) must sleep phase duration, took {:?}",
+            t1.elapsed()
+        );
+
+        // 3. Opt-in sleep cancels promptly on shutdown signal.
+        let mut long_spec = spec;
+        long_spec.phases[0].duration = "5s".to_owned();
+        let cancel_runner = ScenarioRunner::new_with_options(
+            long_spec,
+            policy,
+            None,
+            Redactor::new(),
+            TransportConfig::default(),
+            Arc::new(DnsResolver::new(DnsMode::Cache).unwrap()),
+            4,
+            RunnerOptions::default().with_sleep_zero_work_phases(true),
+        )
+        .await
+        .unwrap();
+        let t2 = Instant::now();
+        let ((), run_res) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                cancel_runner.shutdown_signal().trigger_graceful_stop();
+            },
+            cancel_runner.run(false),
+        );
+        let _ = run_res.unwrap();
+        assert!(
+            t2.elapsed() < Duration::from_millis(500),
+            "zero-work phase sleep must cancel promptly on shutdown, took {:?}",
+            t2.elapsed()
+        );
     }
 }

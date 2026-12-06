@@ -50,6 +50,7 @@ fn start_cmd(run_id: &str, cap: Option<u64>) -> StartRunCommand {
         llm_operator_pricing: Vec::new(),
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
+        phase_allocations: Vec::new(),
     }
 }
 
@@ -509,6 +510,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);

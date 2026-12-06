@@ -21,7 +21,7 @@ object-store = ["loadbench-core/object-store"]
 arc-swap.workspace = true
 hdrhistogram.workspace = true
 loadbench-core = { path = "../loadbench-core" }
-prost = "0.13"
+prost = "0.14"
 rcgen.workspace = true
 ring = "0.17"
 rustls.workspace = true
@@ -32,15 +32,16 @@ subtle = "2.6"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream = "0.1"
-tonic = { version = "0.13", default-features = false, features = ["tls-ring", "transport", "router", "codegen", "prost"] }
+tonic = { version = "0.14", default-features = false, features = ["tls-ring", "transport", "router", "codegen"] }
+tonic-prost = "0.14"
 url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
 
 [build-dependencies]
-protox = "0.8"
-tonic-build = "0.13"
+protox = "0.10"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 futures-util.workspace = true

@@ -129,6 +129,7 @@ fn start_cmd(run_id: &str) -> StartRunCommand {
         llm_operator_pricing: Vec::new(),
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
+        phase_allocations: Vec::new(),
     }
 }
 

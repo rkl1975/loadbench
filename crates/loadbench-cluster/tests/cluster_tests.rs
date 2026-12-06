@@ -237,6 +237,7 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -517,6 +518,7 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -1477,6 +1479,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -1818,6 +1821,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -1955,6 +1959,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -2117,6 +2122,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -2475,6 +2481,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -2643,6 +2650,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -2749,6 +2757,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -2998,6 +3007,7 @@ scenarios:
                     llm_operator_pricing: Vec::new(),
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
+                    phase_allocations: Vec::new(),
                     ..StartRunCommand::default()
                 })
                 .await;
@@ -3075,6 +3085,7 @@ scenarios:
                     llm_operator_pricing: Vec::new(),
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
+                    phase_allocations: Vec::new(),
                     ..StartRunCommand::default()
                 })
                 .await;
@@ -3227,6 +3238,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -3371,6 +3383,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -3633,6 +3646,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -3893,6 +3907,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -4364,6 +4379,7 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -4742,6 +4758,7 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -4886,6 +4903,7 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -5065,6 +5083,7 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -5290,6 +5309,7 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -5495,6 +5515,7 @@ async fn workers_without_llm_are_refused_for_llm_specs() {
                 feeder_sharding: true,
                 object_store: false,
                 ceiling_presence: true,
+                per_phase_sharding: true,
             }),
         })
         .await
@@ -5599,6 +5620,7 @@ async fn required_spec_features_and_policy_parity_enforce_llm_for_cost_controls(
                 feeder_sharding: true,
                 object_store: false,
                 ceiling_presence: true,
+                per_phase_sharding: true,
             }),
         })
         .await
@@ -5753,6 +5775,7 @@ scenarios:
                 feeder_sharding: true,
                 object_store: false,
                 ceiling_presence: true,
+                per_phase_sharding: true,
             }),
         })
         .await
@@ -5812,6 +5835,7 @@ scenarios:
                 feeder_sharding: true,
                 object_store: true,
                 ceiling_presence: true,
+                per_phase_sharding: true,
             }),
         })
         .await
@@ -6112,6 +6136,7 @@ scenarios:
             llm_operator_pricing: Vec::new(),
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
             ..StartRunCommand::default()
         })
         .await
@@ -6307,6 +6332,7 @@ scenarios:
         llm_operator_pricing: Vec::new(),
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
+        phase_allocations: Vec::new(),
         ..StartRunCommand::default()
     };
     let cmd_dbg = format!("{cmd:?}");

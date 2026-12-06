@@ -113,6 +113,8 @@ struct RegisteredWorker {
     features: CompiledFeatures,
     /// Worker reported `CompiledFeatures.feeder_sharding` (M9 #151).
     feeder_sharding: bool,
+    /// Worker reported `CompiledFeatures.per_phase_sharding` (#235).
+    per_phase_sharding: bool,
 }
 
 /// Shared coordinator state.
@@ -1025,6 +1027,11 @@ impl CoordinatorState {
         ClusterError,
     > {
         let required = Self::required_features_for_start_cmd(template)?;
+        let parsed_spec: Option<Spec> = if template.spec_yaml.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<Spec>(&template.spec_yaml).ok()
+        };
 
         let mut workers = self.workers.write().await;
         let mut merger = self.merger.lock().await;
@@ -1097,6 +1104,24 @@ impl CoordinatorState {
                     worker_id: (*worker_id).clone(),
                     feature: "ceiling-presence".to_string(),
                     capability: "max_rps/max_in_flight ceiling presence".to_string(),
+                });
+            }
+        }
+
+        if let Some(spec) = parsed_spec.as_ref()
+            && spec.phases.len() > 1
+        {
+            let mut lacking: Vec<&String> = workers
+                .iter()
+                .filter(|(_, w)| !w.per_phase_sharding)
+                .map(|(id, _)| id)
+                .collect();
+            lacking.sort();
+            if let Some(worker_id) = lacking.first() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id: (*worker_id).clone(),
+                    feature: "per-phase-sharding".to_string(),
+                    capability: "deterministic per-phase sharding".to_string(),
                 });
             }
         }
@@ -1325,6 +1350,31 @@ impl CoordinatorState {
         }
         let worker_cost_cap =
             shard_cost_cap_nano(template.max_estimated_cost_nano_usd, slices.len());
+        let phase_allocs_by_worker: HashMap<String, Vec<crate::pb::PhaseAllocation>> =
+            if !template.spec_yaml.trim().is_empty()
+                && let Ok(spec) = serde_json::from_str::<Spec>(&template.spec_yaml)
+            {
+                crate::coordinator::compute_worker_phase_allocations(&spec, slices)
+                    .into_iter()
+                    .map(|(wid, allocs)| {
+                        let pb_allocs = allocs
+                            .into_iter()
+                            .map(|a| crate::pb::PhaseAllocation {
+                                vus: a.vus,
+                                start_vus: a.start_vus,
+                                end_vus: a.end_vus,
+                                rate: a.rate,
+                                start_rate: a.start_rate,
+                                end_rate: a.end_rate,
+                                max_in_flight: a.max_in_flight,
+                            })
+                            .collect();
+                        (wid, pb_allocs)
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         let mut delivered = 0u32;
         for (tx, slice) in targets {
             let seq = self.command_seq.fetch_add(1, Ordering::SeqCst);
@@ -1354,6 +1404,10 @@ impl CoordinatorState {
                         .cloned()
                         .unwrap_or_default(),
                     feeder_secrets: template.feeder_secrets.clone(),
+                    phase_allocations: phase_allocs_by_worker
+                        .get(&slice.worker_id)
+                        .cloned()
+                        .unwrap_or_default(),
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {
@@ -1795,6 +1849,7 @@ impl ClusterService for CoordinatorService {
         let hb_ms = u64::try_from(self.state.heartbeat_interval.as_millis()).unwrap_or(5_000);
         let lease_ms = hb_ms.saturating_mul(3);
         let feeder_sharding = req.features.as_ref().is_some_and(|f| f.feeder_sharding);
+        let per_phase_sharding = req.features.as_ref().is_some_and(|f| f.per_phase_sharding);
         let features = req
             .features
             .map(|f| CompiledFeatures {
@@ -1878,6 +1933,7 @@ impl ClusterService for CoordinatorService {
                 w.last_heartbeat_unix_ms = unix_ms_now();
                 w.features = features;
                 w.feeder_sharding = feeder_sharding;
+                w.per_phase_sharding = per_phase_sharding;
             })
             .or_insert(RegisteredWorker {
                 control_tx: None,
@@ -1886,6 +1942,7 @@ impl ClusterService for CoordinatorService {
                 sent_requests: 0,
                 features,
                 feeder_sharding,
+                per_phase_sharding,
             });
         drop(workers);
         drop(bound);
@@ -2042,6 +2099,7 @@ impl ClusterService for CoordinatorService {
         let mut stream = request.into_inner();
         let mut last_seq = 0u64;
         let mut saw_frame = false;
+        let mut final_worker_id: Option<String> = None;
 
         while let Some(msg) = stream.message().await? {
             saw_frame = true;
@@ -2050,9 +2108,12 @@ impl ClusterService for CoordinatorService {
             let outcome = {
                 let mut merger = self.state.merger.lock().await;
                 merger
-                    .merge_delta_with_redactor(&msg, Some(&self.state.redactor))
+                    .merge_delta_with_redactor_opt(&msg, Some(&self.state.redactor), false)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?
             };
+            if msg.is_final {
+                final_worker_id = Some(msg.worker_id.clone());
+            }
             if outcome == MergeOutcome::Merged {
                 self.state
                     .total_http_reqs
@@ -2092,6 +2153,14 @@ impl ClusterService for CoordinatorService {
             return Err(Status::invalid_argument(
                 "metrics stream closed without any MetricsDeltaMsg frames",
             ));
+        }
+
+        if let Some(worker_id) = final_worker_id {
+            self.state
+                .merger
+                .lock()
+                .await
+                .mark_worker_finished(worker_id);
         }
 
         Ok(Response::new(MetricsAck {
@@ -2821,6 +2890,9 @@ pub struct WorkerSessionOptions {
     pub tls_ca_pem: Option<Vec<u8>>,
     /// Periodic `StreamMetrics` delta flush interval (defaults to `200ms`).
     pub metrics_flush_interval: Option<Duration>,
+    /// Bounded deadline to wait for the coordinator's final `MetricsAck` after closing the
+    /// metrics stream (defaults to `10s`).
+    pub metrics_ack_timeout: Option<Duration>,
 }
 
 /// Configuration for bounded coordinator connection retries during cluster startup.
@@ -3124,6 +3196,7 @@ pub async fn run_worker_session_with_options(
             feeder_sharding: true,
             object_store: compiled.object_store,
             ceiling_presence: compiled.ceiling_presence,
+            per_phase_sharding: true,
         }),
     });
     if !token.is_empty()
@@ -3624,6 +3697,66 @@ pub fn apply_slice_to_worker_spec(
     }
 }
 
+/// Apply coordinator-computed per-phase allocations directly to `spec.phases` (preserving
+/// exact aggregate phase targets across workers), while still clamping `max_in_flight` and
+/// `safety.max_rps` against the worker's effective slice ceilings.
+pub fn apply_phase_allocations_to_worker_spec(
+    spec: &mut Spec,
+    phase_allocations: &[crate::pb::PhaseAllocation],
+    clamped_in_flight: Option<u64>,
+    clamped_max_rps: Option<u64>,
+) {
+    use loadbench_core::config::ExecutorKind;
+
+    for (phase, alloc) in spec.phases.iter_mut().zip(phase_allocations.iter()) {
+        match phase.executor {
+            ExecutorKind::ConstantVus => {
+                if let Some(v) = alloc.vus {
+                    phase.vus = Some(v);
+                }
+            }
+            ExecutorKind::RampingVus => {
+                if let Some(v) = alloc.start_vus {
+                    phase.start_vus = Some(v);
+                }
+                if let Some(v) = alloc.end_vus {
+                    phase.end_vus = Some(v);
+                }
+            }
+            ExecutorKind::ConstantArrivalRate => {
+                if let Some(r) = alloc.rate {
+                    phase.rate = Some(r);
+                }
+            }
+            ExecutorKind::RampingArrivalRate => {
+                if let Some(r) = alloc.start_rate {
+                    phase.start_rate = Some(r);
+                }
+                if let Some(r) = alloc.end_rate {
+                    phase.end_rate = Some(r);
+                }
+            }
+        }
+        if let Some(mif) = alloc.max_in_flight {
+            phase.max_in_flight = Some(mif);
+        }
+        if let Some(in_flight) = clamped_in_flight {
+            phase.max_in_flight = Some(phase.max_in_flight.map_or(in_flight, |v| v.min(in_flight)));
+        }
+    }
+
+    if let Some(max_rps) = clamped_max_rps {
+        spec.safety.max_rps = Some(spec.safety.max_rps.map_or(max_rps, |v| v.min(max_rps)));
+    }
+    if let Some(in_flight) = clamped_in_flight {
+        spec.safety.max_in_flight = Some(
+            spec.safety
+                .max_in_flight
+                .map_or(in_flight, |v| v.min(in_flight)),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_worker_spec_run(
     mut client: ClusterServiceClient<tonic::transport::Channel>,
@@ -3765,13 +3898,24 @@ async fn execute_worker_spec_run(
         None
     };
 
-    apply_slice_to_worker_spec(
-        &mut worker_spec,
-        clamped_rate,
-        start.vus,
-        clamped_in_flight,
-        clamped_max_rps,
-    );
+    if !start.phase_allocations.is_empty()
+        && start.phase_allocations.len() == worker_spec.phases.len()
+    {
+        apply_phase_allocations_to_worker_spec(
+            &mut worker_spec,
+            &start.phase_allocations,
+            clamped_in_flight,
+            clamped_max_rps,
+        );
+    } else {
+        apply_slice_to_worker_spec(
+            &mut worker_spec,
+            clamped_rate,
+            start.vus,
+            clamped_in_flight,
+            clamped_max_rps,
+        );
+    }
 
     #[cfg(feature = "protocols")]
     let preloaded_descriptor_pool = if let Some(bundle) = &start.proto_bundle {
@@ -3867,7 +4011,8 @@ async fn execute_worker_spec_run(
         .with_feeder_secret_files(
             loadbench_core::engine::secret_files::SecretFileSource::preloaded(feeder_secret_files),
         )
-        .with_shared_vars(runtime_state.secret_store.shared_vars().clone());
+        .with_shared_vars(runtime_state.secret_store.shared_vars().clone())
+        .with_sleep_zero_work_phases(true);
     if deny_aws_env {
         runner_options = runner_options.with_aws_env(Arc::new(|_| None));
     }
@@ -3939,7 +4084,7 @@ async fn execute_worker_spec_run(
     let (metrics_tx, metrics_rx) = mpsc::channel::<MetricsDeltaMsg>(64);
     let mut stream_client = client.clone();
     let stream_token = runtime_state.session_token();
-    let stream_handle = tokio::spawn(async move {
+    let mut stream_handle = tokio::spawn(async move {
         stream_client
             .stream_metrics(with_session_token(
                 Request::new(ReceiverStream::new(metrics_rx)),
@@ -3953,6 +4098,9 @@ async fn execute_worker_spec_run(
         .metrics_flush_interval
         .unwrap_or(Duration::from_millis(200))
         .max(Duration::from_millis(20));
+    let ack_timeout = session_options
+        .metrics_ack_timeout
+        .unwrap_or(Duration::from_secs(10));
 
     let (stop_metrics_tx, mut stop_metrics_rx) = watch::channel(false);
     let periodic_runner = Arc::clone(&runner);
@@ -3999,16 +4147,61 @@ async fn execute_worker_spec_run(
     let _ = stop_metrics_tx.send(true);
     let _ = periodic_handle.await;
 
-    let final_elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let final_msg = {
-        let mut ext = extractor.lock().await;
-        ext.extract_from_runner(&runner, &worker_id, &start.run_id, final_elapsed_ms, true)
-    };
-    if let Ok(Some(msg)) = final_msg {
-        let _ = metrics_tx.send(msg).await;
+    let metrics_upload_res: Result<(), ClusterError> = async {
+        let final_elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let final_msg = {
+            let mut ext = extractor.lock().await;
+            ext.extract_from_runner(&runner, &worker_id, &start.run_id, final_elapsed_ms, true)
+        }
+        .map_err(|e| ClusterError::MetricsAck(format!("final delta extraction failed: {e}")))?
+        .ok_or_else(|| {
+            ClusterError::MetricsAck("final delta extraction returned no frame".to_string())
+        })?;
+
+        let final_seq = final_msg.bucket_seq;
+        let send_failed = metrics_tx.send(final_msg).await.is_err();
+        drop(metrics_tx);
+
+        let stream_resp = match tokio::time::timeout(ack_timeout, &mut stream_handle).await {
+            Ok(Ok(Ok(resp))) => {
+                if send_failed {
+                    return Err(ClusterError::MetricsAck(
+                        "metrics stream closed before accepting final delta".to_string(),
+                    ));
+                }
+                resp
+            }
+            Ok(Ok(Err(status))) => return Err(ClusterError::RpcStatus(Box::new(status))),
+            Ok(Err(join_err)) => {
+                return Err(ClusterError::MetricsAck(format!(
+                    "metrics stream task failed: {join_err}"
+                )));
+            }
+            Err(_) => {
+                stream_handle.abort();
+                let _ = stream_handle.await;
+                return Err(ClusterError::MetricsAck(format!(
+                    "timed out after {ack_timeout:?} waiting for final MetricsAck"
+                )));
+            }
+        };
+
+        let ack = stream_resp.into_inner();
+        if !ack.accepted {
+            return Err(ClusterError::MetricsAck(format!(
+                "coordinator rejected final metrics (last_bucket_seq={}, expected>={final_seq})",
+                ack.last_bucket_seq
+            )));
+        }
+        if ack.last_bucket_seq < final_seq {
+            return Err(ClusterError::MetricsAck(format!(
+                "stale final MetricsAck: last_bucket_seq={} < final_seq={final_seq}",
+                ack.last_bucket_seq
+            )));
+        }
+        Ok(())
     }
-    drop(metrics_tx);
-    let _ = stream_handle.await;
+    .await;
 
     if runtime_state.is_current_run(run_generation) {
         *runtime_state
@@ -4016,9 +4209,15 @@ async fn execute_worker_spec_run(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ClientCertReloadState::default();
     }
-    runtime_state.complete_run(run_generation);
 
-    run_res.map(|_| ()).map_err(ClusterError::Runner)
+    match (run_res, metrics_upload_res) {
+        (Err(runner_err), _) => Err(ClusterError::Runner(runner_err)),
+        (Ok(_), Err(upload_err)) => Err(upload_err),
+        (Ok(_), Ok(())) => {
+            runtime_state.complete_run(run_generation);
+            Ok(())
+        }
+    }
 }
 
 /// Resolve `spec.grpc` once on the coordinator into a bounded [`ProtoBundleData`]
@@ -4777,6 +4976,7 @@ scenarios:
                     llm_operator_pricing: pricing,
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
+                    phase_allocations: Vec::new(),
                 },
                 1,
                 Some(1),
@@ -5018,5 +5218,479 @@ mod ceiling_presence_tests {
         assert_eq!(positive_capped.phases[0].max_in_flight, Some(4));
         assert_eq!(positive_capped.safety.max_in_flight, Some(4));
         assert_eq!(positive_capped.safety.max_rps, Some(3));
+    }
+}
+
+#[cfg(test)]
+mod metrics_ack_and_sharding_tests {
+    use super::*;
+    use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+
+    #[derive(Clone, Copy)]
+    enum MockStreamMode {
+        Unavailable,
+        RejectedAck,
+        StaleAck,
+        HangPastDeadline,
+        AcceptValid,
+    }
+
+    struct MockMetricsClusterService {
+        mode: MockStreamMode,
+    }
+
+    #[tonic::async_trait]
+    impl crate::pb::cluster_service_server::ClusterService for MockMetricsClusterService {
+        type ControlStreamStream =
+            tokio_stream::wrappers::ReceiverStream<Result<ControlCommand, Status>>;
+        type StreamFeederBundleStream =
+            tokio_stream::wrappers::ReceiverStream<Result<crate::pb::FeederBundleChunk, Status>>;
+        type StreamProtoBundleStream =
+            tokio_stream::wrappers::ReceiverStream<Result<crate::pb::ProtoBundleChunk, Status>>;
+        type StreamWasmBundleStream =
+            tokio_stream::wrappers::ReceiverStream<Result<crate::pb::WasmBundleChunk, Status>>;
+        type ObserveClusterStream =
+            tokio_stream::wrappers::ReceiverStream<Result<crate::pb::ClusterLiveEvent, Status>>;
+
+        async fn register_worker(
+            &self,
+            _request: Request<RegisterWorkerRequest>,
+        ) -> Result<Response<RegisterWorkerResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn heartbeat(
+            &self,
+            _request: Request<HeartbeatRequest>,
+        ) -> Result<Response<HeartbeatResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn control_stream(
+            &self,
+            _request: Request<ControlSubscribeRequest>,
+        ) -> Result<Response<Self::ControlStreamStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stream_metrics(
+            &self,
+            request: Request<tonic::Streaming<MetricsDeltaMsg>>,
+        ) -> Result<Response<MetricsAck>, Status> {
+            let mut stream = request.into_inner();
+            let mut last_seq = 0u64;
+            match self.mode {
+                MockStreamMode::Unavailable => {
+                    return Err(Status::unavailable("coordinator shutting down"));
+                }
+                MockStreamMode::HangPastDeadline => {
+                    while let Ok(Some(_)) = stream.message().await {}
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return Ok(Response::new(MetricsAck {
+                        last_bucket_seq: last_seq,
+                        accepted: true,
+                    }));
+                }
+                MockStreamMode::RejectedAck
+                | MockStreamMode::StaleAck
+                | MockStreamMode::AcceptValid => {
+                    while let Some(msg) = stream.message().await? {
+                        last_seq = msg.bucket_seq;
+                    }
+                }
+            }
+            match self.mode {
+                MockStreamMode::RejectedAck => Ok(Response::new(MetricsAck {
+                    last_bucket_seq: last_seq,
+                    accepted: false,
+                })),
+                MockStreamMode::StaleAck => Ok(Response::new(MetricsAck {
+                    last_bucket_seq: last_seq.saturating_sub(1),
+                    accepted: true,
+                })),
+                MockStreamMode::AcceptValid => Ok(Response::new(MetricsAck {
+                    last_bucket_seq: last_seq,
+                    accepted: true,
+                })),
+                MockStreamMode::Unavailable | MockStreamMode::HangPastDeadline => unreachable!(),
+            }
+        }
+
+        async fn scale_rate(
+            &self,
+            _request: Request<ScaleRateRequest>,
+        ) -> Result<Response<ControlAck>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn pause(
+            &self,
+            _request: Request<PauseRequest>,
+        ) -> Result<Response<ControlAck>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn resume(
+            &self,
+            _request: Request<ResumeRequest>,
+        ) -> Result<Response<ControlAck>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop(
+            &self,
+            _request: Request<StopRequest>,
+        ) -> Result<Response<ControlAck>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn force_stop(
+            &self,
+            _request: Request<StopRequest>,
+        ) -> Result<Response<ControlAck>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stream_feeder_bundle(
+            &self,
+            _request: Request<crate::pb::FeederBundleRequest>,
+        ) -> Result<Response<Self::StreamFeederBundleStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stream_proto_bundle(
+            &self,
+            _request: Request<crate::pb::ProtoBundleRequest>,
+        ) -> Result<Response<Self::StreamProtoBundleStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stream_wasm_bundle(
+            &self,
+            _request: Request<crate::pb::WasmBundleRequest>,
+        ) -> Result<Response<Self::StreamWasmBundleStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn lease_unique_batch(
+            &self,
+            _request: Request<crate::pb::LeaseUniqueBatchRequest>,
+        ) -> Result<Response<crate::pb::LeaseUniqueBatchResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn ack_unique_batch(
+            &self,
+            _request: Request<crate::pb::AckUniqueBatchRequest>,
+        ) -> Result<Response<crate::pb::AckUniqueBatchResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn observe_cluster(
+            &self,
+            _request: Request<crate::pb::ObserveClusterRequest>,
+        ) -> Result<Response<Self::ObserveClusterStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    async fn spawn_mock_cluster(
+        mode: MockStreamMode,
+    ) -> (
+        ClusterServiceClient<tonic::transport::Channel>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    crate::pb::cluster_service_server::ClusterServiceServer::new(
+                        MockMetricsClusterService { mode },
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let client = ClusterServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        (client, handle)
+    }
+
+    fn zero_work_spec_json(with_failing_setup: bool) -> (String, String) {
+        let setup_yaml = if with_failing_setup {
+            "setup:\n  - get: \"http://127.0.0.1:1/fail\"\n"
+        } else {
+            ""
+        };
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:1\"\n{setup_yaml}phases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    max_in_flight: 0\n    duration: \"10ms\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n"
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let target = spec.target.clone();
+        let worker_spec = crate::data_sync::prepare_worker_spec(&spec).unwrap();
+        let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+        (target, spec_yaml)
+    }
+
+    fn test_start_cmd(target_url: String, spec_yaml: String) -> StartRunCommand {
+        StartRunCommand {
+            run_id: "r-ack".to_string(),
+            target_url,
+            rate_per_sec: 0,
+            vus: 1,
+            max_in_flight: 0,
+            max_rps: 0,
+            max_in_flight_limit: Some(0),
+            max_rps_limit: None,
+            duration_ms: 10,
+            start_at_unix_ms: 0,
+            global_vu_offset: 0,
+            spec_yaml,
+            proto_bundle: None,
+            connections: None,
+            max_estimated_cost_nano_usd: None,
+            llm_operator_managed: false,
+            llm_operator_pricing: Vec::new(),
+            feeder_shards: Vec::new(),
+            feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_requires_final_metrics_ack_before_recording_completion() {
+        let (target, spec_yaml) = zero_work_spec_json(false);
+
+        for mode in [
+            MockStreamMode::Unavailable,
+            MockStreamMode::RejectedAck,
+            MockStreamMode::StaleAck,
+            MockStreamMode::HangPastDeadline,
+        ] {
+            let (client, srv_handle) = spawn_mock_cluster(mode).await;
+            let runtime_state = Arc::new(WorkerRuntimeState::new("w1"));
+            let (_tx, rx) = watch::channel(false);
+            let opts = WorkerSessionOptions {
+                metrics_ack_timeout: Some(Duration::from_millis(120)),
+                ..Default::default()
+            };
+            let err = execute_worker_spec_run(
+                client,
+                "w1".to_string(),
+                WorkerPolicyCeiling::default(),
+                Arc::clone(&runtime_state),
+                test_start_cmd(target.clone(), spec_yaml.clone()),
+                0,
+                Some(0),
+                None,
+                None,
+                opts,
+                rx,
+                0,
+            )
+            .await
+            .expect_err("worker must fail when MetricsAck is missing/rejected/stale/timed out");
+
+            assert!(
+                !runtime_state.run_completed.load(Ordering::SeqCst),
+                "run_completed must remain false on ack failure"
+            );
+            assert!(
+                crate::worker_reset::is_recoverable_session_error(&err),
+                "transient metrics upload/ack failure must be recoverable: {err:?}"
+            );
+            srv_handle.abort();
+        }
+
+        // Valid MetricsAck marks run_completed = true.
+        let (client, srv_handle) = spawn_mock_cluster(MockStreamMode::AcceptValid).await;
+        let runtime_state = Arc::new(WorkerRuntimeState::new("w1"));
+        let (_tx, rx) = watch::channel(false);
+        execute_worker_spec_run(
+            client,
+            "w1".to_string(),
+            WorkerPolicyCeiling::default(),
+            Arc::clone(&runtime_state),
+            test_start_cmd(target, spec_yaml),
+            0,
+            Some(0),
+            None,
+            None,
+            WorkerSessionOptions::default(),
+            rx,
+            0,
+        )
+        .await
+        .expect("valid MetricsAck must succeed");
+        assert!(runtime_state.run_completed.load(Ordering::SeqCst));
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_failure_preserves_cluster_error_runner_and_does_not_complete_run() {
+        let yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:1\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    max_in_flight: 0\n    duration: \"10ms\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/fail\"\n";
+        let spec = validate_str_with_env(yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let target = spec.target.clone();
+        let mut worker_spec = crate::data_sync::prepare_worker_spec(&spec).unwrap();
+        // Force `runner.run(false)` to fail in `build_phase_schedule` with `RunnerError::Config`.
+        worker_spec.phases[0].duration = "invalid-duration".to_string();
+        let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+
+        let (client, srv_handle) = spawn_mock_cluster(MockStreamMode::Unavailable).await;
+        let runtime_state = Arc::new(WorkerRuntimeState::new("w1"));
+        let (_tx, rx) = watch::channel(false);
+        let cmd = test_start_cmd(target, spec_yaml);
+        let err = execute_worker_spec_run(
+            client,
+            "w1".to_string(),
+            WorkerPolicyCeiling::default(),
+            Arc::clone(&runtime_state),
+            cmd,
+            0,
+            Some(0),
+            None,
+            None,
+            WorkerSessionOptions::default(),
+            rx,
+            0,
+        )
+        .await
+        .expect_err("dual failure must return Err");
+
+        assert!(
+            matches!(err, ClusterError::Runner(_)),
+            "dual failure must preserve ClusterError::Runner, got {err:?}"
+        );
+        assert!(!runtime_state.run_completed.load(Ordering::SeqCst));
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn coordinator_feature_parity_rejects_old_worker_on_multiphase_but_allows_single_phase() {
+        let single_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 2\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n";
+        let multi_yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"1s\"\n  - name: \"p2\"\n    executor: \"constant-vus\"\n    vus: 2\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n";
+
+        let state = Arc::new(CoordinatorState::new(
+            "r-parity",
+            Duration::from_secs(5),
+            None,
+        ));
+        let (tx, _rx) = mpsc::channel(8);
+        {
+            let mut workers = state.workers.write().await;
+            workers.insert(
+                "w-old".to_string(),
+                RegisteredWorker {
+                    control_tx: Some(tx),
+                    last_heartbeat_unix_ms: unix_ms_now(),
+                    active_vus: 0,
+                    sent_requests: 0,
+                    features: CompiledFeatures::current(),
+                    feeder_sharding: true,
+                    per_phase_sharding: false,
+                },
+            );
+        }
+
+        let multi_spec = validate_str_with_env(multi_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let multi_cmd = StartRunCommand {
+            run_id: "r-parity".to_string(),
+            target_url: multi_spec.target.clone(),
+            vus: 2,
+            spec_yaml: serde_json::to_string(&multi_spec).unwrap(),
+            ..StartRunCommand::default()
+        };
+        let err = state
+            .prepare_start_run_slices_checked(
+                &multi_cmd,
+                ClusterWorkload {
+                    rate_per_sec: 0,
+                    vus: 2,
+                    max_in_flight: None,
+                    max_rps: None,
+                    connections: None,
+                },
+                unix_ms_now(),
+                false,
+            )
+            .await
+            .expect_err("multi-phase spec must reject worker without per_phase_sharding");
+        assert!(matches!(
+            err,
+            ClusterError::FeatureParityMismatch {
+                ref worker_id,
+                ref feature,
+                ..
+            } if worker_id == "w-old" && feature == "per-phase-sharding"
+        ));
+
+        let single_spec = validate_str_with_env(single_yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let single_cmd = StartRunCommand {
+            run_id: "r-parity".to_string(),
+            target_url: single_spec.target.clone(),
+            vus: 2,
+            spec_yaml: serde_json::to_string(&single_spec).unwrap(),
+            ..StartRunCommand::default()
+        };
+        state
+            .prepare_start_run_slices_checked(
+                &single_cmd,
+                ClusterWorkload {
+                    rate_per_sec: 0,
+                    vus: 2,
+                    max_in_flight: None,
+                    max_rps: None,
+                    connections: None,
+                },
+                unix_ms_now(),
+                false,
+            )
+            .await
+            .expect("single-phase spec must remain backward-compatible for older workers");
+    }
+
+    #[test]
+    fn apply_phase_allocations_to_worker_spec_applies_exact_phase_targets_and_clamps_ceilings() {
+        let yaml = "version: \"1\"\nkind: \"http\"\ntarget: \"http://127.0.0.1:8080\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    max_in_flight: 10\n    duration: \"1s\"\n  - name: \"p2\"\n    executor: \"ramping-arrival-rate\"\n    start_rate: 2\n    end_rate: 10\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n";
+        let mut spec = validate_str_with_env(yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let allocs = vec![
+            crate::pb::PhaseAllocation {
+                vus: Some(0),
+                max_in_flight: Some(4),
+                ..Default::default()
+            },
+            crate::pb::PhaseAllocation {
+                start_rate: Some(1),
+                end_rate: Some(3),
+                max_in_flight: None,
+                ..Default::default()
+            },
+        ];
+        apply_phase_allocations_to_worker_spec(&mut spec, &allocs, Some(3), Some(5));
+        assert_eq!(spec.phases[0].vus, Some(0));
+        assert_eq!(spec.phases[0].max_in_flight, Some(3));
+        assert_eq!(spec.phases[1].start_rate, Some(1));
+        assert_eq!(spec.phases[1].end_rate, Some(3));
+        assert_eq!(spec.phases[1].max_in_flight, Some(3));
+        assert_eq!(spec.safety.max_rps, Some(5));
+        assert_eq!(spec.safety.max_in_flight, Some(3));
     }
 }

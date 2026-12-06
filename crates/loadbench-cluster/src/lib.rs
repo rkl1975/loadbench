@@ -64,6 +64,7 @@ pub mod pb {
                 .field("llm_operator_pricing", &self.llm_operator_pricing)
                 .field("feeder_shards", &self.feeder_shards)
                 .field("feeder_secrets", &self.feeder_secrets)
+                .field("phase_allocations", &self.phase_allocations)
                 .finish()
         }
     }
@@ -201,6 +202,9 @@ pub enum ClusterError {
 
     #[error("runner error: {0}")]
     Runner(#[from] loadbench_core::engine::RunnerError),
+
+    #[error("metrics upload/ack failed: {0}")]
+    MetricsAck(String),
 }
 
 impl From<tonic::Status> for ClusterError {

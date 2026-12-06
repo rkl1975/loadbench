@@ -804,6 +804,7 @@ scenarios:
                 feeder_sharding: true,
                 object_store: false,
                 ceiling_presence: true,
+                per_phase_sharding: true,
             }),
         })
         .await;

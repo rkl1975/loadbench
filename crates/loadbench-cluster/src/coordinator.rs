@@ -156,6 +156,101 @@ pub fn shard_workload(workload: ClusterWorkload, worker_ids: &[String]) -> Vec<W
         .collect()
 }
 
+/// Per-phase deterministic worker allocation computed by the coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkerPhaseAllocation {
+    pub vus: Option<u64>,
+    pub start_vus: Option<u64>,
+    pub end_vus: Option<u64>,
+    pub rate: Option<u64>,
+    pub start_rate: Option<u64>,
+    pub end_rate: Option<u64>,
+    pub max_in_flight: Option<u64>,
+}
+
+/// Compute deterministic per-phase allocations for each worker in `slices` (ordered
+/// identically to `slices`).
+///
+/// For each phase in `spec.phases`, the sum across all workers of every active phase field
+/// (`vus`, `start_vus`, `end_vus`, `rate`, `start_rate`, `end_rate`, and `max_in_flight` when
+/// `Some`) equals the spec's phase target. When `slices` includes `--connections` sharding,
+/// workers with `connections == Some(0)` receive `0` for all active fields.
+#[must_use]
+pub fn compute_worker_phase_allocations(
+    spec: &loadbench_core::config::Spec,
+    slices: &[WorkerSlice],
+) -> HashMap<String, Vec<WorkerPhaseAllocation>> {
+    use loadbench_core::config::ExecutorKind;
+
+    let total_w = slices.len();
+    let mut out: HashMap<String, Vec<WorkerPhaseAllocation>> = slices
+        .iter()
+        .map(|s| (s.worker_id.clone(), Vec::with_capacity(spec.phases.len())))
+        .collect();
+    if total_w == 0 || spec.phases.is_empty() {
+        return out;
+    }
+
+    let has_conn_cap = slices.iter().any(|s| s.connections.is_some());
+    let active_w = if has_conn_cap {
+        slices
+            .iter()
+            .filter(|s| s.connections.unwrap_or(0) > 0)
+            .count()
+    } else {
+        total_w
+    };
+
+    for phase in &spec.phases {
+        let mut vus_vec = vec![None; total_w];
+        let mut start_vus_vec = vec![None; total_w];
+        let mut end_vus_vec = vec![None; total_w];
+        let mut rate_vec = vec![None; total_w];
+        let mut start_rate_vec = vec![None; total_w];
+        let mut end_rate_vec = vec![None; total_w];
+
+        match phase.executor {
+            ExecutorKind::ConstantVus => {
+                let total = phase.vus.unwrap_or(1);
+                vus_vec = shard_opt_u64(Some(total), active_w, total_w);
+            }
+            ExecutorKind::RampingVus => {
+                let total_s = phase.start_vus.unwrap_or(0);
+                let total_e = phase.end_vus.unwrap_or(1);
+                start_vus_vec = shard_opt_u64(Some(total_s), active_w, total_w);
+                end_vus_vec = shard_opt_u64(Some(total_e), active_w, total_w);
+            }
+            ExecutorKind::ConstantArrivalRate => {
+                let total = phase.rate.unwrap_or(1);
+                rate_vec = shard_opt_u64(Some(total), active_w, total_w);
+            }
+            ExecutorKind::RampingArrivalRate => {
+                let total_s = phase.start_rate.unwrap_or(0);
+                let total_e = phase.end_rate.unwrap_or(1);
+                start_rate_vec = shard_opt_u64(Some(total_s), active_w, total_w);
+                end_rate_vec = shard_opt_u64(Some(total_e), active_w, total_w);
+            }
+        }
+        let mif_vec = shard_opt_u64(phase.max_in_flight, active_w, total_w);
+
+        for (i, slice) in slices.iter().enumerate() {
+            if let Some(vec) = out.get_mut(&slice.worker_id) {
+                vec.push(WorkerPhaseAllocation {
+                    vus: vus_vec[i],
+                    start_vus: start_vus_vec[i],
+                    end_vus: end_vus_vec[i],
+                    rate: rate_vec[i],
+                    start_rate: start_rate_vec[i],
+                    end_rate: end_rate_vec[i],
+                    max_in_flight: mif_vec[i],
+                });
+            }
+        }
+    }
+
+    out
+}
+
 /// Per-worker RTT probe collector during `READY` (collects 3 probes).
 #[derive(Debug, Clone, Default)]
 pub struct WorkerRttProbes {
@@ -838,6 +933,158 @@ mod tests {
         assert_eq!(
             sub_slices.iter().map(|s| s.max_rps.unwrap()).sum::<u64>(),
             2
+        );
+    }
+
+    #[test]
+    fn compute_worker_phase_allocations_conserves_exact_sums_across_all_phase_types() {
+        use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+
+        let yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+phases:
+  - name: "warmup"
+    executor: "constant-vus"
+    vus: 2
+    max_in_flight: 5
+    duration: "1s"
+  - name: "ramp-vus"
+    executor: "ramping-vus"
+    start_vus: 1
+    end_vus: 7
+    duration: "2s"
+  - name: "steady-rps"
+    executor: "constant-arrival-rate"
+    rate: 11
+    max_in_flight: 14
+    duration: "2s"
+  - name: "ramp-rps"
+    executor: "ramping-arrival-rate"
+    start_rate: 5
+    end_rate: 23
+    duration: "2s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+        let spec = validate_str_with_env(yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let workers = vec![
+            "w-c".to_string(),
+            "w-a".to_string(),
+            "w-b".to_string(),
+            "w-d".to_string(),
+        ];
+        let slices = shard_workload(
+            ClusterWorkload {
+                rate_per_sec: 23,
+                vus: 7,
+                max_in_flight: Some(14),
+                max_rps: None,
+                connections: None,
+            },
+            &workers,
+        );
+        let allocs = compute_worker_phase_allocations(&spec, &slices);
+        assert_eq!(allocs.len(), 4);
+        for w in &workers {
+            assert_eq!(allocs[w].len(), 4);
+        }
+
+        // Phase 0: constant-vus (vus=2, max_in_flight=5 across 4 workers -> [1,1,0,0] and [2,1,1,1])
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][0].vus.unwrap())
+                .sum::<u64>(),
+            2
+        );
+        assert_eq!(allocs["w-a"][0].vus, Some(1));
+        assert_eq!(allocs["w-b"][0].vus, Some(1));
+        assert_eq!(allocs["w-c"][0].vus, Some(0));
+        assert_eq!(allocs["w-d"][0].vus, Some(0));
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][0].max_in_flight.unwrap())
+                .sum::<u64>(),
+            5
+        );
+
+        // Phase 1: ramping-vus (start_vus=1, end_vus=7)
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][1].start_vus.unwrap())
+                .sum::<u64>(),
+            1
+        );
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][1].end_vus.unwrap())
+                .sum::<u64>(),
+            7
+        );
+
+        // Phase 2: constant-arrival-rate (rate=11, max_in_flight=14)
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][2].rate.unwrap())
+                .sum::<u64>(),
+            11
+        );
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][2].max_in_flight.unwrap())
+                .sum::<u64>(),
+            14
+        );
+
+        // Phase 3: ramping-arrival-rate (start_rate=5, end_rate=23)
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][3].start_rate.unwrap())
+                .sum::<u64>(),
+            5
+        );
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| allocs[w][3].end_rate.unwrap())
+                .sum::<u64>(),
+            23
+        );
+
+        // With connections < W (e.g. connections = 2 across 4 workers), surplus workers get 0
+        // and active workers conserve the exact phase totals.
+        let conn_slices = shard_workload(
+            ClusterWorkload {
+                rate_per_sec: 23,
+                vus: 7,
+                max_in_flight: Some(14),
+                max_rps: None,
+                connections: Some(2),
+            },
+            &workers,
+        );
+        let conn_allocs = compute_worker_phase_allocations(&spec, &conn_slices);
+        assert_eq!(conn_allocs["w-c"][2].rate, Some(0));
+        assert_eq!(conn_allocs["w-d"][2].rate, Some(0));
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| conn_allocs[w][2].rate.unwrap())
+                .sum::<u64>(),
+            11
         );
     }
 }

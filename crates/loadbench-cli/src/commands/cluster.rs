@@ -1636,6 +1636,7 @@ async fn execute_coordinator_with_spec(
             llm_operator_pricing,
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
+            phase_allocations: Vec::new(),
         })
         .await
     {
@@ -1791,6 +1792,7 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         let session_opts = WorkerSessionOptions {
             tls_ca_pem,
             metrics_flush_interval: None,
+            ..WorkerSessionOptions::default()
         };
 
         let result = if let Some(max_runs) = max_runs {
@@ -2368,6 +2370,7 @@ scenarios:
                 llm_operator_pricing: Vec::new(),
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
+                phase_allocations: Vec::new(),
             })
             .await
             .expect("dispatch start run");
@@ -2675,6 +2678,7 @@ scenarios:
                 let opts = WorkerSessionOptions {
                     tls_ca_pem: Some(tls_ca_pem.clone()),
                     metrics_flush_interval: Some(Duration::from_millis(50)),
+                    ..WorkerSessionOptions::default()
                 };
                 w_handles.push(tokio::spawn(async move {
                     run_worker_session_with_options(
@@ -2724,6 +2728,7 @@ scenarios:
                     llm_operator_pricing: Vec::new(),
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
+                    phase_allocations: Vec::new(),
                 })
                 .await;
 

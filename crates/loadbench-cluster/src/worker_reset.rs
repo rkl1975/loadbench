@@ -169,12 +169,13 @@ const WARM_LOOP_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_sec
 
 /// Whether a warm-pool session error is transient (retry with backoff) rather than fatal.
 ///
-/// Recoverable: dead-man lease expiry, transport / I/O connect failures, transient gRPC
-/// statuses (`Unavailable`, `DeadlineExceeded`, `Aborted`, `Cancelled`, `ResourceExhausted`,
-/// `Unknown`), `AlreadyExists` (a previous incarnation's session has not yet expired), and a
-/// registration rejected because a run is already in progress. Authentication / authorization
-/// failures (`Unauthenticated`, `PermissionDenied`, invalid token, CA pin mismatch) and
-/// configuration / policy errors are fatal.
+/// Recoverable: dead-man lease expiry, transport / I/O connect failures, transient metrics
+/// upload/ack/timeout failures (`ClusterError::MetricsAck`), transient gRPC statuses
+/// (`Unavailable`, `DeadlineExceeded`, `Aborted`, `Cancelled`, `ResourceExhausted`, `Unknown`),
+/// `AlreadyExists` (a previous incarnation's session has not yet expired), and a registration
+/// rejected because a run is already in progress. Authentication / authorization failures
+/// (`Unauthenticated`, `PermissionDenied`, invalid token, CA pin mismatch) and configuration /
+/// policy errors are fatal.
 #[must_use]
 pub fn is_recoverable_session_error(err: &ClusterError) -> bool {
     use tonic::Code;
@@ -182,7 +183,8 @@ pub fn is_recoverable_session_error(err: &ClusterError) -> bool {
         ClusterError::LeaseExpired(_)
         | ClusterError::Transport(_)
         | ClusterError::Io(_)
-        | ClusterError::RegistrationRejected(_) => true,
+        | ClusterError::RegistrationRejected(_)
+        | ClusterError::MetricsAck(_) => true,
         ClusterError::RpcStatus(status) => matches!(
             status.code(),
             Code::Unavailable
@@ -194,5 +196,33 @@ pub fn is_recoverable_session_error(err: &ClusterError) -> bool {
                 | Code::AlreadyExists
         ),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_ack_and_transient_rpc_errors_are_recoverable_while_auth_and_invalid_are_fatal() {
+        assert!(is_recoverable_session_error(&ClusterError::MetricsAck(
+            "timed out waiting for final MetricsAck".to_string()
+        )));
+        assert!(is_recoverable_session_error(&ClusterError::RpcStatus(
+            Box::new(tonic::Status::unavailable("coordinator restarting"))
+        )));
+        assert!(is_recoverable_session_error(&ClusterError::RpcStatus(
+            Box::new(tonic::Status::deadline_exceeded("ack deadline"))
+        )));
+
+        assert!(!is_recoverable_session_error(&ClusterError::RpcStatus(
+            Box::new(tonic::Status::permission_denied("bad cert"))
+        )));
+        assert!(!is_recoverable_session_error(&ClusterError::RpcStatus(
+            Box::new(tonic::Status::unauthenticated("missing token"))
+        )));
+        assert!(!is_recoverable_session_error(&ClusterError::RpcStatus(
+            Box::new(tonic::Status::invalid_argument("bad delta"))
+        )));
     }
 }

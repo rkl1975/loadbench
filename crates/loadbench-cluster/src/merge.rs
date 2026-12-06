@@ -180,6 +180,18 @@ impl ClusterMetricsMerger {
         msg: &MetricsDeltaMsg,
         redactor: Option<&Redactor>,
     ) -> Result<MergeOutcome, MergeError> {
+        self.merge_delta_with_redactor_opt(msg, redactor, true)
+    }
+
+    /// Merge a worker [`MetricsDeltaMsg`] idempotently, optionally deferring insertion into
+    /// `finished_workers` (so the gRPC `stream_metrics` handler can mark completion only after
+    /// reading the full stream and preparing `MetricsAck`).
+    pub fn merge_delta_with_redactor_opt(
+        &mut self,
+        msg: &MetricsDeltaMsg,
+        redactor: Option<&Redactor>,
+        mark_finished_on_final: bool,
+    ) -> Result<MergeOutcome, MergeError> {
         if msg.worker_id.trim().is_empty() {
             return Err(MergeError::EmptyWorkerId);
         }
@@ -297,7 +309,9 @@ impl ClusterMetricsMerger {
 
         if msg.is_final {
             self.worker_gauges.remove(&msg.worker_id);
-            self.finished_workers.insert(msg.worker_id.clone());
+            if mark_finished_on_final {
+                self.finished_workers.insert(msg.worker_id.clone());
+            }
         } else {
             self.worker_gauges.insert(
                 msg.worker_id.clone(),
@@ -496,6 +510,12 @@ impl ClusterMetricsMerger {
         self.finished_workers.contains(worker_id)
     }
 
+    /// Explicitly mark `worker_id` as finished (used by `CoordinatorService::stream_metrics`
+    /// after reading the full metrics stream to EOF and before returning `MetricsAck`).
+    pub fn mark_worker_finished(&mut self, worker_id: impl Into<String>) {
+        self.finished_workers.insert(worker_id.into());
+    }
+
     /// Build cluster-wide [`GeneratorHealth`](loadbench_core::telemetry::GeneratorHealth)
     /// from merged worker gauges and counters.
     #[cfg(feature = "telemetry")]
@@ -556,6 +576,11 @@ pub struct BufferPushOutcome {
 }
 
 /// Worker-side bounded ring/queue for unacked [`MetricsDeltaMsg`] deltas under backpressure.
+///
+/// Note: The current production `grpc.rs` worker metrics upload uses a single bounded
+/// `tokio::sync::mpsc::channel(64)` stream with a bounded final `MetricsAck` check rather than
+/// multi-stream retransmission; `BoundedDeltaBuffer` is retained as a tested building block for
+/// future retrying-stream support.
 #[derive(Debug, Clone)]
 pub struct BoundedDeltaBuffer {
     capacity: usize,

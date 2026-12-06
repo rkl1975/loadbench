@@ -65,6 +65,9 @@ message CompiledFeatures {
   // absent); older workers leaving it `false` are refused when a `max_rps` or `max_in_flight`
   // ceiling is active.
   bool ceiling_presence = 9;
+  // Worker understands `StartRunCommand.phase_allocations` (deterministic per-phase coordinator
+  // sharding) and sleeps through zero-work phases to keep multi-phase timelines synchronized.
+  bool per_phase_sharding = 10;
 }
 
 message RegisterWorkerRequest {
@@ -206,6 +209,21 @@ message StartRunCommand {
   // compatibility.
   optional uint64 max_in_flight_limit = 18;
   optional uint64 max_rps_limit = 19;
+  // Deterministic per-phase allocations computed by the coordinator in `spec.phases` order.
+  // When non-empty, workers apply these exact phase targets instead of locally rescaling phases
+  // against peak VUs/rate.
+  repeated PhaseAllocation phase_allocations = 20;
+}
+
+// Coordinator-computed deterministic per-phase allocation for one worker.
+message PhaseAllocation {
+  optional uint64 vus = 1;
+  optional uint64 start_vus = 2;
+  optional uint64 end_vus = 3;
+  optional uint64 rate = 4;
+  optional uint64 start_rate = 5;
+  optional uint64 end_rate = 6;
+  optional uint64 max_in_flight = 7;
 }
 
 // One worker's shard of an indexed feeder (M9 #151). Mirrors `loadbench_core::feeders::FeederShard`.

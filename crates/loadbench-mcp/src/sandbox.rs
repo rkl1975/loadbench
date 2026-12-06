@@ -786,6 +786,28 @@ impl McpSandbox {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn reserve_test_budget(&self, want: u64) -> Result<McpRunBudget, SandboxError> {
+        let session = self
+            .session_cost
+            .as_ref()
+            .expect("session_cost must be configured");
+        let reservation = session.reserve_up_to(want).map_err(|e| {
+            let s = session.snapshot();
+            SandboxError::LlmBudgetExhausted {
+                cap_nano_usd: e.cap_nano_usd,
+                spent_nano_usd: s
+                    .estimated_cost_nano_usd
+                    .saturating_add(s.reserved_nano_usd),
+            }
+        })?;
+        Ok(McpRunBudget {
+            session: Arc::clone(session),
+            run_ledger: Arc::new(CostLedger::new(Some(reservation.nano_usd))),
+            reservation: Some(reservation),
+        })
+    }
+
     /// Access the sandbox configuration.
     #[must_use]
     pub fn config(&self) -> &McpSandboxConfig {

@@ -53,6 +53,8 @@ pub const LATENCY_INFLATION_MIN_DELTA_MS: f64 = 5.0;
 pub const ADDITIVE_STEP_FRACTION: f64 = 0.25;
 /// Default allowance for per-probe overhead (runner setup, drain, teardown) in the time budget.
 pub const DEFAULT_PROBE_OVERHEAD: Duration = Duration::from_secs(1);
+/// Minimum ratio of `achieved_rps / target_rps` required for a probe to certify capacity.
+pub const MIN_ACHIEVED_RATE_RATIO: f64 = 0.5;
 
 /// Generator-health thresholds that fail a probe independently of spec thresholds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,6 +246,8 @@ pub struct ProbeObservation {
     pub dispatch_lag_p99_ms: f64,
     /// Wall-clock time the probe took (including warm-up, drain, and teardown).
     pub elapsed: Duration,
+    /// Non-warmup requests actually executed during the probe (`http_reqs_total`).
+    pub measured_requests: u64,
     /// Whether every spec threshold passed.
     pub thresholds_passed: bool,
     /// Human-readable descriptions of failing thresholds.
@@ -496,6 +500,27 @@ pub async fn run_find_limit<X: ProbeExecutor>(
             verdict
                 .reasons
                 .push("probe overran the time budget; excluded from the search".to_string());
+        } else if !observation.aborted {
+            if observation.measured_requests == 0 {
+                verdict.passed = false;
+                verdict.generator_failed = true;
+                verdict
+                    .reasons
+                    .push("insufficient measured load: 0 non-warmup requests executed".to_string());
+            } else if rate > 0 {
+                let min_rps = rate as f64 * MIN_ACHIEVED_RATE_RATIO;
+                if observation.achieved_rps < min_rps {
+                    verdict.passed = false;
+                    verdict.generator_failed = true;
+                    verdict.reasons.push(format!(
+                        "insufficient achieved rate: {:.1} rps < {:.1} rps ({:.0}% of target {} rps)",
+                        observation.achieved_rps,
+                        min_rps,
+                        MIN_ACHIEVED_RATE_RATIO * 100.0,
+                        rate
+                    ));
+                }
+            }
         }
         let aborted = observation.aborted;
         let p99 = observation.p99_ms;
@@ -680,8 +705,17 @@ pub fn observation_from_details(
         thresholds_passed = false;
         failures.push("feeder exhausted".to_string());
     }
+    let measured_requests = s.http_reqs_total;
+    let effective_iterations = s
+        .completed_iterations
+        .saturating_sub(s.policy_throttled_total);
+    let achieved_rps = if measured_requests == 0 {
+        0.0
+    } else {
+        effective_iterations as f64 / window
+    };
     ProbeObservation {
-        achieved_rps: s.completed_iterations as f64 / window,
+        achieved_rps,
         p99_ms: detailed.service_latency.p99_ms,
         error_rate: s.error_rate,
         scheduled_iterations: s
@@ -691,6 +725,7 @@ pub fn observation_from_details(
         dropped_iterations: s.dropped_iterations,
         dispatch_lag_p99_ms: s.dispatch_lag_p99_ms,
         elapsed,
+        measured_requests,
         thresholds_passed,
         threshold_failures: failures,
         aborted: s.aborted_by_circuit_breaker || s.aborted_by_sigint,
@@ -833,14 +868,17 @@ mod tests {
                 1.0
             };
             let slo_ok = p99 < self.slo_ms;
+            let achieved_rps = rate.min(self.capacity);
+            let measured_requests = (achieved_rps * request.step_duration.as_secs_f64()) as u64;
             Ok(ProbeObservation {
-                achieved_rps: rate.min(self.capacity),
+                achieved_rps,
                 p99_ms: p99,
                 error_rate: 0.0,
                 scheduled_iterations: (rate * request.step_duration.as_secs_f64()) as u64,
                 dropped_iterations: 0,
                 dispatch_lag_p99_ms: lag,
                 elapsed: took,
+                measured_requests: measured_requests.max(u64::from(achieved_rps > 0.0)),
                 thresholds_passed: slo_ok,
                 threshold_failures: if slo_ok {
                     Vec::new()
@@ -1244,5 +1282,120 @@ mod tests {
         assert_eq!(spec.thresholds, base.thresholds);
         let no_warmup = probe_spec(&base, 7, Duration::ZERO, Duration::from_secs(1));
         assert_eq!(no_warmup.phases.len(), 1);
+    }
+
+    #[test]
+    fn zero_measured_load_and_low_achieved_rate_fail_without_promoting_lo() {
+        struct FixedObsExecutor {
+            obs: ProbeObservation,
+        }
+        impl ProbeExecutor for FixedObsExecutor {
+            type Error = std::convert::Infallible;
+            async fn run_probe(
+                &mut self,
+                _request: &ProbeRequest,
+            ) -> Result<ProbeObservation, Self::Error> {
+                Ok(self.obs.clone())
+            }
+            async fn cooldown(&mut self, _pause: Duration) -> bool {
+                true
+            }
+            fn elapsed(&self) -> Duration {
+                Duration::from_secs(1)
+            }
+        }
+
+        let config = FindLimitConfig {
+            start_rate: 100,
+            max_rate: 1_000,
+            step_duration: Duration::from_secs(2),
+            warmup: Duration::ZERO,
+            cooldown: Duration::from_secs(1),
+            ..cfg()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // Case 1: Zero measured non-warmup requests (e.g. max_in_flight: 0 or 100% shed)
+        // must fail even if thresholds_passed == true and completed_iterations > 0.
+        let mut zero_exec = FixedObsExecutor {
+            obs: ProbeObservation {
+                achieved_rps: 0.0,
+                measured_requests: 0,
+                scheduled_iterations: 200,
+                thresholds_passed: true,
+                ..ProbeObservation::default()
+            },
+        };
+        let out_zero = rt
+            .block_on(run_find_limit(&config, &mut zero_exec))
+            .unwrap();
+        assert_eq!(out_zero.max_sustainable_rps, None);
+        assert_eq!(out_zero.stop_reason, FindLimitStopReason::FailedAtStart);
+        assert_eq!(out_zero.bottleneck, Some(FailureClass::GeneratorSaturation));
+        assert!(!out_zero.probes[0].verdict.passed);
+
+        // Case 2: Low achieved-to-requested ratio (< MIN_ACHIEVED_RATE_RATIO) fails.
+        let mut low_ratio_exec = FixedObsExecutor {
+            obs: ProbeObservation {
+                achieved_rps: 20.0,
+                measured_requests: 40,
+                scheduled_iterations: 200,
+                thresholds_passed: true,
+                ..ProbeObservation::default()
+            },
+        };
+        let out_low = rt
+            .block_on(run_find_limit(&config, &mut low_ratio_exec))
+            .unwrap();
+        assert_eq!(out_low.max_sustainable_rps, None);
+        assert_eq!(out_low.stop_reason, FindLimitStopReason::FailedAtStart);
+        assert_eq!(out_low.bottleneck, Some(FailureClass::GeneratorSaturation));
+        assert!(!out_low.probes[0].verdict.passed);
+
+        // Case 3: Genuine SLO failure with low achieved rate still classifies as TargetSlo.
+        let mut slo_exec = FixedObsExecutor {
+            obs: ProbeObservation {
+                achieved_rps: 20.0,
+                measured_requests: 40,
+                scheduled_iterations: 200,
+                thresholds_passed: false,
+                threshold_failures: vec!["p99 < 100ms".into()],
+                ..ProbeObservation::default()
+            },
+        };
+        let out_slo = rt.block_on(run_find_limit(&config, &mut slo_exec)).unwrap();
+        assert_eq!(out_slo.max_sustainable_rps, None);
+        assert_eq!(out_slo.bottleneck, Some(FailureClass::TargetSlo));
+    }
+
+    #[test]
+    fn observation_from_details_excludes_shed_iterations_from_measured_load() {
+        let mut detailed = DetailedRunSummary {
+            summary: crate::engine::RunSummary {
+                http_reqs_total: 0,
+                completed_iterations: 500,
+                policy_throttled_total: 500,
+                ..Default::default()
+            },
+            service_latency: crate::engine::LatencyStatsMs::default(),
+            co_latency: crate::engine::LatencyStatsMs::default(),
+            scenario_stats: std::collections::BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: Vec::new(),
+        };
+        let obs_zero =
+            observation_from_details(&detailed, Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(obs_zero.measured_requests, 0);
+        assert_eq!(obs_zero.achieved_rps, 0.0);
+
+        detailed.summary.http_reqs_total = 100;
+        detailed.summary.completed_iterations = 500;
+        detailed.summary.policy_throttled_total = 400;
+        let obs_partial =
+            observation_from_details(&detailed, Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(obs_partial.measured_requests, 100);
+        assert!((obs_partial.achieved_rps - 20.0).abs() < 1e-9);
     }
 }

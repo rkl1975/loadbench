@@ -38,16 +38,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use hdrhistogram::Histogram;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use url::Url;
 
+use crate::engine::runner::{LatencyStatsMs, latency_stats_from_hist};
 use crate::importers::replay::{
     ReaderStats, ReplayEvent, ReplayFormat, ReplayLimits, ReplayReadError, read_events_from_file,
     read_events_from_path,
 };
+use crate::metrics::histogram::{HISTOGRAM_MAX_US, HISTOGRAM_MIN_US, new_u64_aggregate};
 use crate::safety::{
     MaxRpsLimiter, SsrfPolicy, is_sensitive_header_name, is_sensitive_query_param,
 };
@@ -55,6 +58,12 @@ use crate::transport::{RequestBody, TransportError, TransportPool, TransportRequ
 
 /// Default concurrent in-flight request ceiling when none is configured.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 256;
+
+/// Maximum number of distinct transport error keys tracked in [`ReplaySummary::error_counts`].
+pub const MAX_ERROR_COUNT_KEYS: usize = 20;
+
+/// Overflow bucket key used when distinct transport errors exceed [`MAX_ERROR_COUNT_KEYS`].
+pub const ERROR_OVERFLOW_KEY: &str = "<other errors (cardinality cap reached)>";
 
 pub use crate::config::types::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED};
 
@@ -374,12 +383,15 @@ pub struct ReplaySummary {
     pub trace_duration: Duration,
     /// Wall-clock time from the first dispatch deadline until every response completed.
     pub elapsed: Duration,
-    /// Per-request latency in milliseconds.
-    pub latencies_ms: Vec<f64>,
+    /// Streaming HDR histogram summary of per-request latencies in milliseconds.
+    pub latency: LatencyStatsMs,
     /// Response counts by HTTP status.
     pub status_counts: BTreeMap<u16, u64>,
-    /// Transport error counts by (truncated) message.
+    /// Transport error counts by (truncated) message, capped at [`MAX_ERROR_COUNT_KEYS`] plus
+    /// [`ERROR_OVERFLOW_KEY`].
     pub error_counts: BTreeMap<String, u64>,
+    /// Number of spawned replay tasks that panicked.
+    pub task_panics: u64,
     /// 99th percentile of `actual dispatch - scheduled dispatch`, in milliseconds.
     pub dispatch_lag_p99_ms: f64,
     /// Largest dispatch lag in milliseconds.
@@ -394,29 +406,90 @@ pub struct ReplaySummary {
     pub shutdown: bool,
 }
 
-#[derive(Default)]
 struct Accum {
     sent: u64,
     succeeded: u64,
     failed: u64,
     ssrf_blocked: u64,
     interrupted: u64,
-    latencies_ms: Vec<f64>,
+    latency_hist: Histogram<u64>,
     status_counts: BTreeMap<u16, u64>,
     error_counts: BTreeMap<String, u64>,
     ssrf_hosts: BTreeSet<String>,
 }
 
-/// Nearest-rank percentile (`p` in `0..=100`) of an unsorted slice.
-#[must_use]
-pub fn percentile(values: &[f64], p: f64) -> f64 {
-    if values.is_empty() {
-        return 0.0;
+impl Default for Accum {
+    fn default() -> Self {
+        Self {
+            sent: 0,
+            succeeded: 0,
+            failed: 0,
+            ssrf_blocked: 0,
+            interrupted: 0,
+            latency_hist: new_u64_aggregate().expect("fixed histogram bounds are valid"),
+            status_counts: BTreeMap::new(),
+            error_counts: BTreeMap::new(),
+            ssrf_hosts: BTreeSet::new(),
+        }
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let rank = ((p / 100.0) * sorted.len() as f64).ceil().max(1.0) as usize;
-    sorted[rank.min(sorted.len()) - 1]
+}
+
+impl Accum {
+    fn record_latency(&mut self, d: Duration) {
+        record_duration_into_hist(&mut self.latency_hist, d);
+    }
+
+    fn record_error(&mut self, msg: String) {
+        if let Some(count) = self.error_counts.get_mut(&msg) {
+            *count += 1;
+        } else if self.error_counts.len() < MAX_ERROR_COUNT_KEYS {
+            self.error_counts.insert(msg, 1);
+        } else {
+            *self
+                .error_counts
+                .entry(ERROR_OVERFLOW_KEY.to_string())
+                .or_default() += 1;
+        }
+    }
+}
+
+fn record_duration_into_hist(hist: &mut Histogram<u64>, d: Duration) {
+    let us = u64::try_from(d.as_micros())
+        .unwrap_or(HISTOGRAM_MAX_US)
+        .clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
+    hist.saturating_record(us);
+}
+
+struct SlotGuard {
+    slot: usize,
+    free_slots: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.free_slots.lock() {
+            s.push(self.slot);
+        }
+    }
+}
+
+fn observe_replay_task_result(
+    res: Result<(), tokio::task::JoinError>,
+    accum: &Arc<Mutex<Accum>>,
+    summary: &mut ReplaySummary,
+) {
+    if let Err(join_err) = res {
+        if join_err.is_panic() {
+            summary.task_panics += 1;
+        }
+        let mut acc = match accum.lock() {
+            Ok(a) => a,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        acc.failed += 1;
+        let msg = truncate_utf8(&format!("replay task failed: {join_err}"), 200).to_string();
+        acc.record_error(msg);
+    }
 }
 
 /// Replay the trace at `source` against the network through `pool`.
@@ -504,7 +577,7 @@ async fn run_replay_input(
 
     let mut summary = ReplaySummary::default();
     let mut counters = PrepareCounters::default();
-    let mut lags_ms: Vec<f64> = Vec::new();
+    let mut lag_hist = new_u64_aggregate().expect("fixed histogram bounds are valid");
     let start = Instant::now();
 
     'events: while let Some(event) = rx.recv().await {
@@ -562,15 +635,20 @@ async fn run_replay_input(
             tokio::time::sleep((due - now).min(Duration::from_millis(50))).await;
         }
 
-        if limiter.check().is_err() {
-            summary.policy_throttled += 1;
-            continue;
-        }
-
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
             break;
         };
-        lags_ms.push(Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0);
+        if pool.shutdown().is_shutting_down() {
+            drop(permit);
+            summary.shutdown = true;
+            break 'events;
+        }
+        if limiter.check().is_err() {
+            drop(permit);
+            summary.policy_throttled += 1;
+            continue;
+        }
+        record_duration_into_hist(&mut lag_hist, Instant::now().saturating_duration_since(due));
         let slot = free_slots
             .lock()
             .ok()
@@ -587,14 +665,16 @@ async fn run_replay_input(
                 .map_or(RequestBody::Empty, |b| RequestBody::Bytes(Bytes::from(b))),
         };
         let pool = Arc::clone(&pool);
-        let accum = Arc::clone(&accum);
+        let accum_task = Arc::clone(&accum);
         let free_slots = Arc::clone(&free_slots);
         tasks.spawn(async move {
+            let _permit = permit;
+            let _slot_guard = SlotGuard { slot, free_slots };
             let began = Instant::now();
             let result = pool
                 .execute(slot as u64, slot, transport_request, None)
                 .await;
-            let latency_ms = began.elapsed().as_secs_f64() * 1000.0;
+            let elapsed = began.elapsed();
             let err_msg = match &result {
                 Err(err)
                     if !matches!(err, TransportError::Ssrf(_) | TransportError::Interrupted) =>
@@ -603,11 +683,11 @@ async fn run_replay_input(
                 }
                 _ => None,
             };
-            if let Ok(mut a) = accum.lock() {
+            if let Ok(mut a) = accum_task.lock() {
                 match result {
                     Ok(resp) => {
                         a.sent += 1;
-                        a.latencies_ms.push(latency_ms);
+                        a.record_latency(elapsed);
                         *a.status_counts.entry(resp.status.as_u16()).or_default() += 1;
                         if resp.status.as_u16() < 400 {
                             a.succeeded += 1;
@@ -625,22 +705,23 @@ async fn run_replay_input(
                     Err(_) => {
                         a.sent += 1;
                         a.failed += 1;
-                        a.latencies_ms.push(latency_ms);
+                        a.record_latency(elapsed);
                         if let Some(msg) = err_msg {
-                            *a.error_counts.entry(msg).or_default() += 1;
+                            a.record_error(msg);
                         }
                     }
                 }
             }
-            if let Ok(mut s) = free_slots.lock() {
-                s.push(slot);
-            }
-            drop(permit);
         });
+        while let Some(res) = tasks.try_join_next() {
+            observe_replay_task_result(res, &accum, &mut summary);
+        }
     }
 
     drop(rx);
-    while tasks.join_next().await.is_some() {}
+    while let Some(res) = tasks.join_next().await {
+        observe_replay_task_result(res, &accum, &mut summary);
+    }
     summary.elapsed = start.elapsed();
 
     match reader.await {
@@ -666,7 +747,7 @@ async fn run_replay_input(
     summary.failed = acc.failed;
     summary.ssrf_blocked += acc.ssrf_blocked;
     summary.interrupted = acc.interrupted;
-    summary.latencies_ms.clone_from(&acc.latencies_ms);
+    summary.latency = latency_stats_from_hist(&acc.latency_hist);
     summary.status_counts.clone_from(&acc.status_counts);
     summary.error_counts.clone_from(&acc.error_counts);
     summary
@@ -674,8 +755,9 @@ async fn run_replay_input(
         .extend(acc.ssrf_hosts.iter().cloned());
     summary.stripped_headers = counters.stripped_headers;
     summary.stripped_query_params = counters.stripped_query_params;
-    summary.dispatch_lag_p99_ms = percentile(&lags_ms, 99.0);
-    summary.dispatch_lag_max_ms = lags_ms.iter().copied().fold(0.0, f64::max);
+    let lag_stats = latency_stats_from_hist(&lag_hist);
+    summary.dispatch_lag_p99_ms = lag_stats.p99_ms;
+    summary.dispatch_lag_max_ms = lag_stats.max_ms;
     Ok(summary)
 }
 
@@ -933,14 +1015,6 @@ mod tests {
         assert!(opts("ftp://x/").validate().is_err());
     }
 
-    #[test]
-    fn percentile_is_nearest_rank() {
-        let v: Vec<f64> = (1..=100).map(f64::from).collect();
-        assert_eq!(percentile(&v, 99.0), 99.0);
-        assert_eq!(percentile(&v, 50.0), 50.0);
-        assert_eq!(percentile(&[], 99.0), 0.0);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dispatch_lag_includes_max_in_flight_queue_wait() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1074,5 +1148,230 @@ mod tests {
         let truncated = truncate_utf8(&formatted, 200);
         assert!(truncated.len() <= 200);
         assert!(truncated.is_char_boundary(truncated.len()));
+    }
+
+    #[test]
+    fn error_counts_caps_cardinality_with_overflow_bucket() {
+        let mut acc = Accum::default();
+        for i in 0..1000 {
+            acc.record_error(format!("err-{i}"));
+        }
+        assert_eq!(acc.error_counts.len(), MAX_ERROR_COUNT_KEYS + 1);
+        assert_eq!(
+            acc.error_counts.get(ERROR_OVERFLOW_KEY).copied(),
+            Some((1000 - MAX_ERROR_COUNT_KEYS) as u64)
+        );
+        let total: u64 = acc.error_counts.values().sum();
+        assert_eq!(total, 1000);
+
+        // Existing keys still increment without hitting overflow.
+        acc.record_error("err-0".to_string());
+        assert_eq!(acc.error_counts.get("err-0").copied(), Some(2));
+        assert_eq!(
+            acc.error_counts.get(ERROR_OVERFLOW_KEY).copied(),
+            Some((1000 - MAX_ERROR_COUNT_KEYS) as u64)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_set_reaping_surfaces_task_panics_and_frees_slots() {
+        let accum = Arc::new(Mutex::new(Accum::default()));
+        let free_slots = Arc::new(Mutex::new(vec![0usize]));
+        let permits = Arc::new(Semaphore::new(1));
+        let mut summary = ReplaySummary::default();
+        let mut tasks: JoinSet<()> = JoinSet::new();
+
+        for i in 0..3 {
+            let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+            let slot = free_slots.lock().unwrap().pop().unwrap();
+            let free_slots_c = Arc::clone(&free_slots);
+            tasks.spawn(async move {
+                let _permit = permit;
+                let _guard = SlotGuard {
+                    slot,
+                    free_slots: free_slots_c,
+                };
+                if i == 1 {
+                    panic!("synthetic worker panic");
+                }
+            });
+            while let Some(res) = tasks.try_join_next() {
+                observe_replay_task_result(res, &accum, &mut summary);
+            }
+        }
+        while let Some(res) = tasks.join_next().await {
+            observe_replay_task_result(res, &accum, &mut summary);
+        }
+
+        assert_eq!(summary.task_panics, 1);
+        let acc = accum.lock().unwrap();
+        assert_eq!(acc.failed, 1);
+        assert_eq!(acc.error_counts.len(), 1);
+        assert!(
+            acc.error_counts
+                .keys()
+                .next()
+                .unwrap()
+                .contains("replay task failed:"),
+            "expected panic error message, got {:?}",
+            acc.error_counts
+        );
+        assert_eq!(free_slots.lock().unwrap().len(), 1);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_max_in_flight_checks_limiter_after_slot_and_honors_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::transport::{
+            DnsMode, DnsResolver, ShutdownController, TransportConfig, TransportPool,
+        };
+
+        struct TempTrace(PathBuf);
+        impl Drop for TempTrace {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        // Case 1: max_in_flight=1 saturates for ~150ms while max_rps=10 replenishes.
+        // Limiter is checked AFTER slot acquisition, so event 2 is NOT shed at t=0.
+        let trace_path = std::env::temp_dir().join(format!(
+            "loadbench-replay-slot-first-{}-{}.ndjson",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(
+            &trace_path,
+            "{\"time_iso8601\":\"2024-03-01T12:00:00+00:00\",\"request\":\"GET /one HTTP/1.1\"}\n\
+             {\"time_iso8601\":\"2024-03-01T12:00:00+00:00\",\"request\":\"GET /two HTTP/1.1\"}\n",
+        )
+        .unwrap();
+        let trace = TempTrace(trace_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let server_reqs = Arc::clone(&req_count);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let server_reqs = Arc::clone(&server_reqs);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut pending = Vec::new();
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        pending.extend_from_slice(&buf[..n]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            if server_reqs.fetch_add(1, Ordering::SeqCst) == 0 {
+                                tokio::time::sleep(Duration::from_millis(160)).await;
+                            }
+                            if sock
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut options = ReplayOptions::new(Some(&format!("http://{addr}"))).unwrap();
+        options.max_in_flight = 1;
+        let ssrf = SsrfPolicy {
+            allow_loopback: Some(vec![]),
+            ..SsrfPolicy::default()
+        };
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let shutdown = ShutdownController::new();
+        let pool = Arc::new(
+            TransportPool::new(TransportConfig::default(), dns, shutdown)
+                .unwrap()
+                .with_ssrf_policy(ssrf.clone()),
+        );
+        let limiter = MaxRpsLimiter::new(Some(10));
+
+        let summary = run_replay(
+            &trace.0,
+            ReplayFormat::Ndjson,
+            &options,
+            pool,
+            &ssrf,
+            &limiter,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(summary.requests_sent, 2);
+        assert_eq!(summary.succeeded, 2);
+        assert_eq!(summary.policy_throttled, 0);
+        assert_eq!(limiter.policy_throttled_total(), 0);
+        assert_eq!(summary.latency.samples, 2);
+        assert!(summary.latency.p99_ms >= summary.latency.p50_ms);
+
+        // Case 2: Shutdown triggered while event 2 is awaiting max_in_flight=1 slot
+        // stops dispatch without calling limiter.check() for event 2.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener2.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    if sock.read(&mut buf).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mut options2 = ReplayOptions::new(Some(&format!("http://{addr2}"))).unwrap();
+        options2.max_in_flight = 1;
+        let dns2 = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let shutdown2 = ShutdownController::new();
+        let shutdown_trigger = shutdown2.clone();
+        let pool2 = Arc::new(
+            TransportPool::new(TransportConfig::default(), dns2, shutdown2)
+                .unwrap()
+                .with_ssrf_policy(ssrf.clone()),
+        );
+        let limiter2 = MaxRpsLimiter::new(Some(1));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shutdown_trigger.trigger_shutdown();
+        });
+
+        let summary2 = run_replay(
+            &trace.0,
+            ReplayFormat::Ndjson,
+            &options2,
+            pool2,
+            &ssrf,
+            &limiter2,
+        )
+        .await
+        .unwrap();
+        server2.abort();
+
+        assert!(summary2.shutdown, "expected shutdown == true");
+        assert_eq!(
+            summary2.policy_throttled, 0,
+            "shutdown during slot wait must not consume limiter token"
+        );
+        assert_eq!(limiter2.policy_throttled_total(), 0);
     }
 }

@@ -269,19 +269,9 @@ async fn schedule_async(
         }
     }
 
-    let timeouts = match (
-        spec.timeouts.connect_duration(),
-        spec.timeouts.tls_duration(),
-        spec.timeouts.request_duration(),
-        spec.timeouts.graceful_stop_duration(),
-    ) {
-        (Ok(connect), Ok(tls), Ok(request), Ok(graceful_stop)) => TransportTimeouts {
-            connect,
-            tls,
-            request,
-            graceful_stop,
-        },
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+    let timeouts = match TransportTimeouts::try_from(&spec.timeouts) {
+        Ok(t) => t,
+        Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(3);
         }

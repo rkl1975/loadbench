@@ -4390,6 +4390,10 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             .effective_rate_per_sec
             .load(Ordering::SeqCst)
             == 0
+            || worker_states[1]
+                .effective_rate_per_sec
+                .load(Ordering::SeqCst)
+                == 0
         {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }

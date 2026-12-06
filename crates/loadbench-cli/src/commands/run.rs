@@ -759,6 +759,7 @@ fn build_repeat_run_samples(
                 http_req_duration_ms: run_summary.http_req_duration_ms,
                 metrics: run_summary.metrics,
                 error_rate: Some(run_summary.error_rate),
+                http_reqs_total: Some(run_summary.http_reqs_total),
             }
         })
         .collect()
@@ -869,7 +870,17 @@ pub(crate) fn build_run_report(
     };
     let (_, threshold_outcomes) =
         loadbench_core::engine::evaluate_run_thresholds_detailed(&spec.thresholds, summary);
-    assemble_run_report(spec, summary, stats, &threshold_outcomes, elapsed_secs)
+    loadbench_report::assemble_run_report(
+        loadbench_report::RunReportMetadata {
+            run_id: loadbench_report::generate_run_id(),
+            timestamp: loadbench_report::current_utc_timestamp(),
+            target: spec.target.clone(),
+            duration_secs: elapsed_secs,
+        },
+        summary,
+        stats,
+        &threshold_outcomes,
+    )
 }
 
 pub(crate) fn build_run_report_with_details(
@@ -877,115 +888,15 @@ pub(crate) fn build_run_report_with_details(
     detailed: &DetailedRunSummary,
     elapsed_secs: f64,
 ) -> loadbench_report::RunReport {
-    let stats = loadbench_report::LatencyStats {
-        samples: detailed.service_latency.samples,
-        min: detailed.service_latency.min_ms,
-        mean: detailed.service_latency.mean_ms,
-        p50: detailed.service_latency.p50_ms,
-        p90: detailed.service_latency.p90_ms,
-        p95: detailed.service_latency.p95_ms,
-        p99: detailed.service_latency.p99_ms,
-        max: detailed.service_latency.max_ms,
-    };
-    let mut report = assemble_run_report(
-        spec,
-        &detailed.summary,
-        stats,
-        &detailed.threshold_outcomes,
-        elapsed_secs,
-    );
-    if detailed.co_latency.samples > 0 {
-        report.summary.metrics.insert(
-            "iteration_co_duration".to_string(),
-            loadbench_report::MetricSummary {
-                unit: "ms".to_string(),
-                stats: loadbench_report::LatencyStats {
-                    samples: detailed.co_latency.samples,
-                    min: detailed.co_latency.min_ms,
-                    mean: detailed.co_latency.mean_ms,
-                    p50: detailed.co_latency.p50_ms,
-                    p90: detailed.co_latency.p90_ms,
-                    p95: detailed.co_latency.p95_ms,
-                    p99: detailed.co_latency.p99_ms,
-                    max: detailed.co_latency.max_ms,
-                },
-            },
-        );
-    }
-    report
-}
-
-fn assemble_run_report(
-    spec: &Spec,
-    summary: &loadbench_core::engine::RunSummary,
-    stats: loadbench_report::LatencyStats,
-    threshold_outcomes: &[loadbench_core::engine::RunThresholdOutcome],
-    elapsed_secs: f64,
-) -> loadbench_report::RunReport {
-    let mut env = loadbench_report::EnvironmentFingerprint::capture();
-    env.target_host = Some(spec.target.clone());
-
-    let thresholds = threshold_outcomes
-        .iter()
-        .map(|o| loadbench_report::ThresholdOutcome {
-            expression: o.expression.clone(),
-            passed: o.passed,
-            actual: o.actual.clone(),
-            message: o.message.clone(),
-        })
-        .collect();
-
-    let errors = summary
-        .errors
-        .iter()
-        .map(|e| loadbench_report::ErrorSample {
-            scenario: e.scenario.clone(),
-            step: e.step.clone(),
-            status: e.status,
-            count: 1,
-            message: e.error.clone(),
-        })
-        .collect();
-
-    let mut metrics = std::collections::BTreeMap::new();
-    if let Some(llm) = &summary.llm {
-        metrics.extend(llm_report_metrics(llm));
-    }
-    if let Some(agentic) = &summary.agentic {
-        metrics.extend(loadbench_report::agentic_report_metrics(agentic));
-    }
-
-    loadbench_report::RunReport {
-        schema_version: loadbench_report::SCHEMA_VERSION.to_string(),
-        run_id: loadbench_report::generate_run_id(),
-        timestamp: loadbench_report::current_utc_timestamp(),
-        target: spec.target.clone(),
-        duration_secs: elapsed_secs,
-        environment: env,
-        generator_health: loadbench_report::GeneratorHealth {
-            worker_cpu_pct: 0.0,
-            dropped_iterations: summary.dropped_iterations,
-            policy_throttled_total: summary.policy_throttled_total,
-            histogram_overflow_count: 0,
-            dispatch_lag_p99_ms: summary.dispatch_lag_p99_ms,
+    loadbench_report::build_run_report_from_details(
+        loadbench_report::RunReportMetadata {
+            run_id: loadbench_report::generate_run_id(),
+            timestamp: loadbench_report::current_utc_timestamp(),
+            target: spec.target.clone(),
+            duration_secs: elapsed_secs,
         },
-        summary: loadbench_report::RunSummary {
-            http_reqs_total: summary.http_reqs_total,
-            http_req_failed: summary.http_req_failed,
-            error_rate: summary.error_rate,
-            rps: summary.http_reqs_total as f64 / elapsed_secs.max(0.001),
-            iterations_total: summary.completed_iterations + summary.interrupted_iterations,
-            retries_total: summary.retries_total,
-            http_req_duration_ms: stats,
-            metrics,
-            llm_cost: summary.llm_cost.clone(),
-        },
-        thresholds,
-        errors,
-        series: Vec::new(),
-        repeat_runs: Vec::new(),
-        capacity: None,
-    }
+        detailed,
+    )
 }
 
 /// One-line console summary of the run's LLM telemetry (#113).
@@ -1015,14 +926,6 @@ pub(crate) fn format_llm_summary_line(
         valid,
         finish,
     )
-}
-
-/// `llm_*` entries of `RunReport.summary.metrics` (moved to `loadbench_report` so MCP
-/// `get_results` reports carry them too).
-pub(crate) fn llm_report_metrics(
-    llm: &loadbench_core::metrics::LlmTelemetrySummary,
-) -> std::collections::BTreeMap<String, loadbench_report::MetricSummary> {
-    loadbench_report::llm_report_metrics(llm)
 }
 
 pub(crate) fn evaluate_baseline_diff(
@@ -2513,10 +2416,11 @@ pub(crate) mod tests {
         assert_eq!(report.thresholds[0].actual.as_deref(), Some("120.000ms"));
 
         // Empty distributions are omitted; no tool calls means no valid-rate entry.
-        let empty = llm_report_metrics(&loadbench_core::metrics::LlmTelemetrySummary {
-            calls: 1,
-            ..Default::default()
-        });
+        let empty =
+            loadbench_report::llm_report_metrics(&loadbench_core::metrics::LlmTelemetrySummary {
+                calls: 1,
+                ..Default::default()
+            });
         assert!(!empty.contains_key("llm_ttft"));
         assert!(!empty.contains_key("llm_tool_call_valid_rate"));
         assert!(empty.contains_key("llm_requests"));

@@ -154,6 +154,7 @@ fn synthetic_report(id: &str, ts: &str, p95s: &[f64]) -> RunReport {
                     http_req_duration_ms: lat(*v),
                     metrics: BTreeMap::new(),
                     error_rate: None,
+                    http_reqs_total: None,
                 })
                 .collect()
         } else {

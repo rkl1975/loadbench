@@ -23,9 +23,8 @@ use loadbench_core::transport::{
 };
 use loadbench_report::capacity::build_capacity_report;
 use loadbench_report::{
-    CapacityStopReason, DEFAULT_MIN_SAMPLES, DiffOptions, EnvironmentFingerprint, ErrorSample,
-    GeneratorHealth, LatencyStats, RunReport, RunSummary as ReportRunSummary, SCHEMA_VERSION,
-    ThresholdOutcome, diff_reports, format_utc_timestamp, render_diff_summary,
+    CapacityStopReason, DEFAULT_MIN_SAMPLES, DiffOptions, RunReport, RunReportMetadata,
+    build_run_report_from_details, diff_reports, format_utc_timestamp, render_diff_summary,
 };
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
@@ -46,12 +45,15 @@ pub enum RunStatus {
     Failed,
 }
 
+const DEFAULT_MAX_TERMINAL_ENTRIES: usize = 128;
+
 #[derive(Clone)]
 struct RunEntry {
     run_id: String,
     target: String,
     status: RunStatus,
-    runner: Arc<ScenarioRunner>,
+    runner: Option<Arc<ScenarioRunner>>,
+    final_live_metrics: Option<LiveMetricsSnapshot>,
     effective_policy: loadbench_core::safety::EffectivePolicy,
     details: Option<DetailedRunSummary>,
     error: Option<String>,
@@ -61,16 +63,61 @@ struct RunEntry {
 }
 
 /// Thread-safe async `run_id` registry for in-flight and completed MCP load tests.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RunRegistry {
     entries: Arc<RwLock<HashMap<String, RunEntry>>>,
+    max_terminal_entries: usize,
+}
+
+impl Default for RunRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RunRegistry {
     /// Create an empty [`RunRegistry`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_terminal_entries(DEFAULT_MAX_TERMINAL_ENTRIES)
+    }
+
+    /// Create an empty [`RunRegistry`] retaining at most `max_terminal_entries`
+    /// terminal (`Completed`, `Stopped`, `Failed`) entries. Active (`Running`,
+    /// `Stopping`) entries are never evicted.
+    #[must_use]
+    pub fn with_max_terminal_entries(max_terminal_entries: usize) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            max_terminal_entries,
+        }
+    }
+}
+
+fn is_terminal_status(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Completed | RunStatus::Stopped | RunStatus::Failed
+    )
+}
+
+fn evict_terminal_entries(entries: &mut HashMap<String, RunEntry>, max_terminal_entries: usize) {
+    let mut terminal: Vec<(String, Option<SystemTime>, Instant)> = entries
+        .iter()
+        .filter(|(_, e)| is_terminal_status(e.status))
+        .map(|(id, e)| (id.clone(), e.completed_at, e.started_at))
+        .collect();
+    if terminal.len() <= max_terminal_entries {
+        return;
+    }
+    terminal.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let excess = terminal.len() - max_terminal_entries;
+    for (id, _, _) in terminal.into_iter().take(excess) {
+        entries.remove(&id);
     }
 }
 
@@ -639,7 +686,8 @@ async fn handle_run_test(
                 run_id: run_id.clone(),
                 target: target.clone(),
                 status: RunStatus::Running,
-                runner: Arc::clone(&runner),
+                runner: Some(Arc::clone(&runner)),
+                final_live_metrics: None,
                 effective_policy: effective.clone(),
                 details: None,
                 error: None,
@@ -654,34 +702,20 @@ async fn handle_run_test(
     let run_id_clone = run_id.clone();
     let runner_clone = Arc::clone(&runner);
     let llm_budget_nano_usd = llm_budget.as_ref().map(McpRunBudget::granted_nano_usd);
-    tokio::spawn(async move {
+    let runner_handle = tokio::spawn(async move {
         let outcome = runner_clone.run_with_details(false).await;
         // Settle the session LLM budget with this run's actual spend (refunding the rest).
         drop(llm_budget);
-        let elapsed = started_at.elapsed().as_secs_f64();
-        let completed_at = SystemTime::now();
-        let mut guard = reg_clone.entries.write().await;
-        if let Some(entry) = guard.get_mut(&run_id_clone) {
-            entry.duration_secs = Some(elapsed);
-            entry.completed_at = Some(completed_at);
-            match outcome {
-                Ok(detailed) => {
-                    entry.status = if entry.status == RunStatus::Stopping
-                        || detailed.summary.aborted_by_sigint
-                    {
-                        RunStatus::Stopped
-                    } else {
-                        RunStatus::Completed
-                    };
-                    entry.details = Some(detailed);
-                }
-                Err(err) => {
-                    entry.status = RunStatus::Failed;
-                    entry.error = Some(redactor_clone.scrub_str(&err.to_string()));
-                }
-            }
-        }
+        outcome
     });
+    spawn_run_supervisor(
+        reg_clone,
+        run_id_clone,
+        runner,
+        started_at,
+        redactor_clone,
+        runner_handle,
+    );
 
     Ok(json_text_result(serde_json::json!({
         "run_id": run_id,
@@ -707,7 +741,13 @@ async fn handle_get_live_metrics(
         let entry = guard.get(&params.run_id).ok_or_else(|| {
             McpError::invalid_params(format!("unknown run_id: {}", params.run_id), None)
         })?;
-        let snap: LiveMetricsSnapshot = entry.runner.live_metrics();
+        let snap: LiveMetricsSnapshot = if let Some(runner) = &entry.runner {
+            runner.live_metrics()
+        } else if let Some(snap) = &entry.final_live_metrics {
+            snap.clone()
+        } else {
+            LiveMetricsSnapshot::default()
+        };
         let elapsed = entry
             .duration_secs
             .unwrap_or_else(|| entry.started_at.elapsed().as_secs_f64());
@@ -771,22 +811,24 @@ async fn handle_scale_load(
         let entry = guard.get(&params.run_id).ok_or_else(|| {
             McpError::invalid_params(format!("unknown run_id: {}", params.run_id), None)
         })?;
+        if is_terminal_status(entry.status) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "cannot scale_load on run_id '{}' in state {:?}",
+                    params.run_id, entry.status
+                ),
+                None,
+            ));
+        }
+        let runner = entry.runner.as_ref().map(Arc::clone).ok_or_else(|| {
+            McpError::invalid_params(
+                format!("run_id '{}' has no active runner", params.run_id),
+                None,
+            )
+        })?;
         let clamped = sandbox.clamp_rate(&entry.effective_policy, params.rate);
-        (entry.status, clamped, Arc::clone(&entry.runner))
+        (entry.status, clamped, runner)
     };
-
-    if matches!(
-        status,
-        RunStatus::Completed | RunStatus::Stopped | RunStatus::Failed
-    ) {
-        return Err(McpError::invalid_params(
-            format!(
-                "cannot scale_load on run_id '{}' in state {:?}",
-                params.run_id, status
-            ),
-            None,
-        ));
-    }
 
     runner.set_max_rps(Some(clamped.applied_rate));
 
@@ -809,16 +851,25 @@ async fn handle_stop_test(
         let entry = guard.get_mut(&params.run_id).ok_or_else(|| {
             McpError::invalid_params(format!("unknown run_id: {}", params.run_id), None)
         })?;
+        if is_terminal_status(entry.status) {
+            return Ok(json_text_result(serde_json::json!({
+                "run_id": params.run_id,
+                "status": entry.status,
+                "hard": params.hard,
+            })));
+        }
         if entry.status == RunStatus::Running {
             entry.status = RunStatus::Stopping;
         }
-        (entry.status, Arc::clone(&entry.runner))
+        (entry.status, entry.runner.as_ref().map(Arc::clone))
     };
 
-    if params.hard {
-        runner.shutdown_signal().trigger_hard_stop();
-    } else {
-        runner.shutdown_signal().trigger_graceful_stop();
+    if let Some(runner) = runner {
+        if params.hard {
+            runner.shutdown_signal().trigger_hard_stop();
+        } else {
+            runner.shutdown_signal().trigger_graceful_stop();
+        }
     }
 
     Ok(json_text_result(serde_json::json!({
@@ -1281,85 +1332,68 @@ fn scrub_error_counts(
     scrubbed
 }
 
+fn spawn_run_supervisor<E: std::fmt::Display + Send + 'static>(
+    registry: RunRegistry,
+    run_id: String,
+    runner: Arc<ScenarioRunner>,
+    started_at: Instant,
+    redactor: Redactor,
+    runner_handle: tokio::task::JoinHandle<Result<DetailedRunSummary, E>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let join_res = runner_handle.await;
+        let snap = runner.live_metrics();
+        drop(runner);
+        let elapsed = started_at.elapsed().as_secs_f64();
+        let completed_at = SystemTime::now();
+        let mut guard = registry.entries.write().await;
+        if let Some(entry) = guard.get_mut(&run_id) {
+            entry.duration_secs = Some(elapsed);
+            entry.completed_at = Some(completed_at);
+            entry.final_live_metrics = Some(snap);
+            entry.runner = None;
+            match join_res {
+                Ok(Ok(detailed)) => {
+                    entry.status = if entry.status == RunStatus::Stopping
+                        || detailed.summary.aborted_by_sigint
+                    {
+                        RunStatus::Stopped
+                    } else {
+                        RunStatus::Completed
+                    };
+                    entry.details = Some(detailed);
+                }
+                Ok(Err(err)) => {
+                    entry.status = RunStatus::Failed;
+                    entry.error = Some(redactor.scrub_str(&err.to_string()));
+                }
+                Err(join_err) => {
+                    entry.status = RunStatus::Failed;
+                    let kind = if join_err.is_panic() {
+                        "runner task panicked"
+                    } else {
+                        "runner task aborted"
+                    };
+                    entry.error = Some(redactor.scrub_str(&format!("{kind}: {join_err}")));
+                }
+            }
+        }
+        evict_terminal_entries(&mut guard, registry.max_terminal_entries);
+    })
+}
+
 fn run_entry_to_report(entry: &RunEntry, detailed: &DetailedRunSummary) -> RunReport {
-    let summary = &detailed.summary;
     let duration_secs = entry.duration_secs.unwrap_or(0.0).max(0.001);
     let timestamp = format_utc_timestamp(entry.completed_at.unwrap_or_else(SystemTime::now));
-    let mut environment = EnvironmentFingerprint::capture();
-    environment.target_host = Some(entry.target.clone());
-
-    let thresholds = detailed
-        .threshold_outcomes
-        .iter()
-        .map(|o| ThresholdOutcome {
-            expression: o.expression.clone(),
-            passed: o.passed,
-            actual: o.actual.clone(),
-            message: o.message.clone(),
-        })
-        .collect();
-
-    let errors = summary
-        .errors
-        .iter()
-        .map(|e| ErrorSample {
-            scenario: e.scenario.clone(),
-            step: e.step.clone(),
-            status: e.status,
-            count: 1,
-            message: e.error.clone(),
-        })
-        .collect();
-
-    RunReport {
-        schema_version: SCHEMA_VERSION.to_string(),
-        run_id: entry.run_id.clone(),
-        timestamp,
-        target: entry.target.clone(),
-        duration_secs,
-        environment,
-        generator_health: GeneratorHealth {
-            dropped_iterations: summary.dropped_iterations,
-            policy_throttled_total: summary.policy_throttled_total,
-            ..Default::default()
+    build_run_report_from_details(
+        RunReportMetadata {
+            run_id: entry.run_id.clone(),
+            timestamp,
+            target: entry.target.clone(),
+            duration_secs,
         },
-        summary: ReportRunSummary {
-            http_reqs_total: summary.http_reqs_total,
-            http_req_failed: summary.http_req_failed,
-            error_rate: summary.error_rate,
-            rps: summary.http_reqs_total as f64 / duration_secs,
-            iterations_total: summary
-                .completed_iterations
-                .saturating_add(summary.interrupted_iterations),
-            retries_total: summary.retries_total,
-            http_req_duration_ms: LatencyStats {
-                samples: detailed.service_latency.samples,
-                min: detailed.service_latency.min_ms,
-                mean: detailed.service_latency.mean_ms,
-                p50: detailed.service_latency.p50_ms,
-                p90: detailed.service_latency.p90_ms,
-                p95: detailed.service_latency.p95_ms,
-                p99: detailed.service_latency.p99_ms,
-                max: detailed.service_latency.max_ms,
-            },
-            metrics: {
-                let mut metrics = BTreeMap::new();
-                if let Some(llm) = &summary.llm {
-                    metrics.extend(loadbench_report::llm_report_metrics(llm));
-                }
-                if let Some(agentic) = &summary.agentic {
-                    metrics.extend(loadbench_report::agentic_report_metrics(agentic));
-                }
-                metrics
-            },
-            llm_cost: summary.llm_cost.clone(),
-        },
-        thresholds,
-        errors,
-        series: Vec::new(),
-        repeat_runs: Vec::new(),
-        capacity: None,
-    }
+        detailed,
+    )
 }
 
 #[cfg(test)]
@@ -1370,6 +1404,9 @@ mod tests {
     use loadbench_core::metrics::ErrorRecord;
     use loadbench_core::safety::{EffectivePolicy, OperatorPolicy, Redactor};
     use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig};
+    use loadbench_report::{
+        EnvironmentFingerprint, GeneratorHealth, RunSummary as ReportRunSummary, SCHEMA_VERSION,
+    };
     use std::time::UNIX_EPOCH;
 
     #[tokio::test]
@@ -1416,7 +1453,8 @@ mod tests {
             run_id: "run-mcp-1".to_string(),
             target: scrubbed_target.clone(),
             status: RunStatus::Completed,
-            runner,
+            runner: Some(runner),
+            final_live_metrics: None,
             effective_policy: effective,
             details: None,
             error: None,
@@ -1602,7 +1640,8 @@ mod tests {
                     run_id: "failed-1".to_string(),
                     target: "https://staging.example.com".to_string(),
                     status: RunStatus::Failed,
-                    runner,
+                    runner: Some(runner),
+                    final_live_metrics: None,
                     effective_policy: effective,
                     details: None,
                     error: Some("connection refused".to_string()),
@@ -1657,5 +1696,383 @@ mod tests {
             Some(&1)
         );
         assert_eq!(scrubbed.len(), 2);
+    }
+
+    async fn test_runner_and_policy(target: &str) -> (Arc<ScenarioRunner>, EffectivePolicy) {
+        let yaml = format!(
+            "version: \"1\"\nkind: \"http\"\ntarget: \"{target}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 1\n    duration: \"1s\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - get: \"/\"\n"
+        );
+        let spec = config::validate_str_with_env(
+            &yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+        let effective = OperatorPolicy::default().intersect(&spec.safety);
+        let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+        let runner = Arc::new(
+            ScenarioRunner::new(
+                spec,
+                effective.clone(),
+                None,
+                Redactor::new(),
+                TransportConfig::default(),
+                dns,
+                DEFAULT_ERROR_RING_CAPACITY,
+            )
+            .await
+            .unwrap(),
+        );
+        (runner, effective)
+    }
+
+    #[tokio::test]
+    async fn supervisor_drops_runner_arc_snapshots_live_metrics_and_guards_terminal_ops() {
+        let (runner, effective) = test_runner_and_policy("https://staging.example.com").await;
+        let weak_runner = Arc::downgrade(&runner);
+        let registry = RunRegistry::new();
+        let started_at = Instant::now();
+
+        {
+            let mut guard = registry.entries.write().await;
+            guard.insert(
+                "run-ok".to_string(),
+                RunEntry {
+                    run_id: "run-ok".to_string(),
+                    target: "https://staging.example.com".to_string(),
+                    status: RunStatus::Running,
+                    runner: Some(Arc::clone(&runner)),
+                    final_live_metrics: None,
+                    effective_policy: effective.clone(),
+                    details: None,
+                    error: None,
+                    started_at,
+                    completed_at: None,
+                    duration_secs: None,
+                },
+            );
+        }
+
+        let runner_handle = tokio::spawn(async move {
+            Ok::<DetailedRunSummary, String>(DetailedRunSummary {
+                summary: RunSummary {
+                    http_reqs_total: 12,
+                    completed_iterations: 12,
+                    ..Default::default()
+                },
+                service_latency: LatencyStatsMs::default(),
+                co_latency: LatencyStatsMs::default(),
+                scenario_stats: BTreeMap::new(),
+                thresholds_passed: true,
+                threshold_outcomes: Vec::new(),
+            })
+        });
+        let sup = spawn_run_supervisor(
+            registry.clone(),
+            "run-ok".to_string(),
+            runner,
+            started_at,
+            Redactor::new(),
+            runner_handle,
+        );
+        sup.await.unwrap();
+
+        assert_eq!(
+            weak_runner.strong_count(),
+            0,
+            "Arc<ScenarioRunner> must be dropped when run reaches terminal state"
+        );
+
+        let metrics_res = handle_get_live_metrics(
+            RunIdParams {
+                run_id: "run-ok".to_string(),
+            },
+            &registry,
+        )
+        .await
+        .unwrap();
+        let metrics_text = metrics_res.content[0].as_text().unwrap().text.as_str();
+        let metrics_val: serde_json::Value = serde_json::from_str(metrics_text).unwrap();
+        assert_eq!(metrics_val["status"], "completed");
+        assert!(metrics_val["metrics"].is_object());
+
+        // stop_test on a terminal run returns cleanly without panicking or mutating state.
+        let stop_res = handle_stop_test(
+            StopTestParams {
+                run_id: "run-ok".to_string(),
+                hard: false,
+            },
+            &registry,
+        )
+        .await
+        .unwrap();
+        let stop_text = stop_res.content[0].as_text().unwrap().text.as_str();
+        let stop_val: serde_json::Value = serde_json::from_str(stop_text).unwrap();
+        assert_eq!(stop_val["status"], "completed");
+
+        // scale_load on a terminal run returns invalid_params.
+        let dir = std::env::temp_dir().join(format!("lb_mcp_scale_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sandbox = McpSandbox::new(crate::sandbox::McpSandboxConfig {
+            workspace_root: dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let scale_err = handle_scale_load(
+            ScaleLoadParams {
+                run_id: "run-ok".to_string(),
+                rate: 5,
+            },
+            &sandbox,
+            &registry,
+        )
+        .await
+        .unwrap_err();
+        assert!(scale_err.message.contains("cannot scale_load"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervisor_panic_transitions_to_failed_drops_runner_and_releases_llm_budget() {
+        let (runner, effective) = test_runner_and_policy("https://staging.example.com").await;
+        let weak_runner = Arc::downgrade(&runner);
+        let registry = RunRegistry::new();
+        let started_at = Instant::now();
+
+        let dir = std::env::temp_dir().join(format!("lb_mcp_panic_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let policy = OperatorPolicy {
+            max_estimated_cost_usd: Some(1_000_000),
+            ..Default::default()
+        };
+        let sandbox = McpSandbox::new(crate::sandbox::McpSandboxConfig {
+            workspace_root: dir.clone(),
+            operator_policy: policy,
+            ..Default::default()
+        })
+        .unwrap();
+        let budget = sandbox
+            .reserve_test_budget(1_000_000)
+            .expect("initial budget reservation should succeed");
+
+        {
+            let mut guard = registry.entries.write().await;
+            guard.insert(
+                "run-panic".to_string(),
+                RunEntry {
+                    run_id: "run-panic".to_string(),
+                    target: "https://staging.example.com".to_string(),
+                    status: RunStatus::Running,
+                    runner: Some(Arc::clone(&runner)),
+                    final_live_metrics: None,
+                    effective_policy: effective.clone(),
+                    details: None,
+                    error: None,
+                    started_at,
+                    completed_at: None,
+                    duration_secs: None,
+                },
+            );
+        }
+
+        let runner_handle: tokio::task::JoinHandle<Result<DetailedRunSummary, String>> =
+            tokio::spawn(async move {
+                let _held_budget = budget;
+                panic!("simulated runner panic with secret_token_123");
+            });
+        let redactor = Redactor::new();
+        redactor.add_global_secret("secret_token_123");
+        let sup = spawn_run_supervisor(
+            registry.clone(),
+            "run-panic".to_string(),
+            runner,
+            started_at,
+            redactor,
+            runner_handle,
+        );
+        sup.await.unwrap();
+
+        assert_eq!(weak_runner.strong_count(), 0);
+        {
+            let guard = registry.entries.read().await;
+            let entry = guard.get("run-panic").unwrap();
+            assert_eq!(entry.status, RunStatus::Failed);
+            let err = entry.error.as_deref().unwrap();
+            assert!(err.contains("runner task panicked"));
+            assert!(!err.contains("secret_token_123"));
+        }
+
+        // Verify llm_budget was released back to the session ledger.
+        let _reacquired = sandbox
+            .reserve_test_budget(1_000_000)
+            .expect("llm_budget must be released after panic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn registry_evicts_oldest_terminal_entries_preserving_active_runs() {
+        let (runner, effective) = test_runner_and_policy("https://staging.example.com").await;
+        let registry = RunRegistry::with_max_terminal_entries(2);
+        let now = SystemTime::now();
+
+        {
+            let mut guard = registry.entries.write().await;
+            guard.insert(
+                "active-1".to_string(),
+                RunEntry {
+                    run_id: "active-1".to_string(),
+                    target: "https://staging.example.com".to_string(),
+                    status: RunStatus::Running,
+                    runner: Some(Arc::clone(&runner)),
+                    final_live_metrics: None,
+                    effective_policy: effective.clone(),
+                    details: None,
+                    error: None,
+                    started_at: Instant::now(),
+                    completed_at: None,
+                    duration_secs: None,
+                },
+            );
+            for (idx, id) in ["term-1", "term-2", "term-3", "term-4"].iter().enumerate() {
+                guard.insert(
+                    (*id).to_string(),
+                    RunEntry {
+                        run_id: (*id).to_string(),
+                        target: "https://staging.example.com".to_string(),
+                        status: RunStatus::Completed,
+                        runner: None,
+                        final_live_metrics: Some(LiveMetricsSnapshot::default()),
+                        effective_policy: effective.clone(),
+                        details: None,
+                        error: None,
+                        started_at: Instant::now(),
+                        completed_at: Some(now + Duration::from_secs(idx as u64)),
+                        duration_secs: Some(1.0),
+                    },
+                );
+            }
+            evict_terminal_entries(&mut guard, registry.max_terminal_entries);
+            assert!(guard.contains_key("active-1"));
+            assert!(!guard.contains_key("term-1"));
+            assert!(!guard.contains_key("term-2"));
+            assert!(guard.contains_key("term-3"));
+            assert!(guard.contains_key("term-4"));
+            assert_eq!(guard.len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_report_matches_shared_builder_and_emits_dispatch_lag_warning_in_diff() {
+        let (runner, effective) = test_runner_and_policy("https://staging.example.com").await;
+        let completed_at = UNIX_EPOCH + Duration::from_secs(1_795_843_811);
+        let entry = RunEntry {
+            run_id: "run-parity-1".to_string(),
+            target: "https://staging.example.com".to_string(),
+            status: RunStatus::Completed,
+            runner: Some(runner),
+            final_live_metrics: None,
+            effective_policy: effective,
+            details: None,
+            error: None,
+            started_at: Instant::now(),
+            completed_at: Some(completed_at),
+            duration_secs: Some(4.0),
+        };
+
+        let detailed = DetailedRunSummary {
+            summary: RunSummary {
+                http_reqs_total: 100,
+                http_req_failed: 2,
+                error_rate: 0.02,
+                completed_iterations: 100,
+                dispatch_lag_p99_ms: 82.5,
+                llm: Some(loadbench_core::metrics::LlmTelemetrySummary {
+                    calls: 50,
+                    ..Default::default()
+                }),
+                agentic: Some(loadbench_core::metrics::AgenticSummary {
+                    tasks_started: 10,
+                    tasks_finished: 10,
+                    tasks_succeeded: 9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            service_latency: LatencyStatsMs {
+                samples: 100,
+                min_ms: 1.0,
+                mean_ms: 10.0,
+                p50_ms: 9.0,
+                p90_ms: 20.0,
+                p95_ms: 25.0,
+                p99_ms: 40.0,
+                p999_ms: 45.0,
+                max_ms: 50.0,
+            },
+            co_latency: LatencyStatsMs {
+                samples: 100,
+                min_ms: 2.0,
+                mean_ms: 15.0,
+                p50_ms: 12.0,
+                p90_ms: 30.0,
+                p95_ms: 45.0,
+                p99_ms: 70.0,
+                p999_ms: 80.0,
+                max_ms: 90.0,
+            },
+            scenario_stats: BTreeMap::new(),
+            thresholds_passed: true,
+            threshold_outcomes: vec![RunThresholdOutcome {
+                expression: "http_req_duration:p95 < 100".to_string(),
+                passed: true,
+                actual: Some("25".to_string()),
+                message: None,
+            }],
+        };
+
+        let mcp_report = run_entry_to_report(&entry, &detailed);
+        let shared_report = build_run_report_from_details(
+            RunReportMetadata {
+                run_id: entry.run_id.clone(),
+                timestamp: format_utc_timestamp(completed_at),
+                target: entry.target.clone(),
+                duration_secs: 4.0,
+            },
+            &detailed,
+        );
+
+        assert_eq!(mcp_report.generator_health, shared_report.generator_health);
+        assert_eq!(mcp_report.summary.metrics, shared_report.summary.metrics);
+        assert_eq!(mcp_report.thresholds, shared_report.thresholds);
+        assert_eq!(mcp_report.generator_health.dispatch_lag_p99_ms, 82.5);
+        assert!(
+            mcp_report
+                .summary
+                .metrics
+                .contains_key("iteration_co_duration")
+        );
+        assert!(mcp_report.summary.metrics.contains_key("llm_requests"));
+        assert!(
+            mcp_report
+                .summary
+                .metrics
+                .contains_key("agent_task_success_rate")
+        );
+
+        let mut baseline = mcp_report.clone();
+        baseline.run_id = "base-1".to_string();
+        baseline.generator_health.dispatch_lag_p99_ms = 0.0;
+        let diff = diff_reports(&baseline, &mcp_report, &DiffOptions::default()).unwrap();
+        assert!(
+            diff.health_warnings
+                .iter()
+                .any(|w| w.contains("dispatch_lag_p99_ms=82.5")),
+            "expected dispatch_lag warning in diff, got {:?}",
+            diff.health_warnings
+        );
     }
 }

@@ -78,7 +78,7 @@ safety:
   max_estimated_cost_usd: 5.0   # LLM spend cap in USD (needs --features llm to matter; see §6d)
 ```
 
-> **Security note:** `safety` in the YAML can only **narrow** CLI flags and `--policy` rules; a spec cannot widen `allow_hosts`, `max_rps`, `max_in_flight`, `max_estimated_cost_usd`, or enable loopback/private/metadata CIDRs. See [Security & Safety](./security-and-safety.md).
+> **Security note:** `safety` in the YAML can only **narrow** CLI flags and `--policy` rules; a spec cannot widen `allow_hosts`, `max_rps`, `max_in_flight`, `max_estimated_cost_usd`, or enable loopback/private/metadata CIDRs. Omitting `safety.allow_hosts` adds no spec-level host restriction, while a disjoint `operator ∩ cli ∩ spec` intersection fails closed and denies all hosts. See [Security & Safety](./security-and-safety.md).
 
 ---
 

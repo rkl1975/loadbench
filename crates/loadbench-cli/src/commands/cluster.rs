@@ -30,7 +30,9 @@ use loadbench_core::config::{
     spec_requires_grpc, spec_requires_ws,
 };
 use loadbench_core::engine::lifecycle::ShutdownSignal;
-use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy};
+use loadbench_core::safety::{
+    OperatorCliOverrides, OperatorPolicy, Redactor, ssrf_policy_from_effective,
+};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
     TransportTimeouts,
@@ -221,16 +223,33 @@ pub struct WorkerArgs {
 
 /// Coordinator `--spec` run verdict, matching [`crate::exit_codes::load_run_exit_code`]:
 /// `SIGINT` (`130`, incl. the TUI's Ctrl+C key) wins over a safety abort (`2`: global `abort_on`
-/// circuit breaker, LLM cost cap, `--on-worker-drop abort`), which wins over losing every worker
-/// mid-run (`4`, cluster error). Anything else — a normal finish or an operator stop (`Stop`
-/// RPC, dashboard, TUI `q`/`x`) — exits `0`: the coordinator evaluates no thresholds.
-fn coordinator_exit_code(sigint: bool, safety_aborted: bool, all_workers_lost: bool) -> u8 {
+/// circuit breaker, LLM cost cap, `--on-worker-drop abort`), which wins over a cluster internal
+/// error (`4`: all workers dropped mid-run or completion deadline expired with missing final
+/// metrics). Anything else (a normal finish or an operator stop via `Stop` RPC, dashboard, or
+/// TUI `q`/`x`) exits `0`: the coordinator evaluates no thresholds.
+fn coordinator_exit_code(sigint: bool, safety_aborted: bool, cluster_internal_error: bool) -> u8 {
     crate::exit_codes::load_run_exit_code(
         sigint,
         safety_aborted,
-        all_workers_lost.then_some(crate::exit_codes::INTERNAL),
+        cluster_internal_error.then_some(crate::exit_codes::INTERNAL),
         false,
     )
+}
+
+/// Terminal outcome of [`run_coordinator_completion_loop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordinatorLoopOutcome {
+    /// All dispatched workers finished, or an operator/safety stop terminated the run.
+    CompletedOrStopped { worker_drop_aborted: bool },
+    /// `SIGINT` interrupted the completion wait.
+    Sigint { worker_drop_aborted: bool },
+    /// Every active worker dropped mid-run before completion.
+    AllWorkersLost { worker_drop_aborted: bool },
+    /// Completion deadline elapsed while one or more workers had not sent `is_final = true`.
+    CompletionDeadlineExceeded {
+        missing_final_frames: usize,
+        worker_drop_aborted: bool,
+    },
 }
 
 /// Why [`wait_for_pruned_min_workers`] returned.
@@ -301,31 +320,15 @@ fn exit_code_for_cluster_error(err: &ClusterError) -> ExitCode {
     }
 }
 
-fn build_ssrf_policy_from_effective(
-    effective: &loadbench_core::safety::EffectivePolicy,
-) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: effective.allow_hosts.clone(),
-        allow_loopback: if effective.cidrs.allow_loopback {
-            Some(effective.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
-        allow_metadata: effective.cidrs.allow_metadata,
-        respect_proxy_env: effective.cidrs.allow_proxy_env,
-        max_redirects: 10,
-    }
-}
-
 fn derive_cluster_workload(
     spec: &Spec,
     effective: &loadbench_core::safety::EffectivePolicy,
     connections_override: Option<u64>,
-) -> (u64, u64, u64, u64, Option<u64>, u64) {
+) -> (u64, u64, Option<u64>, Option<u64>, Option<u64>, u64) {
     let mut peak_rate = 0u64;
     let mut peak_vus = 0u64;
-    let mut peak_in_flight = 0u64;
+    let mut peak_demand_in_flight = 0u64;
+    let mut has_phase_in_flight = false;
     let mut total_duration_ms = 0u64;
 
     for phase in &spec.phases {
@@ -336,36 +339,57 @@ fn derive_cluster_workload(
         match phase.executor {
             ExecutorKind::ConstantArrivalRate => {
                 let r = phase.rate.unwrap_or(1);
+                let mif = phase.max_in_flight.unwrap_or(r.max(64));
                 peak_rate = peak_rate.max(r);
-                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(r.max(64)));
+                peak_demand_in_flight = peak_demand_in_flight.max(mif);
+                has_phase_in_flight = true;
             }
             ExecutorKind::RampingArrivalRate => {
                 let r = phase
                     .start_rate
                     .unwrap_or(0)
                     .max(phase.end_rate.unwrap_or(1));
+                let mif = phase.max_in_flight.unwrap_or(r.max(64));
                 peak_rate = peak_rate.max(r);
-                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(r.max(64)));
+                peak_demand_in_flight = peak_demand_in_flight.max(mif);
+                has_phase_in_flight = true;
             }
             ExecutorKind::ConstantVus => {
                 let v = phase.vus.unwrap_or(1);
                 peak_vus = peak_vus.max(v);
-                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(v));
+                peak_demand_in_flight = peak_demand_in_flight.max(phase.max_in_flight.unwrap_or(v));
+                if phase.max_in_flight.is_some() {
+                    has_phase_in_flight = true;
+                }
             }
             ExecutorKind::RampingVus => {
                 let v = phase.start_vus.unwrap_or(0).max(phase.end_vus.unwrap_or(1));
                 peak_vus = peak_vus.max(v);
-                peak_in_flight = peak_in_flight.max(phase.max_in_flight.unwrap_or(v));
+                peak_demand_in_flight = peak_demand_in_flight.max(phase.max_in_flight.unwrap_or(v));
+                if phase.max_in_flight.is_some() {
+                    has_phase_in_flight = true;
+                }
             }
         }
     }
 
-    if let Some(cap) = effective.max_in_flight {
-        peak_in_flight = peak_in_flight.min(cap);
-    }
-    let max_rps = effective.max_rps.unwrap_or(0);
+    let base_in_flight = has_phase_in_flight.then_some(peak_demand_in_flight);
+    let max_in_flight = match (base_in_flight, effective.max_in_flight) {
+        (Some(base), Some(cap)) => Some(base.min(cap)),
+        (Some(base), None) => Some(base),
+        (None, Some(cap)) => Some(if spec.phases.is_empty() {
+            cap
+        } else {
+            peak_demand_in_flight.min(cap)
+        }),
+        (None, None) => None,
+    };
+    let max_rps = effective.max_rps;
+    let effective_demand = effective
+        .max_in_flight
+        .map_or(peak_demand_in_flight, |cap| peak_demand_in_flight.min(cap));
     let connections = if spec_requires_grpc(spec) || spec_requires_ws(spec) {
-        Some(connections_override.unwrap_or_else(|| peak_vus.max(peak_in_flight)))
+        Some(connections_override.unwrap_or_else(|| peak_vus.max(effective_demand)))
     } else {
         None
     };
@@ -373,7 +397,7 @@ fn derive_cluster_workload(
     (
         peak_rate,
         peak_vus,
-        peak_in_flight,
+        max_in_flight,
         max_rps,
         connections,
         total_duration_ms,
@@ -931,6 +955,162 @@ async fn wait_for_pruned_min_workers(
     }
 }
 
+async fn run_coordinator_completion_loop(
+    state: &Arc<CoordinatorState>,
+    run_id: &str,
+    deadline: tokio::time::Instant,
+    sigint_latch: &SigintLatch,
+) -> CoordinatorLoopOutcome {
+    // Tracked explicitly: only these stops map to exit `2` / `4`, never "any stop".
+    let mut worker_drop_aborted = false;
+    loop {
+        let dropped = state.reap_dropped_workers().await;
+        for (worker_id, action) in dropped {
+            match action {
+                WorkerDropAction::Abort { reason } => {
+                    worker_drop_aborted = true;
+                    eprintln!("error: {reason}");
+                }
+                WorkerDropAction::Continue { remaining_workers } => {
+                    eprintln!(
+                        "warning: worker '{worker_id}' dropped; continuing with {remaining_workers} remaining worker(s)"
+                    );
+                }
+                WorkerDropAction::Rebalance { updated_slices } => {
+                    eprintln!(
+                        "warning: worker '{worker_id}' dropped; rebalanced workload across {} remaining worker(s)",
+                        updated_slices.len()
+                    );
+                }
+            }
+        }
+        if state.all_workers_finished().await || state.is_stopped() {
+            return CoordinatorLoopOutcome::CompletedOrStopped {
+                worker_drop_aborted,
+            };
+        }
+        if state.worker_count().await == 0 {
+            eprintln!("error: all active workers dropped before run completion");
+            let _ = state.broadcast_stop(run_id, "all workers dropped").await;
+            return CoordinatorLoopOutcome::AllWorkersLost {
+                worker_drop_aborted,
+            };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if sigint_latch.triggered() {
+                if !state.is_stopped() {
+                    let _ = state.broadcast_stop(run_id, "operator ctrl-c").await;
+                }
+                return CoordinatorLoopOutcome::Sigint {
+                    worker_drop_aborted,
+                };
+            }
+            if state.all_workers_finished().await || state.is_stopped() {
+                return CoordinatorLoopOutcome::CompletedOrStopped {
+                    worker_drop_aborted,
+                };
+            }
+            let missing_final_frames = state.missing_final_frame_count().await;
+            if missing_final_frames == 0 && state.all_workers_finished().await {
+                return CoordinatorLoopOutcome::CompletedOrStopped {
+                    worker_drop_aborted,
+                };
+            }
+            return CoordinatorLoopOutcome::CompletionDeadlineExceeded {
+                missing_final_frames,
+                worker_drop_aborted,
+            };
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+            () = sigint_latch.wait() => {
+                let _ = state.broadcast_stop(run_id, "operator ctrl-c").await;
+                return CoordinatorLoopOutcome::Sigint {
+                    worker_drop_aborted,
+                };
+            }
+        }
+    }
+}
+
+async fn finalize_coordinator_outcome_with_safety(
+    state: &CoordinatorState,
+    run_id: &str,
+    outcome: CoordinatorLoopOutcome,
+    sigint: bool,
+) -> (u8, bool) {
+    let (safety_aborted, cluster_internal_error) = match outcome {
+        CoordinatorLoopOutcome::CompletedOrStopped {
+            worker_drop_aborted,
+        }
+        | CoordinatorLoopOutcome::Sigint {
+            worker_drop_aborted,
+        } => {
+            if !state.is_stopped() {
+                let reason = if sigint {
+                    "operator ctrl-c"
+                } else {
+                    "run completed"
+                };
+                let _ = state.broadcast_stop(run_id, reason).await;
+            }
+            (worker_drop_aborted || state.safety_aborted().await, false)
+        }
+        CoordinatorLoopOutcome::AllWorkersLost {
+            worker_drop_aborted,
+        } => {
+            state.mark_terminal_aborted("all workers dropped");
+            (worker_drop_aborted || state.safety_aborted().await, true)
+        }
+        CoordinatorLoopOutcome::CompletionDeadlineExceeded {
+            missing_final_frames,
+            worker_drop_aborted,
+        } => {
+            // Exit 2 only for an actual safety abort (breaker / cost cap / `--on-worker-drop abort`),
+            // never for an operator stop. Preserve any pre-existing safety abort_reason.
+            let safety_aborted = worker_drop_aborted || state.safety_aborted().await;
+            if safety_aborted {
+                if !state.is_stopped() {
+                    let _ = state
+                        .broadcast_stop(run_id, "safety abort triggered before completion deadline")
+                        .await;
+                }
+                (true, true)
+            } else if sigint {
+                if !state.is_stopped() {
+                    let _ = state.broadcast_stop(run_id, "operator ctrl-c").await;
+                }
+                (false, false)
+            } else {
+                let reason = format!(
+                    "completion deadline exceeded: {missing_final_frames} worker(s) missing final metrics"
+                );
+                eprintln!("error: {reason}");
+                state.mark_terminal_aborted(reason.clone());
+                let _ = state.broadcast_stop(run_id, &reason).await;
+                (false, true)
+            }
+        }
+    };
+    (
+        coordinator_exit_code(sigint, safety_aborted, cluster_internal_error),
+        safety_aborted,
+    )
+}
+
+#[cfg(test)]
+async fn finalize_coordinator_outcome(
+    state: &CoordinatorState,
+    run_id: &str,
+    outcome: CoordinatorLoopOutcome,
+    sigint: bool,
+) -> u8 {
+    let (exit_code, safety_aborted) =
+        finalize_coordinator_outcome_with_safety(state, run_id, outcome, sigint).await;
+    crate::exit_codes::print_sigint_supersedes_abort_note(sigint, safety_aborted);
+    exit_code
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_coordinator_with_spec(
     args: &CoordinatorArgs,
@@ -1004,13 +1184,13 @@ async fn execute_coordinator_with_spec(
         .values()
         .any(|f| f.mode == loadbench_core::config::FeederMode::PerVu)
         && vus == 0
-        && max_in_flight == 0
+        && max_in_flight.unwrap_or(0) == 0
     {
         eprintln!("error: per_vu feeder requires non-zero worker vus or max_in_flight");
         return ExitCode::from(3);
     }
 
-    let ssrf_policy = build_ssrf_policy_from_effective(&effective);
+    let ssrf_policy = ssrf_policy_from_effective(&effective);
 
     let timeouts = match (
         spec.timeouts.connect_duration(),
@@ -1255,8 +1435,9 @@ async fn execute_coordinator_with_spec(
         return crate::exit_codes::exit(code);
     }
 
+    let require_ceiling_presence = max_in_flight.is_some() || max_rps.is_some();
     if let Err(err) = state
-        .check_and_bind_feature_parity_with_policy(&spec, &effective)
+        .check_and_bind_feature_parity_with_workload(&spec, &effective, require_ceiling_presence)
         .await
     {
         eprintln!("error: {err}");
@@ -1376,7 +1557,7 @@ async fn execute_coordinator_with_spec(
     }
 
     if let Err(err) = state
-        .check_worker_feature_parity_with_policy(&spec, &effective)
+        .check_worker_feature_parity_with_workload(&spec, &effective, require_ceiling_presence)
         .await
     {
         eprintln!("error: {err}");
@@ -1412,7 +1593,7 @@ async fn execute_coordinator_with_spec(
             return crate::exit_codes::exit(code);
         }
         if let Err(err) = state
-            .check_worker_feature_parity_with_policy(&spec, &effective)
+            .check_worker_feature_parity_with_workload(&spec, &effective, require_ceiling_presence)
             .await
         {
             eprintln!("error: {err}");
@@ -1439,8 +1620,10 @@ async fn execute_coordinator_with_spec(
             target_url: spec.target.clone(),
             rate_per_sec,
             vus,
-            max_in_flight,
-            max_rps,
+            max_in_flight: max_in_flight.unwrap_or(0),
+            max_rps: max_rps.unwrap_or(0),
+            max_in_flight_limit: max_in_flight,
+            max_rps_limit: max_rps,
             duration_ms: total_duration_ms,
             start_at_unix_ms: 0,
             global_vu_offset: 0,
@@ -1478,52 +1661,9 @@ async fn execute_coordinator_with_spec(
         + timeouts.graceful_stop
         + Duration::from_secs(30);
 
-    let mut ctrl_c_aborted = false;
-    // Tracked explicitly: only these stops map to exit `2` / `4`, never "any stop".
-    let mut worker_drop_aborted = false;
-    let mut all_workers_lost = false;
-    loop {
-        let dropped = state.reap_dropped_workers().await;
-        for (worker_id, action) in dropped {
-            match action {
-                WorkerDropAction::Abort { reason } => {
-                    worker_drop_aborted = true;
-                    eprintln!("error: {reason}");
-                }
-                WorkerDropAction::Continue { remaining_workers } => {
-                    eprintln!(
-                        "warning: worker '{worker_id}' dropped; continuing with {remaining_workers} remaining worker(s)"
-                    );
-                }
-                WorkerDropAction::Rebalance { updated_slices } => {
-                    eprintln!(
-                        "warning: worker '{worker_id}' dropped; rebalanced workload across {} remaining worker(s)",
-                        updated_slices.len()
-                    );
-                }
-            }
-        }
-        if state.all_workers_finished().await || state.is_stopped() {
-            break;
-        }
-        if state.worker_count().await == 0 {
-            eprintln!("error: all active workers dropped before run completion");
-            all_workers_lost = true;
-            let _ = state.broadcast_stop(&run_id, "all workers dropped").await;
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(25)) => {}
-            () = sigint_latch.wait() => {
-                ctrl_c_aborted = true;
-                let _ = state.broadcast_stop(&run_id, "operator ctrl-c").await;
-                break;
-            }
-        }
-    }
+    let loop_outcome =
+        run_coordinator_completion_loop(&state, &run_id, deadline, &sigint_latch).await;
+    let ctrl_c_aborted = matches!(loop_outcome, CoordinatorLoopOutcome::Sigint { .. });
 
     if let Some(auth) = auth_handle {
         auth.stop().await;
@@ -1532,6 +1672,18 @@ async fn execute_coordinator_with_spec(
     // also covers a SIGINT that raced the loop's own exit (workers finished, operator stop).
     let sigint = ctrl_c_aborted || sigint_latch.triggered() || console.interrupted();
     console.finish().await;
+
+    if state.llm_budget_exhausted() {
+        eprintln!(
+            "error: LLM cost circuit breaker tripped: cluster-wide estimated spend {} nano-USD (cap {} nano-USD)",
+            state.total_llm_cost_nano_usd(),
+            state
+                .llm_cost_cap_nano_usd()
+                .map_or_else(|| "none".to_string(), |c| c.to_string())
+        );
+    }
+    let (exit_code, safety_aborted) =
+        finalize_coordinator_outcome_with_safety(&state, &run_id, loop_outcome, sigint).await;
 
     if !spec.teardown.is_empty() {
         let signal = ShutdownSignal::new(Arc::clone(&shutdown_ctrl), shutdown_ctrl);
@@ -1545,32 +1697,13 @@ async fn execute_coordinator_with_spec(
         h.finish(&state, timeouts.graceful_stop).await;
     }
 
-    if state.llm_budget_exhausted() {
-        eprintln!(
-            "error: LLM cost circuit breaker tripped: cluster-wide estimated spend {} nano-USD (cap {} nano-USD)",
-            state.total_llm_cost_nano_usd(),
-            state
-                .llm_cost_cap_nano_usd()
-                .map_or_else(|| "none".to_string(), |c| c.to_string())
-        );
-    }
-    // Exit 2 only for an actual safety abort (breaker / cost cap / `--on-worker-drop abort`),
-    // never for an operator stop.
-    let safety_aborted = worker_drop_aborted || state.safety_aborted().await;
-    if !state.is_stopped() {
-        let _ = state.broadcast_stop(&run_id, "run completed").await;
-    }
     state
         .wait_for_control_drain(Duration::from_millis(500))
         .await;
     shutdown_coordinator_server(shutdown_tx, server_handle).await;
 
     crate::exit_codes::print_sigint_supersedes_abort_note(sigint, safety_aborted);
-    crate::exit_codes::exit(coordinator_exit_code(
-        sigint,
-        safety_aborted,
-        all_workers_lost,
-    ))
+    crate::exit_codes::exit(exit_code)
 }
 
 /// Execute `loadbench worker`.
@@ -2029,23 +2162,269 @@ scenarios:
 
     #[test]
     fn coordinator_exit_code_distinguishes_ctrl_c_130_from_breaker_2() {
-        // (sigint, safety_aborted, all_workers_lost)
+        // (sigint, safety_aborted, cluster_internal_error)
         // Normal finish or operator stop (`Stop` RPC, dashboard, TUI `q`/`x`): 0.
         assert_eq!(coordinator_exit_code(false, false, false), 0);
-        // Breaker / cost cap / `--on-worker-drop abort`: 2.
+        // Breaker / cost cap / `--on-worker-drop abort`: 2 (beats cluster internal error 4).
         assert_eq!(coordinator_exit_code(false, true, false), 2);
         assert_eq!(coordinator_exit_code(false, true, true), 2);
-        // Every worker lost mid-run without a safety abort: cluster error 4.
+        // All workers lost or completion deadline timeout without a safety abort: 4.
         assert_eq!(coordinator_exit_code(false, false, true), 4);
-        // SIGINT (incl. the TUI's Ctrl+C key) wins over everything.
+        // SIGINT (incl. the TUI's Ctrl+C key) wins over everything (130 > 2 > 4).
         assert_eq!(coordinator_exit_code(true, false, false), 130);
         assert_eq!(coordinator_exit_code(true, true, false), 130);
         assert_eq!(coordinator_exit_code(true, false, true), 130);
+        assert_eq!(coordinator_exit_code(true, true, true), 130);
         // D2: the superseded safety abort is reported on stderr.
         assert_eq!(
             crate::exit_codes::sigint_supersedes_abort_note(true, true),
             Some(crate::exit_codes::SIGINT_SUPERSEDES_ABORT_NOTE)
         );
+    }
+
+    #[tokio::test]
+    async fn finalize_coordinator_outcome_maps_stop_deadline_safety_and_sigint_precedence() {
+        // 1. Operator stop before completion exits 0 without overwriting the stop reason.
+        let op_state = CoordinatorState::new("run-op-stop", Duration::from_secs(5), None);
+        let _ = op_state
+            .broadcast_stop("run-op-stop", "operator stop")
+            .await;
+        let code = finalize_coordinator_outcome(
+            &op_state,
+            "run-op-stop",
+            CoordinatorLoopOutcome::CompletedOrStopped {
+                worker_drop_aborted: false,
+            },
+            false,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(op_state.live_event().await.abort_reason, "operator stop");
+
+        // 2. All workers lost exits 4 and emits aborted live event.
+        let lost_state = CoordinatorState::new("run-lost", Duration::from_secs(5), None);
+        let _ = lost_state
+            .broadcast_stop("run-lost", "all workers dropped")
+            .await;
+        let code = finalize_coordinator_outcome(
+            &lost_state,
+            "run-lost",
+            CoordinatorLoopOutcome::AllWorkersLost {
+                worker_drop_aborted: false,
+            },
+            false,
+        )
+        .await;
+        assert_eq!(code, 4);
+        let lost_ev = lost_state.live_event().await;
+        assert_eq!(lost_ev.status, "aborted");
+        assert_eq!(lost_ev.abort_reason, "all workers dropped");
+
+        // 3. Completion deadline timeout with safety abort (worker_drop_aborted) gives 2 > 4.
+        let safety_deadline_state =
+            CoordinatorState::new("run-safety-dl", Duration::from_secs(5), None);
+        let code = finalize_coordinator_outcome(
+            &safety_deadline_state,
+            "run-safety-dl",
+            CoordinatorLoopOutcome::CompletionDeadlineExceeded {
+                missing_final_frames: 1,
+                worker_drop_aborted: true,
+            },
+            false,
+        )
+        .await;
+        assert_eq!(code, 2);
+
+        // 4. Completion deadline timeout with SIGINT gives 130 > 4 and broadcasts ctrl-c stop.
+        let sigint_deadline_state =
+            CoordinatorState::new("run-sigint-dl", Duration::from_secs(5), None);
+        let code = finalize_coordinator_outcome(
+            &sigint_deadline_state,
+            "run-sigint-dl",
+            CoordinatorLoopOutcome::CompletionDeadlineExceeded {
+                missing_final_frames: 2,
+                worker_drop_aborted: false,
+            },
+            true,
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(
+            sigint_deadline_state.live_event().await.abort_reason,
+            "operator ctrl-c"
+        );
+
+        // 5. Completion deadline coinciding with an LLM cost cap safety abort returns 2 and
+        // preserves the existing safety abort_reason rather than overwriting with deadline text.
+        let cost_deadline_state =
+            CoordinatorState::new("run-cost-dl", Duration::from_secs(5), None);
+        let reason = cost_deadline_state
+            .record_worker_llm_cost("w-1", 0, true)
+            .expect("worker budget exhausted triggers cost cap");
+        assert!(cost_deadline_state.safety_aborted().await);
+        let _ = cost_deadline_state
+            .broadcast_stop("run-cost-dl", &reason)
+            .await;
+        let code = finalize_coordinator_outcome(
+            &cost_deadline_state,
+            "run-cost-dl",
+            CoordinatorLoopOutcome::CompletionDeadlineExceeded {
+                missing_final_frames: 1,
+                worker_drop_aborted: false,
+            },
+            false,
+        )
+        .await;
+        assert_eq!(code, 2);
+        assert_eq!(cost_deadline_state.live_event().await.abort_reason, reason);
+    }
+
+    #[tokio::test]
+    async fn coordinator_completion_deadline_exits_4_and_broadcasts_aborted_stop() {
+        use loadbench_cluster::grpc::{ConnectRetryConfig, connect_coordinator_client_with_retry};
+        use loadbench_cluster::pb::{
+            CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, RegisterWorkerRequest,
+            control_command::Payload,
+        };
+
+        let run_id = "run-deadline-test";
+        let state = Arc::new(CoordinatorState::new(run_id, Duration::from_secs(5), None));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (addr, server_handle) = spawn_coordinator_server(
+            "127.0.0.1:0".parse().expect("valid addr"),
+            Arc::clone(&state),
+            None,
+            shutdown_rx,
+        )
+        .await
+        .expect("spawn coordinator");
+
+        let sec = EndpointSecurityConfig {
+            endpoint: format!("http://{addr}"),
+            token: None,
+            allow_insecure_http: true,
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            ca_pin_sha256: None,
+        };
+        let retry_cfg = ConnectRetryConfig {
+            max_attempts: 20,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            max_elapsed: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(1),
+        };
+        let (mut client, _) = connect_coordinator_client_with_retry(&sec, retry_cfg)
+            .await
+            .expect("connect coordinator");
+        client
+            .register_worker(RegisterWorkerRequest {
+                worker_id: "w-silent".to_string(),
+                join_token: String::new(),
+                max_rps_cap: 0,
+                max_in_flight_cap: 0,
+                client_time_unix_ms: 1,
+                features: Some(PbCompiledFeatures::default()),
+            })
+            .await
+            .expect("register worker");
+
+        let mut control_stream = client
+            .control_stream(ControlSubscribeRequest {
+                worker_id: "w-silent".to_string(),
+                join_token: String::new(),
+            })
+            .await
+            .expect("subscribe control stream")
+            .into_inner();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.connected_control_count().await < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker connected");
+
+        let delivered = state
+            .try_broadcast_start_run(StartRunCommand {
+                run_id: run_id.to_string(),
+                target_url: "http://127.0.0.1:8080".to_string(),
+                rate_per_sec: 0,
+                vus: 1,
+                max_in_flight: 0,
+                max_rps: 0,
+                max_in_flight_limit: None,
+                max_rps_limit: None,
+                duration_ms: 100,
+                start_at_unix_ms: 0,
+                global_vu_offset: 0,
+                spec_yaml: String::new(),
+                proto_bundle: None,
+                connections: None,
+                max_estimated_cost_nano_usd: None,
+                llm_operator_managed: false,
+                llm_operator_pricing: Vec::new(),
+                feeder_shards: Vec::new(),
+                feeder_secrets: Vec::new(),
+            })
+            .await
+            .expect("dispatch start run");
+        assert_eq!(delivered, 1);
+
+        let first_cmd = tokio::time::timeout(Duration::from_secs(2), control_stream.message())
+            .await
+            .expect("receive StartRun")
+            .expect("stream ok")
+            .expect("StartRun present");
+        assert!(matches!(first_cmd.payload, Some(Payload::StartRun(_))));
+
+        // Worker never sends `is_final = true` metrics; run completion loop with a short deadline.
+        let sigint_latch = SigintLatch::spawn();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_coordinator_completion_loop(&state, run_id, deadline, &sigint_latch),
+        )
+        .await
+        .expect("completion loop ends at deadline");
+        assert_eq!(
+            outcome,
+            CoordinatorLoopOutcome::CompletionDeadlineExceeded {
+                missing_final_frames: 1,
+                worker_drop_aborted: false,
+            }
+        );
+
+        let exit_code = finalize_coordinator_outcome(&state, run_id, outcome, false).await;
+        assert_eq!(exit_code, crate::exit_codes::INTERNAL);
+        assert_eq!(exit_code, 4);
+
+        let live = state.live_event().await;
+        assert_eq!(live.status, "aborted");
+        assert!(
+            live.abort_reason
+                .contains("1 worker(s) missing final metrics"),
+            "unexpected abort_reason: {}",
+            live.abort_reason
+        );
+
+        let stop_cmd = tokio::time::timeout(Duration::from_secs(2), control_stream.message())
+            .await
+            .expect("receive StopCommand")
+            .expect("stream ok")
+            .expect("StopCommand present");
+        match stop_cmd.payload {
+            Some(Payload::Stop(stop)) => {
+                assert_ne!(stop.reason, "run completed");
+                assert_eq!(stop.reason, live.abort_reason);
+            }
+            other => panic!("expected StopCommand, got {other:?}"),
+        }
+
+        drop(control_stream);
+        shutdown_coordinator_server(shutdown_tx, server_handle).await;
     }
 
     #[test]
@@ -2332,6 +2711,8 @@ scenarios:
                     vus: 2,
                     max_in_flight: 2,
                     max_rps: 0,
+                    max_in_flight_limit: Some(2),
+                    max_rps_limit: None,
                     duration_ms: 350,
                     start_at_unix_ms: 0,
                     global_vu_offset: 0,
@@ -2424,10 +2805,458 @@ scenarios:
         let doc = config::validate_str(yaml).unwrap();
         let spec: Spec = serde_json::from_value(doc.value).unwrap();
         let effective = OperatorPolicy::default().intersect(&spec.safety);
-        let (rate, vus, max_in_flight, _, _, _) = derive_cluster_workload(&spec, &effective, None);
+        let (rate, vus, max_in_flight, max_rps, _, _) =
+            derive_cluster_workload(&spec, &effective, None);
         assert_eq!(rate, 25);
         assert_eq!(vus, 0);
-        assert_eq!(max_in_flight, 64);
+        assert_eq!(max_in_flight, Some(64));
+        assert_eq!(max_rps, None);
+    }
+
+    #[test]
+    fn derive_cluster_workload_preserves_none_zero_and_positive_ceilings() {
+        let parse_spec = |yaml: &str| -> Spec {
+            let doc = config::validate_str(yaml).unwrap();
+            serde_json::from_value(doc.value).unwrap()
+        };
+
+        // 1. Plain constant-vus with no ceilings produces None for both max_in_flight and max_rps.
+        let vu_spec = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 4
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let uncapped = OperatorPolicy::default().intersect(&vu_spec.safety);
+        let (rate, vus, mif, mrps, conns, _) = derive_cluster_workload(&vu_spec, &uncapped, None);
+        assert_eq!((rate, vus, mif, mrps, conns), (0, 4, None, None, None));
+
+        // 2. Policy/CLI Some(0) ceilings on constant-vus preserve Some(0).
+        let zero_policy = OperatorPolicy {
+            max_in_flight: Some(0),
+            max_rps: Some(0),
+            ..OperatorPolicy::default()
+        }
+        .intersect(&vu_spec.safety);
+        let (_, _, mif_zero, mrps_zero, _, _) =
+            derive_cluster_workload(&vu_spec, &zero_policy, None);
+        assert_eq!(mif_zero, Some(0));
+        assert_eq!(mrps_zero, Some(0));
+
+        // 3. Policy Some(n) caps constant-vus demand cleanly.
+        let capped_policy = OperatorPolicy {
+            max_in_flight: Some(2),
+            max_rps: Some(50),
+            ..OperatorPolicy::default()
+        }
+        .intersect(&vu_spec.safety);
+        let (_, _, mif_cap, mrps_cap, _, _) =
+            derive_cluster_workload(&vu_spec, &capped_policy, None);
+        assert_eq!(mif_cap, Some(2));
+        assert_eq!(mrps_cap, Some(50));
+
+        // 4. Phase-level explicit max_in_flight: 0 on VU or arrival-rate phase preserves Some(0).
+        let phase_zero_spec = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 4
+    max_in_flight: 0
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let eff_phase_zero = OperatorPolicy::default().intersect(&phase_zero_spec.safety);
+        let (_, _, mif_pz, mrps_pz, _, _) =
+            derive_cluster_workload(&phase_zero_spec, &eff_phase_zero, None);
+        assert_eq!(mif_pz, Some(0));
+        assert_eq!(mrps_pz, None);
+
+        // 5. Arrival-rate spec clamped by policy Some(0) and Some(10).
+        let arr_spec = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 20
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let eff_arr_zero = OperatorPolicy {
+            max_in_flight: Some(0),
+            max_rps: Some(0),
+            ..OperatorPolicy::default()
+        }
+        .intersect(&arr_spec.safety);
+        let (_, _, arr_mif0, arr_rps0, _, _) =
+            derive_cluster_workload(&arr_spec, &eff_arr_zero, None);
+        assert_eq!(arr_mif0, Some(0));
+        assert_eq!(arr_rps0, Some(0));
+
+        let eff_arr_10 = OperatorPolicy {
+            max_in_flight: Some(10),
+            max_rps: Some(15),
+            ..OperatorPolicy::default()
+        }
+        .intersect(&arr_spec.safety);
+        let (_, _, arr_mif10, arr_rps15, _, _) =
+            derive_cluster_workload(&arr_spec, &eff_arr_10, None);
+        assert_eq!(arr_mif10, Some(10));
+        assert_eq!(arr_rps15, Some(15));
+    }
+
+    #[test]
+    fn derive_cluster_workload_multiphase_preserves_uncapped_vu_demand_and_phase_zero_cap() {
+        use loadbench_cluster::grpc::apply_slice_to_worker_spec;
+
+        let parse_spec = |yaml: &str| -> Spec {
+            let doc = config::validate_str(yaml).unwrap();
+            serde_json::from_value(doc.value).unwrap()
+        };
+
+        // 1. Uncapped constant-vus (10) + constant-vus (4, max_in_flight: 0).
+        let vu_mixed = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "uncapped_vu"
+    executor: "constant-vus"
+    vus: 10
+    duration: "1s"
+  - name: "zero_vu"
+    executor: "constant-vus"
+    vus: 4
+    max_in_flight: 0
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let uncapped = OperatorPolicy::default().intersect(&vu_mixed.safety);
+        let (rate, vus, mif, mrps, conns, dur) =
+            derive_cluster_workload(&vu_mixed, &uncapped, None);
+        assert_eq!(
+            (rate, vus, mif, mrps, conns, dur),
+            (0, 10, Some(10), None, None, 2000)
+        );
+
+        let mut worker_vu_mixed = vu_mixed.clone();
+        apply_slice_to_worker_spec(&mut worker_vu_mixed, 0, 5, Some(5), None);
+        assert_eq!(worker_vu_mixed.phases[0].vus, Some(5));
+        assert_eq!(worker_vu_mixed.phases[0].max_in_flight, Some(5));
+        assert_eq!(worker_vu_mixed.phases[1].vus, Some(2));
+        assert_eq!(worker_vu_mixed.phases[1].max_in_flight, Some(0));
+
+        // 2. Uncapped constant-vus (10) + constant-arrival-rate (rate: 5, max_in_flight: 0).
+        let vu_plus_arr_zero = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "uncapped_vu"
+    executor: "constant-vus"
+    vus: 10
+    duration: "1s"
+  - name: "zero_arr"
+    executor: "constant-arrival-rate"
+    rate: 5
+    max_in_flight: 0
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let eff_arr_zero = OperatorPolicy::default().intersect(&vu_plus_arr_zero.safety);
+        let (rate2, vus2, mif2, mrps2, conns2, dur2) =
+            derive_cluster_workload(&vu_plus_arr_zero, &eff_arr_zero, None);
+        assert_eq!(
+            (rate2, vus2, mif2, mrps2, conns2, dur2),
+            (5, 10, Some(10), None, None, 2000)
+        );
+
+        let mut worker_vu_arr = vu_plus_arr_zero.clone();
+        apply_slice_to_worker_spec(&mut worker_vu_arr, 3, 5, Some(5), None);
+        assert_eq!(worker_vu_arr.phases[0].vus, Some(5));
+        assert_eq!(worker_vu_arr.phases[0].max_in_flight, Some(5));
+        assert_eq!(worker_vu_arr.phases[1].rate, Some(3));
+        assert_eq!(worker_vu_arr.phases[1].max_in_flight, Some(0));
+
+        // 3. Uncapped constant-vus (10) + constant-vus (4, max_in_flight: 2).
+        let vu_plus_capped_vu = parse_spec(
+            r#"
+version: "1"
+kind: "http"
+target: "https://api.example.com"
+phases:
+  - name: "uncapped_vu"
+    executor: "constant-vus"
+    vus: 10
+    duration: "1s"
+  - name: "capped_vu"
+    executor: "constant-vus"
+    vus: 4
+    max_in_flight: 2
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+        );
+        let eff_capped = OperatorPolicy::default().intersect(&vu_plus_capped_vu.safety);
+        let (_, vus3, mif3, _, _, _) =
+            derive_cluster_workload(&vu_plus_capped_vu, &eff_capped, None);
+        assert_eq!((vus3, mif3), (10, Some(10)));
+
+        let mut worker_capped = vu_plus_capped_vu;
+        apply_slice_to_worker_spec(&mut worker_capped, 0, 5, Some(5), None);
+        assert_eq!(worker_capped.phases[0].max_in_flight, Some(5));
+        assert_eq!(worker_capped.phases[1].max_in_flight, Some(2));
+    }
+
+    #[test]
+    fn derive_cluster_workload_multiphase_e2e_dispatch_and_worker_execution() {
+        use loadbench_cluster::data_sync::prepare_worker_spec;
+        use loadbench_cluster::grpc::{
+            connect_coordinator_client, run_worker_session, spawn_coordinator_server,
+        };
+        use loadbench_cluster::pb::{
+            CompiledFeatures as PbCompiledFeatures, ControlSubscribeRequest, RegisterWorkerRequest,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let srv_handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let yaml = format!(
+                r#"
+version: "1"
+kind: "http"
+target: "http://{target_addr}"
+phases:
+  - name: "active_vu"
+    executor: "constant-vus"
+    vus: 4
+    duration: "150ms"
+  - name: "zero_arr"
+    executor: "constant-arrival-rate"
+    rate: 5
+    max_in_flight: 0
+    duration: "100ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#
+            );
+            let spec = config::validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+                .unwrap()
+                .spec
+                .unwrap();
+            let effective = OperatorPolicy::from_cli(&OperatorCliOverrides {
+                allow_loopback: Some(true),
+                ..Default::default()
+            })
+            .intersect(&spec.safety);
+            let (rate_per_sec, vus, max_in_flight, max_rps, connections, total_duration_ms) =
+                derive_cluster_workload(&spec, &effective, None);
+            assert_eq!(rate_per_sec, 5);
+            assert_eq!(vus, 4);
+            assert_eq!(max_in_flight, Some(4));
+            assert_eq!(max_rps, None);
+
+            let worker_spec = prepare_worker_spec(&spec).unwrap();
+            let spec_yaml = serde_json::to_string(&worker_spec).unwrap();
+
+            let coord_state = Arc::new(CoordinatorState::new(
+                "run-cli-multiphase-e2e",
+                Duration::from_millis(100),
+                None,
+            ));
+            let (coord_tx, coord_rx) = watch::channel(false);
+            let (coord_addr, coord_handle) = spawn_coordinator_server(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&coord_state),
+                None,
+                coord_rx,
+            )
+            .await
+            .unwrap();
+
+            let sec = EndpointSecurityConfig {
+                endpoint: format!("http://{coord_addr}"),
+                token: None,
+                allow_insecure_http: true,
+                ca_cert_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                ca_pin_sha256: None,
+            };
+            let ceiling = WorkerPolicyCeiling::from_file_and_overrides(
+                None,
+                &OperatorCliOverrides {
+                    allow_loopback: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let w_state = Arc::new(WorkerRuntimeState::new("w1"));
+            let (_w_tx, w_rx) = watch::channel(false);
+            let w_sec = sec.clone();
+            let w_st = Arc::clone(&w_state);
+            let w_handle = tokio::spawn(async move {
+                run_worker_session(&w_sec, "w1".to_string(), ceiling, w_st, w_rx).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while coord_state.connected_control_count().await < 1 {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let require_ceiling_presence = max_in_flight.is_some() || max_rps.is_some();
+            assert!(require_ceiling_presence);
+            coord_state
+                .check_and_bind_feature_parity_with_workload(
+                    &spec,
+                    &effective,
+                    require_ceiling_presence,
+                )
+                .await
+                .unwrap();
+
+            // Late-joining worker missing ceiling_presence must be rejected at register_worker
+            // and control_stream once bound.
+            let (mut legacy_client, _) = connect_coordinator_client(&sec).await.unwrap();
+            let reg = legacy_client
+                .register_worker(RegisterWorkerRequest {
+                    worker_id: "legacy-late".to_string(),
+                    join_token: String::new(),
+                    max_rps_cap: 0,
+                    max_in_flight_cap: 0,
+                    client_time_unix_ms: 1,
+                    features: Some(PbCompiledFeatures {
+                        ceiling_presence: false,
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!reg.accepted);
+            assert!(reg.reason.contains("ceiling-presence"), "{}", reg.reason);
+            let ctrl_err = legacy_client
+                .control_stream(ControlSubscribeRequest {
+                    worker_id: "legacy-late".to_string(),
+                    join_token: String::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(ctrl_err.code(), tonic::Code::FailedPrecondition);
+
+            let (delivered, _) = coord_state
+                .try_broadcast_start_run_scheduled(StartRunCommand {
+                    run_id: "run-cli-multiphase-e2e".to_string(),
+                    target_url: spec.target.clone(),
+                    rate_per_sec,
+                    vus,
+                    max_in_flight: max_in_flight.unwrap_or(0),
+                    max_rps: max_rps.unwrap_or(0),
+                    max_in_flight_limit: max_in_flight,
+                    max_rps_limit: max_rps,
+                    duration_ms: total_duration_ms,
+                    spec_yaml,
+                    connections,
+                    ..StartRunCommand::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(delivered, 1);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !coord_state.all_workers_finished().await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(
+                hits.load(Ordering::SeqCst) >= 1,
+                "active VU phase must execute HTTP requests when another phase has max_in_flight=0"
+            );
+            assert!(coord_state.total_http_reqs() >= 1);
+            assert_eq!(w_state.effective_max_in_flight.load(Ordering::SeqCst), 4);
+
+            let _ = coord_state
+                .broadcast_stop("run-cli-multiphase-e2e", "done")
+                .await;
+            drop(legacy_client);
+            let _ = tokio::time::timeout(Duration::from_secs(2), w_handle).await;
+            let _ = coord_tx.send(true);
+            let _ = coord_handle.await;
+            srv_handle.abort();
+        });
     }
 
     #[test]

@@ -340,6 +340,9 @@ pub struct CompiledFeatures {
     pub wasm_hooks: bool,
     /// Built with the `object-store` feature (SSRF-pinned remote object-store feeders, M9).
     pub object_store: bool,
+    /// Understands explicit `Some(0)` vs absent `max_rps` / `max_in_flight` ceilings on the
+    /// cluster wire (`StartRunCommand.max_in_flight_limit` / `max_rps_limit`).
+    pub ceiling_presence: bool,
 }
 
 impl CompiledFeatures {
@@ -355,11 +358,13 @@ impl CompiledFeatures {
             m5_spec: true,
             wasm_hooks: cfg!(feature = "wasm-hooks"),
             object_store: cfg!(feature = "object-store"),
+            ceiling_presence: true,
         }
     }
 
     /// Returns `true` if `feature` (`"protocols" | "http3" | "telemetry" | "scripting" | "llm" |
-    /// "m5-spec" | "wasm-hooks" | "object-store" | "object_store"`) is enabled.
+    /// "m5-spec" | "wasm-hooks" | "object-store" | "object_store" | "ceiling-presence" |
+    /// "ceiling_presence"`) is enabled.
     #[must_use]
     pub fn supports(&self, feature: &str) -> bool {
         match feature {
@@ -371,6 +376,7 @@ impl CompiledFeatures {
             "m5-spec" => self.m5_spec,
             "wasm-hooks" => self.wasm_hooks,
             "object-store" | "object_store" => self.object_store,
+            "ceiling-presence" | "ceiling_presence" => self.ceiling_presence,
             _ => false,
         }
     }
@@ -840,7 +846,7 @@ fn validate_step_targets_with_options(
     policy: &crate::safety::SsrfPolicy,
     allow_unresolved_placeholders: bool,
 ) -> Result<(), ConfigError> {
-    if !policy.allow_hosts.is_empty() {
+    if policy.has_host_restrictions() {
         validate_url_against_policy(
             &spec.target,
             "/target",
@@ -873,7 +879,7 @@ fn validate_step_targets_with_options(
                 )?;
             }
         }
-        if !policy.allow_hosts.is_empty() {
+        if policy.has_host_restrictions() {
             for (field_path, raw_url) in step_full_url_fields(&pointer, step) {
                 validate_url_against_policy(
                     raw_url,
@@ -4285,7 +4291,13 @@ replay:
             m5_spec: true,
             wasm_hooks: false,
             object_store: false,
+            ceiling_presence: false,
         };
+        assert!(CompiledFeatures::current().ceiling_presence);
+        assert!(CompiledFeatures::current().supports("ceiling-presence"));
+        assert!(CompiledFeatures::current().supports("ceiling_presence"));
+        assert!(!slim.supports("ceiling-presence"));
+        assert!(!slim.supports("ceiling_presence"));
         assert!(matches!(
             check_spec_features_against(&s, slim),
             Err(ConfigError::UnsupportedFeature {
@@ -4613,5 +4625,73 @@ phases:
             "scenarios": [{ "name": "s", "steps": [{ "get": "/" }] }]
         });
         assert!(check_value_features_against(&local_val, no_obj).is_ok());
+    }
+
+    #[test]
+    fn validate_step_targets_fails_closed_on_deny_all_hosts() {
+        let yaml = r#"
+version: "1"
+kind: http
+target: "https://api.example.com"
+phases:
+  - name: p
+    executor: constant-vus
+    vus: 1
+    duration: 1s
+scenarios:
+  - name: s
+    steps:
+      - get: "/health"
+"#;
+        let spec = validate_str_with_env(
+            yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+        let deny_all = crate::safety::SsrfPolicy {
+            deny_all_hosts: true,
+            ..Default::default()
+        };
+        let err = validate_step_targets(&spec, &deny_all).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SemanticValidation { ref instance_path, .. } if instance_path == "/target"),
+            "expected /target SemanticValidation, got {err:?}"
+        );
+
+        // Full-URL step path also fails closed when target is not checked or after target.
+        let full_url_yaml = r#"
+version: "1"
+kind: http
+target: "https://api.example.com"
+phases:
+  - name: p
+    executor: constant-vus
+    vus: 1
+    duration: 1s
+scenarios:
+  - name: s
+    steps:
+      - get: "https://other.example.com/hook"
+"#;
+        let full_spec = validate_str_with_env(
+            full_url_yaml,
+            &ProcessEnv,
+            EnvOptions {
+                allow_unresolved_env: false,
+            },
+        )
+        .unwrap()
+        .spec
+        .unwrap();
+        let err_full = validate_step_targets(&full_spec, &deny_all).unwrap_err();
+        assert!(
+            matches!(err_full, ConfigError::SemanticValidation { .. }),
+            "expected SemanticValidation, got {err_full:?}"
+        );
     }
 }

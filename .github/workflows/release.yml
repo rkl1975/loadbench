@@ -433,7 +433,7 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           # The installer's default at this pin; verifying users need cosign v3.0.0 or later.
-          cosign-release: v3.1.5
+          cosign-release: v3.1.6
 
       - name: Cosign sign-blob tarballs, SHA256SUMS.txt, install.sh & SBOMs (keyless, .bundle)
         if: ${{ !github.event.repository.private }}
@@ -511,7 +511,7 @@ jobs:
 
       - name: Publish Prod GitHub Release
         if: inputs.dry_run != true
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ inputs.version }}
           target_commitish: ${{ needs.resolve.outputs.stage_sha }}

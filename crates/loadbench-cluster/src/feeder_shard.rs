@@ -473,7 +473,7 @@ pub fn plan_feeder_shards(
     let mut vu_split = Vec::with_capacity(ordered.len());
     let mut total_slots = 0u64;
     for slice in &ordered {
-        let slots = slice.vus.max(slice.max_in_flight);
+        let slots = slice.vus.max(slice.max_in_flight.unwrap_or(0));
         let end = total_slots.saturating_add(slots);
         vu_split.push((total_slots, end));
         total_slots = end;
@@ -606,8 +606,8 @@ mod tests {
             worker_id: id.to_string(),
             rate_per_sec: 0,
             vus,
-            max_in_flight: 0,
-            max_rps: 0,
+            max_in_flight: None,
+            max_rps: None,
             connections: None,
         }
     }
@@ -775,16 +775,16 @@ mod tests {
                 worker_id: "w-b".to_string(),
                 rate_per_sec: 10,
                 vus: 0,
-                max_in_flight: 4,
-                max_rps: 10,
+                max_in_flight: Some(4),
+                max_rps: Some(10),
                 connections: None,
             },
             WorkerSlice {
                 worker_id: "w-a".to_string(),
                 rate_per_sec: 10,
                 vus: 0,
-                max_in_flight: 2,
-                max_rps: 10,
+                max_in_flight: Some(2),
+                max_rps: Some(10),
                 connections: None,
             },
         ];
@@ -808,16 +808,16 @@ mod tests {
                 worker_id: "w-a".to_string(),
                 rate_per_sec: 10,
                 vus: 1,
-                max_in_flight: 3,
-                max_rps: 10,
+                max_in_flight: Some(3),
+                max_rps: Some(10),
                 connections: None,
             },
             WorkerSlice {
                 worker_id: "w-b".to_string(),
                 rate_per_sec: 10,
                 vus: 1,
-                max_in_flight: 3,
-                max_rps: 10,
+                max_in_flight: Some(3),
+                max_rps: Some(10),
                 connections: None,
             },
         ];

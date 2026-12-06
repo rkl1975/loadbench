@@ -63,8 +63,8 @@ impl fmt::Display for OnWorkerDrop {
 pub struct ClusterWorkload {
     pub rate_per_sec: u64,
     pub vus: u64,
-    pub max_in_flight: u64,
-    pub max_rps: u64,
+    pub max_in_flight: Option<u64>,
+    pub max_rps: Option<u64>,
     pub connections: Option<u64>,
 }
 
@@ -74,8 +74,8 @@ pub struct WorkerSlice {
     pub worker_id: String,
     pub rate_per_sec: u64,
     pub vus: u64,
-    pub max_in_flight: u64,
-    pub max_rps: u64,
+    pub max_in_flight: Option<u64>,
+    pub max_rps: Option<u64>,
     pub connections: Option<u64>,
 }
 
@@ -94,6 +94,21 @@ pub fn shard_u64(total: u64, worker_count: usize) -> Vec<u64> {
     (0..worker_count)
         .map(|idx| if idx < rem { base + 1 } else { base })
         .collect()
+}
+
+fn shard_opt_u64(total: Option<u64>, active_w: usize, total_w: usize) -> Vec<Option<u64>> {
+    match total {
+        None => vec![None; total_w],
+        Some(n) => {
+            if active_w == 0 {
+                vec![Some(0); total_w]
+            } else {
+                let mut s = shard_u64(n, active_w);
+                s.resize(total_w, 0);
+                s.into_iter().map(Some).collect()
+            }
+        }
+    }
 }
 
 /// Shard [`ClusterWorkload`] deterministically across `worker_ids` (sorted lexicographically).
@@ -115,19 +130,17 @@ pub fn shard_workload(workload: ClusterWorkload, worker_ids: &[String]) -> Vec<W
         None => (vec![None; w], w),
     };
 
-    let (rates, vus, max_in_flight, max_rps) = if active_w == 0 {
-        (vec![0; w], vec![0; w], vec![0; w], vec![0; w])
+    let (rates, vus) = if active_w == 0 {
+        (vec![0; w], vec![0; w])
     } else {
         let mut r = shard_u64(workload.rate_per_sec, active_w);
         let mut v = shard_u64(workload.vus, active_w);
-        let mut mif = shard_u64(workload.max_in_flight, active_w);
-        let mut mrps = shard_u64(workload.max_rps, active_w);
         r.resize(w, 0);
         v.resize(w, 0);
-        mif.resize(w, 0);
-        mrps.resize(w, 0);
-        (r, v, mif, mrps)
+        (r, v)
     };
+    let max_in_flight = shard_opt_u64(workload.max_in_flight, active_w, w);
+    let max_rps = shard_opt_u64(workload.max_rps, active_w, w);
 
     sorted_ids
         .into_iter()
@@ -549,8 +562,8 @@ mod tests {
         let workload = ClusterWorkload {
             rate_per_sec: 100,
             vus: 10,
-            max_in_flight: 50,
-            max_rps: 100,
+            max_in_flight: Some(50),
+            max_rps: Some(100),
             connections: Some(5),
         };
         let workers = vec![
@@ -570,8 +583,11 @@ mod tests {
 
         assert_eq!(slices.iter().map(|s| s.rate_per_sec).sum::<u64>(), 100);
         assert_eq!(slices.iter().map(|s| s.vus).sum::<u64>(), 10);
-        assert_eq!(slices.iter().map(|s| s.max_in_flight).sum::<u64>(), 50);
-        assert_eq!(slices.iter().map(|s| s.max_rps).sum::<u64>(), 100);
+        assert_eq!(
+            slices.iter().map(|s| s.max_in_flight.unwrap()).sum::<u64>(),
+            50
+        );
+        assert_eq!(slices.iter().map(|s| s.max_rps.unwrap()).sum::<u64>(), 100);
         assert_eq!(slices.iter().filter_map(|s| s.connections).sum::<u64>(), 5);
     }
 
@@ -581,8 +597,8 @@ mod tests {
             ClusterWorkload {
                 rate_per_sec: 100,
                 vus: 9,
-                max_in_flight: 30,
-                max_rps: 100,
+                max_in_flight: Some(30),
+                max_rps: Some(100),
                 connections: Some(9),
             },
             OnWorkerDrop::Rebalance,
@@ -633,8 +649,8 @@ mod tests {
             ClusterWorkload {
                 rate_per_sec: 100,
                 vus: 12,
-                max_in_flight: 60,
-                max_rps: 100,
+                max_in_flight: Some(60),
+                max_rps: Some(100),
                 connections: Some(12),
             },
             OnWorkerDrop::Rebalance,
@@ -701,8 +717,8 @@ mod tests {
         let workload = ClusterWorkload {
             rate_per_sec: 2,
             vus: 2,
-            max_in_flight: 2,
-            max_rps: 2,
+            max_in_flight: Some(2),
+            max_rps: Some(2),
             connections: Some(2),
         };
         let workers = vec!["w1".to_string(), "w2".to_string(), "w3".to_string()];
@@ -713,16 +729,16 @@ mod tests {
         assert_eq!(slices[2].connections, Some(0));
         assert_eq!(slices[2].vus, 0);
         assert_eq!(slices[2].rate_per_sec, 0);
-        assert_eq!(slices[2].max_in_flight, 0);
-        assert_eq!(slices[2].max_rps, 0);
+        assert_eq!(slices[2].max_in_flight, Some(0));
+        assert_eq!(slices[2].max_rps, Some(0));
         assert_eq!(slices.iter().filter_map(|s| s.connections).sum::<u64>(), 2);
 
         // ConstantArrivalRate with connections < W must conserve total cluster RPS across active workers.
         let arrival = ClusterWorkload {
             rate_per_sec: 90,
             vus: 0,
-            max_in_flight: 90,
-            max_rps: 90,
+            max_in_flight: Some(90),
+            max_rps: Some(90),
             connections: Some(2),
         };
         let arrival_slices = shard_workload(arrival, &workers);
@@ -739,21 +755,23 @@ mod tests {
         let zero_conn = ClusterWorkload {
             rate_per_sec: 50,
             vus: 4,
-            max_in_flight: 10,
-            max_rps: 50,
+            max_in_flight: Some(10),
+            max_rps: Some(50),
             connections: Some(0),
         };
         let zero_slices = shard_workload(zero_conn, &workers);
         assert!(zero_slices.iter().all(|s| s.connections == Some(0)));
         assert!(zero_slices.iter().all(|s| s.vus == 0));
         assert!(zero_slices.iter().all(|s| s.rate_per_sec == 0));
+        assert!(zero_slices.iter().all(|s| s.max_in_flight == Some(0)));
+        assert!(zero_slices.iter().all(|s| s.max_rps == Some(0)));
 
         // connections: None shards across all W workers without capping connections.
         let uncapped = ClusterWorkload {
             rate_per_sec: 90,
             vus: 6,
-            max_in_flight: 30,
-            max_rps: 90,
+            max_in_flight: Some(30),
+            max_rps: Some(90),
             connections: None,
         };
         let uncapped_slices = shard_workload(uncapped, &workers);
@@ -763,5 +781,63 @@ mod tests {
             90
         );
         assert_eq!(uncapped_slices.iter().map(|s| s.vus).sum::<u64>(), 6);
+    }
+
+    #[test]
+    fn shard_workload_preserves_none_zero_and_sub_worker_ceilings() {
+        let workers = vec!["w1".to_string(), "w2".to_string(), "w3".to_string()];
+
+        // 1. Absent ceilings (`None`) remain `None` on every worker slice.
+        let absent = ClusterWorkload {
+            rate_per_sec: 10,
+            vus: 6,
+            max_in_flight: None,
+            max_rps: None,
+            connections: None,
+        };
+        let absent_slices = shard_workload(absent, &workers);
+        assert!(absent_slices.iter().all(|s| s.max_in_flight.is_none()));
+        assert!(absent_slices.iter().all(|s| s.max_rps.is_none()));
+
+        // 2. Explicit zero ceilings (`Some(0)`) remain `Some(0)` on every worker slice.
+        let zero = ClusterWorkload {
+            rate_per_sec: 10,
+            vus: 6,
+            max_in_flight: Some(0),
+            max_rps: Some(0),
+            connections: None,
+        };
+        let zero_slices = shard_workload(zero, &workers);
+        assert!(zero_slices.iter().all(|s| s.max_in_flight == Some(0)));
+        assert!(zero_slices.iter().all(|s| s.max_rps == Some(0)));
+
+        // 3. Positive ceilings smaller than worker_count (`n < W`) yield `Some(0)` remainder
+        //    slices and conserve the total sum exactly.
+        let sub_worker = ClusterWorkload {
+            rate_per_sec: 10,
+            vus: 6,
+            max_in_flight: Some(1),
+            max_rps: Some(2),
+            connections: None,
+        };
+        let sub_slices = shard_workload(sub_worker, &workers);
+        assert_eq!(sub_slices[0].max_in_flight, Some(1));
+        assert_eq!(sub_slices[1].max_in_flight, Some(0));
+        assert_eq!(sub_slices[2].max_in_flight, Some(0));
+        assert_eq!(
+            sub_slices
+                .iter()
+                .map(|s| s.max_in_flight.unwrap())
+                .sum::<u64>(),
+            1
+        );
+
+        assert_eq!(sub_slices[0].max_rps, Some(1));
+        assert_eq!(sub_slices[1].max_rps, Some(1));
+        assert_eq!(sub_slices[2].max_rps, Some(0));
+        assert_eq!(
+            sub_slices.iter().map(|s| s.max_rps.unwrap()).sum::<u64>(),
+            2
+        );
     }
 }

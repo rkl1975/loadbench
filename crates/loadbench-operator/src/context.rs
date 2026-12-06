@@ -50,6 +50,18 @@ pub async fn patch_loadtest_status(
     Ok(())
 }
 
+/// Merge-patch specific `LoadTest` `/status` fields without overwriting unrelated status fields.
+pub async fn patch_loadtest_status_fields(
+    api: &Api<LoadTest>,
+    name: &str,
+    status_patch: serde_json::Value,
+) -> Result<()> {
+    let patch = serde_json::json!({ "status": status_patch });
+    api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -48,6 +48,8 @@ pub mod pb {
                 .field("vus", &self.vus)
                 .field("max_in_flight", &self.max_in_flight)
                 .field("max_rps", &self.max_rps)
+                .field("max_in_flight_limit", &self.max_in_flight_limit)
+                .field("max_rps_limit", &self.max_rps_limit)
                 .field("duration_ms", &self.duration_ms)
                 .field("start_at_unix_ms", &self.start_at_unix_ms)
                 .field("global_vu_offset", &self.global_vu_offset)
@@ -74,6 +76,8 @@ pub mod pb {
         fn secret_entries_are_redacted_in_debug_output() {
             let cmd = StartRunCommand {
                 spec_yaml: r#"{"secret":"do-not-print-spec-yaml"}"#.into(),
+                max_in_flight_limit: Some(0),
+                max_rps_limit: Some(42),
                 feeder_secrets: vec![
                     SecretEntry {
                         name: "feeders/users/object_store/credentials/secret_access_key".into(),
@@ -96,6 +100,8 @@ pub mod pb {
                 dbg.contains(&format!("[REDACTED; {} bytes]", cmd.spec_yaml.len())),
                 "{dbg}"
             );
+            assert!(dbg.contains("max_in_flight_limit: Some(0)"), "{dbg}");
+            assert!(dbg.contains("max_rps_limit: Some(42)"), "{dbg}");
             assert!(dbg.contains("us-east-1"), "{dbg}");
             let update = SecretSetUpdate {
                 entries: cmd.feeder_secrets.clone(),
@@ -468,24 +474,12 @@ impl WorkerPolicyCeiling {
 
     /// Validate whether `target_url` host is permitted by worker `allow_hosts` (if configured).
     pub fn check_target_url(&self, target_url: &str) -> Result<(), ClusterError> {
-        let Some(allowed_hosts) = &self.policy.allow_hosts else {
-            return Ok(());
-        };
         let url = Url::parse(target_url)
             .map_err(|_| ClusterError::PolicyViolation(target_url.to_string()))?;
         let host = url
             .host_str()
-            .ok_or_else(|| ClusterError::PolicyViolation(target_url.to_string()))?
-            .to_ascii_lowercase();
-        let permitted = allowed_hosts.iter().any(|pattern| {
-            let p = pattern.trim().to_ascii_lowercase();
-            if let Some(suffix) = p.strip_prefix("*.") {
-                host == suffix || host.ends_with(&format!(".{suffix}"))
-            } else {
-                host == p
-            }
-        });
-        if permitted {
+            .ok_or_else(|| ClusterError::PolicyViolation(target_url.to_string()))?;
+        if self.policy.is_host_allowed(host) {
             Ok(())
         } else {
             Err(ClusterError::PolicyViolation(target_url.to_string()))
@@ -495,7 +489,9 @@ impl WorkerPolicyCeiling {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use loadbench_core::safety::OperatorPolicy;
+
+    use super::{ClusterError, WorkerPolicyCeiling, constant_time_eq};
 
     #[test]
     fn constant_time_eq_handles_equal_diff_len_and_empty() {
@@ -512,5 +508,68 @@ mod tests {
         assert!(constant_time_eq(&long_a, &long_b));
         long_b[255] ^= 1;
         assert!(!constant_time_eq(&long_a, &long_b));
+    }
+
+    #[test]
+    fn worker_policy_ceiling_check_target_url_matches_canonical_host_policy() {
+        let unrestricted = WorkerPolicyCeiling::default();
+        assert!(
+            unrestricted
+                .check_target_url("https://api.example.com/v1")
+                .is_ok()
+        );
+        assert!(matches!(
+            unrestricted.check_target_url("not-a-url"),
+            Err(ClusterError::PolicyViolation(_))
+        ));
+
+        let deny_all = WorkerPolicyCeiling {
+            policy: OperatorPolicy {
+                allow_hosts: Some(Vec::new()),
+                ..Default::default()
+            },
+        };
+        assert!(matches!(
+            deny_all.check_target_url("https://api.example.com/v1"),
+            Err(ClusterError::PolicyViolation(_))
+        ));
+
+        let wildcard = WorkerPolicyCeiling {
+            policy: OperatorPolicy {
+                allow_hosts: Some(vec!["*.example.com".to_string(), "*.".to_string()]),
+                ..Default::default()
+            },
+        };
+        assert!(
+            wildcard
+                .check_target_url("https://api.example.com/")
+                .is_ok()
+        );
+        assert!(matches!(
+            wildcard.check_target_url("https://example.com/"),
+            Err(ClusterError::PolicyViolation(_))
+        ));
+        assert!(matches!(
+            wildcard.check_target_url("https://foo./"),
+            Err(ClusterError::PolicyViolation(_))
+        ));
+
+        let ipv6_yaml =
+            OperatorPolicy::from_yaml_str("allow_hosts:\n  - \"[2001:DB8::1]\"\n").unwrap();
+        let ipv6_ceiling = WorkerPolicyCeiling { policy: ipv6_yaml };
+        assert!(
+            ipv6_ceiling
+                .check_target_url("https://[2001:db8::1]/")
+                .is_ok()
+        );
+        assert!(
+            ipv6_ceiling
+                .check_target_url("https://[2001:DB8::1]/")
+                .is_ok()
+        );
+        assert!(matches!(
+            ipv6_ceiling.check_target_url("https://[2001:db8::2]/"),
+            Err(ClusterError::PolicyViolation(_))
+        ));
     }
 }

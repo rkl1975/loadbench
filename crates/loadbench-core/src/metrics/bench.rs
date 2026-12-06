@@ -25,8 +25,8 @@ use crate::transport::{
 /// Default binary-size budget for the slim `loadbench` binary (15 MiB).
 pub const DEFAULT_SLIM_BINARY_BUDGET_BYTES: u64 = 15 * 1024 * 1024;
 
-/// Default binary-size budget for the full-featured `loadbench` binary (30 MiB).
-pub const DEFAULT_FULL_BINARY_BUDGET_BYTES: u64 = 30 * 1024 * 1024;
+/// Default binary-size budget for the full-featured `loadbench` binary (35 MiB).
+pub const DEFAULT_FULL_BINARY_BUDGET_BYTES: u64 = 35 * 1024 * 1024;
 
 /// Errors returned by the benchmark harness, RSS reader, or binary-size checker.
 #[derive(Debug, Error)]

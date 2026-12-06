@@ -2,10 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
+use loadbench_core::config::SafetyConfig;
 use loadbench_core::feeders::object_store::{
     build_local_sidecar_index, build_remote_sidecar_index, is_remote_uri,
 };
-use loadbench_core::safety::SsrfPolicy;
+use loadbench_core::safety::{
+    OperatorCliOverrides, OperatorPolicy, SsrfPolicy, ssrf_policy_from_effective,
+};
 
 /// Arguments for `loadbench index`.
 #[derive(Debug, Clone, Args)]
@@ -61,16 +64,7 @@ pub fn execute_index(args: &IndexArgs) -> ExitCode {
                 return ExitCode::from(4);
             }
         };
-        let ssrf_policy = SsrfPolicy {
-            allow_hosts: args.allow_hosts.clone().unwrap_or_default(),
-            allow_loopback: if args.allow_loopback {
-                Some(Vec::new())
-            } else {
-                None
-            },
-            allow_private_cidrs: args.allow_private_cidrs,
-            ..SsrfPolicy::default()
-        };
+        let ssrf_policy = index_ssrf_policy(args);
         match rt.block_on(build_remote_sidecar_index(
             &args.input,
             None,
@@ -115,9 +109,51 @@ pub fn execute_index(args: &IndexArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn index_ssrf_policy(args: &IndexArgs) -> SsrfPolicy {
+    let op_policy = OperatorPolicy::from_cli(&OperatorCliOverrides {
+        allow_hosts: args.allow_hosts.clone(),
+        allow_loopback: args.allow_loopback.then_some(true),
+        allow_private_cidrs: args.allow_private_cidrs.then_some(true),
+        ..Default::default()
+    });
+    let effective = op_policy.intersect(&SafetyConfig::default());
+    ssrf_policy_from_effective(&effective)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_empty_allow_hosts_fails_closed() {
+        let base = IndexArgs {
+            input: "https://example.com/data.csv".to_string(),
+            output: None,
+            allow_loopback: false,
+            allow_private_cidrs: false,
+            allow_hosts: None,
+            chunk_size: 65_536,
+        };
+        let unrestricted = index_ssrf_policy(&base);
+        assert!(!unrestricted.deny_all_hosts);
+        assert!(unrestricted.validate_host("example.com").is_ok());
+
+        let empty_list = IndexArgs {
+            allow_hosts: Some(vec![]),
+            ..base.clone()
+        };
+        let deny_empty = index_ssrf_policy(&empty_list);
+        assert!(deny_empty.deny_all_hosts);
+        assert!(deny_empty.validate_host("example.com").is_err());
+
+        let whitespace_list = IndexArgs {
+            allow_hosts: Some(vec!["   ".to_string()]),
+            ..base
+        };
+        let deny_ws = index_ssrf_policy(&whitespace_list);
+        assert!(deny_ws.deny_all_hosts);
+        assert!(deny_ws.validate_host("example.com").is_err());
+    }
 
     #[test]
     fn index_rejects_remote_gz_and_zst_with_exit_3() {

@@ -15,7 +15,7 @@ use loadbench_operator::error::OperatorError;
 use loadbench_operator::secrets::build_mtls_secret;
 use loadbench_operator::status::{
     build_observe_security, ensure_status_sync, observe_once, observe_target,
-    spawn_leader_demotion_cleanup, status_from_event,
+    spawn_leader_demotion_cleanup, status_from_event, stop_status_sync,
 };
 use tokio::sync::{Notify, watch};
 use tower_test::mock::Handle;
@@ -423,4 +423,89 @@ fn phase_transitions_populate_timestamps_and_conditions() {
             .status,
         "True"
     );
+}
+
+#[tokio::test]
+async fn observe_once_rejects_empty_or_whitespace_run_id() {
+    for raw in ["", "   ", "\t\n"] {
+        let (ctx, mut handle, _tx) = make_ctx(true);
+        let lt = make_lt(
+            "lt1",
+            None,
+            serde_json::json!({ "phase": "Provisioning", "runId": raw }),
+        );
+        let lt_bytes = serde_json::to_vec(&lt).unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let paths_clone = Arc::clone(&paths);
+        let server = tokio::spawn(async move {
+            while let Some((req, send)) = handle.next_request().await {
+                let path = req.uri().path().to_string();
+                paths_clone.lock().unwrap().push(path.clone());
+                if path == "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1" {
+                    send.send_response(json_response(200, lt_bytes.clone()));
+                } else {
+                    send.send_response(not_found_response());
+                }
+            }
+        });
+
+        let api: Api<LoadTest> = Api::namespaced(ctx.client.clone(), "ns");
+        let err = observe_once(&ctx, &api, "ns", "lt1")
+            .await
+            .expect_err("empty or whitespace runId must be rejected");
+        assert!(
+            matches!(err, OperatorError::MissingField("status.runId")),
+            "expected MissingField(status.runId) for {raw:?}, got {err:?}"
+        );
+        drop(api);
+        drop(ctx);
+        let _ = server.await;
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            ["/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1"]
+        );
+    }
+}
+
+#[test]
+fn status_from_event_trims_run_id_and_preserves_prev_on_whitespace() {
+    let prev = LoadTestStatus {
+        run_id: Some("prev-run-id".to_string()),
+        ..Default::default()
+    };
+    for blank in ["", "   ", "\t\n"] {
+        let mut e = ev("running", false);
+        e.run_id = blank.to_string();
+        let next = status_from_event(&e, &prev);
+        assert_eq!(
+            next.run_id.as_deref(),
+            Some("prev-run-id"),
+            "blank run_id {blank:?} must preserve prev.run_id"
+        );
+    }
+    let mut padded = ev("running", false);
+    padded.run_id = "  trimmed-run-id  ".to_string();
+    let next = status_from_event(&padded, &prev);
+    assert_eq!(next.run_id.as_deref(), Some("trimmed-run-id"));
+}
+
+#[tokio::test]
+async fn ensure_and_stop_status_sync_use_ctx_namespace_fallback() {
+    let (ctx, mut handle, _tx) = make_ctx(true);
+    let mut lt = make_lt("lt1", None, serde_json::Value::Null);
+    lt.metadata.namespace = None;
+
+    ensure_status_sync(&ctx, &lt).await.unwrap();
+    // Hold the first request open so sync_loop stays active in status_tasks.
+    let (_req, _send) = tokio::time::timeout(Duration::from_secs(1), handle.next_request())
+        .await
+        .expect("observe_once did not issue API GET")
+        .expect("mock request");
+
+    assert!(
+        ctx.status_tasks.lock().await.contains_key("ns/lt1"),
+        "task key must fall back to ctx.namespace"
+    );
+    stop_status_sync(&ctx, "ns/lt1").await;
+    assert!(!ctx.status_tasks.lock().await.contains_key("ns/lt1"));
 }

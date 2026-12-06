@@ -54,7 +54,7 @@ brew install loadbench
 
 ### Docker / GHCR (Multi-Arch Distroless)
 
-The [`Dockerfile`](../Dockerfile) compiles a static `musl` binary with `--all-features` inside `rust:1.100-alpine` and ships it in `gcr.io/distroless/static-debian12:nonroot` (UID `65532`) with `/data` mounted as the working directory:
+The [`Dockerfile`](../Dockerfile) compiles a static `musl` binary with `--all-features` using the digest-pinned `rust:*-alpine` builder and ships it in Debian distroless static `nonroot` (UID `65532`) with `/data` mounted as the working directory:
 
 ```bash
 docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:latest --help
@@ -62,7 +62,7 @@ docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:latest --help
 
 ### Build from Source (Cargo Feature Flags)
 
-Requires Rust 1.90 or newer (current stable recommended); the workspace uses `edition = 2024`. Zero external C/C++ system libraries (such as OpenSSL, zlib, or `protoc`) are needed (a standard C compiler is only required for `ring`'s bundled C/asm; `rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
+Requires the latest stable Rust toolchain (configured via [`rust-toolchain.toml`](../rust-toolchain.toml), `edition = 2024`). Zero external C/C++ system libraries (such as OpenSSL, zlib, or `protoc`) are needed (a standard C compiler is only required for `ring`'s bundled C/asm; `rustls` + `ring`, `flate2` `rust_backend`, `protox` instead of `protoc`):
 
 ```bash
 # Slim core binary (YAML v1, HTTP/1.1 & H2, cURL/HAR/OpenAPI/Postman importers, feeders, diff, HTML report)

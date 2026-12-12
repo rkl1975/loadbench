@@ -210,4 +210,4 @@ jobs:
       # The isolated fuzz workspace (fuzz/, excluded from the root workspace) has its own lockfile
       # and policy (fuzz/deny.toml: root policy + NCSA for libfuzzer-sys only).
       - name: Cargo deny check (fuzz workspace)
-        run: cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories
+        run: cargo deny --manifest-path fuzz/Cargo.toml check

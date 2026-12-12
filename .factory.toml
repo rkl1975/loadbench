@@ -1,0 +1,30 @@
+[factory]
+schema_version = 1
+default_base_branch = "main"
+
+[commands]
+verify_fast = "just test-fast"
+verify_full = "KEEP_CACHE=1 just verify"
+lint_cmd = "python3 scripts/lint-invariants.py"
+clean_cmd = "just clean"
+
+[limits]
+max_waves = 12
+max_parallel_stories = 4
+max_retries_per_story = 2
+max_fix_attempts = 2
+max_review_rounds = 2
+agent_timeout_minutes = 20
+max_wall_clock_minutes = 90
+command_timeout_seconds = 900
+
+[guardrails]
+extra_protected_paths = []
+
+[holdouts]
+enabled = false
+
+[models]
+story_worker = "inherit"
+fixer = "inherit"
+reviewer = "inherit"

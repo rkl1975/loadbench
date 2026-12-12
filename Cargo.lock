@@ -2360,6 +2360,7 @@ dependencies = [
  "loadbench-cluster",
  "loadbench-core",
  "ring",
+ "saphyr",
  "schemars",
  "serde",
  "serde_json",

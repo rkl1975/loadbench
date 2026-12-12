@@ -1,10 +1,23 @@
-//! Offline checks on the shipped `deploy/` manifests (text-based; no YAML dependency).
+//! Offline checks on the shipped `deploy/` manifests (parsed via `saphyr`) and CLI flag parity
+//! between operator pod builders, static Kubernetes manifests, and the documented `loadbench`
+//! `coordinator` / `worker` CLI contract.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
+use clap::{Args, Parser, Subcommand};
+use http::{Request, Response};
+use kube::client::Body;
 use loadbench_core::safety::OperatorPolicy;
-use loadbench_operator::crd_manifest_json;
+use loadbench_operator::crd::{LoadTest, LoadTestCluster};
+use loadbench_operator::reconcile_loadtest::{build_coordinator_job, build_worker_job};
+use loadbench_operator::warm_pool::build_worker_deployment;
+use loadbench_operator::{Context, OperatorConfig, crd_manifest_json};
+use saphyr::{LoadableYamlNode, YamlOwned};
+use tokio::sync::watch;
 
 fn deploy(rel: &str) -> String {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -13,41 +26,62 @@ fn deploy(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
 }
 
-/// Like [`deploy`] but with YAML comment lines removed.
-fn deploy_nocomment(rel: &str) -> String {
-    deploy(rel)
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("#"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n"
+fn deploy_yaml(rel: &str) -> Vec<YamlOwned> {
+    let raw = deploy(rel);
+    YamlOwned::load_from_str(&raw).unwrap_or_else(|e| panic!("parse YAML {rel}: {e}"))
 }
 
-fn quoted_items(line: &str) -> Vec<String> {
-    line.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_string)
+fn mapping_get<'a>(node: &'a YamlOwned, key: &str) -> Option<&'a YamlOwned> {
+    let map = node.as_mapping()?;
+    map.get(&YamlOwned::Value(saphyr::ScalarOwned::String(
+        key.to_string(),
+    )))
+}
+
+fn mapping_str<'a>(node: &'a YamlOwned, key: &str) -> Option<&'a str> {
+    mapping_get(node, key)?.as_str()
+}
+
+fn mapping_bool(node: &YamlOwned, key: &str) -> Option<bool> {
+    mapping_get(node, key)?.as_bool()
+}
+
+fn mapping_seq<'a>(node: &'a YamlOwned, key: &str) -> Option<&'a [YamlOwned]> {
+    mapping_get(node, key)?.as_sequence().map(Vec::as_slice)
+}
+
+fn seq_strings(seq: &[YamlOwned]) -> Vec<String> {
+    seq.iter()
+        .map(|item| {
+            item.as_str()
+                .unwrap_or_else(|| panic!("expected string scalar in YAML sequence, got {item:?}"))
+                .to_string()
+        })
         .collect()
 }
 
-/// Collect `group/resource` pairs from the Role document.
-fn role_rules(rbac: &str) -> BTreeSet<String> {
-    let role = rbac
-        .split("\n---")
-        .find(|d| d.contains("kind: Role\n"))
+/// Collect `group/resource` pairs from the structured `Role` document in `rbac.yaml`.
+fn role_rules(docs: &[YamlOwned]) -> BTreeSet<String> {
+    let role = docs
+        .iter()
+        .find(|d| mapping_str(d, "kind") == Some("Role"))
         .expect("Role document");
+    let rules = mapping_seq(role, "rules").expect("Role.rules sequence");
     let mut out = BTreeSet::new();
-    let mut groups: Vec<String> = Vec::new();
-    for line in role.lines().map(str::trim) {
-        let line = line.trim_start_matches("- ");
-        if let Some(rest) = line.strip_prefix("apiGroups:") {
-            groups = quoted_items(rest);
-        } else if let Some(rest) = line.strip_prefix("resources:") {
-            for g in &groups {
-                for r in quoted_items(rest) {
-                    out.insert(format!("{g}/{r}"));
-                }
+    for rule in rules {
+        let groups = seq_strings(mapping_seq(rule, "apiGroups").expect("rule.apiGroups"));
+        let resources = seq_strings(mapping_seq(rule, "resources").expect("rule.resources"));
+        let verbs = seq_strings(mapping_seq(rule, "verbs").expect("rule.verbs"));
+        assert!(!groups.iter().any(|g| g == "*"), "no wildcard apiGroups");
+        assert!(!resources.iter().any(|r| r == "*"), "no wildcard resources");
+        assert!(!verbs.iter().any(|v| v == "*"), "no wildcard verbs");
+        assert!(
+            !resources.iter().any(|r| r == "customresourcedefinitions"),
+            "operator must not manage CRDs"
+        );
+        for g in &groups {
+            for r in &resources {
+                out.insert(format!("{g}/{r}"));
             }
         }
     }
@@ -56,12 +90,23 @@ fn role_rules(rbac: &str) -> BTreeSet<String> {
 
 #[test]
 fn rbac_is_namespaced_and_exact() {
-    let rbac = deploy_nocomment("operator/rbac.yaml");
-    assert!(!rbac.contains("kind: ClusterRole"));
-    assert!(!rbac.contains("kind: ClusterRoleBinding"));
-    assert!(!rbac.contains("cluster-admin"));
-    assert!(!rbac.contains("\"*\""), "no wildcards");
-    assert!(!rbac.contains("customresourcedefinitions"));
+    let docs = deploy_yaml("operator/rbac.yaml");
+    assert!(!docs.is_empty(), "rbac.yaml must contain YAML documents");
+
+    for doc in &docs {
+        let kind = mapping_str(doc, "kind").expect("document kind");
+        assert_ne!(kind, "ClusterRole", "RBAC must stay namespaced");
+        assert_ne!(kind, "ClusterRoleBinding", "RBAC must stay namespaced");
+        if let Some(meta) = mapping_get(doc, "metadata") {
+            assert_ne!(mapping_str(meta, "name"), Some("cluster-admin"));
+        }
+        if kind == "RoleBinding" {
+            let role_ref = mapping_get(doc, "roleRef").expect("RoleBinding.roleRef");
+            assert_eq!(mapping_str(role_ref, "kind"), Some("Role"));
+            assert_eq!(mapping_str(role_ref, "name"), Some("loadbench-operator"));
+            assert_ne!(mapping_str(role_ref, "name"), Some("cluster-admin"));
+        }
+    }
 
     let expected: BTreeSet<String> = [
         "batch/jobs",
@@ -80,35 +125,185 @@ fn rbac_is_namespaced_and_exact() {
     .into_iter()
     .map(str::to_string)
     .collect();
-    assert_eq!(role_rules(&rbac), expected);
+    assert_eq!(role_rules(&docs), expected);
 }
 
 #[test]
 fn networkpolicy_is_default_deny_and_blocks_imds() {
-    let np = deploy_nocomment("k8s/networkpolicy.yaml");
-    assert!(np.contains("kind: NetworkPolicy"));
-    assert!(np.contains("name: loadbench-default-deny"));
-    assert!(np.contains("- Ingress") && np.contains("- Egress"));
-    assert!(np.contains("169.254.169.254/32"));
-    assert!(np.contains("port: 50051"));
-    assert!(np.contains("port: 53"));
-    // IMDS must only ever appear as an `except`, never as an allowed destination.
-    assert_eq!(
-        np.matches("169.254.169.254/32").count(),
-        np.matches("except:").count()
-    );
+    let docs = deploy_yaml("k8s/networkpolicy.yaml");
+    assert!(!docs.is_empty());
+
+    let mut found_default_deny = false;
+    let mut saw_port_50051 = false;
+    let mut saw_port_53 = false;
+    let mut imds_except_count = 0usize;
+    let mut open_cidr_count = 0usize;
+
+    for doc in &docs {
+        assert_eq!(mapping_str(doc, "kind"), Some("NetworkPolicy"));
+        let name = mapping_get(doc, "metadata")
+            .and_then(|m| mapping_str(m, "name"))
+            .expect("NetworkPolicy metadata.name");
+        let spec = mapping_get(doc, "spec").expect("NetworkPolicy spec");
+
+        if name == "loadbench-default-deny" {
+            found_default_deny = true;
+            let types = seq_strings(mapping_seq(spec, "policyTypes").expect("policyTypes"));
+            assert!(types.iter().any(|t| t == "Ingress"));
+            assert!(types.iter().any(|t| t == "Egress"));
+            assert!(
+                mapping_get(spec, "ingress").is_none(),
+                "default-deny must not define ingress allow rules"
+            );
+            assert!(
+                mapping_get(spec, "egress").is_none(),
+                "default-deny must not define egress allow rules"
+            );
+        }
+
+        for dir in ["ingress", "egress"] {
+            let Some(rules) = mapping_seq(spec, dir) else {
+                continue;
+            };
+            for rule in rules {
+                if let Some(ports) = mapping_seq(rule, "ports") {
+                    for p in ports {
+                        match mapping_get(p, "port").and_then(YamlOwned::as_integer) {
+                            Some(50051) => saw_port_50051 = true,
+                            Some(53) => saw_port_53 = true,
+                            _ => {}
+                        }
+                    }
+                }
+                let peer_key = if dir == "ingress" { "from" } else { "to" };
+                let Some(peers) = mapping_seq(rule, peer_key) else {
+                    continue;
+                };
+                for peer in peers {
+                    let Some(ip_block) = mapping_get(peer, "ipBlock") else {
+                        continue;
+                    };
+                    let cidr = mapping_str(ip_block, "cidr").expect("ipBlock.cidr");
+                    assert_ne!(
+                        cidr, "169.254.169.254/32",
+                        "IMDS must never be an allowed destination"
+                    );
+                    let excepts = mapping_seq(ip_block, "except")
+                        .map(seq_strings)
+                        .unwrap_or_default();
+                    if excepts.iter().any(|e| e == "169.254.169.254/32") {
+                        imds_except_count += 1;
+                    }
+                    if cidr == "0.0.0.0/0" {
+                        open_cidr_count += 1;
+                        assert!(
+                            excepts.iter().any(|e| e == "169.254.169.254/32"),
+                            "0.0.0.0/0 egress in {name} must exclude IMDS"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(found_default_deny, "missing loadbench-default-deny policy");
+    assert!(saw_port_50051, "missing gRPC port 50051 rule");
+    assert!(saw_port_53, "missing DNS port 53 rule");
+    assert!(open_cidr_count > 0);
+    assert_eq!(imds_except_count, open_cidr_count);
 }
 
 #[test]
 fn static_jobs_are_hardened() {
     for f in ["k8s/coordinator-job.yaml", "k8s/worker-job.yaml"] {
-        let y = deploy(f);
-        assert!(y.contains("automountServiceAccountToken: false"), "{f}");
-        assert!(y.contains("runAsNonRoot: true"), "{f}");
-        assert!(y.contains("allowPrivilegeEscalation: false"), "{f}");
-        assert!(y.contains("readOnlyRootFilesystem: true"), "{f}");
-        assert!(y.contains("type: RuntimeDefault"), "{f}");
-        assert!(y.contains("- ALL"), "{f}");
+        let docs = deploy_yaml(f);
+        assert_eq!(docs.len(), 1, "{f} should contain a single Job document");
+        let doc = &docs[0];
+        assert_eq!(mapping_str(doc, "kind"), Some("Job"), "{f}");
+
+        let pod_spec = mapping_get(doc, "spec")
+            .and_then(|s| mapping_get(s, "template"))
+            .and_then(|t| mapping_get(t, "spec"))
+            .unwrap_or_else(|| panic!("{f}: missing spec.template.spec"));
+        assert_eq!(
+            mapping_bool(pod_spec, "automountServiceAccountToken"),
+            Some(false),
+            "{f}"
+        );
+
+        let pod_sc = mapping_get(pod_spec, "securityContext")
+            .unwrap_or_else(|| panic!("{f}: missing pod securityContext"));
+        assert_eq!(mapping_bool(pod_sc, "runAsNonRoot"), Some(true), "{f}");
+        assert_eq!(
+            mapping_get(pod_sc, "seccompProfile").and_then(|p| mapping_str(p, "type")),
+            Some("RuntimeDefault"),
+            "{f}"
+        );
+
+        let containers = mapping_seq(pod_spec, "containers")
+            .unwrap_or_else(|| panic!("{f}: missing containers"));
+        assert!(!containers.is_empty(), "{f}");
+        for c in containers {
+            let sc = mapping_get(c, "securityContext")
+                .unwrap_or_else(|| panic!("{f}: missing container securityContext"));
+            assert_eq!(
+                mapping_bool(sc, "allowPrivilegeEscalation"),
+                Some(false),
+                "{f}"
+            );
+            assert_eq!(
+                mapping_bool(sc, "readOnlyRootFilesystem"),
+                Some(true),
+                "{f}"
+            );
+            assert_eq!(mapping_bool(sc, "runAsNonRoot"), Some(true), "{f}");
+            assert_eq!(
+                mapping_get(sc, "seccompProfile").and_then(|p| mapping_str(p, "type")),
+                Some("RuntimeDefault"),
+                "{f}"
+            );
+            let drop_caps = mapping_get(sc, "capabilities")
+                .and_then(|caps| mapping_seq(caps, "drop"))
+                .map(seq_strings)
+                .unwrap_or_default();
+            assert!(
+                drop_caps.iter().any(|cap| cap == "ALL"),
+                "{f}: container must drop ALL capabilities"
+            );
+        }
+    }
+}
+
+#[test]
+fn all_shipped_yaml_manifests_parse_with_saphyr() {
+    for rel in [
+        "operator/rbac.yaml",
+        "operator/deployment.yaml",
+        "operator/policy-configmap.yaml",
+        "k8s/ca-pin-configmap.yaml",
+        "k8s/coordinator-job.yaml",
+        "k8s/coordinator-service.yaml",
+        "k8s/networkpolicy.yaml",
+        "k8s/worker-job.yaml",
+    ] {
+        let docs = deploy_yaml(rel);
+        assert!(!docs.is_empty(), "{rel} must contain at least one document");
+        for doc in &docs {
+            assert!(
+                mapping_str(doc, "apiVersion").is_some_and(|v| !v.is_empty()),
+                "{rel}: missing apiVersion"
+            );
+            assert!(
+                mapping_str(doc, "kind").is_some_and(|v| !v.is_empty()),
+                "{rel}: missing kind"
+            );
+            assert!(
+                mapping_get(doc, "metadata")
+                    .and_then(|m| mapping_str(m, "name"))
+                    .is_some_and(|v| !v.is_empty()),
+                "{rel}: missing metadata.name"
+            );
+        }
     }
 }
 
@@ -140,24 +335,349 @@ fn crd_schema_has_bounds() {
 
 #[test]
 fn policy_configmap_is_immutable_and_parses() {
-    let cm = deploy("operator/policy-configmap.yaml");
-    assert!(cm.contains("immutable: true"));
-    let body: String = cm
-        .lines()
-        .skip_while(|l| !l.trim_start().starts_with("policy.yaml:"))
-        .skip(1)
-        .map(|l| format!("{}\n", l.strip_prefix("    ").unwrap_or(l)))
-        .collect();
-    let p = OperatorPolicy::from_yaml_str(&body).unwrap();
+    let docs = deploy_yaml("operator/policy-configmap.yaml");
+    assert_eq!(docs.len(), 1);
+    let cm = &docs[0];
+    assert_eq!(mapping_str(cm, "kind"), Some("ConfigMap"));
+    assert_eq!(mapping_bool(cm, "immutable"), Some(true));
+    let body = mapping_get(cm, "data")
+        .and_then(|d| mapping_str(d, "policy.yaml"))
+        .expect("ConfigMap data.policy.yaml");
+    let p = OperatorPolicy::from_yaml_str(body).unwrap();
     assert!(p.max_rps.is_some());
     assert!(!p.cidrs.allow_metadata);
 }
 
 #[test]
 fn operator_deployment_uses_policy_configmap() {
-    let d = deploy("operator/deployment.yaml");
-    assert!(d.contains("--operator-policy-configmap"));
-    assert!(d.contains("loadbench-operator-policy"));
-    assert!(d.contains("readOnlyRootFilesystem: true"));
-    assert!(d.contains("serviceAccountName: loadbench-operator"));
+    let docs = deploy_yaml("operator/deployment.yaml");
+    assert_eq!(docs.len(), 1);
+    let dep = &docs[0];
+    assert_eq!(mapping_str(dep, "kind"), Some("Deployment"));
+    let pod_spec = mapping_get(dep, "spec")
+        .and_then(|s| mapping_get(s, "template"))
+        .and_then(|t| mapping_get(t, "spec"))
+        .expect("Deployment spec.template.spec");
+    assert_eq!(
+        mapping_str(pod_spec, "serviceAccountName"),
+        Some("loadbench-operator")
+    );
+    let containers = mapping_seq(pod_spec, "containers").expect("Deployment containers");
+    let op = containers
+        .iter()
+        .find(|c| mapping_str(c, "name") == Some("operator"))
+        .expect("operator container");
+    let args = seq_strings(mapping_seq(op, "args").expect("operator args"));
+    let flag_pos = args
+        .iter()
+        .position(|a| a == "--operator-policy-configmap")
+        .expect("missing --operator-policy-configmap flag");
+    assert_eq!(
+        args.get(flag_pos + 1).map(String::as_str),
+        Some("loadbench-operator-policy")
+    );
+    let sc = mapping_get(op, "securityContext").expect("operator securityContext");
+    assert_eq!(mapping_bool(sc, "readOnlyRootFilesystem"), Some(true));
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CLI flag parity contract for `loadbench coordinator` / `worker`
+// (mirrors `crates/loadbench-cli/src/commands/cluster.rs` without requiring a
+// `loadbench_cli` `[lib]` crate dependency).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Parser)]
+#[command(name = "loadbench")]
+struct LoadbenchCliContract {
+    #[command(subcommand)]
+    command: LoadbenchSubcommandContract,
+}
+
+#[derive(Debug, Subcommand)]
+enum LoadbenchSubcommandContract {
+    Coordinator(Box<CoordinatorCliContract>),
+    Worker(Box<WorkerCliContract>),
+}
+
+#[derive(Debug, Args)]
+#[allow(dead_code)]
+struct CoordinatorCliContract {
+    #[arg(long, default_value = "127.0.0.1:50051")]
+    listen: SocketAddr,
+    #[arg(long)]
+    ca: Option<PathBuf>,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long, default_value = "5s")]
+    heartbeat_interval: String,
+    #[arg(long, alias = "insecure-plaintext")]
+    allow_insecure_http: bool,
+    #[arg(long)]
+    run_id: Option<String>,
+    #[arg(long, default_value = "abort")]
+    on_worker_drop: String,
+    #[arg(long)]
+    max_bundle_bytes: Option<u64>,
+    #[arg(long)]
+    spec: Option<PathBuf>,
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',')]
+    allow_hosts: Option<Vec<String>>,
+    #[arg(long)]
+    allow_loopback: bool,
+    #[arg(long)]
+    allow_private_cidrs: bool,
+    #[arg(long)]
+    allow_non_loopback_metrics: bool,
+    #[arg(long, default_value_t = 1)]
+    min_workers: usize,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    connections: Option<u64>,
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
+    #[arg(long = "max-cost-usd")]
+    max_cost_usd: Option<String>,
+    #[arg(long)]
+    ui_bind: Option<SocketAddr>,
+    #[arg(long, requires = "ui_bind")]
+    ui_bearer_token: Option<String>,
+    #[arg(long, value_delimiter = ',', requires = "ui_bind")]
+    ui_allow_hosts: Vec<String>,
+    #[arg(long, value_delimiter = ',', requires = "ui_bind")]
+    ui_allow_origins: Vec<String>,
+    #[arg(long, requires = "ui_bind")]
+    ui_runs_dir: Option<PathBuf>,
+    #[arg(long, requires = "ui_bind")]
+    ui_tls_cert: Option<PathBuf>,
+    #[arg(long, requires = "ui_bind")]
+    ui_tls_key: Option<PathBuf>,
+    #[arg(long, requires = "ui_bind")]
+    ui_allow_insecure_http: bool,
+    #[arg(long)]
+    oidc_issuer: Option<String>,
+    #[arg(long)]
+    jwks_url: Option<String>,
+    #[arg(long)]
+    oidc_audience: Option<String>,
+    #[arg(long)]
+    oidc_role_claim: Option<String>,
+    #[arg(long)]
+    tui: bool,
+}
+
+#[derive(Debug, Args)]
+#[allow(dead_code)]
+struct WorkerCliContract {
+    #[arg(long)]
+    connect: String,
+    #[arg(long)]
+    ca: Option<PathBuf>,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    ca_pin: Option<String>,
+    #[arg(long)]
+    max_runs: Option<u64>,
+    #[arg(long)]
+    worker_id: Option<String>,
+    #[arg(long, alias = "insecure-plaintext")]
+    allow_insecure_http: bool,
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[arg(long)]
+    max_rps: Option<u64>,
+    #[arg(long)]
+    max_in_flight: Option<u64>,
+    #[arg(long, value_delimiter = ',')]
+    allow_hosts: Option<Vec<String>>,
+    #[arg(long)]
+    allow_loopback: bool,
+    #[arg(long)]
+    allow_private_cidrs: bool,
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
+}
+
+fn parse_cli_contract(args: &[String]) -> Result<LoadbenchSubcommandContract, clap::Error> {
+    let argv = std::iter::once("loadbench").chain(args.iter().map(String::as_str));
+    LoadbenchCliContract::try_parse_from(argv).map(|cli| cli.command)
+}
+
+fn test_context() -> (Context, watch::Sender<bool>) {
+    let (svc, _handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+    let (tx, rx) = watch::channel(true);
+    let ctx = Context {
+        client: kube::Client::new(svc, "default"),
+        namespace: "default".to_string(),
+        operator_policy: Arc::new(OperatorPolicy::default()),
+        config: OperatorConfig {
+            default_image: "ghcr.io/rkl1975/loadbench:v1.0.0".to_string(),
+            policy_configmap: "loadbench-operator-policy".to_string(),
+            lease_name: "loadbench-operator-leader".to_string(),
+            identity: "test-operator".to_string(),
+            requeue_interval: Duration::from_secs(30),
+            job_ttl_seconds: 3600,
+            observe_interval: Duration::from_millis(500),
+        },
+        is_leader: rx,
+        status_tasks: tokio::sync::Mutex::new(HashMap::new()),
+    };
+    (ctx, tx)
+}
+
+#[tokio::test]
+async fn cli_arg_parity_for_operator_builders_and_k8s_manifests() {
+    let (ctx, _tx) = test_context();
+
+    let lt: LoadTest = serde_json::from_value(serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": { "name": "parity-lt", "namespace": "default", "uid": "uid-parity", "generation": 1 },
+        "spec": { "specConfigMapRef": { "name": "my-spec" }, "workers": 3 }
+    }))
+    .unwrap();
+    let policy = OperatorPolicy {
+        max_rps: Some(500),
+        max_in_flight: Some(100),
+        ..OperatorPolicy::default()
+    };
+
+    // 1. Operator `build_coordinator_job`
+    let coord_job = build_coordinator_job(&lt, &ctx, &policy).expect("build_coordinator_job");
+    let coord_args = coord_job
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap()
+        .containers
+        .into_iter()
+        .next()
+        .unwrap()
+        .args
+        .expect("coordinator args");
+    match parse_cli_contract(&coord_args).expect("build_coordinator_job args match CLI contract") {
+        LoadbenchSubcommandContract::Coordinator(c) => {
+            assert!(!c.allow_insecure_http);
+            assert_eq!(c.min_workers, 3);
+            assert!(c.ca.is_some() && c.cert.is_some() && c.key.is_some());
+            assert!(c.spec.is_some() && c.policy.is_some() && c.run_id.is_some());
+        }
+        other => panic!("expected Coordinator subcommand, got {other:?}"),
+    }
+
+    // 2. Operator `build_worker_job` (with max_rps & max_in_flight ceilings)
+    let worker_job = build_worker_job(&lt, &ctx, &policy).expect("build_worker_job");
+    let worker_args = worker_job
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap()
+        .containers
+        .into_iter()
+        .next()
+        .unwrap()
+        .args
+        .expect("worker job args");
+    match parse_cli_contract(&worker_args).expect("build_worker_job args match CLI contract") {
+        LoadbenchSubcommandContract::Worker(w) => {
+            assert!(!w.allow_insecure_http);
+            assert!(w.connect.starts_with("https://"));
+            assert!(w.ca.is_some() && w.cert.is_some() && w.key.is_some() && w.ca_pin.is_some());
+            assert!(w.policy.is_some());
+            assert_eq!(w.max_rps, Some(500));
+            assert_eq!(w.max_in_flight, Some(100));
+        }
+        other => panic!("expected Worker subcommand, got {other:?}"),
+    }
+
+    // 3. Operator `build_worker_deployment` (warm pool)
+    let ltc: LoadTestCluster = serde_json::from_value(serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTestCluster",
+        "metadata": { "name": "parity-pool", "namespace": "default", "uid": "uid-pool" },
+        "spec": { "poolSize": 2 }
+    }))
+    .unwrap();
+    let pool_dep = build_worker_deployment(&ltc, &ctx).expect("build_worker_deployment");
+    let pool_args = pool_dep
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap()
+        .containers
+        .into_iter()
+        .next()
+        .unwrap()
+        .args
+        .expect("warm pool worker args");
+    match parse_cli_contract(&pool_args).expect("build_worker_deployment args match CLI contract") {
+        LoadbenchSubcommandContract::Worker(w) => {
+            assert!(!w.allow_insecure_http);
+            assert!(w.connect.starts_with("https://"));
+            assert!(w.ca.is_some() && w.cert.is_some() && w.key.is_some() && w.ca_pin.is_some());
+            assert!(w.policy.is_some());
+            assert_eq!(w.worker_id.as_deref(), Some("$(POD_NAME)"));
+        }
+        other => panic!("expected Worker subcommand, got {other:?}"),
+    }
+
+    // 4. Static `deploy/k8s/*.yaml` Job manifests
+    for (rel, expected_subcmd) in [
+        ("k8s/coordinator-job.yaml", "coordinator"),
+        ("k8s/worker-job.yaml", "worker"),
+    ] {
+        let docs = deploy_yaml(rel);
+        let containers = mapping_get(&docs[0], "spec")
+            .and_then(|s| mapping_get(s, "template"))
+            .and_then(|t| mapping_get(t, "spec"))
+            .and_then(|ps| mapping_seq(ps, "containers"))
+            .unwrap_or_else(|| panic!("{rel}: missing containers"));
+        for container in containers {
+            let args = seq_strings(
+                mapping_seq(container, "args").unwrap_or_else(|| panic!("{rel}: missing args")),
+            );
+            let parsed = parse_cli_contract(&args)
+                .unwrap_or_else(|e| panic!("{rel}: args {args:?} violate CLI contract: {e}"));
+            match (expected_subcmd, parsed) {
+                ("coordinator", LoadbenchSubcommandContract::Coordinator(c)) => {
+                    assert!(!c.allow_insecure_http, "{rel}");
+                    assert!(
+                        c.ca.is_some() && c.cert.is_some() && c.key.is_some(),
+                        "{rel}"
+                    );
+                }
+                ("worker", LoadbenchSubcommandContract::Worker(w)) => {
+                    assert!(!w.allow_insecure_http, "{rel}");
+                    assert!(!w.connect.is_empty(), "{rel}");
+                    assert!(
+                        w.ca.is_some() && w.cert.is_some() && w.key.is_some() && w.ca_pin.is_some(),
+                        "{rel}"
+                    );
+                }
+                (want, got) => panic!("{rel}: expected {want}, got {got:?}"),
+            }
+        }
+    }
+
+    // 5. Negative sanity checks: unknown flags and missing required flags fail parsing.
+    assert!(
+        parse_cli_contract(&["coordinator".to_string(), "--bogus-flag".to_string()]).is_err(),
+        "unknown coordinator flag must be rejected"
+    );
+    assert!(
+        parse_cli_contract(&["worker".to_string()]).is_err(),
+        "worker without required --connect must be rejected"
+    );
 }

@@ -29,3 +29,4 @@
 | [ADR-0016](./0016-m10-v1-ga-fuzzing-slsa-and-ecosystem.md) | Freeze `v1.0.0` Public Contracts, Add Continuous Fuzzing (`cargo-fuzz`/`proptest`), SLSA Level 3 Attestation, and Launch `loadbench.dev` (`v1.0.0`) | Accepted |
 | [ADR-0017](./0017-ci-cd-pipeline-efficiency-and-selectable-stage-builds.md) | CI/CD Pipeline Efficiency, `cargo-nextest`, Selectable Stage Builds, and Zero-Re-Tar Promotion | Accepted |
 | [ADR-0018](./0018-agent-ready-module-layout-and-sync-contracts.md) | Agent-Ready Module Layout, Feature-Stub Isolation, and Mechanical Sync Contracts | Proposed |
+| [ADR-0019](./0019-build-speed-test-consolidation-and-core-crate-split.md) | Build Speed, Integration Test Binary Consolidation, and `loadbench-core` Crate Split | Proposed |

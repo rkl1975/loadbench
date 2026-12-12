@@ -79,6 +79,13 @@ RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-mcp/src/sandbox.rs": 2837,
     "crates/loadbench-mcp/src/tools.rs": 2128,
     "crates/loadbench-report/src/store.rs": 1280,
+    # Transitional M14 destination ceilings (exact existing limits preserved during crate extraction).
+    "crates/loadbench-importers/src/openapi.rs": 1415,
+    "crates/loadbench-importers/src/postman.rs": 1470,
+    "crates/loadbench-importers/src/replay.rs": 1511,
+    "crates/loadbench-importers/src/replay_runner.rs": 1427,
+    "crates/loadbench-scripting/src/rhai_hook.rs": 1088,
+    "crates/loadbench-scripting/src/wasm_hook.rs": 1395,
 }
 
 

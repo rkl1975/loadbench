@@ -34,9 +34,11 @@ features = ["object-store", "llm", "wasm-hooks", "scripting", "telemetry", "http
 
 [dependencies.loadbench-cluster]
 path = "../crates/loadbench-cluster"
+features = ["object-store", "llm", "wasm-hooks", "scripting", "telemetry", "http3"]
 
 [dependencies.loadbench-mcp]
 path = "../crates/loadbench-mcp"
+features = ["object-store", "llm", "wasm-hooks", "scripting", "telemetry", "http3"]
 
 # Standalone workspace: never inherits the root workspace (it is excluded there).
 [workspace]

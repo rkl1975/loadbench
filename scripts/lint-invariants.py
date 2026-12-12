@@ -13,7 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FORBIDDEN_TEXT_PATTERNS = [
     (re.compile("file://" + "/Users/"), "machine-local Users file:// path is forbidden"),
     (
-        re.compile(r"\.gemini/" + r"antigravity/brain/"),
+        re.compile(r"\.gemini/" + r"antigravity(?:-cli)?/brain/"),
         "local artifact path is forbidden in tracked files",
     ),
 ]
@@ -54,6 +54,7 @@ RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-core/src/engine/pacer.rs": 2234,
     "crates/loadbench-core/src/engine/replay.rs": 1427,
     "crates/loadbench-core/src/engine/runner.rs": 12138,
+    "crates/loadbench-core/src/engine/runner/mod.rs": 12138,
     "crates/loadbench-core/src/engine/tool_dispatch.rs": 1563,
     "crates/loadbench-core/src/feeders/mod.rs": 1990,
     "crates/loadbench-core/src/feeders/object_store.rs": 2322,

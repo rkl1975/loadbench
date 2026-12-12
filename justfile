@@ -104,6 +104,11 @@ verify:
     run_tests --workspace --exclude loadbench-operator --all-features
     rm -f "${bin_path}"
     run_tests -p loadbench-operator
+    # cargo-nextest does not run doctests; run them explicitly so local verify matches CI.
+    if command -v cargo-nextest >/dev/null 2>&1; then
+      cargo test --workspace --exclude loadbench-operator --doc --all-features
+      cargo test -p loadbench-operator --doc
+    fi
     cargo deny check
     cargo check --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check

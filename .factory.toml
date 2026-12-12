@@ -10,16 +10,16 @@ clean_cmd = "just clean"
 
 [limits]
 max_waves = 12
-max_parallel_stories = 4
+max_parallel_stories = 2
 max_retries_per_story = 2
 max_fix_attempts = 2
 max_review_rounds = 2
-agent_timeout_minutes = 20
-max_wall_clock_minutes = 90
-command_timeout_seconds = 900
+agent_timeout_minutes = 30
+max_wall_clock_minutes = 120
+command_timeout_seconds = 1800
 
 [guardrails]
-extra_protected_paths = []
+extra_protected_paths = [".gitleaks.toml", "SECURITY.md", "rust-toolchain.toml", "Dockerfile*"]
 
 [holdouts]
 enabled = false

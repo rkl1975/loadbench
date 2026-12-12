@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "loadbench release tag to install (e.g. v0.3.0 or latest)"
+    description: "loadbench release tag to install (e.g. v1.0.0 or latest)"
     required: false
     default: "latest"
   thresholds:
@@ -72,6 +72,11 @@ runs:
         INPUT_REQUIRE_COSIGN: ${{ inputs.require-cosign }}
       run: |
         INPUT_VERSION="${INPUT_VERSION:-latest}"
+        VERSION_RE='^(latest|v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?)$'
+        if [[ ! "${INPUT_VERSION}" =~ ${VERSION_RE} ]] || [[ "${INPUT_VERSION}" == *".."* ]]; then
+          echo "::error::version must be 'latest' or a release tag like 'v1.0.0' (got '${INPUT_VERSION}')"
+          exit 3
+        fi
         INSTALL_DIR="${RUNNER_TEMP}/loadbench-bin"
         mkdir -p "${INSTALL_DIR}"
         INSTALL_ARGS=(--version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}")
@@ -86,9 +91,14 @@ runs:
         if [ -f "${GITHUB_ACTION_PATH}/../install.sh" ]; then
           bash "${GITHUB_ACTION_PATH}/../install.sh" "${INSTALL_ARGS[@]}"
         else
+          if [ "${INPUT_VERSION}" = "latest" ]; then
+            INSTALL_URL="https://github.com/rkl1975/loadbench/releases/latest/download/install.sh"
+          else
+            INSTALL_URL="https://github.com/rkl1975/loadbench/releases/download/${INPUT_VERSION}/install.sh"
+          fi
           curl -q -fsSL --proto '=https' --proto-redir '=https' \
             --connect-timeout 20 --max-time 600 \
-            "https://github.com/rkl1975/loadbench/releases/latest/download/install.sh" \
+            "${INSTALL_URL}" \
             | bash -s -- "${INSTALL_ARGS[@]}"
         fi
         echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
@@ -114,8 +124,10 @@ runs:
         fi
 
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
+          set -f
           # shellcheck disable=SC2206
           EXTRA_ARR=(${INPUT_EXTRA_ARGS})
+          set +f
           if [ "${#EXTRA_ARR[@]}" -gt 0 ]; then
             RUN_ARGS+=("${EXTRA_ARR[@]}")
           fi

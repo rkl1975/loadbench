@@ -39,6 +39,7 @@ jobs:
         run: |
           python3 scripts/check-hygiene.py
           python3 scripts/check-site.py
+          python3 scripts/lint-invariants.py
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
@@ -199,10 +200,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install cargo-deny
+      - name: Install cargo-deny and actionlint
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
-          tool: cargo-deny
+          tool: cargo-deny,actionlint
+
+      - name: Lint GitHub workflows
+        run: actionlint .github/workflows/*.yml
 
       - name: Cargo deny check
         run: cargo deny check
@@ -210,4 +214,4 @@ jobs:
       # The isolated fuzz workspace (fuzz/, excluded from the root workspace) has its own lockfile
       # and policy (fuzz/deny.toml: root policy + NCSA for libfuzzer-sys only).
       - name: Cargo deny check (fuzz workspace)
-        run: cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories
+        run: cargo deny --manifest-path fuzz/Cargo.toml check

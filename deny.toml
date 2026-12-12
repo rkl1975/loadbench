@@ -38,6 +38,10 @@ deny = [
     { name = "onig_sys" },
     { name = "libz-sys" },
     { name = "libsqlite3-sys" },
+    # ADR-0008: pure-Rust wasmi only; never pull in wasmtime/Cranelift.
+    { name = "wasmtime" },
+    # ADR-0015: hand-rolled ring/rustls JWT verification; never pull in jsonwebtoken.
+    { name = "jsonwebtoken" },
 ]
 
 [sources]

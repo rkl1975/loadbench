@@ -4,7 +4,7 @@ default_base_branch = "main"
 
 [commands]
 verify_fast = "just test-fast"
-verify_full = "KEEP_CACHE=1 just verify"
+verify_full = "env KEEP_CACHE=1 just verify"
 lint_cmd = "python3 scripts/lint-invariants.py"
 # clean_cmd intentionally omitted: sfa removes worktrees directly without running redundant cargo clean.
 

@@ -21,18 +21,18 @@ object-store = ["loadbench-core/object-store"]
 arc-swap.workspace = true
 hdrhistogram.workspace = true
 loadbench-core = { path = "../loadbench-core" }
-prost = "0.14"
+prost.workspace = true
 rcgen.workspace = true
-ring = "0.17"
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-subtle = "2.6"
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream = "0.1"
-tonic = { version = "0.14", default-features = false, features = ["tls-ring", "transport", "router", "codegen"] }
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["router"] }
 tonic-prost = "0.14"
 url.workspace = true
 uuid.workspace = true

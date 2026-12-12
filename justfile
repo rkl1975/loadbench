@@ -51,11 +51,13 @@ verify-feature feat:
 test-fast:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "${EPHEMERAL:-0}" == "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+    if [[ "${EPHEMERAL:-0}" == "1" ]]; then
       export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
-      tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-test-fast.XXXXXX")"
-      export CARGO_TARGET_DIR="${tmp_target}"
-      trap 'rm -rf "${tmp_target}"' EXIT
+      if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+        tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-test-fast.XXXXXX")"
+        export CARGO_TARGET_DIR="${tmp_target}"
+        trap 'rm -rf "${tmp_target}"' EXIT
+      fi
     else
       export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
     fi

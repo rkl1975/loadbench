@@ -69,12 +69,59 @@ pub mod pb {
         }
     }
 
+    impl std::fmt::Debug for RegisterWorkerRequest {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RegisterWorkerRequest")
+                .field("worker_id", &self.worker_id)
+                .field("join_token", &"<redacted>")
+                .field("max_rps_cap", &self.max_rps_cap)
+                .field("max_in_flight_cap", &self.max_in_flight_cap)
+                .field("client_time_unix_ms", &self.client_time_unix_ms)
+                .field("features", &self.features)
+                .finish()
+        }
+    }
+
+    impl std::fmt::Debug for RegisterWorkerResponse {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RegisterWorkerResponse")
+                .field("accepted", &self.accepted)
+                .field("reason", &self.reason)
+                .field("run_id", &self.run_id)
+                .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+                .field("lease_timeout_ms", &self.lease_timeout_ms)
+                .field("server_time_unix_ms", &self.server_time_unix_ms)
+                .field("worker_session_token", &"<redacted>")
+                .finish()
+        }
+    }
+
+    impl std::fmt::Debug for ControlSubscribeRequest {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ControlSubscribeRequest")
+                .field("worker_id", &self.worker_id)
+                .field("join_token", &"<redacted>")
+                .finish()
+        }
+    }
+
+    impl std::fmt::Debug for SecretSetUpdate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SecretSetUpdate")
+                .field("version", &self.version)
+                .field("entries", &self.entries)
+                .field("taint_secrets", &"<redacted>")
+                .finish()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
 
         #[test]
         fn secret_entries_are_redacted_in_debug_output() {
+            let taint_secret = format!("{}_{}", "synthetic-taint", "secret-987654");
             let cmd = StartRunCommand {
                 spec_yaml: r#"{"secret":"do-not-print-spec-yaml"}"#.into(),
                 max_in_flight_limit: Some(0),
@@ -104,11 +151,71 @@ pub mod pb {
             assert!(dbg.contains("max_in_flight_limit: Some(0)"), "{dbg}");
             assert!(dbg.contains("max_rps_limit: Some(42)"), "{dbg}");
             assert!(dbg.contains("us-east-1"), "{dbg}");
+
             let update = SecretSetUpdate {
+                version: 7,
                 entries: cmd.feeder_secrets.clone(),
-                ..SecretSetUpdate::default()
+                taint_secrets: vec![taint_secret.clone()],
             };
-            assert!(!format!("{update:?}").contains("test-secret-not-real"));
+            let update_dbg = format!("{update:?}");
+            assert!(!update_dbg.contains("test-secret-not-real"), "{update_dbg}");
+            assert!(!update_dbg.contains(&taint_secret), "{update_dbg}");
+            assert!(update_dbg.contains("[REDACTED]"), "{update_dbg}");
+            assert!(
+                update_dbg.contains("taint_secrets: \"<redacted>\""),
+                "{update_dbg}"
+            );
+        }
+
+        #[test]
+        fn auth_protobuf_messages_redact_tokens_in_debug_output() {
+            let join_token = format!("{}_{}", "join-tok", "synthetic-alpha-001");
+            let session_token = format!("{}_{}", "sess-tok", "synthetic-beta-002");
+
+            let reg_req = RegisterWorkerRequest {
+                worker_id: "worker-1".into(),
+                join_token: join_token.clone(),
+                max_rps_cap: 100,
+                max_in_flight_cap: 50,
+                client_time_unix_ms: 1_700_000_000_000,
+                features: None,
+            };
+            let reg_req_dbg = format!("{reg_req:?}");
+            assert!(!reg_req_dbg.contains(&join_token), "{reg_req_dbg}");
+            assert!(
+                reg_req_dbg.contains("join_token: \"<redacted>\""),
+                "{reg_req_dbg}"
+            );
+            assert!(reg_req_dbg.contains("worker-1"), "{reg_req_dbg}");
+
+            let reg_resp = RegisterWorkerResponse {
+                accepted: true,
+                reason: "ok".into(),
+                run_id: "run-42".into(),
+                heartbeat_interval_ms: 5_000,
+                lease_timeout_ms: 15_000,
+                server_time_unix_ms: 1_700_000_000_001,
+                worker_session_token: session_token.clone(),
+            };
+            let reg_resp_dbg = format!("{reg_resp:?}");
+            assert!(!reg_resp_dbg.contains(&session_token), "{reg_resp_dbg}");
+            assert!(
+                reg_resp_dbg.contains("worker_session_token: \"<redacted>\""),
+                "{reg_resp_dbg}"
+            );
+            assert!(reg_resp_dbg.contains("run-42"), "{reg_resp_dbg}");
+
+            let ctrl_req = ControlSubscribeRequest {
+                worker_id: "worker-1".into(),
+                join_token: join_token.clone(),
+            };
+            let ctrl_req_dbg = format!("{ctrl_req:?}");
+            assert!(!ctrl_req_dbg.contains(&join_token), "{ctrl_req_dbg}");
+            assert!(
+                ctrl_req_dbg.contains("join_token: \"<redacted>\""),
+                "{ctrl_req_dbg}"
+            );
+            assert!(ctrl_req_dbg.contains("worker-1"), "{ctrl_req_dbg}");
         }
     }
 }
@@ -214,10 +321,19 @@ impl From<tonic::Status> for ClusterError {
 }
 
 /// Parsed join token supporting either a raw secret or CA-pinned `ca256:<hex>:<secret>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedJoinToken {
     pub ca_pin_sha256: Option<String>,
     pub secret: String,
+}
+
+impl std::fmt::Debug for ParsedJoinToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedJoinToken")
+            .field("ca_pin_sha256", &self.ca_pin_sha256)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ParsedJoinToken {
@@ -263,7 +379,7 @@ impl ParsedJoinToken {
 }
 
 /// Security configuration for connecting to a cluster endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EndpointSecurityConfig {
     pub endpoint: String,
     pub token: Option<String>,
@@ -274,8 +390,25 @@ pub struct EndpointSecurityConfig {
     pub ca_pin_sha256: Option<String>,
 }
 
+impl std::fmt::Debug for EndpointSecurityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndpointSecurityConfig")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("ca_cert_pem", &self.ca_cert_pem)
+            .field("client_cert_pem", &self.client_cert_pem)
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ca_pin_sha256", &self.ca_pin_sha256)
+            .finish()
+    }
+}
+
 /// Validated connection mode produced by [`validate_endpoint_security`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ValidatedTransport {
     Mtls {
         endpoint: String,
@@ -288,6 +421,35 @@ pub enum ValidatedTransport {
         endpoint: String,
         token_secret: Option<String>,
     },
+}
+
+impl std::fmt::Debug for ValidatedTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mtls {
+                endpoint,
+                ca_cert_pem,
+                client_cert_pem,
+                client_key_pem: _,
+                token_secret,
+            } => f
+                .debug_struct("Mtls")
+                .field("endpoint", endpoint)
+                .field("ca_cert_pem", ca_cert_pem)
+                .field("client_cert_pem", client_cert_pem)
+                .field("client_key_pem", &"<redacted>")
+                .field("token_secret", &token_secret.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::InsecurePlaintext {
+                endpoint,
+                token_secret,
+            } => f
+                .debug_struct("InsecurePlaintext")
+                .field("endpoint", endpoint)
+                .field("token_secret", &token_secret.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 /// Validate worker/client endpoint security rules:
@@ -495,7 +657,83 @@ impl WorkerPolicyCeiling {
 mod tests {
     use loadbench_core::safety::OperatorPolicy;
 
-    use super::{ClusterError, WorkerPolicyCeiling, constant_time_eq};
+    use super::{
+        ClusterError, EndpointSecurityConfig, ParsedJoinToken, ValidatedTransport,
+        WorkerPolicyCeiling, constant_time_eq,
+    };
+
+    #[test]
+    fn cluster_security_types_redact_secrets_in_debug_output() {
+        let secret = format!("{}_{}", "tok", "synthetic-secret-value-001");
+        let pem_body = format!("{}_{}", "synthetic-key-material", "99887766");
+        let key_pem = format!(
+            "-----BEGIN {}-----\n{pem_body}\n-----END {}-----\n",
+            "PRIVATE KEY", "PRIVATE KEY"
+        );
+        let key_pem_bytes = key_pem.as_bytes().to_vec();
+        let key_first_byte_str = format!("{:?}", &key_pem_bytes[..8]);
+
+        let parsed = ParsedJoinToken {
+            ca_pin_sha256: Some("a".repeat(64)),
+            secret: secret.clone(),
+        };
+        let parsed_dbg = format!("{parsed:?}");
+        assert!(!parsed_dbg.contains(&secret), "{parsed_dbg}");
+        assert!(
+            parsed_dbg.contains("secret: \"<redacted>\""),
+            "{parsed_dbg}"
+        );
+
+        let cfg = EndpointSecurityConfig {
+            endpoint: "https://coord.example.com:9443".into(),
+            token: Some(secret.clone()),
+            allow_insecure_http: false,
+            ca_cert_pem: Some(b"public-ca-cert".to_vec()),
+            client_cert_pem: Some(b"public-client-cert".to_vec()),
+            client_key_pem: Some(key_pem_bytes.clone()),
+            ca_pin_sha256: Some("b".repeat(64)),
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains(&secret), "{cfg_dbg}");
+        assert!(!cfg_dbg.contains(&pem_body), "{cfg_dbg}");
+        assert!(!cfg_dbg.contains(&key_first_byte_str), "{cfg_dbg}");
+        assert!(cfg_dbg.contains("token: Some(\"<redacted>\")"), "{cfg_dbg}");
+        assert!(
+            cfg_dbg.contains("client_key_pem: Some(\"<redacted>\")"),
+            "{cfg_dbg}"
+        );
+
+        let mtls = ValidatedTransport::Mtls {
+            endpoint: "https://coord.example.com:9443".into(),
+            ca_cert_pem: b"public-ca-cert".to_vec(),
+            client_cert_pem: b"public-client-cert".to_vec(),
+            client_key_pem: key_pem_bytes,
+            token_secret: Some(secret.clone()),
+        };
+        let mtls_dbg = format!("{mtls:?}");
+        assert!(!mtls_dbg.contains(&secret), "{mtls_dbg}");
+        assert!(!mtls_dbg.contains(&pem_body), "{mtls_dbg}");
+        assert!(!mtls_dbg.contains(&key_first_byte_str), "{mtls_dbg}");
+        assert!(
+            mtls_dbg.contains("client_key_pem: \"<redacted>\""),
+            "{mtls_dbg}"
+        );
+        assert!(
+            mtls_dbg.contains("token_secret: Some(\"<redacted>\")"),
+            "{mtls_dbg}"
+        );
+
+        let plaintext = ValidatedTransport::InsecurePlaintext {
+            endpoint: "http://127.0.0.1:9443".into(),
+            token_secret: Some(secret.clone()),
+        };
+        let plaintext_dbg = format!("{plaintext:?}");
+        assert!(!plaintext_dbg.contains(&secret), "{plaintext_dbg}");
+        assert!(
+            plaintext_dbg.contains("token_secret: Some(\"<redacted>\")"),
+            "{plaintext_dbg}"
+        );
+    }
 
     #[test]
     fn constant_time_eq_handles_equal_diff_len_and_empty() {

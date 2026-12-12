@@ -369,12 +369,23 @@ pub fn collect_worker_spec_secrets(worker_spec: &Spec, resolved_secrets: &[Strin
 }
 
 /// Worker-side lock-free `arc-swap` secret & taint store synchronized with [`Redactor`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkerSecretStore {
     secret_set: Arc<ArcSwap<SecretSet>>,
     taint_values: Arc<ArcSwap<BTreeSet<String>>>,
     shared_vars: SharedVars,
     redactor: Redactor,
+}
+
+impl fmt::Debug for WorkerSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerSecretStore")
+            .field("secret_set", &self.secret_set.load())
+            .field("taint_values", &"<redacted>")
+            .field("shared_vars", &"<redacted>")
+            .field("redactor", &self.redactor)
+            .finish()
+    }
 }
 
 impl Default for WorkerSecretStore {
@@ -1846,7 +1857,7 @@ impl WasmBundle {
             )));
         }
         let actual = wasm_sha256_hex(bytes);
-        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        if !crate::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
             return Err(DataSyncError::InvalidConfig(format!(
                 "wasm bundle module hash mismatch (expected sha256 {expected})"
             )));
@@ -1923,10 +1934,6 @@ impl WasmBundle {
 pub fn wasm_sha256_hex(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&SHA256, bytes);
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Parse a worker-spec `wasm_path` of the form `sha256:<64 lowercase hex>`.
@@ -2422,5 +2429,37 @@ scenarios:
             Some("fn after_response(resp) { resp }")
         );
         assert!(step_src.path.is_none());
+    }
+
+    #[test]
+    fn worker_secret_store_redacts_secrets_in_debug_output() {
+        let store = WorkerSecretStore::default();
+        let entry_secret = format!("{}_{}", "api-tok", "synthetic-entry-secret-001");
+        let taint_secret = format!("{}_{}", "taint-tok", "synthetic-taint-secret-002");
+        let set = SecretSet::new(
+            1,
+            vec![
+                SecretEntry {
+                    name: "auth_token".into(),
+                    value: entry_secret.clone(),
+                    is_secret: true,
+                },
+                SecretEntry {
+                    name: "public_region".into(),
+                    value: "us-west-2".into(),
+                    is_secret: false,
+                },
+            ],
+        )
+        .with_taint_secrets(vec![taint_secret.clone()]);
+        assert!(store.apply_secret_set(set));
+
+        let dbg = format!("{store:?}");
+        assert!(!dbg.contains(&entry_secret), "{dbg}");
+        assert!(!dbg.contains(&taint_secret), "{dbg}");
+        assert!(dbg.contains("taint_values: \"<redacted>\""), "{dbg}");
+        assert!(dbg.contains("shared_vars: \"<redacted>\""), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(dbg.contains("us-west-2"), "{dbg}");
     }
 }

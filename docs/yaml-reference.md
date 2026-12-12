@@ -4,6 +4,21 @@
 
 The v1 schema (`$id` `https://loadbench.dev/schemas/v1.json`, `version: "1"`) is frozen as of `v1.0.0`: `1.x` releases only add optional fields, so a spec that validates today keeps validating (see the [v1 Compatibility Guarantee](./compatibility-v1.md)). `loadbench validate --strict` additionally warns, and exits `3`, on plaintext `http://` / `ws://` / `grpc://` target, base, MCP endpoint, or telemetry `endpoint` URLs and plaintext `http://` remote feeder paths that point at non-loopback hosts (loopback `127.0.0.0/8`, `::1`, and `localhost` are exempt).
 
+## Contents
+
+- [Top-Level Structure](#top-level-structure)
+- [1. Environment Variables & Template Functions](#1-environment-variables--template-functions)
+- [2. `timeouts` and `safety`](#2-timeouts-and-safety)
+- [3. Lifecycle: `auth`, `setup`, and `teardown`](#3-lifecycle-auth-setup-and-teardown) ([3a. Auth strategies](#3a-auth-strategies-v090))
+- [4. `feeders`](#4-feeders) ([4a. Object-store feeders](#4a-authenticated-object-store-feeders-object_store-v090) · [4b. Cluster sharding](#4b-feeder-sharding-in-cluster-mode-v090))
+- [5. `phases` (Open-Loop & Closed-Loop Executors)](#5-phases-open-loop--closed-loop-executors)
+- [6. `scenarios`, `steps`, `extract`, `checks`, and `think_time`](#6-scenarios-steps-extract-checks-and-think_time)
+- [6a. Top-Level `grpc`, `telemetry`, and `hooks`](#6a-top-level-grpc-telemetry-and-hooks)
+- [6b. `kind: replay`](#6b-kind-replay)
+- [6c. `kind: llm` and `sse.profile`](#6c-kind-llm-and-sseprofile---features-llm) ([`sse.llm`](#prompt--corpus-presets-ssellm) · [`sse.agentic_loop`](#agentic-multi-turn-loops-sseagentic_loop))
+- [6d. LLM `pricing` and `max_estimated_cost_usd`](#6d-llm-pricing-and-the-max_estimated_cost_usd-cost-cap---features-llm)
+- [7. Unified Threshold Grammar (`thresholds`)](#7-unified-threshold-grammar-thresholds)
+
 ---
 
 ## Top-Level Structure

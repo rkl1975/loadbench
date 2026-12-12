@@ -646,7 +646,12 @@ def check_markdown(root: Path, rep: Report, warn_anchors: bool) -> None:
                 rep.error(where, f"line {line}: {url!r} points outside the repository")
                 continue
             if not target.exists():
-                rep.error(where, f"line {line}: broken link {url!r} (no such file: {rel(target, root)})")
+                target_rel = rel(target, root)
+                msg = f"line {line}: broken link {url!r} (no such file: {target_rel})"
+                if historical and target_rel.startswith("crates/"):
+                    rep.warn(where, msg)
+                else:
+                    rep.error(where, msg)
                 continue
             if frag and target.is_file() and target.suffix.lower() == ".md":
                 anchors_checked += 1
@@ -659,6 +664,19 @@ def check_markdown(root: Path, rep: Report, warn_anchors: bool) -> None:
                         rep.error(where, msg)
     status = "FAIL" if len(rep.errors) > errors_before else "ok  "
     rep.info(f"{status} markdown: {len(files)} files, {total} relative links, {anchors_checked} anchors checked")
+
+    examples_readme = root / "examples" / "README.md"
+    if examples_readme.is_file():
+        ex_text = examples_readme.read_text(encoding="utf-8")
+        missing_ex = [
+            p.name
+            for p in sorted((root / "examples").iterdir())
+            if p.is_file() and p.suffix in {".yaml", ".yml", ".json"} and p.name not in ex_text
+        ]
+        if missing_ex:
+            rep.error("examples/README.md", f"missing example entries: {', '.join(missing_ex)}")
+        else:
+            rep.info("ok   examples/README.md: all top-level example specs indexed")
 
 
 # ---------------------------------------------------------------------------

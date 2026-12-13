@@ -472,7 +472,10 @@ mod tests {
     #[test]
     fn h3_torn_write_does_not_advance_last_seen_and_retries_cleanly() {
         let (cert_a, key_a) = pair("a.test");
-        let (cert_b, key_b) = pair("b.test");
+        // Use a distinct CN length so cert_b's byte length differs from cert_a's even when
+        // all writes land inside the same coarse filesystem mtime tick.
+        let (cert_b, key_b) = pair("rotated-b.example.test");
+        assert_ne!(cert_a.len(), cert_b.len());
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()

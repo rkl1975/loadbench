@@ -16,9 +16,8 @@ default = []
 mcp = ["dep:loadbench-mcp"]
 cluster = ["dep:loadbench-cluster"]
 object-store = ["loadbench-core/object-store", "loadbench-mcp?/object-store", "loadbench-cluster?/object-store"]
-tui = ["loadbench-report/tui", "dep:ratatui", "dep:crossterm"]
+tui = ["dep:ratatui", "dep:crossterm"]
 dashboard = [
-    "loadbench-report/dashboard",
     "dep:axum",
     "dep:hyper-util",
     "dep:rust-embed",
@@ -40,11 +39,11 @@ llm = ["protocols", "loadbench-core/llm", "loadbench-mcp?/llm", "loadbench-clust
 wasm-hooks = ["loadbench-core/wasm-hooks", "loadbench-mcp?/wasm-hooks", "loadbench-cluster?/wasm-hooks"]
 
 [dependencies]
-axum = { version = "0.8", optional = true }
+axum = { workspace = true, optional = true }
 clap.workspace = true
 crossterm = { workspace = true, optional = true }
 # `loadbench ui` HTTPS listener (M9 #148): rustls ring provider + tokio-rustls + hyper-util.
-hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"], optional = true }
+hyper-util = { workspace = true, optional = true }
 loadbench-cluster = { path = "../loadbench-cluster", optional = true }
 loadbench-core = { path = "../loadbench-core" }
 loadbench-mcp = { path = "../loadbench-mcp", optional = true }
@@ -55,11 +54,11 @@ rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
-subtle = { version = "2.6", optional = true }
+subtle = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
-tokio-stream = { version = "0.1", features = ["sync"], optional = true }
-tower = { version = "0.5", features = ["util"], optional = true }
+tokio-stream = { workspace = true, features = ["sync"], optional = true }
+tower = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
@@ -71,7 +70,7 @@ h3-quinn = "0.0.10"
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server"] }
-prost = "0.14"
+prost.workspace = true
 prost-reflect = { version = "0.16", default-features = false, features = ["serde"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen.workspace = true
@@ -80,8 +79,8 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 snap = "1.1"
 tokio-rustls.workspace = true
-tokio-stream = { version = "0.1", features = ["net"] }
+tokio-stream = { workspace = true, features = ["net"] }
 tokio-tungstenite.workspace = true
-tonic = { version = "0.14", default-features = false, features = ["tls-ring", "transport", "router", "codegen"] }
+tonic = { workspace = true, features = ["router"] }
 tonic-reflection = { version = "0.14", default-features = false, features = ["server"] }
 tower-service = "0.3"

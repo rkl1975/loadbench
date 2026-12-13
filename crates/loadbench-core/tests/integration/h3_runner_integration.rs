@@ -1,5 +1,3 @@
-#![cfg(feature = "http3")]
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;

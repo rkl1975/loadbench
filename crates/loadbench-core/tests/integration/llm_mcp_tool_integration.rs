@@ -5,7 +5,6 @@
 //! templates, `isError` / JSON-RPC errors as tool errors, the 64 KiB result cap before results
 //! reach the `ConversationState`, session re-initialization on `404`, and SSRF / non-HTTP(S)
 //! endpoint rejection.
-#![cfg(feature = "llm")]
 
 use std::collections::HashSet;
 use std::convert::Infallible;

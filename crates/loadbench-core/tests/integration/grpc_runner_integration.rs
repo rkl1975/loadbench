@@ -1,6 +1,4 @@
-#![cfg(feature = "protocols")]
-
-mod support;
+use crate::support;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};

@@ -3,7 +3,6 @@
 //! clean termination on `finish_reason == "stop"` or `max_turns`, deterministic context bounding
 //! within `max_context_tokens`, and `max_tool_calls_per_turn`. Every turn must go through the
 //! single LLM choke point (`LlmRunTotals.calls` == requests seen by the server).
-#![cfg(feature = "llm")]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

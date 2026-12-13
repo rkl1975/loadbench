@@ -1,7 +1,6 @@
 //! `kind: mixed` journeys across HTTP, gRPC, WebSocket, and SSE mocks (M5-F1).
-#![cfg(feature = "protocols")]
 
-mod support;
+use crate::support;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};

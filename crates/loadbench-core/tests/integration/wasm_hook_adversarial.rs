@@ -1,7 +1,6 @@
 //! M9 #156: adversarial inputs for the sandboxed WASM hook runtime (ABI v1). Every case must
 //! come back as a deterministic `Err` (or an error code to the guest), never a panic, hang or
 //! process abort.
-#![cfg(feature = "wasm-hooks")]
 
 use std::time::{Duration, Instant};
 

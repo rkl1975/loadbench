@@ -899,7 +899,7 @@ fn m9_gitleaks_toml_covers_all_ring_test_rsa_occurrences() {
     for required_path in [
         "crates/loadbench-core/src/safety/jwt\\.rs",
         "crates/loadbench-cli/tests/ui_oidc_rbac\\.rs",
-        "crates/loadbench-core/tests/object_store_auth_integration\\.rs",
+        "crates/loadbench-core/tests/integration/object_store_auth_integration\\.rs",
     ] {
         assert!(
             gitleaks.contains(required_path),

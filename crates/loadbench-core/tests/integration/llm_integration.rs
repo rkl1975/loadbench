@@ -17,7 +17,6 @@
 //! The server schedules frames against absolute deadlines (`base + at_ms`, `base` = request
 //! received), so scheduling jitter never accumulates across frames. Every test owns its server
 //! and runtime, so the suite is stable under `RUST_TEST_THREADS=1` and in parallel.
-#![cfg(feature = "llm")]
 
 use std::collections::HashMap;
 use std::convert::Infallible;

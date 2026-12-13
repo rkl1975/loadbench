@@ -1,7 +1,6 @@
 //! Offline mock-server tests for the `sse.llm` prompt/corpus preset (M6 #116): provider request
 //! bodies rendered per VU iteration from CSV / JSONL / NDJSON datasets, and the deterministic
 //! `char/4` input-token fallback recorded by the LLM choke point.
-#![cfg(feature = "llm")]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

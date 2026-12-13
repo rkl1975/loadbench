@@ -5,7 +5,6 @@
 //! the nano-USD cost ledger, and (c) has its tool-call arguments validated against the
 //! `sse.llm.tools[]` YAML schemas (`llm_tool_call_valid_rate`). A cost cap trips the graceful stop
 //! (exit-2 class `aborted_by_circuit_breaker`) mid-task without counting the task as failed.
-#![cfg(feature = "llm")]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

@@ -51,7 +51,7 @@ prost = "0.14"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 rand = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
-rcgen = "0.13"
+rcgen = "0.14"
 rhai = { version = "1.27", default-features = false, features = ["sync", "std", "internals"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

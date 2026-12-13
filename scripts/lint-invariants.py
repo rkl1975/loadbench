@@ -34,29 +34,18 @@ FORBIDDEN_TRACKED_GLOBS = (
 # fixes) and must shrink as M12 and M13 decompose them.
 DEFAULT_MAX_PROD_RS_LINES = 1000
 RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
-    "crates/loadbench-cli/src/commands/cluster.rs": 3511,
-    "crates/loadbench-cli/src/commands/run.rs": 2591,
-    "crates/loadbench-cli/src/commands/schedule.rs": 2059,
-    "crates/loadbench-cli/src/tui.rs": 2184,
     "crates/loadbench-cli/src/ui/attach.rs": 1403,
-    "crates/loadbench-cli/src/ui/mod.rs": 2847,
     "crates/loadbench-cluster/src/coordinator.rs": 1140,
     "crates/loadbench-cluster/src/data_sync.rs": 2476,
     "crates/loadbench-cluster/src/grpc.rs": 5741,
     "crates/loadbench-cluster/src/merge.rs": 1367,
-    "crates/loadbench-core/src/config/lifecycle.rs": 2037,
-    "crates/loadbench-core/src/config/mod.rs": 4747,
     "crates/loadbench-core/src/config/strict.rs": 1257,
     "crates/loadbench-core/src/config/types.rs": 2130,
     "crates/loadbench-core/src/engine/find_limit.rs": 1451,
     "crates/loadbench-core/src/engine/lifecycle.rs": 2256,
     "crates/loadbench-core/src/engine/llm_exec.rs": 1156,
-    "crates/loadbench-core/src/engine/pacer.rs": 2234,
+    "crates/loadbench-core/src/engine/pacer.rs": 1407,
     "crates/loadbench-core/src/engine/replay.rs": 1427,
-    "crates/loadbench-core/src/engine/runner.rs": 12138,
-    "crates/loadbench-core/src/engine/runner/mod.rs": 12138,
-    "crates/loadbench-core/src/engine/tool_dispatch.rs": 1563,
-    "crates/loadbench-core/src/feeders/mod.rs": 1990,
     "crates/loadbench-core/src/feeders/object_store.rs": 2322,
     "crates/loadbench-core/src/importers/openapi.rs": 1415,
     "crates/loadbench-core/src/importers/postman.rs": 1470,
@@ -64,22 +53,22 @@ RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-core/src/protocols/grpc.rs": 2151,
     "crates/loadbench-core/src/protocols/h3.rs": 1492,
     "crates/loadbench-core/src/protocols/llm.rs": 1936,
-    "crates/loadbench-core/src/safety/cost.rs": 1976,
     "crates/loadbench-core/src/safety/jwt.rs": 1491,
-    "crates/loadbench-core/src/safety/oidc.rs": 1289,
     "crates/loadbench-core/src/safety/policy.rs": 1574,
     "crates/loadbench-core/src/safety/ssrf.rs": 1084,
     "crates/loadbench-core/src/safety/taint.rs": 1659,
     "crates/loadbench-core/src/scripting/rhai_hook.rs": 1088,
     "crates/loadbench-core/src/scripting/wasm_hook.rs": 1395,
-    "crates/loadbench-core/src/telemetry/mod.rs": 2114,
     "crates/loadbench-core/src/thresholds/eval.rs": 1268,
     "crates/loadbench-core/src/transport/pool.rs": 1374,
     "crates/loadbench-core/src/transport/sigv4.rs": 1477,
     "crates/loadbench-mcp/src/sandbox.rs": 2837,
     "crates/loadbench-mcp/src/tools.rs": 2128,
     "crates/loadbench-report/src/store.rs": 1280,
-    # Transitional M14 destination ceilings (exact existing limits preserved during crate extraction).
+}
+
+# Transitional M14 destination ceilings (exact existing limits preserved during crate extraction).
+TRANSITIONAL_M14_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-importers/src/openapi.rs": 1415,
     "crates/loadbench-importers/src/postman.rs": 1470,
     "crates/loadbench-importers/src/replay.rs": 1511,
@@ -152,6 +141,13 @@ def check_adr_status_parity(errors: list[str]) -> None:
 
 
 def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
+    tracked_rels = {path.relative_to(ROOT).as_posix() for path in files}
+    for rel in sorted(RATCHETED_PROD_RS_LIMITS):
+        if rel not in tracked_rels:
+            errors.append(
+                f"RATCHETED_PROD_RS_LIMITS entry does not resolve to a tracked file: {rel}"
+            )
+
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         name_lower = path.name.lower()
@@ -193,7 +189,10 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
             and not path.name.endswith("_tests.rs")
             and path.name != "tests.rs"
         ):
-            limit = RATCHETED_PROD_RS_LIMITS.get(rel, DEFAULT_MAX_PROD_RS_LINES)
+            limit = RATCHETED_PROD_RS_LIMITS.get(
+                rel,
+                TRANSITIONAL_M14_PROD_RS_LIMITS.get(rel, DEFAULT_MAX_PROD_RS_LINES),
+            )
             if len(lines) > limit:
                 errors.append(
                     f"{rel}: {len(lines)} lines exceeds ratcheted limit {limit} "

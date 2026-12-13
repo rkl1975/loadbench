@@ -1,5 +1,9 @@
 //! Workload lifecycle execution: `setup`, periodic `auth.refresh_interval` via `arc-swap`,
 //! and best-effort `teardown` bounded by `timeouts.graceful_stop` with two-stage `SIGINT`.
+//!
+//! Integration tests for this module live in
+//! `crates/loadbench-core/tests/integration/runner_integration.rs` and
+//! `crates/loadbench-core/tests/integration/auth_token_integration.rs`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

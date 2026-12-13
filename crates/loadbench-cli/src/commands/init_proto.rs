@@ -18,9 +18,7 @@ pub fn run_init_from_proto(
             .map_err(|e| e.to_string())
     });
     match result {
-        Ok(res) => {
-            super::init_har::finalize_imported_yaml(&res.yaml, &res.required_env_vars, output)
-        }
+        Ok(res) => super::init::finalize_imported_yaml(&res.yaml, &res.required_env_vars, output),
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(3)
@@ -46,7 +44,7 @@ mod tests {
 
     #[test]
     fn writes_a_valid_spec_or_exits_3() {
-        let dir = crate::TestTempDir::new("init_proto");
+        let dir = crate::test_support::TestTempDir::new("init_proto");
         let src = dir.write_file(
             "service.proto",
             "syntax = \"proto3\"; package c; message M { string id = 1; } service S { rpc A (M) returns (M); }",

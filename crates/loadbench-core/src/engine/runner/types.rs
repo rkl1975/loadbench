@@ -19,8 +19,6 @@ use crate::metrics::error_ring::ErrorRecord;
 #[cfg(any(feature = "protocols", feature = "http3"))]
 use crate::protocols::ProtocolError;
 use crate::safety::SsrfPolicy;
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-use crate::scripting::CompiledHook;
 #[cfg(feature = "scripting")]
 use crate::scripting::RhaiHookError;
 #[cfg(feature = "wasm-hooks")]
@@ -28,6 +26,8 @@ use crate::scripting::WasmHookError;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::TelemetryError;
 use crate::transport::TransportError;
+
+use super::hooks::CompiledStepHooks;
 
 /// Default minimum samples before `safety.abort_on` can trip.
 pub const DEFAULT_ABORT_ON_MIN_SAMPLES: u64 = 20;
@@ -174,10 +174,7 @@ fn split_two_args<'a>(
 pub(super) struct CompiledScenarioStep {
     pub(super) compiled: CompiledStep,
     pub(super) think_time: Option<ThinkTime>,
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-    pub(super) before_request: Option<Arc<CompiledHook>>,
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-    pub(super) after_response: Option<Arc<CompiledHook>>,
+    pub(super) hooks: CompiledStepHooks,
 }
 
 #[derive(Debug, Clone)]

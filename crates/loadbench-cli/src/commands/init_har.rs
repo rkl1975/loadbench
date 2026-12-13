@@ -1,45 +1,11 @@
-//! `loadbench init --from-har` and shared YAML output/validation helper.
+//! `loadbench init --from-har` CLI handler.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use loadbench_core::config;
 use loadbench_core::importers::har;
 
-/// Validate generated `loadbench.yaml`, warn about extracted `${ENV}` placeholders,
-/// and write to `output` (or stdout if `None`).
-pub fn finalize_imported_yaml(
-    yaml: &str,
-    required_env_vars: &[String],
-    output: Option<&Path>,
-) -> ExitCode {
-    if let Err(err) = config::validate_str(yaml) {
-        eprintln!("error: generated config failed schema validation: {err}");
-        return ExitCode::from(3);
-    }
-
-    if !required_env_vars.is_empty() {
-        eprintln!(
-            "warning: extracted secrets into placeholders; set required environment variables before running: {}",
-            required_env_vars.join(", ")
-        );
-    }
-
-    match output {
-        Some(path) => {
-            if let Err(err) = std::fs::write(path, yaml) {
-                eprintln!("error: failed to write '{}': {err}", path.display());
-                return ExitCode::from(3);
-            }
-            println!("wrote: {}", path.display());
-        }
-        None => {
-            print!("{yaml}");
-        }
-    }
-
-    ExitCode::SUCCESS
-}
+use super::init::finalize_imported_yaml;
 
 /// Execute `loadbench init --from-har <path.har> [-o loadbench.yaml]`.
 pub fn run_init_from_har(har_path: &Path, output: Option<&Path>) -> ExitCode {
@@ -57,7 +23,7 @@ pub fn run_init_from_har(har_path: &Path, output: Option<&Path>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loadbench_core::config::{EnvOptions, ProcessEnv};
+    use loadbench_core::config::{self, EnvOptions, ProcessEnv};
 
     #[test]
     fn cli_init_from_har_writes_valid_schema_file() {

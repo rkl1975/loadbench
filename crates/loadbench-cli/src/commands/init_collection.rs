@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use loadbench_core::importers::collection::{CollectionImportError, CollectionImportResult};
 use loadbench_core::importers::{bruno, insomnia};
 
-use super::init_har::finalize_imported_yaml;
+use super::init::finalize_imported_yaml;
 
 /// Execute `loadbench init --from-insomnia <export.json|yaml> [-o loadbench.yaml]`.
 pub fn run_init_from_insomnia(path: &Path, output: Option<&Path>) -> ExitCode {
@@ -37,7 +37,7 @@ mod tests {
 
     #[test]
     fn collections_write_valid_specs_or_exit_3() {
-        let root = crate::TestTempDir::new("init_collection");
+        let root = crate::test_support::TestTempDir::new("init_collection");
         let out = root.join("out.yaml");
         let export = root.write_file(
             "export.json",

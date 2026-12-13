@@ -4,13 +4,27 @@ optional_features := "protocols http3 telemetry scripting wasm-hooks object-stor
 default:
     @just --list
 
+doctor:
+    ./scripts/setup-dev.sh
+
+setup *args:
+    ./scripts/setup-dev.sh --install {{args}}
+
 clean:
     cargo clean
 
 hygiene:
+    #!/usr/bin/env bash
+    set -euo pipefail
     python3 scripts/check-hygiene.py
     python3 scripts/check-site.py
     python3 scripts/lint-invariants.py
+    if command -v gitleaks >/dev/null 2>&1 && git rev-parse --verify origin/main >/dev/null 2>&1; then
+      ahead="$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"
+      if [[ "${ahead}" -gt 0 ]]; then
+        gitleaks detect --log-opts=origin/main..HEAD --no-banner
+      fi
+    fi
 
 sync-crds:
     cargo run -p loadbench-operator -- --print-crd > deploy/operator/crds.json
@@ -70,6 +84,20 @@ verify:
     #!/usr/bin/env bash
     set -euo pipefail
     export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        ram_gb="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 ))"
+      else
+        cpus="$(nproc 2>/dev/null || echo 4)"
+        ram_gb="$(( $(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo 8) ))"
+      fi
+      ram_cap="$(( ram_gb / 2 ))"
+      (( ram_cap < 2 )) && ram_cap=2
+      jobs="${cpus}"
+      (( jobs > ram_cap )) && jobs="${ram_cap}"
+      export CARGO_BUILD_JOBS="${jobs}"
+    fi
     if [[ "${KEEP_CACHE:-0}" != "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
       tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-verify.XXXXXX")"
       export CARGO_TARGET_DIR="${tmp_target}"
@@ -84,9 +112,7 @@ verify:
       fi
     }
 
-    python3 scripts/check-hygiene.py
-    python3 scripts/check-site.py
-    python3 scripts/lint-invariants.py
+    just hygiene
     cargo fmt --all -- --check
     cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
     for feat in {{optional_features}}; do
@@ -94,14 +120,9 @@ verify:
     done
     cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
     cargo clippy -p loadbench-operator --all-targets -- -D warnings
-    # Remove stale debug binary before each feature-matrix test leg so CLI integration tests
-    # always invoke a binary built with that leg's exact feature set (default = []).
+    # Match CI: run full tests on slim, full, and operator legs (use `just verify-matrix` for all 11 individual feature test legs).
     rm -f "${bin_path}"
     run_tests --workspace --exclude loadbench-operator --no-default-features
-    for feat in {{optional_features}}; do
-      rm -f "${bin_path}"
-      run_tests --workspace --exclude loadbench-operator --features "${feat}"
-    done
     rm -f "${bin_path}"
     run_tests --workspace --exclude loadbench-operator --all-features
     rm -f "${bin_path}"
@@ -114,3 +135,27 @@ verify:
     cargo deny check
     cargo check --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check
+
+verify-matrix:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    if [[ "${KEEP_CACHE:-0}" != "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+      tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-verify-matrix.XXXXXX")"
+      export CARGO_TARGET_DIR="${tmp_target}"
+      trap 'rm -rf "${tmp_target}"' EXIT
+    fi
+    bin_path="${CARGO_TARGET_DIR:-target}/debug/loadbench"
+    run_tests() {
+      if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run --no-fail-fast "$@"
+      else
+        cargo test "$@"
+      fi
+    }
+
+    just verify
+    for feat in {{optional_features}}; do
+      rm -f "${bin_path}"
+      run_tests --workspace --exclude loadbench-operator --features "${feat}"
+    done

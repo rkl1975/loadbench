@@ -430,6 +430,23 @@ pub fn get_tool_by_name(name: &str) -> Option<Tool> {
     all_tools().into_iter().find(|t| t.name == name)
 }
 
+macro_rules! tool_names {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum ToolName { $($variant),+ }
+        impl ToolName {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+            const fn as_str(self) -> &'static str { match self { $(Self::$variant => $name),+ } }
+            fn parse(name: &str) -> Option<Self> { Self::ALL.iter().copied().find(|t| t.as_str() == name) }
+        }
+    };
+}
+tool_names! {
+    ValidateSpec => "validate_spec", RunTest => "run_test", GetLiveMetrics => "get_live_metrics",
+    GetResults => "get_results", ScaleLoad => "scale_load", StopTest => "stop_test",
+    DiffBaseline => "diff_baseline", FindLimit => "find_limit", Replay => "replay",
+}
+
 /// Dispatch an MCP `call_tool` request against `sandbox` and `registry`.
 pub async fn dispatch_tool(
     name: &str,
@@ -437,48 +454,21 @@ pub async fn dispatch_tool(
     sandbox: &McpSandbox,
     registry: &RunRegistry,
 ) -> Result<CallToolResult, McpError> {
-    let args_value = serde_json::Value::Object(arguments.unwrap_or_default());
-    match name {
-        "validate_spec" => {
-            let params: ValidateSpecParams = parse_params(args_value)?;
-            Ok(handle_validate_spec(params, sandbox))
+    let tool = ToolName::parse(name)
+        .ok_or_else(|| McpError::invalid_params(format!("unknown tool: {name}"), None))?;
+    let args = serde_json::Value::Object(arguments.unwrap_or_default());
+    match tool {
+        ToolName::ValidateSpec => Ok(handle_validate_spec(parse_params(args)?, sandbox)),
+        ToolName::RunTest => handle_run_test(parse_params(args)?, sandbox, registry).await,
+        ToolName::GetLiveMetrics => handle_get_live_metrics(parse_params(args)?, registry).await,
+        ToolName::GetResults => handle_get_results(parse_params(args)?, registry).await,
+        ToolName::ScaleLoad => handle_scale_load(parse_params(args)?, sandbox, registry).await,
+        ToolName::StopTest => handle_stop_test(parse_params(args)?, registry).await,
+        ToolName::DiffBaseline => {
+            handle_diff_baseline(parse_params(args)?, sandbox, registry).await
         }
-        "run_test" => {
-            let params: RunTestParams = parse_params(args_value)?;
-            handle_run_test(params, sandbox, registry).await
-        }
-        "get_live_metrics" => {
-            let params: RunIdParams = parse_params(args_value)?;
-            handle_get_live_metrics(params, registry).await
-        }
-        "get_results" => {
-            let params: RunIdParams = parse_params(args_value)?;
-            handle_get_results(params, registry).await
-        }
-        "scale_load" => {
-            let params: ScaleLoadParams = parse_params(args_value)?;
-            handle_scale_load(params, sandbox, registry).await
-        }
-        "stop_test" => {
-            let params: StopTestParams = parse_params(args_value)?;
-            handle_stop_test(params, registry).await
-        }
-        "diff_baseline" => {
-            let params: DiffBaselineParams = parse_params(args_value)?;
-            handle_diff_baseline(params, sandbox, registry).await
-        }
-        "find_limit" => {
-            let params: FindLimitParams = parse_params(args_value)?;
-            handle_find_limit(params, sandbox).await
-        }
-        "replay" => {
-            let params: ReplayParams = parse_params(args_value)?;
-            handle_replay(params, sandbox).await
-        }
-        _ => Err(McpError::invalid_params(
-            format!("unknown tool: {name}"),
-            None,
-        )),
+        ToolName::FindLimit => handle_find_limit(parse_params(args)?, sandbox).await,
+        ToolName::Replay => handle_replay(parse_params(args)?, sandbox).await,
     }
 }
 
@@ -2074,5 +2064,46 @@ mod tests {
             "expected dispatch_lag warning in diff, got {:?}",
             diff.health_warnings
         );
+    }
+
+    #[tokio::test]
+    async fn all_tools_and_dispatch_tool_are_exhaustive() {
+        let dir = std::env::temp_dir().join(format!("lb_mcp_tools_exhaust_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::sandbox::McpSandboxConfig {
+            workspace_root: dir.clone(),
+            ..Default::default()
+        };
+        let (sandbox, registry) = (McpSandbox::new(cfg).unwrap(), RunRegistry::new());
+        let tools = all_tools();
+        let advertised: std::collections::BTreeSet<&str> =
+            tools.iter().map(|t| t.name.as_ref()).collect();
+        let dispatched: std::collections::BTreeSet<&str> =
+            ToolName::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(advertised.len(), tools.len(), "duplicate in all_tools()");
+        assert_eq!(advertised, dispatched, "all_tools <-> dispatch_tool drift");
+        for tool in &tools {
+            assert!(get_tool_by_name(tool.name.as_ref()).is_some());
+            if let Err(e) = dispatch_tool(
+                tool.name.as_ref(),
+                Some(JsonObject::new()),
+                &sandbox,
+                &registry,
+            )
+            .await
+            {
+                assert!(
+                    !e.message.contains("unknown tool"),
+                    "{}: {}",
+                    tool.name,
+                    e.message
+                );
+            }
+        }
+        let err = dispatch_tool("__unknown_tool__", None, &sandbox, &registry)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown tool"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -239,8 +239,8 @@ hooks:
   before_request:
     script: |
       fn before_request(req) {{
-        req.set_var("api_token", "secret_val_12345");
-        req.abort("failed with secret_val_12345")
+        req.set_var("api_token", "test_val_00000");
+        req.abort("failed with test_val_00000")
       }}
 phases:
   - name: "p1"
@@ -273,7 +273,7 @@ thresholds:
     assert_ne!(res.code, Some(0));
     let report_raw = std::fs::read_to_string(&report_path).unwrap();
     assert!(
-        !report_raw.contains("secret_val_12345") && !res.stderr.contains("secret_val_12345"),
+        !report_raw.contains("test_val_00000") && !res.stderr.contains("test_val_00000"),
         "tainted secret leaked! report={report_raw}, stderr={}",
         res.stderr
     );

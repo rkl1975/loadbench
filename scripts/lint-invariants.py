@@ -36,8 +36,6 @@ DEFAULT_MAX_PROD_RS_LINES = 1000
 RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-cli/src/ui/attach.rs": 1403,
     "crates/loadbench-cluster/src/coordinator.rs": 1140,
-    "crates/loadbench-cluster/src/data_sync.rs": 2476,
-    "crates/loadbench-cluster/src/grpc.rs": 5741,
     "crates/loadbench-cluster/src/merge.rs": 1367,
     "crates/loadbench-core/src/config/strict.rs": 1257,
     "crates/loadbench-core/src/config/types.rs": 2130,
@@ -62,7 +60,6 @@ RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-core/src/thresholds/eval.rs": 1268,
     "crates/loadbench-core/src/transport/pool.rs": 1374,
     "crates/loadbench-core/src/transport/sigv4.rs": 1477,
-    "crates/loadbench-mcp/src/sandbox.rs": 2837,
     "crates/loadbench-mcp/src/tools.rs": 2128,
     "crates/loadbench-report/src/store.rs": 1280,
 }

@@ -9,8 +9,6 @@ repository.workspace = true
 
 [features]
 default = []
-tui = []
-dashboard = []
 
 [dependencies]
 loadbench-core = { path = "../loadbench-core" }

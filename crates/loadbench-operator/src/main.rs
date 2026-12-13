@@ -29,7 +29,7 @@ struct Args {
     operator_policy_configmap: String,
 
     /// Default loadbench image for coordinator / worker pods.
-    #[arg(long, default_value = concat!("ghcr.io/rkl1975/loadbench:", env!("CARGO_PKG_VERSION")))]
+    #[arg(long, default_value = concat!("ghcr.io/rkl1975/loadbench:v", env!("CARGO_PKG_VERSION")))]
     image: String,
 
     /// Leader election Lease name.
@@ -94,4 +94,18 @@ async fn run(args: Args) -> loadbench_operator::Result<()> {
         warm_pool::run_controller(Arc::clone(&ctx)),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_image_tag_has_v_prefix() {
+        let args = Args::try_parse_from(["loadbench-operator"]).expect("parse default args");
+        assert_eq!(
+            args.image,
+            concat!("ghcr.io/rkl1975/loadbench:v", env!("CARGO_PKG_VERSION"))
+        );
+    }
 }

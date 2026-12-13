@@ -413,13 +413,18 @@ Usage: loadbench ui [OPTIONS]
 
 ### Exit Codes
 
-The exit codes are part of the frozen v1 contract ([v1 Compatibility §3](./compatibility-v1.md#3-cli-exit-codes)) and mean the same on every subcommand (`130` applies to the load-running subcommands; server modes are listed in its row):
+The exit codes are part of the frozen `v1` contract — see [v1 Compatibility Guarantee §3](./compatibility-v1.md#3-cli-exit-codes) for the authoritative contract, `SIGINT` precedence rules, TUI key behavior, and server-mode semantics:
 
-| Code | Meaning |
+| Code | Summary |
 | :--- | :--- |
-| `0` | Pass (and `compare` `inconclusive`) |
-| `1` | Threshold / check / regression fail: failed thresholds or checks, feeder exhausted (`on_exhausted: error`), `diff` / inline `--baseline` regression, a significant `compare` regression, `find-limit` `failed_at_start` |
-| `2` | Run aborted by a safety stop: circuit breaker (`safety.abort_on`), LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or cluster `--on-worker-drop abort` |
-| `3` | Config / Policy / Schema / Preflight error, including `validate --strict` warnings, disabled Cargo features (`object-store`/`protocols`/`http3`/`telemetry`/`scripting`/`wasm-hooks`/`llm`), SSRF-blocked targets (except `find-limit`, where a target blocked by the SSRF policy fails every probe and exits `1` with `failed_at_start`), unpriced non-loopback LLM models, a missing LLM `max_tokens` or a model without an operator price under an operator-policy cost cap, invalid CLI arguments (unknown flags, invalid values such as `--max-cost-usd nan`; clap's own exit `2` is remapped to `3`), non-loopback `metrics_server.bind` without `--allow-non-loopback-metrics`, invalid `--tls-ca` PEMs, invalid Rhai hooks, invalid or runtime-failing WASM hooks (`validate_spec_wasm_hooks`, `RunnerError::WasmHook`, `StreamWasmBundle` bundle errors), and cluster feature-parity mismatches |
-| `4` | Internal / I/O / Cluster error |
-| `130` | Interrupted by `SIGINT` (Ctrl-C) on every subcommand that runs load: `run`, `schedule`, `find-limit`, `replay`, and `coordinator --spec`, including the Ctrl+C key in the interactive TUI (`q` / `x` are operator stops and exit by the run's results). On `run`, `schedule`, and `find-limit` the first `SIGINT` starts a graceful stop (teardown runs, reports are still written); a second `SIGINT` — or a `SIGINT` that arrives after the run is already stopping (circuit breaker / cost cap / feeder exhaustion / operator `q`/`x` / `find-limit` deadline) — forces a hard stop that skips remaining teardown. The exit code is `130` either way. On `replay` a second `SIGINT` has no extra effect; `coordinator --spec` stops the cluster run on the first `SIGINT` and still runs `teardown`. `SIGINT` wins over a concurrent circuit-breaker or cost-cap trip, which is reported on stderr as `note: circuit breaker also tripped; exit 2 superseded by SIGINT (130)`. Server modes are excluded: `ui`, `worker`, and `coordinator` without `--spec` exit `0` on Ctrl-C (graceful shutdown); `mcp` has no `SIGINT` handler and is killed by the default signal action (shells report `130`) |
+| `0` | Pass (including `compare` `inconclusive`; also graceful Ctrl-C on `ui`, `worker`, and standing `coordinator`) |
+| `1` | Threshold / check failure, feeder exhausted (`on_exhausted: error`), `diff` / `--baseline` / significant `compare` regression, or `find-limit` `failed_at_start` |
+| `2` | Safety abort: `safety.abort_on` circuit breaker, LLM cost cap (`--max-cost-usd` / `max_estimated_cost_usd`), or cluster `--on-worker-drop abort` |
+| `3` | Config, schema, policy, SSRF, pre-flight, disabled Cargo feature, `validate --strict` warnings, invalid CLI arguments (clap's `2` remapped to `3`), or invalid/failing Rhai/WASM hooks |
+| `4` | Internal, I/O, or cluster error |
+| `130` | Interrupted by `SIGINT` / Ctrl-C on load-running subcommands (`run`, `schedule`, `find-limit`, `replay`, `coordinator --spec`, and interactive `--tui`) |
+
+CLI-specific notes:
+- `find-limit`: a target blocked by the SSRF policy fails every probe and exits `1` (`failed_at_start`) rather than `3`.
+- `validate --strict`: exits `3` on any warning (and prints nothing to stdout); plain `validate` exits `0` on valid specs.
+- `mcp`: installs no `SIGINT` handler and exits via the default signal action (shells report `130`).

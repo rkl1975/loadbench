@@ -764,7 +764,9 @@ fn pki() -> Pki {
         .unwrap()
         .signed_by(&server_key, &ca, &ca_key)
         .unwrap();
-    let clients = ["client-a", "client-b"]
+    // Distinct CN lengths ensure rotated cert PEMs differ in byte length even when
+    // overwritten within a single coarse filesystem mtime tick.
+    let clients = ["client-a", "client-b-rotated"]
         .iter()
         .map(|cn| {
             let key = KeyPair::generate().unwrap();

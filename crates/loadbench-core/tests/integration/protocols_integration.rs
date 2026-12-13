@@ -1,5 +1,3 @@
-#![cfg(feature = "protocols")]
-
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -1,7 +1,6 @@
 //! `DynamicGrpcClient` streaming outcomes against an in-process `tonic` server (M5-F2).
-#![cfg(feature = "protocols")]
 
-mod support;
+use crate::support;
 
 use std::net::SocketAddr;
 use std::pin::Pin;

@@ -1,6 +1,5 @@
 //! Offline mock-server tests for the `llm` feature: `kind: llm`, `sse.profile` under
 //! `kind: mixed`, 429 accounting and mid-stream aborts, all through the single LLM choke point.
-#![cfg(feature = "llm")]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

@@ -4,7 +4,6 @@
 //! live unary gRPC handlers (spec-level `grpc` descriptors via reflection), all routed through the
 //! runner's SSRF-pinned `ProtocolConnector`; `agent_turns` / `agent_task_success_rate` in
 //! `RunSummary.agentic`; SSRF rejection of tool origins before any load.
-#![cfg(feature = "llm")]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

@@ -2,7 +2,6 @@
 //! [`FeederShardPlan`] over a `.idx` sidecar, and three workers each opening their
 //! [`FeederShard`] against a loopback HTTP Range mock. Proves the shards' rows are disjoint,
 //! their union is the whole file, and each worker only reads inside its byte range.
-#![cfg(feature = "object-store")]
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

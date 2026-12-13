@@ -1,7 +1,6 @@
 //! Offline mock-server tests for the LLM cost ledger (#120): pricing pre-flight (exit-3 class
 //! errors), the 3-phase nano-USD reservation / reconciliation / aborted-stream settlement, and
 //! the `max_estimated_cost_usd` circuit breaker (graceful stop, exit-2 class).
-#![cfg(feature = "llm")]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

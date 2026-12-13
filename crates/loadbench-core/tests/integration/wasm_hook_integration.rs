@@ -1,5 +1,4 @@
 //! Integration tests for the sandboxed `wasmi` hook runtime (ABI v1, ADR-0015, #154/#156).
-#![cfg(feature = "wasm-hooks")]
 
 use std::collections::BTreeMap;
 

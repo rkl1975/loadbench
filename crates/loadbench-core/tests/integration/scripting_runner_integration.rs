@@ -1,5 +1,3 @@
-#![cfg(feature = "scripting")]
-
 use std::convert::Infallible;
 use std::net::SocketAddr;
 #[cfg(any(feature = "protocols", feature = "http3"))]

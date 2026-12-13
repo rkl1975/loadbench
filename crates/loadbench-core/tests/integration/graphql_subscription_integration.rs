@@ -1,5 +1,4 @@
 //! GraphQL subscriptions over `graphql-transport-ws` and SSE (M5-F3).
-#![cfg(feature = "protocols")]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

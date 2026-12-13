@@ -1,7 +1,7 @@
 # AWS Signature Version 4 test vectors (vendored subset)
 
 These fixtures are an unmodified subset of the official AWS SigV4 signing test
-suite, consumed by `crates/loadbench-core/tests/sigv4_vectors.rs` to check that
+suite, consumed by `crates/loadbench-core/tests/integration/sigv4_vectors.rs` to check that
 `loadbench_core::transport::sigv4` produces byte-identical canonical requests,
 strings-to-sign, and `Authorization` headers.
 

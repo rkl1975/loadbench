@@ -2,7 +2,6 @@
 //! S3 SigV4, GCS service-account bearer tokens, Azure Shared Key / SAS, redirect stripping and
 //! re-signing, and secret-free error messages. Servers are loopback mocks (plain HTTP, or HTTPS
 //! with an rcgen test CA for the GCS token endpoint, which must be `https`).
-#![cfg(feature = "object-store")]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

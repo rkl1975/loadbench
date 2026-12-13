@@ -4,8 +4,6 @@
 #[cfg(feature = "protocols")]
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-#[cfg(feature = "telemetry")]
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -30,10 +28,9 @@ use crate::protocols::ProtocolConnector;
 #[cfg(feature = "protocols")]
 use crate::protocols::{DynamicGrpcClient, WsConnection};
 use crate::safety::{MaxRpsLimiter, Redactor, SsrfPolicy};
-#[cfg(feature = "telemetry")]
-use crate::telemetry::{OtlpExporter, RemoteWriteExporter};
 use crate::transport::{TransportPool, VuCookieJar};
 
+use super::telemetry::TelemetryRuntime;
 use super::types::{AbortOnTracker, CompiledScenario, WeightedSelector};
 
 /// Per-VU isolated cookie jar registry.
@@ -66,36 +63,6 @@ pub(super) struct ScenarioMetricsRuntime {
     pub(super) http_req_failed: AtomicU64,
     pub(super) service_hist: Mutex<Histogram<u64>>,
     pub(super) co_hist: Mutex<Histogram<u64>>,
-}
-
-#[cfg(feature = "telemetry")]
-pub(super) struct CompiledRemoteWrite {
-    pub(super) endpoint: String,
-    pub(super) interval: Duration,
-    pub(super) exporter: Arc<RemoteWriteExporter>,
-}
-
-#[cfg(feature = "telemetry")]
-pub(super) struct CompiledOtlp {
-    pub(super) endpoint: String,
-    pub(super) interval: Duration,
-    pub(super) exporter: Arc<OtlpExporter>,
-}
-
-#[cfg(feature = "telemetry")]
-pub(super) struct CompiledMetricsServer {
-    pub(super) bind: SocketAddr,
-    pub(super) auth_token: Option<String>,
-}
-
-#[cfg(feature = "telemetry")]
-pub(super) struct TelemetryRuntime {
-    pub(super) region: String,
-    pub(super) ssrf_policy: SsrfPolicy,
-    pub(super) remote_write: Option<CompiledRemoteWrite>,
-    pub(super) otlp: Option<CompiledOtlp>,
-    pub(super) metrics_server: Option<CompiledMetricsServer>,
-    pub(super) active_metrics_server_addr: Mutex<Option<SocketAddr>>,
 }
 
 #[cfg(feature = "protocols")]
@@ -306,23 +273,12 @@ pub(super) struct RunnerRuntime {
     /// `true` when at least one scenario step is an LLM request.
     #[cfg(feature = "llm")]
     pub(super) has_llm_steps: bool,
-    #[cfg(feature = "telemetry")]
-    pub(super) allow_metrics_server: bool,
-    #[cfg(feature = "telemetry")]
-    pub(super) telemetry: Option<TelemetryRuntime>,
+    pub(super) telemetry: TelemetryRuntime,
     pub(super) allow_scripting: AtomicBool,
     pub(super) allow_wasm: AtomicBool,
     /// SigV4 signer / rotating mTLS identity; its background tasks stop when the runtime drops.
     pub(super) transport_auth: crate::transport::TransportAuth,
-    #[cfg_attr(
-        not(any(feature = "scripting", feature = "wasm-hooks")),
-        allow(dead_code)
-    )]
     pub(super) has_rhai_hooks: bool,
-    #[cfg_attr(
-        not(any(feature = "scripting", feature = "wasm-hooks")),
-        allow(dead_code)
-    )]
     pub(super) has_wasm_hooks: bool,
     pub(super) max_grpc_connections: Option<usize>,
     pub(super) max_ws_connections: Option<usize>,

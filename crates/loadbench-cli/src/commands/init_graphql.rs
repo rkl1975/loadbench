@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::Args;
 use loadbench_core::importers::graphql;
 
-use super::init_har::finalize_imported_yaml;
+use super::init::finalize_imported_yaml;
 
 /// Network policy flags for endpoint introspection.
 #[derive(Debug, Clone, Default, Args)]
@@ -143,7 +143,7 @@ fn introspect(
         custom_ca_pem: network
             .tls_ca
             .as_deref()
-            .map(super::run::load_tls_ca_pem)
+            .map(super::common::load_tls_ca_pem)
             .transpose()
             .map_err(config_err)?,
         ..Default::default()
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn sdl_file_round_trips_through_schema_validation() {
-        let dir = crate::TestTempDir::new("init_graphql");
+        let dir = crate::test_support::TestTempDir::new("init_graphql");
         let src = dir.write_file("schema.graphql", "type Query { ping: String }");
         let out = dir.join("out.yaml");
         let args = InitNetworkArgs {

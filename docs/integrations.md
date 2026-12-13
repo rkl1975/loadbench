@@ -141,7 +141,7 @@ loadbench schedule \
 
 ## 5. Telemetry & Grafana (`--features telemetry`)
 
-Declaratively wired via top-level `telemetry:` in `loadbench.yaml` across `loadbench run`, `loadbench schedule`, and `loadbench coordinator --spec` (implemented in [`crates/loadbench-core/src/telemetry/mod.rs`](../crates/loadbench-core/src/telemetry/mod.rs)), tagged by `scenario`, `step` (including protocol sub-series `:ping`, `:ttfe`, `:inter_event`, `:quic_handshake` via `protocol_series_multiplier`), `status_class`, and `region`:
+Declaratively wired via top-level `telemetry:` in `loadbench.yaml` across `loadbench run`, `loadbench schedule`, and `loadbench coordinator --spec` (implemented in [`crates/loadbench-core/src/telemetry/`](../crates/loadbench-core/src/telemetry/)), tagged by `scenario`, `step` (including protocol sub-series `:ping`, `:ttfe`, `:inter_event`, `:quic_handshake` via `protocol_series_multiplier`), `status_class`, and `region`:
 
 - **Prometheus Scrape Endpoint (`/metrics`):** `MetricsServer::bind_with_auth` emits text exposition (`0.0.4`), defaults to `127.0.0.1:9090` (non-loopback binds require CLI `--allow-non-loopback-metrics`), and verifies optional `auth_token` Bearer headers in constant time via `ring::constant_time::verify_slices_are_equal`.
 - **Prometheus Remote Write & OTLP Export:** Snappy-compressed (`snap`) Remote Write and OpenTelemetry OTLP/HTTP protobuf (`prost` + `hyper` + `rustls`/`ring`, zero `reqwest`) run on a non-blocking `MissedTickBehavior::Skip` background loop with a bounded `graceful_stop` final flush, `Redactor`-scrubbed error bodies (`"x-otlp-key"` redacted), and collector URLs validated against `ssrf_policy_for_telemetry(&OperatorPolicy)`.

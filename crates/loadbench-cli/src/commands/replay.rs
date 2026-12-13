@@ -29,7 +29,8 @@ use loadbench_report::{
     ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RunHistoryStore, RunReport,
 };
 
-use super::run::{load_tls_ca_pem, post_run_error_exit_code, print_config_error};
+use super::common::{load_tls_ca_pem, print_config_error};
+use super::run::post_run_error_exit_code;
 use crate::exit_codes::{self, SigintLatch};
 
 /// Arguments for `loadbench replay`.

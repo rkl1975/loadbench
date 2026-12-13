@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use loadbench_core::importers::postman;
 
-use super::init_har::finalize_imported_yaml;
+use super::init::finalize_imported_yaml;
 
 /// Execute `loadbench init --from-postman <collection.json> [-o loadbench.yaml]`.
 pub fn run_init_from_postman(postman_path: &Path, output: Option<&Path>) -> ExitCode {

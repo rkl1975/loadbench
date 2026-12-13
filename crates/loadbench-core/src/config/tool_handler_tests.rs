@@ -1,6 +1,6 @@
 //! `sse.agentic_loop.tool_handlers`: schema, semantics, SSRF, env coercion (M6 #118).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 

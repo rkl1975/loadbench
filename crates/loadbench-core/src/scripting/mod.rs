@@ -1,7 +1,7 @@
 //! Sandboxed hook runtimes for `before_request` / `after_response` request
 //! mutation, HMAC-SHA256 signing, and dynamic scenario branching.
 //!
-//! - [`common`] holds feature-neutral hook types and pure helpers (always compiled).
+//! - [`common`] holds feature-neutral hook types and pure helpers (compiled whenever `scripting` or `wasm-hooks` is enabled).
 //! - `compiled` wraps either runtime behind one [`CompiledHook`](compiled::CompiledHook) enum.
 //! - `rhai_hook` provides the Rhai runtime (`scripting` feature, ADR-0008).
 //! - `wasm_hook` provides the fuel-metered `wasmi` runtime (`wasm-hooks` feature, ADR-0015).

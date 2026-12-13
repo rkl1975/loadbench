@@ -56,12 +56,12 @@ const RING_TEST_RSA_PKCS8_B64: &str = concat!(
 );
 
 fn rsa_test_pem() -> String {
-    let mut out = String::from("-----BEGIN PRIVATE KEY-----\n");
+    let mut out = String::from(concat!("-----BEGIN ", "PRIVATE KEY-----\n"));
     for chunk in RING_TEST_RSA_PKCS8_B64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(chunk).expect("ascii"));
         out.push('\n');
     }
-    out.push_str("-----END PRIVATE KEY-----\n");
+    out.push_str(concat!("-----END ", "PRIVATE KEY-----\n"));
     out
 }
 

@@ -131,7 +131,7 @@ Certificates without an `OU`, or with the wrong role, are rejected. The join tok
 
 ## 4. Data Sync, `ProtoBundle`, `SecretSet` & Object-Store Range Feeders
 
-### Coordinator Lifecycle, `ProtoBundle` & Chunked Bundles ([`data_sync/`](../crates/loadbench-cluster/src/data_sync/mod.rs))
+### Coordinator Lifecycle, `ProtoBundle` & Chunked Bundles ([`data_sync.rs`](../crates/loadbench-cluster/src/data_sync.rs))
 
 - `setup`, `teardown`, and `auth.refresh_interval` execute **once** on the coordinator (not multiplied $W$ times across workers). `prepare_worker_spec` strips `setup`, `teardown`, `auth`, and `telemetry` before dispatching specs to workers (never exposing collector credentials to workers) and inlines `hooks.*.path` into `RhaiScriptSource::script`.
 - For `kind: grpc`, the coordinator compiles/resolves the `DescriptorPool` once and ships a `ProtoBundle` to workers—inline (`<= 1 MiB`) in `StartRunCommand.proto_bundle` or streamed via `StreamProtoBundle` (`<= 50 MiB`, SHA-256-verified)—so workers need zero local `.proto` files.

@@ -1,6 +1,6 @@
 # ADR-0018: Agent-Ready Module Layout, Feature-Stub Isolation, and Mechanical Sync Contracts
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-12
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** Epics #266, #270, #274, #278, #282, #286, #290 (Milestones M11-M13)

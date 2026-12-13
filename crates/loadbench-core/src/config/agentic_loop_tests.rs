@@ -1,6 +1,6 @@
 //! `sse.agentic_loop`: schema, env coercion, semantics and feature gates (M6 #117).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 

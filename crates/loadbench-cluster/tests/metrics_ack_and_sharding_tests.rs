@@ -2,8 +2,10 @@
 //! shutdown flush) and #235 (deterministic per-phase coordinator sharding + zero-work phase
 //! timeline sleep).
 
+mod common;
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use loadbench_cluster::WorkerPolicyCeiling;
@@ -13,44 +15,9 @@ use loadbench_cluster::grpc::{
 };
 use loadbench_cluster::pb::StartRunCommand;
 use loadbench_core::config::{EnvOptions, ProcessEnv, validate_str_with_env};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-async fn spawn_counting_http_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_srv = Arc::clone(&hits);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let hits = Arc::clone(&hits_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                hits.fetch_add(1, Ordering::SeqCst);
-                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    (addr, hits)
-}
-
-fn plaintext_sec(addr: std::net::SocketAddr) -> loadbench_cluster::EndpointSecurityConfig {
-    loadbench_cluster::EndpointSecurityConfig {
-        endpoint: format!("http://{addr}"),
-        allow_insecure_http: true,
-        token: None,
-        ca_cert_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        ca_pin_sha256: None,
-    }
-}
+use common::{plaintext_sec, spawn_counting_http_server};
 
 #[tokio::test]
 async fn multi_worker_coordinator_flushes_metrics_ack_before_shutdown_and_synchronizes_zero_work_phase()

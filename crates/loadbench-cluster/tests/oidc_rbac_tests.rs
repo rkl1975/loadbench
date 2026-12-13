@@ -6,27 +6,27 @@
 //! mTLS as `admin`, worker certificates never authorizing control RPCs, worker RPCs unchanged,
 //! redirect refusal, and JWKS caching.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use loadbench_cluster::grpc::{
-    CoordinatorState, CoordinatorTlsConfig, connect_coordinator_client, spawn_coordinator_server,
-};
+use common::{MtlsCoordinator, PlaintextCoordinator};
+use loadbench_cluster::OidcVerifier;
+use loadbench_cluster::grpc::CoordinatorState;
 use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
 use loadbench_cluster::pb::{
     ObserveClusterRequest, PauseRequest, RegisterWorkerRequest, ResumeRequest, ScaleRateRequest,
     StopRequest,
 };
-use loadbench_cluster::{EndpointSecurityConfig, OidcVerifier};
 use loadbench_core::safety::{
     CidrPermissions, JwkSet, JwtAlg, JwtSigningKey, OidcConfig, OperatorPolicy, sign_jwt,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tonic::Code;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
@@ -206,40 +206,14 @@ impl Idp {
 // Coordinator fixtures
 // ---------------------------------------------------------------------------------------------
 
-struct Coordinator {
-    addr: SocketAddr,
-    shutdown: watch::Sender<bool>,
-}
-
-impl Drop for Coordinator {
-    fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
-    }
-}
+type Coordinator = PlaintextCoordinator;
 
 async fn start_plaintext(state: CoordinatorState) -> Coordinator {
-    loadbench_core::transport::install_rustls_ring_provider();
-    let (shutdown, rx) = watch::channel(false);
-    let (addr, _h) =
-        spawn_coordinator_server("127.0.0.1:0".parse().unwrap(), Arc::new(state), None, rx)
-            .await
-            .unwrap();
-    Coordinator { addr, shutdown }
+    PlaintextCoordinator::start(state).await
 }
 
 async fn plaintext_client(c: &Coordinator) -> ClusterServiceClient<Channel> {
-    connect_coordinator_client(&EndpointSecurityConfig {
-        endpoint: format!("http://{}", c.addr),
-        token: None,
-        allow_insecure_http: true,
-        ca_cert_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        ca_pin_sha256: None,
-    })
-    .await
-    .unwrap()
-    .0
+    c.client().await
 }
 
 fn with_bearer<T>(msg: T, token: Option<&str>) -> tonic::Request<T> {
@@ -459,86 +433,32 @@ async fn without_oidc_plaintext_control_rpcs_keep_m8_behaviour() {
 // ---------------------------------------------------------------------------------------------
 
 struct MtlsFixture {
-    coord: Coordinator,
-    ca: Vec<u8>,
+    coord: MtlsCoordinator,
     worker: (Vec<u8>, Vec<u8>),
     operator: (Vec<u8>, Vec<u8>),
-    dir: std::path::PathBuf,
-}
-
-impl Drop for MtlsFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 async fn start_mtls(state: CoordinatorState, worker: &str) -> MtlsFixture {
-    use loadbench_cluster::certs::write_cluster_certs_with_operators;
-    let dir = std::env::temp_dir().join(format!("loadbench_oidc_{}", uuid::Uuid::new_v4()));
-    let written = write_cluster_certs_with_operators(
-        &dir,
-        &["127.0.0.1".to_string(), "localhost".to_string()],
-        &[worker.to_string()],
-        &["op1".to_string()],
-    )
-    .unwrap();
-    let read = |p: &std::path::Path| std::fs::read(p).unwrap();
-    let ca = read(&written.ca_cert);
-    let (_, wc, wk) = &written.worker_certs[0];
-    let (_, oc, ok) = &written.operator_certs[0];
-    loadbench_core::transport::install_rustls_ring_provider();
-    let (shutdown, rx) = watch::channel(false);
-    let (addr, _h) = spawn_coordinator_server(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::new(state),
-        Some(CoordinatorTlsConfig {
-            ca_cert_pem: ca.clone(),
-            server_cert_pem: read(&written.coordinator_cert),
-            server_key_pem: read(&written.coordinator_key),
-        }),
-        rx,
-    )
-    .await
-    .unwrap();
+    let coord = MtlsCoordinator::start("oidc", &[worker], &["op1"], state).await;
+    let (wc, wk) = coord.worker_cert(0);
+    let (oc, ok) = coord.operator_cert(0);
+    let worker = (wc.to_vec(), wk.to_vec());
+    let operator = (oc.to_vec(), ok.to_vec());
     MtlsFixture {
-        coord: Coordinator { addr, shutdown },
-        ca,
-        worker: (read(wc), read(wk)),
-        operator: (read(oc), read(ok)),
-        dir,
+        coord,
+        worker,
+        operator,
     }
 }
 
 impl MtlsFixture {
     async fn with_cert(&self, (cert, key): &(Vec<u8>, Vec<u8>)) -> ClusterServiceClient<Channel> {
-        connect_coordinator_client(&EndpointSecurityConfig {
-            endpoint: format!("https://127.0.0.1:{}", self.coord.addr.port()),
-            token: None,
-            allow_insecure_http: false,
-            ca_cert_pem: Some(self.ca.clone()),
-            client_cert_pem: Some(cert.clone()),
-            client_key_pem: Some(key.clone()),
-            ca_pin_sha256: None,
-        })
-        .await
-        .unwrap()
-        .0
+        self.coord.connect(cert, key).await
     }
 
     /// TLS client that verifies the coordinator but presents no client certificate.
     async fn without_cert(&self) -> ClusterServiceClient<Channel> {
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&self.ca))
-            .domain_name("localhost");
-        let channel =
-            Endpoint::from_shared(format!("https://127.0.0.1:{}", self.coord.addr.port()))
-                .unwrap()
-                .tls_config(tls)
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
-        ClusterServiceClient::new(channel)
+        self.coord.connect_without_cert().await
     }
 }
 
@@ -627,7 +547,7 @@ async fn mtls_coordinator_without_oidc_still_requires_client_certificates() {
     let m = start_mtls(state, "w2").await;
     // The TLS layer demands a client certificate: the handshake or first RPC fails.
     let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(&m.ca))
+        .ca_certificate(Certificate::from_pem(&m.coord.ca))
         .domain_name("localhost");
     let endpoint = Endpoint::from_shared(format!("https://127.0.0.1:{}", m.coord.addr.port()))
         .unwrap()

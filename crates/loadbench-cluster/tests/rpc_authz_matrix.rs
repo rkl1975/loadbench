@@ -14,11 +14,14 @@
 //!    `ScaleRate`/`Pause`/`Resume`/`Stop`/`ForceStop`; `worker` cert + valid OIDC bearer token
 //!    still denied; worker RPCs still require worker mTLS certs).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use loadbench_cluster::OidcVerifier;
 use loadbench_cluster::authz::{
     AUTHORIZATION_METADATA, OU_COORDINATOR, OU_OPERATOR, OU_WORKER, SESSION_TOKEN_METADATA,
     WORKER_POOL_CN,
@@ -26,9 +29,7 @@ use loadbench_cluster::authz::{
 use loadbench_cluster::certs::{
     CertKeyPair, generate_ca, generate_leaf_cert, generate_leaf_cert_with_ou,
 };
-use loadbench_cluster::grpc::{
-    CoordinatorState, CoordinatorTlsConfig, connect_coordinator_client, spawn_coordinator_server,
-};
+use loadbench_cluster::grpc::{CoordinatorState, CoordinatorTlsConfig, spawn_coordinator_server};
 use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
 use loadbench_cluster::pb::{
     AckUniqueBatchRequest, ControlSubscribeRequest, FeederBundleRequest, HeartbeatRequest,
@@ -36,12 +37,11 @@ use loadbench_cluster::pb::{
     ProtoBundleRequest, RegisterWorkerRequest, ResumeRequest, ScaleRateRequest, StopRequest,
     WasmBundleRequest,
 };
-use loadbench_cluster::{EndpointSecurityConfig, OidcVerifier};
 use loadbench_core::safety::{JwkSet, JwtAlg, JwtSigningKey, OidcConfig, sign_jwt};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tonic::Code;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::Channel;
 
 const CLUSTER_PROTO: &str = include_str!("../proto/cluster.proto");
 const OIDC_ISSUER: &str = "https://idp.loadbench.test";
@@ -350,32 +350,17 @@ impl TestPki {
         addr: SocketAddr,
         pair: &CertKeyPair,
     ) -> ClusterServiceClient<Channel> {
-        connect_coordinator_client(&EndpointSecurityConfig {
-            endpoint: format!("https://127.0.0.1:{}", addr.port()),
-            token: None,
-            allow_insecure_http: false,
-            ca_cert_pem: Some(self.ca_cert_pem.clone()),
-            client_cert_pem: Some(pair.cert_pem.as_bytes().to_vec()),
-            client_key_pem: Some(pair.key_pem.as_bytes().to_vec()),
-            ca_pin_sha256: None,
-        })
+        common::connect_mtls_client(
+            addr,
+            &self.ca_cert_pem,
+            pair.cert_pem.as_bytes(),
+            pair.key_pem.as_bytes(),
+        )
         .await
-        .unwrap()
-        .0
     }
 
     async fn client_without_cert(&self, addr: SocketAddr) -> ClusterServiceClient<Channel> {
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&self.ca_cert_pem))
-            .domain_name("localhost");
-        let channel = Endpoint::from_shared(format!("https://127.0.0.1:{}", addr.port()))
-            .unwrap()
-            .tls_config(tls)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        ClusterServiceClient::new(channel)
+        common::connect_tls_without_cert(addr, &self.ca_cert_pem).await
     }
 }
 

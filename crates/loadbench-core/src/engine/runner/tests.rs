@@ -1381,7 +1381,6 @@ async fn account_step_outcome_interrupted_breaks_without_incrementing_counters()
     };
     let mut ctx = crate::feeders::template::TemplateContext::new();
     let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     let mut step_idx = 0usize;
     let mut step_failed = false;
@@ -1393,7 +1392,6 @@ async fn account_step_outcome_interrupted_breaks_without_incrementing_counters()
             iter_ctx: &mut iter_ctx,
             ctx: &mut ctx,
             taint_guard: &mut taint_guard,
-            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             jump_count: &mut jump_count,
             step_idx: &mut step_idx,
             step_failed: &mut step_failed,
@@ -1436,7 +1434,6 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
         clock: IterationClock::new(None, now),
     };
     let mut ctx = crate::feeders::template::TemplateContext::new();
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     let mut step_idx = 0usize;
     let mut aborted_by_extract = false;
@@ -1451,7 +1448,6 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 iter_ctx: &mut iter_ctx,
                 ctx: &mut ctx,
                 taint_guard: &mut taint_guard,
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 jump_count: &mut jump_count,
                 step_idx: &mut step_idx,
                 step_failed: &mut step_failed,
@@ -1486,7 +1482,6 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 iter_ctx: &mut iter_ctx,
                 ctx: &mut ctx,
                 taint_guard: &mut taint_guard,
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 jump_count: &mut jump_count,
                 step_idx: &mut step_idx,
                 step_failed: &mut step_failed,
@@ -1521,7 +1516,6 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 iter_ctx: &mut iter_ctx,
                 ctx: &mut ctx,
                 taint_guard: &mut taint_guard,
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 jump_count: &mut jump_count,
                 step_idx: &mut step_idx,
                 step_failed: &mut step_failed,
@@ -1556,7 +1550,6 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 iter_ctx: &mut iter_ctx,
                 ctx: &mut ctx,
                 taint_guard: &mut taint_guard,
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 jump_count: &mut jump_count,
                 step_idx: &mut step_idx,
                 step_failed: &mut step_failed,
@@ -1584,7 +1577,6 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 iter_ctx: &mut iter_ctx,
                 ctx: &mut ctx,
                 taint_guard: &mut taint_guard,
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                 jump_count: &mut jump_count,
                 step_idx: &mut step_idx,
                 step_failed: &mut step_failed,
@@ -1652,7 +1644,6 @@ async fn account_step_outcome_taints_secret_extracts_before_error_recording() {
     };
     let mut ctx = crate::feeders::template::TemplateContext::new();
     let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     let mut step_idx = 0usize;
     let mut step_failed = false;
@@ -1668,7 +1659,6 @@ async fn account_step_outcome_taints_secret_extracts_before_error_recording() {
             iter_ctx: &mut iter_ctx,
             ctx: &mut ctx,
             taint_guard: &mut taint_guard,
-            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             jump_count: &mut jump_count,
             step_idx: &mut step_idx,
             step_failed: &mut step_failed,
@@ -1724,7 +1714,6 @@ async fn account_step_outcome_records_quic_handshake_series() {
     };
     let mut ctx = crate::feeders::template::TemplateContext::new();
     let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     let mut step_idx = 0usize;
     let mut step_failed = false;
@@ -1737,7 +1726,6 @@ async fn account_step_outcome_records_quic_handshake_series() {
             iter_ctx: &mut iter_ctx,
             ctx: &mut ctx,
             taint_guard: &mut taint_guard,
-            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             jump_count: &mut jump_count,
             step_idx: &mut step_idx,
             step_failed: &mut step_failed,
@@ -1799,7 +1787,6 @@ async fn account_step_outcome_records_ws_sse_and_grpc_extra_series() {
     };
     let mut ctx = crate::feeders::template::TemplateContext::new();
     let mut taint_guard = runner.runtime.redactor.ephemeral_guard();
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     let mut step_idx = 0usize;
     let mut step_failed = false;
@@ -1825,7 +1812,6 @@ async fn account_step_outcome_records_ws_sse_and_grpc_extra_series() {
             iter_ctx: &mut iter_ctx,
             ctx: &mut ctx,
             taint_guard: &mut taint_guard,
-            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             jump_count: &mut jump_count,
             step_idx: &mut step_idx,
             step_failed: &mut step_failed,
@@ -1861,7 +1847,6 @@ async fn account_step_outcome_records_ws_sse_and_grpc_extra_series() {
             iter_ctx: &mut iter_ctx,
             ctx: &mut ctx,
             taint_guard: &mut taint_guard,
-            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             jump_count: &mut jump_count,
             step_idx: &mut step_idx,
             step_failed: &mut step_failed,

@@ -2,19 +2,14 @@
 //! `think_time` distributions, per-VU cookie isolation, feeders, retries, and `abort_on`.
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(feature = "telemetry")]
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-#[cfg(any(feature = "protocols", feature = "scripting", feature = "wasm-hooks"))]
 use bytes::Bytes;
 use hdrhistogram::Histogram;
-use http::HeaderMap;
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-use http::{HeaderName, HeaderValue, Method, Uri};
+use http::{HeaderMap, Method, Uri};
 use serde_json::Value;
 use tokio::sync::watch;
 #[cfg(feature = "protocols")]
@@ -62,21 +57,7 @@ use crate::safety::{
     EffectivePolicy, EphemeralTaintGuard, MaxRpsLimiter, Redactor, SsrfPolicy,
     is_sensitive_field_name, is_sensitive_header_name, ssrf_policy_from_effective,
 };
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-use crate::scripting::{
-    BranchAction, CompiledHook, DEFAULT_MAX_OPERATIONS, HookRequest, HookResponse,
-};
-#[cfg(feature = "scripting")]
-use crate::scripting::{RhaiHook, RhaiHookConfig, RhaiHookError};
-#[cfg(feature = "wasm-hooks")]
-use crate::scripting::{WasmHook, WasmHookConfig, WasmHookError};
-#[cfg(feature = "telemetry")]
-use crate::telemetry::{
-    GeneratorHealth, MetricsServer, OtlpConfig, OtlpExporter, RemoteWriteConfig,
-    RemoteWriteExporter, TelemetryError, TelemetrySnapshot, validate_collector_url,
-};
 use crate::thresholds::{ThresholdExpr, ThresholdMetric, ThresholdValue};
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 use crate::transport::RequestBody;
 #[cfg(feature = "protocols")]
 use crate::transport::TimeoutPhase;
@@ -84,13 +65,19 @@ use crate::transport::{
     ShutdownController, TransportConfig, TransportError, TransportPool, VuCookieJar,
 };
 
+mod hooks;
 mod runtime;
+mod telemetry;
 mod thresholds;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "scripting")]
+pub use hooks::validate_spec_rhai_hooks;
+#[cfg(feature = "wasm-hooks")]
+pub use hooks::validate_spec_wasm_hooks;
 pub use thresholds::{
     evaluate_run_thresholds, evaluate_run_thresholds_detailed, evaluate_thresholds_with_stats,
 };
@@ -102,16 +89,21 @@ pub use types::{
     TeardownSummary, ThinkTime,
 };
 
+use hooks::{
+    HookCompileCtx, HookRequest, HookResponse, HookStepControl, btree_to_header_map,
+    compile_step_hooks, hooks_sandbox_check, invoke_after_response, invoke_before_request,
+    min_option_u64, pairs_to_btree, record_pre_dispatch_hook_error, spec_has_rhai_hooks,
+    template_ctx_to_btree,
+};
 #[cfg(feature = "protocols")]
 use runtime::{
     CachedGrpcClient, CachedWsConnection, GrpcClientPool, GrpcRuntimeState, GrpcTarget,
     WsClientPool, WsRuntimeState,
 };
-#[cfg(feature = "telemetry")]
-use runtime::{CompiledMetricsServer, CompiledOtlp, CompiledRemoteWrite, TelemetryRuntime};
 use runtime::{
     CookieJarPool, LiveRunClock, RunnerRuntime, ScenarioMetricsRuntime, duration_ms_u64,
 };
+use telemetry::{compile_telemetry_runtime, start_telemetry_run};
 use types::{AbortOnTracker, CompiledScenario, CompiledScenarioStep, WeightedSelector};
 
 /// Per-step live latency accumulator: merged histogram and error-class sample count.
@@ -306,14 +298,7 @@ impl ScenarioRunner {
 
         register_spec_sensitive_headers(&spec, &redactor);
 
-        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-        let mut hook_cache = HookCompileCtx::new(
-            &redactor,
-            HookKindFilter::All,
-            #[cfg(feature = "wasm-hooks")]
-            options.preloaded_wasm_modules.as_deref(),
-        );
-        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+        let mut hook_cache = HookCompileCtx::new_for_runner(&redactor, &options);
         let policy_hook_cap = min_option_u64(
             effective_policy.max_hook_operations,
             options.max_hook_operations,
@@ -364,11 +349,7 @@ impl ScenarioRunner {
                     .map(|raw| ThinkTime::parse(raw, &format!("{path}/think_time")))
                     .transpose()?;
 
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                let CompiledStepHooks {
-                    before_request,
-                    after_response,
-                } = compile_step_hooks(
+                let hooks = compile_step_hooks(
                     spec.hooks.as_ref(),
                     st.hooks.as_ref(),
                     policy_hook_cap,
@@ -381,10 +362,7 @@ impl ScenarioRunner {
                 steps.push(CompiledScenarioStep {
                     compiled,
                     think_time,
-                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                    before_request,
-                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                    after_response,
+                    hooks,
                 });
             }
             compiled_scenarios.push(CompiledScenario {
@@ -623,9 +601,6 @@ impl ScenarioRunner {
         let shutdown_signal =
             ShutdownSignal::new(workload_shutdown.clone(), teardown_shutdown.clone());
 
-        #[cfg(feature = "telemetry")]
-        let allow_metrics_server = options.allow_metrics_server;
-        #[cfg(feature = "telemetry")]
         let telemetry = compile_telemetry_runtime(
             &spec,
             &effective_policy,
@@ -775,9 +750,6 @@ impl ScenarioRunner {
             cost_ledger,
             #[cfg(feature = "llm")]
             has_llm_steps,
-            #[cfg(feature = "telemetry")]
-            allow_metrics_server,
-            #[cfg(feature = "telemetry")]
             telemetry,
             allow_scripting: AtomicBool::new(allow_scripting),
             allow_wasm: AtomicBool::new(allow_wasm),
@@ -860,12 +832,8 @@ impl ScenarioRunner {
     /// Local socket address of the bound `/metrics` server while [`Self::run`] is active.
     #[cfg(feature = "telemetry")]
     #[must_use]
-    pub fn metrics_server_addr(&self) -> Option<SocketAddr> {
-        self.runtime.telemetry.as_ref().and_then(|tel| {
-            *tel.active_metrics_server_addr
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-        })
+    pub fn metrics_server_addr(&self) -> Option<std::net::SocketAddr> {
+        self.runtime.telemetry.active_metrics_server_addr()
     }
 
     /// Access the two-stage [`ShutdownSignal`] (e.g. to simulate `SIGINT` in tests).
@@ -1404,21 +1372,7 @@ impl ScenarioRunner {
     /// render step templates without sending any network traffic.
     pub async fn dry_run(&self) -> Result<DryRunSummary, RunnerError> {
         self.ensure_scripting_allowed()?;
-        #[cfg(feature = "telemetry")]
-        if let Some(tel) = &self.runtime.telemetry {
-            if !self.runtime.allow_metrics_server && tel.metrics_server.is_some() {
-                return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: "/telemetry/metrics_server".to_string(),
-                    message: "telemetry.metrics_server is disabled by runner policy".to_string(),
-                }));
-            }
-            if let Some(rw) = &tel.remote_write {
-                validate_collector_url(&rw.endpoint, &tel.ssrf_policy)?;
-            }
-            if let Some(otlp) = &tel.otlp {
-                validate_collector_url(&otlp.endpoint, &tel.ssrf_policy)?;
-            }
-        }
+        self.runtime.telemetry.validate_dry_run()?;
 
         let mut taint_guard = self.runtime.redactor.ephemeral_guard();
         let mut ctx = (**self.runtime.shared_vars.load()).clone();
@@ -1569,14 +1523,12 @@ impl ScenarioRunner {
             let cookies = self.runtime.cookies.get_or_create(0);
 
             let mut step_idx = 0usize;
-            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
             let mut jump_count = 0usize;
             while step_idx < sc.steps.len() {
                 let st = &sc.steps[step_idx];
                 let step_start = Instant::now();
                 match &st.compiled.kind {
                     CompiledStepKind::Http { .. } => {
-                        #[allow(unused_mut)]
                         let (mut req, mut url) = match st.compiled.render_request(
                             st.compiled.target_base(&self.runtime.target_base),
                             &ctx,
@@ -1601,12 +1553,10 @@ impl ScenarioRunner {
                                 break;
                             }
                         };
-                        #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req.headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &st.before_request {
+                        if st.hooks.has_before_request() {
                             let orig_path = req
                                 .uri
                                 .path_and_query()
@@ -1625,7 +1575,7 @@ impl ScenarioRunner {
                             match invoke_before_request(
                                 &self.runtime,
                                 sc,
-                                hook,
+                                &st.hooks,
                                 hook_req,
                                 &mut ctx,
                                 &mut taint_guard,
@@ -1750,14 +1700,9 @@ impl ScenarioRunner {
                                 Ok(resp) => {
                                     let status = resp.status.as_u16();
                                     let resp_hdrs = header_map_to_pairs(&resp.headers);
-                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                                    let mut after_jump: Option<
-                                        usize,
-                                    > = None;
-                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
+                                    let mut after_jump: Option<usize> = None;
                                     let mut after_skip = false;
-                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                                    if let Some(hook) = &st.after_response {
+                                    if st.hooks.has_after_response() {
                                         // Hooks can abort before extraction runs; taint secret extracts first.
                                         taint_secret_extracts(
                                             &mut taint_guard,
@@ -1776,7 +1721,7 @@ impl ScenarioRunner {
                                         match invoke_after_response(
                                             &self.runtime,
                                             sc,
-                                            hook,
+                                            &st.hooks,
                                             hook_resp,
                                             &mut ctx,
                                             &mut taint_guard,
@@ -1834,13 +1779,7 @@ impl ScenarioRunner {
                                         }
                                     }
 
-                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     let skip_eval = after_skip || after_jump.is_some();
-                                    #[cfg(not(any(
-                                        feature = "scripting",
-                                        feature = "wasm-hooks"
-                                    )))]
-                                    let skip_eval = false;
 
                                     let mut step_err = None;
                                     if !skip_eval {
@@ -1912,7 +1851,6 @@ impl ScenarioRunner {
                                         response_body_snippet: body_snip,
                                         error: step_err,
                                     });
-                                    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                     if let Some(next_idx) = after_jump {
                                         step_idx = next_idx;
                                         continue;
@@ -1957,12 +1895,9 @@ impl ScenarioRunner {
                             Ok(resp) => {
                                 let status = resp.status.as_u16();
                                 let resp_hdrs = header_map_to_pairs(&resp.headers);
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                                if let Some(hook) = &st.after_response {
+                                if st.hooks.has_after_response() {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
                                         &mut taint_guard,
@@ -1979,7 +1914,7 @@ impl ScenarioRunner {
                                     match invoke_after_response(
                                         &self.runtime,
                                         sc,
-                                        hook,
+                                        &st.hooks,
                                         hook_resp,
                                         &mut ctx,
                                         &mut taint_guard,
@@ -2031,10 +1966,7 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                                let skip_eval = false;
 
                                 let mut step_err = None;
                                 if !skip_eval {
@@ -2089,7 +2021,6 @@ impl ScenarioRunner {
                                     response_body_snippet: body_snip,
                                     error: step_err,
                                 });
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -2179,12 +2110,10 @@ impl ScenarioRunner {
                                     break;
                                 }
                             };
-                        #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &st.before_request {
+                        if st.hooks.has_before_request() {
                             let orig_path = rpc_method.clone();
                             let orig_body = serde_json::to_string(&req_json)
                                 .unwrap_or_else(|_| "{}".to_string());
@@ -2198,7 +2127,7 @@ impl ScenarioRunner {
                             match invoke_before_request(
                                 &self.runtime,
                                 sc,
-                                hook,
+                                &st.hooks,
                                 hook_req,
                                 &mut ctx,
                                 &mut taint_guard,
@@ -2353,12 +2282,9 @@ impl ScenarioRunner {
                                     }
                                 };
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                                if let Some(hook) = &st.after_response {
+                                if st.hooks.has_after_response() {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
                                         &mut taint_guard,
@@ -2380,7 +2306,7 @@ impl ScenarioRunner {
                                     match invoke_after_response(
                                         &self.runtime,
                                         sc,
-                                        hook,
+                                        &st.hooks,
                                         hook_resp,
                                         &mut ctx,
                                         &mut taint_guard,
@@ -2432,10 +2358,7 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                                let skip_eval = false;
 
                                 let mut step_err = None;
                                 if !skip_eval {
@@ -2489,7 +2412,6 @@ impl ScenarioRunner {
                                     response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -2547,12 +2469,10 @@ impl ScenarioRunner {
                                     break;
                                 }
                             };
-                        #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &st.before_request {
+                        if st.hooks.has_before_request() {
                             let orig_path = uri
                                 .path_and_query()
                                 .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
@@ -2567,7 +2487,7 @@ impl ScenarioRunner {
                             match invoke_before_request(
                                 &self.runtime,
                                 sc,
-                                hook,
+                                &st.hooks,
                                 hook_req,
                                 &mut ctx,
                                 &mut taint_guard,
@@ -2697,12 +2617,9 @@ impl ScenarioRunner {
                                         .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
                                 };
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                                if let Some(hook) = &st.after_response {
+                                if st.hooks.has_after_response() {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
                                         &mut taint_guard,
@@ -2733,7 +2650,7 @@ impl ScenarioRunner {
                                     match invoke_after_response(
                                         &self.runtime,
                                         sc,
-                                        hook,
+                                        &st.hooks,
                                         hook_resp,
                                         &mut ctx,
                                         &mut taint_guard,
@@ -2787,10 +2704,7 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                                let skip_eval = false;
 
                                 let mut step_err = None;
                                 if !skip_eval {
@@ -2848,7 +2762,6 @@ impl ScenarioRunner {
                                     response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -2934,12 +2847,10 @@ impl ScenarioRunner {
                                     break;
                                 }
                             };
-                        #[allow(unused_mut)]
                         let mut req_hdrs = header_map_to_pairs(&req_headers);
                         taint_step_request_headers(&self.runtime, &req_hdrs, &mut taint_guard);
 
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        if let Some(hook) = &st.before_request {
+                        if st.hooks.has_before_request() {
                             let orig_path = uri
                                 .path_and_query()
                                 .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
@@ -2957,7 +2868,7 @@ impl ScenarioRunner {
                             match invoke_before_request(
                                 &self.runtime,
                                 sc,
-                                hook,
+                                &st.hooks,
                                 hook_req,
                                 &mut ctx,
                                 &mut taint_guard,
@@ -3108,12 +3019,9 @@ impl ScenarioRunner {
                                         .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
                                 };
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_jump: Option<usize> = None;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let mut after_skip = false;
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                                if let Some(hook) = &st.after_response {
+                                if st.hooks.has_after_response() {
                                     // Hooks can abort before extraction runs; taint secret extracts first.
                                     taint_secret_extracts(
                                         &mut taint_guard,
@@ -3140,7 +3048,7 @@ impl ScenarioRunner {
                                     match invoke_after_response(
                                         &self.runtime,
                                         sc,
-                                        hook,
+                                        &st.hooks,
                                         hook_resp,
                                         &mut ctx,
                                         &mut taint_guard,
@@ -3194,10 +3102,7 @@ impl ScenarioRunner {
                                     }
                                 }
 
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 let skip_eval = after_skip || after_jump.is_some();
-                                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                                let skip_eval = false;
 
                                 let mut step_err = None;
                                 if !skip_eval {
@@ -3245,7 +3150,6 @@ impl ScenarioRunner {
                                     response_body_snippet: make_body_snip(&taint_guard),
                                     error: step_err,
                                 });
-                                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                                 if let Some(next_idx) = after_jump {
                                     step_idx = next_idx;
                                     continue;
@@ -3375,7 +3279,6 @@ impl ScenarioRunner {
 
         let graceful_stop = self.runtime.graceful_stop;
 
-        #[cfg(feature = "telemetry")]
         let telemetry_handle = match start_telemetry_run(&self.runtime).await {
             Ok(h) => h,
             Err(err) => {
@@ -3385,7 +3288,7 @@ impl ScenarioRunner {
                 if let Some(h) = ctrl_c_handle {
                     h.abort();
                 }
-                return Err(err.into());
+                return Err(err);
             }
         };
 
@@ -3497,10 +3400,7 @@ impl ScenarioRunner {
             auth.stop().await;
         }
 
-        #[cfg(feature = "telemetry")]
-        if let Some(handle) = telemetry_handle {
-            handle.finish(&self.runtime, graceful_stop).await;
-        }
+        telemetry_handle.finish(&self.runtime, graceful_stop).await;
 
         let teardown_report = run_teardown(
             &self.spec.teardown,
@@ -3644,7 +3544,6 @@ async fn execute_iteration(
     }
 
     let mut step_idx = 0usize;
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     let mut jump_count = 0usize;
     while step_idx < scenario.steps.len() {
         let step = &scenario.steps[step_idx];
@@ -3708,12 +3607,10 @@ async fn execute_iteration(
                     }
                 };
 
-                #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req.headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                if let Some(hook) = &step.before_request {
+                if step.hooks.has_before_request() {
                     let orig_path = req
                         .uri
                         .path_and_query()
@@ -3732,7 +3629,7 @@ async fn execute_iteration(
                     match invoke_before_request(
                         &rt,
                         scenario,
-                        hook,
+                        &step.hooks,
                         hook_req,
                         &mut ctx,
                         &mut taint_guard,
@@ -3947,7 +3844,6 @@ async fn execute_iteration(
                             iter_ctx: &mut iter_ctx,
                             ctx: &mut ctx,
                             taint_guard: &mut taint_guard,
-                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                             jump_count: &mut jump_count,
                             step_idx: &mut step_idx,
                             step_failed: &mut step_failed,
@@ -4070,7 +3966,6 @@ async fn execute_iteration(
                             iter_ctx: &mut iter_ctx,
                             ctx: &mut ctx,
                             taint_guard: &mut taint_guard,
-                            #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                             jump_count: &mut jump_count,
                             step_idx: &mut step_idx,
                             step_failed: &mut step_failed,
@@ -4123,10 +4018,7 @@ async fn execute_iteration(
                             return;
                         }
                     };
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                let has_after_hook = step.after_response.is_some();
-                #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                let has_after_hook = false;
+                let has_after_hook = step.hooks.has_after_response();
                 let collect_messages = has_after_hook
                     || !step.compiled.extracts.is_empty()
                     || step.compiled.checks.iter().any(|c| c.jsonpath.is_some());
@@ -4165,14 +4057,11 @@ async fn execute_iteration(
                             break;
                         }
                     };
-                #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
-                #[allow(unused_mut)]
                 let mut req_body_vec = serde_json::to_vec(&req_json).ok();
 
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                if let Some(hook) = &step.before_request {
+                if step.hooks.has_before_request() {
                     let orig_path = rpc_method.clone();
                     let orig_body = req_body_vec
                         .as_deref()
@@ -4188,7 +4077,7 @@ async fn execute_iteration(
                     match invoke_before_request(
                         &rt,
                         scenario,
-                        hook,
+                        &step.hooks,
                         hook_req,
                         &mut ctx,
                         &mut taint_guard,
@@ -4427,7 +4316,6 @@ async fn execute_iteration(
                         iter_ctx: &mut iter_ctx,
                         ctx: &mut ctx,
                         taint_guard: &mut taint_guard,
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         jump_count: &mut jump_count,
                         step_idx: &mut step_idx,
                         step_failed: &mut step_failed,
@@ -4484,12 +4372,10 @@ async fn execute_iteration(
                         break;
                     }
                 };
-                #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                if let Some(hook) = &step.before_request {
+                if step.hooks.has_before_request() {
                     let orig_path = uri
                         .path_and_query()
                         .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
@@ -4504,7 +4390,7 @@ async fn execute_iteration(
                     match invoke_before_request(
                         &rt,
                         scenario,
-                        hook,
+                        &step.hooks,
                         hook_req,
                         &mut ctx,
                         &mut taint_guard,
@@ -4686,25 +4572,28 @@ async fn execute_iteration(
                             .as_deref()
                             .map(str::as_bytes)
                             .or(resp_body_bytes);
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        let hook_taint_json_override = ws_out
-                            .last_frame_text
-                            .as_deref()
-                            .and_then(|t| serde_json::from_str::<Value>(t).ok());
-                        #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                        let hook_taint_json_override = None;
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                        let hook_body_override = Some(
+                        let hook_taint_json_override = if step.hooks.has_after_response() {
                             ws_out
                                 .last_frame_text
-                                .clone()
-                                .or_else(|| {
-                                    resp_body_bytes.map(|b| String::from_utf8_lossy(b).into_owned())
-                                })
-                                .unwrap_or_default(),
-                        );
-                        #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
-                        let hook_body_override = None;
+                                .as_deref()
+                                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                        } else {
+                            None
+                        };
+                        let hook_body_override = if step.hooks.has_after_response() {
+                            Some(
+                                ws_out
+                                    .last_frame_text
+                                    .clone()
+                                    .or_else(|| {
+                                        resp_body_bytes
+                                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    })
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            None
+                        };
                         StepOutcome::Success(StepSuccessOutcome {
                             latencies: PrimaryLatencies::Slice(&ws_out.frame_rtts),
                             status_class,
@@ -4784,7 +4673,6 @@ async fn execute_iteration(
                         iter_ctx: &mut iter_ctx,
                         ctx: &mut ctx,
                         taint_guard: &mut taint_guard,
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         jump_count: &mut jump_count,
                         step_idx: &mut step_idx,
                         step_failed: &mut step_failed,
@@ -4841,12 +4729,10 @@ async fn execute_iteration(
                         break;
                     }
                 };
-                #[allow(unused_mut)]
                 let mut req_hdrs = header_map_to_pairs(&req_headers);
                 taint_step_request_headers(&rt, &req_hdrs, &mut taint_guard);
 
-                #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-                if let Some(hook) = &step.before_request {
+                if step.hooks.has_before_request() {
                     let orig_path = uri
                         .path_and_query()
                         .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
@@ -4864,7 +4750,7 @@ async fn execute_iteration(
                     match invoke_before_request(
                         &rt,
                         scenario,
-                        hook,
+                        &step.hooks,
                         hook_req,
                         &mut ctx,
                         &mut taint_guard,
@@ -5100,7 +4986,6 @@ async fn execute_iteration(
                         iter_ctx: &mut iter_ctx,
                         ctx: &mut ctx,
                         taint_guard: &mut taint_guard,
-                        #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
                         jump_count: &mut jump_count,
                         step_idx: &mut step_idx,
                         step_failed: &mut step_failed,
@@ -5894,7 +5779,6 @@ struct StepAccountingState<'a, 't> {
     iter_ctx: &'a mut crate::engine::pacer::IterationContext,
     ctx: &'a mut crate::feeders::template::TemplateContext,
     taint_guard: &'a mut EphemeralTaintGuard<'t>,
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     jump_count: &'a mut usize,
     step_idx: &'a mut usize,
     step_failed: &'a mut bool,
@@ -6104,8 +5988,7 @@ where
         ExtraSeries::_Phantom(_) => {}
     }
 
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-    if let Some(hook) = &ac.step.after_response {
+    if ac.step.hooks.has_after_response() {
         // Hooks can abort before extraction runs; taint secret extracts first.
         let taint_json = ok
             .hook_taint_json_override
@@ -6131,7 +6014,7 @@ where
         match invoke_after_response(
             ac.rt,
             ac.scenario,
-            hook,
+            &ac.step.hooks,
             hook_resp,
             state.ctx,
             state.taint_guard,
@@ -6836,7 +6719,6 @@ fn taint_and_apply_extracts(
 
 /// Taint secret extract values without binding them, for paths that may record an error before
 /// extraction runs.
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 fn taint_secret_extracts(
     taint_guard: &mut EphemeralTaintGuard<'_>,
     extracts: &[CompiledExtractor],
@@ -7015,425 +6897,6 @@ impl Drop for AtomicCounterGuard<'_> {
     }
 }
 
-#[cfg(feature = "telemetry")]
-fn fallback_telemetry_ssrf_policy(effective: &EffectivePolicy) -> SsrfPolicy {
-    SsrfPolicy {
-        allow_hosts: Vec::new(),
-        allow_loopback: if effective.cidrs.allow_loopback {
-            Some(effective.cidrs.allow_loopback_ports.clone())
-        } else {
-            None
-        },
-        allow_private_cidrs: effective.cidrs.allow_private_cidrs,
-        allow_metadata: effective.cidrs.allow_metadata,
-        respect_proxy_env: effective.cidrs.allow_proxy_env,
-        ..SsrfPolicy::default()
-    }
-}
-
-#[cfg(feature = "telemetry")]
-fn compile_telemetry_runtime(
-    spec: &Spec,
-    effective_policy: &EffectivePolicy,
-    options: &RunnerOptions,
-    redactor: &Redactor,
-    dns: &crate::transport::SharedDnsResolver,
-    tls: &crate::transport::TlsOptions,
-) -> Result<Option<TelemetryRuntime>, RunnerError> {
-    if !options.allow_telemetry_export {
-        return Ok(None);
-    }
-    let Some(tel_cfg) = &spec.telemetry else {
-        return Ok(None);
-    };
-
-    if !options.allow_metrics_server && tel_cfg.metrics_server.is_some() {
-        return Err(RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: "/telemetry/metrics_server".to_string(),
-            message: "telemetry.metrics_server is disabled by runner policy".to_string(),
-        }));
-    }
-
-    if let Some(ms) = &tel_cfg.metrics_server
-        && let Some(tok) = &ms.auth_token
-    {
-        redactor.add_global_secret(tok);
-    }
-    if let Some(rw) = &tel_cfg.prometheus_remote_write {
-        for val in rw.headers.values() {
-            redactor.add_header_secret(val);
-        }
-    }
-    if let Some(otlp) = &tel_cfg.otlp {
-        for val in otlp.headers.values() {
-            redactor.add_header_secret(val);
-        }
-    }
-
-    let telemetry_ssrf = options
-        .telemetry_ssrf_policy
-        .clone()
-        .unwrap_or_else(|| fallback_telemetry_ssrf_policy(effective_policy));
-
-    let remote_write = if let Some(rw) = &tel_cfg.prometheus_remote_write {
-        let timeout = parse_duration(&rw.timeout, "/telemetry/prometheus_remote_write/timeout")?;
-        let interval = parse_duration(&rw.interval, "/telemetry/prometheus_remote_write/interval")?;
-        if timeout.is_zero() || interval.is_zero() {
-            return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                instance_path: "/telemetry/prometheus_remote_write".to_string(),
-                message: "telemetry.prometheus_remote_write timeout and interval must be > 0"
-                    .to_string(),
-            }));
-        }
-        let headers: Vec<(String, String)> = rw
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let exporter = RemoteWriteExporter::new_with_transport(
-            RemoteWriteConfig {
-                endpoint: rw.endpoint.clone(),
-                headers,
-                timeout,
-            },
-            telemetry_ssrf.clone(),
-            Arc::clone(dns),
-            tls.clone(),
-            redactor.clone(),
-        )?;
-        Some(CompiledRemoteWrite {
-            endpoint: rw.endpoint.clone(),
-            interval,
-            exporter: Arc::new(exporter),
-        })
-    } else {
-        None
-    };
-
-    let otlp = if let Some(otlp_cfg) = &tel_cfg.otlp {
-        let timeout = parse_duration(&otlp_cfg.timeout, "/telemetry/otlp/timeout")?;
-        let interval = parse_duration(&otlp_cfg.interval, "/telemetry/otlp/interval")?;
-        if timeout.is_zero() || interval.is_zero() {
-            return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                instance_path: "/telemetry/otlp".to_string(),
-                message: "telemetry.otlp timeout and interval must be > 0".to_string(),
-            }));
-        }
-        let headers: Vec<(String, String)> = otlp_cfg
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let exporter = OtlpExporter::new_with_transport(
-            OtlpConfig {
-                endpoint: otlp_cfg.endpoint.clone(),
-                headers,
-                timeout,
-            },
-            telemetry_ssrf.clone(),
-            Arc::clone(dns),
-            tls.clone(),
-            redactor.clone(),
-        )?;
-        Some(CompiledOtlp {
-            endpoint: otlp_cfg.endpoint.clone(),
-            interval,
-            exporter: Arc::new(exporter),
-        })
-    } else {
-        None
-    };
-
-    let metrics_server = if let Some(ms) = &tel_cfg.metrics_server {
-        let bind: SocketAddr = ms.bind.parse().map_err(|err| {
-            RunnerError::Config(ConfigError::SemanticValidation {
-                instance_path: "/telemetry/metrics_server/bind".to_string(),
-                message: format!(
-                    "invalid SocketAddr '{}' for telemetry.metrics_server.bind: {err}",
-                    ms.bind
-                ),
-            })
-        })?;
-        Some(CompiledMetricsServer {
-            bind,
-            auth_token: ms.auth_token.clone(),
-        })
-    } else {
-        None
-    };
-
-    Ok(Some(TelemetryRuntime {
-        region: tel_cfg.region.clone(),
-        ssrf_policy: telemetry_ssrf,
-        remote_write,
-        otlp,
-        metrics_server,
-        active_metrics_server_addr: Mutex::new(None),
-    }))
-}
-
-#[cfg(feature = "telemetry")]
-fn build_telemetry_snapshot(rt: &RunnerRuntime, region: &str) -> TelemetrySnapshot {
-    let health = GeneratorHealth {
-        active_vus: rt.active_vus.load(Ordering::Relaxed),
-        in_flight_requests: (rt.pool.shutdown().in_flight() as u64)
-            .saturating_add(rt.protocol_in_flight.load(Ordering::Relaxed)),
-        retries_total: rt.retries_total.load(Ordering::Relaxed),
-        policy_throttled_total: rt.policy_throttled_total.load(Ordering::Relaxed),
-        histogram_overflow_total: 0,
-        interrupted_iterations_total: rt.pool.shutdown().interrupted_iterations(),
-    };
-    let agg = rt
-        .histogram_aggregator
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    TelemetrySnapshot::from_aggregator(&agg, region, health)
-}
-
-#[cfg(feature = "telemetry")]
-struct TelemetryRunHandle {
-    snapshot_lock: Arc<tokio::sync::RwLock<TelemetrySnapshot>>,
-    metrics_server: Option<MetricsServer>,
-    stop_tx: watch::Sender<bool>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-#[cfg(feature = "telemetry")]
-async fn start_telemetry_run(
-    rt: &Arc<RunnerRuntime>,
-) -> Result<Option<TelemetryRunHandle>, TelemetryError> {
-    let Some(tel) = &rt.telemetry else {
-        return Ok(None);
-    };
-
-    let initial_snapshot = build_telemetry_snapshot(rt, &tel.region);
-    let snapshot_lock = Arc::new(tokio::sync::RwLock::new(initial_snapshot));
-
-    let metrics_server = if let Some(ms_cfg) = &tel.metrics_server {
-        let server = MetricsServer::bind_with_auth(
-            ms_cfg.bind,
-            Arc::clone(&snapshot_lock),
-            ms_cfg.auth_token.clone(),
-        )
-        .await?;
-        let local_addr = server.local_addr();
-        *tel.active_metrics_server_addr
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(local_addr);
-        Some(server)
-    } else {
-        None
-    };
-
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let mut tasks = Vec::new();
-
-    if let Some(rw) = &tel.remote_write {
-        let rt_c = Arc::clone(rt);
-        let snap_c = Arc::clone(&snapshot_lock);
-        let exporter = Arc::clone(&rw.exporter);
-        let region = tel.region.clone();
-        let interval = rw.interval;
-        let mut rx = stop_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + interval;
-            let mut ticker = tokio::time::interval_at(start, interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = rx.changed() => {
-                        if changed.is_err() || *rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        let snapshot = build_telemetry_snapshot(&rt_c, &region);
-                        {
-                            let mut guard = snap_c.write().await;
-                            *guard = snapshot.clone();
-                        }
-                        let export_res = tokio::select! {
-                            biased;
-                            changed = rx.changed() => {
-                                if changed.is_err() || *rx.borrow() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            res = exporter.export(&snapshot) => res,
-                        };
-                        if let Err(err) = export_res {
-                            rt_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
-                            let scrubbed = rt_c.redactor.scrub_str(&err.to_string());
-                            eprintln!("warning: prometheus_remote_write telemetry export failed: {scrubbed}");
-                        }
-                    }
-                }
-            }
-        }));
-    }
-
-    if let Some(otlp) = &tel.otlp {
-        let rt_c = Arc::clone(rt);
-        let snap_c = Arc::clone(&snapshot_lock);
-        let exporter = Arc::clone(&otlp.exporter);
-        let region = tel.region.clone();
-        let interval = otlp.interval;
-        let mut rx = stop_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + interval;
-            let mut ticker = tokio::time::interval_at(start, interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = rx.changed() => {
-                        if changed.is_err() || *rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        let snapshot = build_telemetry_snapshot(&rt_c, &region);
-                        {
-                            let mut guard = snap_c.write().await;
-                            *guard = snapshot.clone();
-                        }
-                        let export_res = tokio::select! {
-                            biased;
-                            changed = rx.changed() => {
-                                if changed.is_err() || *rx.borrow() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            res = exporter.export(&snapshot) => res,
-                        };
-                        if let Err(err) = export_res {
-                            rt_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
-                            let scrubbed = rt_c.redactor.scrub_str(&err.to_string());
-                            eprintln!("warning: otlp telemetry export failed: {scrubbed}");
-                        }
-                    }
-                }
-            }
-        }));
-    }
-
-    if metrics_server.is_some() {
-        let rt_c = Arc::clone(rt);
-        let snap_c = Arc::clone(&snapshot_lock);
-        let region = tel.region.clone();
-        let mut rx = stop_rx;
-        tasks.push(tokio::spawn(async move {
-            let refresh_interval = Duration::from_millis(100);
-            let start = tokio::time::Instant::now() + refresh_interval;
-            let mut ticker = tokio::time::interval_at(start, refresh_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = rx.changed() => {
-                        if changed.is_err() || *rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        let snapshot = build_telemetry_snapshot(&rt_c, &region);
-                        let mut guard = snap_c.write().await;
-                        *guard = snapshot;
-                    }
-                }
-            }
-        }));
-    }
-
-    Ok(Some(TelemetryRunHandle {
-        snapshot_lock,
-        metrics_server,
-        stop_tx,
-        tasks,
-    }))
-}
-
-#[cfg(feature = "telemetry")]
-impl TelemetryRunHandle {
-    async fn finish(self, rt: &Arc<RunnerRuntime>, graceful_stop: Duration) {
-        let _ = self.stop_tx.send(true);
-        for handle in self.tasks {
-            let abort_handle = handle.abort_handle();
-            if tokio::time::timeout(Duration::from_millis(250), handle)
-                .await
-                .is_err()
-            {
-                abort_handle.abort();
-            }
-        }
-
-        let Some(tel) = &rt.telemetry else {
-            return;
-        };
-
-        let final_snapshot = build_telemetry_snapshot(rt, &tel.region);
-        {
-            let mut guard = self.snapshot_lock.write().await;
-            *guard = final_snapshot.clone();
-        }
-
-        if tel.remote_write.is_some() || tel.otlp.is_some() {
-            let mut sig_rx = rt.shutdown_signal.subscribe();
-            let flush_fut = async {
-                let rw_fut = async {
-                    if let Some(rw) = &tel.remote_write
-                        && let Err(err) = rw.exporter.export(&final_snapshot).await
-                    {
-                        rt.telemetry_export_errors_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        let scrubbed = rt.redactor.scrub_str(&err.to_string());
-                        eprintln!(
-                            "warning: final prometheus_remote_write telemetry export failed: {scrubbed}"
-                        );
-                    }
-                };
-                let otlp_fut = async {
-                    if let Some(otlp) = &tel.otlp
-                        && let Err(err) = otlp.exporter.export(&final_snapshot).await
-                    {
-                        rt.telemetry_export_errors_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        let scrubbed = rt.redactor.scrub_str(&err.to_string());
-                        eprintln!("warning: final otlp telemetry export failed: {scrubbed}");
-                    }
-                };
-                tokio::join!(rw_fut, otlp_fut);
-            };
-            tokio::select! {
-                biased;
-                _ = wait_for_hard_stop(&mut sig_rx) => {
-                    rt.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("warning: final telemetry flush aborted by hard stop");
-                }
-                res = tokio::time::timeout(graceful_stop, flush_fut) => {
-                    if res.is_err() {
-                        rt.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
-                        eprintln!(
-                            "warning: final telemetry flush timed out after {:?}",
-                            graceful_stop
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some(server) = self.metrics_server {
-            server.shutdown().await;
-            *tel.active_metrics_server_addr
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
-        }
-    }
-}
-
 /// Record an open-loop iteration's `IterationClock::dispatch_lag()`. Closed-loop iterations
 /// (`scheduled_at == None`) and non-recording (warmup) phases are skipped, so the p99 stays
 /// `0.0` for closed-loop executors.
@@ -7461,709 +6924,6 @@ fn record_latency(hist: &Mutex<Histogram<u64>>, d: Duration) {
     let us = (d.as_micros() as u64).clamp(HISTOGRAM_MIN_US, HISTOGRAM_MAX_US);
     let mut guard = hist.lock().unwrap_or_else(|p| p.into_inner());
     let _ = guard.record(us);
-}
-
-/// Reject hook runtimes disabled by the MCP sandbox (Rhai via `allow_scripting`, WASM via
-/// `allow_wasm`, independently).
-#[allow(clippy::fn_params_excessive_bools, unused_variables)]
-fn hooks_sandbox_check(
-    has_rhai: bool,
-    allow_scripting: bool,
-    has_wasm: bool,
-    allow_wasm: bool,
-) -> Result<(), RunnerError> {
-    #[cfg(feature = "scripting")]
-    if has_rhai && !allow_scripting {
-        return Err(RunnerError::Scripting(RhaiHookError::McpSandboxRejected));
-    }
-    #[cfg(feature = "wasm-hooks")]
-    if has_wasm && !allow_wasm {
-        return Err(RunnerError::WasmHook(WasmHookError::McpSandboxRejected));
-    }
-    Ok(())
-}
-
-/// Whether any `hooks` block needs the Rhai runtime (any Rhai value, or a block with no WASM
-/// value at all).
-fn spec_has_rhai_hooks(spec: &Spec) -> bool {
-    crate::config::spec_hooks_blocks(spec)
-        .iter()
-        .any(|(_, hooks)| hooks.needs_rhai())
-}
-
-#[allow(dead_code)]
-fn spec_has_hooks(spec: &Spec) -> bool {
-    spec.hooks.is_some()
-        || spec.setup.iter().any(|s| s.hooks.is_some())
-        || spec.teardown.iter().any(|s| s.hooks.is_some())
-        || spec
-            .auth
-            .as_ref()
-            .and_then(|a| a.step.as_ref())
-            .is_some_and(|st| st.hooks.is_some())
-        || spec
-            .scenarios
-            .iter()
-            .any(|sc| sc.steps.iter().any(|st| st.hooks.is_some()))
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn min_option_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn resolve_effective_max_hook_operations(
-    operator_cap: Option<u64>,
-    spec_cap: Option<u64>,
-    instance_path: &str,
-) -> Result<u64, RunnerError> {
-    if operator_cap == Some(0) {
-        return Err(RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: "/safety/max_hook_operations".to_string(),
-            message: "max_hook_operations must be greater than 0".to_string(),
-        }));
-    }
-    if spec_cap == Some(0) {
-        return Err(RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: format!("{instance_path}/hooks/max_operations"),
-            message: "hooks.max_operations must be greater than 0".to_string(),
-        }));
-    }
-    let combined = min_option_u64(operator_cap, spec_cap).unwrap_or(DEFAULT_MAX_OPERATIONS);
-    Ok(combined.clamp(1, DEFAULT_MAX_OPERATIONS))
-}
-
-#[cfg(feature = "scripting")]
-fn scrub_rhai_error(err: RhaiHookError, redactor: &Redactor) -> RhaiHookError {
-    match err {
-        RhaiHookError::Compile(msg) => RhaiHookError::Compile(redactor.scrub_str(&msg)),
-        RhaiHookError::Runtime(msg) => RhaiHookError::Runtime(redactor.scrub_str(&msg)),
-        RhaiHookError::InvalidBranchResult(msg) => {
-            RhaiHookError::InvalidBranchResult(redactor.scrub_str(&msg))
-        }
-        other => other,
-    }
-}
-
-#[cfg(feature = "scripting")]
-fn load_rhai_script_source(
-    src: &crate::config::RhaiScriptSource,
-    instance_path: &str,
-) -> Result<String, RunnerError> {
-    match (&src.script, &src.path) {
-        (Some(script), None) => {
-            if script.trim().is_empty() {
-                return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/script"),
-                    message: "rhai script source 'script' cannot be empty".to_string(),
-                }));
-            }
-            Ok(script.clone())
-        }
-        (None, Some(path)) => {
-            if path.trim().is_empty() {
-                return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/path"),
-                    message: "rhai script source 'path' cannot be empty".to_string(),
-                }));
-            }
-            let meta = std::fs::metadata(path).map_err(|e| {
-                RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/path"),
-                    message: format!("failed to stat rhai script '{path}': {e}"),
-                })
-            })?;
-            if meta.len() > crate::config::MAX_YAML_BYTES as u64 {
-                return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/path"),
-                    message: format!(
-                        "rhai script '{path}' exceeds maximum size of {} bytes",
-                        crate::config::MAX_YAML_BYTES
-                    ),
-                }));
-            }
-            let content = std::fs::read_to_string(path).map_err(|e| {
-                RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/path"),
-                    message: format!("failed to read rhai script '{path}': {e}"),
-                })
-            })?;
-            if content.trim().is_empty() {
-                return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                    instance_path: format!("{instance_path}/path"),
-                    message: format!("rhai script '{path}' cannot be empty"),
-                }));
-            }
-            Ok(content)
-        }
-        (Some(_), Some(_)) => Err(RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: instance_path.to_string(),
-            message: "rhai script source cannot specify both 'script' and 'path'".to_string(),
-        })),
-        (None, None) => Err(RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: instance_path.to_string(),
-            message: "rhai script source must specify either 'script' or 'path'".to_string(),
-        })),
-    }
-}
-
-/// Pre-loaded `.wasm` hook modules keyed by the spec's `wasm_path` value (MCP jail reads,
-/// cluster `StreamWasmBundle`). When present, `wasm_path` never touches the filesystem.
-#[cfg(feature = "wasm-hooks")]
-type PreloadedWasmModules = BTreeMap<String, Arc<[u8]>>;
-
-/// Load the bytes of a WASM hook value (`wasm_inline` or `wasm_path`). Errors never contain
-/// module bytes.
-#[cfg(feature = "wasm-hooks")]
-fn load_wasm_module_bytes(
-    src: &crate::config::RhaiScriptSource,
-    instance_path: &str,
-    preloaded: Option<&PreloadedWasmModules>,
-) -> Result<Arc<[u8]>, RunnerError> {
-    if let Some(inline) = &src.wasm_inline {
-        let bytes = WasmHook::decode_inline(inline)?;
-        return Ok(Arc::from(bytes));
-    }
-    let Some(path) = src.wasm_path.as_deref() else {
-        return Err(RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: instance_path.to_string(),
-            message: "wasm hook source must specify either 'wasm_path' or 'wasm_inline'"
-                .to_string(),
-        }));
-    };
-    let path_err = |message: String| {
-        RunnerError::Config(ConfigError::SemanticValidation {
-            instance_path: format!("{instance_path}/wasm_path"),
-            message,
-        })
-    };
-    if let Some(modules) = preloaded {
-        return modules.get(path).cloned().ok_or_else(|| {
-            path_err(format!(
-                "wasm hook module '{path}' was not pre-loaded (filesystem reads are disabled)"
-            ))
-        });
-    }
-    let limit = crate::scripting::MAX_WASM_MODULE_BYTES;
-    let meta = std::fs::metadata(path)
-        .map_err(|e| path_err(format!("failed to stat wasm hook module '{path}': {e}")))?;
-    if meta.len() > limit as u64 {
-        return Err(RunnerError::WasmHook(WasmHookError::ModuleTooLarge {
-            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-            limit,
-        }));
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|e| path_err(format!("failed to read wasm hook module '{path}': {e}")))?;
-    Ok(Arc::from(bytes))
-}
-
-/// Which hook runtimes a compile pass should load.
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HookKindFilter {
-    All,
-    #[cfg(feature = "scripting")]
-    RhaiOnly,
-    #[cfg(feature = "wasm-hooks")]
-    WasmOnly,
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-impl HookKindFilter {
-    fn includes(self, src: &crate::config::RhaiScriptSource) -> bool {
-        match self {
-            Self::All => true,
-            #[cfg(feature = "scripting")]
-            Self::RhaiOnly => !src.is_wasm(),
-            #[cfg(feature = "wasm-hooks")]
-            Self::WasmOnly => src.is_wasm(),
-        }
-    }
-}
-
-/// Shared inputs for compiling every hook in a spec.
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-struct HookCompileCtx<'a> {
-    redactor: &'a Redactor,
-    filter: HookKindFilter,
-    #[cfg(feature = "wasm-hooks")]
-    preloaded_wasm: Option<&'a PreloadedWasmModules>,
-    cache: HashMap<(String, u64), Arc<CompiledHook>>,
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-impl<'a> HookCompileCtx<'a> {
-    fn new(
-        redactor: &'a Redactor,
-        filter: HookKindFilter,
-        #[cfg(feature = "wasm-hooks")] preloaded_wasm: Option<&'a PreloadedWasmModules>,
-    ) -> Self {
-        Self {
-            redactor,
-            filter,
-            #[cfg(feature = "wasm-hooks")]
-            preloaded_wasm,
-            cache: HashMap::new(),
-        }
-    }
-
-    /// Compile one hook value (cached by source / module hash and fuel budget).
-    fn compile_source(
-        &mut self,
-        src: &crate::config::RhaiScriptSource,
-        hook_path: &str,
-        effective_max_ops: u64,
-    ) -> Result<Arc<CompiledHook>, RunnerError> {
-        src.check_shape().map_err(|(suffix, message)| {
-            RunnerError::Config(ConfigError::SemanticValidation {
-                instance_path: format!("{hook_path}{suffix}"),
-                message: message.to_string(),
-            })
-        })?;
-        if src.is_wasm() {
-            #[cfg(feature = "wasm-hooks")]
-            {
-                let bytes = load_wasm_module_bytes(src, hook_path, self.preloaded_wasm)?;
-                let key = (
-                    format!("wasm:{}", crate::scripting::sha256_hex_bytes(&bytes)),
-                    effective_max_ops,
-                );
-                if let Some(cached) = self.cache.get(&key) {
-                    return Ok(Arc::clone(cached));
-                }
-                let compiled =
-                    WasmHook::compile(&bytes, WasmHookConfig::with_max_fuel(effective_max_ops))?;
-                let arc = Arc::new(CompiledHook::Wasm(compiled));
-                self.cache.insert(key, Arc::clone(&arc));
-                return Ok(arc);
-            }
-            #[cfg(not(feature = "wasm-hooks"))]
-            return Err(RunnerError::Config(ConfigError::UnsupportedFeature {
-                feature: "wasm-hooks",
-                capability: "wasm_hooks",
-                path: hook_path.to_string(),
-            }));
-        }
-        #[cfg(feature = "scripting")]
-        {
-            let script = load_rhai_script_source(src, hook_path)?;
-            let key = (format!("rhai:{script}"), effective_max_ops);
-            if let Some(cached) = self.cache.get(&key) {
-                return Ok(Arc::clone(cached));
-            }
-            let compiled = RhaiHook::compile(
-                &script,
-                RhaiHookConfig::with_max_operations(effective_max_ops),
-            )
-            .map_err(|e| RunnerError::Scripting(scrub_rhai_error(e, self.redactor)))?;
-            let arc = Arc::new(CompiledHook::Rhai(compiled));
-            self.cache.insert(key, Arc::clone(&arc));
-            Ok(arc)
-        }
-        #[cfg(not(feature = "scripting"))]
-        {
-            let _ = (self.redactor, effective_max_ops);
-            Err(RunnerError::Config(ConfigError::UnsupportedFeature {
-                feature: "scripting",
-                capability: "hooks",
-                path: hook_path.to_string(),
-            }))
-        }
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn compile_single_hook(
-    src_opt: Option<&crate::config::RhaiScriptSource>,
-    hook_field: &str,
-    effective_max_ops: u64,
-    step_path: &str,
-    scenario_name: &str,
-    step_index_by_name: &HashMap<String, usize>,
-    hooks: &mut HookCompileCtx<'_>,
-) -> Result<Option<Arc<CompiledHook>>, RunnerError> {
-    let Some(src) = src_opt.filter(|src| hooks.filter.includes(src)) else {
-        return Ok(None);
-    };
-    let hook_path = format!("{step_path}/hooks/{hook_field}");
-    let hook = hooks.compile_source(src, &hook_path, effective_max_ops)?;
-    for target in hook.static_jump_targets() {
-        if !step_index_by_name.contains_key(&target) {
-            return Err(RunnerError::Config(ConfigError::SemanticValidation {
-                instance_path: hook_path,
-                message: format!(
-                    "rhai hook jump target '{target}' does not match any named step in scenario '{scenario_name}'"
-                ),
-            }));
-        }
-    }
-    Ok(Some(hook))
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-struct CompiledStepHooks {
-    before_request: Option<Arc<CompiledHook>>,
-    after_response: Option<Arc<CompiledHook>>,
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn compile_step_hooks(
-    spec_hooks: Option<&crate::config::HooksConfig>,
-    step_hooks: Option<&crate::config::HooksConfig>,
-    operator_cap: Option<u64>,
-    step_path: &str,
-    scenario_name: &str,
-    step_index_by_name: &HashMap<String, usize>,
-    hooks: &mut HookCompileCtx<'_>,
-) -> Result<CompiledStepHooks, RunnerError> {
-    let before_src = step_hooks
-        .and_then(|h| h.before_request.as_ref())
-        .or_else(|| spec_hooks.and_then(|h| h.before_request.as_ref()));
-    let after_src = step_hooks
-        .and_then(|h| h.after_response.as_ref())
-        .or_else(|| spec_hooks.and_then(|h| h.after_response.as_ref()));
-    let spec_cap = step_hooks
-        .and_then(|h| h.max_operations)
-        .or_else(|| spec_hooks.and_then(|h| h.max_operations));
-
-    let effective_max_ops =
-        resolve_effective_max_hook_operations(operator_cap, spec_cap, step_path)?;
-
-    let before_request = compile_single_hook(
-        before_src,
-        "before_request",
-        effective_max_ops,
-        step_path,
-        scenario_name,
-        step_index_by_name,
-        hooks,
-    )?;
-    let after_response = compile_single_hook(
-        after_src,
-        "after_response",
-        effective_max_ops,
-        step_path,
-        scenario_name,
-        step_index_by_name,
-        hooks,
-    )?;
-    Ok(CompiledStepHooks {
-        before_request,
-        after_response,
-    })
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn validate_spec_hooks_filtered(
-    spec: &Spec,
-    hooks: &mut HookCompileCtx<'_>,
-) -> Result<(), RunnerError> {
-    for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
-        let mut step_index_by_name = HashMap::with_capacity(sc.steps.len());
-        for (st_idx, st) in sc.steps.iter().enumerate() {
-            if let Some(name) = st.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                step_index_by_name.entry(name.to_string()).or_insert(st_idx);
-            }
-        }
-        for (st_idx, st) in sc.steps.iter().enumerate() {
-            let path = format!("/scenarios/{sc_idx}/steps/{st_idx}");
-            let _ = compile_step_hooks(
-                spec.hooks.as_ref(),
-                st.hooks.as_ref(),
-                None,
-                &path,
-                &sc.name,
-                &step_index_by_name,
-                hooks,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Compile and statically validate all Rhai hooks (including `.rhai` file readability/size
-/// and `jump_to` target step names) across `spec` without creating a full [`ScenarioRunner`].
-/// WASM hook values are skipped (see [`validate_spec_wasm_hooks`]).
-#[cfg(feature = "scripting")]
-pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
-    let mut hooks = HookCompileCtx::new(
-        redactor,
-        HookKindFilter::RhaiOnly,
-        #[cfg(feature = "wasm-hooks")]
-        None,
-    );
-    validate_spec_hooks_filtered(spec, &mut hooks)
-}
-
-/// Load and compile every WASM hook value (`wasm_path` file readability / size, `wasm_inline`
-/// base64 and 1 MiB cap, ABI v1 imports/exports, store limits) across `spec` without creating a
-/// full [`ScenarioRunner`]. Rhai hook values are skipped (see `validate_spec_rhai_hooks`).
-///
-/// # Errors
-///
-/// [`RunnerError::WasmHook`] for module errors (never containing module bytes) or
-/// [`RunnerError::Config`] for unreadable paths / invalid hook shapes.
-#[cfg(feature = "wasm-hooks")]
-pub fn validate_spec_wasm_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
-    let mut hooks = HookCompileCtx::new(redactor, HookKindFilter::WasmOnly, None);
-    validate_spec_hooks_filtered(spec, &mut hooks)?;
-    // Scenario steps are covered above; also validate the spec-level, setup, teardown and
-    // `auth.step` hook blocks so a broken module there fails at validate time, not at run.
-    for (block_path, block) in crate::config::spec_hooks_blocks(spec) {
-        if block_path.starts_with("/scenarios/") {
-            continue;
-        }
-        let max_ops =
-            resolve_effective_max_hook_operations(None, block.max_operations, &block_path)?;
-        for (field, src) in [
-            ("before_request", block.before_request.as_ref()),
-            ("after_response", block.after_response.as_ref()),
-        ] {
-            if let Some(src) = src.filter(|src| hooks.filter.includes(src)) {
-                hooks.compile_source(src, &format!("{block_path}/{field}"), max_ops)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-enum HookStepControl {
-    Proceed,
-    SkipStep,
-    JumpTo(usize),
-    AbortIteration(String),
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn resolve_hook_branch_control(
-    branch: BranchAction,
-    scenario: &CompiledScenario,
-    jump_count: &mut usize,
-) -> HookStepControl {
-    match branch {
-        BranchAction::Continue => HookStepControl::Proceed,
-        BranchAction::SkipStep => HookStepControl::SkipStep,
-        BranchAction::AbortIteration(reason) => HookStepControl::AbortIteration(reason),
-        BranchAction::JumpToStep(target) => {
-            let Some(&target_idx) = scenario.step_index_by_name.get(&target) else {
-                return HookStepControl::AbortIteration(format!(
-                    "rhai hook jump target '{target}' does not match any named step in scenario '{}'",
-                    scenario.name
-                ));
-            };
-            *jump_count += 1;
-            if *jump_count > MAX_STEP_JUMPS_PER_ITERATION {
-                return HookStepControl::AbortIteration(format!(
-                    "rhai hook exceeded maximum of {MAX_STEP_JUMPS_PER_ITERATION} step jumps per iteration"
-                ));
-            }
-            HookStepControl::JumpTo(target_idx)
-        }
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn template_ctx_to_btree(
-    ctx: &crate::feeders::template::TemplateContext,
-) -> BTreeMap<String, String> {
-    ctx.iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn pairs_to_btree(pairs: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for (k, v) in pairs {
-        map.insert(k.clone(), v.clone());
-    }
-    map
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn btree_to_header_map(headers: &BTreeMap<String, String>) -> Result<HeaderMap, LifecycleError> {
-    let mut out = HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers {
-        let hdr_name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|e| LifecycleError::InvalidHeader {
-                name: name.clone(),
-                detail: e.to_string(),
-            })?;
-        let hdr_val = HeaderValue::from_str(value).map_err(|e| LifecycleError::InvalidHeader {
-            name: name.clone(),
-            detail: e.to_string(),
-        })?;
-        out.insert(hdr_name, hdr_val);
-    }
-    Ok(out)
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn taint_hook_vars(
-    prev_vars: &BTreeMap<String, String>,
-    new_vars: &BTreeMap<String, String>,
-    taint_guard: &mut EphemeralTaintGuard<'_>,
-) {
-    for (k, v) in new_vars {
-        if prev_vars.get(k) != Some(v) {
-            taint_guard.taint_header_secret(k, v);
-        }
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn sync_hook_vars_into_ctx(
-    prev_vars: &BTreeMap<String, String>,
-    new_vars: &BTreeMap<String, String>,
-    ctx: &mut crate::feeders::template::TemplateContext,
-    taint_guard: &mut EphemeralTaintGuard<'_>,
-) {
-    for (k, v) in new_vars {
-        if prev_vars.get(k) != Some(v) {
-            taint_guard.taint_header_secret(k, v);
-            ctx.insert(k.clone(), v.clone());
-        }
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn taint_hook_headers(
-    headers: &BTreeMap<String, String>,
-    taint_guard: &mut EphemeralTaintGuard<'_>,
-) {
-    for (k, v) in headers {
-        taint_guard.taint_header_secret(k, v);
-    }
-}
-
-/// Runtime re-check of the MCP sandbox toggles for the hook's runtime.
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn hook_runtime_allowed(rt: &RunnerRuntime, hook: &CompiledHook) -> Result<(), String> {
-    match hook {
-        #[cfg(feature = "scripting")]
-        CompiledHook::Rhai(_) => {
-            if !rt.allow_scripting.load(Ordering::Relaxed) {
-                return Err(RhaiHookError::McpSandboxRejected.to_string());
-            }
-        }
-        #[cfg(feature = "wasm-hooks")]
-        CompiledHook::Wasm(_) => {
-            if !rt.allow_wasm.load(Ordering::Relaxed) {
-                return Err(WasmHookError::McpSandboxRejected.to_string());
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn invoke_before_request(
-    rt: &RunnerRuntime,
-    scenario: &CompiledScenario,
-    hook: &CompiledHook,
-    mut hook_req: HookRequest,
-    ctx: &mut crate::feeders::template::TemplateContext,
-    taint_guard: &mut EphemeralTaintGuard<'_>,
-    jump_count: &mut usize,
-) -> Result<(HookRequest, HookStepControl), String> {
-    hook_runtime_allowed(rt, hook)?;
-    let prev_vars = hook_req.vars.clone();
-    match hook.run_before_request(&mut hook_req) {
-        Ok(branch) => {
-            sync_hook_vars_into_ctx(&prev_vars, &hook_req.vars, ctx, taint_guard);
-            taint_hook_headers(&hook_req.headers, taint_guard);
-            let ctrl = resolve_hook_branch_control(branch, scenario, jump_count);
-            Ok((hook_req, ctrl))
-        }
-        Err(err) => {
-            taint_hook_vars(&prev_vars, &hook_req.vars, taint_guard);
-            taint_hook_headers(&hook_req.headers, taint_guard);
-            Err(taint_guard.scrub_str(&err.to_string()))
-        }
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-fn invoke_after_response(
-    rt: &RunnerRuntime,
-    scenario: &CompiledScenario,
-    hook: &CompiledHook,
-    mut hook_resp: HookResponse,
-    ctx: &mut crate::feeders::template::TemplateContext,
-    taint_guard: &mut EphemeralTaintGuard<'_>,
-    jump_count: &mut usize,
-) -> Result<HookStepControl, String> {
-    hook_runtime_allowed(rt, hook)?;
-    let prev_vars = hook_resp.vars.clone();
-    match hook.run_after_response(&mut hook_resp) {
-        Ok(branch) => {
-            sync_hook_vars_into_ctx(&prev_vars, &hook_resp.vars, ctx, taint_guard);
-            Ok(resolve_hook_branch_control(branch, scenario, jump_count))
-        }
-        Err(err) => {
-            taint_hook_vars(&prev_vars, &hook_resp.vars, taint_guard);
-            Err(taint_guard.scrub_str(&err.to_string()))
-        }
-    }
-}
-
-#[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-#[allow(clippy::too_many_arguments)]
-fn record_pre_dispatch_hook_error(
-    rt: &RunnerRuntime,
-    scenario_idx: usize,
-    stamp: PhaseStamp,
-    taint_guard: &EphemeralTaintGuard<'_>,
-    scenario: &CompiledScenario,
-    step: &CompiledScenarioStep,
-    method: &str,
-    url: &str,
-    error: &str,
-    req_hdrs: &[(String, String)],
-    req_body: Option<&[u8]>,
-) {
-    rt.http_reqs_total.fetch_add(1, Ordering::Relaxed);
-    rt.scenario_metrics[scenario_idx]
-        .http_reqs_total
-        .fetch_add(1, Ordering::Relaxed);
-    rt.status_transport_error.fetch_add(1, Ordering::Relaxed);
-    record_step_error(
-        rt,
-        scenario_idx,
-        taint_guard,
-        &scenario.name,
-        &step.compiled.label,
-        method,
-        url,
-        None,
-        error,
-        req_hdrs,
-        req_body,
-        &[],
-        None,
-    );
-    record_agg_counters(
-        &rt.histogram_aggregator,
-        stamp,
-        CounterDelta {
-            http_reqs_total: 1,
-            http_req_failed: 1,
-            ..Default::default()
-        },
-    );
-    if let Some(tracker) = &rt.abort_on
-        && tracker.record(true)
-    {
-        rt.shutdown_signal.trigger_graceful_stop();
-    }
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {

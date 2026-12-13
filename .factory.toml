@@ -4,9 +4,14 @@ default_base_branch = "main"
 
 [commands]
 verify_fast = "just test-fast"
-verify_full = "env KEEP_CACHE=1 just verify"
+verify_full = "just verify"
 lint_cmd = "python3 scripts/lint-invariants.py"
 # clean_cmd intentionally omitted: sfa removes worktrees directly without running redundant cargo clean.
+
+[commands.env]
+KEEP_CACHE = "1"
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_BUILD_JOBS = "2"
 
 [limits]
 max_waves = 12
@@ -14,9 +19,12 @@ max_parallel_stories = 2
 max_retries_per_story = 2
 max_fix_attempts = 2
 max_review_rounds = 2
+max_victory_rounds = 2
 agent_timeout_minutes = 30
 max_wall_clock_minutes = 120
 command_timeout_seconds = 1800
+min_free_disk_gb = 5
+allow_panel_auto_resolve = true
 
 [guardrails]
 extra_protected_paths = [".gitleaks.toml", "SECURITY.md", "rust-toolchain.toml", "Dockerfile*"]
@@ -28,3 +36,21 @@ enabled = false
 story_worker = "inherit"
 fixer = "inherit"
 reviewer = "inherit"
+
+[review]
+sharded_lenses = true
+run_ratchet_on_delivery = true
+pass1_provider = "antigravity"
+pass1_model = "gemini-4-neon"
+pass1_effort = "high"
+fixer_provider = "antigravity"
+fixer_model = "inherit"
+fixer_effort = "medium"
+victory_provider = "codex"
+victory_model = "gpt-6.2-sol"
+victory_effort = "high"
+
+[delivery]
+auto_merge = true
+merge_method = "squash"
+delete_branch = true

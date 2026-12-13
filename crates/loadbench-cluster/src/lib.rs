@@ -117,6 +117,40 @@ pub mod pb {
         }
     }
 
+    impl From<loadbench_core::config::CompiledFeatures> for CompiledFeatures {
+        fn from(features: loadbench_core::config::CompiledFeatures) -> Self {
+            Self {
+                protocols: features.protocols,
+                http3: features.http3,
+                telemetry: features.telemetry,
+                scripting: features.scripting,
+                llm: features.llm,
+                m5_spec: features.m5_spec,
+                wasm_hooks: features.wasm_hooks,
+                feeder_sharding: true,
+                object_store: features.object_store,
+                ceiling_presence: features.ceiling_presence,
+                per_phase_sharding: true,
+            }
+        }
+    }
+
+    impl From<&CompiledFeatures> for loadbench_core::config::CompiledFeatures {
+        fn from(features: &CompiledFeatures) -> Self {
+            Self {
+                protocols: features.protocols,
+                http3: features.http3,
+                telemetry: features.telemetry,
+                scripting: features.scripting,
+                llm: features.llm,
+                m5_spec: features.m5_spec,
+                wasm_hooks: features.wasm_hooks,
+                object_store: features.object_store,
+                ceiling_presence: features.ceiling_presence,
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;

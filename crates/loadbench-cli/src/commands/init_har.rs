@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use loadbench_core::importers::har;
 
-pub use super::init::finalize_imported_yaml;
+use super::init::finalize_imported_yaml;
 
 /// Execute `loadbench init --from-har <path.har> [-o loadbench.yaml]`.
 pub fn run_init_from_har(har_path: &Path, output: Option<&Path>) -> ExitCode {

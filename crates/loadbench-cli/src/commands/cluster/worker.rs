@@ -15,7 +15,7 @@ use loadbench_core::safety::OperatorCliOverrides;
 use tokio::sync::watch;
 
 use super::exit_code_for_cluster_error;
-use crate::commands::run::load_tls_ca_pem;
+use crate::commands::common::load_tls_ca_pem;
 
 /// Arguments for `loadbench worker`.
 #[derive(Debug, Clone, Args)]

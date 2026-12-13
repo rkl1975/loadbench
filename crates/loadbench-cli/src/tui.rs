@@ -659,7 +659,7 @@ pub async fn run_with_tui(
     runner: Arc<ScenarioRunner>,
     target: String,
     sigint: &crate::exit_codes::SigintLatch,
-) -> Result<RunSummary, crate::commands::run::RunOutcomeError> {
+) -> Result<RunSummary, crate::commands::common::RunOutcomeError> {
     let forwarder = sigint.forward_to(Arc::clone(runner.shutdown_signal()));
     if !is_interactive_tty() {
         // No TUI: still `run(false)` + the latch's forwarder, so no SIGINT is missed or
@@ -667,7 +667,7 @@ pub async fn run_with_tui(
         return runner
             .run(false)
             .await
-            .map_err(crate::commands::run::RunOutcomeError::Runner);
+            .map_err(crate::commands::common::RunOutcomeError::Runner);
     }
 
     let controller: Arc<dyn TuiController> =
@@ -687,8 +687,8 @@ pub async fn run_with_tui(
     let joined = run_handle.await;
     drop(forwarder);
     match joined {
-        Ok(inner) => inner.map_err(crate::commands::run::RunOutcomeError::Runner),
-        Err(join_err) => Err(crate::commands::run::RunOutcomeError::Other(
+        Ok(inner) => inner.map_err(crate::commands::common::RunOutcomeError::Runner),
+        Err(join_err) => Err(crate::commands::common::RunOutcomeError::Other(
             join_err.to_string(),
         )),
     }

@@ -12,17 +12,18 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use crate::protocols::{GraphQlWsOutcome, GrpcStreamOutcome};
 use crate::safety::EphemeralTaintGuard;
 
-use super::super::hooks::{
-    HookResponse, HookStepControl, invoke_after_response, pairs_to_btree, template_ctx_to_btree,
-};
 #[cfg(feature = "protocols")]
-use super::super::record_agg_samples;
-use super::super::runtime::{RunnerRuntime, ScenarioMetricsRuntime};
-use super::super::types::{CompiledScenario, CompiledScenarioStep};
-use super::super::{
+use super::super::helpers::record_agg_samples;
+use super::super::helpers::{
     record_agg_counters, record_agg_sample, record_latency, record_step_error,
     record_step_error_with_count, taint_and_apply_extracts, taint_secret_extracts,
 };
+use super::super::hooks::{
+    HookResponse, HookStepControl, invoke_after_response, pairs_to_btree, template_ctx_to_btree,
+};
+use super::super::runtime::{RunnerRuntime, ScenarioMetricsRuntime};
+use super::super::types::{CompiledScenario, CompiledScenarioStep, SmokeStepTrace};
+use super::{SmokeStepCtx, StepDispatchFlow};
 
 pub(in super::super) enum StepPostOutcome {
     Continue,
@@ -418,6 +419,213 @@ fn record_extra_series(
     }
 }
 
+/// Post-response outcome for a single `--smoke` step, routed through the shared
+/// `after_response` hook, secret tainting, extraction, and check pipeline.
+pub(super) struct SmokeResponseOutcome<'a, F, S>
+where
+    F: FnOnce(Option<&Value>) -> StepCheckResult,
+    S: Fn(&EphemeralTaintGuard<'_>) -> Option<String>,
+{
+    pub(super) method: String,
+    pub(super) url: &'a str,
+    pub(super) status: Option<u16>,
+    pub(super) hook_status: u16,
+    pub(super) duration_ms: f64,
+    pub(super) req_hdrs: &'a [(String, String)],
+    pub(super) resp_hdrs: Vec<(String, String)>,
+    pub(super) resp_body_bytes: Option<&'a [u8]>,
+    pub(super) json_body: Option<Value>,
+    pub(super) hook_taint_json_override: Option<Value>,
+    pub(super) hook_body_override: Option<String>,
+    pub(super) include_snippet_on_hook_abort: bool,
+    pub(super) make_body_snip: S,
+    pub(super) check_fn: F,
+}
+
+/// Shared `after_response` hook invocation used by both Load and Smoke modes.
+#[allow(clippy::too_many_arguments)]
+fn invoke_step_after_response_hook(
+    rt: &RunnerRuntime,
+    scenario: &CompiledScenario,
+    step: &CompiledScenarioStep,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    jump_count: &mut usize,
+    hook_status: u16,
+    resp_hdrs: &[(String, String)],
+    resp_body_bytes: Option<&[u8]>,
+    json_body: Option<&Value>,
+    hook_taint_json_override: Option<&Value>,
+    hook_body_override: Option<String>,
+) -> Result<HookStepControl, String> {
+    // Hooks can abort before extraction runs; taint secret extracts first.
+    let taint_json = hook_taint_json_override.or(json_body);
+    taint_secret_extracts(taint_guard, &step.compiled.extracts, resp_hdrs, taint_json);
+    let body_str = hook_body_override.unwrap_or_else(|| {
+        resp_body_bytes
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
+    });
+    let hook_resp = HookResponse {
+        status: hook_status,
+        headers: pairs_to_btree(resp_hdrs),
+        body: body_str,
+        vars: template_ctx_to_btree(ctx),
+    };
+    invoke_after_response(
+        rt,
+        scenario,
+        &step.hooks,
+        hook_resp,
+        ctx,
+        taint_guard,
+        jump_count,
+    )
+}
+
+/// Shared secret-tainting extraction and check evaluation used by both Load and Smoke modes.
+fn evaluate_step_extracts_and_checks<F>(
+    step: &CompiledScenarioStep,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    resp_hdrs: &[(String, String)],
+    json_body: Option<&Value>,
+    check_fn: F,
+) -> (
+    Option<crate::engine::lifecycle::LifecycleError>,
+    StepCheckResult,
+)
+where
+    F: FnOnce(Option<&Value>) -> StepCheckResult,
+{
+    // Extract and taint `secret: true` fields before recording any step errors
+    // so check failures on the same step scrub raw secrets.
+    let extract_err = taint_and_apply_extracts(
+        taint_guard,
+        ctx,
+        &step.compiled.label,
+        &step.compiled.extracts,
+        json_body,
+        resp_hdrs,
+    );
+    let check_res = check_fn(json_body);
+    (extract_err, check_res)
+}
+
+/// Unified post-response hook, extraction, check, and trace recording for `--smoke` steps.
+pub(super) fn finish_smoke_response<F, S>(
+    exec: &mut SmokeStepCtx<'_, '_>,
+    outcome: SmokeResponseOutcome<'_, F, S>,
+) -> StepDispatchFlow
+where
+    F: FnOnce(Option<&Value>) -> StepCheckResult,
+    S: Fn(&EphemeralTaintGuard<'_>) -> Option<String>,
+{
+    let SmokeResponseOutcome {
+        method,
+        url,
+        status,
+        hook_status,
+        duration_ms,
+        req_hdrs,
+        resp_hdrs,
+        resp_body_bytes,
+        json_body,
+        hook_taint_json_override,
+        hook_body_override,
+        include_snippet_on_hook_abort,
+        make_body_snip,
+        check_fn,
+    } = outcome;
+
+    let mut after_jump: Option<usize> = None;
+    let mut after_skip = false;
+    if exec.st.hooks.has_after_response() {
+        match invoke_step_after_response_hook(
+            exec.rt,
+            exec.sc,
+            exec.st,
+            exec.ctx,
+            exec.taint_guard,
+            exec.jump_count,
+            hook_status,
+            &resp_hdrs,
+            resp_body_bytes,
+            json_body.as_ref(),
+            hook_taint_json_override.as_ref(),
+            hook_body_override,
+        ) {
+            Ok(HookStepControl::Proceed) => {}
+            Ok(HookStepControl::SkipStep) => {
+                after_skip = true;
+            }
+            Ok(HookStepControl::JumpTo(next_idx)) => {
+                after_jump = Some(next_idx);
+            }
+            Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
+                let snip = if include_snippet_on_hook_abort {
+                    make_body_snip(exec.taint_guard)
+                } else {
+                    None
+                };
+                exec.push_response_error_trace(
+                    method,
+                    url,
+                    status,
+                    duration_ms,
+                    req_hdrs,
+                    &resp_hdrs,
+                    snip,
+                    &reason,
+                );
+                return StepDispatchFlow::BreakLoop;
+            }
+        }
+    }
+
+    let skip_eval = after_skip || after_jump.is_some();
+    let mut step_err = None;
+    if !skip_eval {
+        let (extract_err, check_res) = evaluate_step_extracts_and_checks(
+            exec.st,
+            exec.ctx,
+            exec.taint_guard,
+            &resp_hdrs,
+            json_body.as_ref(),
+            check_fn,
+        );
+        match check_res {
+            StepCheckResult::Passed => {}
+            StepCheckResult::CheckFailed(msg) | StepCheckResult::ProtocolStatusFailed(msg) => {
+                *exec.all_ok = false;
+                step_err = Some(exec.taint_guard.scrub_str(&msg));
+            }
+        }
+        if let Some(ext_err) = extract_err {
+            *exec.all_ok = false;
+            step_err = Some(exec.taint_guard.scrub_str(&ext_err.to_string()));
+        }
+    }
+
+    exec.trace_steps.push(SmokeStepTrace {
+        scenario: exec.sc.name.clone(),
+        step: exec.taint_guard.scrub_url(&exec.st.compiled.label),
+        method,
+        url: exec.taint_guard.scrub_url(url),
+        status,
+        duration_ms,
+        request_headers: exec.taint_guard.scrub_headers(req_hdrs),
+        response_headers: exec.taint_guard.scrub_headers(&resp_hdrs),
+        response_body_snippet: make_body_snip(exec.taint_guard),
+        error: step_err,
+    });
+    if let Some(next_idx) = after_jump {
+        *exec.step_idx = next_idx;
+        return StepDispatchFlow::NextStep;
+    }
+    StepDispatchFlow::Continue
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_after_response_hook(
     ac: &StepAccountingCtx<'_>,
@@ -430,36 +638,22 @@ fn run_after_response_hook(
     hook_taint_json_override: Option<&Value>,
     hook_body_override: Option<String>,
 ) -> Option<StepPostOutcome> {
-    // Hooks can abort before extraction runs; taint secret extracts first.
-    let taint_json = hook_taint_json_override.or(json_body);
-    taint_secret_extracts(
-        state.taint_guard,
-        &ac.step.compiled.extracts,
-        resp_hdrs,
-        taint_json,
-    );
-    let body_str = hook_body_override.unwrap_or_else(|| {
-        resp_body_bytes
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default()
-    });
-    let hook_resp = HookResponse {
-        status: hook_status,
-        headers: pairs_to_btree(resp_hdrs),
-        body: body_str,
-        vars: template_ctx_to_btree(state.ctx),
-    };
-    match invoke_after_response(
+    match invoke_step_after_response_hook(
         ac.rt,
         ac.scenario,
-        &ac.step.hooks,
-        hook_resp,
+        ac.step,
         state.ctx,
         state.taint_guard,
         state.jump_count,
+        hook_status,
+        resp_hdrs,
+        resp_body_bytes,
+        json_body,
+        hook_taint_json_override,
+        hook_body_override,
     ) {
         Ok(HookStepControl::Proceed) => None,
-        Ok(HookStepControl::SkipStep) => {
+        Ok(ctrl @ (HookStepControl::SkipStep | HookStepControl::JumpTo(_))) => {
             record_agg_counters(
                 &ac.rt.histogram_aggregator,
                 ac.stamp,
@@ -476,27 +670,11 @@ fn run_after_response_hook(
                 ac.rt.shutdown_signal.trigger_graceful_stop();
                 return Some(StepPostOutcome::BreakLoop);
             }
-            *state.step_idx += 1;
-            Some(StepPostOutcome::NextStep)
-        }
-        Ok(HookStepControl::JumpTo(next_idx)) => {
-            record_agg_counters(
-                &ac.rt.histogram_aggregator,
-                ac.stamp,
-                CounterDelta {
-                    http_reqs_total: ac.http_reqs_total,
-                    retries_total: ac.retries_total,
-                    http_req_failed: 0,
-                    policy_throttled_total: 0,
-                },
-            );
-            if let Some(tracker) = &ac.rt.abort_on
-                && tracker.record(false)
-            {
-                ac.rt.shutdown_signal.trigger_graceful_stop();
-                return Some(StepPostOutcome::BreakLoop);
+            match ctrl {
+                HookStepControl::SkipStep => *state.step_idx += 1,
+                HookStepControl::JumpTo(next_idx) => *state.step_idx = next_idx,
+                HookStepControl::Proceed | HookStepControl::AbortIteration(_) => unreachable!(),
             }
-            *state.step_idx = next_idx;
             Some(StepPostOutcome::NextStep)
         }
         Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
@@ -549,18 +727,16 @@ fn evaluate_checks_and_extracts<F>(
 where
     F: FnOnce(Option<&Value>) -> StepCheckResult,
 {
-    // Extract and taint `secret: true` fields before recording any step errors
-    // so check failures on the same step scrub raw secrets in ErrorRingBuffer.
-    let extract_err = taint_and_apply_extracts(
-        state.taint_guard,
+    let (extract_err, check_res) = evaluate_step_extracts_and_checks(
+        ac.step,
         state.ctx,
-        &ac.step.compiled.label,
-        &ac.step.compiled.extracts,
-        json_body,
+        state.taint_guard,
         resp_hdrs,
+        json_body,
+        check_fn,
     );
 
-    match check_fn(json_body) {
+    match check_res {
         StepCheckResult::Passed => {}
         StepCheckResult::CheckFailed(msg) => {
             *state.step_failed = true;

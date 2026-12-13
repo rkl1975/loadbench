@@ -22,20 +22,40 @@ use crate::protocols::{
 use crate::safety::EphemeralTaintGuard;
 use crate::transport::TimeoutPhase;
 
-use super::super::hooks::{
-    HookRequest, HookResponse, HookStepControl, btree_to_header_map, invoke_after_response,
-    invoke_before_request, pairs_to_btree, record_pre_dispatch_hook_error, template_ctx_to_btree,
+use super::super::helpers::{
+    AtomicCounterGuard, parse_retry_after, taint_step_request_headers, truncate_utf8, wait_for_stop,
 };
+use super::super::hooks::{HookRequest, btree_to_header_map};
 use super::super::runtime::{CachedWsConnection, WsRuntimeState};
-use super::super::types::SmokeStepTrace;
-use super::super::{
-    AtomicCounterGuard, parse_retry_after, taint_and_apply_extracts, taint_secret_extracts,
-    taint_step_request_headers, truncate_utf8, wait_for_stop,
-};
 use super::{
-    ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeStepCtx, StepCheckResult, StepDispatchFlow,
-    StepOutcome, StepSuccessOutcome,
+    BeforeHookInput, ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeResponseOutcome,
+    SmokeStepCtx, StepCheckResult, StepDispatchFlow, StepOutcome, StepSuccessOutcome,
 };
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ws_before_hook(
+    uri: &mut Uri,
+    url: &mut String,
+    req_headers: &mut HeaderMap,
+    payload: &mut WsFramePayload,
+    target_base: &str,
+    orig_path: &str,
+    orig_body: &str,
+    mutated: HookRequest,
+) -> Result<(), LifecycleError> {
+    if mutated.path != orig_path {
+        *url = join_target_and_path(target_base, &mutated.path);
+        *uri = url.parse::<Uri>().map_err(|e| LifecycleError::InvalidUri {
+            uri: url.clone(),
+            detail: e.to_string(),
+        })?;
+    }
+    *req_headers = btree_to_header_map(&mutated.headers)?;
+    if mutated.body != orig_body {
+        *payload = replace_ws_payload(payload, mutated.body)?;
+    }
+    Ok(())
+}
 
 enum WsAttemptError {
     Interrupted,
@@ -62,7 +82,6 @@ pub(super) async fn execute_ws_step_smoke(
     ping_interval: Option<Duration>,
     send_interval: Option<Duration>,
 ) -> StepDispatchFlow {
-    #[allow(unused_mut)]
     let (mut uri, mut req_headers, mut payload, mut url) = match exec
         .st
         .compiled
@@ -87,59 +106,34 @@ pub(super) async fn execute_ws_step_smoke(
             .path_and_query()
             .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
         let orig_body = ws_payload_text(&payload);
-        let hook_req = HookRequest {
+        let target_base = exec
+            .st
+            .compiled
+            .target_base(&exec.rt.target_base)
+            .to_string();
+        let input = BeforeHookInput {
             method: "WS".to_string(),
-            path: orig_path.clone(),
-            headers: pairs_to_btree(&req_hdrs),
-            body: orig_body.clone(),
-            vars: template_ctx_to_btree(exec.ctx),
+            url: url.clone(),
+            orig_path: orig_path.clone(),
+            req_hdrs: &req_hdrs,
+            orig_body: orig_body.clone(),
+            req_body_for_error: None,
         };
-        match invoke_before_request(
-            exec.rt,
-            exec.sc,
-            &exec.st.hooks,
-            hook_req,
-            exec.ctx,
-            exec.taint_guard,
-            exec.jump_count,
-        ) {
-            Ok((mutated, HookStepControl::Proceed)) => {
-                let apply_res: Result<(), LifecycleError> = (|| {
-                    if mutated.path != orig_path {
-                        url = join_target_and_path(
-                            exec.st.compiled.target_base(&exec.rt.target_base),
-                            &mutated.path,
-                        );
-                        uri = url.parse::<Uri>().map_err(|e| LifecycleError::InvalidUri {
-                            uri: url.clone(),
-                            detail: e.to_string(),
-                        })?;
-                    }
-                    req_headers = btree_to_header_map(&mutated.headers)?;
-                    if mutated.body != orig_body {
-                        payload = replace_ws_payload(&payload, mutated.body)?;
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    exec.push_error_trace("WS", &url, &req_hdrs, &err.to_string());
-                    return StepDispatchFlow::BreakLoop;
-                }
-                req_hdrs = header_map_to_pairs(&req_headers);
-            }
-            Ok((_, HookStepControl::SkipStep)) => {
-                *exec.step_idx += 1;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::JumpTo(next_idx))) => {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => {
-                exec.push_error_trace("WS", &url, &req_hdrs, &reason);
-                return StepDispatchFlow::BreakLoop;
-            }
+        if let Some(flow) = exec.run_before_request_hook(input, |mutated| {
+            apply_ws_before_hook(
+                &mut uri,
+                &mut url,
+                &mut req_headers,
+                &mut payload,
+                &target_base,
+                &orig_path,
+                &orig_body,
+                mutated,
+            )
+        }) {
+            return flow;
         }
+        req_hdrs = header_map_to_pairs(&req_headers);
     }
 
     let sig_rx = exec.rt.shutdown_signal.subscribe();
@@ -166,143 +160,76 @@ pub(super) async fn execute_ws_step_smoke(
     {
         Ok(ws_out) => {
             let resp_hdrs = header_map_to_pairs(&ws_out.upgrade_headers);
-            let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
-                let last_frame = ws_out.last_frame_text.as_deref().map(|s| {
-                    let scrubbed = guard.scrub_str(s);
-                    truncate_utf8(&scrubbed, 512).to_owned()
-                });
-                let summary_json = serde_json::json!({
-                    "frames_sent": ws_out.frames_sent,
-                    "frames_received": ws_out.frames_received,
-                    "pings_sent": ws_out.pings_sent,
-                    "pongs_received": ws_out.pongs_received,
-                    "last_frame": last_frame,
-                });
-                serde_json::to_string(&summary_json)
-                    .ok()
-                    .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
-            };
-
-            let mut after_jump: Option<usize> = None;
-            let mut after_skip = false;
-            if exec.st.hooks.has_after_response() {
-                // Hooks can abort before extraction runs; taint secret extracts first.
-                taint_secret_extracts(
-                    exec.taint_guard,
-                    &exec.st.compiled.extracts,
-                    &resp_hdrs,
+            let json_body: Option<Value> = ws_out
+                .last_frame_payload
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok());
+            let hook_taint_json_override = ws_out
+                .last_frame_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok());
+            let resp_body = ws_out
+                .last_frame_text
+                .clone()
+                .or_else(|| {
                     ws_out
-                        .last_frame_text
+                        .last_frame_payload
                         .as_deref()
-                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                        .as_ref(),
-                );
-                let resp_body = ws_out
-                    .last_frame_text
-                    .clone()
-                    .or_else(|| {
-                        ws_out
-                            .last_frame_payload
-                            .as_deref()
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                    })
-                    .unwrap_or_default();
-                let hook_resp = HookResponse {
-                    status: 101,
-                    headers: pairs_to_btree(&resp_hdrs),
-                    body: resp_body,
-                    vars: template_ctx_to_btree(exec.ctx),
-                };
-                match invoke_after_response(
-                    exec.rt,
-                    exec.sc,
-                    &exec.st.hooks,
-                    hook_resp,
-                    exec.ctx,
-                    exec.taint_guard,
-                    exec.jump_count,
-                ) {
-                    Ok(HookStepControl::Proceed) => {}
-                    Ok(HookStepControl::SkipStep) => {
-                        after_skip = true;
-                    }
-                    Ok(HookStepControl::JumpTo(next_idx)) => {
-                        after_jump = Some(next_idx);
-                    }
-                    Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
-                        let snip = make_body_snip(exec.taint_guard);
-                        exec.push_response_error_trace(
-                            "WS",
-                            &url,
-                            Some(101),
-                            ws_out.total_duration.as_secs_f64() * 1000.0,
-                            &req_hdrs,
-                            &resp_hdrs,
-                            snip,
-                            &reason,
-                        );
-                        return StepDispatchFlow::BreakLoop;
-                    }
-                }
-            }
-
-            let skip_eval = after_skip || after_jump.is_some();
-
-            let mut step_err = None;
-            if !skip_eval {
-                let json_body: Option<Value> = ws_out
-                    .last_frame_payload
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok());
-                let extract_err = taint_and_apply_extracts(
-                    exec.taint_guard,
-                    exec.ctx,
-                    &exec.st.compiled.label,
-                    &exec.st.compiled.extracts,
-                    json_body.as_ref(),
-                    &resp_hdrs,
-                );
-                let gql_check_res = if let Some(gql) = ws_out.graphql.as_ref() {
-                    evaluate_compiled_ws_subscription_checks(
-                        &exec.st.compiled.checks,
-                        gql.events_total,
-                        gql.errored,
-                        gql.error_payload.as_ref(),
-                        json_body.as_ref(),
-                    )
-                } else {
-                    evaluate_compiled_ws_checks(&exec.st.compiled.checks, None, json_body.as_ref())
-                };
-                if let Err(chk_err) = gql_check_res {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&chk_err.to_string()));
-                } else if let Some(msg) = subscription_error(&ws_out) {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&msg));
-                }
-                if let Some(ext_err) = extract_err {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&ext_err.to_string()));
-                }
-            }
-
-            exec.trace_steps.push(SmokeStepTrace {
-                scenario: exec.sc.name.clone(),
-                step: exec.taint_guard.scrub_url(&exec.st.compiled.label),
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                })
+                .unwrap_or_default();
+            let checks = &exec.st.compiled.checks;
+            let ws_ref = &ws_out;
+            exec.finish_response(SmokeResponseOutcome {
                 method: "WS".to_string(),
-                url: exec.taint_guard.scrub_url(&url),
+                url: &url,
                 status: Some(101),
+                hook_status: 101,
                 duration_ms: ws_out.total_duration.as_secs_f64() * 1000.0,
-                request_headers: exec.taint_guard.scrub_headers(&req_hdrs),
-                response_headers: exec.taint_guard.scrub_headers(&resp_hdrs),
-                response_body_snippet: make_body_snip(exec.taint_guard),
-                error: step_err,
-            });
-            if let Some(next_idx) = after_jump {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            StepDispatchFlow::Continue
+                req_hdrs: &req_hdrs,
+                resp_hdrs,
+                resp_body_bytes: None,
+                json_body,
+                hook_taint_json_override,
+                hook_body_override: Some(resp_body),
+                include_snippet_on_hook_abort: true,
+                make_body_snip: |guard: &EphemeralTaintGuard<'_>| {
+                    let last_frame = ws_ref.last_frame_text.as_deref().map(|s| {
+                        let scrubbed = guard.scrub_str(s);
+                        truncate_utf8(&scrubbed, 512).to_owned()
+                    });
+                    let summary_json = serde_json::json!({
+                        "frames_sent": ws_ref.frames_sent,
+                        "frames_received": ws_ref.frames_received,
+                        "pings_sent": ws_ref.pings_sent,
+                        "pongs_received": ws_ref.pongs_received,
+                        "last_frame": last_frame,
+                    });
+                    serde_json::to_string(&summary_json)
+                        .ok()
+                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                },
+                check_fn: move |jb| {
+                    let gql_check_res = if let Some(gql) = ws_ref.graphql.as_ref() {
+                        evaluate_compiled_ws_subscription_checks(
+                            checks,
+                            gql.events_total,
+                            gql.errored,
+                            gql.error_payload.as_ref(),
+                            jb,
+                        )
+                    } else {
+                        evaluate_compiled_ws_checks(checks, None, jb)
+                    };
+                    if let Err(chk_err) = gql_check_res {
+                        StepCheckResult::CheckFailed(chk_err.to_string())
+                    } else if let Some(msg) = subscription_error(ws_ref) {
+                        StepCheckResult::ProtocolStatusFailed(msg)
+                    } else {
+                        StepCheckResult::Passed
+                    }
+                },
+            })
         }
         Err(WsAttemptError::Protocol(ProtocolError::WsUpgradeHttp {
             status,
@@ -343,7 +270,6 @@ pub(super) async fn execute_ws_step_iteration(
     ping_interval: Option<Duration>,
     send_interval: Option<Duration>,
 ) -> StepDispatchFlow {
-    #[allow(unused_mut)]
     let (mut uri, mut req_headers, mut payload, mut url) =
         match exec.step.compiled.render_ws_request(
             exec.step.compiled.target_base(&exec.rt.target_base),
@@ -367,83 +293,34 @@ pub(super) async fn execute_ws_step_iteration(
             .path_and_query()
             .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
         let orig_body = ws_payload_text(&payload);
-        let hook_req = HookRequest {
+        let target_base = exec
+            .step
+            .compiled
+            .target_base(&exec.rt.target_base)
+            .to_string();
+        let input = BeforeHookInput {
             method: "WS".to_string(),
-            path: orig_path.clone(),
-            headers: pairs_to_btree(&req_hdrs),
-            body: orig_body.clone(),
-            vars: template_ctx_to_btree(exec.ctx),
+            url: url.clone(),
+            orig_path: orig_path.clone(),
+            req_hdrs: &req_hdrs,
+            orig_body: orig_body.clone(),
+            req_body_for_error: (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
         };
-        match invoke_before_request(
-            exec.rt,
-            exec.scenario,
-            &exec.step.hooks,
-            hook_req,
-            exec.ctx,
-            exec.taint_guard,
-            exec.jump_count,
-        ) {
-            Ok((mutated, HookStepControl::Proceed)) => {
-                let apply_res: Result<(), LifecycleError> = (|| {
-                    if mutated.path != orig_path {
-                        url = join_target_and_path(
-                            exec.step.compiled.target_base(&exec.rt.target_base),
-                            &mutated.path,
-                        );
-                        uri = url.parse::<Uri>().map_err(|e| LifecycleError::InvalidUri {
-                            uri: url.clone(),
-                            detail: e.to_string(),
-                        })?;
-                    }
-                    req_headers = btree_to_header_map(&mutated.headers)?;
-                    if mutated.body != orig_body {
-                        payload = replace_ws_payload(&payload, mutated.body)?;
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    record_pre_dispatch_hook_error(
-                        exec.rt,
-                        exec.scenario_idx,
-                        exec.stamp,
-                        exec.taint_guard,
-                        exec.scenario,
-                        exec.step,
-                        "WS",
-                        &url,
-                        &err.to_string(),
-                        &req_hdrs,
-                        (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
-                    );
-                    return StepDispatchFlow::BreakLoop;
-                }
-                req_hdrs = header_map_to_pairs(&req_headers);
-            }
-            Ok((_, HookStepControl::SkipStep)) => {
-                *exec.step_idx += 1;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::JumpTo(next_idx))) => {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => {
-                record_pre_dispatch_hook_error(
-                    exec.rt,
-                    exec.scenario_idx,
-                    exec.stamp,
-                    exec.taint_guard,
-                    exec.scenario,
-                    exec.step,
-                    "WS",
-                    &url,
-                    &reason,
-                    &req_hdrs,
-                    (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
-                );
-                return StepDispatchFlow::BreakLoop;
-            }
+        if let Some(flow) = exec.run_before_request_hook(input, |mutated| {
+            apply_ws_before_hook(
+                &mut uri,
+                &mut url,
+                &mut req_headers,
+                &mut payload,
+                &target_base,
+                &orig_path,
+                &orig_body,
+                mutated,
+            )
+        }) {
+            return flow;
         }
+        req_hdrs = header_map_to_pairs(&req_headers);
     }
 
     if let WsFramePayload::GraphQl(sub) = &payload

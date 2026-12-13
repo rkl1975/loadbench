@@ -18,9 +18,9 @@ mod imp {
         RemoteWriteExporter, TelemetrySnapshot, validate_collector_url,
     };
 
+    use super::super::helpers::wait_for_hard_stop;
     use super::super::runtime::RunnerRuntime;
     use super::super::types::{RunnerError, RunnerOptions};
-    use super::super::wait_for_hard_stop;
 
     struct CompiledRemoteWrite {
         endpoint: String,
@@ -306,14 +306,26 @@ mod imp {
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut tasks = Vec::new();
 
-        if let Some(rw) = &tel.remote_write {
+        enum PeriodicExporter {
+            RemoteWrite(Arc<RemoteWriteExporter>),
+            Otlp(Arc<OtlpExporter>),
+        }
+
+        fn spawn_telemetry_exporter_task(
+            rt: &Arc<RunnerRuntime>,
+            snapshot_lock: &Arc<tokio::sync::RwLock<TelemetrySnapshot>>,
+            region: String,
+            interval: Duration,
+            mut rx: watch::Receiver<bool>,
+            exporter: PeriodicExporter,
+        ) -> tokio::task::JoinHandle<()> {
             let rt_c = Arc::clone(rt);
-            let snap_c = Arc::clone(&snapshot_lock);
-            let exporter = Arc::clone(&rw.exporter);
-            let region = tel.region.clone();
-            let interval = rw.interval;
-            let mut rx = stop_rx.clone();
-            tasks.push(tokio::spawn(async move {
+            let snap_c = Arc::clone(snapshot_lock);
+            let label = match &exporter {
+                PeriodicExporter::RemoteWrite(_) => "prometheus_remote_write",
+                PeriodicExporter::Otlp(_) => "otlp",
+            };
+            tokio::spawn(async move {
                 let start = tokio::time::Instant::now() + interval;
                 let mut ticker = tokio::time::interval_at(start, interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -339,63 +351,44 @@ mod imp {
                                     }
                                     continue;
                                 }
-                                res = exporter.export(&snapshot) => res,
+                                res = async {
+                                    match &exporter {
+                                        PeriodicExporter::RemoteWrite(rw) => rw.export(&snapshot).await,
+                                        PeriodicExporter::Otlp(otlp) => otlp.export(&snapshot).await,
+                                    }
+                                } => res,
                             };
                             if let Err(err) = export_res {
                                 rt_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
                                 let scrubbed = rt_c.redactor.scrub_str(&err.to_string());
-                                eprintln!("warning: prometheus_remote_write telemetry export failed: {scrubbed}");
+                                eprintln!("warning: {label} telemetry export failed: {scrubbed}");
                             }
                         }
                     }
                 }
-            }));
+            })
+        }
+
+        if let Some(rw) = &tel.remote_write {
+            tasks.push(spawn_telemetry_exporter_task(
+                rt,
+                &snapshot_lock,
+                tel.region.clone(),
+                rw.interval,
+                stop_rx.clone(),
+                PeriodicExporter::RemoteWrite(Arc::clone(&rw.exporter)),
+            ));
         }
 
         if let Some(otlp) = &tel.otlp {
-            let rt_c = Arc::clone(rt);
-            let snap_c = Arc::clone(&snapshot_lock);
-            let exporter = Arc::clone(&otlp.exporter);
-            let region = tel.region.clone();
-            let interval = otlp.interval;
-            let mut rx = stop_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                let start = tokio::time::Instant::now() + interval;
-                let mut ticker = tokio::time::interval_at(start, interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        biased;
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() {
-                                break;
-                            }
-                        }
-                        _ = ticker.tick() => {
-                            let snapshot = build_telemetry_snapshot(&rt_c, &region);
-                            {
-                                let mut guard = snap_c.write().await;
-                                *guard = snapshot.clone();
-                            }
-                            let export_res = tokio::select! {
-                                biased;
-                                changed = rx.changed() => {
-                                    if changed.is_err() || *rx.borrow() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                res = exporter.export(&snapshot) => res,
-                            };
-                            if let Err(err) = export_res {
-                                rt_c.telemetry_export_errors_total.fetch_add(1, Ordering::Relaxed);
-                                let scrubbed = rt_c.redactor.scrub_str(&err.to_string());
-                                eprintln!("warning: otlp telemetry export failed: {scrubbed}");
-                            }
-                        }
-                    }
-                }
-            }));
+            tasks.push(spawn_telemetry_exporter_task(
+                rt,
+                &snapshot_lock,
+                tel.region.clone(),
+                otlp.interval,
+                stop_rx.clone(),
+                PeriodicExporter::Otlp(Arc::clone(&otlp.exporter)),
+            ));
         }
 
         if metrics_server.is_some() {

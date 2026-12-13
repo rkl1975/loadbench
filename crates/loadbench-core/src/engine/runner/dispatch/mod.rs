@@ -18,21 +18,26 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::engine::lifecycle::CompiledStepKind;
 #[cfg(not(feature = "protocols"))]
 use crate::engine::lifecycle::join_target_and_path;
+use crate::engine::lifecycle::{CompiledStepKind, LifecycleError};
 use crate::metrics::{CounterDelta, PhaseStamp};
 use crate::safety::EphemeralTaintGuard;
 use crate::transport::VuCookieJar;
 
+use super::helpers::{record_agg_counters, record_step_error};
+use super::hooks::{
+    HookRequest, HookStepControl, invoke_before_request, pairs_to_btree,
+    record_pre_dispatch_hook_error, template_ctx_to_btree,
+};
 use super::runtime::{RunnerRuntime, ScenarioMetricsRuntime};
 use super::types::{CompiledScenario, CompiledScenarioStep, SmokeStepTrace};
-use super::{record_agg_counters, record_step_error};
 
 pub(super) use accounting::{
     ExtraSeries, PrimaryLatencies, StepAccountingCtx, StepAccountingState, StepCheckResult,
     StepOutcome, StepPostOutcome, StepSuccessOutcome, account_step_outcome,
 };
+use accounting::{SmokeResponseOutcome, finish_smoke_response};
 
 /// Loop control returned by per-protocol step executors to `run_smoke` and `execute_iteration`.
 pub(super) enum StepDispatchFlow {
@@ -196,6 +201,151 @@ impl SmokeStepCtx<'_, '_> {
             error: Some(self.taint_guard.scrub_str(error)),
         });
     }
+
+    fn run_before_request_hook<F>(
+        &mut self,
+        input: BeforeHookInput<'_>,
+        apply_mutation: F,
+    ) -> Option<StepDispatchFlow>
+    where
+        F: FnOnce(HookRequest) -> Result<(), LifecycleError>,
+    {
+        run_before_request_hook(
+            self.rt,
+            self.sc,
+            self.st,
+            self.ctx,
+            self.taint_guard,
+            self.step_idx,
+            self.jump_count,
+            BeforeHookMode::Smoke {
+                step_start: self.step_start,
+                trace_steps: self.trace_steps,
+                all_ok: self.all_ok,
+            },
+            input,
+            apply_mutation,
+        )
+    }
+
+    fn finish_response<F, S>(&mut self, outcome: SmokeResponseOutcome<'_, F, S>) -> StepDispatchFlow
+    where
+        F: FnOnce(Option<&Value>) -> StepCheckResult,
+        S: Fn(&EphemeralTaintGuard<'_>) -> Option<String>,
+    {
+        finish_smoke_response(self, outcome)
+    }
+}
+
+/// Inputs for the unified `before_request` hook pipeline.
+struct BeforeHookInput<'a> {
+    method: String,
+    url: String,
+    orig_path: String,
+    req_hdrs: &'a [(String, String)],
+    orig_body: String,
+    req_body_for_error: Option<&'a [u8]>,
+}
+
+enum BeforeHookMode<'a> {
+    Smoke {
+        step_start: Instant,
+        trace_steps: &'a mut Vec<SmokeStepTrace>,
+        all_ok: &'a mut bool,
+    },
+    Load {
+        scenario_idx: usize,
+        stamp: PhaseStamp,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_before_request_hook<F>(
+    rt: &RunnerRuntime,
+    scenario: &CompiledScenario,
+    step: &CompiledScenarioStep,
+    ctx: &mut crate::feeders::template::TemplateContext,
+    taint_guard: &mut EphemeralTaintGuard<'_>,
+    step_idx: &mut usize,
+    jump_count: &mut usize,
+    mode: BeforeHookMode<'_>,
+    input: BeforeHookInput<'_>,
+    apply_mutation: F,
+) -> Option<StepDispatchFlow>
+where
+    F: FnOnce(HookRequest) -> Result<(), LifecycleError>,
+{
+    let hook_req = HookRequest {
+        method: input.method.clone(),
+        path: input.orig_path,
+        headers: pairs_to_btree(input.req_hdrs),
+        body: input.orig_body,
+        vars: template_ctx_to_btree(ctx),
+    };
+    let err_reason = match invoke_before_request(
+        rt,
+        scenario,
+        &step.hooks,
+        hook_req,
+        ctx,
+        taint_guard,
+        jump_count,
+    ) {
+        Ok((mutated, HookStepControl::Proceed)) => match apply_mutation(mutated) {
+            Ok(()) => return None,
+            Err(err) => err.to_string(),
+        },
+        Ok((_, HookStepControl::SkipStep)) => {
+            *step_idx += 1;
+            return Some(StepDispatchFlow::NextStep);
+        }
+        Ok((_, HookStepControl::JumpTo(next_idx))) => {
+            *step_idx = next_idx;
+            return Some(StepDispatchFlow::NextStep);
+        }
+        Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => reason,
+    };
+
+    match mode {
+        BeforeHookMode::Smoke {
+            step_start,
+            trace_steps,
+            all_ok,
+        } => {
+            *all_ok = false;
+            trace_steps.push(SmokeStepTrace {
+                scenario: scenario.name.clone(),
+                step: taint_guard.scrub_url(&step.compiled.label),
+                method: input.method,
+                url: taint_guard.scrub_url(&input.url),
+                status: None,
+                duration_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                request_headers: taint_guard.scrub_headers(input.req_hdrs),
+                response_headers: Vec::new(),
+                response_body_snippet: None,
+                error: Some(taint_guard.scrub_str(&err_reason)),
+            });
+        }
+        BeforeHookMode::Load {
+            scenario_idx,
+            stamp,
+        } => {
+            record_pre_dispatch_hook_error(
+                rt,
+                scenario_idx,
+                stamp,
+                taint_guard,
+                scenario,
+                step,
+                &input.method,
+                &input.url,
+                &err_reason,
+                input.req_hdrs,
+                input.req_body_for_error,
+            );
+        }
+    }
+    Some(StepDispatchFlow::BreakLoop)
 }
 
 /// Shared mutable context for executing one step during a load iteration.
@@ -251,6 +401,31 @@ impl IterStepCtx<'_, '_> {
                 ..Default::default()
             },
         );
+    }
+
+    fn run_before_request_hook<F>(
+        &mut self,
+        input: BeforeHookInput<'_>,
+        apply_mutation: F,
+    ) -> Option<StepDispatchFlow>
+    where
+        F: FnOnce(HookRequest) -> Result<(), LifecycleError>,
+    {
+        run_before_request_hook(
+            self.rt,
+            self.scenario,
+            self.step,
+            self.ctx,
+            self.taint_guard,
+            self.step_idx,
+            self.jump_count,
+            BeforeHookMode::Load {
+                scenario_idx: self.scenario_idx,
+                stamp: self.stamp,
+            },
+            input,
+            apply_mutation,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -19,22 +19,53 @@ use crate::metrics::{PhaseStamp, StatusClass};
 use crate::protocols::{ProtocolError, SseConfig, SseStreamSummary, run_sse_stream};
 use crate::safety::EphemeralTaintGuard;
 
-use super::super::hooks::{
-    HookRequest, HookResponse, HookStepControl, btree_to_header_map, invoke_after_response,
-    invoke_before_request, pairs_to_btree, record_pre_dispatch_hook_error, template_ctx_to_btree,
-};
-use super::super::runtime::RunnerRuntime;
-use super::super::types::SmokeStepTrace;
-use super::super::{
-    AtomicCounterGuard, parse_retry_after, taint_and_apply_extracts, taint_secret_extracts,
-    taint_step_request_headers, truncate_utf8, wait_for_stop,
+use super::super::helpers::{
+    AtomicCounterGuard, parse_retry_after, taint_step_request_headers, truncate_utf8, wait_for_stop,
 };
 #[cfg(feature = "llm")]
-use super::super::{record_agg_sample, record_agg_samples, wait_for_hard_stop};
+use super::super::helpers::{record_agg_sample, record_agg_samples, wait_for_hard_stop};
+use super::super::hooks::{HookRequest, btree_to_header_map};
+use super::super::runtime::RunnerRuntime;
 use super::{
-    ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeStepCtx, StepCheckResult, StepDispatchFlow,
-    StepOutcome, StepSuccessOutcome,
+    BeforeHookInput, ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeResponseOutcome,
+    SmokeStepCtx, StepCheckResult, StepDispatchFlow, StepOutcome, StepSuccessOutcome,
 };
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sse_before_hook(
+    method: &mut Method,
+    uri: &mut Uri,
+    url: &mut String,
+    req_headers: &mut http::HeaderMap,
+    req_body: &mut Option<Bytes>,
+    target_base: &str,
+    orig_path: &str,
+    orig_body: &str,
+    mutated: HookRequest,
+) -> Result<(), LifecycleError> {
+    *method = Method::from_bytes(mutated.method.as_bytes()).map_err(|e| {
+        LifecycleError::InvalidMethod {
+            method: mutated.method.clone(),
+            detail: e.to_string(),
+        }
+    })?;
+    if mutated.path != orig_path {
+        *url = join_target_and_path(target_base, &mutated.path);
+        *uri = url.parse::<Uri>().map_err(|e| LifecycleError::InvalidUri {
+            uri: url.clone(),
+            detail: e.to_string(),
+        })?;
+    }
+    *req_headers = btree_to_header_map(&mutated.headers)?;
+    if mutated.body != orig_body {
+        *req_body = if mutated.body.is_empty() {
+            None
+        } else {
+            Some(Bytes::from(mutated.body))
+        };
+    }
+    Ok(())
+}
 
 enum SseAttemptError {
     Interrupted,
@@ -47,7 +78,6 @@ pub(super) async fn execute_sse_step_smoke(
     collect_events: bool,
     graphql: bool,
 ) -> StepDispatchFlow {
-    #[allow(unused_mut)]
     let (mut method, mut uri, mut req_headers, mut req_body, mut url) = match exec
         .st
         .compiled
@@ -75,69 +105,35 @@ pub(super) async fn execute_sse_step_smoke(
             .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
-        let hook_req = HookRequest {
+        let target_base = exec
+            .st
+            .compiled
+            .target_base(&exec.rt.target_base)
+            .to_string();
+        let input = BeforeHookInput {
             method: method.as_str().to_string(),
-            path: orig_path.clone(),
-            headers: pairs_to_btree(&req_hdrs),
-            body: orig_body.clone(),
-            vars: template_ctx_to_btree(exec.ctx),
+            url: url.clone(),
+            orig_path: orig_path.clone(),
+            req_hdrs: &req_hdrs,
+            orig_body: orig_body.clone(),
+            req_body_for_error: None,
         };
-        match invoke_before_request(
-            exec.rt,
-            exec.sc,
-            &exec.st.hooks,
-            hook_req,
-            exec.ctx,
-            exec.taint_guard,
-            exec.jump_count,
-        ) {
-            Ok((mutated, HookStepControl::Proceed)) => {
-                let apply_res: Result<(), LifecycleError> = (|| {
-                    method = Method::from_bytes(mutated.method.as_bytes()).map_err(|e| {
-                        LifecycleError::InvalidMethod {
-                            method: mutated.method.clone(),
-                            detail: e.to_string(),
-                        }
-                    })?;
-                    if mutated.path != orig_path {
-                        url = join_target_and_path(
-                            exec.st.compiled.target_base(&exec.rt.target_base),
-                            &mutated.path,
-                        );
-                        uri = url.parse::<Uri>().map_err(|e| LifecycleError::InvalidUri {
-                            uri: url.clone(),
-                            detail: e.to_string(),
-                        })?;
-                    }
-                    req_headers = btree_to_header_map(&mutated.headers)?;
-                    if mutated.body != orig_body {
-                        req_body = if mutated.body.is_empty() {
-                            None
-                        } else {
-                            Some(Bytes::from(mutated.body))
-                        };
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    exec.push_error_trace(method.as_str(), &url, &req_hdrs, &err.to_string());
-                    return StepDispatchFlow::BreakLoop;
-                }
-                req_hdrs = header_map_to_pairs(&req_headers);
-            }
-            Ok((_, HookStepControl::SkipStep)) => {
-                *exec.step_idx += 1;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::JumpTo(next_idx))) => {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => {
-                exec.push_error_trace(method.as_str(), &url, &req_hdrs, &reason);
-                return StepDispatchFlow::BreakLoop;
-            }
+        if let Some(flow) = exec.run_before_request_hook(input, |mutated| {
+            apply_sse_before_hook(
+                &mut method,
+                &mut uri,
+                &mut url,
+                &mut req_headers,
+                &mut req_body,
+                &target_base,
+                &orig_path,
+                &orig_body,
+                mutated,
+            )
+        }) {
+            return flow;
         }
+        req_hdrs = header_map_to_pairs(&req_headers);
     }
 
     let req_method_str = method.as_str().to_string();
@@ -165,143 +161,77 @@ pub(super) async fn execute_sse_step_smoke(
             let status = summary.status.as_u16();
             let resp_hdrs = header_map_to_pairs(&summary.response_headers);
             let json_body = sse_summary_to_json(&summary);
-            let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
-                let last_event_data = summary
-                    .events
-                    .last()
-                    .and_then(|ev| std::str::from_utf8(&ev.data).ok())
-                    .map(|s| {
-                        let scrubbed = guard.scrub_str(s);
-                        truncate_utf8(&scrubbed, 512).to_owned()
-                    })
-                    .or_else(|| {
-                        summary.raw_error_body.as_deref().map(|b| {
-                            let raw = String::from_utf8_lossy(b);
-                            let scrubbed = guard.scrub_str(&raw);
+            let resp_body_str = json_body
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .or_else(|| {
+                    summary
+                        .raw_error_body
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                })
+                .unwrap_or_default();
+            let checks = &exec.st.compiled.checks;
+            let summary_ref = &summary;
+            exec.finish_response(SmokeResponseOutcome {
+                method: req_method_str,
+                url: &url,
+                status: Some(status),
+                hook_status: status,
+                duration_ms: summary.stream_duration.as_secs_f64() * 1000.0,
+                req_hdrs: &req_hdrs,
+                resp_hdrs,
+                resp_body_bytes: None,
+                json_body,
+                hook_taint_json_override: None,
+                hook_body_override: Some(resp_body_str),
+                include_snippet_on_hook_abort: true,
+                make_body_snip: |guard: &EphemeralTaintGuard<'_>| {
+                    let last_event_data = summary_ref
+                        .events
+                        .last()
+                        .and_then(|ev| std::str::from_utf8(&ev.data).ok())
+                        .map(|s| {
+                            let scrubbed = guard.scrub_str(s);
                             truncate_utf8(&scrubbed, 512).to_owned()
                         })
+                        .or_else(|| {
+                            summary_ref.raw_error_body.as_deref().map(|b| {
+                                let raw = String::from_utf8_lossy(b);
+                                let scrubbed = guard.scrub_str(&raw);
+                                truncate_utf8(&scrubbed, 512).to_owned()
+                            })
+                        });
+                    let summary_json = serde_json::json!({
+                        "events_total": summary_ref.events_total,
+                        "ttfe_ms": summary_ref.ttfe.map(|d| d.as_secs_f64() * 1000.0),
+                        "completed_cleanly": summary_ref.completed_cleanly,
+                        "bytes_received": summary_ref.bytes_received,
+                        "last_event_data": last_event_data,
                     });
-                let summary_json = serde_json::json!({
-                    "events_total": summary.events_total,
-                    "ttfe_ms": summary.ttfe.map(|d| d.as_secs_f64() * 1000.0),
-                    "completed_cleanly": summary.completed_cleanly,
-                    "bytes_received": summary.bytes_received,
-                    "last_event_data": last_event_data,
-                });
-                serde_json::to_string(&summary_json)
-                    .ok()
-                    .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
-            };
-
-            let mut after_jump: Option<usize> = None;
-            let mut after_skip = false;
-            if exec.st.hooks.has_after_response() {
-                // Hooks can abort before extraction runs; taint secret extracts first.
-                taint_secret_extracts(
-                    exec.taint_guard,
-                    &exec.st.compiled.extracts,
-                    &resp_hdrs,
-                    json_body.as_ref(),
-                );
-                let resp_body_str = json_body
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .or_else(|| {
-                        summary
-                            .raw_error_body
-                            .as_deref()
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                    })
-                    .unwrap_or_default();
-                let hook_resp = HookResponse {
-                    status,
-                    headers: pairs_to_btree(&resp_hdrs),
-                    body: resp_body_str,
-                    vars: template_ctx_to_btree(exec.ctx),
-                };
-                match invoke_after_response(
-                    exec.rt,
-                    exec.sc,
-                    &exec.st.hooks,
-                    hook_resp,
-                    exec.ctx,
-                    exec.taint_guard,
-                    exec.jump_count,
-                ) {
-                    Ok(HookStepControl::Proceed) => {}
-                    Ok(HookStepControl::SkipStep) => {
-                        after_skip = true;
+                    serde_json::to_string(&summary_json)
+                        .ok()
+                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                },
+                check_fn: move |jb| {
+                    if let Err(chk_err) = evaluate_compiled_sse_checks(
+                        checks,
+                        status,
+                        summary_ref.events_total as usize,
+                        jb,
+                    ) {
+                        StepCheckResult::CheckFailed(chk_err.to_string())
+                    } else if !summary_ref.completed_cleanly {
+                        StepCheckResult::ProtocolStatusFailed(
+                            "SSE stream terminated prematurely".to_string(),
+                        )
+                    } else if checks.is_empty() && status >= 400 {
+                        StepCheckResult::ProtocolStatusFailed(format!("HTTP {status}"))
+                    } else {
+                        StepCheckResult::Passed
                     }
-                    Ok(HookStepControl::JumpTo(next_idx)) => {
-                        after_jump = Some(next_idx);
-                    }
-                    Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
-                        let snip = make_body_snip(exec.taint_guard);
-                        exec.push_response_error_trace(
-                            req_method_str,
-                            &url,
-                            Some(status),
-                            summary.stream_duration.as_secs_f64() * 1000.0,
-                            &req_hdrs,
-                            &resp_hdrs,
-                            snip,
-                            &reason,
-                        );
-                        return StepDispatchFlow::BreakLoop;
-                    }
-                }
-            }
-
-            let skip_eval = after_skip || after_jump.is_some();
-
-            let mut step_err = None;
-            if !skip_eval {
-                let extract_err = taint_and_apply_extracts(
-                    exec.taint_guard,
-                    exec.ctx,
-                    &exec.st.compiled.label,
-                    &exec.st.compiled.extracts,
-                    json_body.as_ref(),
-                    &resp_hdrs,
-                );
-                if let Err(chk_err) = evaluate_compiled_sse_checks(
-                    &exec.st.compiled.checks,
-                    status,
-                    summary.events_total as usize,
-                    json_body.as_ref(),
-                ) {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&chk_err.to_string()));
-                } else if !summary.completed_cleanly {
-                    *exec.all_ok = false;
-                    step_err = Some("SSE stream terminated prematurely".to_string());
-                } else if exec.st.compiled.checks.is_empty() && status >= 400 {
-                    *exec.all_ok = false;
-                    step_err = Some(format!("HTTP {status}"));
-                }
-                if let Some(ext_err) = extract_err {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&ext_err.to_string()));
-                }
-            }
-
-            exec.trace_steps.push(SmokeStepTrace {
-                scenario: exec.sc.name.clone(),
-                step: exec.taint_guard.scrub_url(&exec.st.compiled.label),
-                method: req_method_str,
-                url: exec.taint_guard.scrub_url(&url),
-                status: Some(status),
-                duration_ms: summary.stream_duration.as_secs_f64() * 1000.0,
-                request_headers: exec.taint_guard.scrub_headers(&req_hdrs),
-                response_headers: exec.taint_guard.scrub_headers(&resp_hdrs),
-                response_body_snippet: make_body_snip(exec.taint_guard),
-                error: step_err,
-            });
-            if let Some(next_idx) = after_jump {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            StepDispatchFlow::Continue
+                },
+            })
         }
         Err(err) => {
             let err_msg = match err {
@@ -320,7 +250,6 @@ pub(super) async fn execute_sse_step_iteration(
     collect_events: bool,
     graphql: bool,
 ) -> StepDispatchFlow {
-    #[allow(unused_mut)]
     let (mut method, mut uri, mut req_headers, mut req_body, mut url) =
         match exec.step.compiled.render_sse_request(
             exec.step.compiled.target_base(&exec.rt.target_base),
@@ -347,93 +276,35 @@ pub(super) async fn execute_sse_step_iteration(
             .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
-        let hook_req = HookRequest {
+        let target_base = exec
+            .step
+            .compiled
+            .target_base(&exec.rt.target_base)
+            .to_string();
+        let input = BeforeHookInput {
             method: method.as_str().to_string(),
-            path: orig_path.clone(),
-            headers: pairs_to_btree(&req_hdrs),
-            body: orig_body.clone(),
-            vars: template_ctx_to_btree(exec.ctx),
+            url: url.clone(),
+            orig_path: orig_path.clone(),
+            req_hdrs: &req_hdrs,
+            orig_body: orig_body.clone(),
+            req_body_for_error: (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
         };
-        match invoke_before_request(
-            exec.rt,
-            exec.scenario,
-            &exec.step.hooks,
-            hook_req,
-            exec.ctx,
-            exec.taint_guard,
-            exec.jump_count,
-        ) {
-            Ok((mutated, HookStepControl::Proceed)) => {
-                let apply_res: Result<(), LifecycleError> = (|| {
-                    method = Method::from_bytes(mutated.method.as_bytes()).map_err(|e| {
-                        LifecycleError::InvalidMethod {
-                            method: mutated.method.clone(),
-                            detail: e.to_string(),
-                        }
-                    })?;
-                    if mutated.path != orig_path {
-                        url = join_target_and_path(
-                            exec.step.compiled.target_base(&exec.rt.target_base),
-                            &mutated.path,
-                        );
-                        uri = url.parse::<Uri>().map_err(|e| LifecycleError::InvalidUri {
-                            uri: url.clone(),
-                            detail: e.to_string(),
-                        })?;
-                    }
-                    req_headers = btree_to_header_map(&mutated.headers)?;
-                    if mutated.body != orig_body {
-                        req_body = if mutated.body.is_empty() {
-                            None
-                        } else {
-                            Some(Bytes::from(mutated.body))
-                        };
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    record_pre_dispatch_hook_error(
-                        exec.rt,
-                        exec.scenario_idx,
-                        exec.stamp,
-                        exec.taint_guard,
-                        exec.scenario,
-                        exec.step,
-                        method.as_str(),
-                        &url,
-                        &err.to_string(),
-                        &req_hdrs,
-                        (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
-                    );
-                    return StepDispatchFlow::BreakLoop;
-                }
-                req_hdrs = header_map_to_pairs(&req_headers);
-            }
-            Ok((_, HookStepControl::SkipStep)) => {
-                *exec.step_idx += 1;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::JumpTo(next_idx))) => {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => {
-                record_pre_dispatch_hook_error(
-                    exec.rt,
-                    exec.scenario_idx,
-                    exec.stamp,
-                    exec.taint_guard,
-                    exec.scenario,
-                    exec.step,
-                    method.as_str(),
-                    &url,
-                    &reason,
-                    &req_hdrs,
-                    (!orig_body.is_empty()).then_some(orig_body.as_bytes()),
-                );
-                return StepDispatchFlow::BreakLoop;
-            }
+        if let Some(flow) = exec.run_before_request_hook(input, |mutated| {
+            apply_sse_before_hook(
+                &mut method,
+                &mut uri,
+                &mut url,
+                &mut req_headers,
+                &mut req_body,
+                &target_base,
+                &orig_path,
+                &orig_body,
+                mutated,
+            )
+        }) {
+            return flow;
         }
+        req_hdrs = header_map_to_pairs(&req_headers);
     }
 
     let req_method_str = method.as_str().to_string();

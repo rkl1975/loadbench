@@ -77,17 +77,12 @@ use dispatch::{
 use dispatch::{
     LoadStepMode, SmokeStepMode, StepDispatchFlow, StepExecCtx, StepExecutionMode, execute_step,
 };
-#[cfg(any(feature = "protocols", feature = "http3"))]
-use helpers::truncate_utf8;
-#[allow(unused_imports)]
-use helpers::{
-    AtomicCounterGuard, build_phase_schedule, dispatch_lag_p99_ms, parse_retry_after,
-    phase_has_zero_workload, record_agg_counters, record_agg_sample, record_dispatch_lag,
-    record_latency, record_step_error, record_step_error_with_count, taint_and_apply_extracts,
-    taint_secret_extracts, taint_step_request_headers, wait_for_hard_stop, wait_for_stop,
-};
 #[cfg(feature = "protocols")]
-use helpers::{ensure_grpc_pool, record_agg_samples};
+use helpers::ensure_grpc_pool;
+use helpers::{
+    AtomicCounterGuard, build_phase_schedule, dispatch_lag_p99_ms, phase_has_zero_workload,
+    record_agg_counters, record_dispatch_lag, wait_for_hard_stop, wait_for_stop,
+};
 use hooks::{hooks_sandbox_check, spec_has_rhai_hooks};
 #[cfg(test)]
 use init::register_step_sensitive_headers;

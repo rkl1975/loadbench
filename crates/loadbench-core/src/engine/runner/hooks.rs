@@ -12,9 +12,9 @@ use crate::engine::lifecycle::LifecycleError;
 use crate::metrics::{CounterDelta, PhaseStamp};
 use crate::safety::EphemeralTaintGuard;
 
+use super::helpers::{record_agg_counters, record_step_error};
 use super::runtime::RunnerRuntime;
 use super::types::{CompiledScenario, CompiledScenarioStep, RunnerError};
-use super::{record_agg_counters, record_step_error};
 
 /// Control flow returned by `before_request` / `after_response` hooks.
 #[cfg_attr(
@@ -158,7 +158,6 @@ pub(super) fn record_pre_dispatch_hook_error(
 mod imp {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
-    #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
     use std::sync::atomic::Ordering;
 
     use crate::config::{ConfigError, HooksConfig, RhaiScriptSource, Spec};

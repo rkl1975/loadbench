@@ -11,17 +11,10 @@ use crate::metrics::StatusClass;
 use crate::protocols::{H3Client, H3Config, ProtocolError};
 use crate::transport::{RequestBody, TransportRequest};
 
-use super::super::hooks::{
-    HookResponse, HookStepControl, invoke_after_response, pairs_to_btree, template_ctx_to_btree,
-};
-use super::super::types::SmokeStepTrace;
-use super::super::{
-    AtomicCounterGuard, parse_retry_after, taint_and_apply_extracts, taint_secret_extracts,
-    truncate_utf8, wait_for_stop,
-};
+use super::super::helpers::{AtomicCounterGuard, parse_retry_after, truncate_utf8, wait_for_stop};
 use super::{
-    ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeStepCtx, StepCheckResult, StepDispatchFlow,
-    StepOutcome, StepSuccessOutcome,
+    ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeResponseOutcome, SmokeStepCtx,
+    StepCheckResult, StepDispatchFlow, StepOutcome, StepSuccessOutcome,
 };
 
 enum H3AttemptError {
@@ -59,124 +52,58 @@ pub(super) async fn execute_h3_step_smoke(
         Ok(resp) => {
             let status = resp.status.as_u16();
             let resp_hdrs = header_map_to_pairs(&resp.headers);
-            let mut after_jump: Option<usize> = None;
-            let mut after_skip = false;
-            if exec.st.hooks.has_after_response() {
-                // Hooks can abort before extraction runs; taint secret extracts first.
-                taint_secret_extracts(
-                    exec.taint_guard,
-                    &exec.st.compiled.extracts,
-                    &resp_hdrs,
-                    serde_json::from_slice::<Value>(&resp.body).ok().as_ref(),
-                );
-                let hook_resp = HookResponse {
-                    status,
-                    headers: pairs_to_btree(&resp_hdrs),
-                    body: String::from_utf8_lossy(&resp.body).into_owned(),
-                    vars: template_ctx_to_btree(exec.ctx),
-                };
-                match invoke_after_response(
-                    exec.rt,
-                    exec.sc,
-                    &exec.st.hooks,
-                    hook_resp,
-                    exec.ctx,
-                    exec.taint_guard,
-                    exec.jump_count,
-                ) {
-                    Ok(HookStepControl::Proceed) => {}
-                    Ok(HookStepControl::SkipStep) => {
-                        after_skip = true;
-                    }
-                    Ok(HookStepControl::JumpTo(next_idx)) => {
-                        after_jump = Some(next_idx);
-                    }
-                    Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
-                        exec.push_response_error_trace(
-                            h3_cfg.method.as_str(),
-                            url,
-                            Some(status),
-                            resp.request_duration.as_secs_f64() * 1000.0,
-                            req_hdrs,
-                            &resp_hdrs,
-                            None,
-                            &reason,
-                        );
-                        return StepDispatchFlow::BreakLoop;
-                    }
-                }
-            }
-
-            let skip_eval = after_skip || after_jump.is_some();
-
-            let mut step_err = None;
-            if !skip_eval {
-                let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
-                let extract_err = taint_and_apply_extracts(
-                    exec.taint_guard,
-                    exec.ctx,
-                    &exec.st.compiled.label,
-                    &exec.st.compiled.extracts,
-                    json_body.as_ref(),
-                    &resp_hdrs,
-                );
-                if let Err(chk_err) =
-                    evaluate_compiled_checks(&exec.st.compiled.checks, status, json_body.as_ref())
-                {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&chk_err.to_string()));
-                } else if exec.st.compiled.checks.is_empty() && status >= 400 {
-                    *exec.all_ok = false;
-                    step_err = Some(format!("HTTP {status}"));
-                }
-
-                if let Some(ext_err) = extract_err {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&ext_err.to_string()));
-                }
-            }
-
-            let body_text = if resp.body.is_empty() {
-                None
-            } else {
-                let raw = String::from_utf8_lossy(&resp.body[..resp.body.len().min(512)]);
-                let scrubbed = exec.taint_guard.scrub_str(&raw);
-                Some(truncate_utf8(&scrubbed, 512).to_owned())
-            };
-            let alt_svc_strs: Vec<String> = resp
-                .headers
-                .get_all(http::header::ALT_SVC)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .map(|s| exec.taint_guard.scrub_str(s))
-                .collect();
-            let summary_json = serde_json::json!({
-                "negotiated_alpn": resp.negotiated_alpn,
-                "quic_handshake_ms": resp.quic_handshake_duration.as_secs_f64() * 1000.0,
-                "alt_svc": alt_svc_strs,
-                "body": body_text,
-            });
-            let body_snip = serde_json::to_string(&summary_json)
-                .ok()
-                .map(|s| exec.taint_guard.scrub_str(truncate_utf8(&s, 1024)));
-
-            exec.trace_steps.push(SmokeStepTrace {
-                scenario: exec.sc.name.clone(),
-                step: exec.taint_guard.scrub_url(&exec.st.compiled.label),
+            let json_body: Option<Value> = serde_json::from_slice(&resp.body).ok();
+            let checks = &exec.st.compiled.checks;
+            let resp_ref = &resp;
+            exec.finish_response(SmokeResponseOutcome {
                 method: h3_cfg.method.as_str().to_string(),
-                url: exec.taint_guard.scrub_url(url),
+                url,
                 status: Some(status),
+                hook_status: status,
                 duration_ms: resp.request_duration.as_secs_f64() * 1000.0,
-                request_headers: exec.taint_guard.scrub_headers(req_hdrs),
-                response_headers: exec.taint_guard.scrub_headers(&resp_hdrs),
-                response_body_snippet: body_snip,
-                error: step_err,
-            });
-            if let Some(next_idx) = after_jump {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            StepDispatchFlow::Continue
+                req_hdrs,
+                resp_hdrs,
+                resp_body_bytes: Some(&resp.body),
+                json_body,
+                hook_taint_json_override: None,
+                hook_body_override: None,
+                include_snippet_on_hook_abort: false,
+                make_body_snip: |guard| {
+                    let body_text = if resp_ref.body.is_empty() {
+                        None
+                    } else {
+                        let raw =
+                            String::from_utf8_lossy(&resp_ref.body[..resp_ref.body.len().min(512)]);
+                        let scrubbed = guard.scrub_str(&raw);
+                        Some(truncate_utf8(&scrubbed, 512).to_owned())
+                    };
+                    let alt_svc_strs: Vec<String> = resp_ref
+                        .headers
+                        .get_all(http::header::ALT_SVC)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .map(|s| guard.scrub_str(s))
+                        .collect();
+                    let summary_json = serde_json::json!({
+                        "negotiated_alpn": resp_ref.negotiated_alpn,
+                        "quic_handshake_ms": resp_ref.quic_handshake_duration.as_secs_f64() * 1000.0,
+                        "alt_svc": alt_svc_strs,
+                        "body": body_text,
+                    });
+                    serde_json::to_string(&summary_json)
+                        .ok()
+                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                },
+                check_fn: move |jb| {
+                    if let Err(chk_err) = evaluate_compiled_checks(checks, status, jb) {
+                        StepCheckResult::CheckFailed(chk_err.to_string())
+                    } else if checks.is_empty() && status >= 400 {
+                        StepCheckResult::ProtocolStatusFailed(format!("HTTP {status}"))
+                    } else {
+                        StepCheckResult::Passed
+                    }
+                },
+            })
         }
         Err(err) => {
             let err_msg = match err {

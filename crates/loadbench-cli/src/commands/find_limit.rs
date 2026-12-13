@@ -36,10 +36,12 @@ use loadbench_core::transport::{
 };
 use loadbench_report::capacity::build_capacity_report;
 
+use crate::commands::common::{
+    exit_code_for_runner_error, load_tls_ca_pem, print_config_error,
+    print_unsupported_feature_error,
+};
 use crate::commands::run::{
-    build_run_report_with_details, exit_code_for_runner_error, load_tls_ca_pem,
-    post_run_error_exit_code, print_config_error, print_unsupported_feature_error,
-    validate_metrics_server_bind,
+    build_run_report_with_details, post_run_error_exit_code, validate_metrics_server_bind,
 };
 
 /// Arguments for `loadbench find-limit`.

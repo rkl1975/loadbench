@@ -14,7 +14,7 @@ use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, TransportConfig, TransportTimeouts,
 };
 
-pub(crate) use super::common::{
+use super::common::{
     RunOutcomeError, build_ssrf_policy, exit_code_for_runner_error, load_tls_ca_pem,
     print_config_error, print_unsupported_feature_error,
 };

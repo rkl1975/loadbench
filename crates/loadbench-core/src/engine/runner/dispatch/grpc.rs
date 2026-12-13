@@ -21,20 +21,45 @@ use crate::protocols::{
 };
 use crate::safety::EphemeralTaintGuard;
 
-use super::super::hooks::{
-    HookRequest, HookResponse, HookStepControl, btree_to_header_map, invoke_after_response,
-    invoke_before_request, pairs_to_btree, record_pre_dispatch_hook_error, template_ctx_to_btree,
+use super::super::helpers::{
+    AtomicCounterGuard, record_step_error, taint_step_request_headers, truncate_utf8, wait_for_stop,
 };
+use super::super::hooks::{HookRequest, btree_to_header_map};
 use super::super::runtime::{CachedGrpcClient, GrpcRuntimeState, GrpcTarget, RunnerRuntime};
-use super::super::types::SmokeStepTrace;
-use super::super::{
-    AtomicCounterGuard, record_step_error, taint_and_apply_extracts, taint_secret_extracts,
-    taint_step_request_headers, truncate_utf8, wait_for_stop,
-};
 use super::{
-    ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeStepCtx, StepCheckResult, StepDispatchFlow,
-    StepOutcome, StepSuccessOutcome,
+    BeforeHookInput, ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeResponseOutcome,
+    SmokeStepCtx, StepCheckResult, StepDispatchFlow, StepOutcome, StepSuccessOutcome,
 };
+
+#[allow(clippy::too_many_arguments)]
+fn apply_grpc_before_hook(
+    rpc_method: &mut String,
+    url: &mut String,
+    req_headers: &mut HeaderMap,
+    req_json: &mut Value,
+    target_base: &str,
+    step_label: &str,
+    orig_path: &str,
+    orig_body: &str,
+    mutated: HookRequest,
+) -> Result<(), LifecycleError> {
+    if mutated.path != orig_path {
+        *rpc_method = mutated.path;
+        *url = join_target_and_path(target_base, rpc_method);
+    }
+    *req_headers = btree_to_header_map(&mutated.headers)?;
+    if mutated.body != orig_body {
+        *req_json = if mutated.body.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&mutated.body).map_err(|e| LifecycleError::InvalidJsonPayload {
+                field: format!("{step_label}/grpc/json"),
+                detail: e.to_string(),
+            })?
+        };
+    }
+    Ok(())
+}
 
 enum GrpcAttemptError {
     Interrupted,
@@ -60,9 +85,7 @@ pub(super) async fn execute_grpc_step_smoke(
     method: &str,
     calls_per_connection: Option<usize>,
 ) -> StepDispatchFlow {
-    #[allow(unused_mut)]
     let mut rpc_method = method.to_string();
-    #[allow(unused_mut)]
     let mut url = join_target_and_path(
         exec.st.compiled.target_base(&exec.rt.target_base),
         &rpc_method,
@@ -79,7 +102,6 @@ pub(super) async fn execute_grpc_step_smoke(
             return StepDispatchFlow::BreakLoop;
         }
     };
-    #[allow(unused_mut)]
     let (mut req_headers, mut req_json) =
         match exec.st.compiled.render_grpc_request(exec.ctx, &rows) {
             Ok(r) => r,
@@ -94,65 +116,36 @@ pub(super) async fn execute_grpc_step_smoke(
     if exec.st.hooks.has_before_request() {
         let orig_path = rpc_method.clone();
         let orig_body = serde_json::to_string(&req_json).unwrap_or_else(|_| "{}".to_string());
-        let hook_req = HookRequest {
+        let target_base = exec
+            .st
+            .compiled
+            .target_base(&exec.rt.target_base)
+            .to_string();
+        let step_label = exec.st.compiled.label.clone();
+        let input = BeforeHookInput {
             method: "GRPC".to_string(),
-            path: orig_path.clone(),
-            headers: pairs_to_btree(&req_hdrs),
-            body: orig_body.clone(),
-            vars: template_ctx_to_btree(exec.ctx),
+            url: url.clone(),
+            orig_path: orig_path.clone(),
+            req_hdrs: &req_hdrs,
+            orig_body: orig_body.clone(),
+            req_body_for_error: None,
         };
-        match invoke_before_request(
-            exec.rt,
-            exec.sc,
-            &exec.st.hooks,
-            hook_req,
-            exec.ctx,
-            exec.taint_guard,
-            exec.jump_count,
-        ) {
-            Ok((mutated, HookStepControl::Proceed)) => {
-                let apply_res: Result<(), LifecycleError> = (|| {
-                    if mutated.path != orig_path {
-                        rpc_method = mutated.path;
-                        url = join_target_and_path(
-                            exec.st.compiled.target_base(&exec.rt.target_base),
-                            &rpc_method,
-                        );
-                    }
-                    req_headers = btree_to_header_map(&mutated.headers)?;
-                    if mutated.body != orig_body {
-                        req_json = if mutated.body.trim().is_empty() {
-                            serde_json::json!({})
-                        } else {
-                            serde_json::from_str(&mutated.body).map_err(|e| {
-                                LifecycleError::InvalidJsonPayload {
-                                    field: format!("{}/grpc/json", exec.st.compiled.label),
-                                    detail: e.to_string(),
-                                }
-                            })?
-                        };
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    exec.push_error_trace("GRPC", &url, &req_hdrs, &err.to_string());
-                    return StepDispatchFlow::BreakLoop;
-                }
-                req_hdrs = header_map_to_pairs(&req_headers);
-            }
-            Ok((_, HookStepControl::SkipStep)) => {
-                *exec.step_idx += 1;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::JumpTo(next_idx))) => {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => {
-                exec.push_error_trace("GRPC", &url, &req_hdrs, &reason);
-                return StepDispatchFlow::BreakLoop;
-            }
+        if let Some(flow) = exec.run_before_request_hook(input, |mutated| {
+            apply_grpc_before_hook(
+                &mut rpc_method,
+                &mut url,
+                &mut req_headers,
+                &mut req_json,
+                &target_base,
+                &step_label,
+                &orig_path,
+                &orig_body,
+                mutated,
+            )
+        }) {
+            return flow;
         }
+        req_hdrs = header_map_to_pairs(&req_headers);
     }
 
     let client =
@@ -181,126 +174,60 @@ pub(super) async fn execute_grpc_step_smoke(
         }) => {
             let status_u16 = u16::try_from(outcome.status_code).ok();
             let resp_hdrs = header_map_to_pairs(&outcome.metadata);
-            let make_body_snip = |guard: &EphemeralTaintGuard<'_>| {
-                if let Some(json) = &outcome.response_json {
-                    serde_json::to_string(json).ok().map(|s| {
-                        let trunc = truncate_utf8(&s, 1024);
-                        guard.scrub_str(trunc)
-                    })
-                } else if !outcome.status_message.is_empty() {
-                    Some(guard.scrub_str(truncate_utf8(&outcome.status_message, 1024)))
-                } else {
-                    None
-                }
-            };
-
-            let mut after_jump: Option<usize> = None;
-            let mut after_skip = false;
-            if exec.st.hooks.has_after_response() {
-                // Hooks can abort before extraction runs; taint secret extracts first.
-                taint_secret_extracts(
-                    exec.taint_guard,
-                    &exec.st.compiled.extracts,
-                    &resp_hdrs,
-                    outcome.response_json.as_ref(),
-                );
-                let resp_body_str = outcome
-                    .response_json
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_else(|| outcome.status_message.clone());
-                let hook_resp = HookResponse {
-                    status: status_u16.unwrap_or(u16::MAX),
-                    headers: pairs_to_btree(&resp_hdrs),
-                    body: resp_body_str,
-                    vars: template_ctx_to_btree(exec.ctx),
-                };
-                match invoke_after_response(
-                    exec.rt,
-                    exec.sc,
-                    &exec.st.hooks,
-                    hook_resp,
-                    exec.ctx,
-                    exec.taint_guard,
-                    exec.jump_count,
-                ) {
-                    Ok(HookStepControl::Proceed) => {}
-                    Ok(HookStepControl::SkipStep) => {
-                        after_skip = true;
-                    }
-                    Ok(HookStepControl::JumpTo(next_idx)) => {
-                        after_jump = Some(next_idx);
-                    }
-                    Ok(HookStepControl::AbortIteration(reason)) | Err(reason) => {
-                        let snip = make_body_snip(exec.taint_guard);
-                        exec.push_response_error_trace(
-                            "GRPC",
-                            &url,
-                            status_u16,
-                            outcome.latency.as_secs_f64() * 1000.0,
-                            &req_hdrs,
-                            &resp_hdrs,
-                            snip,
-                            &reason,
-                        );
-                        return StepDispatchFlow::BreakLoop;
-                    }
-                }
-            }
-
-            let skip_eval = after_skip || after_jump.is_some();
-
-            let mut step_err = None;
-            if !skip_eval {
-                let extract_err = taint_and_apply_extracts(
-                    exec.taint_guard,
-                    exec.ctx,
-                    &exec.st.compiled.label,
-                    &exec.st.compiled.extracts,
-                    outcome.response_json.as_ref(),
-                    &resp_hdrs,
-                );
-                if let Err(chk_err) =
-                    evaluate_grpc_result_checks(&exec.st.compiled.checks, &outcome, stream.as_ref())
-                {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&chk_err.to_string()));
-                } else if exec.st.compiled.checks.is_empty() && outcome.status_code != 0 {
-                    *exec.all_ok = false;
-                    let msg = if outcome.status_message.is_empty() {
-                        format!("gRPC status {}", outcome.status_code)
-                    } else {
-                        format!(
-                            "gRPC status {}: {}",
-                            outcome.status_code, outcome.status_message
-                        )
-                    };
-                    step_err = Some(exec.taint_guard.scrub_str(&msg));
-                }
-
-                if let Some(ext_err) = extract_err {
-                    *exec.all_ok = false;
-                    step_err = Some(exec.taint_guard.scrub_str(&ext_err.to_string()));
-                }
-            }
-
-            exec.trace_steps.push(SmokeStepTrace {
-                scenario: exec.sc.name.clone(),
-                step: exec.taint_guard.scrub_url(&exec.st.compiled.label),
+            let resp_body_str = outcome
+                .response_json
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_else(|| outcome.status_message.clone());
+            let json_body = outcome.response_json.clone();
+            let checks = &exec.st.compiled.checks;
+            let outcome_ref = &outcome;
+            let stream_ref = stream.as_ref();
+            exec.finish_response(SmokeResponseOutcome {
                 method: "GRPC".to_string(),
-                url: exec.taint_guard.scrub_url(&url),
+                url: &url,
                 status: status_u16,
+                hook_status: status_u16.unwrap_or(u16::MAX),
                 duration_ms: outcome.latency.as_secs_f64() * 1000.0,
-                request_headers: exec.taint_guard.scrub_headers(&req_hdrs),
-                response_headers: exec.taint_guard.scrub_headers(&resp_hdrs),
-                response_body_snippet: make_body_snip(exec.taint_guard),
-                error: step_err,
-            });
-            if let Some(next_idx) = after_jump {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            StepDispatchFlow::Continue
+                req_hdrs: &req_hdrs,
+                resp_hdrs,
+                resp_body_bytes: None,
+                json_body,
+                hook_taint_json_override: None,
+                hook_body_override: Some(resp_body_str),
+                include_snippet_on_hook_abort: true,
+                make_body_snip: |guard: &EphemeralTaintGuard<'_>| {
+                    if let Some(json) = &outcome_ref.response_json {
+                        serde_json::to_string(json).ok().map(|s| {
+                            let trunc = truncate_utf8(&s, 1024);
+                            guard.scrub_str(trunc)
+                        })
+                    } else if !outcome_ref.status_message.is_empty() {
+                        Some(guard.scrub_str(truncate_utf8(&outcome_ref.status_message, 1024)))
+                    } else {
+                        None
+                    }
+                },
+                check_fn: move |_| {
+                    if let Err(chk_err) =
+                        evaluate_grpc_result_checks(checks, outcome_ref, stream_ref)
+                    {
+                        StepCheckResult::CheckFailed(chk_err.to_string())
+                    } else if checks.is_empty() && outcome_ref.status_code != 0 {
+                        let msg = if outcome_ref.status_message.is_empty() {
+                            format!("gRPC status {}", outcome_ref.status_code)
+                        } else {
+                            format!(
+                                "gRPC status {}: {}",
+                                outcome_ref.status_code, outcome_ref.status_message
+                            )
+                        };
+                        StepCheckResult::ProtocolStatusFailed(msg)
+                    } else {
+                        StepCheckResult::Passed
+                    }
+                },
+            })
         }
         Err(err) => {
             invalidate_grpc_client(exec.rt, &exec.st.compiled, 0).await;
@@ -315,9 +242,7 @@ pub(super) async fn execute_grpc_step_iteration(
     method: &str,
     calls_per_connection: Option<usize>,
 ) -> StepDispatchFlow {
-    #[allow(unused_mut)]
     let mut rpc_method = method.to_string();
-    #[allow(unused_mut)]
     let mut url = join_target_and_path(
         exec.step.compiled.target_base(&exec.rt.target_base),
         &rpc_method,
@@ -359,7 +284,6 @@ pub(super) async fn execute_grpc_step_iteration(
             .checks
             .iter()
             .any(|c| c.jsonpath.is_some());
-    #[allow(unused_mut)]
     let (mut req_headers, mut req_json) = match exec
         .step
         .compiled
@@ -381,90 +305,37 @@ pub(super) async fn execute_grpc_step_iteration(
             .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_else(|| "{}".to_string());
-        let hook_req = HookRequest {
+        let target_base = exec
+            .step
+            .compiled
+            .target_base(&exec.rt.target_base)
+            .to_string();
+        let step_label = exec.step.compiled.label.clone();
+        let input = BeforeHookInput {
             method: "GRPC".to_string(),
-            path: orig_path.clone(),
-            headers: pairs_to_btree(&req_hdrs),
-            body: orig_body.clone(),
-            vars: template_ctx_to_btree(exec.ctx),
+            url: url.clone(),
+            orig_path: orig_path.clone(),
+            req_hdrs: &req_hdrs,
+            orig_body: orig_body.clone(),
+            req_body_for_error: req_body_vec.as_deref(),
         };
-        match invoke_before_request(
-            exec.rt,
-            exec.scenario,
-            &exec.step.hooks,
-            hook_req,
-            exec.ctx,
-            exec.taint_guard,
-            exec.jump_count,
-        ) {
-            Ok((mutated, HookStepControl::Proceed)) => {
-                let apply_res: Result<(), LifecycleError> = (|| {
-                    if mutated.path != orig_path {
-                        rpc_method = mutated.path;
-                        url = join_target_and_path(
-                            exec.step.compiled.target_base(&exec.rt.target_base),
-                            &rpc_method,
-                        );
-                    }
-                    req_headers = btree_to_header_map(&mutated.headers)?;
-                    if mutated.body != orig_body {
-                        req_json = if mutated.body.trim().is_empty() {
-                            serde_json::json!({})
-                        } else {
-                            serde_json::from_str(&mutated.body).map_err(|e| {
-                                LifecycleError::InvalidJsonPayload {
-                                    field: format!("{}/grpc/json", exec.step.compiled.label),
-                                    detail: e.to_string(),
-                                }
-                            })?
-                        };
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    record_pre_dispatch_hook_error(
-                        exec.rt,
-                        exec.scenario_idx,
-                        exec.stamp,
-                        exec.taint_guard,
-                        exec.scenario,
-                        exec.step,
-                        "GRPC",
-                        &url,
-                        &err.to_string(),
-                        &req_hdrs,
-                        req_body_vec.as_deref(),
-                    );
-                    return StepDispatchFlow::BreakLoop;
-                }
-                req_hdrs = header_map_to_pairs(&req_headers);
-                req_body_vec = serde_json::to_vec(&req_json).ok();
-            }
-            Ok((_, HookStepControl::SkipStep)) => {
-                *exec.step_idx += 1;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::JumpTo(next_idx))) => {
-                *exec.step_idx = next_idx;
-                return StepDispatchFlow::NextStep;
-            }
-            Ok((_, HookStepControl::AbortIteration(reason))) | Err(reason) => {
-                record_pre_dispatch_hook_error(
-                    exec.rt,
-                    exec.scenario_idx,
-                    exec.stamp,
-                    exec.taint_guard,
-                    exec.scenario,
-                    exec.step,
-                    "GRPC",
-                    &url,
-                    &reason,
-                    &req_hdrs,
-                    req_body_vec.as_deref(),
-                );
-                return StepDispatchFlow::BreakLoop;
-            }
+        if let Some(flow) = exec.run_before_request_hook(input, |mutated| {
+            apply_grpc_before_hook(
+                &mut rpc_method,
+                &mut url,
+                &mut req_headers,
+                &mut req_json,
+                &target_base,
+                &step_label,
+                &orig_path,
+                &orig_body,
+                mutated,
+            )
+        }) {
+            return flow;
         }
+        req_hdrs = header_map_to_pairs(&req_headers);
+        req_body_vec = serde_json::to_vec(&req_json).ok();
     }
 
     let req_body_bytes = req_body_vec.as_deref();

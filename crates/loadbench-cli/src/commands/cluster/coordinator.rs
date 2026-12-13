@@ -24,10 +24,10 @@ use super::console::{
     CoordinatorConsole, CoordinatorUiArgs, coordinator_oidc_verifier, prepare_coordinator_ui,
 };
 use super::coordinator_spec::execute_coordinator_with_spec;
-use crate::commands::run::{
+use crate::commands::common::{
     load_tls_ca_pem, print_config_error, print_unsupported_feature_error,
-    validate_metrics_server_bind,
 };
+use crate::commands::run::validate_metrics_server_bind;
 use crate::exit_codes::SigintLatch;
 
 /// Arguments for `loadbench coordinator`.

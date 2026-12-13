@@ -35,7 +35,7 @@ use super::coordinator::{
     wait_for_pruned_min_workers,
 };
 use super::exit_code_for_cluster_error;
-use crate::commands::run::print_unsupported_feature_error;
+use crate::commands::common::print_unsupported_feature_error;
 use crate::exit_codes::SigintLatch;
 
 #[allow(clippy::too_many_arguments)]

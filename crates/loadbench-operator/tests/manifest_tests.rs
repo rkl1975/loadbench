@@ -388,8 +388,9 @@ fn operator_deployment_uses_policy_configmap() {
 
 // ---------------------------------------------------------------------------
 // Deterministic CLI flag parity contract for `loadbench coordinator` / `worker`
-// (mirrors `crates/loadbench-cli/src/commands/cluster.rs` without requiring a
-// `loadbench_cli` `[lib]` crate dependency).
+// (mirrors `crates/loadbench-cli/src/commands/cluster/`, specifically
+// `coordinator.rs` and `worker.rs`, without requiring a `loadbench_cli`
+// `[lib]` crate dependency).
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Parser)]

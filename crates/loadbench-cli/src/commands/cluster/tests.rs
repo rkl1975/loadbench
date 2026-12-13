@@ -665,7 +665,7 @@ fn cli_distributed_http3_merges_step_and_quic_handshake_series() {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::commands::run::load_tls_ca_pem;
+    use crate::commands::common::load_tls_ca_pem;
     use bytes::Bytes;
     use http::{Response, StatusCode};
     use loadbench_cluster::data_sync::prepare_worker_spec;

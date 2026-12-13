@@ -128,7 +128,6 @@ pub(super) async fn build_runner_runtime(
     feeders: Vec<(String, Arc<Feeder>)>,
     #[allow(unused_mut)] mut options: RunnerOptions,
 ) -> Result<Arc<RunnerRuntime>, RunnerError> {
-    let _ = &options;
     crate::config::check_spec_features(spec)?;
 
     let has_rhai_hooks = spec_has_rhai_hooks(spec);

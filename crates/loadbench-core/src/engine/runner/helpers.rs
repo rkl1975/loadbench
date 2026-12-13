@@ -137,7 +137,6 @@ pub(super) fn record_agg_counters(
     guard.record_counters(stamp, delta);
 }
 
-#[cfg(any(feature = "protocols", feature = "http3"))]
 pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -415,4 +414,29 @@ pub(super) fn build_phase_schedule(
             })
         }
     }
+}
+
+/// Scrubs the full smoke snippet before truncating so secrets spanning the
+/// display cap cannot leak an unredacted prefix.
+pub(super) fn scrub_and_truncate_smoke_str(
+    guard: &EphemeralTaintGuard,
+    input: &str,
+    max_bytes: usize,
+) -> String {
+    let scrubbed = guard.scrub_str(input);
+    truncate_utf8(&scrubbed, max_bytes).to_owned()
+}
+
+/// Converts raw smoke response bytes to UTF-8, scrubs secrets before
+/// truncating, and returns `None` for empty bodies.
+pub(super) fn scrub_and_truncate_smoke_bytes(
+    guard: &EphemeralTaintGuard,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(bytes);
+    Some(scrub_and_truncate_smoke_str(guard, &raw, max_bytes))
 }

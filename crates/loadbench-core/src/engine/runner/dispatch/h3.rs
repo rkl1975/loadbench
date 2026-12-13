@@ -11,7 +11,10 @@ use crate::metrics::StatusClass;
 use crate::protocols::{H3Client, H3Config, ProtocolError};
 use crate::transport::{RequestBody, TransportRequest};
 
-use super::super::helpers::{AtomicCounterGuard, parse_retry_after, truncate_utf8, wait_for_stop};
+use super::super::helpers::{
+    AtomicCounterGuard, parse_retry_after, scrub_and_truncate_smoke_bytes,
+    scrub_and_truncate_smoke_str, wait_for_stop,
+};
 use super::{
     ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeResponseOutcome, SmokeStepCtx,
     StepCheckResult, StepDispatchFlow, StepOutcome, StepSuccessOutcome,
@@ -69,14 +72,7 @@ pub(super) async fn execute_h3_step_smoke(
                 hook_body_override: None,
                 include_snippet_on_hook_abort: false,
                 make_body_snip: |guard| {
-                    let body_text = if resp_ref.body.is_empty() {
-                        None
-                    } else {
-                        let raw =
-                            String::from_utf8_lossy(&resp_ref.body[..resp_ref.body.len().min(512)]);
-                        let scrubbed = guard.scrub_str(&raw);
-                        Some(truncate_utf8(&scrubbed, 512).to_owned())
-                    };
+                    let body_text = scrub_and_truncate_smoke_bytes(guard, &resp_ref.body, 512);
                     let alt_svc_strs: Vec<String> = resp_ref
                         .headers
                         .get_all(http::header::ALT_SVC)
@@ -92,7 +88,7 @@ pub(super) async fn execute_h3_step_smoke(
                     });
                     serde_json::to_string(&summary_json)
                         .ok()
-                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                        .map(|s| scrub_and_truncate_smoke_str(guard, &s, 1024))
                 },
                 check_fn: move |jb| {
                     if let Err(chk_err) = evaluate_compiled_checks(checks, status, jb) {

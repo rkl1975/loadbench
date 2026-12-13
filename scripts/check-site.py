@@ -703,12 +703,16 @@ def main(argv: list[str]) -> int:
     check_site_html(site, root, header_csp, rep)
     check_markdown(root, rep, args.warn_anchors)
 
-    for w in rep.warnings:
+    active_warnings = [w for w in rep.warnings if not w.startswith("docs/audits/")]
+    audit_warnings = len(rep.warnings) - len(active_warnings)
+    for w in active_warnings:
         print(f"warning: {w}", file=sys.stderr)
+    if audit_warnings and not args.quiet:
+        print(f"info docs/audits/: {audit_warnings} historical file-link warning(s) suppressed")
     for e in rep.errors:
         print(f"error: {e}", file=sys.stderr)
     status = "FAILED" if rep.errors else "passed"
-    print(f"check-site {status}: {len(rep.errors)} error(s), {len(rep.warnings)} warning(s)")
+    print(f"check-site {status}: {len(rep.errors)} error(s), {len(active_warnings)} warning(s)")
     return 1 if rep.errors else 0
 
 

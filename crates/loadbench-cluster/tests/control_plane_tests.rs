@@ -3,12 +3,15 @@
 //! (every peer is `PeerAuth::Insecure`). mTLS identity tests live at the bottom and
 //! depend on the `authz`/`certs` bodies (B2).
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::{MtlsCoordinator, PlaintextCoordinator, plaintext_sec as plaintext_security};
+use loadbench_cluster::WorkerPolicyCeiling;
 use loadbench_cluster::grpc::{
-    CoordinatorService, CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState,
-    connect_coordinator_client, run_worker_session, spawn_coordinator_server,
+    CoordinatorService, CoordinatorState, WorkerRuntimeState, run_worker_session,
 };
 use loadbench_cluster::observe::{live_event_to_snapshot, observe_cluster};
 use loadbench_cluster::pb::cluster_service_client::ClusterServiceClient;
@@ -17,50 +20,19 @@ use loadbench_cluster::pb::{
     RegisterWorkerRequest, ResumeRequest, ScaleRateRequest, StartRunCommand, StopRequest,
     control_command,
 };
-use loadbench_cluster::{EndpointSecurityConfig, WorkerPolicyCeiling};
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};
 use tokio::sync::watch;
 use tonic::Code;
 use tonic::transport::Channel;
 
-fn plaintext_security(addr: std::net::SocketAddr) -> EndpointSecurityConfig {
-    EndpointSecurityConfig {
-        endpoint: format!("http://{addr}"),
-        token: None,
-        allow_insecure_http: true,
-        ca_cert_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        ca_pin_sha256: None,
-    }
-}
-
-struct Harness {
-    state: Arc<CoordinatorState>,
-    addr: std::net::SocketAddr,
-    shutdown: watch::Sender<bool>,
-}
+type Harness = PlaintextCoordinator;
 
 async fn start_coordinator(state: CoordinatorState) -> Harness {
-    loadbench_core::transport::install_rustls_ring_provider();
-    let state = Arc::new(state);
-    let (shutdown, rx) = watch::channel(false);
-    let (addr, _handle) =
-        spawn_coordinator_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&state), None, rx)
-            .await
-            .unwrap();
-    Harness {
-        state,
-        addr,
-        shutdown,
-    }
+    PlaintextCoordinator::start(state).await
 }
 
 async fn client(h: &Harness) -> ClusterServiceClient<Channel> {
-    connect_coordinator_client(&plaintext_security(h.addr))
-        .await
-        .unwrap()
-        .0
+    h.client().await
 }
 
 async fn register_and_subscribe(
@@ -594,81 +566,31 @@ async fn plaintext_service_treats_peers_as_insecure_and_allows_all_rpc_classes()
 // ---------------------------------------------------------------------------------------------
 
 struct MtlsHarness {
-    harness: Harness,
-    ca: Vec<u8>,
+    harness: MtlsCoordinator,
     worker_cert: Vec<u8>,
     worker_key: Vec<u8>,
     operator_cert: Vec<u8>,
     operator_key: Vec<u8>,
-    dir: std::path::PathBuf,
 }
 
 async fn mtls_harness(worker_names: &[&str], state: CoordinatorState) -> MtlsHarness {
-    use loadbench_cluster::certs::write_cluster_certs_with_operators;
-    let dir = std::env::temp_dir().join(format!("loadbench_cp_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let names: Vec<String> = worker_names.iter().map(|s| (*s).to_string()).collect();
-    let written = write_cluster_certs_with_operators(
-        &dir,
-        &["127.0.0.1".to_string(), "localhost".to_string()],
-        &names,
-        &["op1".to_string()],
-    )
-    .unwrap();
-    let ca = std::fs::read(&written.ca_cert).unwrap();
-    let (_, wc, wk) = &written.worker_certs[0];
-    let (_, oc, ok) = &written.operator_certs[0];
-    let (worker_cert, worker_key) = (std::fs::read(wc).unwrap(), std::fs::read(wk).unwrap());
-    let (operator_cert, operator_key) = (std::fs::read(oc).unwrap(), std::fs::read(ok).unwrap());
-    loadbench_core::transport::install_rustls_ring_provider();
-    let state = Arc::new(state);
-    let (shutdown, rx) = watch::channel(false);
-    let (addr, _h) = spawn_coordinator_server(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::clone(&state),
-        Some(CoordinatorTlsConfig {
-            ca_cert_pem: ca.clone(),
-            server_cert_pem: std::fs::read(&written.coordinator_cert).unwrap(),
-            server_key_pem: std::fs::read(&written.coordinator_key).unwrap(),
-        }),
-        rx,
-    )
-    .await
-    .unwrap();
+    let harness = MtlsCoordinator::start("cp", worker_names, &["op1"], state).await;
+    let (wc, wk) = harness.worker_cert(0);
+    let (oc, ok) = harness.operator_cert(0);
+    let (worker_cert, worker_key) = (wc.to_vec(), wk.to_vec());
+    let (operator_cert, operator_key) = (oc.to_vec(), ok.to_vec());
     MtlsHarness {
-        harness: Harness {
-            state,
-            addr,
-            shutdown,
-        },
-        ca,
+        harness,
         worker_cert,
         worker_key,
         operator_cert,
         operator_key,
-        dir,
     }
 }
 
 impl MtlsHarness {
     async fn connect(&self, cert: &[u8], key: &[u8]) -> ClusterServiceClient<Channel> {
-        let sec = EndpointSecurityConfig {
-            endpoint: format!("https://127.0.0.1:{}", self.harness.addr.port()),
-            token: None,
-            allow_insecure_http: false,
-            ca_cert_pem: Some(self.ca.clone()),
-            client_cert_pem: Some(cert.to_vec()),
-            client_key_pem: Some(key.to_vec()),
-            ca_pin_sha256: None,
-        };
-        connect_coordinator_client(&sec).await.unwrap().0
-    }
-}
-
-impl Drop for MtlsHarness {
-    fn drop(&mut self) {
-        let _ = self.harness.shutdown.send(true);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.harness.connect(cert, key).await
     }
 }
 

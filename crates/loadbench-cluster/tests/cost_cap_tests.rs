@@ -2,9 +2,12 @@
 //! `StartRunCommand`, coordinator-side global cumulative spend tracking from worker telemetry,
 //! and the existing `StopCommand` broadcast on a global breach.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::plaintext_sec;
 use loadbench_cluster::EndpointSecurityConfig;
 use loadbench_cluster::grpc::{
     CoordinatorState, connect_coordinator_client, spawn_coordinator_server,
@@ -16,18 +19,6 @@ use loadbench_cluster::pb::{
 };
 use tokio::sync::watch;
 use tonic::Streaming;
-
-fn plaintext_sec(addr: std::net::SocketAddr) -> EndpointSecurityConfig {
-    EndpointSecurityConfig {
-        endpoint: format!("http://{addr}"),
-        token: None,
-        allow_insecure_http: true,
-        ca_cert_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        ca_pin_sha256: None,
-    }
-}
 
 fn start_cmd(run_id: &str, cap: Option<u64>) -> StartRunCommand {
     StartRunCommand {

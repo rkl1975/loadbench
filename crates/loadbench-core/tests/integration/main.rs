@@ -28,9 +28,9 @@ mod llm_agentic_integration;
 #[cfg(feature = "llm")]
 mod llm_cost_integration;
 #[cfg(feature = "llm")]
-mod llm_integration;
+mod llm_crosswire_integration;
 #[cfg(feature = "llm")]
-mod llm_m6_crosswire_integration;
+mod llm_integration;
 #[cfg(feature = "llm")]
 mod llm_mcp_tool_integration;
 #[cfg(feature = "llm")]
@@ -39,7 +39,6 @@ mod llm_prompt_integration;
 mod llm_runner_integration;
 #[cfg(feature = "llm")]
 mod llm_tool_handlers_integration;
-mod m9_runner_auth_wasm;
 #[cfg(feature = "protocols")]
 mod mixed_runner_integration;
 #[cfg(feature = "object-store")]
@@ -47,6 +46,7 @@ mod object_store_auth_integration;
 mod pacer_control;
 #[cfg(feature = "protocols")]
 mod protocols_integration;
+mod runner_auth_wasm_integration;
 mod runner_integration;
 #[cfg(feature = "scripting")]
 mod scripting_runner_integration;

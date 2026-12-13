@@ -421,7 +421,7 @@ async fn http_and_mcp_tool_dispatch_scrubs_secrets_spanning_max_tool_result_byte
         }
     }
 
-    let secret = "sk_boundary_leak_secret_123456";
+    let secret = "test_boundary_value_0000000000";
     let secret_prefix = &secret[..15];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

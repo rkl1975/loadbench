@@ -556,7 +556,7 @@ async fn collector_http_status_body_is_bounded_and_scrubbed() {
     let (tx, mut rx) = watch::channel(false);
 
     let err_payload = format!(
-        "rejected:\nAuthorization: Bearer raw_hdr_tok_987\nx-otlp-key: otlp_secret_456\nsecret=env_secret_val_321\n{}\nend_marker",
+        "rejected:\nAuthorization: Bearer raw_hdr_tok_987\nx-otlp-key: otlp_test_00000\nsecret=env_secret_val_321\n{}\nend_marker",
         "é".repeat(2500)
     );
     let payload_bytes = Bytes::from(err_payload);
@@ -626,7 +626,7 @@ async fn collector_http_status_body_is_bounded_and_scrubbed() {
             assert!(body.len() <= MAX_COLLECTOR_ERROR_BODY_BYTES);
             assert!(body.ends_with("..."));
             assert!(!body.contains("raw_hdr_tok_987"));
-            assert!(!body.contains("otlp_secret_456"));
+            assert!(!body.contains("otlp_test_00000"));
             assert!(!body.contains("env_secret_val_321"));
             assert!(body.contains("[REDACTED]"));
         }
@@ -636,7 +636,7 @@ async fn collector_http_status_body_is_bounded_and_scrubbed() {
     let otlp = OtlpExporter::new_with_transport(
         OtlpConfig {
             endpoint: format!("http://{addr}/v1/metrics"),
-            headers: vec![("x-otlp-key".to_string(), "otlp_secret_456".to_string())],
+            headers: vec![("x-otlp-key".to_string(), "otlp_test_00000".to_string())],
             timeout: Duration::from_secs(5),
         },
         allow_policy,
@@ -652,7 +652,7 @@ async fn collector_http_status_body_is_bounded_and_scrubbed() {
             assert!(body.len() <= MAX_COLLECTOR_ERROR_BODY_BYTES);
             assert!(body.ends_with("..."));
             assert!(!body.contains("raw_hdr_tok_987"));
-            assert!(!body.contains("otlp_secret_456"));
+            assert!(!body.contains("otlp_test_00000"));
             assert!(!body.contains("env_secret_val_321"));
             assert!(body.contains("[REDACTED]"));
         }

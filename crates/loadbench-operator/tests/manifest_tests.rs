@@ -60,12 +60,18 @@ fn seq_strings(seq: &[YamlOwned]) -> Vec<String> {
         .collect()
 }
 
-/// Collect `group/resource` pairs from the structured `Role` document in `rbac.yaml`.
+/// Collect `group/resource` pairs from the single structured `Role` document in `rbac.yaml`.
 fn role_rules(docs: &[YamlOwned]) -> BTreeSet<String> {
-    let role = docs
+    let roles: Vec<&YamlOwned> = docs
         .iter()
-        .find(|d| mapping_str(d, "kind") == Some("Role"))
-        .expect("Role document");
+        .filter(|d| mapping_str(d, "kind") == Some("Role"))
+        .collect();
+    assert_eq!(
+        roles.len(),
+        1,
+        "rbac.yaml must contain exactly one Role document"
+    );
+    let role = roles[0];
     let rules = mapping_seq(role, "rules").expect("Role.rules sequence");
     let mut out = BTreeSet::new();
     for rule in rules {
@@ -440,8 +446,8 @@ struct CoordinatorCliContract {
     connections: Option<u64>,
     #[arg(long)]
     tls_ca: Option<PathBuf>,
-    #[arg(long = "max-cost-usd")]
-    max_cost_usd: Option<String>,
+    #[arg(long = "max-cost-usd", value_parser = loadbench_core::safety::parse_max_cost_usd)]
+    max_cost_usd: Option<u64>,
     #[arg(long)]
     ui_bind: Option<SocketAddr>,
     #[arg(long, requires = "ui_bind")]

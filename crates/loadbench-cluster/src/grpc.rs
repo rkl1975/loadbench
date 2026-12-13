@@ -118,7 +118,6 @@ struct RegisteredWorker {
 }
 
 /// Shared coordinator state.
-#[derive(Debug)]
 pub struct CoordinatorState {
     pub run_id: String,
     pub heartbeat_interval: Duration,
@@ -163,6 +162,25 @@ pub struct CoordinatorState {
     oidc: Option<Arc<OidcVerifier>>,
     #[cfg(feature = "telemetry")]
     active_metrics_server_addr: std::sync::Mutex<Option<SocketAddr>>,
+}
+
+impl std::fmt::Debug for CoordinatorState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoordinatorState")
+            .field("run_id", &self.run_id)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field(
+                "expected_token",
+                &self.expected_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("stopped", &self.stopped)
+            .field("terminal_aborted", &self.terminal_aborted)
+            .field("command_seq", &self.command_seq)
+            .field("run_dispatched", &self.run_dispatched)
+            .field("base_taint_secrets", &"<redacted>")
+            .field("paused", &self.paused)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CoordinatorState {
@@ -5687,5 +5705,33 @@ mod metrics_ack_and_sharding_tests {
         assert_eq!(spec.phases[1].max_in_flight, Some(3));
         assert_eq!(spec.safety.max_rps, Some(5));
         assert_eq!(spec.safety.max_in_flight, Some(3));
+    }
+
+    #[tokio::test]
+    async fn coordinator_state_and_service_redact_secrets_in_debug_output() {
+        let token = format!("{}_{}", "coord", "synthetic-join-token-777");
+        let taint = format!("{}_{}", "taint", "synthetic-env-secret-888");
+        let state = Arc::new(CoordinatorState::new(
+            "run-dbg-1",
+            Duration::from_secs(1),
+            Some(token.clone()),
+        ));
+        state.set_env_taint_secrets(vec![taint.clone()]).await;
+        let state_dbg = format!("{state:?}");
+        assert!(!state_dbg.contains(&token), "{state_dbg}");
+        assert!(!state_dbg.contains(&taint), "{state_dbg}");
+        assert!(
+            state_dbg.contains("expected_token: Some(\"<redacted>\")"),
+            "{state_dbg}"
+        );
+        assert!(
+            state_dbg.contains("base_taint_secrets: \"<redacted>\""),
+            "{state_dbg}"
+        );
+
+        let svc = CoordinatorService::new(Arc::clone(&state));
+        let svc_dbg = format!("{svc:?}");
+        assert!(!svc_dbg.contains(&token), "{svc_dbg}");
+        assert!(!svc_dbg.contains(&taint), "{svc_dbg}");
     }
 }

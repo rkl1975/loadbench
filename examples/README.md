@@ -75,7 +75,7 @@ done
 
 | File | Kind | Notes |
 | :--- | :--- | :--- |
-| [`telemetry-and-hooks.yaml`](./telemetry-and-hooks.yaml) | `kind: http` | Prometheus Remote Write, OTLP, metrics server, and Rhai [`hooks/sign-request.rhai`](./hooks/sign-request.rhai) (`${METRICS_SCRAPE_TOKEN}`, `${OTLP_API_KEY}`, `${PROM_WRITE_TOKEN}`) |
+| [`telemetry-and-hooks.yaml`](./telemetry-and-hooks.yaml) | `kind: http` | Prometheus Remote Write, OTLP, metrics server, and Rhai [`hooks/sign-request.rhai`](./hooks/sign-request.rhai) (optional commented-out `${METRICS_SCRAPE_TOKEN}`, `${OTLP_API_KEY}`, `${PROM_WRITE_TOKEN}` placeholders) |
 
 ## `--features wasm-hooks` (Sandboxed `wasmi` WASM Hooks)
 

@@ -396,6 +396,7 @@ fn check_deny_parity(root_src: &str, fuzz_src: &str) -> Result<(), String> {
         .chain(fuzz.array_tables.keys())
         .collect();
     let allowed_fuzz_exc = expected_libfuzzer_exception();
+    let mut saw_libfuzzer = false;
     for section in all_array_sections {
         let r_list = root
             .array_tables
@@ -410,20 +411,12 @@ fn check_deny_parity(root_src: &str, fuzz_src: &str) -> Result<(), String> {
 
         if section == "licenses.exceptions" {
             let mut f_without_libfuzzer = Vec::new();
-            let mut saw_libfuzzer = false;
             for entry in f_list {
                 if !saw_libfuzzer && entry == &allowed_fuzz_exc {
                     saw_libfuzzer = true;
                 } else {
                     f_without_libfuzzer.push(entry.clone());
                 }
-            }
-            if !saw_libfuzzer {
-                diffs.push(
-                    "[[licenses.exceptions]] in fuzz/deny.toml is missing the documented \
-                     libfuzzer-sys NCSA exception"
-                        .to_string(),
-                );
             }
             if r_list != f_without_libfuzzer.as_slice() {
                 diffs.push(format!(
@@ -436,6 +429,13 @@ fn check_deny_parity(root_src: &str, fuzz_src: &str) -> Result<(), String> {
                 "[[{section}]] differs:\n  deny.toml:      {r_list:?}\n  fuzz/deny.toml: {f_list:?}"
             ));
         }
+    }
+    if !saw_libfuzzer {
+        diffs.push(
+            "[[licenses.exceptions]] in fuzz/deny.toml is missing the documented \
+             libfuzzer-sys NCSA exception"
+                .to_string(),
+        );
     }
 
     if diffs.is_empty() {
@@ -581,4 +581,17 @@ crate = "some-crate"
         "unexpected diff: {err}"
     );
     assert!(err.contains("some-crate"), "unexpected diff: {err}");
+}
+
+#[test]
+fn parity_check_rejects_missing_libfuzzer_exception_when_absent_in_both() {
+    let root = r#"
+[licenses]
+allow = ["MIT"]
+"#;
+    let err = check_deny_parity(root, root).expect_err("expected missing exception to fail");
+    assert!(
+        err.contains("libfuzzer-sys NCSA exception"),
+        "unexpected diff: {err}"
+    );
 }

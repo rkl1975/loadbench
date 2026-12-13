@@ -25,7 +25,9 @@ pub mod pb {
 
     impl std::fmt::Debug for SecretEntry {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let value: &dyn std::fmt::Debug = if self.is_secret {
+            let should_redact =
+                self.is_secret || loadbench_core::safety::is_sensitive_field_name(&self.name);
+            let value: &dyn std::fmt::Debug = if should_redact {
                 &"[REDACTED]"
             } else {
                 &self.value
@@ -671,7 +673,18 @@ mod tests {
             "PRIVATE KEY", "PRIVATE KEY"
         );
         let key_pem_bytes = key_pem.as_bytes().to_vec();
-        let key_first_byte_str = format!("{:?}", &key_pem_bytes[..8]);
+        let key_first_byte_str = format!("{:?}", &key_pem_bytes[..8])
+            .trim_end_matches(']')
+            .to_owned();
+
+        let sensitive_entry = crate::pb::SecretEntry {
+            name: "api_key".into(),
+            value: secret.clone(),
+            is_secret: false,
+        };
+        let entry_dbg = format!("{sensitive_entry:?}");
+        assert!(!entry_dbg.contains(&secret), "{entry_dbg}");
+        assert!(entry_dbg.contains("[REDACTED]"), "{entry_dbg}");
 
         let parsed = ParsedJoinToken {
             ca_pin_sha256: Some("a".repeat(64)),

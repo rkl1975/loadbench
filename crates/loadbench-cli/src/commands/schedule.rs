@@ -11,7 +11,6 @@ use loadbench_core::engine::{DetailedRunSummary, RunnerError, RunnerOptions, Sce
 use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
 use loadbench_core::safety::{
     OperatorCliOverrides, OperatorPolicy, Redactor, SsrfPolicy, ssrf_policy_for_telemetry,
-    ssrf_policy_from_effective,
 };
 use loadbench_core::schedule::{AlertDispatcher, AlertEvent, AlertFormat, CronExpr};
 use loadbench_core::transport::{
@@ -19,10 +18,13 @@ use loadbench_core::transport::{
     TransportTimeouts,
 };
 
+use crate::commands::common::{
+    build_ssrf_policy, exit_code_for_runner_error, load_tls_ca_pem, print_config_error,
+    print_unsupported_feature_error,
+};
 use crate::commands::diff::DiffFormat;
 use crate::commands::run::{
-    build_run_report_with_details, evaluate_baseline_diff, load_tls_ca_pem, print_config_error,
-    print_unsupported_feature_error, validate_metrics_server_bind,
+    build_run_report_with_details, evaluate_baseline_diff, validate_metrics_server_bind,
 };
 use crate::exit_codes::{self, SigintLatch};
 
@@ -228,7 +230,7 @@ async fn schedule_async(
         OperatorPolicy::from_cli(&cli_overrides)
     };
     let effective = op_policy.intersect(&spec.safety);
-    let ssrf_policy = ssrf_policy_from_effective(&effective);
+    let ssrf_policy = build_ssrf_policy(&effective);
     let telemetry_ssrf_policy = ssrf_policy_for_telemetry(&op_policy);
     let webhook_ssrf_policy = build_webhook_ssrf_policy(&op_policy);
 
@@ -473,7 +475,7 @@ async fn run_single_iteration(
     let detailed = match run_result {
         Ok(d) => d,
         Err(err) => {
-            let code = crate::commands::run::exit_code_for_runner_error(&err);
+            let code = exit_code_for_runner_error(&err);
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
             return if sigint {
                 exit_codes::exit(exit_codes::SIGINT)
@@ -789,7 +791,7 @@ mod tests {
             ..Default::default()
         });
         let effective = op_policy.intersect(&spec.safety);
-        let target_ssrf_policy = ssrf_policy_from_effective(&effective);
+        let target_ssrf_policy = build_ssrf_policy(&effective);
         let webhook_ssrf_policy = build_webhook_ssrf_policy(&op_policy);
 
         // Confirm target policy WOULD have blocked the external webhook host, while webhook policy allows it.
@@ -887,7 +889,7 @@ mod tests {
             ..Default::default()
         });
         let effective = op_policy.intersect(&spec.safety);
-        let ssrf_policy = ssrf_policy_from_effective(&effective);
+        let ssrf_policy = build_ssrf_policy(&effective);
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let redactor = Redactor::new();
         let dispatcher = AlertDispatcher::new(
@@ -1020,7 +1022,7 @@ mod tests {
             ..Default::default()
         });
         let effective = op_policy.intersect(&sigint_spec.safety);
-        let ssrf_policy = ssrf_policy_from_effective(&effective);
+        let ssrf_policy = build_ssrf_policy(&effective);
         let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
         let runner = ScenarioRunner::new(
             sigint_spec.clone(),
@@ -1584,7 +1586,7 @@ mod tests {
     #[cfg(feature = "protocols")]
     #[tokio::test]
     async fn schedule_async_once_executes_grpc_spec_and_evaluates_thresholds() {
-        let (addr, hits, handle) = crate::commands::run::tests::spawn_h2c_grpc_echo_server().await;
+        let (addr, hits, handle) = crate::test_support::spawn_h2c_grpc_echo_server().await;
         let proto_path = unique_temp_path("loadbench_sched_echo", "proto");
         std::fs::write(
             &proto_path,
@@ -1633,10 +1635,8 @@ mod tests {
     #[cfg(feature = "protocols")]
     #[tokio::test]
     async fn schedule_async_once_executes_ws_and_sse_specs_and_evaluates_thresholds() {
-        let (ws_addr, ws_hits, ws_handle) =
-            crate::commands::run::tests::spawn_ws_echo_server().await;
-        let (sse_addr, sse_hits, sse_handle) =
-            crate::commands::run::tests::spawn_sse_server().await;
+        let (ws_addr, ws_hits, ws_handle) = crate::test_support::spawn_ws_echo_server().await;
+        let (sse_addr, sse_hits, sse_handle) = crate::test_support::spawn_sse_server().await;
 
         let ws_yaml = format!(
             "version: \"1\"\nkind: \"ws\"\ntarget: \"ws://{ws_addr}\"\nphases:\n  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 1\n    duration: \"100ms\"\nthresholds:\n  - \"http_req_failed == 0\"\nscenarios:\n  - name: \"s1\"\n    steps:\n      - name: \"echo\"\n        ws:\n          path: \"/stream\"\n          send_text: '{{\"ping\":true}}'\n        checks:\n          - jsonpath: \"$.ping\"\n"
@@ -1698,7 +1698,7 @@ mod tests {
     #[cfg(feature = "http3")]
     #[tokio::test]
     async fn schedule_async_once_executes_http3_spec_with_tls_ca_and_evaluates_thresholds() {
-        let (addr, cert_pem, hits, handle) = crate::commands::run::tests::spawn_h3_echo_server();
+        let (addr, cert_pem, hits, handle) = crate::test_support::spawn_h3_echo_server();
         let ca_path = unique_temp_path("loadbench_sched_h3_ca", "pem");
         std::fs::write(&ca_path, &cert_pem).unwrap();
 

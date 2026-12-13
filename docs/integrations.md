@@ -11,7 +11,7 @@ Enabled with `--features mcp` ([`crates/loadbench-mcp/`](../crates/loadbench-mcp
 - **`stdio` (default for IDE / Desktop agents):** Strict JSON-RPC 2.0 frames on `stdout`; all diagnostic logs go strictly to `stderr`. Ready-to-use template: [`examples/mcp-client-config.json`](../examples/mcp-client-config.json).
 - **Streamable HTTP (`--http 127.0.0.1:8080`):** Powered by `rmcp` + `axum` + `tower` with mandatory bearer token (`--bearer-token` / `LOADBENCH_MCP_TOKEN`) or mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`), plus strict HTTP/2 `:authority`, duplicate/desynced `Host`, and `Origin` validation (`mcp/src/http_auth.rs`) returning `401`/`403` before any tool runs. Notice `--allow-hosts` on `loadbench mcp` controls allowed HTTP `Host` headers and is **isolated** from workload SSRF `allow_hosts`.
 
-### Sandboxing Guarantees ([`sandbox.rs`](../crates/loadbench-mcp/src/sandbox.rs))
+### Sandboxing Guarantees ([`sandbox/`](../crates/loadbench-mcp/src/sandbox/))
 
 - **Symlink-Safe Path Jail (`cap-std`):** Every file/dir path (`feeders.path`, `baseline_path`, certs/keys, multipart files, `grpc.proto_files`, `grpc.descriptor_set` capped at `MAX_JAILED_READ_BYTES = 16 MiB`, and `grpc.include_paths` via `CapStdFileResolver` + `WorkspaceJail::open_dir`) is canonicalized and opened post-env-interpolation inside `--workspace-root`; `../../etc/passwd` or escaping symlinks are rejected. When `--allow-rhai` is set, `hooks.before_request.path` and `hooks.after_response.path` are context-scoped and jailed via `WorkspaceJail` (without breaking `ws.path` or `sse.path`).
 - **Explicit Environment Allowlist (`--env-allow`):** Empty by default (`AWS_*`, `GCP_*`, `AZURE_*` ambient credentials are completely inaccessible to MCP specs unless explicitly allowlisted).

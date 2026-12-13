@@ -23,13 +23,13 @@
 - `crates/loadbench-operator/src/` — standalone `kube-rs` CRD controller and `--print-crd` generator (`deploy/operator/crds.json`).
 
 ## Commands & Verification
-- **Prerequisites:** Latest stable Rust (`rustfmt`, `clippy`, configured via root `rust-toolchain.toml` with `channel = "stable"` and no forced `components`), `just`, Python 3 (stdlib), and `cargo-deny` (CI also uses `cargo-nextest`). `protoc` is **not** required: `crates/loadbench-cluster/build.rs` compiles `crates/loadbench-cluster/proto/cluster.proto` via pure-Rust `protox`.
+- **Prerequisites:** Latest stable Rust (`rustfmt`, `clippy`, configured via root `rust-toolchain.toml` with `channel = "stable"` and no forced `components`), `just`, Python 3 (stdlib), `cargo-nextest`, `cargo-deny`, `sccache`, and `gitleaks`. Run `just doctor` to verify tools (or `just setup --yes` on Linux/Cloud VMs). `protoc` is **not** required: `crates/loadbench-cluster/build.rs` compiles `crates/loadbench-cluster/proto/cluster.proto` via pure-Rust `protox`.
 - **Fast iteration:** `just test-fast` (or `EPHEMERAL=1 just test-fast` for an auto-cleaned `/tmp` target dir; runs hygiene, `fmt`, `clippy`, and unit tests `--lib` only, excluding `loadbench-operator`).
 - **Mid-tier `just` recipes:** `just test-crate <crate>` (all targets/features for one crate), `just verify-feature <feat>` (clippy + tests for one optional feature, excluding `loadbench-operator`), `just test-operator` (clippy + tests for `loadbench-operator`), `just check-sync` (hygiene + `fuzz/` check & `cargo deny`), and `just sync-crds` (regenerates `deploy/operator/crds.json`).
 - **Full pre-PR gate (run sequentially, never overlap heavy suites):**
-  1. `KEEP_CACHE=1 just verify` (`justfile` defaults `RUST_TEST_THREADS=1` and uses an auto-cleaned `/tmp` target dir unless `KEEP_CACHE=1` is set; runs `just hygiene`, `fmt`, the full feature-matrix clippy and test legs including `loadbench-operator`, `cargo deny check`, and `fuzz/` target/deny checks).
+  1. `KEEP_CACHE=1 just verify` (`justfile` auto-sizes `CARGO_BUILD_JOBS` from CPU/RAM when unset, defaults `RUST_TEST_THREADS=1`, and uses an auto-cleaned `/tmp` target dir unless `KEEP_CACHE=1` is set; runs `just hygiene` including branch-diff `gitleaks`, `fmt`, all 14 feature-matrix clippy legs, slim/full/operator test legs + doctests, `cargo deny check`, and `fuzz/` target/deny checks; use `KEEP_CACHE=1 just verify-matrix` before releases to also run tests on all 11 individual feature legs).
   2. `./scripts/bench.sh --keep-cache` (enforces the slim/full release binary size budgets defined in `scripts/bench.sh` and runs the smoke benchmark).
-- **Hygiene & parity (`just hygiene`):** runs `scripts/check-hygiene.py`, `scripts/check-site.py`, and `scripts/lint-invariants.py` (always run before commits and PRs).
+- **Hygiene & parity (`just hygiene`):** runs `scripts/check-hygiene.py`, `scripts/check-site.py`, `scripts/lint-invariants.py`, and branch-diff `gitleaks` when installed (always run before commits and PRs).
 - **Conditional sync & checks (run when touching those areas):**
   - Operator CRDs (`crates/loadbench-operator/tests/manifest_tests.rs`): `just sync-crds`
   - Workflows & installer: `actionlint`, `shellcheck`, `./scripts/test-install-sh.sh`

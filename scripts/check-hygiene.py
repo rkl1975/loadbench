@@ -472,6 +472,32 @@ def check_feature_matrix_parity(errors: list[str], root: Path = ROOT) -> None:
                 )
 
 
+def check_nextest_binary_parity(errors: list[str]) -> None:
+    nextest_path = ROOT / ".config" / "nextest.toml"
+    if not nextest_path.is_file():
+        errors.append(".config/nextest.toml: missing file")
+        return
+
+    text = nextest_path.read_text(encoding="utf-8")
+    referenced = sorted(set(re.findall(r"\bbinary\(([A-Za-z0-9_-]+)\)", text)))
+    available: set[str] = set()
+    for crate_dir in (ROOT / "crates").iterdir():
+        tests_dir = crate_dir / "tests"
+        if not tests_dir.is_dir():
+            continue
+        for entry in tests_dir.iterdir():
+            if entry.is_file() and entry.suffix == ".rs":
+                available.add(entry.stem)
+            elif entry.is_dir() and (entry / "main.rs").is_file():
+                available.add(entry.name)
+
+    stale = [name for name in referenced if name not in available]
+    if stale:
+        errors.append(
+            f".config/nextest.toml: binary(...) entries not matching any crates/*/tests/ target: {stale}"
+        )
+
+
 def main() -> int:
     errors: list[str] = []
     check_rust_toolchain_and_cargo(errors)
@@ -480,6 +506,7 @@ def main() -> int:
     check_dependabot(errors)
     check_docs_and_agents(errors)
     check_feature_matrix_parity(errors)
+    check_nextest_binary_parity(errors)
 
     if errors:
         for err in errors:
@@ -493,6 +520,7 @@ def main() -> int:
     print("ok   .github/dependabot.yml (cargo, github-actions, docker ecosystems complete)")
     print("ok   active docs & AGENTS.md (no stale hardcoded versions, build-safety & toolchain rules documented)")
     print("ok   feature-matrix parity (loadbench-cli [features], justfile, .github/workflows/ci.yml)")
+    print("ok   nextest binary parity (.config/nextest.toml vs crates/*/tests/)")
     print("check-hygiene passed: 0 error(s)")
     return 0
 

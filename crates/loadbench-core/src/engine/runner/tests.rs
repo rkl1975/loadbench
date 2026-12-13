@@ -2251,3 +2251,33 @@ async fn account_step_outcome_after_response_skip_jump_and_abort() {
         );
     }
 }
+
+#[test]
+fn smoke_snippet_scrubs_secret_spanning_truncation_boundary() {
+    let redactor = Redactor::new();
+    let mut guard = redactor.ephemeral_guard();
+    let token = "boundary_token_0000000000_tail";
+    guard.add_ephemeral_secret(token);
+
+    // Place the token so it straddles the 512-byte and 1024-byte caps.
+    for cap in [512usize, 1024usize] {
+        let prefix = "x".repeat(cap - 10);
+        let body = format!("{prefix}{token}_after");
+        let snip = super::helpers::scrub_and_truncate_smoke_bytes(&guard, body.as_bytes(), cap)
+            .expect("non-empty body must produce snippet");
+        assert!(snip.len() <= cap, "snippet exceeded cap {cap}");
+        assert!(
+            !snip.contains(&token[..10]),
+            "unredacted secret prefix leaked across {cap}-byte boundary: {snip}"
+        );
+        assert!(
+            snip.contains("[REDACTED]"),
+            "expected [REDACTED] in {cap}-byte snippet: {snip}"
+        );
+    }
+
+    assert!(
+        super::helpers::scrub_and_truncate_smoke_bytes(&guard, b"", 512).is_none(),
+        "empty body must return None"
+    );
+}

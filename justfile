@@ -22,7 +22,7 @@ hygiene:
     if command -v gitleaks >/dev/null 2>&1 && git rev-parse --verify origin/main >/dev/null 2>&1; then
       ahead="$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"
       if [[ "${ahead}" -gt 0 ]]; then
-        (git diff origin/main..HEAD | grep -E '^\+[^+]' || true) | gitleaks stdin --no-banner
+        (git diff origin/main..HEAD | grep -E '^\+' | grep -vE '^\+\+\+ ' || true) | gitleaks stdin --no-banner
       fi
     fi
 

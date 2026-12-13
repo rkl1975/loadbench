@@ -17,7 +17,9 @@ use crate::engine::retry::{AttemptOutcome, execute_with_retry};
 use crate::metrics::StatusClass;
 use crate::transport::{RequestBody, TransportError};
 
-use super::super::helpers::{parse_retry_after, taint_step_request_headers};
+use super::super::helpers::{
+    parse_retry_after, scrub_and_truncate_smoke_bytes, taint_step_request_headers,
+};
 use super::super::hooks::{HookRequest, btree_to_header_map};
 #[cfg(feature = "http3")]
 use super::h3;
@@ -152,14 +154,7 @@ pub(super) async fn execute_http_step_smoke(exec: &mut SmokeStepCtx<'_, '_>) -> 
                 hook_taint_json_override: None,
                 hook_body_override: None,
                 include_snippet_on_hook_abort: false,
-                make_body_snip: |guard| {
-                    if body.is_empty() {
-                        None
-                    } else {
-                        let s = String::from_utf8_lossy(&body[..body.len().min(1024)]);
-                        Some(guard.scrub_str(&s))
-                    }
-                },
+                make_body_snip: |guard| scrub_and_truncate_smoke_bytes(guard, body, 1024),
                 check_fn: move |jb| {
                     if let Err(chk_err) = evaluate_compiled_checks(checks, status, jb) {
                         StepCheckResult::CheckFailed(chk_err.to_string())

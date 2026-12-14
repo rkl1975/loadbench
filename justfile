@@ -1,4 +1,7 @@
 export RUST_TEST_THREADS := env("RUST_TEST_THREADS", "1")
+# Default CARGO_INCREMENTAL=0 so rustc-wrapper = "sccache" works out of the box;
+# callers without sccache can opt in with CARGO_INCREMENTAL=1 just <recipe>.
+export CARGO_INCREMENTAL := env("CARGO_INCREMENTAL", "0")
 optional_features := "protocols http3 telemetry scripting wasm-hooks object-store mcp cluster llm dashboard tui"
 
 default:
@@ -36,6 +39,11 @@ check-sync:
     cargo check --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check
 
+doc-check:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude loadbench-operator --no-deps --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude loadbench-operator --no-deps --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc -p loadbench-operator --no-deps
+
 test-operator:
     cargo clippy -p loadbench-operator --all-targets -- -D warnings
     cargo test -p loadbench-operator
@@ -65,9 +73,6 @@ verify-feature feat:
 test-fast:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Default CARGO_INCREMENTAL=0 so rustc-wrapper = "sccache" works out of the box;
-    # callers without sccache can opt in with CARGO_INCREMENTAL=1 just test-fast.
-    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
     if [[ "${EPHEMERAL:-0}" == "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
       tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-test-fast.XXXXXX")"
       export CARGO_TARGET_DIR="${tmp_target}"
@@ -83,7 +88,6 @@ test-fast:
 verify:
     #!/usr/bin/env bash
     set -euo pipefail
-    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
     if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
       if [[ "$(uname -s)" == "Darwin" ]]; then
         cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -129,9 +133,11 @@ verify:
     run_tests -p loadbench-operator
     # cargo-nextest does not run doctests; run them explicitly so local verify matches CI.
     if command -v cargo-nextest >/dev/null 2>&1; then
+      cargo test --workspace --exclude loadbench-operator --doc --no-default-features
       cargo test --workspace --exclude loadbench-operator --doc --all-features
       cargo test -p loadbench-operator --doc
     fi
+    just doc-check
     cargo deny check
     cargo check --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check
@@ -139,7 +145,6 @@ verify:
 verify-matrix:
     #!/usr/bin/env bash
     set -euo pipefail
-    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
     if [[ "${KEEP_CACHE:-0}" != "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
       tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-verify-matrix.XXXXXX")"
       export CARGO_TARGET_DIR="${tmp_target}"

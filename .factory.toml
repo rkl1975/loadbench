@@ -11,6 +11,11 @@ lint_cmd = "python3 scripts/lint-invariants.py"
 [commands.env]
 KEEP_CACHE = "1"
 CARGO_PROFILE_DEV_DEBUG = "0"
+PROPTEST_CASES = "64"
+
+[commands.worker_env]
+# Cap parallel story-worker rustc jobs on a 10-core host without throttling solo `just verify`.
+CARGO_BUILD_JOBS = "3"
 
 [limits]
 max_waves = 12

@@ -39,7 +39,7 @@ pub struct ReplayArgs {
     /// Recorded trace to replay (HAR 1.2, NDJSON access log, or OTLP JSON); omit with --spec
     #[arg(value_name = "LOG", conflicts_with = "spec")]
     pub log: Option<PathBuf>,
-    /// Spec file with `kind: replay` and a `replay:` block (alternative to <LOG> + flags)
+    /// Spec file with `kind: replay` and a `replay:` block (alternative to `<LOG>` + flags)
     #[arg(long, value_name = "PATH")]
     pub spec: Option<PathBuf>,
     /// Trace format: auto (default), har, ndjson, otlp

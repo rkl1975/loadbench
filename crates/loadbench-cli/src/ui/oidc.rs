@@ -161,7 +161,7 @@ impl UiTlsConfig {
         }
         let key = PrivateKeyDer::from_pem_slice(key_pem)
             .map_err(|_| "invalid --tls-key PEM (expected a private key)".to_string())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = loadbench_core::transport::rustls_ring_provider();
         let mut cfg = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS configuration error: {e}"))?

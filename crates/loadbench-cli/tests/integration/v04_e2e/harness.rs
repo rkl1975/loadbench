@@ -501,7 +501,7 @@ pub struct TestPki {
 
 #[cfg(any(feature = "protocols", feature = "http3", feature = "mcp"))]
 pub fn generate_loopback_pki() -> TestPki {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    loadbench_core::transport::install_rustls_ring_provider();
     let mut ca_params = rcgen::CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().expect("generate CA key");
@@ -1094,13 +1094,17 @@ pub fn spawn_mock_h3_server(
     status: StatusCode,
     pki: &TestPki,
 ) -> MockH3ServerHandle {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    loadbench_core::transport::install_rustls_ring_provider();
     let (certs, key) = parse_rustls_cert_and_key(&pki.leaf_cert_pem, &pki.leaf_key_pem);
 
-    let mut server_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("server tls config");
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(
+        loadbench_core::transport::rustls_ring_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("tls protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("server tls config");
     server_tls.alpn_protocols = alpn_protocols;
     let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
     let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));

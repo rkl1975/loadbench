@@ -934,10 +934,13 @@ mod tests {
                 .expect("parse cert pem");
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
 
-        let mut server_tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server tls config");
+        let mut server_tls =
+            rustls::ServerConfig::builder_with_provider(crate::transport::rustls_ring_provider())
+                .with_safe_default_protocol_versions()
+                .expect("tls protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server tls config");
         server_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
         let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
@@ -1112,10 +1115,14 @@ mod tests {
                 inner: Arc::clone(&shared_cache),
                 takes: AtomicUsize::new(0),
             });
-            let mut server_tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs.clone(), key.clone_key())
-                .expect("server tls config");
+            let mut server_tls = rustls::ServerConfig::builder_with_provider(
+                crate::transport::rustls_ring_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs.clone(), key.clone_key())
+            .expect("server tls config");
             server_tls.alpn_protocols = vec![b"h3".to_vec()];
             server_tls.session_storage = Arc::clone(&spy) as Arc<dyn StoresServerSessions>;
             let quic_server_cfg =
@@ -1232,10 +1239,13 @@ mod tests {
                 .expect("parse cert pem");
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
 
-        let mut server_tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server tls config");
+        let mut server_tls =
+            rustls::ServerConfig::builder_with_provider(crate::transport::rustls_ring_provider())
+                .with_safe_default_protocol_versions()
+                .expect("tls protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server tls config");
         server_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
         let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));
@@ -1360,10 +1370,13 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .expect("parse cert pem");
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
-        let mut server_tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server tls config");
+        let mut server_tls =
+            rustls::ServerConfig::builder_with_provider(crate::transport::rustls_ring_provider())
+                .with_safe_default_protocol_versions()
+                .expect("tls protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server tls config");
         server_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
         let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));

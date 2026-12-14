@@ -703,10 +703,14 @@ fn cli_distributed_http3_merges_step_and_quic_handshake_series() {
                 .expect("parse cert pem");
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key pem");
 
-        let mut server_tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server tls config");
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(
+            loadbench_core::transport::rustls_ring_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server tls config");
         server_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_server_cfg = QuicServerConfig::try_from(server_tls).expect("quic server config");
         let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_cfg));

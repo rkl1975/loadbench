@@ -36,7 +36,18 @@ use crate::safety::{SsrfError, SsrfPolicy};
 /// Maximum buffered HTTP response body size (16 MiB).
 pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Return the pure-Rust `ring` `CryptoProvider` for `rustls` builders.
+///
+/// `rustls` 0.23.48+ deprecates `ring::default_provider()` in favor of
+/// post-quantum-capable providers (`aws-lc-rs`), which are banned in
+/// `deny.toml` to preserve the pure-Rust / zero-C-lib invariant.
+#[allow(deprecated)]
+pub fn rustls_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Install the `rustls` `ring` crypto provider as process default (idempotent).
+#[allow(deprecated)]
 pub fn install_rustls_ring_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1164,7 +1175,10 @@ pub(crate) fn build_client_config_with_resolver(
         }
     }
 
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let builder = ClientConfig::builder_with_provider(rustls_ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?
+        .with_root_certificates(roots);
     let mut cfg = match (resolver, &opts.client_cert_pem, &opts.client_key_pem) {
         (Some(resolver), None, None) => builder.with_client_cert_resolver(resolver),
         (Some(_), _, _) => {

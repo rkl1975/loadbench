@@ -103,7 +103,7 @@ One scenario can chain HTTP, HTTP/3, gRPC, WebSocket, and SSE steps, passing ext
 
 ## 7. Sandboxed `rhai` Scripting (`--features scripting`)
 
-Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/loadbench-core/src/scripting/rhai_hook.rs) using pure-Rust `rhai` (`sync` feature only):
+Implemented in [`crates/loadbench-scripting/src/rhai_hook.rs`](../crates/loadbench-scripting/src/rhai_hook.rs) using pure-Rust `rhai` (`sync` feature only):
 
 - **Declarative YAML (`hooks:`):** Configure `hooks:` at top level and/or per step (step overrides spec) using inline string shorthand, `{ script: "..." }`, or `{ path: "./script.rhai" }`, with optional `max_operations` (`1..=10_000`, also bounded by `OperatorPolicy.max_hook_operations`; see [`examples/telemetry-and-hooks.yaml`](../examples/telemetry-and-hooks.yaml)). `loadbench validate` compiles hooks and verifies static `jump_to` target step names via `validate_spec_rhai_hooks`.
 - **Deterministic Thread-Local Engine:** One pre-configured `rhai::Engine` per runtime thread with compiled AST hooks.
@@ -120,7 +120,7 @@ Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/lo
 
 ## 8. Sandboxed WASM Hooks (`--features wasm-hooks`, `v0.9.0`)
 
-`before_request` / `after_response` hooks can also be WebAssembly modules, executed by the pure-Rust [`wasmi`](https://crates.io/crates/wasmi) interpreter ([`scripting/wasm_hook.rs`](../crates/loadbench-core/src/scripting/wasm_hook.rs); [ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md)). There is no JIT and no `PROT_EXEC` mapping. The `wasm-hooks` feature is **not** part of the default build and is only included by `--all-features` / the full release binary; a spec that uses WASM hooks without it fails fast (exit `3`), the same way `scripting` does.
+`before_request` / `after_response` hooks can also be WebAssembly modules, executed by the pure-Rust [`wasmi`](https://crates.io/crates/wasmi) interpreter ([`crates/loadbench-scripting/src/wasm_hook.rs`](../crates/loadbench-scripting/src/wasm_hook.rs); [ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md)). There is no JIT and no `PROT_EXEC` mapping. The `wasm-hooks` feature is **not** part of the default build and is only included by `--all-features` / the full release binary; a spec that uses WASM hooks without it fails fast (exit `3`), the same way `scripting` does.
 
 **YAML.** Each hook value is *either* Rhai (`script` / `path` / string shorthand) *or* WASM (`wasm_path` / `wasm_inline`); a hybrid inside one value is rejected, as is more than one source.
 

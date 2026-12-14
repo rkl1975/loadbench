@@ -12,7 +12,7 @@ pub mod protocols;
 pub mod safety;
 pub mod schedule;
 #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-pub mod scripting;
+pub use loadbench_scripting as scripting;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 pub mod thresholds;

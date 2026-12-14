@@ -25,9 +25,9 @@ protocols = [
 ]
 llm = ["protocols"]
 telemetry = ["dep:prost", "dep:snap", "hyper/server"]
-scripting = ["dep:rhai"]
+scripting = ["dep:loadbench-scripting", "loadbench-scripting/scripting"]
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
-wasm-hooks = ["dep:wasmi"]
+wasm-hooks = ["dep:loadbench-scripting", "loadbench-scripting/wasm-hooks"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -49,6 +49,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
+loadbench-scripting = { path = "../loadbench-scripting", optional = true }
 percent-encoding.workspace = true
 prost = { workspace = true, optional = true }
 prost-reflect = { version = "0.16", default-features = false, features = ["serde"], optional = true }
@@ -56,7 +57,6 @@ prost-types = { version = "0.14", optional = true }
 protox = { version = "0.10", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rand.workspace = true
-rhai = { workspace = true, optional = true }
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -75,7 +75,6 @@ tonic-reflection = { version = "0.14", default-features = false, optional = true
 tower-service = { version = "0.3", optional = true }
 url.workspace = true
 uuid.workspace = true
-wasmi = { workspace = true, optional = true }
 webpki-roots.workspace = true
 zeroize.workspace = true
 

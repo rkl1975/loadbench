@@ -1,0 +1,24 @@
+[package]
+name = "loadbench-scripting"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+scripting = ["dep:rhai", "dep:thiserror"]
+wasm-hooks = ["dep:http", "dep:thiserror", "dep:wasmi"]
+
+[dependencies]
+base64.workspace = true
+http = { workspace = true, optional = true }
+rhai = { workspace = true, optional = true }
+ring.workspace = true
+thiserror = { workspace = true, optional = true }
+wasmi = { workspace = true, optional = true }
+
+[dev-dependencies]
+wat.workspace = true

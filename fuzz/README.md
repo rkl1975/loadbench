@@ -20,7 +20,7 @@ and `arbitrary` therefore never enter the release dependency graph, the release 
 | `fuzz_mcp_sandbox` | `WorkspaceJail` path validation incl. symlink / `..` escapes, `McpSandbox::{validate_importer_path, jail_replay_source, validate_spec_yaml}`, `escape_untrusted_fence` / `frame_untrusted_response_body` |
 | `fuzz_auth_jwt_sigv4` | `safety::jwt::{decode_unverified_header, verify_jws, parse_token_response, JwkSet}`, `transport::sigv4::{canonical_request, parse_imds_credentials_json, parse_assume_role_with_web_identity_xml, parse_rfc3339}` |
 | `fuzz_llm_sse` | `protocols::sse::SseFramer` over arbitrary chunk boundaries -> `LlmDecoder` (all 5 profiles) -> `LlmAccumulator` tool-call assembly -> `ToolSchemaSet` validation |
-| `fuzz_replay_and_http_auth` | `importers::replay::{detect_format, read_events}` (HAR / NDJSON / OTLP) and `loadbench_mcp::http_auth::{HttpAuthConfig, HttpAuthLayer}` request admission |
+| `fuzz_replay_and_http_auth` | `loadbench_importers::replay::{detect_format, read_events}` (HAR / NDJSON / OTLP) and `loadbench_mcp::http_auth::{HttpAuthConfig, HttpAuthLayer}` request admission |
 
 Each target documents its input layout at the top of its source file; byte-framed layouts keep
 the seed corpora in `corpus/<target>/` hand-craftable. Targets never touch the network, never
@@ -94,7 +94,7 @@ sees a crash.
 
 Mitigation in loadbench: `WasmHook::compile` first runs `wasmi::Module::validate` on the bytes and
 only calls `Module::new` for a module that validated, so these inputs are rejected with
-`WasmHookError::Compile` (a regression test in `crates/loadbench-core/src/scripting/wasm_hook.rs`
+`WasmHookError::Compile` (a regression test in `crates/loadbench-scripting/src/wasm_hook.rs`
 covers the body above). No dependency was added.
 
 This should also be reported upstream to [`wasmi`](https://github.com/wasmi-labs/wasmi) with a

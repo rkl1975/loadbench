@@ -566,7 +566,7 @@ impl ScenarioRunner {
     }
 }
 
-pub(crate) fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
+pub fn latency_stats_from_hist(hist: &Histogram<u64>) -> LatencyStatsMs {
     if hist.is_empty() {
         return LatencyStatsMs::default();
     }

@@ -9,7 +9,6 @@ use loadbench_core::config::{ConfigError, ReplayFormat, Spec, SpecKind, parse_du
 use loadbench_core::engine::find_limit::{
     FindLimitConfig, FindLimitError, RunnerFuture, RunnerProbeExecutor, run_find_limit,
 };
-use loadbench_core::engine::replay::{DEFAULT_MAX_IN_FLIGHT, ReplayOptions, run_replay_file};
 use loadbench_core::engine::{
     DetailedRunSummary, LiveMetricsSnapshot, RunnerOptions, ScenarioRunner,
 };
@@ -21,6 +20,7 @@ use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
     TransportTimeouts,
 };
+use loadbench_importers::replay_runner::{DEFAULT_MAX_IN_FLIGHT, ReplayOptions, run_replay_file};
 use loadbench_report::capacity::build_capacity_report;
 use loadbench_report::{
     CapacityStopReason, DEFAULT_MIN_SAMPLES, DiffOptions, RunReport, RunReportMetadata,

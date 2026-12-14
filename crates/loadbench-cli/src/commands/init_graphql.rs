@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
-use loadbench_core::importers::graphql;
+use loadbench_importers::graphql;
 
 use super::init::finalize_imported_yaml;
 

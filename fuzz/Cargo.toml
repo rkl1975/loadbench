@@ -32,6 +32,9 @@ path = "../crates/loadbench-core"
 # `llm` implies `protocols` (SseFramer / LlmDecoder).
 features = ["object-store", "llm", "wasm-hooks", "scripting", "telemetry", "http3"]
 
+[dependencies.loadbench-importers]
+path = "../crates/loadbench-importers"
+
 [dependencies.loadbench-cluster]
 path = "../crates/loadbench-cluster"
 features = ["object-store", "llm", "wasm-hooks", "scripting", "telemetry", "http3"]

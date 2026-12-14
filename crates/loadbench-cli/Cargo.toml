@@ -31,7 +31,7 @@ dashboard = [
     "dep:uuid",
     "dep:zeroize",
 ]
-protocols = ["loadbench-core/protocols", "loadbench-mcp?/protocols", "loadbench-cluster?/protocols"]
+protocols = ["loadbench-core/protocols", "loadbench-importers/protocols", "loadbench-mcp?/protocols", "loadbench-cluster?/protocols"]
 http3 = ["loadbench-core/http3", "loadbench-mcp?/http3", "loadbench-cluster?/http3"]
 telemetry = ["loadbench-core/telemetry", "loadbench-mcp?/telemetry", "loadbench-cluster?/telemetry"]
 scripting = ["loadbench-core/scripting", "loadbench-mcp?/scripting", "loadbench-cluster?/scripting"]
@@ -46,6 +46,7 @@ crossterm = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 loadbench-cluster = { path = "../loadbench-cluster", optional = true }
 loadbench-core = { path = "../loadbench-core" }
+loadbench-importers = { path = "../loadbench-importers" }
 loadbench-mcp = { path = "../loadbench-mcp", optional = true }
 loadbench-report = { path = "../loadbench-report" }
 ratatui = { workspace = true, optional = true }

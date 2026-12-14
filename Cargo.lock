@@ -2204,6 +2204,7 @@ dependencies = [
  "hyper-util",
  "loadbench-cluster",
  "loadbench-core",
+ "loadbench-importers",
  "loadbench-mcp",
  "loadbench-report",
  "prost",
@@ -2284,6 +2285,7 @@ dependencies = [
  "hyper",
  "ipnet",
  "jsonschema",
+ "loadbench-scripting",
  "percent-encoding",
  "proptest",
  "prost",
@@ -2293,7 +2295,6 @@ dependencies = [
  "quinn",
  "rand 0.9.5",
  "rcgen",
- "rhai",
  "ring",
  "rustls",
  "rustls-pki-types",
@@ -2312,10 +2313,27 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
- "wasmi",
  "wat",
  "webpki-roots 1.0.12",
  "zeroize",
+]
+
+[[package]]
+name = "loadbench-importers"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "hdrhistogram",
+ "http",
+ "loadbench-core",
+ "percent-encoding",
+ "prost-reflect",
+ "saphyr",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2330,6 +2348,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "loadbench-core",
+ "loadbench-importers",
  "loadbench-report",
  "rcgen",
  "rmcp",
@@ -2379,6 +2398,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "loadbench-scripting"
+version = "1.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "rhai",
+ "ring",
+ "thiserror",
+ "wasmi",
+ "wat",
 ]
 
 [[package]]

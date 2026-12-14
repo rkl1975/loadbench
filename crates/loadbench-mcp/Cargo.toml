@@ -26,6 +26,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util.workspace = true
 loadbench-core = { path = "../loadbench-core" }
+loadbench-importers = { path = "../loadbench-importers" }
 loadbench-report = { path = "../loadbench-report" }
 rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server"] }
 rustls.workspace = true

@@ -14,7 +14,7 @@ pub fn run_init_from_proto(
     output: Option<&Path>,
 ) -> ExitCode {
     let result = network.parsed_headers().and_then(|headers| {
-        loadbench_core::importers::proto::import_proto_path_with_includes(path, includes, &headers)
+        loadbench_importers::proto::import_proto_path_with_includes(path, includes, &headers)
             .map_err(|e| e.to_string())
     });
     match result {

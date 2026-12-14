@@ -503,7 +503,7 @@ impl McpSandbox {
     /// `..` escapes, remote URIs or symlink escapes) no larger than the replay reader's input
     /// cap. Returns the single `cap-std`-opened handle to hand to the replay engine.
     pub fn jail_replay_source(&self, raw_path: &str) -> Result<std::fs::File, SandboxError> {
-        let max = usize::try_from(loadbench_core::importers::replay::DEFAULT_MAX_INPUT_BYTES)
+        let max = usize::try_from(loadbench_importers::replay::DEFAULT_MAX_INPUT_BYTES)
             .unwrap_or(usize::MAX);
         // Hand the engine the single cap-std handle itself: the trace is never re-opened by path,
         // so a symlink swapped in after validation cannot redirect the read outside the jail.

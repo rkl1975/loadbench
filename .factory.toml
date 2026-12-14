@@ -14,7 +14,7 @@ CARGO_PROFILE_DEV_DEBUG = "0"
 
 [limits]
 max_waves = 12
-max_parallel_stories = 2
+max_parallel_stories = 3
 max_retries_per_story = 2
 max_fix_attempts = 2
 max_review_rounds = 2

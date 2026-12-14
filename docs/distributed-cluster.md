@@ -141,7 +141,7 @@ Certificates without an `OU`, or with the wrong role, are rejected. The join tok
 
 ### Remote `object_store` Range GETs & `.idx` Sidecars (`--features object-store`)
 
-For massive remote CSV/JSONL datasets ([`object_store.rs`](../crates/loadbench-core/src/feeders/object_store.rs)):
+For massive remote CSV/JSONL datasets ([`object_store/`](../crates/loadbench-core/src/feeders/object_store/)):
 
 - **Zero `reqwest` SSRF-pinned Range GETs:** Streams `\n`-aligned byte ranges via `TransportPool` + `SsrfPolicy` so UTF-8 lines are never torn across workers.
 - **Compressed Split Protection:** Attempting remote byte-range splitting on `.gz` or `.zst` files fails cleanly with exit `3`.

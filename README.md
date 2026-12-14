@@ -20,7 +20,7 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 - [**Integrations**](docs/integrations.md) — MCP server (`--allow-external-llm`, session `--max-cost-usd`), Embedded Web UI (`loadbench ui`), Live interactive TUI (`--tui`, rate/pause/stop keys, `ui --attach`), `loadbench schedule` alerts, Prometheus/OTLP/Grafana, `loadbench-action`
 - [**Architecture & Contributing**](docs/architecture-and-contributing.md) — Crate map, internals, `deny.toml` rules, [ADRs](docs/adr/README.md), fuzzing (`fuzz/`) & `proptest`, benchmarks, release runbook
 - [**Roadmap (`v0.5.0`–`v1.0.0`)**](docs/roadmap.md) — Completed M5–M10 historical archive, dependency DAG, and milestone ADRs (`ADR-0011`–`ADR-0016` Accepted)
-- [**Handoff Audits**](docs/audits/README.md) — Frozen point-in-time pre-merge audit records for completed milestones (`M5`–`M14`)
+- [**Handoff Audits**](docs/audits/README.md) — Frozen point-in-time pre-merge audit records for completed milestones (`M5`–`M15`)
 - [**Example Specs**](examples/README.md) — Validated sample configs grouped by Cargo feature flag (`loadbench validate --strict`)
 - [**Troubleshooting & FAQ**](docs/troubleshooting.md) — Exit codes (including `130` on Ctrl-C), `validate --strict` warnings, `install.sh` verification failures, SSRF/loopback, `EADDRNOTAVAIL`, MCP jail, cluster mTLS, and Docker caching
 

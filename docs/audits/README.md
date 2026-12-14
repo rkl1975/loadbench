@@ -14,3 +14,4 @@
 | 2026-12-04 | PR `#211` (`feat/m10-v1.0.0`) | M10 (`v1.0.0` GA) — Contract Freeze, Fuzzing, Supply Chain & `loadbench.dev` | [2026-12-04-pr-211-m10-v1.0.0.md](./2026-12-04-pr-211-m10-v1.0.0.md) |
 | 2026-12-12 | PR `#314` (`feat/m11-v1-0-2-security-fuzzing-bugs-agent-surface`) | M11 (`v1.0.2`) - Security, Fuzzing Bugs & Agent Surface | [2026-12-12-pr-314-m11-handoff.md](./2026-12-12-pr-314-m11-handoff.md) |
 | 2026-12-14 | PR `#329` (`feat/m14-v1-0-5-build-speed-test-consolidation-core-crate-split`) | M14 (`v1.0.5`) — Build Speed, Test Consolidation & Core Crate Split | [2026-12-14-pr-329-m14-build-speed-crate-split.md](./2026-12-14-pr-329-m14-build-speed-crate-split.md) |
+| 2026-12-14 | PR `#370` (`feat/m15-v1-0-6-production-monolith-decomposition`) | M15 (`v1.0.6`) - Production Monolith Decomposition | [2026-12-14-pr-370-m15-production-monolith-decomposition.md](./2026-12-14-pr-370-m15-production-monolith-decomposition.md) |

@@ -172,10 +172,11 @@ async fn http_mtls_requires_verified_peer_extension_and_builds_rustls_config() {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
     let srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
 
     let mtls = MtlsConfig {
         server_cert_pem: srv_cert.pem().into_bytes(),
@@ -616,6 +617,7 @@ fn generate_mcp_test_pki() -> McpTestPki {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
     let srv_params = CertificateParams::new(vec![
         "127.0.0.1".to_string(),
@@ -624,11 +626,11 @@ fn generate_mcp_test_pki() -> McpTestPki {
     ])
     .unwrap();
     let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
 
     let cli_params = CertificateParams::new(vec!["mcp-h2-client".to_string()]).unwrap();
     let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
 
     let ca_pem = ca_cert.pem().into_bytes();
     let mtls = MtlsConfig {

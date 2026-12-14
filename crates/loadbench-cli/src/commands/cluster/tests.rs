@@ -696,7 +696,7 @@ fn cli_distributed_http3_merges_step_and_quic_handshake_series() {
         ])
         .expect("generate self-signed h3 cert");
         let cert_pem = cert.cert.pem();
-        let key_pem = cert.key_pair.serialize_pem();
+        let key_pem = cert.signing_key.serialize_pem();
         let certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                 .collect::<Result<Vec<_>, _>>()

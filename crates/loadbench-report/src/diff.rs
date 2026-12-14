@@ -2,7 +2,7 @@
 //! repeat-run bootstrap confidence intervals, and generator-health warnings.
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::ReportError;

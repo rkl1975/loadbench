@@ -348,6 +348,7 @@ async fn open_loop_two_stage_cancel_drains_on_dispatch_and_aborts_on_force() {
             summary.interrupted_iterations,
             summary.dispatched_iterations
         );
+        assert_eq!(summary.failed_tasks, 0);
     }
 }
 
@@ -774,4 +775,89 @@ async fn open_loop_resumes_after_tiny_override_is_raised_and_lasts_full_phase() 
         started.elapsed()
     );
     assert!(summary.dispatched_iterations > 0);
+}
+
+#[tokio::test]
+async fn open_loop_distinguishes_expected_cancellation_from_task_panic() {
+    let schedule = PhaseSchedule::ConstantArrivalRate {
+        rate: 200.0,
+        duration: Duration::from_secs(2),
+        max_in_flight: 4,
+    };
+    let (dispatch_tx, dispatch_rx) = watch::channel(false);
+    let (force_tx, force_rx) = watch::channel(false);
+    let panicked_once = Arc::new(AtomicU64::new(0));
+    let stalled = Arc::new(AtomicU64::new(0));
+    let panicked_ref = Arc::clone(&panicked_once);
+    let stalled_ref = Arc::clone(&stalled);
+
+    let stopper = tokio::spawn(async move {
+        while panicked_ref.load(Ordering::SeqCst) == 0 || stalled_ref.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let _ = dispatch_tx.send(true);
+        let _ = force_tx.send(true);
+    });
+
+    let summary = run_phase_two_stage(
+        schedule,
+        PacerConfig {
+            shard_override: Some(1),
+            ..PacerConfig::default()
+        },
+        dispatch_rx,
+        force_rx,
+        move |_ctx| {
+            let panicked_once = Arc::clone(&panicked_once);
+            let stalled = Arc::clone(&stalled);
+            async move {
+                if panicked_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("synthetic open-loop iteration failure");
+                }
+                stalled.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        },
+    )
+    .await;
+    stopper.await.unwrap();
+
+    assert_eq!(
+        summary.failed_tasks, 1,
+        "unexpected iteration panic must be counted as failed_tasks, not interrupted"
+    );
+    assert!(
+        summary.interrupted_iterations >= 1,
+        "force-cancelled stalled iteration must be counted as interrupted_iterations"
+    );
+}
+
+#[tokio::test]
+async fn closed_loop_records_panicking_vu_task_as_failed() {
+    let schedule = PhaseSchedule::ConstantVus {
+        vus: 2,
+        duration: Duration::from_millis(100),
+    };
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let summary = run_phase(
+        schedule,
+        PacerConfig::default(),
+        cancel_rx,
+        |ctx| async move {
+            if ctx.vu_id == 0 {
+                panic!("synthetic closed-loop VU failure");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        },
+    )
+    .await;
+
+    assert_eq!(
+        summary.failed_tasks, 1,
+        "unexpected VU panic must be recorded in failed_tasks"
+    );
+    assert_eq!(
+        summary.interrupted_iterations, 0,
+        "unexpected VU panic must not be misclassified as cancellation"
+    );
 }

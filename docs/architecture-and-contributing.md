@@ -24,7 +24,7 @@
 
 - **Monotonic Pacing ([`engine/pacer/`](../crates/loadbench-core/src/engine/pacer/)):**
   - Uses closed-form analytical inverse-CDF offsets anchored to a single `tokio::time::Instant` deadline (zero drift from accumulated `sleep()` errors).
-  - Automatically recommends sharded pacers above `5,000` iter/sec and tracks open-loop VU slots (`VuSlotPool`) cleanly without unbounded task spawning (`dropped_iterations` counted explicitly).
+  - Automatically recommends sharded pacers at or above `5,000` iter/sec and tracks open-loop VU slots (`VuSlotPool`) cleanly without unbounded task spawning (`dropped_iterations` counted explicitly).
 - **Coordinated Omission Separation:** Records both upstream **service latency** (`http_req_service_duration`) and **CO-corrected iteration latency** (`iteration_co_duration`, measuring from scheduled `t_arrival` across multi-step scenarios while excluding `think_time` from service duration).
 - **Lazy Sharded Metrics ([`metrics/histogram.rs`](../crates/loadbench-core/src/metrics/histogram.rs) & [`metrics/mod.rs`](../crates/loadbench-core/src/metrics/mod.rs)):**
   - Workers record microsecond samples into wait-free thread/task-local `Histogram<u32>` shards and flush deltas across a bounded channel to a `Histogram<u64>` aggregator (preventing integer overflow past `u32::MAX` samples and clamping out-of-range spikes via `overflow_count` in `metrics/histogram.rs`, exposed as `histogram_overflow_count` in `RunReport` and `histogram_overflow_total` in `TelemetrySnapshot`), while `protocol_series_multiplier` accounts for protocol sub-series (`2x` WS/HTTP3, `3x` SSE) in pre-flight cardinality checks.

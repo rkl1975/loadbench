@@ -96,7 +96,7 @@ impl TransportPool {
         shutdown: Arc<ShutdownController>,
     ) -> Result<Self, TransportError> {
         install_rustls_ring_provider();
-        let tls_config = Arc::new(build_client_config(&config.tls)?);
+        let tls_config = Arc::new(super::build_client_config(&config.tls)?);
         Ok(Self {
             config,
             tls_config,
@@ -124,7 +124,7 @@ impl TransportPool {
         mut self,
         resolver: Arc<RotatingClientCert>,
     ) -> Result<Self, TransportError> {
-        self.tls_config = Arc::new(build_client_config_with_resolver(
+        self.tls_config = Arc::new(super::build_client_config_with_resolver(
             &self.config.tls,
             Some(Arc::clone(&resolver)),
         )?);
@@ -206,7 +206,7 @@ impl TransportPool {
         {
             return Ok(Arc::clone(existing));
         }
-        let built = Arc::new(build_client_config_with_resolver(
+        let built = Arc::new(super::build_client_config_with_resolver(
             &self.config.tls,
             self.client_cert_resolver.clone(),
         )?);
@@ -589,7 +589,7 @@ impl TransportPool {
         let tcp_duration = tcp_start.elapsed();
 
         if !use_tls {
-            let (sender, conn) = http1::handshake(TokioIo::new(tcp_stream))
+            let (sender, conn) = http1::handshake(super::TokioIo::new(tcp_stream))
                 .await
                 .map_err(|e| TransportError::Http(e.to_string()))?;
             tokio::spawn(async move {
@@ -630,8 +630,8 @@ impl TransportPool {
         let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
 
         let sender = if negotiated_h2 {
-            let (sender, conn) = http2::Builder::new(TokioExecutor)
-                .handshake(TokioIo::new(tls_stream))
+            let (sender, conn) = http2::Builder::new(super::TokioExecutor)
+                .handshake(super::TokioIo::new(tls_stream))
                 .await
                 .map_err(|e| TransportError::Http(e.to_string()))?;
             tokio::spawn(async move {
@@ -639,7 +639,7 @@ impl TransportPool {
             });
             ConnSender::Http2(sender)
         } else {
-            let (sender, conn) = http1::handshake(TokioIo::new(tls_stream))
+            let (sender, conn) = http1::handshake(super::TokioIo::new(tls_stream))
                 .await
                 .map_err(|e| TransportError::Http(e.to_string()))?;
             tokio::spawn(async move {
@@ -735,7 +735,7 @@ pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, Tra
 
 /// Build a `ClientConfig`; when `resolver` is set the client identity comes from it
 /// (`with_client_cert_resolver`) and `opts` must not carry a static client cert / key.
-fn build_client_config_with_resolver(
+pub(crate) fn build_client_config_with_resolver(
     opts: &TlsOptions,
     resolver: Option<Arc<RotatingClientCert>>,
 ) -> Result<ClientConfig, TransportError> {

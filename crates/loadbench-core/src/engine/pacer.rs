@@ -7,8 +7,8 @@ mod schedule;
 mod vu_pool;
 
 pub use clock::{IterationClock, IterationReport, MIN_RATE_OVERRIDE_RPS, PacerControl, StepSample};
-pub(crate) use loops::run_phase_controlled;
 pub use loops::{IterationContext, PhaseSummary, run_phase};
+pub(crate) use loops::{run_phase_controlled, run_phase_two_stage};
 pub use schedule::{
     ArrivalSchedule, DEFAULT_SHARD_COUNT, PacerConfig, PhaseSchedule, SHARD_THRESHOLD_RPS,
 };
@@ -16,8 +16,6 @@ pub use vu_pool::{VuSlot, VuSlotPool};
 
 #[cfg(test)]
 use clock::{ClosedGate, OpenPlan, PhaseClock};
-#[cfg(test)]
-use loops::run_phase_two_stage;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]

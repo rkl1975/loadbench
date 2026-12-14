@@ -66,6 +66,11 @@ pub enum RunnerError {
     EmptyScenarios,
     #[error("histogram initialization error: {0}")]
     Histogram(String),
+    #[error("phase {phase_index} experienced {failed_tasks} unexpected pacing task failure(s)")]
+    PacerTaskFailure {
+        phase_index: usize,
+        failed_tasks: u64,
+    },
 }
 
 /// Parsed `think_time` distribution supported on scenario steps.

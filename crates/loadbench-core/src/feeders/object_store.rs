@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::{Mutex, mpsc};
 use url::Url;
 

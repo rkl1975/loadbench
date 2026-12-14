@@ -759,10 +759,11 @@ fn pki() -> Pki {
     let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
     let server_key = KeyPair::generate().unwrap();
     let server = CertificateParams::new(vec!["localhost".to_owned()])
         .unwrap()
-        .signed_by(&server_key, &ca, &ca_key)
+        .signed_by(&server_key, &ca_issuer)
         .unwrap();
     // Distinct CN lengths ensure rotated cert PEMs differ in byte length even when
     // overwritten within a single coarse filesystem mtime tick.
@@ -772,7 +773,7 @@ fn pki() -> Pki {
             let key = KeyPair::generate().unwrap();
             let mut params = CertificateParams::new(Vec::new()).unwrap();
             params.distinguished_name.push(DnType::CommonName, *cn);
-            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            let cert = params.signed_by(&key, &ca_issuer).unwrap();
             (
                 cert.pem(),
                 key.serialize_pem(),

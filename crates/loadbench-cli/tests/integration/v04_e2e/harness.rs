@@ -506,6 +506,7 @@ pub fn generate_loopback_pki() -> TestPki {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().expect("generate CA key");
     let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
     let srv_params = rcgen::CertificateParams::new(vec![
         "127.0.0.1".to_string(),
@@ -515,7 +516,7 @@ pub fn generate_loopback_pki() -> TestPki {
     .expect("leaf cert params");
     let srv_key = rcgen::KeyPair::generate().expect("generate leaf key");
     let srv_cert = srv_params
-        .signed_by(&srv_key, &ca_cert, &ca_key)
+        .signed_by(&srv_key, &ca_issuer)
         .expect("sign leaf cert");
 
     TestPki {

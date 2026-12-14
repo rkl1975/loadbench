@@ -421,8 +421,9 @@ async fn oauth2_rejecting_endpoint_fails_start_without_leaking_secret() {
 }
 
 fn ec_key_pem() -> String {
-    // rcgen's default key algorithm is ECDSA P-256, serialized as PKCS#8 PEM.
-    rcgen::KeyPair::generate().unwrap().serialize_pem()
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .serialize_pem()
 }
 
 fn jwt_auth(token_url: Option<String>) -> AuthConfig {

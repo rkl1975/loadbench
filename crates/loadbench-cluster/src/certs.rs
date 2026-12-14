@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType,
 };
 use ring::digest::{SHA256, digest};
 
@@ -135,7 +135,9 @@ pub fn pem_cert_sha256_hex(cert_pem: &[u8]) -> Result<String, ClusterError> {
 }
 
 /// Generate a self-signed ECDSA P-256 Certificate Authority.
-pub fn generate_ca(common_name: &str) -> Result<(CaBundle, Certificate, KeyPair), ClusterError> {
+pub fn generate_ca(
+    common_name: &str,
+) -> Result<(CaBundle, CertificateParams, KeyPair), ClusterError> {
     let mut params = CertificateParams::new(Vec::<String>::new())
         .map_err(|e| ClusterError::CertGen(e.to_string()))?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -159,12 +161,12 @@ pub fn generate_ca(common_name: &str) -> Result<(CaBundle, Certificate, KeyPair)
         key_pem: key.serialize_pem(),
         fingerprint_sha256,
     };
-    Ok((bundle, cert, key))
+    Ok((bundle, params, key))
 }
 
-/// Generate a leaf certificate signed by `ca_cert` / `ca_key`.
+/// Generate a leaf certificate signed by `ca_params` / `ca_key`.
 pub fn generate_leaf_cert(
-    ca_cert: &Certificate,
+    ca_params: &CertificateParams,
     ca_key: &KeyPair,
     common_name: &str,
     san_dns: &[String],
@@ -173,7 +175,7 @@ pub fn generate_leaf_cert(
     is_client: bool,
 ) -> Result<CertKeyPair, ClusterError> {
     build_leaf_cert(
-        ca_cert,
+        ca_params,
         ca_key,
         common_name,
         None,
@@ -186,7 +188,7 @@ pub fn generate_leaf_cert(
 
 #[allow(clippy::too_many_arguments)]
 fn build_leaf_cert(
-    ca_cert: &Certificate,
+    ca_params: &CertificateParams,
     ca_key: &KeyPair,
     common_name: &str,
     org_unit: Option<&str>,
@@ -222,9 +224,10 @@ fn build_leaf_cert(
     }
     params.extended_key_usages = ekus;
 
+    let issuer = Issuer::from_params(ca_params, ca_key);
     let key = KeyPair::generate().map_err(|e| ClusterError::CertGen(e.to_string()))?;
     let cert = params
-        .signed_by(&key, ca_cert, ca_key)
+        .signed_by(&key, &issuer)
         .map_err(|e| ClusterError::CertGen(e.to_string()))?;
 
     Ok(CertKeyPair {
@@ -236,7 +239,7 @@ fn build_leaf_cert(
 /// Generate a leaf certificate with `CN=common_name` and `OU=org_unit`, signed by the CA.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_leaf_cert_with_ou(
-    ca_cert: &Certificate,
+    ca_params: &CertificateParams,
     ca_key: &KeyPair,
     common_name: &str,
     org_unit: &str,
@@ -246,7 +249,7 @@ pub fn generate_leaf_cert_with_ou(
     is_client: bool,
 ) -> Result<CertKeyPair, ClusterError> {
     build_leaf_cert(
-        ca_cert,
+        ca_params,
         ca_key,
         common_name,
         Some(org_unit),

@@ -2,7 +2,7 @@
 
 use fake::Fake;
 use fake::faker::internet::en::SafeEmail;
-use rand::Rng;
+use rand::{Rng, RngExt};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;

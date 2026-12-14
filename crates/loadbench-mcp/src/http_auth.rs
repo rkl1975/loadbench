@@ -132,14 +132,21 @@ impl MtlsConfig {
             });
         }
 
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|err| HttpAuthError::Tls(err.to_string()))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            loadbench_core::transport::rustls_ring_provider(),
+        )
+        .build()
+        .map_err(|err| HttpAuthError::Tls(err.to_string()))?;
 
-        let mut config = RustlsServerConfig::builder()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|err| HttpAuthError::Tls(err.to_string()))?;
+        let mut config = RustlsServerConfig::builder_with_provider(
+            loadbench_core::transport::rustls_ring_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|err| HttpAuthError::Tls(err.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|err| HttpAuthError::Tls(err.to_string()))?;
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }

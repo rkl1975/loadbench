@@ -92,9 +92,9 @@ fn test_tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let key = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
         srv_key.serialize_der(),
     ));
-    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let mut cfg = rustls::ServerConfig::builder_with_provider(
+        loadbench_core::transport::rustls_ring_provider(),
+    )
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()

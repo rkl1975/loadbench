@@ -1,6 +1,6 @@
 //! Multi-worker sharding, RTT start synchronization, dynamic scaling, rebalancing, and metrics dedup tests.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

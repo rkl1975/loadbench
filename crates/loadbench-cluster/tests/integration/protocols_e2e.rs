@@ -1,6 +1,7 @@
 //! Distributed gRPC, WebSocket, and mixed-protocol end-to-end cluster tests.
 
-mod common;
+#[cfg(feature = "protocols")]
+use crate::common;
 
 use loadbench_cluster::ClusterError;
 use tokio::sync::watch;

@@ -1,7 +1,5 @@
 //! M9 #155 / #156: `McpSandbox` `--allow-wasm` controls, structural Rhai-vs-WASM hook
 //! rejection, jailed `wasm_path` pre-loading, and module inspection.
-#![cfg(feature = "wasm-hooks")]
-
 use std::path::PathBuf;
 
 use loadbench_core::engine::RunnerOptions;

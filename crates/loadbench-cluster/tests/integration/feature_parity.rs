@@ -1,6 +1,7 @@
 //! Cluster worker feature-parity preflight, TOCTOU bind checks, and protocol/LLM/object-store gating tests.
 
-mod common;
+#[cfg(feature = "protocols")]
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

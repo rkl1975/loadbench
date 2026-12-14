@@ -11,8 +11,6 @@
 //! header; the S3 endpoint's certificate is really verified (no CA -> index load fails); the
 //! feeder credentials never ride inside the worker `spec_yaml` and are tainted in every worker's
 //! Redactor.
-#![cfg(feature = "object-store")]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};

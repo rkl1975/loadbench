@@ -1,6 +1,6 @@
 //! Worker secret redaction, live mTLS client-cert rotation via SecretSet, and AWS SigV4 rehydration tests.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

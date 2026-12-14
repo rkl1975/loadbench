@@ -2,7 +2,7 @@
 //! `StartRunCommand`, coordinator-side global cumulative spend tracking from worker telemetry,
 //! and the existing `StopCommand` broadcast on a global breach.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

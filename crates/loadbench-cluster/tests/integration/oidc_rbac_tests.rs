@@ -6,7 +6,7 @@
 //! mTLS as `admin`, worker certificates never authorizing control RPCs, worker RPCs unchanged,
 //! redirect refusal, and JWKS caching.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

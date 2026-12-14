@@ -4,8 +4,6 @@
 //! host are rejected in MCP mode unless the operator started the server with
 //! `--allow-external-llm` **and** an operator `max_estimated_cost_usd` cap, and every external
 //! LLM request sets a literal `max_tokens`. Loopback LLM servers (Ollama / vLLM) are unaffected.
-#![cfg(feature = "llm")]
-
 use loadbench_core::config::ConfigError;
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};
 use loadbench_mcp::{McpSandbox, McpSandboxConfig, RunRegistry, SandboxError, dispatch_tool};

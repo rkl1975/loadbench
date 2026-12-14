@@ -1,7 +1,5 @@
 //! `loadbench mcp --max-cost-usd` (M6 #181): the operator's nano-USD LLM cost cap is enforced
 //! cumulatively across MCP `run_test` invocations through the sandbox's session-wide ledger.
-#![cfg(feature = "llm")]
-
 use std::time::Duration;
 
 use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy};

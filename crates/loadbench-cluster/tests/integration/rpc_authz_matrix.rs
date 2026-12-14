@@ -14,7 +14,7 @@
 //!    `ScaleRate`/`Pause`/`Resume`/`Stop`/`ForceStop`; `worker` cert + valid OIDC bearer token
 //!    still denied; worker RPCs still require worker mTLS certs).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -43,7 +43,7 @@ use tokio::sync::watch;
 use tonic::Code;
 use tonic::transport::Channel;
 
-const CLUSTER_PROTO: &str = include_str!("../proto/cluster.proto");
+const CLUSTER_PROTO: &str = include_str!("../../proto/cluster.proto");
 const OIDC_ISSUER: &str = "https://idp.loadbench.test";
 const OIDC_AUDIENCE: &str = "loadbench-cluster";
 

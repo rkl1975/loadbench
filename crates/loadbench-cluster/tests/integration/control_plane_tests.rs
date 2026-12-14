@@ -3,7 +3,7 @@
 //! (every peer is `PeerAuth::Insecure`). mTLS identity tests live at the bottom and
 //! depend on the `authz`/`certs` bodies (B2).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

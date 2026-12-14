@@ -2,7 +2,7 @@
 //! shutdown flush) and #235 (deterministic per-phase coordinator sharding + zero-work phase
 //! timeline sleep).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

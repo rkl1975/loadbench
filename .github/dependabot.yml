@@ -7,6 +7,13 @@ updates:
       - "/fuzz"
     schedule:
       interval: "weekly"
+    groups:
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   # Workflows under .github/workflows (/) and the composite action in action/action.yml.
   - package-ecosystem: "github-actions"
@@ -15,8 +22,19 @@ updates:
       - "/action"
     schedule:
       interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      docker-base-images:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

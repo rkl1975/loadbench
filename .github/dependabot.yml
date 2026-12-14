@@ -7,6 +7,18 @@ updates:
       - "/fuzz"
     schedule:
       interval: "weekly"
+    rebase-strategy: "disabled"
+    groups:
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      cargo-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   # Workflows under .github/workflows (/) and the composite action in action/action.yml.
   - package-ecosystem: "github-actions"
@@ -15,8 +27,29 @@ updates:
       - "/action"
     schedule:
       interval: "weekly"
+    rebase-strategy: "disabled"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+      github-actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+    rebase-strategy: "disabled"
+    groups:
+      docker-base-images:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      docker-security:
+        applies-to: security-updates
+        patterns:
+          - "*"

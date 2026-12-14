@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use rand::Rng;
+use rand::RngExt;
 use uuid::Uuid;
 
 /// Canonical W3C `traceparent` header name.

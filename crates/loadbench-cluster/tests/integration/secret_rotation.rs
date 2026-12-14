@@ -260,19 +260,18 @@ async fn mtls_client_rotation_streams_pem_via_secret_set_and_reloads_live_mid_ru
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
     let ca_pem = ca_cert.pem().into_bytes();
 
     let srv_params =
         rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
             .unwrap();
     let srv_key = rcgen::KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
 
     let cli_a_params = rcgen::CertificateParams::new(vec!["client-a.test".to_string()]).unwrap();
     let cli_a_key = rcgen::KeyPair::generate().unwrap();
-    let cli_a_cert = cli_a_params
-        .signed_by(&cli_a_key, &ca_cert, &ca_key)
-        .unwrap();
+    let cli_a_cert = cli_a_params.signed_by(&cli_a_key, &ca_issuer).unwrap();
     let cli_a_der = cli_a_cert.der().as_ref().to_vec();
     let cli_a_pem = cli_a_cert.pem();
     let cli_a_key_pem = cli_a_key.serialize_pem();
@@ -283,9 +282,7 @@ async fn mtls_client_rotation_streams_pem_via_secret_set_and_reloads_live_mid_ru
     ])
     .unwrap();
     let cli_b_key = rcgen::KeyPair::generate().unwrap();
-    let cli_b_cert = cli_b_params
-        .signed_by(&cli_b_key, &ca_cert, &ca_key)
-        .unwrap();
+    let cli_b_cert = cli_b_params.signed_by(&cli_b_key, &ca_issuer).unwrap();
     let cli_b_der = cli_b_cert.der().as_ref().to_vec();
     let cli_b_pem = cli_b_cert.pem();
     let cli_b_key_pem = cli_b_key.serialize_pem();
@@ -928,12 +925,13 @@ async fn mtls_reload_ignores_stale_or_out_of_order_secret_set_versions_and_coord
     let mut ca_params = rcgen::CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let _ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
     let mk_client = |cn: &str| {
         let params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+        let cert = params.signed_by(&key, &ca_issuer).unwrap();
         (
             cert.pem(),
             key.serialize_pem(),

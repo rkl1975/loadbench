@@ -2340,6 +2340,7 @@ async fn t5_18_mcp_http2_mtls_authority_and_desync_e2e() {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().expect("generate CA key");
     let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
     let srv_params = rcgen::CertificateParams::new(vec![
         "127.0.0.1".to_string(),
@@ -2349,14 +2350,14 @@ async fn t5_18_mcp_http2_mtls_authority_and_desync_e2e() {
     .expect("server cert params");
     let srv_key = rcgen::KeyPair::generate().expect("generate server key");
     let srv_cert = srv_params
-        .signed_by(&srv_key, &ca_cert, &ca_key)
+        .signed_by(&srv_key, &ca_issuer)
         .expect("sign server cert");
 
     let cli_params = rcgen::CertificateParams::new(vec!["t5-18-client".to_string()])
         .expect("client cert params");
     let cli_key = rcgen::KeyPair::generate().expect("generate client key");
     let cli_cert = cli_params
-        .signed_by(&cli_key, &ca_cert, &ca_key)
+        .signed_by(&cli_key, &ca_issuer)
         .expect("sign client cert");
 
     let ca_pem = ca_cert.pem();

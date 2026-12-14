@@ -334,7 +334,7 @@ mod tests {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let tls = UiTlsConfig::from_pem(
             ck.cert.pem().as_bytes(),
-            ck.key_pair.serialize_pem().as_bytes(),
+            ck.signing_key.serialize_pem().as_bytes(),
         )
         .unwrap();
         let dbg = format!("{tls:?}");

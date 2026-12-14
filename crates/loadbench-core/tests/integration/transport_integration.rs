@@ -33,18 +33,15 @@ fn generate_test_pki(server_dns_name: &str) -> TestPki {
     let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
     let server_key = KeyPair::generate().unwrap();
     let server_params = CertificateParams::new(vec![server_dns_name.to_owned()]).unwrap();
-    let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
-        .unwrap();
+    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
 
     let client_key = KeyPair::generate().unwrap();
     let client_params = CertificateParams::new(vec!["loadbench-client".to_owned()]).unwrap();
-    let client_cert = client_params
-        .signed_by(&client_key, &ca_cert, &ca_key)
-        .unwrap();
+    let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
 
     TestPki {
         ca_pem: ca_cert.pem().into_bytes(),

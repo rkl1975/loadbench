@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 /// Default base backoff for `retry_on` (`100ms`).
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(100);

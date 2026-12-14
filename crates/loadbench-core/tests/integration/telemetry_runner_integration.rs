@@ -772,8 +772,9 @@ async fn telemetry_tls_ca_works_with_https_collector() {
             .unwrap();
     let cert_pem = certified.cert.pem();
     let cert_der = CertificateDer::from(certified.cert.der().to_vec());
-    let key_der =
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
 
     let server_cfg =
         ServerConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())

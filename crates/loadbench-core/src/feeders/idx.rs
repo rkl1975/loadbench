@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 use crate::config::{FeederMode, OnExhausted};
 

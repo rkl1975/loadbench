@@ -1930,7 +1930,7 @@ mod http3_tests {
         let cert_pem = cert.cert.pem();
         let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
         );
 
         let mut tls_cfg = rustls::ServerConfig::builder_with_provider(

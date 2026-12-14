@@ -1,6 +1,6 @@
 # ADR-0019: Build Speed, Integration Test Binary Consolidation, and Acyclic Core Crate Extraction
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-12
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** Epics #298, #301, #307 (Milestone M14 / `v1.0.5`)

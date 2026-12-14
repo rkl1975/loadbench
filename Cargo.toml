@@ -49,7 +49,7 @@ prost = "0.14"
 # Test-only property testing (dev-dependencies only, ADR-0016 Driver 1 / M10 #162); no fork/timeout
 # features so no subprocess or tempfile machinery enters the test graph.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-rand = "0.9"
+rand = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 rcgen = "0.13"
 rhai = { version = "1.27", default-features = false, features = ["sync", "std", "internals"] }

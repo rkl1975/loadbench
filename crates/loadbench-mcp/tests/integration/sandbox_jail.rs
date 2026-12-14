@@ -1049,21 +1049,32 @@ scenarios:
 "#
         );
 
-        // A spec imported from a .proto outside the workspace cannot be validated or run.
-        let imported =
-            loadbench_importers::proto::import_proto_path(&outside.join("evil.proto"), &[]);
-        // evil.proto imports common.proto, which only exists inside the workspace.
-        assert!(imported.is_err());
+        // A spec referencing a .proto outside the workspace cannot be validated or run,
+        // while an in-workspace .proto validates cleanly.
         std::fs::write(outside.join("common.proto"), COMMON_PROTO).unwrap();
-        for (path, valid) in [
-            (outside.join("evil.proto"), false),
-            (workspace.join("protos/orders.proto"), true),
+        for (proto_ref, valid) in [
+            (outside.join("evil.proto").display().to_string(), false),
+            ("protos/orders.proto".to_string(), true),
         ] {
-            let yaml = loadbench_importers::proto::import_proto_path(&path, &[])
-                .unwrap()
-                .yaml
-                .replace("${GRPC_TARGET}", &format!("http://{addr}"))
-                .replace(&format!("{}/", workspace.display()), "");
+            let yaml = format!(
+                r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  proto_files: ["{proto_ref}"]
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "s1"
+    steps:
+      - grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+"#
+            );
             let res = parse_tool_json(
                 dispatch_tool(
                     "validate_spec",

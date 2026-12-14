@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = []
-protocols = ["loadbench-core/protocols", "loadbench-importers/protocols"]
+protocols = ["loadbench-core/protocols"]
 http3 = ["loadbench-core/http3"]
 telemetry = ["loadbench-core/telemetry"]
 scripting = ["loadbench-core/scripting"]

@@ -27,7 +27,7 @@ const LAYER_MAP: &[(&str, u8)] = &[
     ("loadbench-operator", 2),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct WorkspaceCrate {
     name: String,
     edition: String,
@@ -92,8 +92,6 @@ fn validate_workspace_layers(crates: &[WorkspaceCrate]) -> Result<(), Vec<String
             if !workspace_names.contains(dep.as_str()) {
                 continue;
             }
-            entry.insert(dep.as_str());
-
             if dep == &pkg.name {
                 errors.push(format!(
                     "crate `{}` has a self-dependency on `{dep}`",
@@ -101,6 +99,7 @@ fn validate_workspace_layers(crates: &[WorkspaceCrate]) -> Result<(), Vec<String
                 ));
                 continue;
             }
+            entry.insert(dep.as_str());
 
             if let (Some(src_layer), Some(dst_layer)) =
                 (pkg_layer, layers.get(dep.as_str()).copied())
@@ -152,7 +151,10 @@ fn detect_cycle<'a>(
             match state.get(next).copied().unwrap_or(0) {
                 0 => detect_cycle(next, adjacency, state, stack, errors),
                 1 => {
-                    let start = stack.iter().position(|&n| n == next).unwrap_or(0);
+                    let start = stack
+                        .iter()
+                        .position(|&n| n == next)
+                        .expect("visiting node must be present on DFS stack");
                     let mut cycle: Vec<&str> = stack[start..].to_vec();
                     cycle.push(next);
                     errors.push(format!(
@@ -366,9 +368,11 @@ fn workspace_layers_rejects_cycles_and_metadata_drift() {
         .push("loadbench-mcp".into());
     let errs = validate_workspace_layers(&cyclic).unwrap_err();
     assert!(
-        errs.iter()
-            .any(|e| e.contains("cyclic workspace dependency detected")),
-        "expected cycle error, got: {errs:?}"
+        errs.iter().any(|e| {
+            e.contains("cyclic workspace dependency detected: loadbench-mcp -> loadbench-report -> loadbench-mcp")
+                || e.contains("cyclic workspace dependency detected: loadbench-report -> loadbench-mcp -> loadbench-report")
+        }),
+        "expected exact cycle path error, got: {errs:?}"
     );
 
     // publish != false and edition != "2024" must be rejected.

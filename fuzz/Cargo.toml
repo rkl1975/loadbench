@@ -34,7 +34,6 @@ features = ["object-store", "llm", "wasm-hooks", "scripting", "telemetry", "http
 
 [dependencies.loadbench-importers]
 path = "../crates/loadbench-importers"
-features = ["protocols"]
 
 [dependencies.loadbench-cluster]
 path = "../crates/loadbench-cluster"

@@ -14,6 +14,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      cargo-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   # Workflows under .github/workflows (/) and the composite action in action/action.yml.
   - package-ecosystem: "github-actions"
@@ -24,6 +28,10 @@ updates:
       interval: "weekly"
     groups:
       github-actions:
+        patterns:
+          - "*"
+      github-actions-security:
+        applies-to: security-updates
         patterns:
           - "*"
 
@@ -38,3 +46,7 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      docker-security:
+        applies-to: security-updates
+        patterns:
+          - "*"

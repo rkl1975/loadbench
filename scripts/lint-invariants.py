@@ -54,37 +54,14 @@ RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-core/src/thresholds/eval.rs": 1268,
     "crates/loadbench-core/src/transport/pool.rs": 1374,
     "crates/loadbench-core/src/transport/sigv4.rs": 1477,
+    "crates/loadbench-importers/src/openapi.rs": 1415,
+    "crates/loadbench-importers/src/postman.rs": 1470,
+    "crates/loadbench-importers/src/replay.rs": 1511,
+    "crates/loadbench-importers/src/replay_runner.rs": 1427,
     "crates/loadbench-mcp/src/tools.rs": 2128,
     "crates/loadbench-report/src/store.rs": 1280,
-}
-
-# Transitional M14 paired migrations: (src, dst) -> exact grandfathered line ceiling.
-# Enforces a strict XOR check so exactly one of {src, dst} is git-tracked at all times.
-TRANSITIONAL_M14_MIGRATIONS: dict[tuple[str, str], int] = {
-    (
-        "crates/loadbench-core/src/engine/replay.rs",
-        "crates/loadbench-importers/src/replay_runner.rs",
-    ): 1427,
-    (
-        "crates/loadbench-core/src/importers/openapi.rs",
-        "crates/loadbench-importers/src/openapi.rs",
-    ): 1415,
-    (
-        "crates/loadbench-core/src/importers/postman.rs",
-        "crates/loadbench-importers/src/postman.rs",
-    ): 1470,
-    (
-        "crates/loadbench-core/src/importers/replay.rs",
-        "crates/loadbench-importers/src/replay.rs",
-    ): 1511,
-    (
-        "crates/loadbench-core/src/scripting/rhai_hook.rs",
-        "crates/loadbench-scripting/src/rhai_hook.rs",
-    ): 1088,
-    (
-        "crates/loadbench-core/src/scripting/wasm_hook.rs",
-        "crates/loadbench-scripting/src/wasm_hook.rs",
-    ): 1395,
+    "crates/loadbench-scripting/src/rhai_hook.rs": 1088,
+    "crates/loadbench-scripting/src/wasm_hook.rs": 1395,
 }
 
 
@@ -158,23 +135,6 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
                 f"RATCHETED_PROD_RS_LIMITS entry does not resolve to a tracked file: {rel}"
             )
 
-    migration_limits: dict[str, int] = {}
-    for (src, dst), limit in sorted(TRANSITIONAL_M14_MIGRATIONS.items()):
-        has_src = src in tracked_rels
-        has_dst = dst in tracked_rels
-        if has_src and has_dst:
-            errors.append(
-                f"TRANSITIONAL_M14_MIGRATIONS pair has both source and destination tracked: "
-                f"{src} and {dst}"
-            )
-        elif not has_src and not has_dst:
-            errors.append(
-                f"TRANSITIONAL_M14_MIGRATIONS pair has neither source nor destination tracked: "
-                f"{src} -> {dst}"
-            )
-        migration_limits[src] = limit
-        migration_limits[dst] = limit
-
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         name_lower = path.name.lower()
@@ -216,10 +176,7 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
             and not path.name.endswith("_tests.rs")
             and path.name != "tests.rs"
         ):
-            limit = RATCHETED_PROD_RS_LIMITS.get(
-                rel,
-                migration_limits.get(rel, DEFAULT_MAX_PROD_RS_LINES),
-            )
+            limit = RATCHETED_PROD_RS_LIMITS.get(rel, DEFAULT_MAX_PROD_RS_LINES)
             if len(lines) > limit:
                 errors.append(
                     f"{rel}: {len(lines)} lines exceeds ratcheted limit {limit} "

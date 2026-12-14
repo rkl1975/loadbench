@@ -15,3 +15,4 @@ mod ui_attach_multiprocess;
 #[cfg(feature = "dashboard")]
 mod ui_oidc_rbac;
 mod v04_e2e;
+mod workspace_layers;

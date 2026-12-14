@@ -4,7 +4,7 @@
 
 Contract tests enforce these surfaces in CI:
 
-- `crates/loadbench-cli/tests/m10_contract.rs`: spec schema identity, `validate --strict`, the example specs, and the `SIGINT` / circuit-breaker exit codes.
+- `crates/loadbench-cli/tests/integration/m10_contract.rs`: spec schema identity, `validate --strict`, the example specs, and the `SIGINT` / circuit-breaker exit codes.
 - `crates/loadbench-report/tests/v1_contract.rs`: `RunReport`, NDJSON, JUnit, and Markdown shapes.
 - `crates/loadbench-cli/src/exit_codes.rs`: the exit-code table and its precedence rules.
 

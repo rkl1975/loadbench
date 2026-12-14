@@ -14,7 +14,6 @@ use tokio::net::TcpListener;
 
 use common::{parse_tool_json, to_obj, unique_temp_dir};
 
-#[cfg(feature = "telemetry")]
 mod telemetry_sandbox_tests {
     use super::*;
     use std::sync::Arc;

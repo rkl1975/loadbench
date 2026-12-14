@@ -33,7 +33,7 @@
   2. `./scripts/bench.sh --keep-cache` (enforces the slim/full release binary size budgets defined in `scripts/bench.sh` and runs the smoke benchmark).
 - **Hygiene & parity (`just hygiene`):** runs `scripts/check-hygiene.py`, `scripts/check-site.py`, `scripts/lint-invariants.py`, and branch-diff `gitleaks` when installed (always run before commits and PRs).
 - **Conditional sync & checks (run when touching those areas):**
-  - Operator CRDs (`crates/loadbench-operator/tests/manifest_tests.rs`): `just sync-crds`
+  - Operator CRDs (`crates/loadbench-operator/tests/integration/manifest_tests.rs`): `just sync-crds`
   - Workflows & installer: `actionlint`, `shellcheck`, `./scripts/test-install-sh.sh`
 
 ## Build & Test Artifact Cleanup

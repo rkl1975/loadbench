@@ -167,4 +167,4 @@ Negative return codes: `-1` not found, `-2` invalid UTF-8 / invalid header name 
 
 **Cluster.** The coordinator validates every WASM hook up front (`validate_spec_wasm_hooks`, exit `3` on invalid or oversized modules) and ships module bytes to workers by content hash through the `StreamWasmBundle` RPC (SHA-256 verified, `<= 4 MiB` per module streamed in `256 KiB` chunks; `wasm_inline <= 1 MiB` decoded), so workers need no local `.wasm` files and a worker refuses a bundle whose hash does not match. Workers that were built without `wasm-hooks` are refused for specs using WASM hooks (`CompiledFeatures.wasm_hooks`).
 
-> See [`examples/`](../examples/) and [`crates/loadbench-core/tests/`](../crates/loadbench-core/tests/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete example specs and end-to-end Rust tests of each protocol.
+> See [`examples/`](../examples/) and [`crates/loadbench-core/tests/integration/`](../crates/loadbench-core/tests/integration/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete example specs and end-to-end Rust tests of each protocol.

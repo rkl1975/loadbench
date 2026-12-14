@@ -275,7 +275,7 @@ fn render_har_yaml(target: &str, allow_hosts: &BTreeSet<String>, steps: &[Import
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
+    use loadbench_core::config;
 
     #[test]
     fn har_import_extracts_auth_cookie_api_key_and_validates_schema() {

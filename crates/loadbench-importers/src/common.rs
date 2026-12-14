@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::curl::{HttpMethod, rewrite_sensitive_header, write_yaml_value, yaml_quote};
-use crate::safety::{is_sensitive_field_name, is_sensitive_header_name};
+use loadbench_core::safety::{is_sensitive_field_name, is_sensitive_header_name};
 
 /// Body of an imported HTTP step.
 #[derive(Debug, Clone)]

@@ -738,7 +738,7 @@ fn format_scalar(val: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
+    use loadbench_core::config;
 
     #[test]
     fn issue_4_ac_rewrites_auth_cookie_and_api_key_and_validates() {

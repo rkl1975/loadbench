@@ -952,7 +952,7 @@ fn render_postman_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, EnvOptions, ProcessEnv};
+    use loadbench_core::config::{self, EnvOptions, ProcessEnv};
 
     #[test]
     fn postman_import_handles_nested_folders_auth_and_graphql() {

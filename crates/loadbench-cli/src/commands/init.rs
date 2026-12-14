@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use loadbench_core::config;
-use loadbench_core::importers::curl;
+use loadbench_importers::curl;
 
 use super::init_graphql::InitNetworkArgs;
 

@@ -10,7 +10,7 @@ use super::common::{
     rewrite_secret_header, rewrite_secret_json, strip_userinfo, unique_name,
 };
 use super::curl::{HttpMethod, build_path_and_query, parse_url, upsert_header};
-use crate::safety::{is_sensitive_field_name, is_sensitive_header_name};
+use loadbench_core::safety::{is_sensitive_field_name, is_sensitive_header_name};
 
 /// Maximum steps written from one collection.
 pub const MAX_IMPORTED_STEPS: usize = 200;

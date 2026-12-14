@@ -2204,6 +2204,7 @@ dependencies = [
  "hyper-util",
  "loadbench-cluster",
  "loadbench-core",
+ "loadbench-importers",
  "loadbench-mcp",
  "loadbench-report",
  "prost",
@@ -2318,6 +2319,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "loadbench-importers"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "hdrhistogram",
+ "http",
+ "loadbench-core",
+ "percent-encoding",
+ "prost-reflect",
+ "saphyr",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "loadbench-mcp"
 version = "1.0.0"
 dependencies = [
@@ -2329,6 +2348,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "loadbench-core",
+ "loadbench-importers",
  "loadbench-report",
  "rcgen",
  "rmcp",

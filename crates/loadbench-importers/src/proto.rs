@@ -13,7 +13,7 @@ use super::common::{
     collect_env_vars, rewrite_secret_header, rewrite_secret_json, unique_name, write_default_phases,
 };
 use super::curl::{write_yaml_value, yaml_quote};
-use crate::protocols::{ProtocolError, load_descriptor_pool_from_proto_files};
+use loadbench_core::protocols::{ProtocolError, load_descriptor_pool_from_proto_files};
 
 /// Maximum RPCs scaffolded from one import.
 pub const MAX_SCAFFOLDED_RPCS: usize = 100;
@@ -300,8 +300,8 @@ fn well_known_sample(full_name: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, EnvOptions, GrpcMode};
-    use crate::protocols::{json_to_dynamic_message, resolve_method_in_pool};
+    use loadbench_core::config::{self, EnvOptions, GrpcMode};
+    use loadbench_core::protocols::{json_to_dynamic_message, resolve_method_in_pool};
     use std::collections::HashMap;
 
     const PROTO: &str = r#"

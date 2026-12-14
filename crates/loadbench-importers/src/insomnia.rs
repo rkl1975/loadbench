@@ -170,7 +170,7 @@ fn insomnia_body(body: Option<&Value>, name: &str, notes: &mut Vec<String>) -> B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, EnvOptions, Spec};
+    use loadbench_core::config::{self, EnvOptions, Spec};
     use serde_json::json;
 
     fn spec(yaml: &str, env: &[&str]) -> Spec {

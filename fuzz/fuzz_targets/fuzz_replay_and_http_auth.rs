@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use axum::body::Body;
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
 use libfuzzer_sys::fuzz_target;
-use loadbench_core::importers::replay::{
+use loadbench_importers::replay::{
     ReaderStats, ReplayFormat, ReplayLimits, detect_format, read_events,
 };
 use loadbench_mcp::http_auth::{HttpAuthConfig, HttpAuthLayer, MtlsPeerVerified};
@@ -111,7 +111,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 fn check_replay(data: &[u8], format: ReplayFormat) {
     let mut last_offset = None;
-    let mut sink = |ev: loadbench_core::importers::replay::ReplayEvent| {
+    let mut sink = |ev: loadbench_importers::replay::ReplayEvent| {
         if let Some(prev) = last_offset {
             assert!(ev.offset >= prev, "replay offsets must be non-decreasing");
         }

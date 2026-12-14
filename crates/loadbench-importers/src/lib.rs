@@ -1,4 +1,5 @@
-//! Spec importers for generating `loadbench.yaml` configurations.
+//! Spec importers for generating `loadbench.yaml` configurations and the timestamp-paced
+//! traffic replay runner.
 
 pub mod bruno;
 pub mod collection;
@@ -13,3 +14,4 @@ pub mod postman;
 #[cfg(feature = "protocols")]
 pub mod proto;
 pub mod replay;
+pub mod replay_runner;

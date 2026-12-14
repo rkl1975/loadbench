@@ -1704,11 +1704,30 @@ dependencies = [
  "libfuzzer-sys",
  "loadbench-cluster",
  "loadbench-core",
+ "loadbench-importers",
  "loadbench-mcp",
  "prost",
  "serde_json",
  "tokio",
  "tower",
+ "url",
+]
+
+[[package]]
+name = "loadbench-importers"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "hdrhistogram",
+ "http",
+ "loadbench-core",
+ "percent-encoding",
+ "prost-reflect",
+ "saphyr",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "url",
 ]
 
@@ -1724,6 +1743,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "loadbench-core",
+ "loadbench-importers",
  "loadbench-report",
  "rmcp",
  "rustls",

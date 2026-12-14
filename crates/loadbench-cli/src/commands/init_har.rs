@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use loadbench_core::importers::har;
+use loadbench_importers::har;
 
 use super::init::finalize_imported_yaml;
 

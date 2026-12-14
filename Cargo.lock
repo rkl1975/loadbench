@@ -2284,6 +2284,7 @@ dependencies = [
  "hyper",
  "ipnet",
  "jsonschema",
+ "loadbench-scripting",
  "percent-encoding",
  "proptest",
  "prost",
@@ -2293,7 +2294,6 @@ dependencies = [
  "quinn",
  "rand 0.9.5",
  "rcgen",
- "rhai",
  "ring",
  "rustls",
  "rustls-pki-types",
@@ -2312,7 +2312,6 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
- "wasmi",
  "wat",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -2379,6 +2378,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "loadbench-scripting"
+version = "1.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "rhai",
+ "ring",
+ "thiserror",
+ "wasmi",
+ "wat",
 ]
 
 [[package]]

@@ -31,8 +31,6 @@ pub struct PhaseSummary {
     pub completed_iterations: u64,
     pub dropped_iterations: u64,
     pub interrupted_iterations: u64,
-    /// Unexpected pacing or iteration task failures (e.g. task panics or shard join errors).
-    pub failed_tasks: u64,
     pub elapsed: Duration,
 }
 
@@ -185,18 +183,6 @@ where
     .await
 }
 
-fn record_join_error(
-    err: &tokio::task::JoinError,
-    interrupted: &AtomicU64,
-    failed_tasks: &AtomicU64,
-) {
-    if err.is_cancelled() {
-        interrupted.fetch_add(1, Ordering::Relaxed);
-    } else {
-        failed_tasks.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
@@ -230,7 +216,6 @@ where
     let dispatched = Arc::new(AtomicU64::new(0));
     let completed = Arc::new(AtomicU64::new(0));
     let interrupted = Arc::new(AtomicU64::new(0));
-    let failed_tasks = Arc::new(AtomicU64::new(0));
 
     let mut shard_handles = JoinSet::new();
     for shard_id in 0..shard_count {
@@ -239,7 +224,6 @@ where
         let dispatched = Arc::clone(&dispatched);
         let completed = Arc::clone(&completed);
         let interrupted = Arc::clone(&interrupted);
-        let failed_tasks = Arc::clone(&failed_tasks);
         let mut dispatch_cancel_rx = dispatch_cancel.clone();
         let mut force_cancel_rx = force_cancel.clone();
         let clock = Arc::clone(&clock);
@@ -317,8 +301,8 @@ where
 
                 // Reap any finished tasks before attempting slot acquisition.
                 while let Some(res) = in_flight_tasks.try_join_next() {
-                    if let Err(err) = res {
-                        record_join_error(&err, &interrupted, &failed_tasks);
+                    if res.is_err() {
+                        interrupted.fetch_add(1, Ordering::Relaxed);
                     }
                 }
 
@@ -349,8 +333,8 @@ where
                 if *force_cancel_rx.borrow() {
                     in_flight_tasks.abort_all();
                     while let Some(res) = in_flight_tasks.join_next().await {
-                        if let Err(err) = res {
-                            record_join_error(&err, &interrupted, &failed_tasks);
+                        if res.is_err() {
+                            interrupted.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     break;
@@ -360,8 +344,8 @@ where
                     () = wait_for_cancel(&mut force_cancel_rx) => {
                         in_flight_tasks.abort_all();
                         while let Some(res) = in_flight_tasks.join_next().await {
-                            if let Err(err) = res {
-                                record_join_error(&err, &interrupted, &failed_tasks);
+                            if res.is_err() {
+                                interrupted.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         break;
@@ -369,8 +353,8 @@ where
                     next = in_flight_tasks.join_next() => {
                         match next {
                             Some(res) => {
-                                if let Err(err) = res {
-                                    record_join_error(&err, &interrupted, &failed_tasks);
+                                if res.is_err() {
+                                    interrupted.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             None => break,
@@ -381,18 +365,13 @@ where
         });
     }
 
-    while let Some(res) = shard_handles.join_next().await {
-        if res.is_err() {
-            failed_tasks.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    while shard_handles.join_next().await.is_some() {}
 
     PhaseSummary {
         dispatched_iterations: dispatched.load(Ordering::Relaxed),
         completed_iterations: completed.load(Ordering::Relaxed),
         dropped_iterations: pool.dropped_iterations(),
         interrupted_iterations: interrupted.load(Ordering::Relaxed),
-        failed_tasks: failed_tasks.load(Ordering::Relaxed),
         elapsed: phase_start.elapsed(),
     }
 }
@@ -410,8 +389,7 @@ where
 {
     let phase_start = clock.phase_start;
     let counters = VuCounters::new();
-    let interrupted = AtomicU64::new(0);
-    let failed_tasks = AtomicU64::new(0);
+    let interrupted = Arc::new(AtomicU64::new(0));
 
     let mut handles = JoinSet::new();
     for vu_id in 0..vus {
@@ -427,8 +405,8 @@ where
     }
 
     while let Some(res) = handles.join_next().await {
-        if let Err(err) = res {
-            record_join_error(&err, &interrupted, &failed_tasks);
+        if res.is_err() {
+            interrupted.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -437,7 +415,6 @@ where
         completed_iterations: counters.completed.load(Ordering::Relaxed),
         dropped_iterations: 0,
         interrupted_iterations: interrupted.load(Ordering::Relaxed),
-        failed_tasks: failed_tasks.load(Ordering::Relaxed),
         elapsed: phase_start.elapsed(),
     }
 }
@@ -514,8 +491,7 @@ where
 {
     let phase_start = clock.phase_start;
     let counters = VuCounters::new();
-    let interrupted = AtomicU64::new(0);
-    let failed_tasks = AtomicU64::new(0);
+    let interrupted = Arc::new(AtomicU64::new(0));
     let mut version_rx = clock.version.subscribe();
 
     let mut handles = JoinSet::new();
@@ -583,8 +559,8 @@ where
     }
 
     while let Some(res) = handles.join_next().await {
-        if let Err(err) = res {
-            record_join_error(&err, &interrupted, &failed_tasks);
+        if res.is_err() {
+            interrupted.fetch_add(1, Ordering::Relaxed);
         }
     }
     drop(vu_stop_txs);
@@ -594,7 +570,6 @@ where
         completed_iterations: counters.completed.load(Ordering::Relaxed),
         dropped_iterations: 0,
         interrupted_iterations: interrupted.load(Ordering::Relaxed),
-        failed_tasks: failed_tasks.load(Ordering::Relaxed),
         elapsed: phase_start.elapsed(),
     }
 }

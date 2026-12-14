@@ -481,7 +481,7 @@ impl ScenarioRunner {
             self.spawn_cancel_bridge(graceful_stop);
 
         self.runtime.live_clock_mut().start_run();
-        let phases_result = self.run_phases(dispatch_cancel_rx, force_cancel_rx).await;
+        let total_dropped = self.run_phases(dispatch_cancel_rx, force_cancel_rx).await?;
 
         #[cfg(feature = "protocols")]
         if let Some(ws) = &self.runtime.ws {
@@ -511,7 +511,6 @@ impl ScenarioRunner {
             h.abort();
         }
 
-        let total_dropped = phases_result?;
         Ok(self.build_run_summary(total_dropped, teardown_report.into()))
     }
 
@@ -620,7 +619,6 @@ impl ScenarioRunner {
             self.runtime.live_clock_mut().end_phase();
 
             total_dropped = total_dropped.saturating_add(summary.dropped_iterations);
-            check_phase_outcome(phase_idx, &summary)?;
         }
         Ok(total_dropped)
     }
@@ -715,19 +713,6 @@ impl ScenarioRunner {
             llm_cost: self.llm_cost(),
         }
     }
-}
-
-fn check_phase_outcome(
-    phase_index: usize,
-    summary: &crate::engine::pacer::PhaseSummary,
-) -> Result<(), RunnerError> {
-    if summary.failed_tasks > 0 {
-        return Err(RunnerError::PacerTaskFailure {
-            phase_index,
-            failed_tasks: summary.failed_tasks,
-        });
-    }
-    Ok(())
 }
 
 fn render_step_preview_url(

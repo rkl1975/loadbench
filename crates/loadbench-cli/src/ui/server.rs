@@ -396,7 +396,7 @@ pub enum ControlBackend {
 pub struct DashboardState {
     pub config: Arc<DashboardConfig>,
     pub csrf_token: Arc<String>,
-    /// Random value of the HttpOnly [`super::SSE_COOKIE_NAME`] cookie accepted on `/api/events`.
+    /// Random value of the HttpOnly `SSE_COOKIE_NAME` cookie accepted on `/api/events`.
     pub sse_ticket: Arc<String>,
     /// Per-session SSE tickets minted for OIDC callers (expire with the token).
     pub sse_sessions: Arc<SseTicketStore>,

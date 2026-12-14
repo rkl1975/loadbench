@@ -109,7 +109,7 @@ fn frame_untrusted_request_body_snippet(
 /// - `response_body_snippet` (target / LLM provider response, including LLM error bodies) is
 ///   framed with `source="target_http_response"`.
 /// - `request_body_snippet` (when `Some` and non-empty) is framed via
-///   [`frame_untrusted_request_body_snippet`] with `source="request_body"`.
+///   `frame_untrusted_request_body_snippet` with `source="request_body"`.
 #[must_use]
 pub fn frame_error_records(mut errors: Vec<ErrorRecord>) -> Vec<ErrorRecord> {
     for err in &mut errors {

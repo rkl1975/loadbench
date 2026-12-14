@@ -71,6 +71,11 @@ jobs:
       - name: Run doctests (all-features)
         run: cargo test --workspace --exclude loadbench-operator --doc --all-features
 
+      - name: Check rustdoc (all-features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace --exclude loadbench-operator --all-features
+
   rust-slim:
     name: Rust (no-default-features)
     if: ${{ inputs.mode == 'full' }}
@@ -101,6 +106,11 @@ jobs:
 
       - name: Run doctests (no-default-features)
         run: cargo test --workspace --exclude loadbench-operator --doc --no-default-features
+
+      - name: Check rustdoc (no-default-features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace --exclude loadbench-operator --no-default-features
 
   feature-clippy:
     name: Rust (feature-clippy)
@@ -158,6 +168,11 @@ jobs:
 
       - name: Run doctests (operator)
         run: cargo test -p loadbench-operator --doc
+
+      - name: Check rustdoc (operator)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps -p loadbench-operator
 
   fuzz-check:
     # Type-checks the isolated cargo-fuzz workspace (fuzz/, excluded from the main workspace) on

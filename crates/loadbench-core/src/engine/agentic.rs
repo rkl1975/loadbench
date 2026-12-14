@@ -4,7 +4,7 @@
 //!
 //! 1. Seed a bounded [`ConversationState`] from the step's first rendered request body.
 //! 2. Send the conversation through the single LLM choke point
-//!    ([`run_llm_call`](super::llm_exec::run_llm_call)) — every turn is decoded, timestamped,
+//!    ([`run_llm_call`]) — every turn is decoded, timestamped,
 //!    and recorded in the run's LLM sink (telemetry / cost ledger) exactly like a single call.
 //! 3. If the model finished with `finish_reason == "stop"`, the task completed. If it requested
 //!    tool calls, execute at most `max_tool_calls_per_turn` of them through a

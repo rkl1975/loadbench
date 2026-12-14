@@ -193,9 +193,9 @@ fn temp_dir(label: &str) -> PathBuf {
 fn client_config(cert_der: rustls_pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).expect("add root");
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let cfg = rustls::ClientConfig::builder_with_provider(
+        loadbench_core::transport::rustls_ring_provider(),
+    )
     .with_safe_default_protocol_versions()
     .expect("tls versions")
     .with_root_certificates(roots)

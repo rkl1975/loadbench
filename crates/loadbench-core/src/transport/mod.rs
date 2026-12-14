@@ -25,7 +25,8 @@ pub use pool::{
     HandshakeTimings, HttpProtocol, MAX_RESPONSE_BODY_BYTES, MultipartForm, MultipartPart,
     PoolMode, RequestBody, ShutdownController, TimeoutPhase, TlsOptions, TransportConfig,
     TransportError, TransportPool, TransportRequest, TransportResponse, TransportTimeouts,
-    VuCookieJar, header_map_from_pairs, install_rustls_ring_provider, validate_tls_options,
+    VuCookieJar, header_map_from_pairs, install_rustls_ring_provider, rustls_ring_provider,
+    validate_tls_options,
 };
 pub use redirect::{RedirectHop, execute_with_redirects, prepare_redirect_hop};
 pub use trace::{

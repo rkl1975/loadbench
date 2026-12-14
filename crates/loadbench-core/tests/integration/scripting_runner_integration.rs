@@ -1933,9 +1933,9 @@ mod http3_tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
         );
 
-        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(
+            loadbench_core::transport::rustls_ring_provider(),
+        )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()

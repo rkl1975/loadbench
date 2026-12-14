@@ -611,7 +611,7 @@ struct McpTestPki {
 }
 
 fn generate_mcp_test_pki() -> McpTestPki {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    loadbench_core::transport::install_rustls_ring_provider();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
@@ -655,10 +655,13 @@ fn build_h2_mtls_connector(pki: &McpTestPki) -> TlsConnector {
             .collect();
     let client_key = PrivateKeyDer::from_pem_slice(&pki.client_key_pem).unwrap();
 
-    let mut client_tls = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(client_certs, client_key)
-        .unwrap();
+    let mut client_tls =
+        ClientConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_root_certificates(roots)
+            .with_client_auth_cert(client_certs, client_key)
+            .unwrap();
     client_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     TlsConnector::from(Arc::new(client_tls))
 }

@@ -296,15 +296,18 @@ async fn mtls_client_rotation_streams_pem_via_secret_set_and_reloads_live_mid_ru
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert.der().clone()).unwrap();
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        loadbench_core::transport::rustls_ring_provider(),
+    )
+    .build()
+    .unwrap();
     let srv_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
         rustls_pki_types::PrivatePkcs8KeyDer::from(srv_key.serialize_der()),
     );
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(
+        loadbench_core::transport::rustls_ring_provider(),
+    )
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_client_cert_verifier(verifier)

@@ -2332,7 +2332,7 @@ async fn t5_18_mcp_http2_mtls_authority_and_desync_e2e() {
         }
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    loadbench_core::transport::install_rustls_ring_provider();
     let tmp = TempDir::new("t5_18");
 
     // Generate CA, server cert (loopback SANs), and distinct client cert for mTLS.
@@ -2434,10 +2434,13 @@ async fn t5_18_mcp_http2_mtls_authority_and_desync_e2e() {
     let cli_key_pem = cli_key.serialize_pem();
     let (cli_certs, cli_priv_key) = parse_rustls_cert_and_key(&cli_cert_pem, &cli_key_pem);
 
-    let mut client_tls = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(cli_certs, cli_priv_key)
-        .expect("build mTLS client config");
+    let mut client_tls =
+        ClientConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cli_certs, cli_priv_key)
+            .expect("build mTLS client config");
     client_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(client_tls));
 

@@ -796,16 +796,22 @@ async fn spawn_mtls_server(pki: &Pki) -> (u16, Arc<AtomicUsize>, tokio::task::Jo
     for c in CertificateDer::pem_slice_iter(pki.ca_pem.as_bytes()) {
         roots.add(c.unwrap()).unwrap();
     }
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
-    let cfg = ServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            pki.server_chain.clone(),
-            PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap(),
-        )
-        .unwrap();
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        loadbench_core::transport::rustls_ring_provider(),
+    )
+    .build()
+    .unwrap();
+    let cfg =
+        ServerConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                pki.server_chain.clone(),
+                PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

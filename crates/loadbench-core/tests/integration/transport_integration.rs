@@ -61,9 +61,12 @@ fn build_mtls_server_config(pki: &TestPki, alpn: Vec<Vec<u8>>) -> Arc<ServerConf
     for cert in CertificateDer::pem_slice_iter(&pki.ca_pem) {
         ca_roots.add(cert.unwrap()).unwrap();
     }
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(ca_roots))
-        .build()
-        .unwrap();
+    let client_verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(ca_roots),
+        loadbench_core::transport::rustls_ring_provider(),
+    )
+    .build()
+    .unwrap();
 
     let server_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(&pki.server_cert_pem)
@@ -71,10 +74,13 @@ fn build_mtls_server_config(pki: &TestPki, alpn: Vec<Vec<u8>>) -> Arc<ServerConf
             .collect();
     let server_key = PrivateKeyDer::from_pem_slice(&pki.server_key_pem).unwrap();
 
-    let mut cfg = ServerConfig::builder()
-        .with_client_cert_verifier(client_verifier)
-        .with_single_cert(server_certs, server_key)
-        .unwrap();
+    let mut cfg =
+        ServerConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(server_certs, server_key)
+            .unwrap();
     cfg.alpn_protocols = alpn;
     Arc::new(cfg)
 }
@@ -590,10 +596,13 @@ async fn ipv6_loopback_http_and_tls_preserve_bracketed_host_header_and_dial_succ
             .map(|c| c.unwrap())
             .collect();
     let server_key = PrivateKeyDer::from_pem_slice(&pki.server_key_pem).unwrap();
-    let mut tls_cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(server_certs, server_key)
-        .unwrap();
+    let mut tls_cfg =
+        ServerConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(server_certs, server_key)
+            .unwrap();
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
     let tls_listener = TcpListener::bind("[::1]:0").await.unwrap();

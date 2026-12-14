@@ -392,10 +392,14 @@ async fn mixed_full_url_sse_steps_isolate_tls_sessions_across_ports() {
         let key = server_key.clone_key();
         let cache = Arc::clone(&shared_sessions);
         async move {
-            let mut srv_cfg = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap();
+            let mut srv_cfg = ServerConfig::builder_with_provider(
+                loadbench_core::transport::rustls_ring_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
             srv_cfg.session_storage = cache;
             srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
             let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));

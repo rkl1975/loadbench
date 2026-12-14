@@ -395,7 +395,9 @@ async fn wss_custom_ca_and_upgrade_http_4xx_5xx_status_mapping() {
         .collect();
     let server_key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
     let server_cfg = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(loadbench_core::transport::rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
             .with_no_client_auth()
             .with_single_cert(server_certs, server_key)
             .unwrap(),

@@ -137,7 +137,7 @@ pub struct PhaseConfig {
     pub record_metrics: bool,
 }
 
-fn default_true() -> bool {
+pub(super) fn default_true() -> bool {
     true
 }
 

@@ -160,7 +160,7 @@ where
 /// * `dispatch_cancel`: stops scheduling/starting new iterations once `true`, letting already
 ///   in-flight iterations finish draining.
 /// * `force_cancel`: immediately cancels in-flight VU futures once `true`.
-pub(crate) async fn run_phase_two_stage<F, Fut>(
+pub(super) async fn run_phase_two_stage<F, Fut>(
     schedule: PhaseSchedule,
     config: PacerConfig,
     dispatch_cancel: watch::Receiver<bool>,

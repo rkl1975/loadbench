@@ -735,7 +735,7 @@ pub(crate) fn build_client_config(opts: &TlsOptions) -> Result<ClientConfig, Tra
 
 /// Build a `ClientConfig`; when `resolver` is set the client identity comes from it
 /// (`with_client_cert_resolver`) and `opts` must not carry a static client cert / key.
-pub(crate) fn build_client_config_with_resolver(
+fn build_client_config_with_resolver(
     opts: &TlsOptions,
     resolver: Option<Arc<RotatingClientCert>>,
 ) -> Result<ClientConfig, TransportError> {

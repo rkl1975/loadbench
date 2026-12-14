@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::super::ConfigError;
+use super::spec::default_true;
 use super::{
     AgenticLoopConfig, HooksConfig, LlmCustomPaths, LlmProfile, LlmRequestConfig, SpecKind,
 };
@@ -178,10 +179,6 @@ pub struct WsStepConfig {
     /// Complete the subscription after this many `next` messages.
     #[serde(default)]
     pub max_events: Option<usize>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Per-step General SSE stream workload.

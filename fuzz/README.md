@@ -94,7 +94,7 @@ sees a crash.
 
 Mitigation in loadbench: `WasmHook::compile` first runs `wasmi::Module::validate` on the bytes and
 only calls `Module::new` for a module that validated, so these inputs are rejected with
-`WasmHookError::Compile` (a regression test in `crates/loadbench-scripting/src/wasm_hook.rs`
+`WasmHookError::Compile` (a regression test in `crates/loadbench-scripting/src/wasm_hook_tests.rs`
 covers the body above). No dependency was added.
 
 This should also be reported upstream to [`wasmi`](https://github.com/wasmi-labs/wasmi) with a

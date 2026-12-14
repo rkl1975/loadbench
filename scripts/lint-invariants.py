@@ -30,38 +30,28 @@ FORBIDDEN_TRACKED_GLOBS = (
 )
 
 # Ratcheted maximum line count for new production Rust files under crates/*/src/**/*.rs.
-# Existing monoliths are grandfathered at their 0feddee baseline (+50 line buffer for M11 bug
-# fixes) and must shrink as M12 and M13 decompose them.
+# Existing monoliths are grandfathered at their 0feddee baseline; 18 test-inflated files
+# remain until M16 removes this map (ADR-0020).
 DEFAULT_MAX_PROD_RS_LINES = 1000
 RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
     "crates/loadbench-cli/src/ui/attach.rs": 1403,
     "crates/loadbench-cluster/src/coordinator.rs": 1140,
     "crates/loadbench-cluster/src/merge.rs": 1367,
     "crates/loadbench-core/src/config/strict.rs": 1257,
-    "crates/loadbench-core/src/config/types.rs": 2130,
     "crates/loadbench-core/src/engine/find_limit.rs": 1451,
-    "crates/loadbench-core/src/engine/lifecycle.rs": 2256,
     "crates/loadbench-core/src/engine/llm_exec.rs": 1156,
-    "crates/loadbench-core/src/engine/pacer.rs": 1407,
-    "crates/loadbench-core/src/feeders/object_store.rs": 2322,
-    "crates/loadbench-core/src/protocols/grpc.rs": 2151,
     "crates/loadbench-core/src/protocols/h3.rs": 1492,
-    "crates/loadbench-core/src/protocols/llm.rs": 1936,
     "crates/loadbench-core/src/safety/jwt.rs": 1491,
     "crates/loadbench-core/src/safety/policy.rs": 1574,
     "crates/loadbench-core/src/safety/ssrf.rs": 1084,
     "crates/loadbench-core/src/safety/taint.rs": 1659,
     "crates/loadbench-core/src/thresholds/eval.rs": 1268,
-    "crates/loadbench-core/src/transport/pool.rs": 1374,
     "crates/loadbench-core/src/transport/sigv4.rs": 1477,
     "crates/loadbench-importers/src/openapi.rs": 1415,
     "crates/loadbench-importers/src/postman.rs": 1470,
-    "crates/loadbench-importers/src/replay.rs": 1511,
     "crates/loadbench-importers/src/replay_runner.rs": 1427,
-    "crates/loadbench-mcp/src/tools.rs": 2128,
     "crates/loadbench-report/src/store.rs": 1280,
     "crates/loadbench-scripting/src/rhai_hook.rs": 1088,
-    "crates/loadbench-scripting/src/wasm_hook.rs": 1395,
 }
 
 

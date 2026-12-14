@@ -7,8 +7,6 @@
 //!
 //! The dashboard has no admin-only routes (GET = viewer, every other method = operator), so
 //! admin is asserted to be a strict superset through `/api/session` and the control POSTs.
-#![cfg(feature = "dashboard")]
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

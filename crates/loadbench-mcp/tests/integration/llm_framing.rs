@@ -1,8 +1,6 @@
 //! M6 #179: LLM error snippets returned by `get_results` go through `frame_error_records`, with
 //! case-insensitive closing-fence escaping, for both the provider's response body and the
 //! conversation request body.
-#![cfg(feature = "llm")]
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;

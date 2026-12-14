@@ -1,7 +1,5 @@
 //! Coordinator merged telemetry export and cross-worker redacted error-tail streaming tests.
 
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 

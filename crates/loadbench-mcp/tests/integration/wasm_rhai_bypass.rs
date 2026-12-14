@@ -1,8 +1,6 @@
 //! M9 #156: adversarial MCP checks around WASM hooks. `--allow-wasm` must not open a Rhai
 //! back door, hybrid hook values must be rejected, and `wasm_path` is confined to the jail
 //! (outside-workspace, symlink escape and oversized modules).
-#![cfg(feature = "wasm-hooks")]
-
 use std::path::PathBuf;
 
 use loadbench_core::config::ConfigError;

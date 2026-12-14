@@ -1,7 +1,5 @@
 //! M8 #136 / #137: `coordinator --ui-bind` + `ui --attach` over mTLS, end to end across
 //! real processes (coordinator, worker, attach UI).
-#![cfg(all(feature = "cluster", feature = "dashboard"))]
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

@@ -2,7 +2,7 @@
 //! `max_rps` and `max_in_flight` ceilings across coordinator and worker, and failing closed
 //! when older workers (`ceiling_presence: false`) join a run with an active ceiling.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

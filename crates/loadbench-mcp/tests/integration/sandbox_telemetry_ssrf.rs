@@ -1,6 +1,4 @@
-#![cfg(feature = "telemetry")]
-
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

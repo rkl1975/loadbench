@@ -1,6 +1,6 @@
 //! Static checks for the embedded dashboard assets (no server needed).
 
-const INDEX: &str = include_str!("../src/ui/assets/index.html");
+const INDEX: &str = include_str!("../../src/ui/assets/index.html");
 const BASELINE_BYTES: usize = 24_516;
 
 #[test]

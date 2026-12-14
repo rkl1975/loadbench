@@ -1,6 +1,6 @@
 //! Cluster mTLS, join-token validation, connect retry, dead-man lease, and worker lifecycle tests.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

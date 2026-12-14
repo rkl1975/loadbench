@@ -3,7 +3,7 @@
 ## Architecture & Source of Truth
 - Pure-Rust load-testing CLI, engine, MCP server, distributed cluster, and Kubernetes operator workspace (`Cargo.toml`), plus an isolated `fuzz/` workspace (`fuzz/Cargo.toml`, `fuzz/deny.toml`).
 - Check `docs/adr/README.md`, `SECURITY.md`, and `docs/yaml-reference.md` before changing architecture, config schemas, wire protocols, or security boundaries.
-- **Crate map:** `crates/loadbench-{core,report,mcp,cluster,cli,operator}` (see `Cargo.toml` for workspace edition and members). `loadbench-operator` is a standalone `kube-rs` binary crate excluded from workspace feature-matrix legs (`--exclude loadbench-operator`) to keep the `loadbench` CLI binary budget lean and avoid K8s dependency fan-out on non-operator legs; test it with `just test-operator` (also covered by `just verify`).
+- **Crate map:** `crates/loadbench-{scripting,core,importers,report,mcp,cluster,cli,operator}` (see `Cargo.toml` for workspace edition and members; ADR-0019 acyclic layers `L0: loadbench-scripting`, `L1: loadbench-core`, `L2: loadbench-importers, loadbench-report, loadbench-cluster, loadbench-mcp, loadbench-cli, loadbench-operator`, guarded by `workspace_layers`). `loadbench-operator` is a standalone `kube-rs` binary crate excluded from workspace feature-matrix legs (`--exclude loadbench-operator`) to keep the `loadbench` CLI binary budget lean and avoid K8s dependency fan-out on non-operator legs; test it with `just test-operator` (also covered by `just verify`).
 - **Optional CLI features:** `crates/loadbench-cli/Cargo.toml` (`[features]`, `default = []`) uses weak feature forwarding (`loadbench-mcp?/<feat>`, `loadbench-cluster?/<feat>`). Every optional feature must pass clippy and tests individually, under `--no-default-features`, and under `--all-features`.
 
 ## Canonical Sources
@@ -16,7 +16,9 @@
 ## Hot-Path Module Map
 - `crates/loadbench-core/src/{config,engine,safety,protocols}/` — YAML config/strict validation, execution/pacer/runner, SSRF/taint/OIDC/policy, and gRPC/WS/H3/LLM protocols.
 - `crates/loadbench-core/src/{transport,feeders,metrics,thresholds}/` — HTTP/TLS pool & SigV4, feeders/object-store, HdrHistogram metrics, and threshold evaluation.
-- `crates/loadbench-core/src/{importers,scripting,telemetry,schedule}/` — OpenAPI/Postman/HAR importers, Rhai/WASM hooks, telemetry exporters, and scheduling.
+- `crates/loadbench-scripting/src/` — L0 sandboxed Rhai (`scripting`) and fuel-metered `wasmi` (`wasm-hooks`) hook runtimes (re-exported via `loadbench_core::scripting`).
+- `crates/loadbench-core/src/{telemetry,schedule}/` — telemetry exporters and scheduling.
+- `crates/loadbench-importers/src/` — L2 OpenAPI/Postman/HAR/cURL/GraphQL/Insomnia/Bruno/proto importers and streaming traffic replay (`replay`, `replay_runner`).
 - `crates/loadbench-cluster/{proto/cluster.proto,src/authz.rs,build.rs}` — additive gRPC wire contract, mTLS/OIDC RBAC, and pure-Rust `protox` + `.skip_debug` codegen.
 - `crates/loadbench-cli/src/{commands,exit_codes.rs}` — CLI subcommands, feature-gated entrypoints, and stable `v1` exit codes.
 - `crates/loadbench-report/src/` & `crates/loadbench-mcp/src/` — reporters/HTML/HAR/dashboard store and MCP sandbox/tool dispatch.
@@ -31,7 +33,7 @@
   2. `./scripts/bench.sh --keep-cache` (enforces the slim/full release binary size budgets defined in `scripts/bench.sh` and runs the smoke benchmark).
 - **Hygiene & parity (`just hygiene`):** runs `scripts/check-hygiene.py`, `scripts/check-site.py`, `scripts/lint-invariants.py`, and branch-diff `gitleaks` when installed (always run before commits and PRs).
 - **Conditional sync & checks (run when touching those areas):**
-  - Operator CRDs (`crates/loadbench-operator/tests/manifest_tests.rs`): `just sync-crds`
+  - Operator CRDs (`crates/loadbench-operator/tests/integration/manifest_tests.rs`): `just sync-crds`
   - Workflows & installer: `actionlint`, `shellcheck`, `./scripts/test-install-sh.sh`
 
 ## Build & Test Artifact Cleanup

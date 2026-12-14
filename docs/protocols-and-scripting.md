@@ -2,7 +2,7 @@
 
 Beyond core **HTTP/1.1 & HTTP/2**, `loadbench` provides zero-C-dependency **HTTP/3 (QUIC)**, **Dynamic gRPC**, **WebSockets**, **General SSE**, and **sandboxed `rhai` scripting**. Every protocol connector routes all DNS resolution, IP canonicalization, CIDR filtering, and `max_rps` throttling through `loadbench-core`'s immutable safety pipeline.
 
-> **v0.4.0–v0.5.0 Declarative Wiring:** All protocols (`kind: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed"`, plus M6 `kind: "llm"` / `sse.profile` behind `--features llm`, gRPC streaming, and GraphQL subscriptions) and sandboxed Rhai `hooks:` (`before_request` / `after_response`) are wired directly into `loadbench.yaml`, `ScenarioRunner`, `loadbench validate`, `loadbench run` (including `--dry-run`, `--smoke`, `--tls-ca`), `loadbench schedule`, and `loadbench coordinator --spec`. Each capability remains feature-gated (`protocols`, `http3`, `telemetry`, `scripting`, `llm`) so slim default builds reject disabled features with exit code `3` (`ConfigError::UnsupportedFeature`). See [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md), [ADR-0011](./adr/0011-m5-mixed-protocol-journeys-and-grpc-streaming.md), and [`examples/`](../examples/).
+> **v0.4.0–v0.5.0 Declarative Wiring:** All protocols (`kind: "http" | "grpc" | "ws" | "sse" | "http3" | "mixed"`, plus M6 `kind: "llm"` / `sse.profile` behind `--features llm`, gRPC streaming, and GraphQL subscriptions) and sandboxed Rhai `hooks:` (`before_request` / `after_response`) are wired directly into `loadbench.yaml`, `ScenarioRunner`, `loadbench validate`, `loadbench run` (including `--dry-run`, `--smoke`, `--tls-ca`), `loadbench schedule`, and `loadbench coordinator --spec`. Each capability remains feature-gated (`protocols`, `http3`, `telemetry`, `scripting`, `wasm-hooks`, `llm`) so slim default builds reject disabled features with exit code `3` (`ConfigError::UnsupportedFeature`). See [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md), [ADR-0011](./adr/0011-m5-mixed-protocol-journeys-and-grpc-streaming.md), and [`examples/`](../examples/).
 
 ---
 
@@ -103,7 +103,7 @@ One scenario can chain HTTP, HTTP/3, gRPC, WebSocket, and SSE steps, passing ext
 
 ## 7. Sandboxed `rhai` Scripting (`--features scripting`)
 
-Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/loadbench-core/src/scripting/rhai_hook.rs) using pure-Rust `rhai` (`sync` feature only):
+Implemented in [`crates/loadbench-scripting/src/rhai_hook.rs`](../crates/loadbench-scripting/src/rhai_hook.rs) using pure-Rust `rhai` (`default-features = false`, `features = ["sync", "std", "internals"]`):
 
 - **Declarative YAML (`hooks:`):** Configure `hooks:` at top level and/or per step (step overrides spec) using inline string shorthand, `{ script: "..." }`, or `{ path: "./script.rhai" }`, with optional `max_operations` (`1..=10_000`, also bounded by `OperatorPolicy.max_hook_operations`; see [`examples/telemetry-and-hooks.yaml`](../examples/telemetry-and-hooks.yaml)). `loadbench validate` compiles hooks and verifies static `jump_to` target step names via `validate_spec_rhai_hooks`.
 - **Deterministic Thread-Local Engine:** One pre-configured `rhai::Engine` per runtime thread with compiled AST hooks.
@@ -120,7 +120,7 @@ Implemented in [`crates/loadbench-core/src/scripting/rhai_hook.rs`](../crates/lo
 
 ## 8. Sandboxed WASM Hooks (`--features wasm-hooks`, `v0.9.0`)
 
-`before_request` / `after_response` hooks can also be WebAssembly modules, executed by the pure-Rust [`wasmi`](https://crates.io/crates/wasmi) interpreter ([`scripting/wasm_hook.rs`](../crates/loadbench-core/src/scripting/wasm_hook.rs); [ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md)). There is no JIT and no `PROT_EXEC` mapping. The `wasm-hooks` feature is **not** part of the default build and is only included by `--all-features` / the full release binary; a spec that uses WASM hooks without it fails fast (exit `3`), the same way `scripting` does.
+`before_request` / `after_response` hooks can also be WebAssembly modules, executed by the pure-Rust [`wasmi`](https://crates.io/crates/wasmi) interpreter ([`crates/loadbench-scripting/src/wasm_hook.rs`](../crates/loadbench-scripting/src/wasm_hook.rs); [ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md)). There is no JIT and no `PROT_EXEC` mapping. The `wasm-hooks` feature is **not** part of the default build and is enabled via `--features wasm-hooks`, `--all-features`, or the full release binary; a spec that uses WASM hooks without it fails fast (exit `3`), the same way `scripting` does.
 
 **YAML.** Each hook value is *either* Rhai (`script` / `path` / string shorthand) *or* WASM (`wasm_path` / `wasm_inline`); a hybrid inside one value is rejected, as is more than one source.
 
@@ -167,4 +167,4 @@ Negative return codes: `-1` not found, `-2` invalid UTF-8 / invalid header name 
 
 **Cluster.** The coordinator validates every WASM hook up front (`validate_spec_wasm_hooks`, exit `3` on invalid or oversized modules) and ships module bytes to workers by content hash through the `StreamWasmBundle` RPC (SHA-256 verified, `<= 4 MiB` per module streamed in `256 KiB` chunks; `wasm_inline <= 1 MiB` decoded), so workers need no local `.wasm` files and a worker refuses a bundle whose hash does not match. Workers that were built without `wasm-hooks` are refused for specs using WASM hooks (`CompiledFeatures.wasm_hooks`).
 
-> See [`examples/`](../examples/) and [`crates/loadbench-core/tests/`](../crates/loadbench-core/tests/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete example specs and end-to-end Rust tests of each protocol.
+> See [`examples/`](../examples/) and [`crates/loadbench-core/tests/integration/`](../crates/loadbench-core/tests/integration/) (`grpc_integration.rs`, `protocols_integration.rs`, `h3_integration.rs`) for complete example specs and end-to-end Rust tests of each protocol.

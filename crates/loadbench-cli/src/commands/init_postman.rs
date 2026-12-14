@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use loadbench_core::importers::postman;
+use loadbench_importers::postman;
 
 use super::init::finalize_imported_yaml;
 

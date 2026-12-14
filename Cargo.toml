@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/loadbench-scripting",
     "crates/loadbench-core",
+    "crates/loadbench-importers",
     "crates/loadbench-report",
     "crates/loadbench-mcp",
     "crates/loadbench-cluster",

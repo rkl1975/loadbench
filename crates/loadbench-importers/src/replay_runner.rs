@@ -1,6 +1,6 @@
 //! Timestamp-paced traffic replay engine for `loadbench replay` (ADR-0013, #132).
 //!
-//! [`run_replay`] streams a recorded trace through [`crate::importers::replay`], and fires event
+//! [`run_replay`] streams a recorded trace through [`crate::replay`], and fires event
 //! `i` at `start + offset_i / speed` (open loop: a slow response never delays later events).
 //!
 //! # Safety defaults
@@ -45,16 +45,16 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use url::Url;
 
-use crate::engine::runner::{LatencyStatsMs, latency_stats_from_hist};
-use crate::importers::replay::{
+use crate::replay::{
     ReaderStats, ReplayEvent, ReplayFormat, ReplayLimits, ReplayReadError, read_events_from_file,
     read_events_from_path,
 };
-use crate::metrics::histogram::{HISTOGRAM_MAX_US, HISTOGRAM_MIN_US, new_u64_aggregate};
-use crate::safety::{
+use loadbench_core::engine::runner::{LatencyStatsMs, latency_stats_from_hist};
+use loadbench_core::metrics::histogram::{HISTOGRAM_MAX_US, HISTOGRAM_MIN_US, new_u64_aggregate};
+use loadbench_core::safety::{
     MaxRpsLimiter, SsrfPolicy, is_sensitive_header_name, is_sensitive_query_param,
 };
-use crate::transport::{RequestBody, TransportError, TransportPool, TransportRequest};
+use loadbench_core::transport::{RequestBody, TransportError, TransportPool, TransportRequest};
 
 /// Default concurrent in-flight request ceiling when none is configured.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 256;
@@ -65,7 +65,7 @@ pub const MAX_ERROR_COUNT_KEYS: usize = 20;
 /// Overflow bucket key used when distinct transport errors exceed [`MAX_ERROR_COUNT_KEYS`].
 pub const ERROR_OVERFLOW_KEY: &str = "<other errors (cardinality cap reached)>";
 
-pub use crate::config::types::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED};
+pub use loadbench_core::config::types::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED};
 
 /// Headers that describe the original connection or framing and are never replayed.
 const DROPPED_HEADERS: &[&str] = &[
@@ -1021,7 +1021,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        use crate::transport::{
+        use loadbench_core::transport::{
             DnsMode, DnsResolver, ShutdownController, TransportConfig, TransportPool,
         };
 
@@ -1226,7 +1226,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        use crate::transport::{
+        use loadbench_core::transport::{
             DnsMode, DnsResolver, ShutdownController, TransportConfig, TransportPool,
         };
 

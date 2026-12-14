@@ -15,15 +15,15 @@ use clap::Args;
 use loadbench_core::config::{
     self, EnvOptions, ProcessEnv, ReplayConfig, ReplayFormat, SafetyConfig, SpecKind, Timeouts,
 };
-use loadbench_core::engine::replay::{
-    DEFAULT_MAX_IN_FLIGHT, ReplayError, ReplayOptions, ReplaySummary, run_replay,
-};
 use loadbench_core::safety::{
     EffectivePolicy, OperatorCliOverrides, OperatorPolicy, Redactor, ssrf_policy_from_effective,
 };
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
     TransportTimeouts,
+};
+use loadbench_importers::replay_runner::{
+    DEFAULT_MAX_IN_FLIGHT, ReplayError, ReplayOptions, ReplaySummary, run_replay,
 };
 use loadbench_report::{
     ErrorSample, GeneratorHealth, LatencyStats, MetricSummary, RunHistoryStore, RunReport,

@@ -832,10 +832,10 @@ fn example_replay_yaml_resolves_from_repo_root() {
     );
     let file = std::fs::File::open(&resolved_source).expect("open sample.har");
     let mut event_count = 0usize;
-    let stats = loadbench_core::importers::replay::read_events_from_file(
+    let stats = loadbench_importers::replay::read_events_from_file(
         file,
         cfg.format,
-        &loadbench_core::importers::replay::ReplayLimits::default(),
+        &loadbench_importers::replay::ReplayLimits::default(),
         &mut |_| {
             event_count += 1;
             ControlFlow::Continue(())

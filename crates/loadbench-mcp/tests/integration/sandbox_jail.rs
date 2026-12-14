@@ -1051,7 +1051,7 @@ scenarios:
 
         // A spec imported from a .proto outside the workspace cannot be validated or run.
         let imported =
-            loadbench_core::importers::proto::import_proto_path(&outside.join("evil.proto"), &[]);
+            loadbench_importers::proto::import_proto_path(&outside.join("evil.proto"), &[]);
         // evil.proto imports common.proto, which only exists inside the workspace.
         assert!(imported.is_err());
         std::fs::write(outside.join("common.proto"), COMMON_PROTO).unwrap();
@@ -1059,7 +1059,7 @@ scenarios:
             (outside.join("evil.proto"), false),
             (workspace.join("protos/orders.proto"), true),
         ] {
-            let yaml = loadbench_core::importers::proto::import_proto_path(&path, &[])
+            let yaml = loadbench_importers::proto::import_proto_path(&path, &[])
                 .unwrap()
                 .yaml
                 .replace("${GRPC_TARGET}", &format!("http://{addr}"))

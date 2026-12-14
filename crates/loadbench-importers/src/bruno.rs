@@ -323,7 +323,7 @@ fn bruno_auth(mode: &str, blocks: &Blocks, name: &str, notes: &mut Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, EnvOptions};
+    use loadbench_core::config::{self, EnvOptions};
     use std::collections::HashMap;
     use std::path::PathBuf;
 

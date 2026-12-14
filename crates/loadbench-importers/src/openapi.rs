@@ -897,7 +897,7 @@ fn render_openapi_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, EnvOptions, ProcessEnv};
+    use loadbench_core::config::{self, EnvOptions, ProcessEnv};
 
     #[test]
     fn openapi_yaml_30_imports_multi_step_and_security_schemes() {
@@ -1059,7 +1059,7 @@ paths:
         if let Some(spec) = validated.spec {
             for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
                 for (st_idx, st) in sc.steps.iter().enumerate() {
-                    crate::engine::CompiledStep::compile(
+                    loadbench_core::engine::CompiledStep::compile(
                         st,
                         st_idx,
                         &format!("/scenarios/{sc_idx}/steps/{st_idx}"),
@@ -1152,13 +1152,13 @@ paths:
             config::validate_str_with_env(&res.yaml, &ProcessEnv, EnvOptions::default())
                 .expect("generated YAML must validate");
         let spec = validated.spec.expect("spec must deserialize");
-        let compiled = crate::engine::CompiledStep::compile(
+        let compiled = loadbench_core::engine::CompiledStep::compile(
             &spec.scenarios[0].steps[0],
             0,
             "/scenarios/0/steps/0",
         )
         .expect("step with {{itemId}} must compile");
-        let mut ctx = crate::feeders::TemplateContext::new();
+        let mut ctx = loadbench_core::feeders::TemplateContext::new();
         ctx.insert("itemId", "item_99");
         let (_, rendered_url) = compiled
             .render_request(&spec.target, &ctx)

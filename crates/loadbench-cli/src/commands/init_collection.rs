@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use loadbench_core::importers::collection::{CollectionImportError, CollectionImportResult};
-use loadbench_core::importers::{bruno, insomnia};
+use loadbench_importers::collection::{CollectionImportError, CollectionImportResult};
+use loadbench_importers::{bruno, insomnia};
 
 use super::init::finalize_imported_yaml;
 

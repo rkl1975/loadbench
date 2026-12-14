@@ -268,7 +268,7 @@ pub fn import_graphql_file(
 /// the connector's `request` timeout.
 #[cfg(feature = "protocols")]
 pub async fn import_graphql_introspection(
-    connector: &crate::protocols::ProtocolConnector,
+    connector: &loadbench_core::protocols::ProtocolConnector,
     endpoint: &str,
     headers: &[(String, String)],
 ) -> Result<GraphQlImportResult, GraphQlImportError> {
@@ -382,7 +382,7 @@ pub fn import_graphql(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, EnvOptions, ProcessEnv};
+    use loadbench_core::config::{self, EnvOptions, ProcessEnv};
 
     #[test]
     fn builds_graphql_payload_with_query_operation_and_variables() {

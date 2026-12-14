@@ -8,7 +8,7 @@
 //! (`t_0` is the timestamp of the first valid record), an upper-case `method`, the recorded
 //! `url` (absolute, or origin-form `/path?query` for access logs without a host), recorded
 //! `headers`, and an optional `body`. Readers never sanitize; credential stripping, the mutation
-//! gate, and host rebasing live in [`crate::engine::replay`].
+//! gate, and host rebasing live in [`crate::replay_runner`].
 //!
 //! # Formats
 //!
@@ -71,7 +71,7 @@ use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, V
 use serde_json::Value;
 use thiserror::Error;
 
-pub use crate::config::ReplayFormat;
+pub use loadbench_core::config::ReplayFormat;
 
 /// Default total input ceiling (256 MiB).
 pub const DEFAULT_MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;

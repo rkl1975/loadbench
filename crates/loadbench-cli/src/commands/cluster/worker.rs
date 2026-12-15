@@ -32,7 +32,7 @@ pub struct WorkerArgs {
     /// Worker client private key PEM path for mTLS
     #[arg(long)]
     pub key: Option<PathBuf>,
-    /// Join token (raw secret or ca256:<sha256>:<secret>); falls back to env LOADBENCH_JOIN_TOKEN
+    /// Join token (raw secret or `ca256:<sha256>:<secret>`); falls back to env LOADBENCH_JOIN_TOKEN
     #[arg(long)]
     pub token: Option<String>,
     /// Explicit SHA-256 fingerprint pin for the coordinator CA certificate

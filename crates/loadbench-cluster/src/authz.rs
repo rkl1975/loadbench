@@ -357,7 +357,7 @@ impl OidcVerifier {
     }
 
     /// Validate `config` and build a verifier whose JWKS fetches go exclusively through a
-    /// [`TransportPool`] pinned by `ssrf_policy_for_idp(op_policy, [issuer, jwks hosts])`
+    /// [`TransportPool`](loadbench_core::transport::TransportPool) pinned by `ssrf_policy_for_idp(op_policy, [issuer, jwks hosts])`
     /// (`max_redirects: 0`; extra hosts only from `OperatorPolicy.allow_idp_hosts`).
     pub fn for_idp(config: OidcConfig, op_policy: &OperatorPolicy) -> Result<Self, String> {
         validate_oidc_config(&config)?;

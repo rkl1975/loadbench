@@ -12,6 +12,10 @@ lint_cmd = "python3 scripts/lint-invariants.py"
 KEEP_CACHE = "1"
 CARGO_PROFILE_DEV_DEBUG = "0"
 
+[commands.worker_env]
+# Cap parallel story workers inside 10-core hosts without throttling serial verify_full.
+CARGO_BUILD_JOBS = "3"
+
 [limits]
 max_waves = 12
 max_parallel_stories = 3
@@ -20,7 +24,7 @@ max_fix_attempts = 2
 max_review_rounds = 2
 max_victory_rounds = 2
 agent_timeout_minutes = 30
-max_wall_clock_minutes = 120
+max_wall_clock_minutes = 480
 command_timeout_seconds = 1800
 min_free_disk_gb = 5
 allow_panel_auto_resolve = true

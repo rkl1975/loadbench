@@ -346,7 +346,7 @@ phases:
   - name: "p1"
     executor: "constant-vus"
     vus: 1
-    duration: "50ms"
+    duration: "250ms"
 scenarios:
   - name: "smoke_h3"
     steps:
@@ -530,7 +530,7 @@ phases:
   - name: "p1"
     executor: "constant-vus"
     vus: 1
-    duration: "25ms"
+    duration: "250ms"
 scenarios:
   - name: "partial_sc"
     on_extract_failure: "abort_iteration"

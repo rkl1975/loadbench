@@ -1,6 +1,8 @@
 export RUST_TEST_THREADS := env("RUST_TEST_THREADS", "1")
+export NEXTEST_TEST_THREADS := env("NEXTEST_TEST_THREADS", "4")
 export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", "0")
 export PROPTEST_CASES := env("PROPTEST_CASES", "64")
+export PYTHONDONTWRITEBYTECODE := env("PYTHONDONTWRITEBYTECODE", "1")
 optional_features := "protocols http3 telemetry scripting wasm-hooks object-store mcp cluster llm dashboard tui"
 
 default:
@@ -59,7 +61,9 @@ test-crate crate:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v cargo-nextest >/dev/null 2>&1; then
-      cargo nextest run -p "{{crate}}" --all-features --no-fail-fast
+      nextest_term="${TERM:-xterm-256color}"
+      [[ "${nextest_term}" == "dumb" ]] && nextest_term="xterm-256color"
+      TERM="${nextest_term}" cargo nextest run --no-fail-fast --show-progress=none -p "{{crate}}" --all-features
     else
       cargo test -q -p "{{crate}}" --all-features
     fi
@@ -72,7 +76,9 @@ verify-feature feat:
     # Remove stale debug binary so integration tests recompile with the requested feature set.
     rm -f "${bin_path}"
     if command -v cargo-nextest >/dev/null 2>&1; then
-      cargo nextest run --workspace --exclude loadbench-operator --features "{{feat}}" --no-fail-fast
+      nextest_term="${TERM:-xterm-256color}"
+      [[ "${nextest_term}" == "dumb" ]] && nextest_term="xterm-256color"
+      TERM="${nextest_term}" cargo nextest run --no-fail-fast --show-progress=none --workspace --exclude loadbench-operator --features "{{feat}}"
     else
       cargo test -q --workspace --exclude loadbench-operator --features "{{feat}}"
     fi
@@ -93,7 +99,13 @@ test-fast:
     python3 scripts/lint-invariants.py
     cargo fmt --all -- --check
     cargo clippy -q --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
-    cargo test -q --workspace --exclude loadbench-operator --lib --all-features
+    if command -v cargo-nextest >/dev/null 2>&1; then
+      nextest_term="${TERM:-xterm-256color}"
+      [[ "${nextest_term}" == "dumb" ]] && nextest_term="xterm-256color"
+      TERM="${nextest_term}" cargo nextest run --no-fail-fast --show-progress=none --workspace --exclude loadbench-operator --lib --all-features
+    else
+      cargo test -q --workspace --exclude loadbench-operator --lib --all-features
+    fi
 
 verify:
     #!/usr/bin/env bash
@@ -121,7 +133,9 @@ verify:
     bin_path="${CARGO_TARGET_DIR:-target}/debug/loadbench"
     run_tests() {
       if command -v cargo-nextest >/dev/null 2>&1; then
-        cargo nextest run --no-fail-fast "$@"
+        local nextest_term="${TERM:-xterm-256color}"
+        [[ "${nextest_term}" == "dumb" ]] && nextest_term="xterm-256color"
+        TERM="${nextest_term}" cargo nextest run --no-fail-fast --show-progress=none "$@"
       else
         cargo test -q "$@"
       fi
@@ -144,6 +158,7 @@ verify:
     run_tests -p loadbench-operator
     # cargo-nextest does not run doctests; run them explicitly so local verify matches CI.
     if command -v cargo-nextest >/dev/null 2>&1; then
+      cargo test -q --workspace --exclude loadbench-operator --doc --no-default-features
       cargo test -q --workspace --exclude loadbench-operator --doc --all-features
       cargo test -q -p loadbench-operator --doc
     fi
@@ -164,7 +179,9 @@ verify-matrix:
     bin_path="${CARGO_TARGET_DIR:-target}/debug/loadbench"
     run_tests() {
       if command -v cargo-nextest >/dev/null 2>&1; then
-        cargo nextest run --no-fail-fast "$@"
+        local nextest_term="${TERM:-xterm-256color}"
+        [[ "${nextest_term}" == "dumb" ]] && nextest_term="xterm-256color"
+        TERM="${nextest_term}" cargo nextest run --no-fail-fast --show-progress=none "$@"
       else
         cargo test -q "$@"
       fi

@@ -149,13 +149,18 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
                 (None, Some(glob_sec)) => Some(glob_sec.as_slice()),
                 (None, None) => None,
             };
+            let op_label = format!(
+                "{step_name} ({} {raw_path})",
+                method_key.to_ascii_uppercase()
+            );
             apply_security(
+                &op_label,
                 effective_security,
                 &security_schemes,
                 &mut headers,
                 &mut query_pairs,
                 &mut env_vars,
-            );
+            )?;
 
             // Apply path-level and operation-level parameters (path, query & header).
             collect_parameters(
@@ -353,7 +358,38 @@ fn extract_server_target(
     Ok((parsed.target, parsed.host, base_path))
 }
 
-fn extract_security_schemes(root: &Value) -> BTreeMap<String, SecurityKind> {
+enum SchemeEntry {
+    Supported(SecurityKind),
+    Unsupported,
+    Unresolved(String),
+}
+
+fn parse_security_kind(scheme: &Value) -> SchemeEntry {
+    let field = |k: &str| scheme.get(k).and_then(Value::as_str);
+    let Some(kind) = field("type") else {
+        return SchemeEntry::Unsupported;
+    };
+    match kind.to_ascii_lowercase().as_str() {
+        "http" => match field("scheme").unwrap_or("").to_ascii_lowercase().as_str() {
+            "bearer" => SchemeEntry::Supported(SecurityKind::Bearer),
+            "basic" => SchemeEntry::Supported(SecurityKind::Basic),
+            _ => SchemeEntry::Unsupported,
+        },
+        "apikey" => {
+            let name = field("name").unwrap_or("X-API-Key").to_string();
+            let loc = field("in").unwrap_or("header").to_ascii_lowercase();
+            let env_var = api_key_env_var(&name);
+            SchemeEntry::Supported(match loc.as_str() {
+                "query" => SecurityKind::ApiKeyQuery { name, env_var },
+                "cookie" => SecurityKind::ApiKeyCookie { name, env_var },
+                _ => SecurityKind::ApiKeyHeader { name, env_var },
+            })
+        }
+        _ => SchemeEntry::Unsupported,
+    }
+}
+
+fn extract_security_schemes(root: &Value) -> BTreeMap<String, SchemeEntry> {
     let mut out = BTreeMap::new();
     let Some(schemes) = root
         .get("components")
@@ -362,61 +398,13 @@ fn extract_security_schemes(root: &Value) -> BTreeMap<String, SecurityKind> {
     else {
         return out;
     };
-
     for (name, raw_scheme) in schemes {
-        let scheme = resolve_ref(root, raw_scheme).unwrap_or(raw_scheme);
-        let Some(obj) = scheme.as_object() else {
-            continue;
+        let entry = match resolve_ref_checked(root, raw_scheme) {
+            Ok(scheme) => parse_security_kind(scheme),
+            Err(reason) => SchemeEntry::Unresolved(reason),
         };
-        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-
-        match kind.to_ascii_lowercase().as_str() {
-            "http" => {
-                let http_scheme = obj
-                    .get("scheme")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if http_scheme == "bearer" {
-                    out.insert(name.clone(), SecurityKind::Bearer);
-                } else if http_scheme == "basic" {
-                    out.insert(name.clone(), SecurityKind::Basic);
-                }
-            }
-            "apikey" => {
-                let param_name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("X-API-Key")
-                    .to_string();
-                let location = obj
-                    .get("in")
-                    .and_then(Value::as_str)
-                    .unwrap_or("header")
-                    .to_ascii_lowercase();
-                let env_var = api_key_env_var(&param_name);
-                let parsed = match location.as_str() {
-                    "query" => SecurityKind::ApiKeyQuery {
-                        name: param_name,
-                        env_var,
-                    },
-                    "cookie" => SecurityKind::ApiKeyCookie {
-                        name: param_name,
-                        env_var,
-                    },
-                    _ => SecurityKind::ApiKeyHeader {
-                        name: param_name,
-                        env_var,
-                    },
-                };
-                out.insert(name.clone(), parsed);
-            }
-            _ => {}
-        }
+        out.insert(name.clone(), entry);
     }
-
     out
 }
 
@@ -448,35 +436,59 @@ fn parse_security_requirements(val: Option<&Value>) -> Option<Vec<Vec<String>>> 
 }
 
 fn apply_security(
+    op_label: &str,
     effective_security: Option<&[Vec<String>]>,
-    schemes: &BTreeMap<String, SecurityKind>,
+    schemes: &BTreeMap<String, SchemeEntry>,
     headers: &mut Vec<(String, String)>,
     query_pairs: &mut Vec<String>,
     env_vars: &mut BTreeSet<String>,
-) {
-    if schemes.is_empty() {
-        return;
-    }
-
+) -> Result<(), OpenApiImportError> {
     // If `security` is explicitly `[]`, no auth is required.
     // If `security` is omitted entirely, fall back to all defined schemes.
     let selected_names: Vec<&str> = match effective_security {
-        Some([]) => return,
+        Some([]) => return Ok(()),
         Some(reqs) => {
+            for name in reqs.iter().flatten() {
+                match schemes.get(name) {
+                    Some(SchemeEntry::Unresolved(reason)) => {
+                        return Err(OpenApiImportError::InvalidSpec(format!(
+                            "operation {op_label} requires unresolved security scheme '{name}': {reason}"
+                        )));
+                    }
+                    None => {
+                        return Err(OpenApiImportError::InvalidSpec(format!(
+                            "operation {op_label} requires undefined security scheme '{name}' (missing from components.securitySchemes)"
+                        )));
+                    }
+                    Some(SchemeEntry::Supported(_) | SchemeEntry::Unsupported) => {}
+                }
+            }
+            let is_supported =
+                |n: &String| matches!(schemes.get(n), Some(SchemeEntry::Supported(_)));
             let chosen = reqs
                 .iter()
-                .find(|req| !req.is_empty() && req.iter().any(|name| schemes.contains_key(name)))
+                .find(|req| !req.is_empty() && req.iter().all(is_supported))
                 .or_else(|| reqs.iter().find(|req| !req.is_empty()));
-            match chosen {
-                Some(req) => req.iter().map(String::as_str).collect(),
-                None => return,
-            }
+            let Some(req) = chosen else {
+                return Ok(());
+            };
+            req.iter().map(String::as_str).collect()
         }
-        None => schemes.keys().map(String::as_str).collect(),
+        None => {
+            if let Some((name, SchemeEntry::Unresolved(reason))) = schemes
+                .iter()
+                .find(|(_, entry)| matches!(entry, SchemeEntry::Unresolved(_)))
+            {
+                return Err(OpenApiImportError::InvalidSpec(format!(
+                    "operation {op_label} inherits unresolved security scheme '{name}': {reason}"
+                )));
+            }
+            schemes.keys().map(String::as_str).collect()
+        }
     };
 
     for name in selected_names {
-        let Some(kind) = schemes.get(name) else {
+        let Some(SchemeEntry::Supported(kind)) = schemes.get(name) else {
             continue;
         };
         match kind {
@@ -510,6 +522,7 @@ fn apply_security(
             }
         }
     }
+    Ok(())
 }
 
 fn append_cookie_header(headers: &mut Vec<(String, String)>, pair: String) {
@@ -722,15 +735,33 @@ fn synthesize_from_schema(root: &Value, raw_schema: &Value, depth: usize) -> Opt
 }
 
 fn resolve_ref<'a>(root: &'a Value, val: &'a Value) -> Option<&'a Value> {
+    resolve_ref_checked(root, val).ok()
+}
+
+fn resolve_ref_checked<'a>(root: &'a Value, val: &'a Value) -> Result<&'a Value, String> {
     let mut current = val;
-    for _ in 0..8 {
-        let Some(ref_str) = current.get("$ref").and_then(Value::as_str) else {
-            return Some(current);
+    for step in 0..=8 {
+        let Some(ref_val) = current.get("$ref") else {
+            return Ok(current);
         };
-        let pointer = ref_str.strip_prefix('#')?;
-        current = root.pointer(pointer)?;
+        let Some(ref_str) = ref_val.as_str() else {
+            return Err("non-string '$ref' value".to_string());
+        };
+        if step == 8 {
+            return Err(format!(
+                "'$ref' '{ref_str}' is cyclic or exceeds max resolution depth"
+            ));
+        }
+        let Some(pointer) = ref_str.strip_prefix('#') else {
+            return Err(format!(
+                "external '$ref' '{ref_str}' is unsupported (external fetching is disabled)"
+            ));
+        };
+        current = root
+            .pointer(pointer)
+            .ok_or_else(|| format!("local '$ref' '{ref_str}' does not exist"))?;
     }
-    Some(current)
+    unreachable!("loop returns at step == 8")
 }
 
 fn join_base_and_path(base_path: &str, op_path: &str) -> String {
@@ -1363,3 +1394,7 @@ paths:
         );
     }
 }
+
+#[cfg(test)]
+#[path = "openapi_hardening_tests.rs"]
+mod hardening_tests;

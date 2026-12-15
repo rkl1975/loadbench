@@ -101,18 +101,18 @@ fi
 
 if [[ "${SKIP_BUILD}" != "1" ]]; then
   echo "Building slim release binary..."
-  cargo build --release --locked --bin loadbench ${target_args[@]+"${target_args[@]}"}
+  cargo build -q --release --locked --bin loadbench ${target_args[@]+"${target_args[@]}"}
   check_budget "loadbench-slim" "${target_dir}/loadbench" "${SLIM_BUDGET_BYTES}"
 
   echo "Building full-features release binary..."
-  cargo build --release --locked --bin loadbench --all-features ${target_args[@]+"${target_args[@]}"}
+  cargo build -q --release --locked --bin loadbench --all-features ${target_args[@]+"${target_args[@]}"}
   check_budget "loadbench-full" "${target_dir}/loadbench" "${FULL_BUDGET_BYTES}"
 fi
 
 echo "Running loopback smoke benchmark..."
-cargo test --release --locked -p loadbench-core --test bench_harness -- --nocapture
+cargo test -q --release --locked -p loadbench-core --test bench_harness -- --nocapture
 
 if [[ "${RUN_STRESS}" == "1" ]]; then
   echo "Running high-RPS loopback stress benchmark..."
-  cargo test --release --locked -p loadbench-core --test bench_harness -- --ignored --nocapture
+  cargo test -q --release --locked -p loadbench-core --test bench_harness -- --ignored --nocapture
 fi

@@ -37,9 +37,9 @@ doc-check:
       export CARGO_TARGET_DIR="${tmp_target}"
       trap 'rm -rf "${tmp_target}"' EXIT
     fi
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude loadbench-operator --all-features
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude loadbench-operator --no-default-features
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loadbench-operator
+    RUSTDOCFLAGS="-D warnings" cargo doc -q --no-deps --workspace --exclude loadbench-operator --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc -q --no-deps --workspace --exclude loadbench-operator --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc -q --no-deps -p loadbench-operator
 
 sync-crds:
     cargo run -p loadbench-operator -- --print-crd > deploy/operator/crds.json
@@ -48,12 +48,12 @@ check-sync:
     python3 scripts/check-hygiene.py
     python3 scripts/check-site.py
     python3 scripts/lint-invariants.py
-    cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+    cargo check -q --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check
 
 test-operator:
-    cargo clippy -p loadbench-operator --all-targets -- -D warnings
-    cargo test -p loadbench-operator
+    cargo clippy -q -p loadbench-operator --all-targets -- -D warnings
+    cargo test -q -p loadbench-operator
 
 test-crate crate:
     #!/usr/bin/env bash
@@ -61,20 +61,20 @@ test-crate crate:
     if command -v cargo-nextest >/dev/null 2>&1; then
       cargo nextest run -p "{{crate}}" --all-features --no-fail-fast
     else
-      cargo test -p "{{crate}}" --all-features
+      cargo test -q -p "{{crate}}" --all-features
     fi
 
 verify-feature feat:
     #!/usr/bin/env bash
     set -euo pipefail
     bin_path="${CARGO_TARGET_DIR:-target}/debug/loadbench"
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --features "{{feat}}" -- -D warnings
+    cargo clippy -q --workspace --exclude loadbench-operator --all-targets --features "{{feat}}" -- -D warnings
     # Remove stale debug binary so integration tests recompile with the requested feature set.
     rm -f "${bin_path}"
     if command -v cargo-nextest >/dev/null 2>&1; then
       cargo nextest run --workspace --exclude loadbench-operator --features "{{feat}}" --no-fail-fast
     else
-      cargo test --workspace --exclude loadbench-operator --features "{{feat}}"
+      cargo test -q --workspace --exclude loadbench-operator --features "{{feat}}"
     fi
 
 test-fast:
@@ -92,8 +92,8 @@ test-fast:
     python3 scripts/check-site.py
     python3 scripts/lint-invariants.py
     cargo fmt --all -- --check
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
-    cargo test --workspace --exclude loadbench-operator --lib --all-features
+    cargo clippy -q --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
+    cargo test -q --workspace --exclude loadbench-operator --lib --all-features
 
 verify:
     #!/usr/bin/env bash
@@ -123,18 +123,18 @@ verify:
       if command -v cargo-nextest >/dev/null 2>&1; then
         cargo nextest run --no-fail-fast "$@"
       else
-        cargo test "$@"
+        cargo test -q "$@"
       fi
     }
 
     just hygiene
     cargo fmt --all -- --check
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
+    cargo clippy -q --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
     for feat in {{optional_features}}; do
-      cargo clippy --workspace --exclude loadbench-operator --all-targets --features "${feat}" -- -D warnings
+      cargo clippy -q --workspace --exclude loadbench-operator --all-targets --features "${feat}" -- -D warnings
     done
-    cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
-    cargo clippy -p loadbench-operator --all-targets -- -D warnings
+    cargo clippy -q --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
+    cargo clippy -q -p loadbench-operator --all-targets -- -D warnings
     # Match CI: run full tests on slim, full, and operator legs (use `just verify-matrix` for all 11 individual feature test legs).
     rm -f "${bin_path}"
     run_tests --workspace --exclude loadbench-operator --no-default-features
@@ -144,12 +144,12 @@ verify:
     run_tests -p loadbench-operator
     # cargo-nextest does not run doctests; run them explicitly so local verify matches CI.
     if command -v cargo-nextest >/dev/null 2>&1; then
-      cargo test --workspace --exclude loadbench-operator --doc --all-features
-      cargo test -p loadbench-operator --doc
+      cargo test -q --workspace --exclude loadbench-operator --doc --all-features
+      cargo test -q -p loadbench-operator --doc
     fi
     just doc-check
     cargo deny check
-    cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+    cargo check -q --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check
 
 verify-matrix:
@@ -166,7 +166,7 @@ verify-matrix:
       if command -v cargo-nextest >/dev/null 2>&1; then
         cargo nextest run --no-fail-fast "$@"
       else
-        cargo test "$@"
+        cargo test -q "$@"
       fi
     }
 

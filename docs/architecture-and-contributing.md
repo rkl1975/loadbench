@@ -67,12 +67,13 @@ just clean
 ### Benchmark Suite (`scripts/bench.sh`)
 
 ```bash
-./scripts/bench.sh               # Builds slim & full release binaries in an ephemeral CARGO_TARGET_DIR, checks size budgets, runs loopback smoke bench
-./scripts/bench.sh --keep-cache  # Reuse/keep workspace target/ instead of ephemeral cleanup
-RUN_STRESS=1 ./scripts/bench.sh  # Includes #[ignore] high-RPS stress harness
+./scripts/bench.sh                                # Builds slim & full release binaries in an ephemeral CARGO_TARGET_DIR, checks size budgets, runs loopback smoke bench
+./scripts/bench.sh --keep-cache                   # Reuse/keep workspace target/ instead of ephemeral cleanup (required for Cargo/feature/Dockerfile/bench.sh/milestone/release PRs)
+./scripts/bench.sh --keep-cache --skip-size-check # Skip slim & full release binary builds/size checks; run only the release bench_harness smoke bench (normal PRs)
+RUN_STRESS=1 ./scripts/bench.sh                   # Includes #[ignore] high-RPS stress harness
 ```
 
-Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/bench.yml) (which passes `--keep-cache` to reuse `Swatinem/rust-cache@v2`).
+Also runnable in CI via [`.github/workflows/bench.yml`](../.github/workflows/bench.yml) (which passes `--keep-cache` to reuse `Swatinem/rust-cache@v2` and enforces slim/full binary size budgets).
 
 ### CI Workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml) & [`.config/nextest.toml`](../.config/nextest.toml))
 

@@ -41,7 +41,7 @@ use bytes::Bytes;
 use hdrhistogram::Histogram;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use thiserror::Error;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -52,7 +52,7 @@ use crate::replay::{
 use loadbench_core::engine::runner::{LatencyStatsMs, latency_stats_from_hist};
 use loadbench_core::metrics::histogram::{HISTOGRAM_MAX_US, HISTOGRAM_MIN_US, new_u64_aggregate};
 use loadbench_core::safety::{
-    MaxRpsLimiter, SsrfPolicy, is_sensitive_header_name, is_sensitive_query_param,
+    MaxRpsLimiter, Redactor, SsrfPolicy, is_sensitive_header_name, is_sensitive_query_param,
 };
 use loadbench_core::transport::{RequestBody, TransportError, TransportPool, TransportRequest};
 
@@ -166,6 +166,8 @@ pub enum ReplayError {
         #[source]
         source: ReplayReadError,
     },
+    #[error("replay internal error: {0}")]
+    Internal(String),
 }
 
 /// A sanitized, ready-to-send request.
@@ -463,6 +465,8 @@ fn record_duration_into_hist(hist: &mut Histogram<u64>, d: Duration) {
 struct SlotGuard {
     slot: usize,
     free_slots: Arc<Mutex<Vec<usize>>>,
+    // Released automatically after `Drop::drop` returns `slot` to `free_slots`.
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for SlotGuard {
@@ -473,23 +477,101 @@ impl Drop for SlotGuard {
     }
 }
 
+fn allocate_slot(free_slots: &Mutex<Vec<usize>>) -> Result<usize, ReplayError> {
+    let mut guard = free_slots
+        .lock()
+        .map_err(|_| ReplayError::Internal("replay slot pool mutex poisoned".to_string()))?;
+    guard.pop().ok_or_else(|| {
+        ReplayError::Internal("replay slot pool exhausted while permit held".to_string())
+    })
+}
+
+fn format_scrubbed_error(raw: &str, redactor: &Redactor) -> String {
+    truncate_utf8(&redactor.scrub_str(raw), 200).to_string()
+}
+
 fn observe_replay_task_result(
-    res: Result<(), tokio::task::JoinError>,
+    res: Result<Result<(), ReplayError>, tokio::task::JoinError>,
     accum: &Arc<Mutex<Accum>>,
+    redactor: &Redactor,
     summary: &mut ReplaySummary,
+    internal_error: &mut Option<ReplayError>,
 ) {
-    if let Err(join_err) = res {
-        if join_err.is_panic() {
-            summary.task_panics += 1;
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            internal_error.get_or_insert(err);
         }
-        let mut acc = match accum.lock() {
-            Ok(a) => a,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        acc.failed += 1;
-        let msg = truncate_utf8(&format!("replay task failed: {join_err}"), 200).to_string();
-        acc.record_error(msg);
+        Err(join_err) => {
+            if join_err.is_panic() {
+                summary.task_panics += 1;
+            }
+            match accum.lock() {
+                Ok(mut acc) => {
+                    acc.failed += 1;
+                    let msg = format!("replay task failed: {join_err}");
+                    acc.record_error(format_scrubbed_error(&msg, redactor));
+                }
+                Err(_) => {
+                    let scrubbed = format_scrubbed_error(&join_err.to_string(), redactor);
+                    let msg =
+                        format!("replay accumulator mutex poisoned after task failure: {scrubbed}");
+                    internal_error.get_or_insert_with(|| ReplayError::Internal(msg));
+                }
+            }
+        }
     }
+}
+
+async fn execute_replay_slot(
+    pool: Arc<TransportPool>,
+    slot: usize,
+    _slot_guard: SlotGuard,
+    host: String,
+    req: TransportRequest,
+    accum: Arc<Mutex<Accum>>,
+    redactor: Redactor,
+) -> Result<(), ReplayError> {
+    let began = Instant::now();
+    let result = pool.execute(slot as u64, slot, req, None).await;
+    let elapsed = began.elapsed();
+    let err_msg = match &result {
+        Err(err) if !matches!(err, TransportError::Ssrf(_) | TransportError::Interrupted) => {
+            Some(format_scrubbed_error(&err.to_string(), &redactor))
+        }
+        _ => None,
+    };
+    let mut a = accum
+        .lock()
+        .map_err(|_| ReplayError::Internal("replay accumulator mutex poisoned".to_string()))?;
+    match result {
+        Ok(resp) => {
+            a.sent += 1;
+            a.record_latency(elapsed);
+            *a.status_counts.entry(resp.status.as_u16()).or_default() += 1;
+            if resp.status.as_u16() < 400 {
+                a.succeeded += 1;
+            } else {
+                a.failed += 1;
+            }
+        }
+        Err(TransportError::Ssrf(_)) => {
+            a.ssrf_blocked += 1;
+            if a.ssrf_hosts.len() < 20 {
+                a.ssrf_hosts.insert(host);
+            }
+        }
+        Err(TransportError::Interrupted) => a.interrupted += 1,
+        Err(_) => {
+            a.sent += 1;
+            a.failed += 1;
+            a.record_latency(elapsed);
+            if let Some(msg) = err_msg {
+                a.record_error(msg);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Replay the trace at `source` against the network through `pool`.
@@ -504,6 +586,7 @@ pub async fn run_replay(
     pool: Arc<TransportPool>,
     ssrf: &SsrfPolicy,
     limiter: &MaxRpsLimiter,
+    redactor: &Redactor,
 ) -> Result<ReplaySummary, ReplayError> {
     run_replay_input(
         ReplayInput::Path(source.to_path_buf()),
@@ -512,6 +595,7 @@ pub async fn run_replay(
         pool,
         ssrf,
         limiter,
+        redactor,
     )
     .await
 }
@@ -525,6 +609,7 @@ pub async fn run_replay_file(
     pool: Arc<TransportPool>,
     ssrf: &SsrfPolicy,
     limiter: &MaxRpsLimiter,
+    redactor: &Redactor,
 ) -> Result<ReplaySummary, ReplayError> {
     run_replay_input(
         ReplayInput::File(file),
@@ -533,6 +618,7 @@ pub async fn run_replay_file(
         pool,
         ssrf,
         limiter,
+        redactor,
     )
     .await
 }
@@ -549,6 +635,7 @@ async fn run_replay_input(
     pool: Arc<TransportPool>,
     ssrf: &SsrfPolicy,
     limiter: &MaxRpsLimiter,
+    redactor: &Redactor,
 ) -> Result<ReplaySummary, ReplayError> {
     options.validate()?;
 
@@ -573,7 +660,8 @@ async fn run_replay_input(
     let permits = Arc::new(Semaphore::new(slot_count));
     let free_slots = Arc::new(Mutex::new((0..slot_count).rev().collect::<Vec<usize>>()));
     let accum = Arc::new(Mutex::new(Accum::default()));
-    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut tasks: JoinSet<Result<(), ReplayError>> = JoinSet::new();
+    let mut internal_error: Option<ReplayError> = None;
 
     let mut summary = ReplaySummary::default();
     let mut counters = PrepareCounters::default();
@@ -649,14 +737,22 @@ async fn run_replay_input(
             continue;
         }
         record_duration_into_hist(&mut lag_hist, Instant::now().saturating_duration_since(due));
-        let slot = free_slots
-            .lock()
-            .ok()
-            .and_then(|mut s| s.pop())
-            .unwrap_or(0);
+        let slot = match allocate_slot(&free_slots) {
+            Ok(slot) => slot,
+            Err(err) => {
+                drop(permit);
+                internal_error.get_or_insert(err);
+                break 'events;
+            }
+        };
 
+        let guard = SlotGuard {
+            slot,
+            free_slots: Arc::clone(&free_slots),
+            _permit: permit,
+        };
         let host = request.url.host_str().unwrap_or_default().to_string();
-        let transport_request = TransportRequest {
+        let req = TransportRequest {
             method: request.method,
             uri,
             headers: request.headers,
@@ -664,63 +760,28 @@ async fn run_replay_input(
                 .body
                 .map_or(RequestBody::Empty, |b| RequestBody::Bytes(Bytes::from(b))),
         };
-        let pool = Arc::clone(&pool);
-        let accum_task = Arc::clone(&accum);
-        let free_slots = Arc::clone(&free_slots);
-        tasks.spawn(async move {
-            let _permit = permit;
-            let _slot_guard = SlotGuard { slot, free_slots };
-            let began = Instant::now();
-            let result = pool
-                .execute(slot as u64, slot, transport_request, None)
-                .await;
-            let elapsed = began.elapsed();
-            let err_msg = match &result {
-                Err(err)
-                    if !matches!(err, TransportError::Ssrf(_) | TransportError::Interrupted) =>
-                {
-                    Some(truncate_utf8(&err.to_string(), 200).to_string())
-                }
-                _ => None,
-            };
-            if let Ok(mut a) = accum_task.lock() {
-                match result {
-                    Ok(resp) => {
-                        a.sent += 1;
-                        a.record_latency(elapsed);
-                        *a.status_counts.entry(resp.status.as_u16()).or_default() += 1;
-                        if resp.status.as_u16() < 400 {
-                            a.succeeded += 1;
-                        } else {
-                            a.failed += 1;
-                        }
-                    }
-                    Err(TransportError::Ssrf(_)) => {
-                        a.ssrf_blocked += 1;
-                        if a.ssrf_hosts.len() < 20 {
-                            a.ssrf_hosts.insert(host);
-                        }
-                    }
-                    Err(TransportError::Interrupted) => a.interrupted += 1,
-                    Err(_) => {
-                        a.sent += 1;
-                        a.failed += 1;
-                        a.record_latency(elapsed);
-                        if let Some(msg) = err_msg {
-                            a.record_error(msg);
-                        }
-                    }
-                }
-            }
-        });
+        tasks.spawn(execute_replay_slot(
+            Arc::clone(&pool),
+            slot,
+            guard,
+            host,
+            req,
+            Arc::clone(&accum),
+            redactor.clone(),
+        ));
+        let ie = &mut internal_error;
         while let Some(res) = tasks.try_join_next() {
-            observe_replay_task_result(res, &accum, &mut summary);
+            observe_replay_task_result(res, &accum, redactor, &mut summary, ie);
+        }
+        if internal_error.is_some() {
+            break 'events;
         }
     }
 
     drop(rx);
+    let ie = &mut internal_error;
     while let Some(res) = tasks.join_next().await {
-        observe_replay_task_result(res, &accum, &mut summary);
+        observe_replay_task_result(res, &accum, redactor, &mut summary, ie);
     }
     summary.elapsed = start.elapsed();
 
@@ -733,15 +794,20 @@ async fn run_replay_input(
                     source: err,
                 });
             }
-            summary.read_error = Some(err.to_string());
+            summary.read_error = Some(redactor.scrub_str(&err.to_string()));
         }
-        Err(join) => summary.read_error = Some(format!("reader task failed: {join}")),
+        Err(join) => {
+            summary.read_error = Some(redactor.scrub_str(&format!("reader task failed: {join}")));
+        }
     }
 
-    let acc = match accum.lock() {
-        Ok(a) => a,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    if let Some(err) = internal_error {
+        return Err(err);
+    }
+
+    let acc = accum
+        .lock()
+        .map_err(|_| ReplayError::Internal("replay accumulator mutex poisoned".to_string()))?;
     summary.requests_sent = acc.sent;
     summary.succeeded = acc.succeeded;
     summary.failed = acc.failed;
@@ -1093,6 +1159,7 @@ mod tests {
                 .with_ssrf_policy(ssrf.clone()),
         );
         let limiter = MaxRpsLimiter::new(None);
+        let redactor = Redactor::new();
 
         let summary = run_replay(
             &trace.0,
@@ -1101,6 +1168,7 @@ mod tests {
             pool,
             &ssrf,
             &limiter,
+            &redactor,
         )
         .await
         .unwrap();
@@ -1171,53 +1239,6 @@ mod tests {
             acc.error_counts.get(ERROR_OVERFLOW_KEY).copied(),
             Some((1000 - MAX_ERROR_COUNT_KEYS) as u64)
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn join_set_reaping_surfaces_task_panics_and_frees_slots() {
-        let accum = Arc::new(Mutex::new(Accum::default()));
-        let free_slots = Arc::new(Mutex::new(vec![0usize]));
-        let permits = Arc::new(Semaphore::new(1));
-        let mut summary = ReplaySummary::default();
-        let mut tasks: JoinSet<()> = JoinSet::new();
-
-        for i in 0..3 {
-            let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
-            let slot = free_slots.lock().unwrap().pop().unwrap();
-            let free_slots_c = Arc::clone(&free_slots);
-            tasks.spawn(async move {
-                let _permit = permit;
-                let _guard = SlotGuard {
-                    slot,
-                    free_slots: free_slots_c,
-                };
-                if i == 1 {
-                    panic!("synthetic worker panic");
-                }
-            });
-            while let Some(res) = tasks.try_join_next() {
-                observe_replay_task_result(res, &accum, &mut summary);
-            }
-        }
-        while let Some(res) = tasks.join_next().await {
-            observe_replay_task_result(res, &accum, &mut summary);
-        }
-
-        assert_eq!(summary.task_panics, 1);
-        let acc = accum.lock().unwrap();
-        assert_eq!(acc.failed, 1);
-        assert_eq!(acc.error_counts.len(), 1);
-        assert!(
-            acc.error_counts
-                .keys()
-                .next()
-                .unwrap()
-                .contains("replay task failed:"),
-            "expected panic error message, got {:?}",
-            acc.error_counts
-        );
-        assert_eq!(free_slots.lock().unwrap().len(), 1);
-        assert_eq!(permits.available_permits(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1301,6 +1322,7 @@ mod tests {
                 .with_ssrf_policy(ssrf.clone()),
         );
         let limiter = MaxRpsLimiter::new(Some(10));
+        let redactor = Redactor::new();
 
         let summary = run_replay(
             &trace.0,
@@ -1309,6 +1331,7 @@ mod tests {
             pool,
             &ssrf,
             &limiter,
+            &redactor,
         )
         .await
         .unwrap();
@@ -1362,6 +1385,7 @@ mod tests {
             pool2,
             &ssrf,
             &limiter2,
+            &redactor,
         )
         .await
         .unwrap();
@@ -1375,3 +1399,7 @@ mod tests {
         assert_eq!(limiter2.policy_throttled_total(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "replay_runner_hardening_tests.rs"]
+mod hardening_tests;

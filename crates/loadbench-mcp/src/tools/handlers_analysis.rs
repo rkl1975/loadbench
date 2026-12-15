@@ -14,7 +14,9 @@ use loadbench_core::safety::{
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TransportConfig, TransportPool,
 };
-use loadbench_importers::replay_runner::{DEFAULT_MAX_IN_FLIGHT, ReplayOptions, run_replay_file};
+use loadbench_importers::replay_runner::{
+    DEFAULT_MAX_IN_FLIGHT, ReplayError, ReplayOptions, run_replay_file,
+};
 use loadbench_report::capacity::build_capacity_report;
 use loadbench_report::{
     CapacityStopReason, DEFAULT_MIN_SAMPLES, DiffOptions, RunReport, RunReportMetadata,
@@ -417,13 +419,20 @@ pub(super) async fn handle_replay(
         pool,
         &ssrf_policy,
         &limiter,
+        &redactor,
     )
     .await;
     if let Some(task) = deadline_task {
         task.abort();
     }
     let summary = result.map_err(|e| {
-        McpError::invalid_params(redactor.scrub_str(&format!("replay failed: {e}")), None)
+        let msg = redactor.scrub_str(&format!("replay failed: {e}"));
+        match e {
+            ReplayError::Internal(_) => McpError::internal_error(msg, None),
+            ReplayError::InvalidOptions(_) | ReplayError::Source { .. } => {
+                McpError::invalid_params(msg, None)
+            }
+        }
     })?;
 
     Ok(json_text_result(serde_json::json!({

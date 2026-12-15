@@ -346,6 +346,7 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         pool,
         &ssrf_policy,
         &limiter,
+        &redactor,
     )
     .await;
     let sigint = sigint_latch.triggered();
@@ -366,6 +367,10 @@ async fn replay_async(args: &ReplayArgs, resolved: Resolved) -> ExitCode {
         Err(err @ (ReplayError::InvalidOptions(_) | ReplayError::Source { .. })) => {
             eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
             return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::CONFIG));
+        }
+        Err(err @ ReplayError::Internal(_)) => {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return exit_codes::exit(post_run_error_exit_code(sigint, exit_codes::INTERNAL));
         }
     };
 

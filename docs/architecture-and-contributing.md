@@ -46,7 +46,7 @@ All builds must keep zero external C/C++ cryptographic/compression libraries so 
 ### Local Verification (`justfile`)
 
 ```bash
-# Fast edit-test loop (reuses ./target with line-tables-only + opt-level=2 deps)
+# Fast edit-test loop (reuses ./target with debug = 0 + opt-level=2 deps)
 just test-fast
 
 # Full pre-PR verification (justfile exports RUST_TEST_THREADS=1 by default;
@@ -57,19 +57,19 @@ KEEP_CACHE=1 just verify
 just clean
 ```
 
-- **`just test-fast`** reuses `./target` with `CARGO_INCREMENTAL=0` by default (required for `rustc-wrapper = "sccache"`; override with `CARGO_INCREMENTAL=1` if not using `sccache`, or `EPHEMERAL=1` for a temp target dir) and runs `scripts/check-hygiene.py`, `scripts/check-site.py`, `scripts/lint-invariants.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings`, and `cargo test --workspace --exclude loadbench-operator --lib --all-features`. `Cargo.toml` tunes `[profile.dev]` (`debug = "line-tables-only"`, `[profile.dev.package."*"] opt-level = 2, debug = false`) so unit-test loops stay fast. Run `just doctor` (or `just setup --yes` on Linux/Cloud VMs) to check/install `cargo-nextest`, `cargo-deny`, `sccache`, and `gitleaks`.
-- **`just verify`** exports `RUST_TEST_THREADS=1`, `CARGO_PROFILE_DEV_DEBUG=0`, and `PROPTEST_CASES=64` by default, sets `CARGO_INCREMENTAL=0`, auto-sizes `CARGO_BUILD_JOBS` from CPU/RAM when unset, and uses an ephemeral `CARGO_TARGET_DIR` (automatically deleted on exit via `trap`) so verification leaves 0 GB behind unless `KEEP_CACHE=1` is set. When `cargo-nextest` is installed, `just verify` runs `cargo nextest run --no-fail-fast` (honoring [`.config/nextest.toml`](../.config/nextest.toml)) plus explicit doctests (`--doc`); otherwise it falls back to `cargo test` with `RUST_TEST_THREADS=1`. Matching CI, it executes:
+- **`just test-fast`** reuses `./target` with `CARGO_INCREMENTAL=0` by default (required for `rustc-wrapper = "sccache"`; override with `CARGO_INCREMENTAL=1` if not using `sccache`, or `EPHEMERAL=1` for a temp target dir) and runs `scripts/check-hygiene.py`, `scripts/check-site.py`, `scripts/lint-invariants.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings`, and unit tests `--workspace --exclude loadbench-operator --lib --all-features` via `cargo-nextest` when installed (honoring [`.config/nextest.toml`](../.config/nextest.toml) `serial` rules). `Cargo.toml` tunes `[profile.dev]` (`debug = 0`, `[profile.dev.package."*"] opt-level = 2, debug = false`) so raw `cargo` invocations share the same build cache as `just` and unit-test loops stay fast. Run `just doctor` (or `just setup --yes` on Linux/Cloud VMs) to check/install `cargo-nextest`, `cargo-deny`, `sccache`, and `gitleaks`.
+- **`just verify`** exports `RUST_TEST_THREADS=1`, `NEXTEST_TEST_THREADS=4`, `CARGO_PROFILE_DEV_DEBUG=0`, `PROPTEST_CASES=64`, and `PYTHONDONTWRITEBYTECODE=1` by default, sets `CARGO_INCREMENTAL=0`, auto-sizes `CARGO_BUILD_JOBS` from CPU/RAM when unset, and uses an ephemeral `CARGO_TARGET_DIR` (automatically deleted on exit via `trap`) so verification leaves 0 GB behind unless `KEEP_CACHE=1` is set. When `cargo-nextest` is installed, `just verify` runs `cargo nextest run --no-fail-fast --show-progress=none` (honoring [`.config/nextest.toml`](../.config/nextest.toml)) plus explicit doctests (`--doc`); otherwise it falls back to `cargo test` with `RUST_TEST_THREADS=1`. Matching CI, it executes:
   1. `just hygiene` (`scripts/check-hygiene.py`, `scripts/check-site.py`, `scripts/lint-invariants.py`, and branch-diff `gitleaks` when installed) and `cargo fmt --all -- --check`
   2. `cargo clippy --workspace --exclude loadbench-operator --all-targets -- -D warnings` across `--no-default-features`, each of the 11 optional CLI features individually, and `--all-features`, then `cargo clippy -p loadbench-operator --all-targets -- -D warnings`
-  3. Test legs on `--no-default-features`, `--all-features`, and `-p loadbench-operator` plus doctests (`rm -f "${CARGO_TARGET_DIR:-target}/debug/loadbench"` before each leg so CLI integration tests rebuild with the exact feature set) and `just doc-check` (`RUSTDOCFLAGS="-D warnings"` across full, slim, and `loadbench-operator`). Use `KEEP_CACHE=1 just verify-matrix` before releases to also run tests on all 11 individual feature legs.
+  3. Test legs on `--no-default-features`, `--all-features`, and `-p loadbench-operator` plus doctests (`--no-default-features --doc`, `--all-features --doc`, and `-p loadbench-operator --doc`; `rm -f "${CARGO_TARGET_DIR:-target}/debug/loadbench"` before each leg so CLI integration tests rebuild with the exact feature set) and `just doc-check` (`RUSTDOCFLAGS="-D warnings"` across full, slim, and `loadbench-operator`). Use `KEEP_CACHE=1 just verify-matrix` before releases to also run tests on all 11 individual feature legs.
   4. `cargo deny check` (`advisories`, `bans`, `licenses`, `sources`), `cargo check --manifest-path fuzz/Cargo.toml --bins --locked`, and `cargo deny --manifest-path fuzz/Cargo.toml check`
 
 ### Benchmark Suite (`scripts/bench.sh`)
 
 ```bash
-./scripts/bench.sh                                # Builds slim & full release binaries in an ephemeral CARGO_TARGET_DIR, checks size budgets, runs loopback smoke bench
+./scripts/bench.sh                                # Builds slim & full fat-LTO release binaries in an ephemeral CARGO_TARGET_DIR, checks size budgets, runs bench-smoke loopback bench
 ./scripts/bench.sh --keep-cache                   # Reuse/keep workspace target/ instead of ephemeral cleanup (required for Cargo/feature/Dockerfile/bench.sh/milestone/release PRs)
-./scripts/bench.sh --keep-cache --skip-size-check # Skip slim & full release binary builds/size checks; run only the release bench_harness smoke bench (normal PRs)
+./scripts/bench.sh --keep-cache --skip-size-check # Skip slim & full release binary builds/size checks; run only the bench-smoke (thin-LTO) bench_harness smoke bench (normal PRs)
 RUN_STRESS=1 ./scripts/bench.sh                   # Includes #[ignore] high-RPS stress harness
 ```
 

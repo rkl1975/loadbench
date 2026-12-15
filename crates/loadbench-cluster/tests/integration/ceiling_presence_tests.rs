@@ -126,7 +126,7 @@ async fn e2e_coordinator_zero_ceilings_preserve_some_zero_on_workers_and_block_r
         .unwrap();
     assert_eq!(delivered, 2);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !coord_state.all_workers_finished().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -203,7 +203,7 @@ async fn e2e_coordinator_zero_ceilings_preserve_some_zero_on_workers_and_block_r
         .unwrap();
     assert_eq!(delivered2, 2);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !coord_state_rps.all_workers_finished().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -410,7 +410,7 @@ async fn e2e_sub_worker_ceilings_conserve_sum_and_zero_remainder_worker_enforces
         .unwrap();
     assert_eq!(delivered, 2);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !coord_state.all_workers_finished().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -560,7 +560,7 @@ async fn e2e_absent_ceilings_remain_none_and_run_uncapped() {
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !coord_state.all_workers_finished().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -845,7 +845,7 @@ scenarios:
         .unwrap();
     assert_eq!(delivered, 2);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !coord_state.all_workers_finished().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

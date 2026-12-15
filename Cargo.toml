@@ -83,7 +83,7 @@ x509-parser = { version = "0.18", default-features = false }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
 
 [profile.dev.package."*"]
 opt-level = 2
@@ -93,3 +93,8 @@ debug = false
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.bench-smoke]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

@@ -20,7 +20,7 @@ loopback smoke benchmark (`bench_harness`).
 
 Options:
   --skip-size-check  Skip slim/full release binary builds and size-budget checks;
-                     run only the release bench_harness benchmark(s).
+                     run only the bench-smoke bench_harness benchmark(s).
   --skip-build       Backwards-compatible alias for --skip-size-check.
   --keep-cache       Reuse/keep workspace target/ instead of an ephemeral target dir.
   --stress           Also run the ignored high-RPS loopback stress benchmark.
@@ -84,10 +84,11 @@ check_budget() {
   fi
 }
 
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+
 if [[ "${SKIP_BUILD}" != "1" && "${KEEP_CACHE}" != "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
   tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-bench.XXXXXX")"
   export CARGO_TARGET_DIR="${tmp_target}"
-  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
   trap 'rm -rf "${tmp_target}"' EXIT
 fi
 
@@ -110,9 +111,9 @@ if [[ "${SKIP_BUILD}" != "1" ]]; then
 fi
 
 echo "Running loopback smoke benchmark..."
-cargo test -q --release --locked -p loadbench-core --test bench_harness -- --nocapture
+cargo test -q --profile bench-smoke --locked -p loadbench-core --test bench_harness -- --nocapture
 
 if [[ "${RUN_STRESS}" == "1" ]]; then
   echo "Running high-RPS loopback stress benchmark..."
-  cargo test -q --release --locked -p loadbench-core --test bench_harness -- --ignored --nocapture
+  cargo test -q --profile bench-smoke --locked -p loadbench-core --test bench_harness -- --ignored --nocapture
 fi

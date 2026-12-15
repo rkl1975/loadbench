@@ -205,7 +205,7 @@ impl std::fmt::Debug for Redactor {
 }
 
 impl Drop for Redactor {
-    /// The last [`Redactor`] clone wipes the shared taint set eagerly; [`TaintSet`]'s own `Drop`
+    /// The last [`Redactor`] clone wipes the shared taint set eagerly; `TaintSet`'s own `Drop`
     /// also zeroizes on release, so earlier clones never leave secrets behind.
     fn drop(&mut self) {
         if let Some(lock) = Arc::get_mut(&mut self.global)

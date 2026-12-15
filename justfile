@@ -1,4 +1,6 @@
 export RUST_TEST_THREADS := env("RUST_TEST_THREADS", "1")
+export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", "0")
+export PROPTEST_CASES := env("PROPTEST_CASES", "64")
 optional_features := "protocols http3 telemetry scripting wasm-hooks object-store mcp cluster llm dashboard tui"
 
 default:
@@ -25,6 +27,19 @@ hygiene:
         (git diff origin/main..HEAD | grep -E '^\+' | grep -vE '^\+\+\+ ' || true) | gitleaks stdin --no-banner
       fi
     fi
+
+doc-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    if [[ "${EPHEMERAL:-0}" == "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+      tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-doc-check.XXXXXX")"
+      export CARGO_TARGET_DIR="${tmp_target}"
+      trap 'rm -rf "${tmp_target}"' EXIT
+    fi
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude loadbench-operator --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude loadbench-operator --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loadbench-operator
 
 sync-crds:
     cargo run -p loadbench-operator -- --print-crd > deploy/operator/crds.json
@@ -132,6 +147,7 @@ verify:
       cargo test --workspace --exclude loadbench-operator --doc --all-features
       cargo test -p loadbench-operator --doc
     fi
+    just doc-check
     cargo deny check
     cargo check --manifest-path fuzz/Cargo.toml --bins --locked
     cargo deny --manifest-path fuzz/Cargo.toml check

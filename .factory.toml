@@ -36,27 +36,14 @@ extra_protected_paths = [".gitleaks.toml", "SECURITY.md", "rust-toolchain.toml",
 [holdouts]
 enabled = false
 
-[models]
-story_worker = "inherit"
-fixer = "inherit"
-reviewer = "inherit"
+# Model, provider, reasoning effort, and backup selections inherit from
+# ~/.config/software-factory/models.toml (or $SFA_MODELS_CONFIG).
+# Add [models] or [stages.<name>] overrides here only when this repo needs them.
 
 [review]
 sharded_lenses = true
 run_ratchet_on_delivery = true
 pre_review_cleanup = true
-pre_review_cleanup_provider = "antigravity"
-pre_review_cleanup_model = "gemini-4-neon"
-pre_review_cleanup_effort = "high"
-pass1_provider = "antigravity"
-pass1_model = "gemini-4-neon"
-pass1_effort = "high"
-fixer_provider = "antigravity"
-fixer_model = "inherit"
-fixer_effort = "medium"
-victory_provider = "codex"
-victory_model = "gpt-6.2-sol"
-victory_effort = "high"
 
 [delivery]
 auto_merge = true

@@ -44,6 +44,10 @@ reviewer = "inherit"
 [review]
 sharded_lenses = true
 run_ratchet_on_delivery = true
+pre_review_cleanup = true
+pre_review_cleanup_provider = "antigravity"
+pre_review_cleanup_model = "gemini-4-neon"
+pre_review_cleanup_effort = "high"
 pass1_provider = "antigravity"
 pass1_model = "gemini-4-neon"
 pass1_effort = "high"

@@ -67,7 +67,7 @@ zeroize = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3-quinn = "0.0.12"
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server"] }

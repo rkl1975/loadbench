@@ -1,13 +1,17 @@
 //! Warm-pool Deployment builder and pool claim / release against a `tower-test` mock API.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{Request, Response};
 use kube::client::Body;
+use kube::runtime::controller::Action;
 use loadbench_core::safety::OperatorPolicy;
-use loadbench_operator::warm_pool::{build_worker_deployment, claim_pool, release_pool};
+use loadbench_operator::error::OperatorError;
+use loadbench_operator::warm_pool::{
+    build_worker_deployment, claim_pool, error_policy, reconcile, release_pool,
+};
 use loadbench_operator::{Context, LoadTestCluster, OperatorConfig};
 use tokio::sync::watch;
 use tower_test::mock::Handle;
@@ -23,6 +27,7 @@ fn ctx() -> (Context, MockHandle, watch::Sender<bool>) {
         operator_policy: Arc::new(OperatorPolicy::default()),
         config: OperatorConfig {
             default_image: "ghcr.io/example/loadbench:test".to_string(),
+            allowed_image_digests: Default::default(),
             policy_configmap: "pol".to_string(),
             lease_name: "lease".to_string(),
             identity: "me".to_string(),
@@ -50,6 +55,13 @@ fn ltc_json(active: Option<&str>, rv: &str) -> serde_json::Value {
     v
 }
 
+fn approved_digest(ch: char) -> String {
+    format!(
+        "ghcr.io/example/loadbench@sha256:{}",
+        ch.to_string().repeat(64)
+    )
+}
+
 fn json_response(code: u16, v: &serde_json::Value) -> Response<Body> {
     Response::builder()
         .status(code)
@@ -61,6 +73,23 @@ fn json_response(code: u16, v: &serde_json::Value) -> Response<Body> {
 async fn read_body(req: Request<Body>) -> serde_json::Value {
     let bytes = req.into_body().collect_bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn invalid_spec_error_policy_waits_for_spec_change_without_timed_requeue() {
+    let (ctx, _h, _tx) = ctx();
+    let ctx = Arc::new(ctx);
+    let ltc: LoadTestCluster = serde_json::from_value(ltc_json(None, "1")).unwrap();
+    let invalid = OperatorError::InvalidSpec("static invalid input".to_string());
+    assert_eq!(
+        error_policy(Arc::new(ltc.clone()), &invalid, Arc::clone(&ctx)),
+        Action::await_change()
+    );
+    let transient = OperatorError::Policy("temporary policy read failure".to_string());
+    assert_eq!(
+        error_policy(Arc::new(ltc), &transient, ctx),
+        Action::requeue(Duration::from_secs(30))
+    );
 }
 
 #[tokio::test]
@@ -123,15 +152,17 @@ async fn deployment_builder_is_hardened_and_sized() {
 
 #[tokio::test]
 async fn deployment_builder_honors_image_max_runs_and_rejects_bad_pool_size() {
-    let (ctx, _h, _tx) = ctx();
+    let (mut ctx, _h, _tx) = ctx();
+    let digest = approved_digest('a');
+    ctx.config.allowed_image_digests.insert(digest.clone());
     let mut v = ltc_json(None, "1");
-    v["spec"]["image"] = "ghcr.io/example/other:1".into();
+    v["spec"]["image"] = digest.clone().into();
     v["spec"]["maxRunsPerWorker"] = 7.into();
     let ltc: LoadTestCluster = serde_json::from_value(v).unwrap();
     let dep = build_worker_deployment(&ltc, &ctx).unwrap();
     let pod = dep.spec.unwrap().template.spec.unwrap();
     let c = &pod.containers[0];
-    assert_eq!(c.image.as_deref(), Some("ghcr.io/example/other:1"));
+    assert_eq!(c.image.as_deref(), Some(digest.as_str()));
     assert!(
         c.env
             .as_ref()
@@ -146,6 +177,100 @@ async fn deployment_builder_honors_image_max_runs_and_rejects_bad_pool_size() {
         let ltc: LoadTestCluster = serde_json::from_value(v).unwrap();
         assert!(build_worker_deployment(&ltc, &ctx).is_err());
     }
+}
+
+#[tokio::test]
+async fn warm_pool_image_override_requires_exact_operator_allowlist_entry() {
+    let (mut ctx, _h, _tx) = ctx();
+    ctx.config
+        .allowed_image_digests
+        .insert(approved_digest('a'));
+    let hex_a = "a".repeat(64);
+    for image in [
+        "ghcr.io/example/loadbench:latest".to_string(),
+        "ghcr.io/example/loadbench".to_string(),
+        format!("ghcr.io/example/loadbench:v1@sha256:{hex_a}"),
+        format!("ghcr.io/example/loadbench@sha256:{}", "a".repeat(63)),
+        approved_digest('b'),
+    ] {
+        let mut v = ltc_json(None, "1");
+        v["spec"]["image"] = image.clone().into();
+        let ltc: LoadTestCluster = serde_json::from_value(v).unwrap();
+        assert!(
+            build_worker_deployment(&ltc, &ctx).is_err(),
+            "accepted warm-pool image {image}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_warm_pool_image_patches_error_status_before_any_deployment() {
+    let (mut ctx, mut h, _tx) = ctx();
+    ctx.config
+        .allowed_image_digests
+        .insert(approved_digest('a'));
+    let mut v = ltc_json(None, "7");
+    v["metadata"]["generation"] = 3.into();
+    v["spec"]["image"] = approved_digest('b').into();
+    let ltc: LoadTestCluster = serde_json::from_value(v).unwrap();
+    let response_json = serde_json::to_value(&ltc).unwrap();
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&recorded);
+    let server = tokio::spawn(async move {
+        while let Some((req, send)) = h.next_request().await {
+            let method = req.method().to_string();
+            let path = req.uri().path().to_string();
+            let body = read_body(req).await;
+            rec.lock().unwrap().push((method, path, body.to_string()));
+            send.send_response(json_response(200, &response_json));
+        }
+    });
+    let err = reconcile(Arc::new(ltc), Arc::new(ctx))
+        .await
+        .expect_err("unapproved image must fail reconciliation");
+    let requests = recorded.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        requests.len(),
+        1,
+        "invalid image must not write Secrets or Deployments: {requests:?}"
+    );
+    assert_eq!(requests[0].0, "PATCH");
+    assert!(requests[0].1.ends_with("/loadtestclusters/c1/status"));
+    let body: serde_json::Value = serde_json::from_str(&requests[0].2).unwrap();
+    assert_eq!(body["status"]["phase"], "Degraded");
+    assert_eq!(body["status"]["observedGeneration"], 3);
+    assert!(
+        body["status"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not approved"),
+        "status body: {body}"
+    );
+    assert!(err.to_string().contains("not approved"), "{err}");
+}
+
+#[tokio::test]
+async fn already_reported_invalid_warm_pool_image_does_not_patch_status_again() {
+    let (mut ctx, h, _tx) = ctx();
+    drop(h);
+    ctx.config
+        .allowed_image_digests
+        .insert(approved_digest('a'));
+    let mut v = ltc_json(None, "7");
+    v["metadata"]["generation"] = 3.into();
+    v["spec"]["image"] = approved_digest('b').into();
+    v["status"] = serde_json::json!({
+        "phase": "Degraded",
+        "observedGeneration": 3,
+        "readyReplicas": 0,
+        "message": "invalid spec: spec.image digest is not approved by the operator image allowlist"
+    });
+    let ltc: LoadTestCluster = serde_json::from_value(v).unwrap();
+    let err = reconcile(Arc::new(ltc), Arc::new(ctx))
+        .await
+        .expect_err("unapproved image must still fail reconciliation");
+    assert!(err.to_string().contains("not approved"), "{err}");
 }
 
 #[tokio::test]

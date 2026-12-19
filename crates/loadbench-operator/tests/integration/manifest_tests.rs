@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,29 @@ fn deploy(rel: &str) -> String {
         .join("../../deploy")
         .join(rel);
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+}
+
+fn repo_file(rel: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../")
+        .join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+}
+
+fn collect_markup_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read dir {}: {e}", dir.display()))
+    {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_markup_files(&path, out);
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("md" | "html")
+        ) {
+            out.push(path);
+        }
+    }
 }
 
 fn deploy_yaml(rel: &str) -> Vec<YamlOwned> {
@@ -320,6 +343,76 @@ fn readme_uses_worker_pool_identity() {
 }
 
 #[test]
+fn canonical_install_docs_apply_networkpolicy_before_workloads() {
+    let apply = "kubectl apply -f deploy/k8s/networkpolicy.yaml";
+
+    let dist = repo_file("docs/distributed-cluster.md");
+    let install_start = dist.find("### Install").expect("operator Install section");
+    let install_end = dist[install_start + 1..]
+        .find("\n### ")
+        .map(|i| install_start + 1 + i)
+        .unwrap_or(dist.len());
+    let install = &dist[install_start..install_end];
+    assert!(
+        install.contains(apply),
+        "docs/distributed-cluster.md canonical install omits {apply}"
+    );
+    let rbac_pos = install
+        .find("kubectl apply -f deploy/operator/rbac.yaml")
+        .expect("RBAC install step");
+    let network_pos = install.find(apply).expect("NetworkPolicy install step");
+    let deployment_pos = install
+        .find("kubectl apply -f deploy/operator/deployment.yaml")
+        .expect("operator Deployment install step");
+    assert!(
+        rbac_pos < network_pos && network_pos < deployment_pos,
+        "canonical operator install must apply NetworkPolicy between RBAC and the operator Deployment"
+    );
+
+    let readme = deploy("k8s/README.md");
+    assert!(readme.contains(apply), "deploy/k8s/README.md omits {apply}");
+    let network_pos = readme.find(apply).expect("NetworkPolicy apply step");
+    let workload_pos = readme
+        .find("kubectl apply -f deploy/k8s/coordinator-service.yaml")
+        .expect("workload apply step");
+    assert!(
+        network_pos < workload_pos,
+        "deploy/k8s/README.md must apply NetworkPolicy before coordinator and worker workloads"
+    );
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../");
+    let mut files = vec![root.join("README.md")];
+    collect_markup_files(&root.join("docs"), &mut files);
+    let mut install_doc_count = 0;
+    for path in files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("docs/audits/") || rel.starts_with("docs/adr/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let documents_operator_install = text.contains("kubectl apply")
+            && text.contains("deploy/operator/rbac.yaml")
+            && text.contains("deploy/operator/deployment.yaml");
+        if documents_operator_install {
+            install_doc_count += 1;
+            assert!(
+                text.contains("deploy/k8s/networkpolicy.yaml"),
+                "{rel} documents operator installation without deploy/k8s/networkpolicy.yaml"
+            );
+        }
+    }
+    assert!(
+        install_doc_count >= 3,
+        "expected operator install coverage in distributed-cluster, getting-started, and site docs"
+    );
+}
+
+#[test]
 fn crds_json_matches_generator() {
     let shipped: serde_json::Value = serde_json::from_str(&deploy("operator/crds.json")).unwrap();
     let generated: serde_json::Value = serde_json::from_str(&crd_manifest_json()).unwrap();
@@ -337,6 +430,27 @@ fn crd_schema_has_bounds() {
         ["properties"]["poolSize"];
     assert_eq!(pool["minimum"].as_f64(), Some(1.0));
     assert_eq!(pool["maximum"].as_f64(), Some(1000.0));
+}
+
+#[test]
+fn crd_schema_constrains_image_override_digest_shape() {
+    let v: serde_json::Value = serde_json::from_str(&crd_manifest_json()).unwrap();
+    for item in v["items"].as_array().unwrap() {
+        let image = &item["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+            ["properties"]["image"];
+        assert_eq!(
+            image["pattern"].as_str(),
+            Some("^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$"),
+            "{} image schema",
+            item["spec"]["names"]["kind"]
+        );
+        assert_eq!(
+            image["maxLength"].as_u64(),
+            Some(256),
+            "{} image schema length bound",
+            item["spec"]["names"]["kind"]
+        );
+    }
 }
 
 #[test]
@@ -528,6 +642,7 @@ fn test_context() -> (Context, watch::Sender<bool>) {
         operator_policy: Arc::new(OperatorPolicy::default()),
         config: OperatorConfig {
             default_image: "ghcr.io/rkl1975/loadbench:v1.0.0".to_string(),
+            allowed_image_digests: Default::default(),
             policy_configmap: "loadbench-operator-policy".to_string(),
             lease_name: "loadbench-operator-leader".to_string(),
             identity: "test-operator".to_string(),

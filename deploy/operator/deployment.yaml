@@ -36,6 +36,10 @@ spec:
             - loadbench-operator-policy
             - --lease-name
             - loadbench-operator-leader
+            # spec.image overrides are deny-by-default. To approve an exact immutable
+            # digest, add repeatable or comma-separated pairs such as:
+            # - --allowed-image-digest
+            # - ghcr.io/rkl1975/loadbench@sha256:<64 lowercase hex>
           env:
             - name: POD_NAMESPACE
               valueFrom:

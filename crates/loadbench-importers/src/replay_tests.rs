@@ -153,6 +153,68 @@ fn timestamp_parsers_agree() {
     assert!(parse_timestamp_str("garbage").is_none());
 }
 
+#[test]
+fn iso8601_fractional_nanoseconds_and_minute_offsets_are_exact() {
+    let utc = parse_iso8601_nanos("2024-02-29T12:00:00.123456789Z").unwrap();
+    assert_eq!(utc % 1_000_000_000, 123_456_789);
+    assert_eq!(
+        parse_iso8601_nanos("2024-02-29T17:30:00.123456789+05:30"),
+        Some(utc)
+    );
+    assert_eq!(
+        parse_iso8601_nanos("2024-02-29T06:30:00.123456789-05:30"),
+        Some(utc)
+    );
+    assert_eq!(
+        parse_iso8601_nanos("2024-02-29T12:00:00.123456789"),
+        Some(utc),
+        "an omitted offset defaults to UTC"
+    );
+}
+
+#[test]
+fn epoch_scales_preserve_exact_subsecond_ordering() {
+    let sec = parse_timestamp_str("1714557600").unwrap();
+    assert_eq!(sec, 1_714_557_600_000_000_000);
+
+    let ms = parse_timestamp_str("1714557600123").unwrap();
+    assert_eq!(ms, sec + 123_000_000);
+
+    let us = parse_timestamp_str("1714557600123456").unwrap();
+    assert_eq!(us, sec + 123_456_000);
+
+    let ns = parse_timestamp_str("1714557600123456789").unwrap();
+    assert_eq!(ns, 1_714_557_600_123_456_789);
+    assert_eq!(ns - us, 789);
+    assert!(parse_timestamp_str("-1").is_none());
+}
+
+#[test]
+fn ndjson_preserves_nanosecond_epoch_precision_in_offsets() {
+    let log = concat!(
+        "{\"ts\":1714557600000000000,\"method\":\"GET\",\"path\":\"/first\"}\n",
+        "{\"ts\":1714557600000000999,\"method\":\"GET\",\"path\":\"/plus-999ns\"}\n",
+        "{\"ts\":1714557600000001000,\"method\":\"GET\",\"path\":\"/plus-1us\"}\n",
+    );
+    let (events, _) = collect_default(log, ReplayFormat::Ndjson);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].offset, Duration::ZERO);
+    assert_eq!(events[1].offset, Duration::from_nanos(999));
+    assert_eq!(events[2].offset, Duration::from_micros(1));
+}
+
+#[test]
+#[ignore = "known bug: invalid calendar dates roll into adjacent months instead of being rejected"]
+fn iso8601_rejects_invalid_calendar_dates() {
+    for bad in [
+        "2023-02-29T00:00:00Z",
+        "2024-02-31T00:00:00Z",
+        "2024-04-31T00:00:00Z",
+    ] {
+        assert_eq!(parse_iso8601_nanos(bad), None, "{bad}");
+    }
+}
+
 const OTLP: &str = r#"{"resourceSpans":[{"resource":{"attributes":[]},"scopeSpans":[{"spans":[
   {"name":"GET /a","kind":2,"startTimeUnixNano":"1714557600000000000","attributes":[
     {"key":"http.request.method","value":{"stringValue":"GET"}},

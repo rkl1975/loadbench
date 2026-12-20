@@ -1,6 +1,7 @@
 # LoadTest custom resource (loadbench.dev/v1alpha1) reconciled by loadbench-operator (v0.8.0).
 # Install first: kubectl apply -f deploy/operator/crds.json -f deploy/operator/rbac.yaml \
-#   -f deploy/operator/policy-configmap.yaml -f deploy/operator/deployment.yaml
+#   -f deploy/operator/policy-configmap.yaml -f deploy/k8s/networkpolicy.yaml \
+#   -f deploy/operator/deployment.yaml
 #
 # The scenario is NOT inline: it lives in a ConfigMap (key `loadbench.yaml` by default):
 #   kubectl create configmap checkout-spec --from-file=loadbench.yaml=examples/http-basic.yaml
@@ -19,7 +20,7 @@ spec:
   workers: 3                     # 1..=1000; workers * 1 rps must fit policy max_rps
   heartbeatIntervalSeconds: 5    # dead-man lease is 3x this value
   ttlSecondsAfterFinished: 600   # garbage-collect the Jobs after the run
-  # image: ghcr.io/example/loadbench:0.8.0   # optional override of the operator default image
+  # image: ghcr.io/example/loadbench@sha256:<64 lowercase hex>  # optional; exact --allowed-image-digest entry
   # policyConfigMapRef: checkout-policy      # optional; may only narrow the operator policy
   # clusterRef: shared-pool                  # optional; run on a warm LoadTestCluster pool instead
   resources:

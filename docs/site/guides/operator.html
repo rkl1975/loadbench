@@ -92,6 +92,7 @@ loadbench ui --attach https://coordinator.example.internal:50051 \
 kubectl apply -f deploy/operator/crds.json
 kubectl apply -f deploy/operator/policy-configmap.yaml   # set allow_hosts and max_rps first
 kubectl apply -f deploy/operator/rbac.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml
 kubectl apply -f deploy/operator/deployment.yaml
 
 kubectl create configmap checkout-spec --from-file=loadbench.yaml=examples/http-basic.yaml
@@ -108,13 +109,15 @@ spec:
   workers: 3
   ttlSecondsAfterFinished: 600</code></pre>
 <p>For each run the operator validates the spec against its policy, creates a per-run mTLS Secret, a coordinator Service and Job, and a worker Job, then streams <code>ObserveCluster</code> into the resource status.</p>
+<p>Optional <code>spec.image</code> overrides are denied by default. To approve one, platform operators add its exact immutable digest to repeatable or comma-separated <code>--allowed-image-digest</code> arguments in <code>deploy/operator/deployment.yaml</code>. Mutable tags and unknown digests are rejected before pods are created.</p>
 
 <h3 id="operator-security">Security posture</h3>
 <ul>
 <li><strong>Policy ceiling.</strong> An immutable policy ConfigMap bounds every run; a <code>LoadTest</code>'s <code>policyConfigMapRef</code> can only narrow it.</li>
 <li><strong>Least privilege.</strong> A namespaced <code>Role</code> with no wildcards and no access to CRDs.</li>
 <li><strong>Restricted pods.</strong> Non-root UID <code>65532</code>, read-only root filesystem, all capabilities dropped, <code>RuntimeDefault</code> seccomp, and no ServiceAccount token in coordinator or worker pods.</li>
-<li><strong>Network.</strong> A default-deny <code>NetworkPolicy</code> that excludes the cloud metadata address from egress.</li>
+<li><strong>Approved images.</strong> A custom resource <code>spec.image</code> override runs only when it exactly matches an operator-controlled immutable digest in <code>--allowed-image-digest</code>; overrides are denied by default.</li>
+<li><strong>Network.</strong> A default-deny <code>NetworkPolicy</code>, applied by the canonical install path, that excludes the cloud metadata address from egress.</li>
 <li><strong>High availability.</strong> Two replicas with <code>Lease</code>-based leader election.</li>
 </ul>
 

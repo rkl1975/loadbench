@@ -40,7 +40,9 @@
                         "type": "integer"
                       },
                       "image": {
+                        "maxLength": 256,
                         "nullable": true,
+                        "pattern": "^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$",
                         "type": "string"
                       },
                       "policyConfigMapRef": {
@@ -305,7 +307,9 @@
                     "description": "Desired state of a warm worker pool reused across `LoadTest` runs.",
                     "properties": {
                       "image": {
+                        "maxLength": 256,
                         "nullable": true,
+                        "pattern": "^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$",
                         "type": "string"
                       },
                       "maxRunsPerWorker": {

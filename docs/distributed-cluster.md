@@ -193,8 +193,8 @@ Ready-to-use manifests are checked into the repository:
 
 | Kind | Short | Purpose |
 | :--- | :--- | :--- |
-| `LoadTest` | `lt` | One run: scenario ConfigMap (`specConfigMapRef`, key `loadbench.yaml` by default), `workers` (`1..=1000`), optional `image`, `clusterRef`, `policyConfigMapRef`, `heartbeatIntervalSeconds`, `ttlSecondsAfterFinished`, `resources`. Status: `phase` (`Pending`/`Provisioning`/`Running`/`Paused`/`Succeeded`/`Failed`/`Stopped`), `runId`, `readyWorkers`, live `rps` / `p95Ms` / `p99Ms` / `errorRate` / totals, `paused`. |
-| `LoadTestCluster` | `ltc` | Warm worker pool: `poolSize`, optional `maxRunsPerWorker`, `image`, `resources`. Status: `phase` (`Pending`/`Ready`/`Busy`/`Degraded`), `readyReplicas`, `activeLoadTest`, `runsCompleted`. |
+| `LoadTest` | `lt` | One run: scenario ConfigMap (`specConfigMapRef`, key `loadbench.yaml` by default), `workers` (`1..=1000`), optional operator-approved digest `image`, `clusterRef`, `policyConfigMapRef`, `heartbeatIntervalSeconds`, `ttlSecondsAfterFinished`, `resources`. Status: `phase` (`Pending`/`Provisioning`/`Running`/`Paused`/`Succeeded`/`Failed`/`Stopped`), `runId`, `readyWorkers`, live `rps` / `p95Ms` / `p99Ms` / `errorRate` / totals, `paused`. |
+| `LoadTestCluster` | `ltc` | Warm worker pool: `poolSize`, optional `maxRunsPerWorker`, operator-approved digest `image`, `resources`. Status: `phase` (`Pending`/`Ready`/`Busy`/`Degraded`), `readyReplicas`, `activeLoadTest`, `runsCompleted`. |
 
 Samples: [`examples/operator-loadtest.yaml`](../examples/operator-loadtest.yaml), [`examples/operator-loadtestcluster.yaml`](../examples/operator-loadtestcluster.yaml).
 
@@ -206,11 +206,28 @@ Samples: [`examples/operator-loadtest.yaml`](../examples/operator-loadtest.yaml)
 kubectl apply -f deploy/operator/crds.json
 kubectl apply -f deploy/operator/policy-configmap.yaml   # edit allow_hosts / max_rps first
 kubectl apply -f deploy/operator/rbac.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml
+# If spec.image overrides are required, edit deployment.yaml first and add exact
+# --allowed-image-digest entries for the approved immutable digests.
 kubectl apply -f deploy/operator/deployment.yaml
 kubectl create configmap checkout-spec --from-file=loadbench.yaml=examples/http-basic.yaml
 kubectl apply -f examples/operator-loadtest.yaml
 kubectl get loadtests -w
 ```
+
+### Image override policy
+
+`spec.image` remains optional on both custom resources. Omitting it preserves the operator-controlled `--image` default. When present, it must exactly equal one complete entry in the operator's image digest allowlist, configured by the operator deployment with repeatable or comma-separated `--allowed-image-digest` arguments:
+
+```yaml
+# deploy/operator/deployment.yaml container args
+- --allowed-image-digest
+- ghcr.io/rkl1975/loadbench@sha256:<64 lowercase hex>
+```
+
+Approved entries use the canonical untagged form `<repository>@sha256:<64 lowercase hex>`. Entries are validated when the operator starts; malformed allowlist arguments prevent startup instead of being silently ignored. The default empty allowlist denies every `spec.image` override. Mutable tags, repository-only values, malformed references, tag-plus-digest references, unknown digests, digest prefixes, and substring matches are rejected. The CRD schema constrains only the lowercase digest shape as admission-time defense in depth; it is intentionally broader than full repository grammar. Operator reconciliation performs the canonical validation and exact allowlist check, which are the enforcement boundary.
+
+A rejected `LoadTest` becomes `Failed` with reason `InvalidSpec` before Secrets, Services, Jobs, or pods are created. A rejected `LoadTestCluster` fails reconciliation with a clear error, becomes `Degraded` with that status message before a new pool Deployment is applied, and leaves any already-running pool pods untouched. Migration from unrestricted overrides requires the platform operator to add the exact immutable digest for each approved image to the operator Deployment before applying custom resources that use `spec.image`.
 
 ### How a `LoadTest` runs
 
@@ -224,15 +241,15 @@ kubectl get loadtests -w
 - **Namespaced least-privilege RBAC** ([`rbac.yaml`](../deploy/operator/rbac.yaml)): a `Role`, never a `ClusterRole`; no wildcards; no CRD access; ConfigMaps read plus `create` only (for the immutable per-run `<name>-policy` ConfigMap that carries a narrowed `policyConfigMapRef` policy; it is owned by the `LoadTest` and garbage-collected with it).
 - **Immutable operator policy:** `--operator-policy-configmap` (an `immutable: true` ConfigMap, key `policy.yaml`, see [`policy-configmap.yaml`](../deploy/operator/policy-configmap.yaml)) is the ceiling for every `LoadTest`; `policyConfigMapRef` can only narrow it (min / AND). `workers * 1 rps` must fit `max_rps` and `workers <= max_in_flight`.
 - **Pod Security Standards `restricted`:** non-root UID `65532`, read-only root FS, all capabilities dropped, `seccompProfile: RuntimeDefault`, no ServiceAccount token mounted in coordinator/worker pods. The operator image is distroless static.
-- **`NetworkPolicy`** ([`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml)): default-deny, coordinator ingress on `50051`, DNS + `80`/`443` egress (cloud metadata `169.254.169.254/32` excluded), operator-to-API-server egress.
+- **Approved image overrides:** `spec.image` is denied unless it exactly matches an operator-controlled `--allowed-image-digest` immutable digest entry. The operator `--image` default is unaffected when `spec.image` is omitted.
+- **`NetworkPolicy`** ([`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml)): part of the canonical install, default-deny, coordinator ingress on `50051`, DNS + `80`/`443` egress (cloud metadata `169.254.169.254/32` excluded), operator-to-API-server egress.
 - **Leader election:** a `coordination.k8s.io` `Lease` (`--lease-name`, default `loadbench-operator-leader`); the default Deployment runs 2 replicas and only the leader reconciles.
 
-
-### Scenario File Assets: Current Behavior and ADR-0021 Design
+### Scenario File Assets: Current Behavior and ADR-0022 Design
 
 **Current behavior:** `LoadTest` has no auxiliary asset references. Ephemeral coordinator and worker pods mount role-appropriate control-plane TLS, the immutable policy ConfigMap, and writable scratch `/data`; only the coordinator also mounts the single-key spec ConfigMap. Warm-pool workers mount their control-plane mTLS Secret and policy ConfigMap but no `/data` volume. Stock operator runs therefore cannot reliably resolve sibling files referenced by a scenario. Do not rely on spec-controlled file inputs in operator-launched runs until the SEC-002 implementation lands.
 
-**Designed boundary ([ADR-0021](./adr/0021-strict-operator-asset-boundary.md), Proposed):** #403 adds additive `spec.assetRefs` entries for explicit ConfigMap keys (non-secret assets) and Secret keys (credential assets). The operator projects only those keys read-only under `/etc/loadbench/assets/<ref>/` on the coordinator. Coordinator and workers always run in strict asset mode: absolute paths, `.`/`..` path components, symlink escapes, `/proc`, control-plane TLS paths, `file://`, and undeclared paths fail closed. Workers mount no scenario assets at all. Credential bytes use the existing authenticated secret distribution channels, and local feeder bytes use the existing SHA-256-capable but currently unhardened and unwired `StreamFeederBundle` channel, so the design works for ephemeral and warm `LoadTestCluster` workers. Scenario file fields use logical relative paths such as `data/users.csv`, never the absolute mount path. Large or sensitive datasets belong in object storage, not ConfigMaps. The initial design does not project stock EKS IRSA service-account tokens; web-identity files are limited to externally managed Secret-backed snapshots. Tenant isolation assumes one security tenant per namespace or external admission policy that verifies the creator is authorized to read each referenced object.
+**Designed boundary ([ADR-0022](./adr/0022-strict-operator-asset-boundary.md), Proposed):** #403 adds additive `spec.assetRefs` entries for explicit ConfigMap keys (non-secret assets) and Secret keys (credential assets). The operator projects only those keys read-only under `/etc/loadbench/assets/<ref>/` on the coordinator. Coordinator and workers always run in strict asset mode: absolute paths, `.`/`..` path components, symlink escapes, `/proc`, control-plane TLS paths, `file://`, and undeclared paths fail closed. Workers mount no scenario assets at all. Credential bytes use the existing authenticated secret distribution channels, and local feeder bytes use the existing SHA-256-capable but currently unhardened and unwired `StreamFeederBundle` channel, so the design works for ephemeral and warm `LoadTestCluster` workers. Scenario file fields use logical relative paths such as `data/users.csv`, never the absolute mount path. Large or sensitive datasets belong in object storage, not ConfigMaps. The initial design does not project stock EKS IRSA service-account tokens; web-identity files are limited to externally managed Secret-backed snapshots. Tenant isolation assumes one security tenant per namespace or external admission policy that verifies the creator is authorized to read each referenced object.
 
 Example of the proposed shape (not yet implemented):
 
@@ -253,4 +270,4 @@ spec:
             path: service-key.pem
 ```
 
-Operator flags: `--print-crd`, `--namespace` (`$POD_NAMESPACE`), `--operator-policy-configmap`, `--image`, `--lease-name`, `--identity` (`$POD_NAME`).
+Operator flags: `--print-crd`, `--namespace` (`$POD_NAMESPACE`), `--operator-policy-configmap`, `--image`, `--allowed-image-digest`, `--lease-name`, `--identity` (`$POD_NAME`).

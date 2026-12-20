@@ -117,7 +117,7 @@ Certificates from `v0.7` have no `OU` and are rejected under mTLS. Re-run `loadb
 
 ### Kubernetes Operator: `LoadTest` Stuck in `Pending` or `Failed`
 
-- `kubectl describe loadtest <name>` shows the `message`. `Failed` on creation usually means the spec violated the operator policy (`workers` outside `1..=1000`, `workers * 1 rps` above `max_rps`, `workers` above `max_in_flight`, or a `policyConfigMapRef` trying to widen the ceiling).
+- `kubectl describe loadtest <name>` shows the `message`. `Failed` on creation usually means the spec violated the operator policy (`workers` outside `1..=1000`, `workers * 1 rps` above `max_rps`, `workers` above `max_in_flight`, a `policyConfigMapRef` trying to widen the ceiling, or a `spec.image` value that is not an exact operator-approved immutable digest).
 - `Pending` with `clusterRef` means another `LoadTest` currently holds the warm pool (`LoadTestCluster` phase `Busy`).
 - The CRDs must be applied by a cluster admin first (`kubectl apply -f deploy/operator/crds.json`); the operator's namespaced RBAC cannot create them. The operator policy ConfigMap is immutable: create a new one and update `--operator-policy-configmap` instead of editing it.
 

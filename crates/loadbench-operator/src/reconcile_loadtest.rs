@@ -25,6 +25,7 @@ use crate::context::{
 };
 use crate::crd::{LoadTest, LoadTestCluster, LoadTestPhase};
 use crate::error::{OperatorError, Result};
+use crate::image_policy::resolve_spec_image;
 use crate::naming::{
     COORDINATOR_PORT, LABEL_LOADTEST, LABEL_ROLE, ROLE_COORDINATOR, ROLE_WORKER, SECRET_KEY_CA_CRT,
     SECRET_KEY_CA_PIN, SECRET_KEY_COORDINATOR_CRT, SECRET_KEY_COORDINATOR_KEY,
@@ -219,11 +220,12 @@ fn data_volume() -> Volume {
     }
 }
 
-fn image(lt: &LoadTest, ctx: &Context) -> String {
-    lt.spec
-        .image
-        .clone()
-        .unwrap_or_else(|| ctx.config.default_image.clone())
+fn image(lt: &LoadTest, ctx: &Context) -> Result<String> {
+    resolve_spec_image(
+        lt.spec.image.as_deref(),
+        &ctx.config.default_image,
+        &ctx.config.allowed_image_digests,
+    )
 }
 
 fn job_meta_and_spec(
@@ -347,7 +349,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
     let _ = policy;
     let container = Container {
         name: "coordinator".to_string(),
-        image: Some(image(lt, ctx)),
+        image: Some(image(lt, ctx)?),
         image_pull_policy: Some("IfNotPresent".to_string()),
         args: Some(args),
         env: Some(vec![env_from_secret(
@@ -450,7 +452,7 @@ pub fn build_worker_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -
     }
     let container = Container {
         name: "worker".to_string(),
-        image: Some(image(lt, ctx)),
+        image: Some(image(lt, ctx)?),
         image_pull_policy: Some("IfNotPresent".to_string()),
         args: Some(args),
         env: Some(vec![
@@ -772,7 +774,10 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         None => None,
     };
     let policy = effective_policy_for(&ctx.operator_policy, narrowing.as_ref());
-    if let Err(e) = check_spec(lt).and_then(|()| validate_loadtest(lt, &policy)) {
+    if let Err(e) = check_spec(lt)
+        .and_then(|()| image(lt, ctx).map(|_| ()))
+        .and_then(|()| validate_loadtest(lt, &policy))
+    {
         let mut status = lt.status.clone().unwrap_or_default();
         status.observed_generation = lt.metadata.generation;
         let msg = e.to_string();

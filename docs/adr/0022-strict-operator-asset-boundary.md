@@ -1,4 +1,4 @@
-# ADR-0021: Strict Operator Asset Boundary for Cluster File Inputs
+# ADR-0022: Strict Operator Asset Boundary for Cluster File Inputs
 
 - **Status:** `Proposed`
 - **Date:** 2026-12-19

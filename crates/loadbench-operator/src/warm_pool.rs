@@ -24,6 +24,7 @@ use kube::{Api, Resource, ResourceExt};
 use crate::context::Context;
 use crate::crd::{ClusterPhase, LoadTestCluster};
 use crate::error::{OperatorError, Result};
+use crate::image_policy::resolve_spec_image;
 use crate::naming::{
     COORDINATOR_PORT, FIELD_MANAGER, LABEL_CLUSTER, LABEL_ROLE, ROLE_WORKER, SECRET_KEY_CA_CRT,
     SECRET_KEY_CA_PIN, SECRET_KEY_JOIN_TOKEN, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY,
@@ -63,7 +64,11 @@ pub async fn run_controller(ctx: Arc<Context>) {
     Controller::new(clusters, watcher::Config::default())
         .owns(deployments, watcher::Config::default())
         .run(reconcile, error_policy, ctx)
-        .for_each(|_| async {})
+        .for_each(|res| async move {
+            if let Err(e) = res {
+                eprintln!("loadtestcluster reconcile error: {e}");
+            }
+        })
         .await;
 }
 
@@ -86,6 +91,34 @@ pub async fn reconcile(ltc: Arc<LoadTestCluster>, ctx: Arc<Context>) -> Result<A
     }
     let ns = ltc.namespace().unwrap_or_else(|| ctx.namespace.clone());
     let name = ltc.name_any();
+    let ltc_api: Api<LoadTestCluster> = Api::namespaced(ctx.client.clone(), &ns);
+    if let Err(err) = resolve_spec_image(
+        ltc.spec.image.as_deref(),
+        &ctx.config.default_image,
+        &ctx.config.allowed_image_digests,
+    ) {
+        // ClusterPhase has no Failed variant: mark the pool Degraded, keep any existing pods
+        // untouched, and wait for a corrected spec instead of continuously requeueing.
+        let msg = err.to_string();
+        let ready = ltc.status.as_ref().map_or(0, |s| s.ready_replicas);
+        let already_reported = ltc.status.as_ref().is_some_and(|s| {
+            s.phase == ClusterPhase::Degraded
+                && s.observed_generation == ltc.metadata.generation
+                && s.message.as_deref() == Some(msg.as_str())
+        });
+        if !already_reported {
+            let patch = serde_json::json!({ "status": {
+                "phase": ClusterPhase::Degraded,
+                "observedGeneration": ltc.metadata.generation,
+                "readyReplicas": ready,
+                "message": msg,
+            }});
+            ltc_api
+                .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await?;
+        }
+        return Err(err);
+    }
     let deployment = build_worker_deployment(&ltc, &ctx)?;
     // One CA per pool: coordinator cert SANs cover the pool coordinator Service.
     let svc = pool_coordinator_service(&name);
@@ -130,18 +163,22 @@ pub async fn reconcile(ltc: Arc<LoadTestCluster>, ctx: Arc<Context>) -> Result<A
         "readyReplicas": ready,
         "message": serde_json::Value::Null,
     }});
-    let ltc_api: Api<LoadTestCluster> = Api::namespaced(ctx.client.clone(), &ns);
     ltc_api
         .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
         .await?;
     Ok(Action::requeue(ctx.config.requeue_interval))
 }
 
-/// Requeue policy on reconcile errors.
+/// Requeue policy on reconcile errors. Static invalid specs wait for a watch event instead of
+/// requeueing forever; transient API, certificate, and serialization errors still requeue.
 #[must_use]
 pub fn error_policy(ltc: Arc<LoadTestCluster>, err: &OperatorError, ctx: Arc<Context>) -> Action {
-    let _ = (ltc, err);
-    Action::requeue(ctx.config.requeue_interval)
+    let _ = ltc;
+    if matches!(err, OperatorError::InvalidSpec(_)) {
+        Action::await_change()
+    } else {
+        Action::requeue(ctx.config.requeue_interval)
+    }
 }
 
 /// Build the warm worker-pool Deployment for `ltc`.
@@ -157,11 +194,11 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
         )));
     }
     let ns = ltc.namespace().unwrap_or_else(|| ctx.namespace.clone());
-    let image = ltc
-        .spec
-        .image
-        .clone()
-        .unwrap_or_else(|| ctx.config.default_image.clone());
+    let image = resolve_spec_image(
+        ltc.spec.image.as_deref(),
+        &ctx.config.default_image,
+        &ctx.config.allowed_image_digests,
+    )?;
     // The Deployment selector is immutable, so it keeps the original two labels; the pod
     // template additionally carries the `app.kubernetes.io/*` labels that
     // `deploy/k8s/networkpolicy.yaml` selects on (default-deny, IMDS egress block, and the

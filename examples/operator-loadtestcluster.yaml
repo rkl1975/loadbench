@@ -11,7 +11,7 @@ metadata:
 spec:
   poolSize: 4                    # 1..=1000 warm workers
   maxRunsPerWorker: 50           # optional; worker exits (LOADBENCH_MAX_RUNS) and is replaced after N runs
-  # image: ghcr.io/example/loadbench:0.8.0
+  # image: ghcr.io/example/loadbench@sha256:<64 lowercase hex>  # optional; exact --allowed-image-digest entry
   resources:
     requests:
       cpu: 500m

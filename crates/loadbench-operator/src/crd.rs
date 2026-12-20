@@ -25,6 +25,10 @@ pub struct LoadTestSpec {
     #[schemars(range(min = 1, max = 1000))]
     pub workers: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(max = 256),
+        regex(pattern = r"^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$")
+    )]
     pub image: Option<String>,
     /// Optional `LoadTestCluster` warm pool to run on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +130,10 @@ pub struct LoadTestClusterSpec {
     #[schemars(range(min = 1, max = 1000))]
     pub pool_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(max = 256),
+        regex(pattern = r"^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$")
+    )]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceRequirements>,

@@ -23,9 +23,10 @@ use tokio::sync::{Notify, watch};
 type Handle = tower_test::mock::Handle<Request<Body>, Response<Body>>;
 type Recorded = Arc<Mutex<Vec<(String, String, String)>>>;
 
-fn config() -> OperatorConfig {
+fn config_with_allowed(allowed: &[String]) -> OperatorConfig {
     OperatorConfig {
         default_image: "ghcr.io/example/loadbench:test".to_string(),
+        allowed_image_digests: allowed.iter().cloned().collect(),
         policy_configmap: "loadbench-operator-policy".to_string(),
         lease_name: "loadbench-operator".to_string(),
         identity: "test".to_string(),
@@ -33,6 +34,17 @@ fn config() -> OperatorConfig {
         job_ttl_seconds: 3600,
         observe_interval: Duration::from_millis(500),
     }
+}
+
+fn config() -> OperatorConfig {
+    config_with_allowed(&[])
+}
+
+fn approved_digest(ch: char) -> String {
+    format!(
+        "ghcr.io/example/loadbench@sha256:{}",
+        ch.to_string().repeat(64)
+    )
 }
 
 fn make_lt(extra: serde_json::Value) -> LoadTest {
@@ -63,6 +75,14 @@ fn make_ctx(leader: bool) -> (Arc<Context>, Handle) {
 }
 
 fn make_ctx_with_policy(leader: bool, policy: OperatorPolicy) -> (Arc<Context>, Handle) {
+    make_ctx_with_policy_and_config(leader, policy, config())
+}
+
+fn make_ctx_with_policy_and_config(
+    leader: bool,
+    policy: OperatorPolicy,
+    config: OperatorConfig,
+) -> (Arc<Context>, Handle) {
     let (svc, handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
     let client = kube::Client::new(svc, "ns");
     let (tx, rx) = watch::channel(leader);
@@ -72,7 +92,7 @@ fn make_ctx_with_policy(leader: bool, policy: OperatorPolicy) -> (Arc<Context>, 
         client,
         namespace: "ns".to_string(),
         operator_policy: Arc::new(policy),
-        config: config(),
+        config,
         is_leader: rx,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),
     };
@@ -223,12 +243,27 @@ fn coordinator_job_args_env_labels_and_hardening() {
 
 #[test]
 fn worker_job_parallelism_endpoint_and_policy_flags() {
-    let (ctx, _h) = tokio_ctx();
-    let lt = make_lt(serde_json::json!({ "spec": { "image": "example.invalid/lb:1" } }));
+    let digest = approved_digest('a');
+    let (ctx, _h) = tokio_ctx_with_config(config_with_allowed(std::slice::from_ref(&digest)));
+    let lt = make_lt(serde_json::json!({ "spec": { "image": digest } }));
     let policy = OperatorPolicy {
         max_rps: Some(500),
         ..Default::default()
     };
+    let coordinator = build_coordinator_job(&lt, &ctx, &policy).unwrap();
+    let coordinator_container = &coordinator
+        .spec
+        .as_ref()
+        .unwrap()
+        .template
+        .spec
+        .as_ref()
+        .unwrap()
+        .containers[0];
+    assert_eq!(
+        coordinator_container.image.as_deref(),
+        Some(approved_digest('a').as_str())
+    );
     let job = build_worker_job(&lt, &ctx, &policy).unwrap();
     assert_eq!(job.metadata.name.as_deref(), Some("lt1-workers"));
     let spec = job.spec.as_ref().unwrap();
@@ -237,7 +272,7 @@ fn worker_job_parallelism_endpoint_and_policy_flags() {
     let pod = spec.template.spec.as_ref().unwrap();
     assert_eq!(pod.automount_service_account_token, Some(false));
     let c = &pod.containers[0];
-    assert_eq!(c.image.as_deref(), Some("example.invalid/lb:1"));
+    assert_eq!(c.image.as_deref(), Some(approved_digest('a').as_str()));
     let args = c.args.as_ref().unwrap();
     assert!(
         args.iter()
@@ -263,6 +298,48 @@ fn worker_job_parallelism_endpoint_and_policy_flags() {
         job.metadata.labels.as_ref().unwrap()["loadbench.dev/role"],
         "worker"
     );
+}
+
+#[test]
+fn omitted_image_uses_operator_default_for_coordinator_and_worker() {
+    let (ctx, _h) = tokio_ctx();
+    let lt = make_lt(serde_json::json!({}));
+    for job in [
+        build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).unwrap(),
+        build_worker_job(&lt, &ctx, &OperatorPolicy::default()).unwrap(),
+    ] {
+        let pod = job.spec.as_ref().unwrap().template.spec.as_ref().unwrap();
+        assert_eq!(
+            pod.containers[0].image.as_deref(),
+            Some("ghcr.io/example/loadbench:test")
+        );
+    }
+}
+
+#[test]
+fn loadtest_image_override_requires_exact_operator_allowlist_entry() {
+    let approved = approved_digest('a');
+    let (ctx, _h) = tokio_ctx_with_config(config_with_allowed(&[approved]));
+    let hex_a = "a".repeat(64);
+    let unknown = approved_digest('b');
+    for image in [
+        "ghcr.io/example/loadbench:latest".to_string(),
+        "ghcr.io/example/loadbench".to_string(),
+        format!("ghcr.io/example/loadbench:v1@sha256:{hex_a}"),
+        format!("ghcr.io/example/loadbench@sha256:{}", "a".repeat(63)),
+        format!("ghcr.io/example/loadbench@sha256:{}", "z".repeat(64)),
+        unknown,
+    ] {
+        let lt = make_lt(serde_json::json!({ "spec": { "image": image } }));
+        assert!(
+            build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).is_err(),
+            "coordinator accepted {image}"
+        );
+        assert!(
+            build_worker_job(&lt, &ctx, &OperatorPolicy::default()).is_err(),
+            "worker accepted {image}"
+        );
+    }
 }
 
 #[test]
@@ -294,12 +371,16 @@ fn invalid_worker_count_is_rejected() {
 
 /// Builder tests need a `Context` (and thus a `Client`) but no runtime activity.
 fn tokio_ctx() -> (Arc<Context>, Handle) {
+    tokio_ctx_with_config(config())
+}
+
+fn tokio_ctx_with_config(config: OperatorConfig) -> (Arc<Context>, Handle) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let _guard = rt.enter();
-    make_ctx(true)
+    make_ctx_with_policy_and_config(true, OperatorPolicy::default(), config)
 }
 
 #[tokio::test]
@@ -352,6 +433,51 @@ async fn reconcile_creates_children_and_finalizer() {
     assert_eq!(ready["status"], "False");
     assert_eq!(ready["reason"], "Provisioning");
     assert_eq!(ready["observedGeneration"], 2);
+}
+
+#[tokio::test]
+async fn reconcile_rejects_unapproved_image_before_creating_children() {
+    let approved = approved_digest('a');
+    let (ctx, handle) = make_ctx_with_policy_and_config(
+        true,
+        OperatorPolicy::default(),
+        config_with_allowed(&[approved]),
+    );
+    let lt = make_lt(serde_json::json!({
+        "spec": { "image": "ghcr.io/example/loadbench:latest" }
+    }));
+    let rec = spawn_fake_api(handle, &lt);
+    reconcile(Arc::new(lt), ctx).await.unwrap();
+
+    let reqs = rec.lock().unwrap().clone();
+    assert!(
+        !reqs.iter().any(|(m, _, _)| m == "POST"),
+        "invalid image must not create Secrets, Services, Jobs, or ConfigMaps: {reqs:?}"
+    );
+    let st_patch = reqs
+        .iter()
+        .find(|(m, p, _)| {
+            m == "PATCH" && p == "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1/status"
+        })
+        .expect("failed status patch");
+    let st_json: serde_json::Value = serde_json::from_str(&st_patch.2).unwrap();
+    let status = &st_json["status"];
+    assert_eq!(status["phase"], "Failed");
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap()
+            .contains("exact immutable digest"),
+        "status message: {}",
+        status["message"]
+    );
+    let ready = status["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "Ready")
+        .expect("Ready condition");
+    assert_eq!(ready["reason"], "InvalidSpec");
 }
 
 #[tokio::test]

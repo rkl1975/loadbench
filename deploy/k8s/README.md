@@ -42,7 +42,17 @@ Update `deploy/k8s/ca-pin-configmap.yaml` (which defines both the `loadbench-ca-
 kubectl apply -f deploy/k8s/ca-pin-configmap.yaml
 ```
 
-## 4. Deploy Coordinator & Workers
+## 4. Apply the Default-Deny NetworkPolicy
+
+The network policies are part of the canonical install path, not an optional hardening step:
+
+```bash
+kubectl apply -f deploy/k8s/networkpolicy.yaml
+```
+
+They default-deny pod traffic, allow coordinator ingress on `50051`, permit DNS and `80`/`443` egress, exclude the cloud metadata address `169.254.169.254/32`, and permit operator-to-API-server egress.
+
+## 5. Deploy Coordinator & Workers
 
 ```bash
 kubectl apply -f deploy/k8s/coordinator-service.yaml

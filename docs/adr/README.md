@@ -31,3 +31,4 @@
 | [ADR-0018](./0018-agent-ready-module-layout-and-sync-contracts.md) | Agent-Ready Module Layout, Feature-Stub Isolation, and Mechanical Sync Contracts | Accepted |
 | [ADR-0019](./0019-build-speed-test-consolidation-and-core-crate-split.md) | Build Speed, Integration Test Binary Consolidation, and `loadbench-core` Crate Split | Accepted |
 | [ADR-0020](./0020-zero-ratchet-production-file-decomposition.md) | Zero-Ratchet Production Rust File Decomposition and Module Boundary Enforcement | Proposed |
+| [ADR-0021](./0021-operator-image-digest-allowlist.md) | Constrain Operator `spec.image` Overrides to Exact Immutable Digests | Accepted |

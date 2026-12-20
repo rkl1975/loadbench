@@ -7,10 +7,16 @@ use std::time::Duration;
 
 use clap::Parser;
 use loadbench_core::transport::install_rustls_ring_provider;
+use loadbench_operator::image_policy::validate_exact_image_digest;
 use loadbench_operator::leader::{LeaderConfig, spawn_leader_election};
 use loadbench_operator::{
     Context, OperatorConfig, crd_manifest_json, policy, reconcile_loadtest, status, warm_pool,
 };
+
+fn parse_allowed_image_digest(raw: &str) -> std::result::Result<String, String> {
+    validate_exact_image_digest(raw)?;
+    Ok(raw.to_string())
+}
 
 /// Kubernetes operator for distributed loadbench runs (`LoadTest`, `LoadTestCluster`).
 #[derive(Debug, Parser)]
@@ -31,6 +37,10 @@ struct Args {
     /// Default loadbench image for coordinator / worker pods.
     #[arg(long, default_value = concat!("ghcr.io/rkl1975/loadbench:v", env!("CARGO_PKG_VERSION")))]
     image: String,
+
+    /// Exact immutable image digest approved for spec.image overrides (repeatable or comma-separated).
+    #[arg(long = "allowed-image-digest", value_delimiter = ',', value_parser = parse_allowed_image_digest)]
+    allowed_image_digests: Vec<String>,
 
     /// Leader election Lease name.
     #[arg(long, default_value = "loadbench-operator-leader")]
@@ -78,6 +88,7 @@ async fn run(args: Args) -> loadbench_operator::Result<()> {
         operator_policy: Arc::new(operator_policy),
         config: OperatorConfig {
             default_image: args.image,
+            allowed_image_digests: args.allowed_image_digests.into_iter().collect(),
             policy_configmap: args.operator_policy_configmap,
             lease_name: args.lease_name,
             identity: args.identity,
@@ -107,5 +118,39 @@ mod tests {
             args.image,
             concat!("ghcr.io/rkl1975/loadbench:v", env!("CARGO_PKG_VERSION"))
         );
+        assert!(args.allowed_image_digests.is_empty());
+    }
+
+    #[test]
+    fn allowed_image_digest_flag_is_repeatable_and_comma_separated() {
+        let digest_a = format!("ghcr.io/rkl1975/loadbench@sha256:{}", "a".repeat(64));
+        let digest_b = format!("ghcr.io/rkl1975/loadbench@sha256:{}", "b".repeat(64));
+        let args = Args::try_parse_from([
+            "loadbench-operator",
+            "--allowed-image-digest",
+            &digest_a,
+            "--allowed-image-digest",
+            &format!("{digest_a},{digest_b}"),
+        ])
+        .expect("parse digest allowlist");
+        assert_eq!(
+            args.allowed_image_digests,
+            vec![digest_a.clone(), digest_a, digest_b]
+        );
+    }
+
+    #[test]
+    fn allowed_image_digest_flag_rejects_tags_and_malformed_digests() {
+        for bad in [
+            "ghcr.io/rkl1975/loadbench:latest".to_string(),
+            "ghcr.io/rkl1975/loadbench".to_string(),
+            format!("ghcr.io/rkl1975/loadbench@sha256:{}", "a".repeat(63)),
+        ] {
+            assert!(
+                Args::try_parse_from(["loadbench-operator", "--allowed-image-digest", &bad,])
+                    .is_err(),
+                "accepted {bad}"
+            );
+        }
     }
 }

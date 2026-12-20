@@ -1,6 +1,6 @@
 //! Shared reconciler context and status patch helper.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,9 @@ use crate::error::Result;
 #[derive(Debug, Clone)]
 pub struct OperatorConfig {
     pub default_image: String,
+    /// Exact untagged `repository@sha256:<64 lowercase hex>` references approved for
+    /// custom-resource `spec.image` overrides. Empty denies every override.
+    pub allowed_image_digests: BTreeSet<String>,
     pub policy_configmap: String,
     pub lease_name: String,
     pub identity: String,
@@ -158,6 +161,7 @@ mod tests {
             operator_policy: Arc::new(OperatorPolicy::default()),
             config: OperatorConfig {
                 default_image: "ghcr.io/example/loadbench:test".to_string(),
+                allowed_image_digests: Default::default(),
                 policy_configmap: "loadbench-operator-policy".to_string(),
                 lease_name: "loadbench-operator".to_string(),
                 identity: "test".to_string(),

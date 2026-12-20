@@ -587,6 +587,19 @@ pub(super) fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
         .checked_sub(719_468)
 }
 
+fn is_leap_year(y: i64) -> bool {
+    (y.rem_euclid(4) == 0 && y.rem_euclid(100) != 0) || y.rem_euclid(400) == 0
+}
+
+fn days_in_month(y: i64, mo: u32) -> Option<u32> {
+    match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(y) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
 fn civil_to_nanos(
     y: i64,
     mo: u32,
@@ -596,7 +609,8 @@ fn civil_to_nanos(
     s: u32,
     frac_nanos: u32,
 ) -> Option<i128> {
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    let max_day = days_in_month(y, mo)?;
+    if !(1..=max_day).contains(&d) || h > 23 || mi > 59 || s > 60 {
         return None;
     }
     let days = i128::from(days_from_civil(y, mo, d)?);

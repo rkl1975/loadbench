@@ -204,15 +204,22 @@ fn ndjson_preserves_nanosecond_epoch_precision_in_offsets() {
 }
 
 #[test]
-#[ignore = "known bug: invalid calendar dates roll into adjacent months instead of being rejected"]
 fn iso8601_rejects_invalid_calendar_dates() {
     for bad in [
+        "1900-02-29T00:00:00Z",
         "2023-02-29T00:00:00Z",
         "2024-02-31T00:00:00Z",
         "2024-04-31T00:00:00Z",
+        "2024-06-31T00:00:00Z",
+        "2024-09-31T00:00:00Z",
+        "2024-11-31T00:00:00Z",
     ] {
         assert_eq!(parse_iso8601_nanos(bad), None, "{bad}");
     }
+    assert!(parse_iso8601_nanos("2000-02-29T00:00:00Z").is_some());
+    assert!(parse_iso8601_nanos("2024-02-29T00:00:00Z").is_some());
+    assert_eq!(parse_nginx_local_nanos("29/Feb/2023:00:00:00 +0000"), None);
+    assert!(parse_nginx_local_nanos("29/Feb/2024:00:00:00 +0000").is_some());
 }
 
 const OTLP: &str = r#"{"resourceSpans":[{"resource":{"attributes":[]},"scopeSpans":[{"spans":[

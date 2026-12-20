@@ -194,7 +194,7 @@ auth:
     refresh_interval: "60s"
 ```
 
-In cluster mode `oauth2_client_credentials`, `jwt_assertion` and `step` run on the coordinator (like setup/teardown) and their tokens reach workers through `SecretSet`; `aws_sigv4` and `mtls_client_rotation` are forwarded to workers, which sign and rotate locally. In MCP mode every key / certificate / token file is read through the `WorkspaceJail`. Examples: [`oauth2-client-credentials.yaml`](../examples/oauth2-client-credentials.yaml), [`jwt-assertion.yaml`](../examples/jwt-assertion.yaml), [`aws-sigv4-s3-feeder.yaml`](../examples/aws-sigv4-s3-feeder.yaml).
+In cluster mode `oauth2_client_credentials`, `jwt_assertion` and `step` run on the coordinator (like setup/teardown) and their tokens reach workers through `SecretSet`. `aws_sigv4` and `mtls_client_rotation` execute worker-side, but workers do not read the original key, certificate, or token-file paths: the coordinator reads those files, strips or replaces the paths, and distributes the bytes as preloaded secrets. Target mTLS rotation is watched on the coordinator and propagated through versioned `SecretSet` updates; AWS web-identity token files are currently dispatch-time snapshots for workers. In MCP mode every key / certificate / token file is read through the `WorkspaceJail`. Examples: [`oauth2-client-credentials.yaml`](../examples/oauth2-client-credentials.yaml), [`jwt-assertion.yaml`](../examples/jwt-assertion.yaml), [`aws-sigv4-s3-feeder.yaml`](../examples/aws-sigv4-s3-feeder.yaml).
 
 ---
 
@@ -216,7 +216,7 @@ feeders:
 | :--- | :--- | :--- |
 | `path` | *(required)* | Local `.csv`/`.jsonl`/`.ndjson` path or remote HTTP/object-store URI |
 | `mode` | `shared` *(default)* | Round-robin single cursor across all VUs |
-| | `unique` | Guarantees each row is delivered at most once across VUs (or leased batches in cluster mode) |
+| | `unique` | Guarantees each row is delivered at most once across VUs (through disjoint coordinator-computed shards in cluster mode) |
 | | `per_vu` | Partitions rows deterministically per VU slot (`global_vu_offset` in cluster mode) |
 | | `random` / `zipf` | Non-sequential indexed access (supports `.idx` byte-offset sidecars via `loadbench index`) |
 | `on_exhausted` | `stop` *(default)*, `wrap`, `error` | Cleanly stop phase early (`stop`), wrap to row 0 (`wrap`), or fail the run with exit code `1` (`error`) |
@@ -261,16 +261,22 @@ Rules: every `credentials` value except `source` must be an exact `${ENV_VAR}` p
 
 ### 4b. Feeder sharding in cluster mode (`v0.9.0`)
 
-In cluster mode the coordinator shards an **indexed** feeder (remote `<path>.idx` sidecar built with `loadbench index`, or a local file's row offsets) so each worker fetches only its own byte range instead of relaying every row:
+In cluster mode the coordinator shards an **indexed** feeder (remote `<path>.idx` sidecar built with `loadbench index`, or a local file's scanned row offsets) and sends disjoint row assignments in `StartRunCommand`. There is no production coordinator row relay in the spec-driven path:
 
 | `mode` | Cluster behavior |
 | :--- | :--- |
-| `unique` | **Sharded.** Rows are split into contiguous `[row_start, row_end)` ranges, one per worker; the first `rows % workers` workers get one extra row. A worker reads only its byte range (`.idx` offsets, so a row is never split). Fewer rows than workers leaves some shards empty; those workers hit `on_exhausted` immediately |
+| `unique` | **Sharded.** Rows are split into contiguous `[row_start, row_end)` ranges, one per worker; the first `rows % workers` workers get one extra row. A worker consumes only rows in its byte range (`.idx` offsets, so a row is never split). Fewer rows than workers leaves some shards empty; those workers hit `on_exhausted` immediately |
 | `per_vu` | **Sharded.** Each worker owns its global VU slice and reads the rows those VUs map to |
 | `zipf` | **Sharded.** Every worker reads the full range with a distinct, deterministic seed (base seed mixed with the worker index) |
-| `shared` / `random` | **Relayed** through the coordinator (not sharded) |
+| `shared` / `random` | **Not sharded.** Every worker opens the full feeder independently |
 
-Feeders without an `.idx` index keep the pre-0.9 behavior (coordinator relay / `UniqueBatchLeaser`). Object-store credentials are not placed in the worker `spec_yaml`; they travel over the `SecretSet` channel so the worker `Redactor` taints them. Workers that lack the `feeder_sharding` capability are refused for specs with sharded feeders. See [Distributed Cluster](./distributed-cluster.md#feeder-sharding-v090).
+Remote `unique` and `per_vu` feeders require the implicit `<path>.idx` sidecar for sharding. A remote `zipf` feeder whose sidecar is absent falls back to unsharded full-range sampling on every worker; invalid sidecars or fetch failures still fail. Local indexed feeders scan the local file to build offsets. Local feeder paths must be readable at the same path on the coordinator and every worker because feeder data bytes are not distributed. Object-store credentials are not placed in the worker `spec_yaml`; they travel in `StartRunCommand.feeder_secrets` so the worker `Redactor` taints them. Workers that lack the `feeder_sharding` capability are refused for specs with sharded feeders. See [Distributed Cluster](./distributed-cluster.md#feeder-sharding-v090).
+
+### 4c. Spec-controlled file paths in operator mode
+
+Stock operator-generated pods currently have only role-specific control-plane TLS and policy mounts; the coordinator also mounts the single-key spec ConfigMap, ephemeral coordinator/worker pods mount scratch `/data`, and warm-pool workers do not. They have no supported auxiliary file mechanism. A scenario that references hook files, WASM modules, local feeders, object-store credential files, gRPC proto/descriptor files, JWT keys, mTLS PEMs, or web-identity token files should use inline content, gRPC reflection, or remote object storage until the SEC-002 implementation lands.
+
+[ADR-0021](./adr/0021-strict-operator-asset-boundary.md) (Proposed) defines the target operator contract: additive `LoadTest.spec.assetRefs` project explicit ConfigMap keys and Secret keys read-only under `/etc/loadbench/assets/<ref>/` on the coordinator, and strict mode rejects absolute paths, `.`/`..` path components, symlink escapes, `file://`, `/proc`, control-plane TLS paths, and undeclared paths. Workers mount no scenario assets. Credential file inputs must be Secret-backed; hook, WASM, gRPC, and local feeder inputs must be ConfigMap-backed. Local feeder bytes are distributed to ephemeral and warm-pool workers through the existing but currently unwired SHA-256-verified `StreamFeederBundle` channel. Scenario file fields use logical relative paths such as `data/users.csv`, never the absolute mount path. Every transitively imported `.proto` file must be projected explicitly, and imports resolve by canonical path relative to the selected include root. ConfigMap-backed feeder data is intended for non-sensitive test rows; sensitive datasets belong in object storage with least-privilege credentials. Kubernetes [ConfigMaps](https://kubernetes.io/docs/concepts/configuration/configmap/) and [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/) are individually limited to 1 MiB, so large feeder datasets belong in object storage. The initial design supports web-identity token files only as externally managed Secret-backed snapshots; stock EKS IRSA service-account-token projection is out of scope until a separate rotation design.
 
 ---
 

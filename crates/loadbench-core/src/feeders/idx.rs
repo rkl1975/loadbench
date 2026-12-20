@@ -361,13 +361,52 @@ pub(crate) fn sample_zipf<R: Rng + ?Sized>(
         return idx.min(n - 1);
     }
     // O(1) continuous inverse-CDF fallback for huge N (> 100k).
-    let n_f = n as f64;
+    let upper = n as f64 + 1.0;
     let rank = if (exponent - 1.0).abs() < 1e-9 {
-        n_f.powf(u)
+        upper.powf(u)
     } else {
         let one_minus_s = 1.0 - exponent;
-        ((n_f.powf(one_minus_s) - 1.0) * u + 1.0).powf(1.0 / one_minus_s)
+        ((upper.powf(one_minus_s) - 1.0) * u + 1.0).powf(1.0 / one_minus_s)
     };
     let idx = (rank.floor() as usize).saturating_sub(1);
     idx.min(n - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    struct MaxRng;
+
+    impl rand::TryRng for MaxRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(u32::MAX)
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(u64::MAX)
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            dst.fill(u8::MAX);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn zipf_inverse_cdf_fallback_can_select_final_row() {
+        let n = MAX_EXACT_ZIPF_CDF + 1;
+        for exponent in [0.5, 1.0, 1.5] {
+            let mut rng = MaxRng;
+            assert_eq!(
+                sample_zipf(n, exponent, None, &mut rng),
+                n - 1,
+                "exponent {exponent}"
+            );
+        }
+    }
 }

@@ -5,6 +5,7 @@
 pub mod context;
 pub mod crd;
 pub mod error;
+pub mod image_policy;
 pub mod leader;
 pub mod naming;
 pub mod podsec;

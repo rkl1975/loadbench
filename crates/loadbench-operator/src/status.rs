@@ -463,6 +463,7 @@ mod tests {
             operator_policy: Arc::new(OperatorPolicy::default()),
             config: OperatorConfig {
                 default_image: "ghcr.io/example/loadbench:test".to_string(),
+                allowed_image_digests: Default::default(),
                 policy_configmap: "loadbench-operator-policy".to_string(),
                 lease_name: "loadbench-operator".to_string(),
                 identity: "test".to_string(),

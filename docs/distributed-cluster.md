@@ -17,8 +17,12 @@ sequenceDiagram
     W2->>C: Register(ca256:<pin>:<secret>, WorkerPolicy)
     C-->>W1: 3x RTT Probes -> T_start + Shard (N/W + remainder)
     C-->>W2: 3x RTT Probes -> T_start + Shard (N/W + remainder)
-    C->>W1: StreamFeederBundle (<= 1 MB chunks, SHA-256)
-    C->>W2: SecretSet + global_vu_offset + UniqueBatchLease
+    C->>W1: StartRunCommand(spec, feeder shards, proto_bundle metadata, feeder_secrets)
+    C->>W2: StartRunCommand(spec, feeder shards, proto_bundle metadata, feeder_secrets)
+    W1->>C: StreamProtoBundle / StreamWasmBundle fetch (SHA-256-verified, when needed)
+    W2->>C: StreamProtoBundle / StreamWasmBundle fetch (SHA-256-verified, when needed)
+    C->>W1: SecretSet auth/runtime secrets
+    C->>W2: SecretSet auth/runtime secrets
     loop Heartbeat / Metric Interval
         W1->>C: StreamMetrics(worker_id, bucket_seq, HdrHistogram V2Deflate)
         W2->>C: StreamMetrics(worker_id, bucket_seq, HdrHistogram V2Deflate)
@@ -133,11 +137,11 @@ Certificates without an `OU`, or with the wrong role, are rejected. The join tok
 
 ### Coordinator Lifecycle, `ProtoBundle` & Chunked Bundles ([`data_sync.rs`](../crates/loadbench-cluster/src/data_sync.rs))
 
-- `setup`, `teardown`, and `auth.refresh_interval` execute **once** on the coordinator (not multiplied $W$ times across workers). `prepare_worker_spec` strips `setup`, `teardown`, `auth`, and `telemetry` before dispatching specs to workers (never exposing collector credentials to workers) and inlines `hooks.*.path` into `RhaiScriptSource::script`.
+- `setup`, `teardown`, and coordinator-side auth refresh execute **once** on the coordinator (not multiplied $W$ times across workers). `prepare_worker_spec` strips `setup`, `teardown`, and `telemetry`, removes coordinator-only auth while preserving worker-side `aws_sigv4` / `mtls_client_rotation` in preloaded form, and inlines `hooks.*.path` into `RhaiScriptSource::script`.
 - For `kind: grpc`, the coordinator compiles/resolves the `DescriptorPool` once and ships a `ProtoBundle` to workers—inline (`<= 1 MiB`) in `StartRunCommand.proto_bundle` or streamed via `StreamProtoBundle` (`<= 50 MiB`, SHA-256-verified)—so workers need zero local `.proto` files.
 - Extracted auth tokens & secrets propagate via `SecretSet` into worker `arc-swap` taint sets (`Redactor` + `SharedVars`).
-- Local feeder files $\le 50\text{ MB}$ (`--max-bundle-bytes`) stream to workers in $\le 1\text{ MB}$ SHA-256-verified gRPC chunks. Files $> 50\text{ MB}$ without shared/object storage fail fast with exit `3`.
-- **`per_vu` & `unique` Modes:** Coordinator assigns disjoint `global_vu_offset` ranges for `per_vu` feeders and runs `UniqueBatchLeaser` (with crashed-lease quarantine) for zero duplicate row consumption.
+- Local feeder files are **not** streamed to workers in the production spec-driven path. The coordinator stats/scans indexed local feeders while planning shards, and each worker independently opens the same local path. Cluster local feeders therefore require shared storage or an identical filesystem layout on coordinator and workers. Prefer remote object-store feeders for distributed and operator runs.
+- **`per_vu` & indexed `unique` Modes:** The coordinator computes disjoint row shards so workers do not duplicate rows; see feeder sharding below.
 
 ### Remote `object_store` Range GETs & `.idx` Sidecars (`--features object-store`)
 
@@ -152,14 +156,14 @@ For massive remote CSV/JSONL datasets ([`object_store/`](../crates/loadbench-cor
 
 ### Feeder Sharding (`v0.9.0`)
 
-For feeders with an `.idx` index, the coordinator computes a shard plan (contiguous row ranges mapped to byte ranges via the `.idx` offsets) and sends each worker its own slice in `StartRunCommand`; the worker opens only that range (`Feeder::open_shard`) and never receives the other workers' rows.
+For feeders with an `.idx` index, the coordinator computes a shard plan (contiguous row ranges mapped to byte ranges via the `.idx` offsets) and sends each worker its own slice in `StartRunCommand`. Remote workers independently fetch the `.idx` and read their assigned object ranges. Local workers scan the local file to build row offsets before applying their assigned shard. Workers never receive other workers' row assignments.
 
 - `unique` — contiguous row ranges, one per worker (first `rows % workers` get one extra row); replaces `LeaseUniqueBatch` for that feeder. A worker with an empty shard (fewer rows than workers) reports exhaustion immediately, per `on_exhausted`.
 - `per_vu` — each worker's global VU slice maps to its rows.
 - `zipf` — full range per worker with a distinct deterministic seed (base seed mixed with worker index).
-- `shared` / `random` — **not sharded**; the coordinator relay keeps serving them. Feeders without an `.idx` keep the relay / `UniqueBatchLeaser` behavior.
+- `shared` / `random` - **not sharded**; every worker opens the full feeder independently. There is no production coordinator row relay in the spec-driven path.
 - Shards always align to row boundaries; plans reject `workers == 0`, non-monotonic offsets and ranges beyond the object length.
-- Authenticated `object_store` feeders: resolved credentials are not included in the worker `spec_yaml`; they are delivered over the secret channel so the worker `Redactor` taints them.
+- Authenticated `object_store` feeders: resolved credentials are not included in the worker `spec_yaml`; they are delivered in `StartRunCommand.feeder_secrets` so the worker `Redactor` taints them.
 - `CompiledFeatures.feeder_sharding`: workers lacking it are refused for specs with sharded feeders.
 
 See [YAML Reference §4b](./yaml-reference.md#4b-feeder-sharding-in-cluster-mode-v090).
@@ -227,7 +231,7 @@ A rejected `LoadTest` becomes `Failed` with reason `InvalidSpec` before Secrets,
 
 ### How a `LoadTest` runs
 
-1. The operator adds a cleanup finalizer, validates the spec against the operator policy, and creates a per-run mTLS `Secret` (CA, server-only coordinator cert, worker cert, operator cert, join token).
+1. The operator validates the `LoadTest` CR fields against the operator policy, adds a cleanup finalizer, and creates a per-run mTLS `Secret` (CA, server-only coordinator cert, worker cert, operator cert, join token). The scenario YAML itself is validated by the coordinator container before execution.
 2. It creates a ClusterIP `Service` (`<name>-coordinator`, port `50051`), a coordinator `Job` (mounting the spec and policy ConfigMaps), and a worker `Job` of `workers` pods.
 3. It connects to the coordinator with its operator certificate and streams `ObserveCluster` into `.status` (first event immediately, then at most one patch per observe interval).
 4. With `clusterRef`, workers come from the named `LoadTestCluster` warm pool instead (pool workers use the shared pool cert + session token and reset all per-run state between runs; `LOADBENCH_MAX_RUNS` bounds reuse). One `LoadTest` claims the pool at a time; others stay `Pending`.
@@ -240,5 +244,30 @@ A rejected `LoadTest` becomes `Failed` with reason `InvalidSpec` before Secrets,
 - **Approved image overrides:** `spec.image` is denied unless it exactly matches an operator-controlled `--allowed-image-digest` immutable digest entry. The operator `--image` default is unaffected when `spec.image` is omitted.
 - **`NetworkPolicy`** ([`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml)): part of the canonical install, default-deny, coordinator ingress on `50051`, DNS + `80`/`443` egress (cloud metadata `169.254.169.254/32` excluded), operator-to-API-server egress.
 - **Leader election:** a `coordination.k8s.io` `Lease` (`--lease-name`, default `loadbench-operator-leader`); the default Deployment runs 2 replicas and only the leader reconciles.
+
+### Scenario File Assets: Current Behavior and ADR-0022 Design
+
+**Current behavior:** `LoadTest` has no auxiliary asset references. Ephemeral coordinator and worker pods mount role-appropriate control-plane TLS, the immutable policy ConfigMap, and writable scratch `/data`; only the coordinator also mounts the single-key spec ConfigMap. Warm-pool workers mount their control-plane mTLS Secret and policy ConfigMap but no `/data` volume. Stock operator runs therefore cannot reliably resolve sibling files referenced by a scenario. Do not rely on spec-controlled file inputs in operator-launched runs until the SEC-002 implementation lands.
+
+**Designed boundary ([ADR-0022](./adr/0022-strict-operator-asset-boundary.md), Proposed):** #403 adds additive `spec.assetRefs` entries for explicit ConfigMap keys (non-secret assets) and Secret keys (credential assets). The operator projects only those keys read-only under `/etc/loadbench/assets/<ref>/` on the coordinator. Coordinator and workers always run in strict asset mode: absolute paths, `.`/`..` path components, symlink escapes, `/proc`, control-plane TLS paths, `file://`, and undeclared paths fail closed. Workers mount no scenario assets at all. Credential bytes use the existing authenticated secret distribution channels, and local feeder bytes use the existing SHA-256-capable but currently unhardened and unwired `StreamFeederBundle` channel, so the design works for ephemeral and warm `LoadTestCluster` workers. Scenario file fields use logical relative paths such as `data/users.csv`, never the absolute mount path. Large or sensitive datasets belong in object storage, not ConfigMaps. The initial design does not project stock EKS IRSA service-account tokens; web-identity files are limited to externally managed Secret-backed snapshots. Tenant isolation assumes one security tenant per namespace or external admission policy that verifies the creator is authorized to read each referenced object.
+
+Example of the proposed shape (not yet implemented):
+
+```yaml
+spec:
+  assetRefs:
+    - name: data
+      configMap:
+        name: checkout-assets
+        items:
+          - key: users.csv
+            path: users.csv
+    - name: credentials
+      secret:
+        name: checkout-credentials
+        items:
+          - key: service-key.pem
+            path: service-key.pem
+```
 
 Operator flags: `--print-crd`, `--namespace` (`$POD_NAMESPACE`), `--operator-policy-configmap`, `--image`, `--allowed-image-digest`, `--lease-name`, `--identity` (`$POD_NAME`).

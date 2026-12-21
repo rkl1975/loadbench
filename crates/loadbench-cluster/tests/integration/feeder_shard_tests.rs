@@ -454,25 +454,16 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
         .unwrap();
     assert_eq!(delivered, 3);
 
-    // Wait until every row was hit (or the run ends).
+    // Wait until every worker finishes before asserting exact-once consumption.
     tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let hits = hits_log
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|s| s.path.starts_with("/hit"))
-                .count();
-            if hits >= ROWS || coord_state.all_workers_finished().await {
-                break;
-            }
+        while !coord_state.all_workers_finished().await {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .unwrap();
     // Let any stray (duplicate) request land before asserting.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
     let seen = log.lock().unwrap().clone();
     let target_seen = hits_log.lock().unwrap().clone();
@@ -654,8 +645,16 @@ async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
     assert!(!msg.contains(ACCESS_KEY), "{msg}");
 
     // Nothing was dispatched: no worker fetched data or hit the target.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!coord_state.is_run_dispatched());
+    let s3_requests_at_refusal = log.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!coord_state.is_run_dispatched());
     let seen = log.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        s3_requests_at_refusal,
+        "no additional S3 requests after refused start: {seen:?}"
+    );
     assert!(
         seen.iter().any(|s| s.path == "/bucket/data.csv.idx"),
         "the coordinator tried the sidecar: {seen:?}"
@@ -827,10 +826,7 @@ async fn run_three_worker_s3_cluster(
         phase_allocations: Vec::new(),
         ..StartRunCommand::default()
     };
-    let (delivered, _) = coord_state
-        .try_broadcast_start_run_scheduled(template)
-        .await
-        .unwrap();
+    let delivered = coord_state.try_broadcast_start_run(template).await.unwrap();
     assert_eq!(delivered, 3);
 
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -862,10 +858,10 @@ async fn three_workers_zipf_s3_feeder_with_idx_shards_and_serves_valid_rows() {
         target_port,
         s3_port,
         "zipf",
-        "  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 3\n    duration: \"800ms\"",
+        "  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 3\n    duration: \"250ms\"",
         "wrap",
     );
-    let (states, _) = run_three_worker_s3_cluster("run-zipf-s3", &spec, ca_pem, 3, 3, 0, 800).await;
+    let (states, _) = run_three_worker_s3_cluster("run-zipf-s3", &spec, ca_pem, 3, 3, 0, 250).await;
 
     let seen = log.lock().unwrap().clone();
     let target_seen = hits_log.lock().unwrap().clone();
@@ -927,11 +923,11 @@ async fn three_workers_per_vu_constant_vus_s3_feeder_reads_disjoint_shards() {
         target_port,
         s3_port,
         "per_vu",
-        "  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 6\n    duration: \"700ms\"",
+        "  - name: \"p1\"\n    executor: \"constant-vus\"\n    vus: 6\n    duration: \"250ms\"",
         "wrap",
     );
     let (states, _) =
-        run_three_worker_s3_cluster("run-per-vu-cvus", &spec, ca_pem, 6, 6, 0, 700).await;
+        run_three_worker_s3_cluster("run-per-vu-cvus", &spec, ca_pem, 6, 6, 0, 250).await;
 
     let target_seen = hits_log.lock().unwrap().clone();
     let hit_ids: BTreeSet<u64> = target_seen
@@ -995,11 +991,11 @@ async fn three_workers_per_vu_arrival_rate_s3_feeder_shards_by_max_in_flight() {
         target_port,
         s3_port,
         "per_vu",
-        "  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 30\n    max_in_flight: 6\n    duration: \"700ms\"",
+        "  - name: \"p1\"\n    executor: \"constant-arrival-rate\"\n    rate: 30\n    max_in_flight: 6\n    duration: \"250ms\"",
         "wrap",
     );
     let (_states, _) =
-        run_three_worker_s3_cluster("run-per-vu-arrival", &spec, ca_pem, 0, 6, 30, 700).await;
+        run_three_worker_s3_cluster("run-per-vu-arrival", &spec, ca_pem, 0, 6, 30, 250).await;
 
     let target_seen = hits_log.lock().unwrap().clone();
     let hit_ids: BTreeSet<u64> = target_seen
@@ -1418,11 +1414,11 @@ async fn three_workers_per_vu_mixed_constant_vus_and_arrival_rate_uses_max_slots
         target_port,
         s3_port,
         "per_vu",
-        "  - name: \"warmup\"\n    executor: \"constant-vus\"\n    vus: 2\n    duration: \"150ms\"\n  - name: \"steady\"\n    executor: \"constant-arrival-rate\"\n    rate: 30\n    max_in_flight: 6\n    duration: \"500ms\"",
+        "  - name: \"warmup\"\n    executor: \"constant-vus\"\n    vus: 2\n    duration: \"100ms\"\n  - name: \"steady\"\n    executor: \"constant-arrival-rate\"\n    rate: 30\n    max_in_flight: 6\n    duration: \"250ms\"",
         "wrap",
     );
     let (_states, _) =
-        run_three_worker_s3_cluster("run-per-vu-mixed", &spec, ca_pem, 2, 6, 30, 650).await;
+        run_three_worker_s3_cluster("run-per-vu-mixed", &spec, ca_pem, 2, 6, 30, 350).await;
 
     let target_seen = hits_log.lock().unwrap().clone();
     let hit_ids: BTreeSet<u64> = target_seen

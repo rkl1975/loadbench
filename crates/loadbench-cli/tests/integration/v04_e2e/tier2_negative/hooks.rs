@@ -167,7 +167,7 @@ phases:
   - name: "p1"
     executor: "constant-vus"
     vus: 1
-    duration: "8s"
+    duration: "500ms"
 scenarios:
   - name: "s1"
     steps:

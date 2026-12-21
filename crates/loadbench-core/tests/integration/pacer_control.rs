@@ -186,7 +186,7 @@ phases:
   - name: "arrival"
     executor: "constant-arrival-rate"
     rate: 40
-    duration: "3s"
+    duration: "1200ms"
     max_in_flight: 32
 scenarios:
   - name: "s"
@@ -204,7 +204,7 @@ scenarios:
         tokio::spawn(async move { runner.run(false).await })
     };
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(hits_now(&hits) > 5, "run must be dispatching before pause");
 
     // ---- pause: no dispatch ----
@@ -214,8 +214,8 @@ scenarios:
     assert!(control_rx.has_changed().unwrap());
     assert!(control_rx.borrow_and_update().paused);
 
-    tokio::time::sleep(Duration::from_millis(60)).await; // let in-flight requests settle
-    let during_pause = count_over(&hits, Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await; // let in-flight requests settle
+    let during_pause = count_over(&hits, Duration::from_millis(240)).await;
     assert!(
         during_pause <= 1,
         "paused runner must not dispatch (saw {during_pause} requests)"
@@ -224,22 +224,22 @@ scenarios:
     let snap = runner.live_metrics();
     assert!(snap.paused);
     assert!(
-        snap.paused_total_ms >= 600,
+        snap.paused_total_ms >= 240,
         "paused_total_ms={}",
         snap.paused_total_ms
     );
-    assert!(snap.elapsed_ms >= 1_100, "elapsed_ms={}", snap.elapsed_ms);
+    assert!(snap.elapsed_ms >= 440, "elapsed_ms={}", snap.elapsed_ms);
     assert_eq!(snap.target_rps, Some(40.0));
     assert_eq!(snap.rate_override_rps, None);
 
-    // ---- resume: no catch-up burst (~0.7 s of skipped arrivals would be ~28 extra) ----
+    // ---- resume: no catch-up burst (~0.28 s of skipped arrivals would be ~11 extra) ----
     assert!(runner.resume());
     assert!(!runner.resume());
     assert!(!runner.is_paused());
-    let after_resume = count_over(&hits, Duration::from_millis(500)).await;
+    let after_resume = count_over(&hits, Duration::from_millis(200)).await;
     assert!(
-        (10..=28).contains(&after_resume),
-        "post-resume window must run at ~40 rps (expected ~20, saw {after_resume})"
+        (4..=11).contains(&after_resume),
+        "post-resume window must run at ~40 rps (expected ~8, saw {after_resume})"
     );
     assert!(!runner.live_metrics().paused);
 
@@ -270,11 +270,11 @@ scenarios:
     let up = runner.set_rate_override(Some(100.0));
     assert!(!up.clamped && !up.rejected);
     assert_eq!(up.applied_rps, Some(100.0));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let at_100 = count_over(&hits, Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let at_100 = count_over(&hits, Duration::from_millis(200)).await;
     assert!(
-        (35..=70).contains(&at_100),
-        "override 100 rps over 0.5 s expected ~50, saw {at_100}"
+        (14..=28).contains(&at_100),
+        "override 100 rps over 0.2 s expected ~20, saw {at_100}"
     );
     let snap = runner.live_metrics();
     assert_eq!(snap.rate_override_rps, Some(100.0));
@@ -282,11 +282,11 @@ scenarios:
 
     // ---- override down: 8 rps ----
     runner.set_rate_override(Some(8.0));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let at_8 = count_over(&hits, Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let at_8 = count_over(&hits, Duration::from_millis(200)).await;
     assert!(
-        at_8 <= 9,
-        "override 8 rps over 0.5 s expected ~4, saw {at_8}"
+        at_8 <= 4,
+        "override 8 rps over 0.2 s expected ~2, saw {at_8}"
     );
 
     // ---- clear override ----
@@ -306,7 +306,7 @@ scenarios:
 
     let snap = runner.live_metrics();
     assert!(!snap.paused);
-    assert!(snap.paused_total_ms >= 600);
+    assert!(snap.paused_total_ms >= 240);
     assert_eq!(snap.target_rps, None, "no phase running after completion");
     assert_eq!(snap.steps.len(), 1);
     assert_eq!(snap.steps[0].scenario, "s");
@@ -329,7 +329,7 @@ version: "1"
 kind: "http"
 target: "http://{addr}"
 timeouts:
-  graceful_stop: "200ms"
+  graceful_stop: "80ms"
 phases:
   - name: "long"
     {phase}
@@ -345,9 +345,9 @@ scenarios:
             let runner = Arc::clone(&runner);
             tokio::spawn(async move { runner.run(false).await })
         };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(runner.pause());
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
 
         let t0 = Instant::now();
         runner.shutdown_signal().trigger_graceful_stop();
@@ -379,7 +379,7 @@ phases:
   - name: "vus"
     executor: "constant-vus"
     vus: 2
-    duration: "1500ms"
+    duration: "600ms"
 scenarios:
   - name: "s"
     steps:
@@ -392,16 +392,16 @@ scenarios:
         let runner = Arc::clone(&runner);
         tokio::spawn(async move { runner.run(false).await })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(runner.pause());
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let during_pause = count_over(&hits, Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let during_pause = count_over(&hits, Duration::from_millis(240)).await;
     assert!(
         during_pause <= 2,
         "paused VUs must not start iterations (saw {during_pause})"
     );
     runner.resume();
-    let after = count_over(&hits, Duration::from_millis(200)).await;
+    let after = count_over(&hits, Duration::from_millis(80)).await;
     assert!(after > 0, "VUs resume after pause");
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(10), run_handle)
@@ -409,9 +409,9 @@ scenarios:
         .expect("run completes")
         .expect("join")
         .expect("run ok");
-    // Phase end shifted by the ~0.66 s pause: ~1.5 s total minus ~1.16 s already elapsed.
+    // Phase end shifted by the ~0.28 s pause: ~0.88 s total minus ~0.48 s already elapsed.
     assert!(
-        started.elapsed() >= Duration::from_millis(150),
+        started.elapsed() >= Duration::from_millis(60),
         "phase end must be shifted by the paused duration (remaining {:?})",
         started.elapsed()
     );
@@ -438,7 +438,7 @@ phases:
   - name: "vus"
     executor: "constant-vus"
     vus: 2
-    duration: "800ms"
+    duration: "320ms"
 scenarios:
   - name: "mixed"
     steps:
@@ -454,7 +454,7 @@ scenarios:
     runner.run(false).await.expect("run ok");
 
     let snap = runner.live_metrics();
-    assert!(snap.elapsed_ms >= 800, "elapsed_ms={}", snap.elapsed_ms);
+    assert!(snap.elapsed_ms >= 320, "elapsed_ms={}", snap.elapsed_ms);
     assert!(!snap.paused);
     assert_eq!(snap.paused_total_ms, 0);
     assert_eq!(
@@ -531,12 +531,12 @@ version: "1"
 kind: "http"
 target: "http://{addr}"
 timeouts:
-  graceful_stop: "200ms"
+  graceful_stop: "80ms"
 phases:
   - name: "vus"
     executor: "constant-vus"
     vus: 10
-    duration: "4s"
+    duration: "1600ms"
 scenarios:
   - name: "s"
     steps:
@@ -549,17 +549,17 @@ scenarios:
         let runner = Arc::clone(&runner);
         tokio::spawn(async move { runner.run(false).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(!runner.set_rate_override(Some(1.0)).rejected);
     // Let the 10 VUs reserve start slots ~1 s apart.
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(280)).await;
     assert!(runner.pause());
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
     let before = hits_now(&hits);
     assert!(runner.resume());
-    let burst = count_over(&hits, Duration::from_millis(100)).await;
+    let burst = count_over(&hits, Duration::from_millis(40)).await;
     assert!(
-        burst <= 2,
+        burst <= 1,
         "at 1 rps at most ~1 VU may start right after resume (saw {burst}, before={before})"
     );
     runner.shutdown_signal().trigger_graceful_stop();
@@ -580,12 +580,12 @@ version: "1"
 kind: "http"
 target: "http://{addr}"
 timeouts:
-  graceful_stop: "200ms"
+  graceful_stop: "80ms"
 phases:
   - name: "vus"
     executor: "constant-vus"
     vus: 2
-    duration: "800ms"
+    duration: "320ms"
 scenarios:
   - name: "s"
     steps:

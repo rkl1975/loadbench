@@ -293,7 +293,7 @@ scenarios:
         assert!(!pb_inline.streamed);
 
         coord_state
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-grpc-proto".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,
@@ -431,7 +431,7 @@ scenarios:
 
         let before_calls = calls.load(Ordering::SeqCst);
         coord2
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-grpc-streamed".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,
@@ -594,7 +594,7 @@ scenarios:
 
         // 2 VUs and 2 connections across 3 workers => [1, 1, 0]; w3 gets 0 VUs & 0 connections!
         coord_state
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-conn-shard".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,
@@ -953,7 +953,7 @@ scenarios:
 
         // vus: 4, connections: Some(1) across W = 2 => w1 gets (vus=4, conns=1), w2 gets (vus=0, conns=0).
         coord_state
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-grpc-conn1-w2".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,
@@ -1122,7 +1122,7 @@ scenarios:
 
         // vus: 4, connections: Some(1) across W = 2 => w1 gets (vus=4, conns=1), w2 gets (vus=0, conns=0).
         coord_state
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-mixed-conn1-w2".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,
@@ -1179,7 +1179,11 @@ scenarios:
         workers: &[&str],
         vus: u64,
         connections: Option<u64>,
-    ) -> (Vec<Result<(), ClusterError>>, Vec<Arc<WorkerRuntimeState>>) {
+    ) -> (
+        Vec<Result<(), ClusterError>>,
+        Vec<Arc<WorkerRuntimeState>>,
+        Arc<CoordinatorState>,
+    ) {
         let spec_yaml = serde_json::to_string(&prepare_worker_spec(spec).unwrap()).unwrap();
         let coord_state = Arc::new(CoordinatorState::new(
             "run-mixed-cluster",
@@ -1229,7 +1233,7 @@ scenarios:
             .await
             .unwrap();
         coord_state
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-mixed-cluster".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,
@@ -1253,6 +1257,9 @@ scenarios:
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             while !coord_state.all_workers_finished().await {
+                if handles.iter().all(tokio::task::JoinHandle::is_finished) {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -1267,7 +1274,7 @@ scenarios:
         }
         let _ = coord_tx.send(true);
         let _ = coord_handle.await;
-        (results, states)
+        (results, states, coord_state)
     }
 
     fn mixed_spec(steps: &str) -> loadbench_core::config::Spec {
@@ -1293,11 +1300,12 @@ scenarios:
         .unwrap();
         // The spec-level target is allowed; only the per-step target is not.
         let spec = mixed_spec("      - get: /\n        target: \"http://evil.example.net\"\n");
-        let (results, _) = run_mixed_cluster(&spec, ceiling, &["w1"], 1, None).await;
+        let (results, _, coord_state) = run_mixed_cluster(&spec, ceiling, &["w1"], 1, None).await;
         match &results[0] {
             Err(ClusterError::PolicyViolation(url)) => assert!(url.contains("evil.example.net")),
             other => panic!("expected PolicyViolation, got {other:?}"),
         }
+        assert_eq!(coord_state.total_http_reqs(), 0);
     }
 
     #[tokio::test]
@@ -1340,7 +1348,8 @@ scenarios:
             "      - target: \"ws://{ws_addr}\"\n        ws: {{ send_text: hi }}\n"
         ));
         // vus 4 and one connection across two workers: w1 gets the connection, w2 idles.
-        let (results, states) = run_mixed_cluster(&spec, ceiling, &["w1", "w2"], 4, Some(1)).await;
+        let (results, states, _) =
+            run_mixed_cluster(&spec, ceiling, &["w1", "w2"], 4, Some(1)).await;
         assert!(results.iter().all(Result::is_ok), "{results:?}");
         assert_eq!(states[0].effective_connections.load(Ordering::SeqCst), 1);
         assert_eq!(states[1].effective_connections.load(Ordering::SeqCst), 0);
@@ -1855,7 +1864,7 @@ scenarios:
 
         // vus: 4, connections: Some(1) across W = 2 => w1 pools 1 WS connection, w2 opens 0.
         coord_state
-            .broadcast_start_run_scheduled(StartRunCommand {
+            .broadcast_start_run(StartRunCommand {
                 run_id: "run-ws-pool".to_string(),
                 target_url: spec.target.clone(),
                 rate_per_sec: 0,

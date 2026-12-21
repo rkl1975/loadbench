@@ -1,7 +1,5 @@
 //! Pre-compiled `{{var}}` template compiler and built-in data generators.
 
-use fake::Fake;
-use fake::faker::internet::en::SafeEmail;
 use rand::{Rng, RngExt};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -134,10 +132,7 @@ impl CompiledTemplate {
                 }
                 TemplateSegment::Generator(generator) => match generator {
                     Generator::Uuid => out.push_str(&Uuid::new_v4().to_string()),
-                    Generator::Email => {
-                        let email: String = SafeEmail().fake();
-                        out.push_str(&email);
-                    }
+                    Generator::Email => out.push_str(&generate_safe_email(rng)),
                     Generator::Int { min, max } => {
                         let val = rng.random_range(*min..=*max);
                         out.push_str(&val.to_string());
@@ -194,6 +189,14 @@ impl TemplateContext {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
+}
+
+const SAFE_EMAIL_DOMAINS: [&str; 3] = ["example.com", "example.org", "example.net"];
+
+fn generate_safe_email<R: Rng + ?Sized>(rng: &mut R) -> String {
+    let id: u64 = rng.random();
+    let domain = SAFE_EMAIL_DOMAINS[rng.random_range(0..SAFE_EMAIL_DOMAINS.len())];
+    format!("user-{id:016x}@{domain}")
 }
 
 fn parse_placeholder(expr: &str) -> Result<TemplateSegment, TemplateError> {

@@ -65,7 +65,7 @@ Load-time environment variables use `${ENV_VAR}`, while **runtime** templates in
 | `{{uuid()}}` | Version 4 UUID | Generated per step execution |
 | `{{int(min, max)}}` | Uniform random integer in `[min, max]` inclusive | Signed 64-bit bounds (`min <= max`) |
 | `{{timestamp()}}` | Current Unix epoch seconds | UTC |
-| `{{email()}}` | Random email address | `SafeEmail` via `fake` crate |
+| `{{email()}}` | Random email address | RFC 2606 `example.{com,org,net}` domain |
 | `{{choice(["a", "b"])}}` | Uniform random item from list | Supports single/double-quoted or unquoted items |
 | `{{extract_name}}` | Extracted variable from previous step, `setup`, or `auth` | Scoped per iteration or global `ArcSwap` (`setup`/`auth`) |
 | `{{feeder_name.column}}` | Column value from a named feeder row | Auto-tainted if column is listed in `sensitive_columns` |

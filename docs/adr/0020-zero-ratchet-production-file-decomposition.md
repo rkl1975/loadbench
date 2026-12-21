@@ -1,6 +1,6 @@
 # ADR-0020: Zero-Ratchet Production Rust File Decomposition and Module Boundary Enforcement
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-14
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** Epics #346, #351, #355 (Milestone M15 / `v1.0.6`); Epics #359, #363 (Milestone M16 / `v1.0.7`); Maintainer cleanup issues #367 (Post-M15 / Pre-M16) and #368 (Post-M16)

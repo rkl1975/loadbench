@@ -85,9 +85,22 @@ zeroize = { version = "1.8", features = ["derive"] }
 [profile.dev]
 debug = 0
 
+# Keep dependency debuginfo off and optimize only runtime/stack-critical test deps
+# (`wasmi` needs opt-level >= 1 so adversarial infinite-loop tests do not overflow the stack).
 [profile.dev.package."*"]
-opt-level = 2
 debug = false
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.hdrhistogram]
+opt-level = 2
+
+[profile.dev.package.proptest]
+opt-level = 2
+
+[profile.dev.package.wasmi]
+opt-level = 1
 
 [profile.release]
 lto = "fat"

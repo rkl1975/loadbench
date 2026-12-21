@@ -86,13 +86,21 @@ verify-feature feat:
 test-fast:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Default CARGO_INCREMENTAL=0 so rustc-wrapper = "sccache" works out of the box;
-    # callers without sccache can opt in with CARGO_INCREMENTAL=1 just test-fast.
-    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
-    if [[ "${EPHEMERAL:-0}" == "1" && -z "${CARGO_TARGET_DIR:-}" ]]; then
-      tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-test-fast.XXXXXX")"
-      export CARGO_TARGET_DIR="${tmp_target}"
-      trap 'rm -rf "${tmp_target}"' EXIT
+    if [[ "${EPHEMERAL:-0}" == "1" ]]; then
+      # Ephemeral temp target dir starts cold; keep incremental=0 so sccache hits on deps.
+      export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+      if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+        tmp_target="$(mktemp -d "${TMPDIR:-/tmp}/loadbench-test-fast.XXXXXX")"
+        export CARGO_TARGET_DIR="${tmp_target}"
+        trap 'rm -rf "${tmp_target}"' EXIT
+      fi
+    else
+      # Persistent local ./target: default to incremental builds (bypassing sccache)
+      # for ~2x faster inner-loop edits; opt back into sccache with CARGO_INCREMENTAL=0.
+      export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+      if [[ "${CARGO_INCREMENTAL}" == "1" ]]; then
+        export RUSTC_WRAPPER=""
+      fi
     fi
     python3 scripts/check-hygiene.py
     python3 scripts/check-site.py

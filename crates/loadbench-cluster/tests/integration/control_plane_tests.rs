@@ -769,10 +769,10 @@ async fn mtls_pool_cert_requires_session_token_on_later_worker_rpcs() {
 #[tokio::test]
 async fn mtls_pool_cert_cannot_hijack_live_worker_session() {
     use loadbench_cluster::authz::{SESSION_TOKEN_METADATA, WORKER_POOL_CN};
-    // 100ms heartbeat -> 300ms lease.
+    // 50ms heartbeat -> 150ms lease (the minimum lease that still covers the hijack checks).
     let m = mtls_harness(
         &[WORKER_POOL_CN],
-        CoordinatorState::new("run-hijack", Duration::from_millis(100), None),
+        CoordinatorState::new("run-hijack", Duration::from_millis(50), None),
     )
     .await;
     let reg_req = || RegisterWorkerRequest {
@@ -829,7 +829,7 @@ async fn mtls_pool_cert_cannot_hijack_live_worker_session() {
     assert_ne!(second.worker_session_token, first.worker_session_token);
 
     // Once the binding's lease expires (no heartbeats), the id may be claimed afresh.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let third = attacker
         .register_worker(reg_req())
         .await
@@ -968,13 +968,13 @@ scenarios:
     .await
     .expect("worker runner warmed up");
 
-    // Baseline window at 20 rps (500ms -> ~10 hits).
+    // Baseline window at 20 rps (200ms -> ~4 hits).
     let h0 = hits.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let baseline = hits.load(Ordering::SeqCst) - h0;
     assert!(
-        (5..=16).contains(&baseline),
-        "expected ~10 hits in 500ms at 20 rps, got {baseline}"
+        (2..=6).contains(&baseline),
+        "expected ~4 hits in 200ms at 20 rps, got {baseline}"
     );
 
     let mut c = client(&h).await;
@@ -986,7 +986,7 @@ scenarios:
             .and_then(|r| r.pacer_control().rate_override)
     };
 
-    // Scale UP to 80 rps (500ms -> ~40 hits).
+    // Scale UP to 80 rps (200ms -> ~16 hits).
     c.scale_rate(ScaleRateRequest {
         run_id: String::new(),
         new_rate_per_sec: 80,
@@ -1000,16 +1000,16 @@ scenarios:
     })
     .await
     .expect("scale up applied to pacer");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let u0 = hits.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let scaled_up = hits.load(Ordering::SeqCst) - u0;
     assert!(
-        scaled_up >= baseline * 2 && scaled_up >= 24,
-        "expected scale-up >= 2x baseline ({baseline}) and >= 24, got {scaled_up}"
+        scaled_up >= baseline * 2 && scaled_up >= 10,
+        "expected scale-up >= 2x baseline ({baseline}) and >= 10, got {scaled_up}"
     );
 
-    // Scale DOWN to 5 rps (600ms -> ~3 hits).
+    // Scale DOWN to 5 rps (240ms -> ~1 hit).
     c.scale_rate(ScaleRateRequest {
         run_id: String::new(),
         new_rate_per_sec: 5,
@@ -1023,13 +1023,13 @@ scenarios:
     })
     .await
     .expect("scale down applied to pacer");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let d0 = hits.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(240)).await;
     let scaled_down = hits.load(Ordering::SeqCst) - d0;
     assert!(
-        scaled_down <= 7 && scaled_down < baseline,
-        "expected scale-down <= 7 and < baseline ({baseline}), got {scaled_down}"
+        scaled_down <= 2 && scaled_down < baseline,
+        "expected scale-down <= 2 and < baseline ({baseline}), got {scaled_down}"
     );
 
     c.stop(StopRequest {

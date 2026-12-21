@@ -21,7 +21,6 @@ stopwords = [
 description = "ring public 2048-bit RSA PKCS#8 test key (RING_TEST_RSA_PKCS8_B64)"
 condition = "AND"
 paths = [
-    '''crates/loadbench-core/src/safety/jwt\.rs$''',
     '''crates/loadbench-core/src/safety/jwt_tests\.rs$''',
     '''crates/loadbench-cli/tests/integration/ui_oidc_rbac\.rs$''',
     '''crates/loadbench-core/tests/integration/object_store_auth_integration\.rs$''',

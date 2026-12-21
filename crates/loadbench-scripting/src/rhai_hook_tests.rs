@@ -52,6 +52,43 @@ fn exposes_zero_filesystem_or_network_or_eval_access() {
 }
 
 #[test]
+fn module_imports_cannot_read_host_files() {
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path =
+        std::env::temp_dir().join(format!("lb_rhai_import_escape_{}.rhai", std::process::id()));
+    std::fs::write(&path, "export let marker = \"host-file-read\";").expect("write module");
+    let _cleanup = RemoveOnDrop(path.clone());
+    let import_path = path.to_string_lossy().replace('\\', "\\\\");
+    let source = format!(
+        r#"
+        fn before_request(req) {{
+            import "{import_path}" as m;
+            req.set_var("imported", m::marker);
+        }}
+        "#
+    );
+
+    let err = match RhaiHook::compile(&source, RhaiHookConfig::default()) {
+        Err(compile_err) => compile_err,
+        Ok(hook) => {
+            let mut req = HookRequest::default();
+            hook.run_before_request(&mut req)
+                .expect_err("host file module import must be rejected")
+        }
+    };
+    assert!(
+        matches!(err, RhaiHookError::Compile(_) | RhaiHookError::Runtime(_)),
+        "expected Compile or Runtime error for filesystem module import, got {err:?}"
+    );
+}
+
+#[test]
 fn before_request_hmac_sha256_signing_mutates_header() {
     let hook = RhaiHook::compile(
         r#"

@@ -16,7 +16,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = "1.5"
-axum = "0.8"
+axum = { version = "0.8", default-features = false }
 bytes = "1.10"
 csv = "1.4"
 http = "1.3"

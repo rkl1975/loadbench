@@ -1,4 +1,4 @@
-//! Embedded `axum` + `rust-embed` Web Dashboard (`loadbench ui`) with SSE live
+//! Embedded `axum` Web Dashboard (`loadbench ui`) with SSE live
 //! metrics streaming, historical `RunReport` trends, `Host`/`Origin`/Bearer auth,
 //! and ephemeral CSRF token protection on mutating endpoints.
 //!

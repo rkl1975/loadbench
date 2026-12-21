@@ -1,5 +1,5 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rerun-if-changed=proto/cluster.proto");
+    println!("cargo::rerun-if-changed=proto/cluster.proto");
     let fds = protox::compile(["proto/cluster.proto"], ["proto"])?;
     // Secret-bearing protobuf messages get hand-written redacting `Debug` impls (src/lib.rs),
     // so `{:?}` never prints tokens, secret values, taint secrets, or raw spec YAML.

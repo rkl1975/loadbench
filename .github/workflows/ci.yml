@@ -60,6 +60,9 @@ jobs:
       - name: Run clippy (all-features)
         run: cargo clippy --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
 
+      - name: Build test binaries (all-features, nextest)
+        run: cargo nextest run --workspace --exclude loadbench-operator --all-features --no-run
+
       - name: Run proptest invariants (all-features, PROPTEST_CASES=64)
         # Same feature resolution as the full test run below, so no extra compilation.
         run: cargo nextest run --workspace --exclude loadbench-operator --all-features -E 'binary(proptest_invariants)' --no-fail-fast
@@ -100,6 +103,9 @@ jobs:
 
       - name: Run clippy (no-default-features)
         run: cargo clippy --workspace --exclude loadbench-operator --all-targets --no-default-features -- -D warnings
+
+      - name: Build test binaries (no-default-features, nextest)
+        run: cargo nextest run --workspace --exclude loadbench-operator --no-default-features --no-run
 
       - name: Run tests (no-default-features, nextest)
         run: cargo nextest run --workspace --exclude loadbench-operator --no-default-features --no-fail-fast
@@ -162,6 +168,9 @@ jobs:
 
       - name: Run clippy (operator)
         run: cargo clippy -p loadbench-operator --all-targets -- -D warnings
+
+      - name: Build test binaries (operator, nextest)
+        run: cargo nextest run -p loadbench-operator --no-run
 
       - name: Run tests (operator, nextest)
         run: cargo nextest run -p loadbench-operator --no-fail-fast

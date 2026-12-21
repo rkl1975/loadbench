@@ -3,6 +3,8 @@
 # Linux-only image for the Kubernetes operator (loadbench-operator).
 # Separate from Dockerfile.package so the single-binary `loadbench` image stays small.
 # Builds a static musl binary natively per target platform (pure Rust, rustls + ring).
+# Used for standalone local builds; `.github/workflows/stage.yml` packages pre-built
+# Linux musl binaries via `Dockerfile.operator.package`.
 
 FROM rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 RUN apk add --no-cache musl-dev build-base

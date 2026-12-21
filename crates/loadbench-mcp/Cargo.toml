@@ -22,7 +22,6 @@ axum.workspace = true
 bytes.workspace = true
 cap-std.workspace = true
 http.workspace = true
-http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util.workspace = true
 loadbench-core = { path = "../loadbench-core" }
@@ -30,7 +29,6 @@ loadbench-importers = { path = "../loadbench-importers" }
 loadbench-report = { path = "../loadbench-report" }
 rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server"] }
 rustls.workspace = true
-rustls-pki-types.workspace = true
 saphyr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -44,4 +42,5 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+http-body-util.workspace = true
 rcgen.workspace = true

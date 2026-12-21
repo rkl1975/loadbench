@@ -355,9 +355,9 @@ fn ephemeral_guard_taint_header_secret_registers_sensitive_headers_and_bearer_to
         let mut guard = redactor.ephemeral_guard();
         assert!(!guard.taint_header_secret("Content-Type", "application/json"));
         assert!(guard.taint_header_secret("Authorization", "Bearer hook_secret_tok_123"));
-        assert!(guard.taint_header_secret("X-Custom-Token", "tok_val_987654"));
+        assert!(guard.taint_header_secret("X-Custom-Token", "test-token-value"));
 
-        let text = "err with hook_secret_tok_123 and tok_val_987654 and application/json";
+        let text = "err with hook_secret_tok_123 and test-token-value and application/json";
         assert_eq!(
             guard.scrub_str(text),
             "err with [REDACTED] and [REDACTED] and application/json"
@@ -365,8 +365,8 @@ fn ephemeral_guard_taint_header_secret_registers_sensitive_headers_and_bearer_to
     }
     // Ephemeral header taints must clear on drop.
     assert_eq!(
-        redactor.scrub_str("hook_secret_tok_123 tok_val_987654"),
-        "hook_secret_tok_123 tok_val_987654"
+        redactor.scrub_str("hook_secret_tok_123 test-token-value"),
+        "hook_secret_tok_123 test-token-value"
     );
 }
 

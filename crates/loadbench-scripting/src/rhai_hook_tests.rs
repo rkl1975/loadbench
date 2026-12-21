@@ -252,7 +252,7 @@ fn headers_are_case_insensitive_and_deduplicated_while_vars_preserve_case() {
 
     let mut req = HookRequest {
         headers: BTreeMap::from([
-            ("X-Api-Key".to_string(), "initial_secret_123".to_string()),
+            ("X-Api-Key".to_string(), "test-header-val".to_string()),
             ("x-remove-me".to_string(), "bye".to_string()),
         ]),
         ..Default::default()
@@ -260,7 +260,7 @@ fn headers_are_case_insensitive_and_deduplicated_while_vars_preserve_case() {
     hook.run_before_request(&mut req).expect("run header hook");
     assert_eq!(
         req.vars.get("SeenKey").map(String::as_str),
-        Some("initial_secret_123:initial_secret_123")
+        Some("test-header-val:test-header-val")
     );
     // Case-variant duplicate must be removed.
     assert!(!req.headers.contains_key("X-Api-Key"));

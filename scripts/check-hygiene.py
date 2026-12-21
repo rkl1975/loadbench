@@ -26,6 +26,14 @@ DISALLOWED_RELEASE_TRIGGERS = {
     "schedule",
 }
 RELEASE_SENSITIVE_WORKFLOWS = ("stage.yml", "release.yml", "bench.yml")
+GENERATED_CODE_DEPENDENCY_EXCEPTIONS = {
+    ("loadbench-cluster", "prost"): (
+        "prost-build output included through tonic::include_proto references ::prost"
+    ),
+    ("loadbench-cluster", "tonic-prost"): (
+        "tonic-prost-build output references tonic_prost::ProstCodec"
+    ),
+}
 
 
 def check_rust_toolchain_and_cargo(errors: list[str]) -> None:
@@ -76,6 +84,49 @@ def check_rust_toolchain_and_cargo(errors: list[str]) -> None:
             if ed != "2024" and ed != {"workspace": True}:
                 errors.append(
                     f"{rel}: [package].edition must be workspace or '2024' (got {ed!r})"
+                )
+
+
+def _non_test_module_source_text(crate_root: Path) -> str:
+    src_root = crate_root / "src"
+    if not src_root.is_dir():
+        return ""
+    parts: list[str] = []
+    for source in sorted(src_root.rglob("*.rs")):
+        rel_parts = source.relative_to(src_root).parts
+        if (
+            source.name == "tests.rs"
+            or source.name.endswith("_tests.rs")
+            or "tests" in rel_parts[:-1]
+        ):
+            continue
+        parts.append(source.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
+def check_direct_dependency_usage(errors: list[str]) -> None:
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        rel = manifest.relative_to(ROOT).as_posix()
+        crate_root = manifest.parent
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        dependencies = data.get("dependencies", {})
+        if not isinstance(dependencies, dict):
+            continue
+        non_test_text = _non_test_module_source_text(crate_root)
+        for dep in sorted(dependencies):
+            if (crate_root.name, dep) in GENERATED_CODE_DEPENDENCY_EXCEPTIONS:
+                continue
+            ident = re.escape(dep.replace("-", "_"))
+            direct_ref = re.compile(
+                rf"(?:use\s+(?:::)?{ident}(?![A-Za-z0-9_])"
+                rf"|extern\s+crate\s+{ident}(?![A-Za-z0-9_])"
+                rf"|(?<![A-Za-z0-9_:]){ident}::"
+                rf"|(?<![A-Za-z0-9_])::{ident}::)"
+            )
+            if not direct_ref.search(non_test_text):
+                errors.append(
+                    f"{rel}: normal dependency '{dep}' has no direct crate references "
+                    "in scanned non-test files; move it to dev-dependencies/build-dependencies or remove it"
                 )
 
 
@@ -501,6 +552,7 @@ def check_nextest_binary_parity(errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
     check_rust_toolchain_and_cargo(errors)
+    check_direct_dependency_usage(errors)
     check_dockerfiles(errors)
     check_yaml_and_workflows(errors)
     check_dependabot(errors)
@@ -515,6 +567,7 @@ def main() -> int:
         return 1
 
     print("ok   rust-toolchain.toml and Cargo manifests (channel=stable, edition=2024, no rust-version)")
+    print("ok   direct dependency usage (normal dependencies have scanned non-test-file references)")
     print("ok   Dockerfiles (digest-pinned, non-floating tags, Debian 13+ distroless, consistent rust:*-alpine)")
     print("ok   GitHub workflows & action.yml (40-char SHA pins, permissions: {}, manual release/bench triggers)")
     print("ok   .github/dependabot.yml (cargo, github-actions, docker ecosystems complete)")

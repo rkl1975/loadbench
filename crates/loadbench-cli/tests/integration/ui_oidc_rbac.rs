@@ -610,12 +610,11 @@ fn run_matrix(use_tls: bool) {
 /// (`Max-Age` = exp - now, server-side expiry check) and is `Secure` when served over TLS.
 fn run_sse_cookie_expiry(use_tls: bool) {
     let keys = Keys::new();
-    let dash = start_dashboard(use_tls, &keys);
-
-    let exp = now() + 3;
+    let exp = now() + 2;
     let mut short = claims(json!(["viewer"]));
     short["exp"] = json!(exp);
     let short = token(&keys.es, ES_KID, &short);
+    let dash = start_dashboard(use_tls, &keys);
 
     let (s, head) = dash.get_head(
         "/api/session",
@@ -650,8 +649,9 @@ fn run_sse_cookie_expiry(use_tls: bool) {
 
     // After the token's exp the same cookie is refused server-side (browsers would also drop
     // it via Max-Age, but a replayed cookie must not work either).
-    while now() <= exp {
-        std::thread::sleep(Duration::from_millis(200));
+    let expiry = Duration::from_secs(exp);
+    while SystemTime::now().duration_since(UNIX_EPOCH).expect("clock") < expiry {
+        std::thread::sleep(Duration::from_millis(20));
     }
     let (s, head) = dash.get_head("/api/events", &[("Cookie", &cookie_pair)]);
     assert_eq!(s, 401, "cookie after token expiry: {head}");

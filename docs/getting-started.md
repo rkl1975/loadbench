@@ -85,7 +85,7 @@ cargo build --release -p loadbench-cli --all-features
 | `wasm-hooks` | Sandboxed `wasmi` WASM `before_request` / `after_response` hooks (ABI v1). **Not** in the default build: only included by `--all-features` / the full release binary | `hooks.*.wasm_path` / `wasm_inline` in `loadbench.yaml` (`validate`, `run`, `schedule`, `coordinator --spec`), `mcp --allow-wasm` |
 | `llm` | LLM streaming decoders (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_sse`, `custom_sse`) with server `usage` + `ceil(chars/4)` token fallback, TTFT/ITL/TPOT telemetry, `sse.llm` prompt presets, native `sse.agentic_loop` tool calling, and the nano-USD cost ledger; implies `protocols` | `kind: llm`, `sse.profile` / `sse.llm` / `sse.agentic_loop` steps and `pricing:` (`validate`, `run`, `schedule`, `find-limit`, `coordinator --spec`), `--max-cost-usd`, `mcp --allow-external-llm` |
 | `tui` | Live `ratatui` terminal UI (`--tui`, auto-disabled on non-TTY) | `run --tui` |
-| `dashboard` | Embedded `axum` + `rust-embed` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |
+| `dashboard` | Embedded `axum` SPA (`loadbench ui`) + `RunHistoryStore` | `ui` |
 
 ---
 

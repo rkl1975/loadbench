@@ -20,7 +20,6 @@ tui = ["dep:ratatui", "dep:crossterm"]
 dashboard = [
     "dep:axum",
     "dep:hyper-util",
-    "dep:rust-embed",
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:serde",
@@ -50,7 +49,6 @@ loadbench-importers = { path = "../loadbench-importers" }
 loadbench-mcp = { path = "../loadbench-mcp", optional = true }
 loadbench-report = { path = "../loadbench-report" }
 ratatui = { workspace = true, optional = true }
-rust-embed = { version = "8", optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

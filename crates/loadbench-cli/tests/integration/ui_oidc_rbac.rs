@@ -610,11 +610,18 @@ fn run_matrix(use_tls: bool) {
 /// (`Max-Age` = exp - now, server-side expiry check) and is `Secure` when served over TLS.
 fn run_sse_cookie_expiry(use_tls: bool) {
     let keys = Keys::new();
+    let dash = start_dashboard(use_tls, &keys);
+    let subsec_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .subsec_millis();
+    if subsec_ms > 700 {
+        std::thread::sleep(Duration::from_millis(u64::from(1005 - subsec_ms)));
+    }
     let exp = now() + 2;
     let mut short = claims(json!(["viewer"]));
     short["exp"] = json!(exp);
     let short = token(&keys.es, ES_KID, &short);
-    let dash = start_dashboard(use_tls, &keys);
 
     let (s, head) = dash.get_head(
         "/api/session",

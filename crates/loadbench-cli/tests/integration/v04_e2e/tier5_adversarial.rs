@@ -1326,7 +1326,7 @@ phases:
   - name: "p1"
     executor: "constant-arrival-rate"
     rate: 20
-    duration: "200ms"
+    duration: "500ms"
 scenarios:
   - name: "s1"
     steps:

@@ -177,6 +177,110 @@ fn loopback_policy(port: u16) -> SsrfPolicy {
     }
 }
 
+async fn spawn_fixed_range_response_server(
+    status: StatusCode,
+    content_range: Option<String>,
+    body: Vec<u8>,
+) -> MockRangeServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let range_requests = Arc::new(AtomicU64::new(0));
+    let bytes_served = Arc::new(AtomicU64::new(0));
+    let body = Bytes::from(body);
+    let content_range = content_range.map(Arc::new);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body = body.clone();
+            let content_range = content_range.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let body = body.clone();
+                    let content_range = content_range.clone();
+                    async move {
+                        let mut builder = Response::builder()
+                            .status(status)
+                            .header(CONTENT_LENGTH, body.len().to_string());
+                        if let Some(cr) = content_range.as_deref() {
+                            builder = builder.header(CONTENT_RANGE, cr);
+                        }
+                        Ok::<_, Infallible>(builder.body(Full::new(body)).unwrap())
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    MockRangeServer {
+        addr,
+        range_requests,
+        bytes_served,
+        _task: task,
+    }
+}
+
+fn fixed_range_store(addr: SocketAddr) -> HttpRangeStore {
+    HttpRangeStore::new(
+        format!("http://127.0.0.1:{}/data.bin", addr.port()),
+        loopback_policy(addr.port()),
+    )
+    .expect("fixed range store")
+}
+
+#[tokio::test]
+async fn range_get_returns_requested_bytes_for_exact_206() {
+    let data = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+    let mut routes = HashMap::new();
+    routes.insert("/data.bin".to_string(), data);
+    let srv = spawn_mock_range_server(routes).await;
+    let store = fixed_range_store(srv.addr);
+
+    let got = store.get_range(5, 12).await.expect("exact range");
+    assert_eq!(got.as_ref(), b"56789ab");
+}
+
+#[tokio::test]
+#[ignore = "known bug: get_range ignores Content-Range and can return bytes from the wrong object offsets"]
+async fn range_get_rejects_content_range_start_mismatch() {
+    let srv = spawn_fixed_range_response_server(
+        StatusCode::PARTIAL_CONTENT,
+        Some("bytes 0-9/100".to_string()),
+        b"0123456789".to_vec(),
+    )
+    .await;
+    let store = fixed_range_store(srv.addr);
+
+    let result = store.get_range(10, 20).await;
+    assert!(
+        result.is_err(),
+        "a 206 for bytes 0-9 must not satisfy a request for bytes 10-19: {result:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "known bug: get_range accepts malformed 206 responses without Content-Range"]
+async fn range_get_rejects_206_without_content_range() {
+    let srv = spawn_fixed_range_response_server(
+        StatusCode::PARTIAL_CONTENT,
+        None,
+        b"0123456789".to_vec(),
+    )
+    .await;
+    let store = fixed_range_store(srv.addr);
+
+    let result = store.get_range(10, 20).await;
+    assert!(
+        result.is_err(),
+        "a 206 without Content-Range cannot be matched to the requested bytes: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn compressed_gz_and_zst_remote_objects_fail_with_exit_3() {
     for uri in [

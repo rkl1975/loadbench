@@ -4,8 +4,8 @@
 - **Date:** 2026-12-20
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0017`, `ADR-0019`
-- **Related Issues / PRs:** Epics #420, #424 (Stories #421, #422, #423, #425, Milestone M17 / `v1.0.8`); post-M17 maintainer issue #426 (ordered after M16 #368)
-- **Affected Subsystems:** `.config/nextest.toml`, `justfile`, `.github/workflows/ci.yml`, `crates/loadbench-cli/tests/integration/`, `crates/loadbench-cluster/tests/integration/`, `crates/loadbench-core/tests/integration/`, `crates/loadbench-core/src/engine/pacer_tests.rs`, `docs/architecture-and-contributing.md`
+- **Related Issues / PRs:** Epics #420, #424 (Stories #421, #422, #423, #428, #429, #430, #431, #425, Milestone M17 / `v1.0.8`); post-M17 maintainer issue #426 (ordered after M16 #368)
+- **Affected Subsystems:** `.config/nextest.toml`, `justfile`, `.github/workflows/ci.yml`, `crates/loadbench-cli/tests/integration/` (`find_limit_e2e.rs`, `ui_oidc_rbac.rs`, `ui_attach_multiprocess.rs`, `v04_e2e/tier2_negative/hooks.rs`, `v04_e2e/tier5_adversarial.rs`), `crates/loadbench-cluster/tests/integration/` (`protocols_e2e.rs`, `feeder_shard_tests.rs`, `ceiling_presence_tests.rs`, `control_plane_tests.rs`), `crates/loadbench-core/tests/integration/pacer_control.rs`, `crates/loadbench-core/src/engine/pacer_tests.rs`, `docs/architecture-and-contributing.md`
 
 ---
 
@@ -37,7 +37,15 @@ M16 (`ADR-0020`) only extracts inline `#[cfg(test)]` modules into sibling `*_tes
 ## 3. Considered Options
 
 1. **Option 1 (Chosen):** Two-wave M17 milestone (ordered after M16 `#368`) plus post-M17 maintainer issue `#426`:
-   - Wave 1 (`F1` `#420`): tighten multi-second waits and replace fixed sleeps with readiness polling across disjoint test trees in `loadbench-cli` (`#421`), `loadbench-cluster` (`#422`), and `loadbench-core` (`#423`).
+   - Wave 1 (`F1` `#420`): 7 single-focus stories tightening multi-second waits and replacing fixed sleeps with readiness polling across strictly disjoint test files:
+     - `#421`: `loadbench-cli` `find_limit_e2e.rs` (`23.37s` -> `<= 6s`).
+     - `#428`: `loadbench-cli` `ui_oidc_rbac.rs` + `ui_attach_multiprocess.rs` (`11.05s` -> `<= 4s`; `ui_oidc_rbac` `<= 3s`).
+     - `#429`: `loadbench-cli` `v04_e2e` tail outliers (`t2_a8_03`, `t5_12`, `t5_17`) in `v04_e2e/tier2_negative/hooks.rs` + `v04_e2e/tier5_adversarial.rs` (`15.72s` -> `<= 6s`; `t2_a8_03` `<= 2.5s`).
+     - `#422`: `loadbench-cluster` `protocols_e2e.rs` (`12.60s` -> `<= 5s`).
+     - `#430`: `loadbench-cluster` `feeder_shard_tests.rs` (`6.33s` -> `<= 3s`).
+     - `#431`: `loadbench-cluster` `ceiling_presence_tests.rs` + `control_plane_tests.rs` (`9.90s` -> `<= 4.5s`).
+     - `#423`: `loadbench-core` `pacer_control.rs` + `engine/pacer_tests.rs` (`16.64s` -> `<= 8s`).
+     - Lower-ROI suites (`replay_e2e`, `mtls_lease`, `sharding_rebalance`, `secret_rotation`, `auth_token_integration`, `llm_integration`) are excluded from Wave 1 and handled via Wave-2 un-serialization (`#425`).
    - Wave 2 (`F2` `#424` / `#425`): audit all 26 `serial` modules and 4 `num-test-threads` overrides in `.config/nextest.toml`, un-serializing safe ephemeral-port (`127.0.0.1:0`) modules verified under `--stress-count 3`.
    - Post-M17 maintainer PR (`#426`): auto-size `NEXTEST_TEST_THREADS` in `justfile` (CPU-derived, capped at `8`), narrow `just verify`'s `--no-default-features` test leg to `--lib` + slim feature-gate checks (retaining the full slim integration suite in `just verify-matrix` and `.github/workflows/ci.yml` `mode: full`), and mark `ADR-0023` `Accepted`.
 2. **Option 2:** Only raise `NEXTEST_TEST_THREADS` in `justfile` without changing `.config/nextest.toml` or test sleeps.
@@ -51,7 +59,7 @@ M16 (`ADR-0020`) only extracts inline `#[cfg(test)]` modules into sibling `*_tes
 
 - **Positive:**
   - Targets `<= 45s` full nextest wall time (down from `118.19s`) and `<= 65s` combined `just verify` test time (down from `191.4s`).
-  - Wave 1 stories (`#421`, `#422`, `#423`) own strictly disjoint files for parallel execution; Wave 2 (`#425`) runs after final timings land so stress testing reflects real concurrency.
+  - Wave 1 stories (`#421`, `#422`, `#423`, `#428`, `#429`, `#430`, `#431`) own strictly disjoint files for parallel execution; Wave 2 (`#425`) runs after final timings land so stress testing reflects real concurrency.
   - Preserves every test case, security assertion, and full slim integration test coverage (`just verify-matrix` and CI `mode: full`).
 - **Negative / Trade-offs:**
   - Running safe loopback tests concurrently increases peak local CPU/socket usage slightly; capped via `NEXTEST_TEST_THREADS` (<= `8`) and still keeps `num-test-threads` full barriers on microsecond-precision pacer, benchmark, and H3 tests.
@@ -77,7 +85,7 @@ M16 (`ADR-0020`) only extracts inline `#[cfg(test)]` modules into sibling `*_tes
 ## 6. Verification & Rollback Plan
 
 - **Verification:**
-  - Each Wave 1 story (`#421`, `#422`, `#423`) runs `just test-fast`, `python3 scripts/lint-invariants.py`, and `--stress-count 3` on its owned suites.
+  - Each Wave 1 story (`#421`, `#422`, `#423`, `#428`, `#429`, `#430`, `#431`) runs `just test-fast`, `python3 scripts/lint-invariants.py`, and `--stress-count 3` on its owned suites.
   - Wave 2 (`#425`) runs `NEXTEST_TEST_THREADS=8 cargo nextest run --workspace --exclude loadbench-operator --all-features --stress-count 3`, `python3 scripts/check-hygiene.py` (nextest binary parity), `python3 scripts/check-site.py`, and `python3 scripts/lint-invariants.py`.
   - Maintainer PR `#426` verifies `KEEP_CACHE=1 just verify` (`<= 65s` combined test runtime), `just verify-matrix` / CI `mode: full` parity, and `just hygiene` with `ADR-0023` status `Accepted`.
 - **Rollback / Migration:**

@@ -18,7 +18,6 @@ protocols = [
     "dep:prost-reflect",
     "dep:prost-types",
     "dep:protox",
-    "dep:tokio-stream",
     "dep:tonic",
     "dep:tonic-reflection",
     "dep:tower-service",
@@ -36,8 +35,6 @@ bytes.workspace = true
 cap-std = { workspace = true, optional = true }
 cookie_store.workspace = true
 csv.workspace = true
-fake.workspace = true
-flate2.workspace = true
 futures-util = { workspace = true, optional = true }
 governor.workspace = true
 h3 = { version = "0.0.8", optional = true }
@@ -59,7 +56,6 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rand.workspace = true
 ring.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 saphyr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -68,7 +64,6 @@ snap = { version = "1.1", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-tokio-stream = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 tonic-reflection = { version = "0.14", default-features = false, optional = true }
@@ -84,6 +79,8 @@ proptest.workspace = true
 # `test-util` enables `tokio::time::pause()` for the simulated-clock LLM suite (#114); no new crate.
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
+rustls-pki-types.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["router"] }
 tonic-reflection = { version = "0.14", default-features = false, features = ["server"] }
 wat.workspace = true

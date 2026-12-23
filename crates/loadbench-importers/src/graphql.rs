@@ -1,9 +1,7 @@
 //! GraphQL query/mutation + variables JSON payload builder and `loadbench.yaml` importer helper.
 
-use std::collections::BTreeSet;
-use std::fmt::Write as _;
-
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 use super::common::{
@@ -12,7 +10,7 @@ use super::common::{
 };
 use super::curl::{
     CurlImportError, HttpMethod, build_path_and_query, parse_url, rewrite_sensitive_header,
-    upsert_header, write_yaml_value, yaml_quote,
+    upsert_header,
 };
 use super::graphql_schema::{GraphQlSchema, MAX_SCHEMA_BYTES, RootOperation};
 
@@ -337,44 +335,28 @@ pub fn import_graphql(
     }
 
     let step_name = infer_operation_name(query).unwrap_or_else(|| "graphql_request".to_string());
-
-    let mut out = String::new();
-    let _ = writeln!(out, "version: \"1\"");
-    let _ = writeln!(out, "kind: \"http\"");
-    let _ = writeln!(
-        out,
-        "target: {}",
-        yaml_quote(&strip_userinfo(&parsed.target))
+    let scenarios = [ImportedScenario {
+        name: "imported_graphql".to_string(),
+        weight: None,
+        steps: vec![ImportedStep {
+            name: step_name,
+            method: HttpMethod::Post,
+            path: path_and_query,
+            headers,
+            body: Some(ImportedBody::Json(payload)),
+            checks: Vec::new(),
+        }],
+    }];
+    let allow_hosts = BTreeSet::from([parsed.host]);
+    let yaml = render_http_spec(
+        &strip_userinfo(&parsed.target),
+        &allow_hosts,
+        &[],
+        &scenarios,
     );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "safety:");
-    let _ = writeln!(out, "  allow_hosts: [{}]", yaml_quote(&parsed.host));
-    let _ = writeln!(out);
-    let _ = writeln!(out, "phases:");
-    let _ = writeln!(out, "  - name: \"default\"");
-    let _ = writeln!(out, "    executor: \"constant-arrival-rate\"");
-    let _ = writeln!(out, "    rate: 10");
-    let _ = writeln!(out, "    duration: \"30s\"");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "scenarios:");
-    let _ = writeln!(out, "  - name: \"imported_graphql\"");
-    let _ = writeln!(out, "    steps:");
-    let _ = writeln!(out, "      - name: {}", yaml_quote(&step_name));
-    let _ = writeln!(
-        out,
-        "        {}: {}",
-        HttpMethod::Post.yaml_key(),
-        yaml_quote(&path_and_query)
-    );
-    let _ = writeln!(out, "        headers:");
-    for (k, v) in &headers {
-        let _ = writeln!(out, "          {}: {}", yaml_quote(k), yaml_quote(v));
-    }
-    let _ = writeln!(out, "        json:");
-    write_yaml_value(&mut out, &payload, 10);
 
     Ok(GraphQlImportResult {
-        yaml: out,
+        yaml,
         required_env_vars: env_vars.into_iter().collect(),
     })
 }

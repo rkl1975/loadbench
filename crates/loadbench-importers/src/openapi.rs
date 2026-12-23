@@ -2,16 +2,16 @@
 //! security scheme extraction into `${ENV_VAR}` placeholders.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::Write as _;
 use std::path::Path;
 
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use serde_json::{Map, Number, Value};
 use thiserror::Error;
 
+use super::common::{ImportedBody, ImportedScenario, ImportedStep, render_http_spec};
 use super::curl::{
     CurlImportError, HttpMethod, build_path_and_query, parse_url, rewrite_sensitive_header,
-    upsert_header, write_yaml_value, yaml_quote,
+    upsert_header,
 };
 
 /// Errors returned when parsing or converting an OpenAPI 3.x specification.
@@ -65,15 +65,6 @@ enum SecurityKind {
     ApiKeyHeader { name: String, env_var: String },
     ApiKeyQuery { name: String, env_var: String },
     ApiKeyCookie { name: String, env_var: String },
-}
-
-struct ImportedStep {
-    name: String,
-    method: HttpMethod,
-    path_and_query: String,
-    headers: Vec<(String, String)>,
-    json_body: Option<Value>,
-    raw_body: Option<String>,
 }
 
 const SUPPORTED_METHODS: [(&str, HttpMethod); 5] = [
@@ -189,10 +180,12 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
             steps.push(ImportedStep {
                 name: step_name,
                 method: http_method,
-                path_and_query,
+                path: path_and_query,
                 headers,
-                json_body,
-                raw_body,
+                body: json_body
+                    .map(ImportedBody::Json)
+                    .or_else(|| raw_body.map(ImportedBody::Raw)),
+                checks: Vec::new(),
             });
         }
     }
@@ -209,11 +202,18 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "imported_openapi".to_string());
 
-    let yaml = render_openapi_yaml(&target, &host, &scenario_name, &steps);
+    let imported_steps = steps.len();
+    let scenarios = [ImportedScenario {
+        name: scenario_name,
+        weight: None,
+        steps,
+    }];
+    let allow_hosts = BTreeSet::from([host]);
+    let yaml = render_http_spec(&target, &allow_hosts, &[], &scenarios);
     Ok(OpenApiImportResult {
         yaml,
         required_env_vars: env_vars.into_iter().collect(),
-        imported_steps: steps.len(),
+        imported_steps,
     })
 }
 
@@ -874,55 +874,6 @@ fn sanitize_env_name(raw: &str) -> String {
         }
     }
     out.trim_matches('_').to_string()
-}
-
-fn render_openapi_yaml(
-    target: &str,
-    host: &str,
-    scenario_name: &str,
-    steps: &[ImportedStep],
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "version: \"1\"");
-    let _ = writeln!(out, "kind: \"http\"");
-    let _ = writeln!(out, "target: {}", yaml_quote(target));
-    let _ = writeln!(out);
-    let _ = writeln!(out, "safety:");
-    let _ = writeln!(out, "  allow_hosts: [{}]", yaml_quote(host));
-    let _ = writeln!(out);
-    let _ = writeln!(out, "phases:");
-    let _ = writeln!(out, "  - name: \"default\"");
-    let _ = writeln!(out, "    executor: \"constant-arrival-rate\"");
-    let _ = writeln!(out, "    rate: 10");
-    let _ = writeln!(out, "    duration: \"30s\"");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "scenarios:");
-    let _ = writeln!(out, "  - name: {}", yaml_quote(scenario_name));
-    let _ = writeln!(out, "    steps:");
-
-    for step in steps {
-        let _ = writeln!(out, "      - name: {}", yaml_quote(&step.name));
-        let _ = writeln!(
-            out,
-            "        {}: {}",
-            step.method.yaml_key(),
-            yaml_quote(&step.path_and_query)
-        );
-        if !step.headers.is_empty() {
-            let _ = writeln!(out, "        headers:");
-            for (k, v) in &step.headers {
-                let _ = writeln!(out, "          {}: {}", yaml_quote(k), yaml_quote(v));
-            }
-        }
-        if let Some(json_val) = &step.json_body {
-            let _ = writeln!(out, "        json:");
-            write_yaml_value(&mut out, json_val, 10);
-        } else if let Some(body) = &step.raw_body {
-            let _ = writeln!(out, "        body: {}", yaml_quote(body));
-        }
-    }
-
-    out
 }
 
 #[cfg(test)]

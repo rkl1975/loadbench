@@ -2,16 +2,16 @@
 //! placeholders.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
+use super::common::{ImportedBody, ImportedScenario, ImportedStep, render_http_spec};
 use super::curl::{
     CurlImportError, HttpMethod, build_path_and_query, header_is_json, parse_url,
-    rewrite_sensitive_header, upsert_header, write_yaml_value, yaml_quote,
+    rewrite_sensitive_header, upsert_header,
 };
 
 /// Errors returned when parsing or converting a HAR 1.2 archive.
@@ -102,15 +102,6 @@ struct HarParam {
     value: String,
 }
 
-struct ImportedStep {
-    name: String,
-    method: HttpMethod,
-    target_or_path: String,
-    headers: Vec<(String, String)>,
-    json_body: Option<Value>,
-    raw_body: Option<String>,
-}
-
 fn is_ignored_har_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.starts_with(':')
@@ -168,10 +159,12 @@ pub fn import_har_str(input: &str) -> Result<HarImportResult, HarImportError> {
         steps.push(ImportedStep {
             name: format!("step_{step_num}"),
             method,
-            target_or_path,
+            path: target_or_path,
             headers,
-            json_body,
-            raw_body,
+            body: json_body
+                .map(ImportedBody::Json)
+                .or_else(|| raw_body.map(ImportedBody::Raw)),
+            checks: Vec::new(),
         });
     }
 
@@ -179,11 +172,17 @@ pub fn import_har_str(input: &str) -> Result<HarImportResult, HarImportError> {
         return Err(HarImportError::EmptyArchive);
     };
 
-    let yaml = render_har_yaml(&target, &allow_hosts, &steps);
+    let imported_steps = steps.len();
+    let scenarios = [ImportedScenario {
+        name: "imported_har".to_string(),
+        weight: None,
+        steps,
+    }];
+    let yaml = render_http_spec(&target, &allow_hosts, &[], &scenarios);
     Ok(HarImportResult {
         yaml,
         required_env_vars: env_vars.into_iter().collect(),
-        imported_steps: steps.len(),
+        imported_steps,
     })
 }
 
@@ -225,51 +224,6 @@ fn extract_post_data(
     }
 
     (None, None)
-}
-
-fn render_har_yaml(target: &str, allow_hosts: &BTreeSet<String>, steps: &[ImportedStep]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "version: \"1\"");
-    let _ = writeln!(out, "kind: \"http\"");
-    let _ = writeln!(out, "target: {}", yaml_quote(target));
-    let _ = writeln!(out);
-    let _ = writeln!(out, "safety:");
-    let hosts: Vec<String> = allow_hosts.iter().map(|h| yaml_quote(h)).collect();
-    let _ = writeln!(out, "  allow_hosts: [{}]", hosts.join(", "));
-    let _ = writeln!(out);
-    let _ = writeln!(out, "phases:");
-    let _ = writeln!(out, "  - name: \"default\"");
-    let _ = writeln!(out, "    executor: \"constant-arrival-rate\"");
-    let _ = writeln!(out, "    rate: 10");
-    let _ = writeln!(out, "    duration: \"30s\"");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "scenarios:");
-    let _ = writeln!(out, "  - name: \"imported_har\"");
-    let _ = writeln!(out, "    steps:");
-
-    for step in steps {
-        let _ = writeln!(out, "      - name: {}", yaml_quote(&step.name));
-        let _ = writeln!(
-            out,
-            "        {}: {}",
-            step.method.yaml_key(),
-            yaml_quote(&step.target_or_path)
-        );
-        if !step.headers.is_empty() {
-            let _ = writeln!(out, "        headers:");
-            for (k, v) in &step.headers {
-                let _ = writeln!(out, "          {}: {}", yaml_quote(k), yaml_quote(v));
-            }
-        }
-        if let Some(json_val) = &step.json_body {
-            let _ = writeln!(out, "        json:");
-            write_yaml_value(&mut out, json_val, 10);
-        } else if let Some(body) = &step.raw_body {
-            let _ = writeln!(out, "        body: {}", yaml_quote(body));
-        }
-    }
-
-    out
 }
 
 #[cfg(test)]

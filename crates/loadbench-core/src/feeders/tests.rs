@@ -446,6 +446,39 @@ fn template_compiler_and_generators_render_correctly() {
 }
 
 #[test]
+fn email_generator_is_rfc2606_safe_and_deterministic_with_rng() {
+    let tpl = CompiledTemplate::compile("{{email()}}").expect("compile email template");
+    let mut rng_a = StdRng::seed_from_u64(42);
+    let mut rng_b = StdRng::seed_from_u64(42);
+
+    let first = tpl
+        .render_with_rng(|_| None, &mut rng_a)
+        .expect("render first");
+    let replay = tpl
+        .render_with_rng(|_| None, &mut rng_b)
+        .expect("render replay");
+    let second = tpl
+        .render_with_rng(|_| None, &mut rng_a)
+        .expect("render second");
+
+    assert_eq!(first, replay);
+    assert_ne!(first, second);
+    for addr in [&first, &second] {
+        let (local, domain) = addr.split_once('@').expect("contains @");
+        let hex = local.strip_prefix("user-").expect("user- prefix");
+        assert_eq!(hex.len(), 16);
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert!(matches!(
+            domain,
+            "example.com" | "example.org" | "example.net"
+        ));
+    }
+}
+
+#[test]
 fn template_compiler_rejects_invalid_syntax_and_args() {
     assert!(matches!(
         CompiledTemplate::compile("hello {{unclosed"),

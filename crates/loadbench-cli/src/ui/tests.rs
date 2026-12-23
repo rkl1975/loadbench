@@ -8,7 +8,7 @@ use loadbench_core::safety::{OperatorPolicy, Redactor};
 use loadbench_report::{ReportError, RunHistoryStore, RunReport};
 
 use super::auth::{MAX_SSE_SESSION_TICKETS, SseTicketStore, sse_cookie_header};
-use super::routes::{UiAssets, build_router};
+use super::routes::{build_router, embedded_asset};
 use super::server::{
     DashboardConfig, DashboardState, LiveMetricsEvent, WorkerHealthSnapshot, config_from_args,
 };
@@ -940,8 +940,8 @@ fn try_new_and_execute_ui_fail_loudly_on_invalid_runs_dir_or_corrupt_index() {
 
 #[test]
 fn embedded_index_html_avoids_unsafe_innerhtml_and_includes_escape_helper() {
-    let asset = UiAssets::get("index.html").expect("index.html embedded");
-    let html = std::str::from_utf8(asset.data.as_ref()).expect("valid UTF-8 index.html");
+    let (_mime, bytes) = embedded_asset("index.html").expect("index.html embedded");
+    let html = std::str::from_utf8(bytes).expect("valid UTF-8 index.html");
     assert!(html.contains("function escapeHtml("));
     assert!(html.contains("document.createElement("));
     assert!(html.contains(".textContent"));
@@ -953,8 +953,8 @@ fn embedded_index_html_avoids_unsafe_innerhtml_and_includes_escape_helper() {
 
 #[test]
 fn embedded_index_html_meets_a11y_and_session_gating_requirements() {
-    let asset = UiAssets::get("index.html").expect("index.html embedded");
-    let html = std::str::from_utf8(asset.data.as_ref()).expect("valid UTF-8 index.html");
+    let (_mime, bytes) = embedded_asset("index.html").expect("index.html embedded");
+    let html = std::str::from_utf8(bytes).expect("valid UTF-8 index.html");
 
     // Low-6: <main> landmark placed between </header> and <footer>
     let header_end = html.find("</header>").expect("</header>");

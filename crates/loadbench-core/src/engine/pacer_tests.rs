@@ -169,7 +169,7 @@ async fn open_loop_slot_exhaustion_increments_dropped_iterations() {
     let summary = run_phase(
         PhaseSchedule::ConstantArrivalRate {
             rate: 100.0,
-            duration: Duration::from_millis(250),
+            duration: Duration::from_millis(100),
             max_in_flight: 2,
         },
         PacerConfig::default(),
@@ -180,7 +180,7 @@ async fn open_loop_slot_exhaustion_increments_dropped_iterations() {
             async move {
                 let now = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
                 max_c.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 cur_c.fetch_sub(1, Ordering::SeqCst);
             }
         },
@@ -207,11 +207,11 @@ async fn open_loop_10k_iter_per_sec_sharded_accuracy_and_p99_lag() {
     let max_lag_ref = Arc::clone(&max_lag_us);
     let over_5ms_ref = Arc::clone(&over_5ms);
 
-    // 10,000 iter/s for 500ms => 5,000 expected iterations.
+    // 10,000 iter/s for 200ms => 2,000 expected iterations.
     let summary = run_phase(
         PhaseSchedule::ConstantArrivalRate {
             rate: 10_000.0,
-            duration: Duration::from_millis(500),
+            duration: Duration::from_millis(200),
             max_in_flight: 512,
         },
         PacerConfig::default(),
@@ -231,10 +231,10 @@ async fn open_loop_10k_iter_per_sec_sharded_accuracy_and_p99_lag() {
     .await;
 
     let total = summary.dispatched_iterations + summary.dropped_iterations;
-    // Within ±1% of 5,000 iterations (4,950..=5,050).
+    // Within ±1% of 2,000 iterations (1,980..=2,020).
     assert!(
-        (4_950..=5_050).contains(&total),
-        "expected ~5000 iterations within ±1%, got total={total} (dispatched={}, dropped={})",
+        (1_980..=2_020).contains(&total),
+        "expected ~2000 iterations within ±1%, got total={total} (dispatched={}, dropped={})",
         summary.dispatched_iterations,
         summary.dropped_iterations
     );
@@ -259,14 +259,14 @@ async fn closed_loop_constant_and_ramping_vus() {
     let summary = run_phase(
         PhaseSchedule::ConstantVus {
             vus: 4,
-            duration: Duration::from_millis(80),
+            duration: Duration::from_millis(32),
         },
         PacerConfig::default(),
         rx.clone(),
         |ctx| async move {
             assert!(ctx.scheduled_at.is_none());
             assert_eq!(ctx.clock.dispatch_lag(), Duration::ZERO);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(4)).await;
         },
     )
     .await;
@@ -277,13 +277,13 @@ async fn closed_loop_constant_and_ramping_vus() {
         PhaseSchedule::RampingVus {
             start_vus: 1,
             end_vus: 4,
-            duration: Duration::from_millis(80),
+            duration: Duration::from_millis(32),
         },
         PacerConfig::default(),
         rx,
         |ctx| async move {
             assert!(ctx.scheduled_at.is_none());
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(4)).await;
         },
     )
     .await;
@@ -316,7 +316,7 @@ async fn open_loop_two_stage_cancel_drains_on_dispatch_and_aborts_on_force() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             let _ = dispatch_tx.send(true);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(8)).await;
             let _ = force_tx.send(true);
         });
 
@@ -338,7 +338,7 @@ async fn open_loop_two_stage_cancel_drains_on_dispatch_and_aborts_on_force() {
         stopper.await.unwrap();
 
         assert!(
-            t0.elapsed() < Duration::from_millis(300),
+            t0.elapsed() < Duration::from_millis(120),
             "force_cancel must abort stalled open-loop tasks promptly (took {:?})",
             t0.elapsed()
         );
@@ -516,10 +516,10 @@ async fn open_loop_pause_stops_dispatch_and_resume_has_no_burst_or_co_skew() {
     let (control_tx, control_rx) = watch::channel(PacerControl::default());
 
     let controller = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let paused_at = Instant::now();
         control_tx.send_modify(|c| c.paused = true);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let resumed_at = Instant::now();
         control_tx.send_modify(|c| c.paused = false);
         (paused_at, resumed_at, control_tx)
@@ -529,7 +529,7 @@ async fn open_loop_pause_stops_dispatch_and_resume_has_no_burst_or_co_skew() {
     let summary = run_phase_controlled(
         PhaseSchedule::ConstantArrivalRate {
             rate: 100.0,
-            duration: Duration::from_millis(1_200),
+            duration: Duration::from_millis(480),
             max_in_flight: 64,
         },
         PacerConfig::default(),
@@ -548,20 +548,20 @@ async fn open_loop_pause_stops_dispatch_and_resume_has_no_burst_or_co_skew() {
         0,
         "no dispatch while paused"
     );
-    // 100 rps over 200 ms ~= 20; a catch-up burst would add the ~50 skipped arrivals.
-    let after = count_between(&log, resumed_at, resumed_at + Duration::from_millis(200));
-    assert!(after <= 26, "resume must not burst (saw {after} in 200 ms)");
+    // 100 rps over 80 ms ~= 8; a catch-up burst would add the ~20 skipped arrivals.
+    let after = count_between(&log, resumed_at, resumed_at + Duration::from_millis(80));
+    assert!(after <= 10, "resume must not burst (saw {after} in 80 ms)");
     // Every arrival is dispatched exactly once and the phase end was shifted by the pause.
-    assert_eq!(summary.dispatched_iterations, 120);
+    assert_eq!(summary.dispatched_iterations, 48);
     assert!(
-        t0.elapsed() >= Duration::from_millis(1_650),
+        t0.elapsed() >= Duration::from_millis(660),
         "{:?}",
         t0.elapsed()
     );
     // CO: dispatch lag after resume excludes the pause.
     for (iter_start, scheduled_at) in log.iter().filter(|(t, _)| *t >= resumed_at) {
         let lag = iter_start.saturating_duration_since(scheduled_at.unwrap());
-        assert!(lag < Duration::from_millis(60), "post-resume lag {lag:?}");
+        assert!(lag < Duration::from_millis(30), "post-resume lag {lag:?}");
     }
 }
 
@@ -573,10 +573,10 @@ async fn open_loop_rate_override_scales_up_and_down_smoothly() {
     let (control_tx, control_rx) = watch::channel(PacerControl::default());
 
     let controller = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let up_at = Instant::now();
         control_tx.send_modify(|c| c.rate_override = Some(200.0));
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(240)).await;
         let down_at = Instant::now();
         control_tx.send_modify(|c| c.rate_override = Some(20.0));
         (up_at, down_at, control_tx)
@@ -585,7 +585,7 @@ async fn open_loop_rate_override_scales_up_and_down_smoothly() {
     run_phase_controlled(
         PhaseSchedule::ConstantArrivalRate {
             rate: 50.0,
-            duration: Duration::from_millis(1_600),
+            duration: Duration::from_millis(640),
             max_in_flight: 64,
         },
         PacerConfig::default(),
@@ -599,19 +599,16 @@ async fn open_loop_rate_override_scales_up_and_down_smoothly() {
     let log = log.lock().unwrap().clone();
 
     let ms = Duration::from_millis;
-    // Switch-over is smooth: first 50 ms at 200 rps ~= 10 (no burst).
-    let switch = count_between(&log, up_at, up_at + ms(50));
-    assert!(switch <= 14, "no burst at override (saw {switch})");
-    let high = count_between(&log, up_at + ms(50), up_at + ms(550));
+    // Switch-over is smooth: first 20 ms at 200 rps ~= 4 (no burst).
+    let switch = count_between(&log, up_at, up_at + ms(20));
+    assert!(switch <= 6, "no burst at override (saw {switch})");
+    let high = count_between(&log, up_at + ms(20), up_at + ms(220));
     assert!(
-        (80..=120).contains(&high),
-        "200 rps over 0.5 s ~= 100, saw {high}"
+        (32..=48).contains(&high),
+        "200 rps over 0.2 s ~= 40, saw {high}"
     );
-    let low = count_between(&log, down_at + ms(50), down_at + ms(550));
-    assert!(
-        (6..=14).contains(&low),
-        "20 rps over 0.5 s ~= 10, saw {low}"
-    );
+    let low = count_between(&log, down_at + ms(20), down_at + ms(220));
+    assert!((3..=5).contains(&low), "20 rps over 0.2 s ~= 4, saw {low}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -640,7 +637,7 @@ async fn dispatch_cancel_wins_while_paused_for_open_and_closed_loop() {
             rate_override: None,
         });
         let stopper = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
             let _ = dispatch_tx.send(true);
         });
         let t0 = Instant::now();
@@ -677,7 +674,7 @@ async fn closed_loop_rate_override_caps_iteration_starts() {
     let summary = run_phase_controlled(
         PhaseSchedule::ConstantVus {
             vus: 4,
-            duration: Duration::from_millis(500),
+            duration: Duration::from_millis(200),
         },
         PacerConfig::default(),
         dispatch_rx,
@@ -686,9 +683,9 @@ async fn closed_loop_rate_override_caps_iteration_starts() {
         recording_handler(Arc::clone(&log)),
     )
     .await;
-    // 40 rps over 0.5 s ~= 20 starts (unthrottled no-op handlers would run far more).
+    // 40 rps over 0.2 s ~= 8 starts (unthrottled no-op handlers would run far more).
     assert!(
-        (15..=25).contains(&summary.dispatched_iterations),
+        (6..=10).contains(&summary.dispatched_iterations),
         "dispatched {}",
         summary.dispatched_iterations
     );
@@ -747,7 +744,7 @@ async fn open_loop_resumes_after_tiny_override_is_raised_and_lasts_full_phase() 
     let phase = tokio::spawn(run_phase_controlled(
         PhaseSchedule::ConstantArrivalRate {
             rate: 50.0,
-            duration: Duration::from_millis(1_200),
+            duration: Duration::from_millis(480),
             max_in_flight: 16,
         },
         PacerConfig::default(),
@@ -756,20 +753,20 @@ async fn open_loop_resumes_after_tiny_override_is_raised_and_lasts_full_phase() 
         control_rx,
         recording_handler(Arc::clone(&log)),
     ));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     control_tx.send_modify(|c| c.rate_override = Some(0.01));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let before_raise = log.lock().unwrap().len();
     control_tx.send_modify(|c| c.rate_override = Some(100.0));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let after_raise = log.lock().unwrap().len();
     assert!(
-        after_raise - before_raise >= 15,
+        after_raise - before_raise >= 6,
         "dispatch must resume after raising the override ({before_raise} -> {after_raise})"
     );
     let summary = phase.await.unwrap();
     assert!(
-        started.elapsed() >= Duration::from_millis(1_150),
+        started.elapsed() >= Duration::from_millis(460),
         "phase must last its full duration, ended after {:?}",
         started.elapsed()
     );

@@ -74,7 +74,7 @@ Enabled with `--features dashboard` ([`crates/loadbench-cli/src/ui/`](../crates/
 loadbench ui --bind 127.0.0.1:9090 --runs-dir ~/.loadbench/runs
 ```
 
-- **Zero-CDN Self-Hosted SPA:** Embedded via `rust-embed` with SSE live metrics (`GET /api/events`) and persisted historical runs (`GET /api/runs`, `GET /api/trends`).
+- **Zero-CDN Self-Hosted SPA:** Embedded directly in the binary with SSE live metrics (`GET /api/events`) and persisted historical runs (`GET /api/runs`, `GET /api/trends`).
 - **Persistent `RunHistoryStore` ([`store.rs`](../crates/loadbench-report/src/store.rs)):** Pure-Rust atomic JSON index supporting run tagging (`POST /api/runs/{id}/tag`) and baseline pinning (`POST /api/runs/{id}/pin-baseline`).
 - **Live Control (`v0.8.0`):** the dashboard now has **Pause / Resume** buttons next to scale and stop (`POST /api/pause`, `POST /api/resume`, `409 no_active_run` when idle), a **worker table** (state, RPS, active VUs, last heartbeat), **per-step latency** (p50/p95/p99/max, errors), a redacted **error tail**, and **breaker margins** (`abort_on` error rate, LLM cost cap, thresholds: current vs limit). `GET /api/session` reports the mode (`local` / `coordinator` / `attach`) and which controls are available.
 - **Cluster Dashboards (`v0.8.0`):**

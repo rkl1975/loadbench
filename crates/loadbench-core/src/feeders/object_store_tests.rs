@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::server::conn::http1;
@@ -19,8 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::{FeederConfig, FeederMode, OnExhausted};
-use crate::feeders::{Feeder, FeederError, FeederOptions, FeederOutcome};
-use crate::safety::SsrfPolicy;
+use crate::feeders::{Feeder, FeederError, FeederOptions, FeederOutcome, ObjectStoreAuthOptions};
+use crate::safety::{Redactor, SsrfPolicy};
 
 struct TokioIo(TcpStream);
 
@@ -67,6 +67,15 @@ impl hyper::rt::Write for TokioIo {
     }
 }
 
+enum MockRoute {
+    Data(Vec<u8>),
+    Fixed {
+        content_ranges: Vec<String>,
+        content_type: Option<String>,
+        body: Bytes,
+    },
+}
+
 struct MockRangeServer {
     addr: SocketAddr,
     range_requests: Arc<AtomicU64>,
@@ -80,7 +89,7 @@ impl Drop for MockRangeServer {
     }
 }
 
-async fn spawn_mock_range_server(routes: HashMap<String, Vec<u8>>) -> MockRangeServer {
+async fn spawn_mock_range_server(routes: HashMap<String, MockRoute>) -> MockRangeServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let routes = Arc::new(routes);
@@ -104,7 +113,7 @@ async fn spawn_mock_range_server(routes: HashMap<String, Vec<u8>>) -> MockRangeS
                     let bs = Arc::clone(&bs);
                     async move {
                         let path = req.uri().path().to_string();
-                        let Some(data) = routes.get(&path) else {
+                        let Some(route) = routes.get(&path) else {
                             return Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(StatusCode::NOT_FOUND)
@@ -113,6 +122,37 @@ async fn spawn_mock_range_server(routes: HashMap<String, Vec<u8>>) -> MockRangeS
                             );
                         };
 
+                        if let MockRoute::Fixed {
+                            content_ranges,
+                            content_type,
+                            body,
+                        } = route
+                        {
+                            if req.method() == Method::HEAD {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if req.headers().contains_key(RANGE) {
+                                rr.fetch_add(1, Ordering::Relaxed);
+                            }
+                            bs.fetch_add(body.len() as u64, Ordering::Relaxed);
+                            let mut builder = Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(CONTENT_LENGTH, body.len().to_string());
+                            for content_range in content_ranges {
+                                builder = builder.header(CONTENT_RANGE, content_range.as_str());
+                            }
+                            if let Some(content_type) = content_type {
+                                builder = builder.header(CONTENT_TYPE, content_type.as_str());
+                            }
+                            return Ok(builder.body(Full::new(body.clone())).unwrap());
+                        }
+
+                        let MockRoute::Data(data) = route else {
+                            unreachable!("non-fixed routes are data routes");
+                        };
                         if req.method() == Method::HEAD {
                             return Ok(Response::builder()
                                 .status(StatusCode::OK)
@@ -177,6 +217,226 @@ fn loopback_policy(port: u16) -> SsrfPolicy {
     }
 }
 
+async fn spawn_fixed_range_response_server(
+    content_range: Option<String>,
+    body: Vec<u8>,
+) -> MockRangeServer {
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/data.bin".to_string(),
+        MockRoute::Fixed {
+            content_ranges: content_range.into_iter().collect(),
+            content_type: None,
+            body: Bytes::from(body),
+        },
+    );
+    spawn_mock_range_server(routes).await
+}
+
+fn fixed_range_store(addr: SocketAddr) -> HttpRangeStore {
+    HttpRangeStore::new(
+        format!("http://127.0.0.1:{}/data.bin", addr.port()),
+        loopback_policy(addr.port()),
+    )
+    .expect("fixed range store")
+}
+
+fn assert_invalid_206<T>(result: Result<T, FeederError>, detail: &str) {
+    let err = result.err().expect("response must fail closed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("invalid 206 response"),
+        "expected invalid-206 error containing '{detail}', got: {msg}"
+    );
+    assert!(
+        msg.contains(detail),
+        "expected invalid-206 detail '{detail}', got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn head_len_range_fallback_validates_content_range() {
+    let valid =
+        spawn_fixed_range_response_server(Some("bytes 0-0/36".to_string()), b"0".to_vec()).await;
+    let store = fixed_range_store(valid.addr);
+    assert_eq!(store.head_len().await.expect("valid range probe"), 36);
+
+    let missing = spawn_fixed_range_response_server(None, b"0".to_vec()).await;
+    let store = fixed_range_store(missing.addr);
+    assert_invalid_206(store.head_len().await, "missing Content-Range");
+
+    let unknown_len =
+        spawn_fixed_range_response_server(Some("bytes 0-0/*".to_string()), b"0".to_vec()).await;
+    let store = fixed_range_store(unknown_len.addr);
+    assert_invalid_206(store.head_len().await, "complete length is unknown");
+}
+
+#[tokio::test]
+async fn range_get_rejects_content_range_start_mismatch() {
+    let srv = spawn_fixed_range_response_server(
+        Some("bytes 0-9/100".to_string()),
+        b"0123456789".to_vec(),
+    )
+    .await;
+    let store = fixed_range_store(srv.addr);
+
+    assert_invalid_206(store.get_range(10, 20).await, "starts at byte 0");
+}
+
+#[tokio::test]
+async fn range_get_rejects_206_without_content_range() {
+    let srv = spawn_fixed_range_response_server(None, b"0123456789".to_vec()).await;
+    let store = fixed_range_store(srv.addr);
+
+    assert_invalid_206(store.get_range(10, 20).await, "missing Content-Range");
+}
+
+#[tokio::test]
+async fn range_get_accepts_exact_and_eof_206() {
+    let exact =
+        spawn_fixed_range_response_server(Some("bytes 5-11/36".to_string()), b"56789ab".to_vec())
+            .await;
+    let store = fixed_range_store(exact.addr);
+    let got = store.get_range(5, 12).await.expect("exact range");
+    assert_eq!(got.as_ref(), b"56789ab");
+
+    let eof =
+        spawn_fixed_range_response_server(Some("bytes 30-35/36".to_string()), b"uvwxyz".to_vec())
+            .await;
+    let store = fixed_range_store(eof.addr);
+    let got = store.get_range(30, 40).await.expect("EOF-short range");
+    assert_eq!(got.as_ref(), b"uvwxyz");
+
+    let unknown_len =
+        spawn_fixed_range_response_server(Some("bytes 5-11/*".to_string()), b"56789ab".to_vec())
+            .await;
+    let store = fixed_range_store(unknown_len.addr);
+    let got = store
+        .get_range(5, 12)
+        .await
+        .expect("exact range with unknown complete length");
+    assert_eq!(got.as_ref(), b"56789ab");
+}
+
+#[tokio::test]
+async fn range_get_rejects_non_eof_short_range() {
+    let srv =
+        spawn_fixed_range_response_server(Some("bytes 10-14/100".to_string()), b"01234".to_vec())
+            .await;
+    let store = fixed_range_store(srv.addr);
+
+    assert_invalid_206(store.get_range(10, 20).await, "non-EOF subset");
+}
+
+#[tokio::test]
+async fn range_get_rejects_overlong_content_range() {
+    let srv = spawn_fixed_range_response_server(
+        Some("bytes 10-29/100".to_string()),
+        b"01234567890123456789".to_vec(),
+    )
+    .await;
+    let store = fixed_range_store(srv.addr);
+
+    assert_invalid_206(store.get_range(10, 20).await, "past requested byte");
+}
+
+#[tokio::test]
+async fn range_get_rejects_overflowing_content_range_without_panicking() {
+    let srv = spawn_fixed_range_response_server(
+        Some("bytes 0-18446744073709551615/*".to_string()),
+        Vec::new(),
+    )
+    .await;
+    let store = fixed_range_store(srv.addr);
+
+    assert_invalid_206(store.get_range(0, 1).await, "malformed Content-Range");
+}
+
+#[tokio::test]
+async fn range_get_rejects_content_range_body_length_mismatch() {
+    let srv =
+        spawn_fixed_range_response_server(Some("bytes 10-19/100".to_string()), b"01234".to_vec())
+            .await;
+    let store = fixed_range_store(srv.addr);
+
+    assert_invalid_206(store.get_range(10, 20).await, "does not match body length");
+}
+
+#[tokio::test]
+async fn range_get_rejects_malformed_multipart_or_duplicate_content_range() {
+    for (_name, content_ranges, content_type, detail) in [
+        (
+            "wrong unit",
+            vec!["items 10-19/100"],
+            None,
+            "malformed Content-Range",
+        ),
+        (
+            "missing end",
+            vec!["bytes 10-19"],
+            None,
+            "malformed Content-Range",
+        ),
+        (
+            "duplicate headers",
+            vec!["bytes 10-19/100", "bytes 10-19/100"],
+            None,
+            "multiple Content-Range headers",
+        ),
+        (
+            "multipart body",
+            vec!["bytes 10-19/100"],
+            Some("multipart/byteranges; boundary=test"),
+            "multipart/byteranges",
+        ),
+    ] {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/data.bin".to_string(),
+            MockRoute::Fixed {
+                content_ranges: content_ranges
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+                content_type: content_type.map(str::to_string),
+                body: Bytes::from_static(b"0123456789"),
+            },
+        );
+        let srv = spawn_mock_range_server(routes).await;
+        let store = fixed_range_store(srv.addr);
+        assert_invalid_206(store.get_range(10, 20).await, detail);
+    }
+}
+
+#[tokio::test]
+async fn anonymous_invalid_range_response_uses_shared_redactor() {
+    let secret = "anon-global-secret-not-real";
+    let redactor = Redactor::new();
+    assert!(redactor.add_global_secret(secret));
+    let srv = spawn_fixed_range_response_server(
+        Some(format!("bytes 0-9/100 {secret}")),
+        b"0123456789".to_vec(),
+    )
+    .await;
+    let options = ObjectStoreAuthOptions {
+        redactor: Some(redactor),
+        ..ObjectStoreAuthOptions::default()
+    };
+    let store = HttpRangeStore::with_object_store(
+        format!("http://127.0.0.1:{}/data.bin", srv.addr.port()),
+        loopback_policy(srv.addr.port()),
+        None,
+        &options,
+    )
+    .expect("anonymous store");
+
+    let err = store.get_range(10, 20).await.expect_err("invalid 206");
+    assert!(matches!(err, FeederError::Io { .. }), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("invalid 206 response"), "{msg}");
+    assert!(!msg.contains(secret), "secret leaked in error: {msg}");
+}
+
 #[tokio::test]
 async fn compressed_gz_and_zst_remote_objects_fail_with_exit_3() {
     for uri in [
@@ -210,7 +470,10 @@ async fn compressed_gz_and_zst_remote_objects_fail_with_exit_3() {
 #[tokio::test]
 async fn ssrf_cidr_denial_blocks_loopback_and_metadata() {
     let mut routes = HashMap::new();
-    routes.insert("/data.csv".to_string(), b"id,name\n1,alice\n".to_vec());
+    routes.insert(
+        "/data.csv".to_string(),
+        MockRoute::Data(b"id,name\n1,alice\n".to_vec()),
+    );
     let srv = spawn_mock_range_server(routes).await;
 
     // Default SsrfPolicy denies loopback 127.0.0.1
@@ -252,7 +515,10 @@ async fn ssrf_cidr_denial_blocks_loopback_and_metadata() {
 async fn indexless_newline_aligned_range_gets_preserve_utf8_lines_in_unique_and_shared() {
     let csv_data = "id,label\n1,café-☕\n2,日本語-🚀\n3,naïve-αβγ\n";
     let mut routes = HashMap::new();
-    routes.insert("/utf8.csv".to_string(), csv_data.as_bytes().to_vec());
+    routes.insert(
+        "/utf8.csv".to_string(),
+        MockRoute::Data(csv_data.as_bytes().to_vec()),
+    );
     let srv = spawn_mock_range_server(routes).await;
 
     let url = format!("http://127.0.0.1:{}/utf8.csv", srv.addr.port());
@@ -341,7 +607,10 @@ async fn idx_sidecar_and_bounded_hot_row_cache_serve_zipf_random_per_vu() {
     let total_len = raw_bytes.len() as u64;
 
     let mut routes = HashMap::new();
-    routes.insert("/rows.jsonl".to_string(), raw_bytes.clone());
+    routes.insert(
+        "/rows.jsonl".to_string(),
+        MockRoute::Data(raw_bytes.clone()),
+    );
     let srv = spawn_mock_range_server(routes).await;
     let url = format!("http://127.0.0.1:{}/rows.jsonl", srv.addr.port());
     let policy = loopback_policy(srv.addr.port());
@@ -668,7 +937,10 @@ fn sidecar_decode_rejects_index_size_overflow_without_panicking() {
 #[tokio::test]
 async fn deny_all_hosts_blocks_object_store_and_redirects() {
     let mut routes = HashMap::new();
-    routes.insert("/data.csv".to_string(), b"id\n1\n".to_vec());
+    routes.insert(
+        "/data.csv".to_string(),
+        MockRoute::Data(b"id\n1\n".to_vec()),
+    );
     let srv = spawn_mock_range_server(routes).await;
 
     let deny_policy = SsrfPolicy {

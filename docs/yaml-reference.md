@@ -65,7 +65,7 @@ Load-time environment variables use `${ENV_VAR}`, while **runtime** templates in
 | `{{uuid()}}` | Version 4 UUID | Generated per step execution |
 | `{{int(min, max)}}` | Uniform random integer in `[min, max]` inclusive | Signed 64-bit bounds (`min <= max`) |
 | `{{timestamp()}}` | Current Unix epoch seconds | UTC |
-| `{{email()}}` | Random email address | `SafeEmail` via `fake` crate |
+| `{{email()}}` | Random email address | RFC 2606 `example.{com,org,net}` domain |
 | `{{choice(["a", "b"])}}` | Uniform random item from list | Supports single/double-quoted or unquoted items |
 | `{{extract_name}}` | Extracted variable from previous step, `setup`, or `auth` | Scoped per iteration or global `ArcSwap` (`setup`/`auth`) |
 | `{{feeder_name.column}}` | Column value from a named feeder row | Auto-tainted if column is listed in `sensitive_columns` |
@@ -222,6 +222,8 @@ feeders:
 | `on_exhausted` | `stop` *(default)*, `wrap`, `error` | Cleanly stop phase early (`stop`), wrap to row 0 (`wrap`), or fail the run with exit code `1` (`error`) |
 | `sensitive_columns` | `[]` *(default)* | List of column names whose values are scrubbed from logs, error rings, HTML/JSON reports, and traces |
 | `object_store` | *(absent = anonymous)* | Authenticated `s3://` / `gs://` / `az://` Range GETs (`--features object-store`, see below) |
+
+Remote HTTP and object-store Range fetches fail closed unless a single-part `206` response carries a valid `Content-Range` whose start matches the request and whose enclosed length matches the response body. Ranges ending beyond the request are rejected. A shorter response is accepted only when it is the valid end-of-object tail; malformed, mismatched, multipart, or non-EOF partial responses are rejected instead of feeding misaligned bytes.
 
 ### 4a. Authenticated object-store feeders (`object_store`, `v0.9.0`)
 

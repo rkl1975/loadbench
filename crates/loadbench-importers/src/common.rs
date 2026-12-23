@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::curl::{HttpMethod, rewrite_sensitive_header, write_yaml_value, yaml_quote};
+use super::curl::{
+    HttpMethod, env_var_name, rewrite_sensitive_header, write_yaml_value, yaml_quote,
+};
 use loadbench_core::safety::{is_sensitive_field_name, is_sensitive_header_name};
 
 /// Body of an imported HTTP step.
@@ -93,24 +95,6 @@ pub(crate) fn rewrite_query_secrets(query: &str, env_vars: &mut BTreeSet<String>
         })
         .collect::<Vec<_>>()
         .join("&")
-}
-
-/// Convert an arbitrary identifier into a valid `${ENV_VAR}` name.
-pub(crate) fn env_var_name(raw: &str) -> String {
-    let mut out: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if !out.starts_with(|c: char| c.is_ascii_uppercase() || c == '_') {
-        out.insert(0, '_');
-    }
-    out
 }
 
 /// Record every `${ENV_VAR}` placeholder found in `text`.

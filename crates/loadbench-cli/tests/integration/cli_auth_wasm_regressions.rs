@@ -897,7 +897,7 @@ fn m9_gitleaks_toml_covers_all_ring_test_rsa_occurrences() {
     // Every repo file containing `RING_TEST_RSA_PKCS8_B64`'s base64 lines must appear in the
     // path-scoped allowlist.
     for required_path in [
-        "crates/loadbench-core/src/safety/jwt\\.rs",
+        "crates/loadbench-core/src/safety/jwt_tests\\.rs",
         "crates/loadbench-cli/tests/integration/ui_oidc_rbac\\.rs",
         "crates/loadbench-core/tests/integration/object_store_auth_integration\\.rs",
     ] {

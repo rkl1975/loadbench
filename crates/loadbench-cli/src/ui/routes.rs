@@ -1,7 +1,6 @@
 //! Axum router, embedded asset serving, SSE stream, and API/control handlers for `loadbench ui`.
 
 use std::convert::Infallible;
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::Json;
@@ -14,7 +13,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use loadbench_core::safety::{Redactor, Role};
 use loadbench_report::{ReportError, RunHistoryStore, TrendPoint, TrendQuery};
-use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -28,9 +26,14 @@ use super::oidc::AuthenticatedRole;
 use super::server::ControlBackend;
 use super::server::{DashboardControlCommand, DashboardState, RunSummaryEntry};
 
-#[derive(RustEmbed)]
-#[folder = "src/ui/assets/"]
-pub(super) struct UiAssets;
+const INDEX_HTML: &[u8] = include_bytes!("assets/index.html");
+
+pub(super) fn embedded_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    match path {
+        "index.html" => Some(("text/html; charset=utf-8", INDEX_HTML)),
+        _ => None,
+    }
+}
 
 /// Build the `axum::Router` for the embedded web dashboard.
 pub fn build_router(state: DashboardState) -> Router {
@@ -70,26 +73,12 @@ async fn serve_asset(AxumPath(path): AxumPath<String>) -> impl IntoResponse {
 }
 
 fn serve_embedded_path(path: &str) -> Response<Body> {
-    match UiAssets::get(path) {
-        Some(file) => {
-            let mime = match Path::new(path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-            {
-                "html" => "text/html; charset=utf-8",
-                "css" => "text/css; charset=utf-8",
-                "js" => "application/javascript; charset=utf-8",
-                "svg" => "image/svg+xml",
-                "json" => "application/json",
-                _ => "application/octet-stream",
-            };
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .body(Body::from(file.data.into_owned()))
-                .unwrap_or_else(|_| Response::new(Body::empty()))
-        }
+    match embedded_asset(path) {
+        Some((mime, bytes)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| Response::new(Body::empty())),
         None => json_error_response(StatusCode::NOT_FOUND, "not_found", "asset not found", false),
     }
 }

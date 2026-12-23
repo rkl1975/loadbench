@@ -4,9 +4,10 @@ use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loadbench_cluster::certs::write_cluster_certs;
+use loadbench_cluster::coordinator::{ClusterWorkload, CoordinatorClusterPlanner};
 use loadbench_cluster::grpc::{
     CoordinatorState, CoordinatorTlsConfig, WorkerRuntimeState, connect_coordinator_client,
     run_worker_session, spawn_coordinator_server,
@@ -209,6 +210,79 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
     let _ = coord_shutdown_tx.send(true);
     let _ = coord_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn abort_planner(error_rate: f64, min_samples: u64) -> CoordinatorClusterPlanner {
+    let mut planner = CoordinatorClusterPlanner::new(
+        ClusterWorkload::default(),
+        loadbench_cluster::coordinator::OnWorkerDrop::Continue,
+    );
+    planner.set_abort_on(loadbench_core::thresholds::AbortOnEvaluator::new(
+        error_rate,
+        Duration::from_secs(10),
+        min_samples,
+    ));
+    planner
+}
+
+#[test]
+fn global_abort_on_counts_mixed_batch_totals() {
+    let mut planner = abort_planner(0.20, 10);
+    let decision = planner
+        .evaluate_global_abort_on(Instant::now(), 10, 3)
+        .expect("abort_on configured");
+
+    assert!(decision.tripped);
+    assert_eq!(decision.sample_count, 10);
+    assert_eq!(decision.error_count, 3);
+    assert!((decision.error_rate - 0.30).abs() < 1e-9);
+    assert!(planner.is_aborted());
+    assert!(
+        planner
+            .abort_reason()
+            .is_some_and(|reason| reason.contains("global abort_on tripped"))
+    );
+}
+
+#[test]
+fn global_abort_on_exact_threshold_batch_does_not_trip() {
+    let mut planner = abort_planner(0.25, 4);
+    let decision = planner
+        .evaluate_global_abort_on(Instant::now(), 4, 1)
+        .expect("abort_on configured");
+
+    assert!(!decision.tripped);
+    assert_eq!(decision.sample_count, 4);
+    assert_eq!(decision.error_count, 1);
+    assert!((decision.error_rate - 0.25).abs() < 1e-9);
+    assert!(!planner.is_aborted());
+}
+
+#[test]
+fn global_abort_on_clamps_failed_count_to_batch_total() {
+    let mut planner = abort_planner(0.20, 3);
+    let decision = planner
+        .evaluate_global_abort_on(Instant::now(), 3, 99)
+        .expect("abort_on configured");
+
+    assert!(decision.tripped);
+    assert_eq!(decision.sample_count, 3);
+    assert_eq!(decision.error_count, 3);
+    assert!((decision.error_rate - 1.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn global_abort_on_evaluates_metrics_batch_atomically() {
+    let mut planner = abort_planner(0.25, 4);
+    let decision = planner
+        .evaluate_global_abort_on(Instant::now(), 16, 4)
+        .expect("abort_on configured");
+
+    assert_eq!(decision.sample_count, 16);
+    assert_eq!(decision.error_count, 4);
+    assert!((decision.error_rate - 0.25).abs() < 1e-9);
+    assert!(!decision.tripped);
+    assert!(!planner.is_aborted());
 }
 
 #[tokio::test]

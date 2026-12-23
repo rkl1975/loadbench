@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 use axum::Router;
 use axum::http::Method;
 use loadbench_core::safety::{
-    JwksCache, OidcConfig, OidcError, OperatorPolicy, Role, VerifiedIdentity, ssrf_policy_for_idp,
-    validate_claims,
+    JwksCache, JwksFetchFn, OidcConfig, OidcError, OperatorPolicy, Role, VerifiedIdentity,
+    ssrf_policy_for_idp, transport_jwks_fetcher, validate_claims, validate_oidc_config,
 };
 use loadbench_core::transport::TlsOptions;
 use rustls::ServerConfig;
@@ -27,11 +27,6 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
-
-#[allow(unused_imports)]
-pub use loadbench_core::safety::{
-    JwksFetchFn, JwksFetchFuture, transport_jwks_fetcher, validate_oidc_config,
-};
 
 /// OIDC bearer verifier for the dashboard: pinned config + JWKS cache + fetcher.
 pub struct UiOidcVerifier {

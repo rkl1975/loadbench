@@ -328,6 +328,36 @@ mod tests {
     }
 
     #[test]
+    fn har_import_rewrites_sensitive_query_params_beyond_canonical_names() {
+        let har = r#"{
+          "log": {
+            "entries": [
+              {
+                "request": {
+                  "method": "GET",
+                  "url": "https://api.example.com/login?session_token=har_session_secret&password=har_password_secret&q=rust",
+                  "headers": []
+                }
+              }
+            ]
+          }
+        }"#;
+
+        let res = import_har_str(har).expect("HAR import should succeed");
+        assert!(
+            res.yaml.contains("session_token=${SESSION_TOKEN}"),
+            "{}",
+            res.yaml
+        );
+        assert!(res.yaml.contains("password=${PASSWORD}"), "{}", res.yaml);
+        assert!(!res.yaml.contains("har_session_secret"));
+        assert!(!res.yaml.contains("har_password_secret"));
+        assert!(res.required_env_vars.contains(&"SESSION_TOKEN".to_string()));
+        assert!(res.required_env_vars.contains(&"PASSWORD".to_string()));
+        config::validate_str(&res.yaml).expect("generated YAML must pass schema validation");
+    }
+
+    #[test]
     fn har_import_rejects_empty_archive() {
         let har = r#"{"log":{"version":"1.2","entries":[]}}"#;
         let err = import_har_str(har).unwrap_err();

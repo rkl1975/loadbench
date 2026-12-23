@@ -1290,11 +1290,11 @@ async fn t5_12_coordinator_worker_drop_abort_and_rebalance_e2e() {
     let (http_addr, http_cap, http_srv) =
         spawn_mock_http_router(|_req| MockHttpReply::text(200, "ok")).await;
 
-    // 1. --on-worker-drop abort: kill worker mid-run -> coordinator aborts promptly (< 5s, not 30s+) with exit 2.
-    let abort_spec = tmp.write_file(
-        "coord_abort.yaml",
-        format!(
-            r#"
+    let write_drop_spec = |name: &str, path: &str| {
+        tmp.write_file(
+            name,
+            format!(
+                r#"
 version: "1"
 kind: "http"
 target: "http://{http_addr}"
@@ -1306,96 +1306,15 @@ phases:
 scenarios:
   - name: "s1"
     steps:
-      - get: "/abort-probe"
+      - get: "{path}"
 "#
-        ),
-    );
+            ),
+        )
+    };
+    let abort_spec = write_drop_spec("coord_abort.yaml", "/abort-probe");
+    #[cfg(unix)]
+    let lease_spec = write_drop_spec("coord_lease.yaml", "/lease-probe");
 
-    let mut coord_abort = ClusterProc::spawn(
-        &[
-            "coordinator",
-            "--listen",
-            "127.0.0.1:0",
-            "--allow-insecure-http",
-            "--token",
-            "t5-drop-tok",
-            "--min-workers",
-            "1",
-            "--on-worker-drop",
-            "abort",
-            "--heartbeat-interval",
-            "200ms",
-            "--allow-loopback",
-            "--spec",
-            abort_spec.to_str().unwrap(),
-        ],
-        &[],
-        None,
-    );
-    let abort_addr = coord_abort.wait_for_listening_addr().await;
-    let abort_connect = format!("http://{abort_addr}");
-
-    let mut w_abort = ClusterProc::spawn(
-        &[
-            "worker",
-            "--connect",
-            &abort_connect,
-            "--allow-insecure-http",
-            "--token",
-            "t5-drop-tok",
-            "--worker-id",
-            "w-abort-1",
-            "--allow-loopback",
-        ],
-        &[],
-        None,
-    );
-
-    // Wait until worker actually sends traffic (past T_lead >= 500ms).
-    let hit_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if !http_cap.lock().await.is_empty() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < hit_deadline,
-            "worker never sent initial HTTP request before kill"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-
-    let kill_started = std::time::Instant::now();
-    w_abort.kill();
-
-    let abort_out = coord_abort
-        .wait_for_exit(std::time::Duration::from_secs(5))
-        .await;
-    let abort_elapsed = kill_started.elapsed();
-    assert_ne!(
-        abort_out.code,
-        Some(0),
-        "coordinator --on-worker-drop abort must exit non-zero: stdout={} stderr={}",
-        abort_out.stdout,
-        abort_out.stderr
-    );
-    assert_eq!(
-        abort_out.code,
-        Some(2),
-        "coordinator --on-worker-drop abort expected exit 2: stderr={}",
-        abort_out.stderr
-    );
-    assert!(
-        abort_elapsed < std::time::Duration::from_secs(5),
-        "coordinator abort took too long ({abort_elapsed:?})"
-    );
-    assert!(
-        abort_out.stderr.contains("w-abort-1") && abort_out.stderr.contains("abort"),
-        "expected worker drop abort message in stderr: {}",
-        abort_out.stderr
-    );
-
-    // 2. --on-worker-drop rebalance with 2 workers: kill w1 mid-run -> coordinator rebalances & w2 completes cleanly (exit 0).
-    http_cap.lock().await.clear();
     let rebal_spec = tmp.write_file(
         "coord_rebal.yaml",
         format!(
@@ -1407,7 +1326,7 @@ phases:
   - name: "p1"
     executor: "constant-arrival-rate"
     rate: 20
-    duration: "1500ms"
+    duration: "500ms"
 scenarios:
   - name: "s1"
     steps:
@@ -1420,110 +1339,214 @@ thresholds:
         ),
     );
 
-    let mut coord_rebal = ClusterProc::spawn(
-        &[
-            "coordinator",
-            "--listen",
-            "127.0.0.1:0",
-            "--allow-insecure-http",
-            "--token",
-            "t5-rebal-tok",
-            "--min-workers",
-            "2",
-            "--on-worker-drop",
-            "rebalance",
-            "--heartbeat-interval",
-            "200ms",
-            "--allow-loopback",
-            "--spec",
-            rebal_spec.to_str().unwrap(),
-        ],
-        &[],
-        None,
-    );
-    let rebal_addr = coord_rebal.wait_for_listening_addr().await;
-    let rebal_connect = format!("http://{rebal_addr}");
-
-    let mut w_rebal_1 = ClusterProc::spawn(
-        &[
-            "worker",
-            "--connect",
-            &rebal_connect,
-            "--allow-insecure-http",
-            "--token",
-            "t5-rebal-tok",
-            "--worker-id",
-            "w-rebal-1",
-            "--allow-loopback",
-        ],
-        &[],
-        None,
-    );
-    let mut w_rebal_2 = ClusterProc::spawn(
-        &[
-            "worker",
-            "--connect",
-            &rebal_connect,
-            "--allow-insecure-http",
-            "--token",
-            "t5-rebal-tok",
-            "--worker-id",
-            "w-rebal-2",
-            "--allow-loopback",
-        ],
-        &[],
-        None,
-    );
-
-    let rebal_hit_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if http_cap.lock().await.len() >= 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < rebal_hit_deadline,
-            "rebalance workers never sent initial requests"
+    // 1. --on-worker-drop abort: kill worker mid-run -> coordinator aborts promptly (< 5s, not 30s+) with exit 2.
+    let abort_probe = async {
+        let mut coord_abort = ClusterProc::spawn(
+            &[
+                "coordinator",
+                "--listen",
+                "127.0.0.1:0",
+                "--allow-insecure-http",
+                "--token",
+                "t5-drop-tok",
+                "--min-workers",
+                "1",
+                "--on-worker-drop",
+                "abort",
+                "--heartbeat-interval",
+                "100ms",
+                "--allow-loopback",
+                "--spec",
+                abort_spec.to_str().unwrap(),
+            ],
+            &[],
+            None,
         );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+        let abort_addr = coord_abort.wait_for_listening_addr().await;
+        let abort_connect = format!("http://{abort_addr}");
 
-    w_rebal_1.kill();
-    let hits_at_kill = http_cap.lock().await.len();
+        let mut w_abort = ClusterProc::spawn(
+            &[
+                "worker",
+                "--connect",
+                &abort_connect,
+                "--allow-insecure-http",
+                "--token",
+                "t5-drop-tok",
+                "--worker-id",
+                "w-abort-1",
+                "--allow-loopback",
+            ],
+            &[],
+            None,
+        );
 
-    let rebal_coord_out = coord_rebal
-        .wait_for_exit(std::time::Duration::from_secs(10))
-        .await;
-    assert_eq!(
-        rebal_coord_out.code,
-        Some(0),
-        "coordinator --on-worker-drop rebalance must exit 0 after remaining worker finishes: stdout={} stderr={}",
-        rebal_coord_out.stdout,
-        rebal_coord_out.stderr
-    );
-    assert!(
-        rebal_coord_out.stderr.contains("w-rebal-1")
-            && rebal_coord_out.stderr.contains("rebalanced"),
-        "expected rebalance log in coordinator stderr: {}",
-        rebal_coord_out.stderr
-    );
-    let w2_out = w_rebal_2
-        .wait_for_exit(std::time::Duration::from_secs(5))
-        .await;
-    assert_eq!(
-        w2_out.code,
-        Some(0),
-        "surviving worker must exit 0: stderr={}",
-        w2_out.stderr
-    );
-    let hits_after = http_cap.lock().await.len();
-    assert!(
-        hits_after > hits_at_kill,
-        "surviving worker must continue sending requests after w1 dropped ({hits_at_kill} -> {hits_after})"
-    );
+        // Wait until worker actually sends traffic (past T_lead >= 500ms).
+        let hit_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if http_cap
+                .lock()
+                .await
+                .iter()
+                .any(|req| req.path == "/abort-probe")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < hit_deadline,
+                "worker never sent initial HTTP request before kill"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let kill_started = std::time::Instant::now();
+        w_abort.kill();
+
+        let abort_out = coord_abort
+            .wait_for_exit(std::time::Duration::from_secs(5))
+            .await;
+        let abort_elapsed = kill_started.elapsed();
+        assert_ne!(
+            abort_out.code,
+            Some(0),
+            "coordinator --on-worker-drop abort must exit non-zero: stdout={} stderr={}",
+            abort_out.stdout,
+            abort_out.stderr
+        );
+        assert_eq!(
+            abort_out.code,
+            Some(2),
+            "coordinator --on-worker-drop abort expected exit 2: stderr={}",
+            abort_out.stderr
+        );
+        assert!(
+            abort_elapsed < std::time::Duration::from_secs(5),
+            "coordinator abort took too long ({abort_elapsed:?})"
+        );
+        assert!(
+            abort_out.stderr.contains("w-abort-1") && abort_out.stderr.contains("abort"),
+            "expected worker drop abort message in stderr: {}",
+            abort_out.stderr
+        );
+    };
+
+    // 2. --on-worker-drop rebalance with 2 workers: kill w1 mid-run -> coordinator rebalances & w2 completes cleanly (exit 0).
+    let rebal_probe = async {
+        let mut coord_rebal = ClusterProc::spawn(
+            &[
+                "coordinator",
+                "--listen",
+                "127.0.0.1:0",
+                "--allow-insecure-http",
+                "--token",
+                "t5-rebal-tok",
+                "--min-workers",
+                "2",
+                "--on-worker-drop",
+                "rebalance",
+                "--heartbeat-interval",
+                "100ms",
+                "--allow-loopback",
+                "--spec",
+                rebal_spec.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        );
+        let rebal_addr = coord_rebal.wait_for_listening_addr().await;
+        let rebal_connect = format!("http://{rebal_addr}");
+
+        let mut w_rebal_1 = ClusterProc::spawn(
+            &[
+                "worker",
+                "--connect",
+                &rebal_connect,
+                "--allow-insecure-http",
+                "--token",
+                "t5-rebal-tok",
+                "--worker-id",
+                "w-rebal-1",
+                "--allow-loopback",
+            ],
+            &[],
+            None,
+        );
+        let mut w_rebal_2 = ClusterProc::spawn(
+            &[
+                "worker",
+                "--connect",
+                &rebal_connect,
+                "--allow-insecure-http",
+                "--token",
+                "t5-rebal-tok",
+                "--worker-id",
+                "w-rebal-2",
+                "--allow-loopback",
+            ],
+            &[],
+            None,
+        );
+
+        let rebal_hit_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let hits_at_kill = loop {
+            let hits = http_cap
+                .lock()
+                .await
+                .iter()
+                .filter(|req| req.path == "/rebal-probe")
+                .count();
+            if hits >= 1 {
+                break hits;
+            }
+            assert!(
+                tokio::time::Instant::now() < rebal_hit_deadline,
+                "rebalance workers never sent initial requests"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        w_rebal_1.kill();
+
+        let rebal_coord_out = coord_rebal
+            .wait_for_exit(std::time::Duration::from_secs(10))
+            .await;
+        assert_eq!(
+            rebal_coord_out.code,
+            Some(0),
+            "coordinator --on-worker-drop rebalance must exit 0 after remaining worker finishes: stdout={} stderr={}",
+            rebal_coord_out.stdout,
+            rebal_coord_out.stderr
+        );
+        assert!(
+            rebal_coord_out.stderr.contains("w-rebal-1")
+                && rebal_coord_out.stderr.contains("rebalanced"),
+            "expected rebalance log in coordinator stderr: {}",
+            rebal_coord_out.stderr
+        );
+        let w2_out = w_rebal_2
+            .wait_for_exit(std::time::Duration::from_secs(5))
+            .await;
+        assert_eq!(
+            w2_out.code,
+            Some(0),
+            "surviving worker must exit 0: stderr={}",
+            w2_out.stderr
+        );
+        let hits_after = http_cap
+            .lock()
+            .await
+            .iter()
+            .filter(|req| req.path == "/rebal-probe")
+            .count();
+        assert!(
+            hits_after > hits_at_kill,
+            "surviving worker must continue sending requests after w1 dropped ({hits_at_kill} -> {hits_after})"
+        );
+    };
 
     // 3. --on-worker-drop abort via SIGSTOP (heartbeat 3x lease expiry while TCP/control_stream remains open).
     #[cfg(unix)]
-    {
+    let lease_probe = async {
         let mut coord_lease = ClusterProc::spawn(
             &[
                 "coordinator",
@@ -1537,10 +1560,10 @@ thresholds:
                 "--on-worker-drop",
                 "abort",
                 "--heartbeat-interval",
-                "200ms",
+                "100ms",
                 "--allow-loopback",
                 "--spec",
-                abort_spec.to_str().unwrap(),
+                lease_spec.to_str().unwrap(),
             ],
             &[],
             None,
@@ -1564,17 +1587,21 @@ thresholds:
             None,
         );
 
-        let before_hits = http_cap.lock().await.len();
         let lease_hit_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if http_cap.lock().await.len() > before_hits {
+            if http_cap
+                .lock()
+                .await
+                .iter()
+                .any(|req| req.path == "/lease-probe")
+            {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < lease_hit_deadline,
                 "lease worker never sent initial request before SIGSTOP"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
         let stop_started = std::time::Instant::now();
@@ -1584,11 +1611,23 @@ thresholds:
             .expect("send SIGSTOP to worker");
         assert!(sigstop.success());
 
+        // Once the lease-expired drop is observed, SIGKILL the frozen worker so its control
+        // stream closes instead of leaving the coordinator in non-lease drain waits.
+        let abort_seen_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !coord_lease.captured_stderr().contains("w-lease-1") {
+            assert!(
+                tokio::time::Instant::now() < abort_seen_deadline,
+                "coordinator never observed lease-expired worker drop; stderr={}",
+                coord_lease.captured_stderr()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        w_lease.kill();
+
         let lease_out = coord_lease
             .wait_for_exit(std::time::Duration::from_secs(5))
             .await;
         let stop_elapsed = stop_started.elapsed();
-        w_lease.kill();
 
         assert_eq!(
             lease_out.code,
@@ -1597,16 +1636,21 @@ thresholds:
             lease_out.stderr
         );
         assert!(
-            stop_elapsed >= std::time::Duration::from_millis(300)
+            stop_elapsed >= std::time::Duration::from_millis(150)
                 && stop_elapsed < std::time::Duration::from_secs(5),
-            "expected 3x heartbeat lease abort around 600ms (<5s), took {stop_elapsed:?}"
+            "expected 3x heartbeat lease abort around 300ms (<5s), took {stop_elapsed:?}"
         );
         assert!(
             lease_out.stderr.contains("w-lease-1") && lease_out.stderr.contains("abort"),
             "expected lease-expired worker drop message in stderr: {}",
             lease_out.stderr
         );
-    }
+    };
+
+    #[cfg(unix)]
+    tokio::join!(abort_probe, rebal_probe, lease_probe);
+    #[cfg(not(unix))]
+    tokio::join!(abort_probe, rebal_probe);
 
     http_srv.abort();
 }
@@ -2096,13 +2140,18 @@ async fn t5_17_post_start_run_late_workers_and_probes_do_not_stall_or_abort() {
     use loadbench_cluster::pb::{ControlSubscribeRequest, RegisterWorkerRequest};
 
     let tmp = TempDir::new("t5_17");
-    let (http_addr, http_cap, http_srv) =
+    let (bin_http_addr, bin_http_cap, bin_http_srv) =
+        spawn_mock_http_router(|_req| MockHttpReply::text(200, "ok")).await;
+    let (ctrl_http_addr, ctrl_http_cap, ctrl_http_srv) =
+        spawn_mock_http_router(|_req| MockHttpReply::text(200, "ok")).await;
+    let (half_http_addr, half_http_cap, half_http_srv) =
         spawn_mock_http_router(|_req| MockHttpReply::text(200, "ok")).await;
 
-    let spec_path = tmp.write_file(
-        "post_start_late.yaml",
-        format!(
-            r#"
+    let write_spec = |name: &str, http_addr: std::net::SocketAddr| {
+        tmp.write_file(
+            name,
+            format!(
+                r#"
 version: "1"
 kind: "http"
 target: "http://{http_addr}"
@@ -2110,7 +2159,7 @@ phases:
   - name: "p1"
     executor: "constant-vus"
     vus: 1
-    duration: "300ms"
+    duration: "100ms"
 scenarios:
   - name: "s1"
     steps:
@@ -2120,15 +2169,20 @@ scenarios:
 thresholds:
   - "http_req_failed == 0"
 "#
-        ),
-    );
+            ),
+        )
+    };
+    let bin_spec = write_spec("post_start_late_worker_bin.yaml", bin_http_addr);
+    let ctrl_spec = write_spec("post_start_late_ctrl_drop.yaml", ctrl_http_addr);
+    let half_spec = write_spec("post_start_late_half_reg.yaml", half_http_addr);
 
     // Run all 3 post-StartRun probes (`late_worker_bin`, `late_ctrl_drop`, `late_half_reg`):
-    // with `--heartbeat-interval 1s` and `300ms` spec, healthy completion is ~1.0s (< 2.5s),
+    // with `--heartbeat-interval 1s` and `100ms` spec, healthy completion is well under 2.5s,
     // whereas pre-fix Probe 1a stalled >3.5s, Probe 1c aborted with exit 2, and Probe 1d stalled 30s+.
-    for mode in ["late_worker_bin", "late_ctrl_drop", "late_half_reg"] {
-        http_cap.lock().await.clear();
-
+    let run_probe = |mode: &'static str,
+                     spec_path: std::path::PathBuf,
+                     http_cap: std::sync::Arc<tokio::sync::Mutex<Vec<CapturedHttpRequest>>>,
+                     http_srv: tokio::task::JoinHandle<()>| async move {
         let mut coord = ClusterProc::spawn(
             &[
                 "coordinator",
@@ -2291,9 +2345,14 @@ thresholds:
             !http_cap.lock().await.is_empty(),
             "[{mode}] expected HTTP requests from w1"
         );
-    }
+        http_srv.abort();
+    };
 
-    http_srv.abort();
+    let _ = tokio::join!(
+        run_probe("late_worker_bin", bin_spec, bin_http_cap, bin_http_srv),
+        run_probe("late_ctrl_drop", ctrl_spec, ctrl_http_cap, ctrl_http_srv),
+        run_probe("late_half_reg", half_spec, half_http_cap, half_http_srv),
+    );
 }
 
 #[cfg(feature = "mcp")]

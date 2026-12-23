@@ -108,8 +108,8 @@ async fn e2e_coordinator_zero_ceilings_preserve_some_zero_on_workers_and_block_r
     .await
     .unwrap();
 
-    let (delivered, _sched) = coord_state
-        .try_broadcast_start_run_scheduled(StartRunCommand {
+    let delivered = coord_state
+        .try_broadcast_start_run(StartRunCommand {
             run_id: "run-zero-both".to_string(),
             target_url: target_url.clone(),
             rate_per_sec: 0,
@@ -118,6 +118,7 @@ async fn e2e_coordinator_zero_ceilings_preserve_some_zero_on_workers_and_block_r
             max_rps: 0,
             max_in_flight_limit: Some(0),
             max_rps_limit: Some(0),
+            start_at_unix_ms: 0,
             duration_ms: 250,
             spec_yaml: spec_yaml.clone(),
             ..StartRunCommand::default()
@@ -185,8 +186,8 @@ async fn e2e_coordinator_zero_ceilings_preserve_some_zero_on_workers_and_block_r
     .await
     .unwrap();
 
-    let (delivered2, _) = coord_state_rps
-        .try_broadcast_start_run_scheduled(StartRunCommand {
+    let delivered2 = coord_state_rps
+        .try_broadcast_start_run(StartRunCommand {
             run_id: "run-zero-rps".to_string(),
             target_url,
             rate_per_sec: 0,
@@ -195,6 +196,7 @@ async fn e2e_coordinator_zero_ceilings_preserve_some_zero_on_workers_and_block_r
             max_rps: 0,
             max_in_flight_limit: None,
             max_rps_limit: Some(0),
+            start_at_unix_ms: 0,
             duration_ms: 200,
             spec_yaml,
             ..StartRunCommand::default()
@@ -392,8 +394,8 @@ async fn e2e_sub_worker_ceilings_conserve_sum_and_zero_remainder_worker_enforces
     .await
     .unwrap();
 
-    let (delivered, _) = coord_state
-        .try_broadcast_start_run_scheduled(StartRunCommand {
+    let delivered = coord_state
+        .try_broadcast_start_run(StartRunCommand {
             run_id: "run-sub-e2e".to_string(),
             target_url,
             rate_per_sec: 0,
@@ -402,6 +404,7 @@ async fn e2e_sub_worker_ceilings_conserve_sum_and_zero_remainder_worker_enforces
             max_rps: 1,
             max_in_flight_limit: Some(1),
             max_rps_limit: Some(1),
+            start_at_unix_ms: 0,
             duration_ms: 250,
             spec_yaml,
             ..StartRunCommand::default()
@@ -512,8 +515,8 @@ async fn e2e_absent_ceilings_remain_none_and_run_uncapped() {
     .await
     .unwrap();
 
-    let (delivered, _) = coord_state
-        .try_broadcast_start_run_scheduled(StartRunCommand {
+    let delivered = coord_state
+        .try_broadcast_start_run(StartRunCommand {
             run_id: "run-absent-ceilings".to_string(),
             target_url,
             rate_per_sec: 0,
@@ -522,6 +525,7 @@ async fn e2e_absent_ceilings_remain_none_and_run_uncapped() {
             max_rps: 0,
             max_in_flight_limit: None,
             max_rps_limit: None,
+            start_at_unix_ms: 0,
             duration_ms: 250,
             spec_yaml,
             ..StartRunCommand::default()
@@ -701,8 +705,8 @@ async fn e2e_older_worker_without_ceiling_presence_fails_closed_when_active_and_
     );
 
     // Absent ceilings (`None` for both) must SUCCEED on the legacy worker.
-    let (delivered, _) = coord_state
-        .try_broadcast_start_run_scheduled(StartRunCommand {
+    let delivered = coord_state
+        .try_broadcast_start_run(StartRunCommand {
             run_id: "run-legacy-parity".to_string(),
             target_url: "http://127.0.0.1:8080".to_string(),
             rate_per_sec: 0,
@@ -711,6 +715,7 @@ async fn e2e_older_worker_without_ceiling_presence_fails_closed_when_active_and_
             max_rps: 0,
             max_in_flight_limit: None,
             max_rps_limit: None,
+            start_at_unix_ms: 0,
             duration_ms: 500,
             ..StartRunCommand::default()
         })
@@ -827,8 +832,8 @@ scenarios:
         .await
         .unwrap();
 
-    let (delivered, _) = coord_state
-        .try_broadcast_start_run_scheduled(StartRunCommand {
+    let delivered = coord_state
+        .try_broadcast_start_run(StartRunCommand {
             run_id: "run-sub-active-e2e".to_string(),
             target_url,
             rate_per_sec: 0,
@@ -837,6 +842,7 @@ scenarios:
             max_rps: effective.max_rps.unwrap_or(0),
             max_in_flight_limit: effective.max_in_flight,
             max_rps_limit: effective.max_rps,
+            start_at_unix_ms: 0,
             duration_ms: 350,
             spec_yaml,
             ..StartRunCommand::default()
@@ -1053,6 +1059,7 @@ scenarios:
         .unwrap_err();
     assert_eq!(err_ctrl.code(), tonic::Code::FailedPrecondition);
 
+    drop(_stream_modern);
     drop(client);
     let _ = coord_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle).await;

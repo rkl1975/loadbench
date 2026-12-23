@@ -6,10 +6,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::common::{
-    ImportedBody, ImportedScenario, ImportedStep, collect_env_vars, env_var_name, render_http_spec,
+    ImportedBody, ImportedScenario, ImportedStep, collect_env_vars, render_http_spec,
     rewrite_secret_header, rewrite_secret_json, strip_userinfo, unique_name,
 };
-use super::curl::{HttpMethod, build_path_and_query, parse_url, upsert_header};
+use super::curl::{HttpMethod, build_path_and_query, env_var_name, parse_url, upsert_header};
 use loadbench_core::safety::{is_sensitive_field_name, is_sensitive_header_name};
 
 /// Maximum steps written from one collection.

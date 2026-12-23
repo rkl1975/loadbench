@@ -31,30 +31,9 @@ FORBIDDEN_TRACKED_GLOBS = (
     "*.key",
 )
 
-# Ratcheted maximum line count for new production Rust files under crates/*/src/**/*.rs.
-# Existing monoliths are grandfathered at their 0feddee baseline; 18 test-inflated files
-# remain until M16 removes this map (ADR-0020).
+# Maximum line count for every non-test production Rust file under crates/*/src/**/*.rs
+# (zero grandfathered exemptions per ADR-0020).
 DEFAULT_MAX_PROD_RS_LINES = 1000
-RATCHETED_PROD_RS_LIMITS: dict[str, int] = {
-    "crates/loadbench-cli/src/ui/attach.rs": 1403,
-    "crates/loadbench-cluster/src/coordinator.rs": 1140,
-    "crates/loadbench-cluster/src/merge.rs": 1367,
-    "crates/loadbench-core/src/config/strict.rs": 1257,
-    "crates/loadbench-core/src/engine/find_limit.rs": 1451,
-    "crates/loadbench-core/src/engine/llm_exec.rs": 1156,
-    "crates/loadbench-core/src/protocols/h3.rs": 1492,
-    "crates/loadbench-core/src/safety/jwt.rs": 1491,
-    "crates/loadbench-core/src/safety/policy.rs": 1574,
-    "crates/loadbench-core/src/safety/ssrf.rs": 1084,
-    "crates/loadbench-core/src/safety/taint.rs": 1659,
-    "crates/loadbench-core/src/thresholds/eval.rs": 1268,
-    "crates/loadbench-core/src/transport/sigv4.rs": 1477,
-    "crates/loadbench-importers/src/openapi.rs": 1415,
-    "crates/loadbench-importers/src/postman.rs": 1470,
-    "crates/loadbench-importers/src/replay_runner.rs": 1427,
-    "crates/loadbench-report/src/store.rs": 1280,
-    "crates/loadbench-scripting/src/rhai_hook.rs": 1088,
-}
 
 # Map high-churn crates/modules to canonical non-ADR docs for pre-review doc sync.
 CODE_TO_DOCS_MAP: dict[str, tuple[str, ...]] = {
@@ -657,13 +636,6 @@ def check_added_rust_invariants(
 
 
 def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
-    tracked_rels = {path.relative_to(ROOT).as_posix() for path in files}
-    for rel in sorted(RATCHETED_PROD_RS_LIMITS):
-        if rel not in tracked_rels:
-            errors.append(
-                f"RATCHETED_PROD_RS_LIMITS entry does not resolve to a tracked file: {rel}"
-            )
-
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         name_lower = path.name.lower()
@@ -705,10 +677,9 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
             and not path.name.endswith("_tests.rs")
             and path.name != "tests.rs"
         ):
-            limit = RATCHETED_PROD_RS_LIMITS.get(rel, DEFAULT_MAX_PROD_RS_LINES)
-            if len(lines) > limit:
+            if len(lines) > DEFAULT_MAX_PROD_RS_LINES:
                 errors.append(
-                    f"{rel}: {len(lines)} lines exceeds ratcheted limit {limit} "
+                    f"{rel}: {len(lines)} lines exceeds maximum limit {DEFAULT_MAX_PROD_RS_LINES} "
                     f"(split into focused submodules or extract sibling *_tests.rs)"
                 )
 

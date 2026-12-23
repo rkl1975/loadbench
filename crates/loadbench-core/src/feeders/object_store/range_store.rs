@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE};
+use http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use url::Url;
 
@@ -245,6 +245,21 @@ impl HttpRangeStore {
         }
     }
 
+    fn invalid_range_response_error(&self, range_header: &str, detail: String) -> FeederError {
+        let scrubbed_uri = self.redactor.scrub_url(&self.raw_uri);
+        let msg = self.redactor.scrub_str(&format!(
+            "HTTP Range GET '{scrubbed_uri}' ({range_header}) returned invalid 206 response: {detail}"
+        ));
+        if self.auth.is_authenticated() {
+            FeederError::ObjectStore(msg)
+        } else {
+            FeederError::Io {
+                path: PathBuf::from(scrubbed_uri),
+                source: std::io::Error::other(msg),
+            }
+        }
+    }
+
     /// Execute `method` against the store URI, following 3xx redirects.
     ///
     /// Every hop is SSRF-validated. Credentials are (re-)applied per hop against the hop's
@@ -356,13 +371,22 @@ impl HttpRangeStore {
             .execute_following_redirects(Method::GET, headers)
             .await?;
 
-        if range_resp.status == StatusCode::PARTIAL_CONTENT
-            && let Some(cr) = range_resp.headers.get(CONTENT_RANGE)
-            && let Ok(s) = cr.to_str()
-            && let Some((_, total_str)) = s.rsplit_once('/')
-            && let Ok(total) = total_str.trim().parse::<u64>()
-        {
-            return Ok(total);
+        if range_resp.status == StatusCode::PARTIAL_CONTENT {
+            return validate_single_part_content_range(
+                &range_resp.headers,
+                range_resp.body.len(),
+                0,
+                1,
+            )
+            .map_err(|detail| self.invalid_range_response_error("bytes=0-0", detail))
+            .and_then(|content_range| {
+                content_range.complete_length.ok_or_else(|| {
+                    self.invalid_range_response_error(
+                        "bytes=0-0",
+                        "Content-Range complete length is unknown".to_string(),
+                    )
+                })
+            });
         }
 
         if range_resp.status.is_success() {
@@ -396,12 +420,14 @@ impl HttpRangeStore {
 
         match resp.status {
             StatusCode::PARTIAL_CONTENT => {
-                let expected = (end_exclusive - start) as usize;
-                if resp.body.len() > expected {
-                    Ok(resp.body.slice(..expected))
-                } else {
-                    Ok(resp.body)
-                }
+                validate_single_part_content_range(
+                    &resp.headers,
+                    resp.body.len(),
+                    start,
+                    end_exclusive,
+                )
+                .map_err(|detail| self.invalid_range_response_error(&range_header, detail))?;
+                Ok(resp.body)
             }
             StatusCode::OK => {
                 let s = start as usize;
@@ -472,6 +498,124 @@ impl HttpRangeStore {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SingleByteContentRange {
+    start: u64,
+    end_inclusive: u64,
+    complete_length: Option<u64>,
+}
+
+fn parse_decimal_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_single_byte_content_range(value: &str) -> Option<SingleByteContentRange> {
+    let unit = value.get(..5)?;
+    if !unit.eq_ignore_ascii_case("bytes") || value.as_bytes().get(5) != Some(&b' ') {
+        return None;
+    }
+    let (range, complete_len_str) = value.get(6..)?.split_once('/')?;
+    let (start_str, end_str) = range.split_once('-')?;
+    let start = parse_decimal_u64(start_str)?;
+    let end_inclusive = parse_decimal_u64(end_str)?;
+    let complete_length = if complete_len_str == "*" {
+        None
+    } else {
+        Some(parse_decimal_u64(complete_len_str)?)
+    };
+    if start > end_inclusive || complete_length.is_some_and(|complete| end_inclusive >= complete) {
+        return None;
+    }
+    Some(SingleByteContentRange {
+        start,
+        end_inclusive,
+        complete_length,
+    })
+}
+
+fn complete_length_display(complete_length: Option<u64>) -> String {
+    complete_length.map_or_else(|| "*".to_string(), |complete| complete.to_string())
+}
+
+/// Validate that a single-part `206` response is exactly the requested range, or the shorter
+/// tail available at end-of-object. Multipart responses and non-EOF subsets fail closed because
+/// this API cannot communicate a byte offset or multiple disconnected parts to callers.
+fn validate_single_part_content_range(
+    headers: &HeaderMap,
+    body_len: usize,
+    requested_start: u64,
+    requested_end_exclusive: u64,
+) -> Result<SingleByteContentRange, String> {
+    if headers.get_all(CONTENT_TYPE).iter().any(|value| {
+        value.to_str().ok().is_some_and(|text| {
+            text.split(';').next().is_some_and(|media_type| {
+                media_type
+                    .trim()
+                    .eq_ignore_ascii_case("multipart/byteranges")
+            })
+        })
+    }) {
+        return Err("multipart/byteranges 206 response is unsupported".to_string());
+    }
+
+    let mut content_ranges = headers.get_all(CONTENT_RANGE).iter();
+    let raw = content_ranges
+        .next()
+        .ok_or_else(|| "missing Content-Range header".to_string())?;
+    if content_ranges.next().is_some() {
+        return Err("multiple Content-Range headers".to_string());
+    }
+    let text = raw
+        .to_str()
+        .map_err(|_| "non-ASCII Content-Range header".to_string())?;
+    let content_range = parse_single_byte_content_range(text)
+        .ok_or_else(|| "malformed Content-Range header".to_string())?;
+
+    let enclosed_len = (content_range.end_inclusive - content_range.start)
+        .checked_add(1)
+        .ok_or_else(|| "malformed Content-Range header".to_string())?;
+    if enclosed_len != body_len as u64 {
+        return Err(format!(
+            "Content-Range bytes {}-{}/{} length {enclosed_len} does not match body length {body_len}",
+            content_range.start,
+            content_range.end_inclusive,
+            complete_length_display(content_range.complete_length)
+        ));
+    }
+
+    if requested_start >= requested_end_exclusive {
+        return Err("invalid empty requested byte range".to_string());
+    }
+    let requested_end_inclusive = requested_end_exclusive - 1;
+    if content_range.start != requested_start {
+        return Err(format!(
+            "Content-Range starts at byte {} instead of requested byte {requested_start}",
+            content_range.start
+        ));
+    }
+    if content_range.end_inclusive > requested_end_inclusive {
+        return Err(format!(
+            "Content-Range ends at byte {} past requested byte {requested_end_inclusive}",
+            content_range.end_inclusive
+        ));
+    }
+    let short_at_eof = content_range
+        .complete_length
+        .is_some_and(|complete| content_range.end_inclusive + 1 == complete);
+    if content_range.end_inclusive < requested_end_inclusive && !short_at_eof {
+        return Err(format!(
+            "Content-Range bytes {}-{}/{} is a non-EOF subset of the requested range",
+            content_range.start,
+            content_range.end_inclusive,
+            complete_length_display(content_range.complete_length)
+        ));
+    }
+    Ok(content_range)
 }
 
 /// `true` when `a` and `b` share a scheme (and, for `az://`, the storage account), so they can

@@ -37,6 +37,7 @@ All builds must keep zero external C/C++ cryptographic/compression libraries so 
 
 - **TLS / Crypto:** Always pin `rustls` to `ring` (`default-features = false`, `features = ["ring", ...]` or `tls-ring`).
 - **Banned crates:** `openssl-sys`, `aws-lc-sys`, `reqwest`, `memmap2`, `serde_yaml`, `curl-sys`, `onig_sys`, `libz-sys`, `libsqlite3-sys`, `wasmtime` ([ADR-0008](./adr/0008-v02-protocols-ssrf-and-rhai-sandbox.md)), and `jsonwebtoken` ([ADR-0015](./adr/0015-m9-enterprise-auth-sharded-feeders-and-wasm-hooks.md)) (`RunHistoryStore` uses pure-Rust atomic `history-index.json` + per-run `RunReport` JSON persistence specifically to avoid SQLite C dependencies and preserve static `musl` portability; see [ADR-0010](./adr/0010-v04-protocol-telemetry-and-scripting-wiring.md)).
+- **Direct dependency scoping:** Keep test-only crates in `[dev-dependencies]` and build-only crates in `[build-dependencies]`. `scripts/check-hygiene.py` enforces a conservative filename/regex ratchet requiring every normal `[dependencies]` entry to have a direct crate reference in scanned non-test source files (`tests.rs`, `*_tests.rs`, and `src/**/tests/` are excluded). It is a guardrail rather than a full Rust parser; generated-code exceptions must be explicit in the script.
 - **Keep specs out of Git:** Any `*spec*.md` file is gitignored (`git ls-files '*spec*.md'` must remain empty).
 
 ---

@@ -16,7 +16,6 @@ protocols = [
     "dep:futures-util",
     "dep:prost",
     "dep:prost-reflect",
-    "dep:prost-types",
     "dep:protox",
     "dep:tonic",
     "dep:tonic-reflection",
@@ -50,7 +49,6 @@ loadbench-scripting = { path = "../loadbench-scripting", optional = true }
 percent-encoding.workspace = true
 prost = { workspace = true, optional = true }
 prost-reflect = { version = "0.16", default-features = false, features = ["serde"], optional = true }
-prost-types = { version = "0.14", optional = true }
 protox = { version = "0.10", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rand.workspace = true

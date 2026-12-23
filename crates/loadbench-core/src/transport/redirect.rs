@@ -206,6 +206,140 @@ mod tests {
     use crate::safety::{SsrfBlockReason, SsrfError};
     use crate::transport::{DnsMode, DnsResolver, ShutdownController, TransportConfig};
 
+    fn find_header_end(raw: &[u8]) -> Option<usize> {
+        raw.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let body_start = loop {
+            if let Some(end) = find_header_end(&raw) {
+                break end + 4;
+            }
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed before request headers completed");
+            raw.extend_from_slice(&buf[..n]);
+            assert!(raw.len() <= 16 * 1024, "test request head exceeded 16 KiB");
+        };
+
+        let head = String::from_utf8_lossy(&raw[..body_start]).to_ascii_lowercase();
+        let content_length = head
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                line.strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while raw.len() < body_start + content_length {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed before request body completed");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&raw[..body_start + content_length]).into_owned()
+    }
+
+    async fn run_redirect_method_case(
+        status: StatusCode,
+        method: Method,
+        body: &'static [u8],
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let initial_method = method.clone();
+
+        let server = tokio::spawn(async move {
+            for hop in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let raw = read_http_request(&mut stream).await;
+                if hop == 0 {
+                    assert!(
+                        raw.starts_with(&format!("{initial_method} /start ")),
+                        "{raw}"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 {} {}\r\nConnection: close\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                } else {
+                    captured_clone.lock().unwrap().push(raw);
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let dns = Arc::new(DnsResolver::with_static_records(
+            DnsMode::Cache,
+            HashMap::new(),
+        ));
+        let pool =
+            TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+        let policy = SsrfPolicy {
+            allow_loopback: Some(vec![addr.port()]),
+            ..Default::default()
+        };
+        let req = TransportRequest {
+            method,
+            uri: format!("http://127.0.0.1:{}/start", addr.port())
+                .parse::<Uri>()
+                .unwrap(),
+            headers: HeaderMap::new(),
+            body: if body.is_empty() {
+                RequestBody::Empty
+            } else {
+                RequestBody::Bytes(bytes::Bytes::from_static(body))
+            },
+        };
+        let resp = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        server.await.unwrap();
+
+        let mut captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        captured.remove(0)
+    }
+
+    #[tokio::test]
+    async fn redirects_301_and_302_rewrite_post_to_get_and_drop_body() {
+        for status in [StatusCode::MOVED_PERMANENTLY, StatusCode::FOUND] {
+            let second = run_redirect_method_case(status, Method::POST, b"redirect-body").await;
+            assert!(second.starts_with("GET /final "), "{second}");
+            assert!(!second.contains("redirect-body"), "{second}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_303_rewrites_non_get_methods_to_get_and_drops_body() {
+        let second =
+            run_redirect_method_case(StatusCode::SEE_OTHER, Method::PUT, b"redirect-body").await;
+        assert!(second.starts_with("GET /final "), "{second}");
+        assert!(!second.contains("redirect-body"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn redirects_307_and_308_preserve_method_and_body() {
+        for status in [
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            let second = run_redirect_method_case(status, Method::POST, b"redirect-body").await;
+            assert!(second.starts_with("POST /final "), "{second}");
+            assert!(second.ends_with("redirect-body"), "{second}");
+        }
+    }
+
     #[tokio::test]
     async fn redirect_to_metadata_is_rejected_before_dialing() {
         // AC3: local mock server returning 302 Location: http://169.254.169.254/latest

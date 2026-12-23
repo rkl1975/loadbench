@@ -46,6 +46,15 @@ struct HarPostData {
     mime_type: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    params: Vec<HarPostParam>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HarPostParam {
+    name: String,
+    #[serde(default)]
+    value: String,
 }
 
 pub(super) fn read_har<R: Read>(
@@ -131,6 +140,13 @@ impl<'de> Visitor<'de> for HarEntriesSeed<'_, '_> {
     }
 }
 
+fn is_form_urlencoded_content_type(value: &str) -> bool {
+    value.split(';').next().is_some_and(|mime| {
+        mime.trim()
+            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+    })
+}
+
 fn har_entry_to_raw(entry: HarEntry) -> Option<RawRecord> {
     let request = entry.request?;
     let mut headers: Vec<(String, String)> = request
@@ -148,7 +164,20 @@ fn har_entry_to_raw(entry: HarEntry) -> Option<RawRecord> {
         {
             headers.push(("content-type".to_string(), mime));
         }
-        body = post.text.map(String::into_bytes);
+        let form_urlencoded = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .is_some_and(|(_, value)| is_form_urlencoded_content_type(value));
+        body = match post.text.filter(|text| !text.is_empty()) {
+            Some(text) => Some(text.into_bytes()),
+            None if form_urlencoded && !post.params.is_empty() => Some(
+                url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(post.params.iter().map(|p| (&p.name, &p.value)))
+                    .finish()
+                    .into_bytes(),
+            ),
+            None => None,
+        };
     }
     Some(RawRecord {
         ts_nanos: entry.started.as_deref().and_then(parse_timestamp_str),

@@ -140,14 +140,16 @@ impl ErrorRingBuffer {
     /// Scrub `sample` using `redactor` (global taints, sensitive headers, query params)
     /// and push the redacted [`ErrorRecord`] into the bounded ring buffer.
     pub fn record(&self, sample: RawErrorSample<'_>, redactor: &Redactor) {
-        let req_snippet = sample
-            .request_body
-            .filter(|b| !b.is_empty())
-            .map(|b| redactor.scrub_str(&truncate_utf8_snippet(b, self.max_snippet_bytes)));
-        let resp_snippet = sample
-            .response_body
-            .filter(|b| !b.is_empty())
-            .map(|b| redactor.scrub_str(&truncate_utf8_snippet(b, self.max_snippet_bytes)));
+        let req_snippet = sample.request_body.filter(|b| !b.is_empty()).map(|b| {
+            scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| {
+                redactor.scrub_str(raw)
+            })
+        });
+        let resp_snippet = sample.response_body.filter(|b| !b.is_empty()).map(|b| {
+            scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| {
+                redactor.scrub_str(raw)
+            })
+        });
 
         let record = ErrorRecord {
             timestamp_ms: now_epoch_ms(),
@@ -169,14 +171,12 @@ impl ErrorRingBuffer {
     /// Scrub `sample` using an [`EphemeralTaintGuard`] (both global and per-iteration
     /// ephemeral taints) and push the redacted [`ErrorRecord`] into the bounded ring buffer.
     pub fn record_with_guard(&self, sample: RawErrorSample<'_>, guard: &EphemeralTaintGuard<'_>) {
-        let req_snippet = sample
-            .request_body
-            .filter(|b| !b.is_empty())
-            .map(|b| guard.scrub_str(&truncate_utf8_snippet(b, self.max_snippet_bytes)));
-        let resp_snippet = sample
-            .response_body
-            .filter(|b| !b.is_empty())
-            .map(|b| guard.scrub_str(&truncate_utf8_snippet(b, self.max_snippet_bytes)));
+        let req_snippet = sample.request_body.filter(|b| !b.is_empty()).map(|b| {
+            scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| guard.scrub_str(raw))
+        });
+        let resp_snippet = sample.response_body.filter(|b| !b.is_empty()).map(|b| {
+            scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| guard.scrub_str(raw))
+        });
 
         let record = ErrorRecord {
             timestamp_ms: now_epoch_ms(),
@@ -244,6 +244,19 @@ fn now_epoch_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+fn scrub_and_truncate_utf8_snippet(
+    bytes: &[u8],
+    max_bytes: usize,
+    scrub: impl FnOnce(&str) -> String,
+) -> String {
+    if max_bytes == 0 || bytes.is_empty() {
+        return String::new();
+    }
+    let raw = String::from_utf8_lossy(bytes);
+    let scrubbed = scrub(&raw);
+    truncate_utf8_snippet(scrubbed.as_bytes(), max_bytes)
 }
 
 fn truncate_utf8_snippet(bytes: &[u8], max_bytes: usize) -> String {
@@ -439,6 +452,49 @@ mod tests {
         assert!(ring.is_empty());
         assert_eq!(ring.total_recorded(), 1);
         assert_eq!(ring.total_dropped(), 1);
+    }
+
+    #[test]
+    fn snippet_cap_cannot_leak_secret_prefix_sliced_by_truncation() {
+        let ring = ErrorRingBuffer::with_snippet_limit(1, 32);
+        let redactor = Redactor::new();
+        let mut guard = redactor.ephemeral_guard();
+        let secret = format!("proveit_secret_{}", "x".repeat(64));
+        assert!(guard.add_ephemeral_secret(&secret));
+        let body = format!(r#"{{"cause":"{secret}","detail":"upstream echo"}}"#);
+
+        ring.record_with_guard(
+            RawErrorSample {
+                scenario: "s",
+                step: "st",
+                method: "GET",
+                url: "https://example.com/",
+                status: Some(500),
+                error: "internal server error",
+                request_headers: &[],
+                request_body: Some(body.as_bytes()),
+                response_headers: &[],
+                response_body: Some(body.as_bytes()),
+            },
+            &guard,
+        );
+
+        let snap = ring.snapshot();
+        for snippet in [
+            snap[0]
+                .request_body_snippet
+                .as_deref()
+                .expect("request snippet"),
+            snap[0]
+                .response_body_snippet
+                .as_deref()
+                .expect("response snippet"),
+        ] {
+            assert!(
+                !snippet.contains(&secret[..16]),
+                "truncated snippet leaked sliced secret prefix: {snippet}"
+            );
+        }
     }
 
     #[test]

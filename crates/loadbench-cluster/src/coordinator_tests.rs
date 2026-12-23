@@ -435,3 +435,28 @@ scenarios:
         11
     );
 }
+
+#[test]
+fn global_abort_on_evaluates_metrics_delta_atomically() {
+    let mut planner =
+        CoordinatorClusterPlanner::new(ClusterWorkload::default(), OnWorkerDrop::Continue);
+    planner.set_abort_on(AbortOnEvaluator::new(0.20, Duration::from_secs(60), 20));
+    let now = Instant::now();
+
+    let initial = planner
+        .evaluate_global_abort_on(now, 20, 3)
+        .expect("abort_on configured");
+    assert!(!initial.tripped);
+    assert!((initial.error_rate - 0.15).abs() < 1e-9);
+
+    let decision = planner
+        .evaluate_global_abort_on(now + Duration::from_millis(1), 6, 2)
+        .expect("abort_on configured");
+    assert_eq!(decision.sample_count, 26);
+    assert_eq!(decision.error_count, 5);
+    assert!((decision.error_rate - (5.0 / 26.0)).abs() < 1e-9);
+    assert!(
+        !decision.tripped,
+        "aggregated deltas have no per-request ordering; fabricated errors-first ordering must not trip abort_on"
+    );
+}

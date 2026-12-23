@@ -52,18 +52,11 @@ pub struct ProtoImportResult {
     pub required_env_vars: Vec<String>,
 }
 
-/// Import a `.proto` file, or every `.proto` file directly inside a directory.
+/// Import a `.proto` file, or every `.proto` file directly inside a directory, with extra
+/// import roots (e.g. a buf module root or a vendored `googleapis` checkout) searched before
+/// the input's own directory.
 ///
 /// The target is `${GRPC_TARGET}`; `headers` become per-step metadata with secrets rewritten.
-pub fn import_proto_path(
-    path: &Path,
-    headers: &[(String, String)],
-) -> Result<ProtoImportResult, ProtoImportError> {
-    import_proto_path_with_includes(path, &[], headers)
-}
-
-/// [`import_proto_path`] with extra import roots (e.g. a buf module root or a vendored
-/// `googleapis` checkout), searched before the input's own directory.
 pub fn import_proto_path_with_includes(
     path: &Path,
     extra_includes: &[PathBuf],
@@ -370,7 +363,7 @@ service Shop {
             ("Authorization".to_string(), "Bearer live-tok-1".to_string()),
             ("x-team".to_string(), "core".to_string()),
         ];
-        let res = import_proto_path(&file, &headers).unwrap();
+        let res = import_proto_path_with_includes(&file, &[], &headers).unwrap();
         assert!(!res.yaml.contains("live-tok-1"));
         assert_eq!(
             res.required_env_vars,
@@ -461,7 +454,7 @@ service Shop {
             format!("syntax = \"proto3\"; package w; message Wide {{ {fields} }} service S {{ rpc A (Wide) returns (Wide); }}"),
         )
         .unwrap();
-        let res = import_proto_path(&dir.0.join("wide.proto"), &[]).unwrap();
+        let res = import_proto_path_with_includes(&dir.0.join("wide.proto"), &[], &[]).unwrap();
         assert!(res.yaml.len() < 500_000, "{} bytes", res.yaml.len());
     }
 
@@ -483,10 +476,12 @@ service Shop {
         )
         .unwrap();
         // The whole tree, rooted at the directory.
-        let res = import_proto_path(&root, &[]).unwrap();
+        let res = import_proto_path_with_includes(&root, &[], &[]).unwrap();
         assert!(res.yaml.contains("acme.orders.v1.Orders/Get"));
         // A single nested file needs the module root.
-        let err = import_proto_path(&orders, &[]).unwrap_err().to_string();
+        let err = import_proto_path_with_includes(&orders, &[], &[])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("--proto-include"), "{err}");
         let res =
             import_proto_path_with_includes(&orders, std::slice::from_ref(&root), &[]).unwrap();
@@ -509,7 +504,7 @@ service Shop {
     fn directories_and_errors() {
         let dir = Dir::new("dir");
         assert!(matches!(
-            import_proto_path(&dir.0, &[]),
+            import_proto_path_with_includes(&dir.0, &[], &[]),
             Err(ProtoImportError::NoFiles(_))
         ));
         std::fs::write(
@@ -518,7 +513,7 @@ service Shop {
         )
         .unwrap();
         assert!(matches!(
-            import_proto_path(&dir.0, &[]),
+            import_proto_path_with_includes(&dir.0, &[], &[]),
             Err(ProtoImportError::NoServices)
         ));
         std::fs::write(
@@ -526,15 +521,15 @@ service Shop {
             "syntax = \"proto3\"; package d; import \"types.proto\"; service S { rpc A (M) returns (M); }",
         )
         .unwrap();
-        let res = import_proto_path(&dir.0, &[]).unwrap();
+        let res = import_proto_path_with_includes(&dir.0, &[], &[]).unwrap();
         assert!(res.yaml.contains("method: \"d.S/A\""));
         std::fs::write(dir.0.join("bad.proto"), "nonsense").unwrap();
         assert!(matches!(
-            import_proto_path(&dir.0, &[]),
+            import_proto_path_with_includes(&dir.0, &[], &[]),
             Err(ProtoImportError::Protocol(_))
         ));
         assert!(matches!(
-            import_proto_path(&dir.0.join("missing"), &[]),
+            import_proto_path_with_includes(&dir.0.join("missing"), &[], &[]),
             Err(ProtoImportError::Io { .. })
         ));
     }

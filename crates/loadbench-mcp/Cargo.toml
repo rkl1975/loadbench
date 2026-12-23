@@ -19,9 +19,7 @@ object-store = ["loadbench-core/object-store"]
 
 [dependencies]
 axum.workspace = true
-bytes.workspace = true
 cap-std.workspace = true
-http.workspace = true
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util.workspace = true
 loadbench-core = { path = "../loadbench-core" }
@@ -42,5 +40,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
+http.workspace = true
 http-body-util.workspace = true
 rcgen.workspace = true

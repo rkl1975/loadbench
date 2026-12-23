@@ -2279,7 +2279,6 @@ dependencies = [
  "proptest",
  "prost",
  "prost-reflect",
- "prost-types",
  "protox",
  "quinn",
  "rand",

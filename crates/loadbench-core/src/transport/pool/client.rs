@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST};
@@ -41,7 +41,7 @@ struct ResponseMeta {
     conn_reused: bool,
     protocol: HttpProtocol,
     handshake: HandshakeTimings,
-    elapsed: Duration,
+    started_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -434,7 +434,7 @@ impl TransportPool {
                             conn_reused: true,
                             protocol,
                             handshake: HandshakeTimings::default(),
-                            elapsed: overall_start.elapsed(),
+                            started_at: overall_start,
                         },
                     )
                     .await;
@@ -478,7 +478,7 @@ impl TransportPool {
                 conn_reused: false,
                 protocol,
                 handshake,
-                elapsed: overall_start.elapsed(),
+                started_at: overall_start,
             },
         )
         .await
@@ -575,7 +575,7 @@ impl TransportPool {
             conn_reused: meta.conn_reused,
             protocol: meta.protocol,
             handshake: meta.handshake,
-            duration: meta.elapsed,
+            duration: meta.started_at.elapsed(),
         })
     }
 

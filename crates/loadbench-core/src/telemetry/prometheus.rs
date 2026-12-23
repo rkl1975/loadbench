@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::metrics::StatusClass;
 use crate::metrics::histogram::HistogramAggregator;
-use crate::safety::{EffectivePolicy, Redactor, SsrfError, SsrfPolicy};
+use crate::safety::{Redactor, SsrfError, SsrfPolicy};
 use crate::transport::{
     DnsError, PoolMode, SharedDnsResolver, ShutdownController, TlsOptions, TransportConfig,
     TransportError, TransportPool, TransportTimeouts,
@@ -56,13 +56,6 @@ pub enum TelemetryError {
     CollectorHttpStatus { status: StatusCode, body: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-}
-
-/// Convert an [`EffectivePolicy`] (`operator_policy ∩ spec`) into an [`SsrfPolicy`].
-#[deprecated(note = "use ssrf_policy_for_telemetry(&OperatorPolicy) instead (Swarm Note N1)")]
-#[must_use]
-pub fn ssrf_policy_from_effective(policy: &EffectivePolicy) -> SsrfPolicy {
-    crate::safety::ssrf_policy_from_effective(policy)
 }
 
 /// Validate a telemetry collector URL against an [`SsrfPolicy`] before DNS/connect.

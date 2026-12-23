@@ -320,6 +320,36 @@ async fn s3_range_get_is_sigv4_signed_with_s3_specifics() {
 }
 
 #[tokio::test]
+async fn s3_invalid_range_response_is_object_store_error_without_secrets() {
+    let responder: Responder = Arc::new(|_req: &Captured| {
+        (
+            206,
+            vec![(
+                "content-range".into(),
+                format!("bytes 0-9/100 {SECRET_KEY}"),
+            )],
+            b"0123456789".to_vec(),
+        )
+    });
+    let (port, _seen, _h) = spawn_mock(responder).await;
+    let redactor = Redactor::new();
+    let store = HttpRangeStore::with_object_store(
+        "s3://my-bucket/data.csv",
+        policy(&[port], &[]),
+        Some(&s3_cfg(port)),
+        &opts(&redactor),
+    )
+    .unwrap();
+
+    let err = store.get_range(10, 20).await.unwrap_err();
+    assert!(matches!(err, FeederError::ObjectStore(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("invalid 206 response"), "{msg}");
+    assert!(msg.contains("malformed Content-Range"), "{msg}");
+    assert_no_secrets(&msg);
+}
+
+#[tokio::test]
 async fn s3_virtual_hosted_addressing_when_path_style_false() {
     let mut cfg = s3_cfg(9);
     cfg.endpoint_url = Some("https://minio.example.test:9000".into());

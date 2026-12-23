@@ -898,6 +898,24 @@ impl AbortOnEvaluator {
         self.evaluate(now)
     }
 
+    /// Record an unordered batch of final request outcomes at `now` and evaluate once after
+    /// the complete batch is present.
+    pub fn record_batch(
+        &mut self,
+        now: Instant,
+        error_count: u64,
+        success_count: u64,
+    ) -> AbortOnDecision {
+        for _ in 0..error_count {
+            self.samples.push_back((now, true));
+        }
+        self.error_count = self.error_count.saturating_add(error_count);
+        for _ in 0..success_count {
+            self.samples.push_back((now, false));
+        }
+        self.evaluate(now)
+    }
+
     /// Prune expired samples relative to `now` and evaluate whether `abort_on` has tripped.
     pub fn evaluate(&mut self, now: Instant) -> AbortOnDecision {
         while let Some(&(ts, is_err)) = self.samples.front() {

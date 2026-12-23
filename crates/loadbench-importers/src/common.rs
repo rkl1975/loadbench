@@ -278,4 +278,16 @@ mod tests {
         collect_env_vars("${A_1}/${bad}/${9X}/${B", &mut env);
         assert_eq!(env.into_iter().collect::<Vec<_>>(), ["A_1"]);
     }
+
+    #[test]
+    fn userinfo_stripping_preserves_at_in_path_query_and_fragment() {
+        assert_eq!(
+            strip_userinfo("https://api.example.com/users/@me?email=a@b.com#frag"),
+            "https://api.example.com/users/@me?email=a@b.com#frag"
+        );
+        assert_eq!(
+            strip_userinfo("https://u:p@api.example.com/users/@me?email=a@b.com"),
+            "https://api.example.com/users/@me?email=a@b.com"
+        );
+    }
 }

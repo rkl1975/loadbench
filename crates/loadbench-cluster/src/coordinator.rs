@@ -571,13 +571,7 @@ impl CoordinatorClusterPlanner {
         let failed = http_req_failed.min(http_reqs);
         let succeeded = http_reqs.saturating_sub(failed);
 
-        for _ in 0..failed {
-            let _ = eval.record(now, true);
-        }
-        for _ in 0..succeeded {
-            let _ = eval.record(now, false);
-        }
-        let decision = eval.evaluate(now);
+        let decision = eval.record_batch(now, failed, succeeded);
         if decision.tripped && !self.aborted {
             self.aborted = true;
             self.abort_reason = Some(format!(

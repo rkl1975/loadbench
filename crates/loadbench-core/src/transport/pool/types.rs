@@ -37,10 +37,10 @@ pub fn install_rustls_ring_provider() {
 /// Connection pooling mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PoolMode {
-    /// Dedicated connection per `(vu_id, authority)`.
+    /// Dedicated connection per `(vu_id, scheme, authority)`.
     #[default]
     PerVu,
-    /// Shared H2/H1 pool keyed by `(slot % h2_connections_per_host, authority)`.
+    /// Shared H2/H1 pool keyed by `(slot % h2_connections_per_host, scheme, authority)`.
     Pooled { h2_connections_per_host: usize },
 }
 

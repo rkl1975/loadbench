@@ -46,8 +46,16 @@ struct ResponseMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum PoolKey {
-    PerVu { vu_id: u64, authority: String },
-    Pooled { slot: usize, authority: String },
+    PerVu {
+        vu_id: u64,
+        scheme: String,
+        authority: String,
+    },
+    Pooled {
+        slot: usize,
+        scheme: String,
+        authority: String,
+    },
 }
 
 pub(super) enum ConnSender {
@@ -359,12 +367,14 @@ impl TransportPool {
         let key = match self.config.pool_mode {
             PoolMode::PerVu => PoolKey::PerVu {
                 vu_id,
+                scheme: scheme.to_owned(),
                 authority: authority.clone(),
             },
             PoolMode::Pooled {
                 h2_connections_per_host,
             } => PoolKey::Pooled {
                 slot: slot % h2_connections_per_host.max(1),
+                scheme: scheme.to_owned(),
                 authority: authority.clone(),
             },
         };

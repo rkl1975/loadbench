@@ -272,7 +272,6 @@ fn global_abort_on_clamps_failed_count_to_batch_total() {
 }
 
 #[test]
-#[ignore = "known bug: aggregated batches trip on failures before same-batch successes are counted"]
 fn global_abort_on_evaluates_metrics_batch_atomically() {
     let mut planner = abort_planner(0.25, 4);
     let decision = planner

@@ -1595,7 +1595,6 @@ dependencies = [
  "percent-encoding",
  "prost",
  "prost-reflect",
- "prost-types",
  "protox",
  "quinn",
  "rand",
@@ -1662,9 +1661,7 @@ name = "loadbench-mcp"
 version = "1.0.0"
 dependencies = [
  "axum",
- "bytes",
  "cap-std",
- "http",
  "hyper",
  "hyper-util",
  "loadbench-core",

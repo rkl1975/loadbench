@@ -371,7 +371,7 @@ pub(super) async fn handle_replay(
     options.speed = params.speed.unwrap_or(1.0);
     options.allow_mutations = params.allow_mutations;
     options.max_in_flight = effective.max_in_flight.map_or(DEFAULT_MAX_IN_FLIGHT, |n| {
-        usize::try_from(n).unwrap_or(usize::MAX).clamp(1, 4096)
+        usize::try_from(n).unwrap_or(usize::MAX).min(4096)
     });
     options
         .validate()

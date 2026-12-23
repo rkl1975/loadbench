@@ -276,6 +276,51 @@ async fn multipart_body_and_local_ip_binding_arrive_intact() {
 }
 
 #[tokio::test]
+async fn response_duration_includes_delayed_body_transfer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            stream.write_all(b"done").await.unwrap();
+        }
+    });
+
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::new(),
+    ));
+    let pool =
+        TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+    let req = TransportRequest {
+        method: Method::GET,
+        uri: format!("http://127.0.0.1:{}/trickle", addr.port())
+            .parse::<Uri>()
+            .unwrap(),
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+
+    let resp = pool.execute(0, 0, req, None).await.unwrap();
+    assert_eq!(resp.body, Bytes::from_static(b"done"));
+    assert!(
+        resp.duration >= Duration::from_millis(120),
+        "duration {:?} stopped at response headers instead of including the delayed body",
+        resp.duration
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn request_timeout_clamps_and_returns_error_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

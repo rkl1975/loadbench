@@ -223,6 +223,8 @@ feeders:
 | `sensitive_columns` | `[]` *(default)* | List of column names whose values are scrubbed from logs, error rings, HTML/JSON reports, and traces |
 | `object_store` | *(absent = anonymous)* | Authenticated `s3://` / `gs://` / `az://` Range GETs (`--features object-store`, see below) |
 
+Remote HTTP and object-store Range fetches fail closed unless a single-part `206` response carries a valid `Content-Range` whose start matches the request and whose enclosed length matches the response body. Ranges ending beyond the request are rejected. A shorter response is accepted only when it is the valid end-of-object tail; malformed, mismatched, multipart, or non-EOF partial responses are rejected instead of feeding misaligned bytes.
+
 ### 4a. Authenticated object-store feeders (`object_store`, `v0.9.0`)
 
 With `--features object-store`, a feeder `path` of `s3://bucket/key`, `gs://bucket/object` or `az://account/container/blob` is fetched with `Range` GETs signed per provider. Without an `object_store` block the request stays anonymous (pre-0.9 behavior). Requests go through the SSRF-pinned transport; cross-origin redirects strip credentials and same-origin S3 redirects are re-signed.

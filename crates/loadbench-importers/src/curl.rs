@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use thiserror::Error;
 
+use loadbench_core::safety::{is_sensitive_header_name, is_sensitive_query_param};
+
 /// Errors returned when parsing or converting a `curl` command.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CurlImportError {
@@ -594,8 +596,8 @@ pub(crate) fn build_path_and_query(
     }
 }
 
-pub(crate) fn sensitive_query_env_var(param: &str) -> Option<&'static str> {
-    match param.to_ascii_lowercase().as_str() {
+pub(crate) fn sensitive_query_env_var(param: &str) -> Option<String> {
+    let canonical = match param.to_ascii_lowercase().as_str() {
         "api_key" | "apikey" | "key" => Some("API_KEY"),
         "token" => Some("TOKEN"),
         "access_token" => Some("ACCESS_TOKEN"),
@@ -604,7 +606,59 @@ pub(crate) fn sensitive_query_env_var(param: &str) -> Option<&'static str> {
         "secret" => Some("SECRET"),
         "client_secret" => Some("CLIENT_SECRET"),
         _ => None,
+    };
+    canonical
+        .map(str::to_string)
+        .or_else(|| sensitive_import_query_env_var(param))
+}
+
+fn sensitive_import_query_env_var(param: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(param)
+        .decode_utf8_lossy()
+        .replace('+', " ");
+    (is_sensitive_query_param(param)
+        || is_sensitive_header_name(param)
+        || is_sensitive_query_param(&decoded)
+        || is_sensitive_header_name(&decoded)
+        || has_sensitive_marker_with_boundary(&decoded))
+    .then(|| env_var_name(&decoded))
+}
+
+fn has_sensitive_marker_with_boundary(param: &str) -> bool {
+    const MARKERS: [&str; 6] = ["token", "jwt", "secret", "password", "key", "cookie"];
+    let lower = param.trim().to_ascii_lowercase();
+    lower
+        .split(|c: char| matches!(c, '_' | '-' | '.') || c.is_whitespace())
+        .any(|part| MARKERS.contains(&part))
+        || MARKERS
+            .iter()
+            .any(|marker| ends_with_camel_marker(param.trim(), marker))
+}
+
+fn ends_with_camel_marker(param: &str, marker: &str) -> bool {
+    if param.len() <= marker.len() || !param.to_ascii_lowercase().ends_with(marker) {
+        return false;
     }
+    let boundary = param.len() - marker.len();
+    param.as_bytes()[boundary].is_ascii_uppercase()
+}
+
+/// Convert an arbitrary identifier into a valid `${ENV_VAR}` name.
+pub(crate) fn env_var_name(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !out.starts_with(|c: char| c.is_ascii_uppercase() || c == '_') {
+        out.insert(0, '_');
+    }
+    out
 }
 
 pub(crate) fn yaml_quote(s: &str) -> String {
@@ -739,6 +793,25 @@ fn format_scalar(val: &Value) -> String {
 mod tests {
     use super::*;
     use loadbench_core::config;
+
+    #[test]
+    fn sensitive_query_env_var_covers_boundary_names_without_hash_false_positive() {
+        for (param, expected) in [
+            ("session_token", Some("SESSION_TOKEN")),
+            ("sessionToken", Some("SESSIONTOKEN")),
+            ("session%5Ftoken", Some("SESSION_TOKEN")),
+            ("password", Some("PASSWORD")),
+            ("q%23key", None),
+            ("q#key", None),
+            ("page", None),
+        ] {
+            assert_eq!(
+                sensitive_query_env_var(param).as_deref(),
+                expected,
+                "param={param}"
+            );
+        }
+    }
 
     #[test]
     fn issue_4_ac_rewrites_auth_cookie_and_api_key_and_validates() {

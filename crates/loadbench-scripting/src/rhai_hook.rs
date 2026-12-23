@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use rhai::module_resolvers::DummyModuleResolver;
 use rhai::{AST, ASTNode, CallFnOptions, Dynamic, Engine, EvalAltResult, Expr, Map, Scope};
 use thiserror::Error;
 
@@ -257,7 +258,8 @@ thread_local! {
 fn build_sandboxed_engine() -> Engine {
     let mut engine = Engine::new();
 
-    // Disable stdout/debug side channels and dynamic `eval`.
+    // Disable stdout/debug side channels, dynamic `eval`, and filesystem module imports.
+    engine.set_module_resolver(DummyModuleResolver::new());
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
     engine.disable_symbol("eval");

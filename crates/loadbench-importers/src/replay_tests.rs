@@ -76,6 +76,28 @@ fn har_streams_entries_with_relative_offsets_and_clamps_out_of_order() {
 }
 
 #[test]
+fn har_form_params_become_replay_body_when_text_is_absent() {
+    let har = r#"{
+      "log": {"entries": [
+        {"startedDateTime": "2024-01-01T00:00:00Z",
+         "request": {"method": "POST", "url": "https://api.example.com/oauth/token", "headers": [],
+           "postData": {"mimeType": "application/x-www-form-urlencoded", "params": [
+             {"name": "grant_type", "value": "client_credentials"},
+             {"name": "scope", "value": "read write"},
+             {"name": "empty"}
+           ]}}}
+      ]}
+    }"#;
+    let (events, stats) = collect_default(har, ReplayFormat::Har);
+    assert_eq!(stats.skipped_invalid, 0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].body.as_deref(),
+        Some(&b"grant_type=client_credentials&scope=read+write&empty="[..])
+    );
+}
+
+#[test]
 fn auto_detects_each_format() {
     assert_eq!(detect_format(HAR.as_bytes()), ReplayFormat::Har);
     assert_eq!(

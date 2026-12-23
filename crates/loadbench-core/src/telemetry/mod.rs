@@ -11,8 +11,6 @@ mod tests;
 
 pub use crate::safety::ssrf_policy_for_telemetry;
 pub use otlp::{OtlpConfig, OtlpExporter, encode_otlp_metrics_protobuf, otlp_proto};
-#[allow(deprecated)]
-pub use prometheus::ssrf_policy_from_effective;
 pub use prometheus::{
     DEFAULT_LATENCY_BUCKETS_SECS, GeneratorHealth, MAX_COLLECTOR_ERROR_BODY_BYTES,
     PROMETHEUS_TEXT_CONTENT_TYPE, SeriesSnapshot, TelemetryError, TelemetrySnapshot,

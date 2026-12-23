@@ -22,11 +22,11 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 /// Concurrency limit of the synthetic target.
-const PERMITS: usize = 8;
+const PERMITS: usize = 4;
 /// Fixed service time per request while holding a permit.
-const SERVICE_TIME: Duration = Duration::from_millis(40);
-/// Theoretical capacity `N / S` = 8 / 0.040 s = 200 requests per second.
-const EXPECTED_RPS: f64 = PERMITS as f64 / 0.040;
+const SERVICE_TIME: Duration = Duration::from_millis(20);
+/// Theoretical capacity `N / S` = 4 / 0.020 s = 200 requests per second.
+const EXPECTED_RPS: f64 = PERMITS as f64 / 0.020;
 /// ADR-0013 accuracy band.
 const BAND: f64 = 0.15;
 
@@ -220,7 +220,7 @@ fn semaphore_target_converges_on_capacity_and_knee_within_band() {
             addr,
             "/work",
             &[
-                "http_req_duration{quantile:p99} < 200ms",
+                "http_req_duration{quantile:p99} < 100ms",
                 "http_req_failed < 0.01",
             ],
         ),
@@ -235,11 +235,11 @@ fn semaphore_target_converges_on_capacity_and_knee_within_band() {
         "--max-rate",
         "800",
         "--step-duration",
-        "2s",
+        "750ms",
         "--warmup",
-        "500ms",
+        "100ms",
         "--cooldown",
-        "300ms",
+        "100ms",
         "--precision",
         "0.08",
         "--max-probes",
@@ -339,7 +339,7 @@ fn every_probe_is_clamped_to_operator_max_rps() {
         "--max-rate",
         "1000",
         "--step-duration",
-        "500ms",
+        "100ms",
         "--warmup",
         "0s",
         "--cooldown",
@@ -388,7 +388,7 @@ fn every_probe_is_clamped_to_operator_max_rps() {
         "--max-rate",
         "1000",
         "--step-duration",
-        "500ms",
+        "100ms",
         "--warmup",
         "0s",
         "--cooldown",
@@ -431,7 +431,7 @@ fn max_probes_and_operator_max_duration_stop_the_search() {
         "--max-probes",
         "2",
         "--step-duration",
-        "500ms",
+        "100ms",
         "--warmup",
         "0s",
         "--cooldown",
@@ -453,8 +453,8 @@ fn max_probes_and_operator_max_duration_stop_the_search() {
     assert_eq!(cap.probes.len(), 2);
     assert_eq!(cap.max_sustainable_rps, 40.0);
 
-    // Operator policy max_duration (3 s) narrows --max-total-duration (10 m): with 1 s steps and
-    // a 1 s overhead allowance, one probe fits and a second would not.
+    // Operator policy max_duration (3 s) narrows --max-total-duration (10 m): with a 500 ms
+    // step, a 1 s overhead allowance, and this cooldown, one probe fits and a second would not.
     let policy = dir.write(
         "policy.yaml",
         "max_duration: 3\ncidrs:\n  allow_loopback: true\n",
@@ -468,11 +468,11 @@ fn max_probes_and_operator_max_duration_stop_the_search() {
         "--max-rate",
         "1000",
         "--step-duration",
-        "1s",
+        "500ms",
         "--warmup",
         "0s",
         "--cooldown",
-        "500ms",
+        "1100ms",
         "--max-total-duration",
         "10m",
         "--max-dispatch-lag-ms",
@@ -529,7 +529,7 @@ fn failing_start_rate_exits_1_with_failed_at_start() {
         "--start-rate",
         "20",
         "--step-duration",
-        "500ms",
+        "200ms",
         "--warmup",
         "0s",
         "--output",
@@ -560,7 +560,7 @@ fn failing_start_rate_exits_1_with_failed_at_start() {
         "--start-rate",
         "20",
         "--step-duration",
-        "500ms",
+        "200ms",
         "--warmup",
         "0s",
         "--output",

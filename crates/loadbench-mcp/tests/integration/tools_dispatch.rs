@@ -216,6 +216,32 @@ async fn replay_rejects_paths_outside_the_workspace() {
 }
 
 #[tokio::test]
+async fn replay_operator_zero_max_in_flight_is_rejected_not_widened() {
+    let ws = TempDir::new("zero_in_flight");
+    std::fs::write(ws.join("trace.ndjson"), NDJSON_TRACE).unwrap();
+    let (addr, seen) = spawn_recording_server().await;
+    let mut policy = loopback_policy(addr, None, None);
+    policy.max_in_flight = Some(0);
+    let sb = sandbox(&ws, policy);
+
+    let err = call(
+        &sb,
+        "replay",
+        json!({"log_path": "trace.ndjson", "target": format!("http://{addr}")}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("max_in_flight must be at least 1"),
+        "zero operator max_in_flight must fail closed, got: {err}"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no replay request may be sent under a zero operator max_in_flight cap"
+    );
+}
+
+#[tokio::test]
 async fn replay_strips_auth_and_blocks_mutations_by_default() {
     let ws = TempDir::new("strip");
     std::fs::write(ws.join("trace.ndjson"), NDJSON_TRACE).unwrap();

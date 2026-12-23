@@ -74,6 +74,12 @@ mod reset_tests {
         assert!(pool.origin_tls_configs.read().unwrap().is_empty());
         assert_eq!(pool.clear().await, 0);
     }
+}
+
+#[cfg(test)]
+mod scheme_isolation_tests {
+    use super::*;
+    use crate::transport::dns::{DnsMode, DnsResolver};
 
     #[tokio::test]
     async fn transport_pool_does_not_reuse_plaintext_connection_for_https() {
@@ -82,6 +88,8 @@ mod reset_tests {
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        install_rustls_ring_provider();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -116,8 +124,6 @@ mod reset_tests {
                 vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             )]),
         ));
-        let pool =
-            TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
         let make_req = |scheme: &str, path: &str| TransportRequest {
             method: http::Method::GET,
             uri: format!("{scheme}://example.test:{}{path}", addr.port())
@@ -127,17 +133,34 @@ mod reset_tests {
             body: RequestBody::Empty,
         };
 
-        let http_resp = pool
-            .execute(0, 0, make_req("http", "/insecure"), None)
-            .await
+        for pool_mode in [
+            PoolMode::PerVu,
+            PoolMode::Pooled {
+                h2_connections_per_host: 1,
+            },
+        ] {
+            let pool = TransportPool::new(
+                TransportConfig {
+                    pool_mode,
+                    ..TransportConfig::default()
+                },
+                Arc::clone(&dns),
+                ShutdownController::new(),
+            )
             .unwrap();
-        assert_eq!(http_resp.status, http::StatusCode::OK);
 
-        let https_result = pool.execute(0, 0, make_req("https", "/secure"), None).await;
-        assert!(
-            matches!(https_result, Err(TransportError::TlsHandshake { .. })),
-            "HTTPS must start a separate TLS handshake instead of reusing plaintext: {https_result:?}"
-        );
+            let http_resp = pool
+                .execute(0, 0, make_req("http", "/insecure"), None)
+                .await
+                .unwrap();
+            assert_eq!(http_resp.status, http::StatusCode::OK);
+
+            let https_result = pool.execute(0, 0, make_req("https", "/secure"), None).await;
+            assert!(
+                matches!(https_result, Err(TransportError::TlsHandshake { .. })),
+                "HTTPS must start a separate TLS handshake instead of reusing plaintext for {pool_mode:?}: {https_result:?}"
+            );
+        }
 
         server.abort();
     }

@@ -1,17 +1,15 @@
 //! GraphQL query/mutation + variables JSON payload builder and `loadbench.yaml` importer helper.
 
-use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use super::common::{
     ImportedBody, ImportedScenario, ImportedStep, collect_env_vars, render_http_spec,
     rewrite_query_secrets, rewrite_secret_header, strip_userinfo, unique_name,
 };
-use super::curl::{
-    CurlImportError, HttpMethod, build_path_and_query, parse_url, rewrite_sensitive_header,
-    upsert_header,
-};
+use super::curl::{CurlImportError, HttpMethod, build_path_and_query, parse_url, upsert_header};
 use super::graphql_schema::{GraphQlSchema, MAX_SCHEMA_BYTES, RootOperation};
 
 /// Errors returned when building a GraphQL payload or importing a GraphQL operation.
@@ -307,64 +305,10 @@ pub async fn import_graphql_introspection(
     import_graphql_schema(&schema, Some(endpoint), headers)
 }
 
-/// Generate a schema-valid `loadbench.yaml` document for a single GraphQL endpoint and operation.
-pub fn import_graphql(
-    endpoint_url: &str,
-    query: &str,
-    variables_json: Option<&str>,
-    operation_name: Option<&str>,
-    extra_headers: &[(String, String)],
-) -> Result<GraphQlImportResult, GraphQlImportError> {
-    let parsed = parse_url(endpoint_url)?;
-    let payload = build_graphql_payload(query, variables_json, operation_name)?;
-
-    let mut env_vars = BTreeSet::new();
-    let path_and_query =
-        build_path_and_query(&parsed.path, parsed.query.as_deref(), None, &mut env_vars);
-
-    let mut headers = Vec::new();
-    upsert_header(
-        &mut headers,
-        "Content-Type".to_string(),
-        "application/json".to_string(),
-    );
-    for (k, v) in extra_headers {
-        let mut val = v.clone();
-        rewrite_sensitive_header(k, &mut val, &mut env_vars);
-        upsert_header(&mut headers, k.clone(), val);
-    }
-
-    let step_name = infer_operation_name(query).unwrap_or_else(|| "graphql_request".to_string());
-    let scenarios = [ImportedScenario {
-        name: "imported_graphql".to_string(),
-        weight: None,
-        steps: vec![ImportedStep {
-            name: step_name,
-            method: HttpMethod::Post,
-            path: path_and_query,
-            headers,
-            body: Some(ImportedBody::Json(payload)),
-            checks: Vec::new(),
-        }],
-    }];
-    let allow_hosts = BTreeSet::from([parsed.host]);
-    let yaml = render_http_spec(
-        &strip_userinfo(&parsed.target),
-        &allow_hosts,
-        &[],
-        &scenarios,
-    );
-
-    Ok(GraphQlImportResult {
-        yaml,
-        required_env_vars: env_vars.into_iter().collect(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loadbench_core::config::{self, EnvOptions, ProcessEnv};
+    use loadbench_core::config::{self, EnvOptions};
 
     #[test]
     fn builds_graphql_payload_with_query_operation_and_variables() {
@@ -504,78 +448,5 @@ mod tests {
             build_graphql_payload("{ ping }", Some("{bad"), None),
             Err(GraphQlImportError::InvalidVariables(_))
         ));
-    }
-
-    #[test]
-    fn import_graphql_generates_valid_loadbench_yaml() {
-        let res = import_graphql(
-            "https://api.example.com/graphql",
-            "query ListOrders($limit: Int) { orders(limit: $limit) { id } }",
-            Some(r#"{"limit": 25}"#),
-            None,
-            &[("Authorization".to_string(), "Bearer gql_secret".to_string())],
-        )
-        .expect("import_graphql should succeed");
-
-        assert!(res.yaml.contains("post: \"/graphql\""));
-        assert!(res.yaml.contains("Bearer ${AUTH_TOKEN}"));
-        assert!(!res.yaml.contains("gql_secret"));
-        assert!(res.yaml.contains("\"operationName\": \"ListOrders\""));
-        assert!(res.yaml.contains("\"limit\": 25"));
-        assert_eq!(res.required_env_vars, vec!["AUTH_TOKEN".to_string()]);
-
-        config::validate_str_with_env(
-            &res.yaml,
-            &ProcessEnv,
-            EnvOptions {
-                allow_unresolved_env: true,
-            },
-        )
-        .expect("generated GraphQL YAML must pass validation");
-    }
-
-    #[test]
-    fn import_graphql_strips_userinfo_from_target_and_preserves_at_in_path_query() {
-        let res = import_graphql(
-            "https://gqluser:gql_pw@api.example.com:8443/users/@me?email=a@b.com",
-            "query Ping { ping }",
-            None,
-            None,
-            &[],
-        )
-        .expect("import_graphql with userinfo should succeed");
-        assert!(
-            res.yaml
-                .contains("target: \"https://api.example.com:8443\"")
-        );
-        assert!(res.yaml.contains("allow_hosts: [\"api.example.com\"]"));
-        assert!(res.yaml.contains("post: \"/users/@me?email=a@b.com\""));
-        assert!(!res.yaml.contains("gqluser"));
-        assert!(!res.yaml.contains("gql_pw"));
-        config::validate_str(&res.yaml).expect("generated GraphQL YAML must pass validation");
-
-        let res_no_port = import_graphql(
-            "https://gqluser:gql_pw@api.example.com/graphql",
-            "query Ping { ping }",
-            None,
-            None,
-            &[],
-        )
-        .expect("import_graphql without port should succeed");
-        assert!(
-            res_no_port
-                .yaml
-                .contains("target: \"https://api.example.com\"")
-        );
-        assert!(!res_no_port.yaml.contains("gql_pw"));
-
-        assert_eq!(
-            strip_userinfo("https://api.example.com/users/@me?email=a@b.com#frag"),
-            "https://api.example.com/users/@me?email=a@b.com#frag"
-        );
-        assert_eq!(
-            strip_userinfo("https://u:p@api.example.com/users/@me?email=a@b.com"),
-            "https://api.example.com/users/@me?email=a@b.com"
-        );
     }
 }

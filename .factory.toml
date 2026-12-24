@@ -13,13 +13,13 @@ KEEP_CACHE = "1"
 CARGO_PROFILE_DEV_DEBUG = "0"
 
 [commands.worker_env]
-# Cap parallel story build/test concurrency inside 10-core hosts without throttling serial verify_full.
-CARGO_BUILD_JOBS = "3"
-NEXTEST_TEST_THREADS = "2"
+# Sized for 24-core VPS (6 x 4 = 24); sfa clamps automatically on smaller hosts without throttling serial verify_full.
+CARGO_BUILD_JOBS = "4"
+NEXTEST_TEST_THREADS = "4"
 
 [limits]
 max_waves = 12
-max_parallel_stories = 3
+max_parallel_stories = 6
 max_retries_per_story = 2
 max_fix_attempts = 2
 max_review_rounds = 2

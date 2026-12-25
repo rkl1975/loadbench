@@ -2319,7 +2319,6 @@ dependencies = [
  "loadbench-core",
  "percent-encoding",
  "prost-reflect",
- "saphyr",
  "serde",
  "serde_json",
  "thiserror",

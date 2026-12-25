@@ -18,7 +18,6 @@ http.workspace = true
 loadbench-core = { path = "../loadbench-core" }
 percent-encoding.workspace = true
 prost-reflect = { version = "0.16", default-features = false, features = ["serde"], optional = true }
-saphyr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

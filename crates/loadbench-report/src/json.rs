@@ -14,28 +14,11 @@ use crate::{ReportError, SCHEMA_VERSION};
 
 static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Format UTC Unix seconds as an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
-/// using Howard Hinnant's `civil_from_days` algorithm with zero external dependencies.
+/// Format UTC Unix seconds as an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`),
+/// saturating at `9999-12-31T23:59:59Z` for timestamps beyond year `9999`.
 #[must_use]
 pub fn format_unix_secs_iso8601(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let rem = (unix_secs % 86_400) as u32;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = y + if m <= 2 { 1 } else { 0 };
-
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    loadbench_core::util::datetime::format_unix_secs_iso8601_sat(unix_secs)
 }
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).

@@ -635,6 +635,265 @@ def check_added_rust_invariants(
             )
 
 
+_RUST_TEST_ATTR_NAMES = frozenset(
+    {
+        "test",
+        "core::prelude::v1::test",
+        "std::prelude::v1::test",
+        "tokio::test",
+    }
+)
+_RUST_CFG_ATTR_RE = re.compile(r"^cfg\s*\((.*)\)$", re.DOTALL)
+_RUST_IDENT_RE = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _strip_rust_comments_and_literals(text: str) -> str:
+    """Replace Rust comments and string/char literal interiors with spaces, keeping newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        is_word_start = i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        if is_word_start and (
+            text[i : i + 2] in ('r"', "r#") or text[i : i + 3] in ('br"', "br#", 'cr"', "cr#")
+        ):
+            prefix_len = 2 if ch in ("b", "c") else 1
+            k = i + prefix_len
+            while k < n and text[k] == "#":
+                k += 1
+            if k < n and text[k] == '"':
+                hashes = k - (i + prefix_len)
+                out.append(" " * (k + 1 - i))
+                i = k + 1
+                while i < n:
+                    if text[i] == '"':
+                        end_hashes = 0
+                        j = i + 1
+                        while j < n and text[j] == "#" and end_hashes < hashes:
+                            end_hashes += 1
+                            j += 1
+                        if end_hashes == hashes:
+                            out.append(" " * (j - i))
+                            i = j
+                            break
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                continue
+        if is_word_start and (text[i : i + 2] == 'b"' or text[i : i + 2] == 'c"'):
+            out.append("  ")
+            i += 2
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append("\n " if text[i + 1] == "\n" else "  ")
+                    i += 2
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append("\n " if text[i + 1] == "\n" else "  ")
+                    i += 2
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if is_word_start and text[i : i + 2] == "b'":
+            m_bch = _RUST_CHAR_LIT_RE.match(text, i + 1)
+            if m_bch:
+                span = text[i : m_bch.end()]
+                out.append("".join("\n" if c == "\n" else " " for c in span))
+                i = m_bch.end()
+                continue
+        if ch == "'":
+            m_ch = _RUST_CHAR_LIT_RE.match(text, i)
+            if m_ch:
+                span = text[i : m_ch.end()]
+                out.append("".join("\n" if c == "\n" else " " for c in span))
+                i = m_ch.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:idx].strip())
+            start = idx + 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _cfg_requires_test(expr: str) -> bool:
+    s = expr.strip()
+    if not s:
+        return False
+    if s == "test":
+        return True
+    paren = s.find("(")
+    if paren > 0 and s.endswith(")"):
+        op = s[:paren].strip()
+        inner = s[paren + 1 : -1]
+        if op == "not":
+            return False
+        if op in {"all", "any"}:
+            return any(_cfg_requires_test(part) for part in _split_top_level_commas(inner))
+    return False
+
+
+def _is_forbidden_test_attr(attr_inner: str) -> bool:
+    head = attr_inner.split("(", 1)[0]
+    norm = re.sub(r"\s+", "", head).lstrip(":")
+    return norm in _RUST_TEST_ATTR_NAMES
+
+
+def _find_matching_delim(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def check_rust_zero_inline_tests(rel: str, text: str, errors: list[str]) -> None:
+    """Reject inline #[cfg(test)] mod blocks and bare #[test]/#[tokio::test] in prod files."""
+    clean = _strip_rust_comments_and_literals(text)
+    n = len(clean)
+    i = 0
+    lineno = 1
+    pending_cfg_test = False
+
+    def _advance_to(target: int) -> None:
+        nonlocal i, lineno
+        if target > i:
+            lineno += clean.count("\n", i, target)
+            i = target
+
+    while i < n:
+        ch = clean[i]
+        if ch.isspace():
+            if ch == "\n":
+                lineno += 1
+            i += 1
+            continue
+        if ch == "#" and i + 1 < n and clean[i + 1] == "[":
+            end = _find_matching_delim(clean, i + 1, "[", "]")
+            if end == -1:
+                break
+            attr_line = lineno
+            inner = clean[i + 2 : end].strip()
+            if _is_forbidden_test_attr(inner):
+                errors.append(
+                    f"{rel}:{attr_line}: forbidden inline test attribute '#[{inner}]' in "
+                    "production file (extract to sibling *_tests.rs or */tests.rs)"
+                )
+            else:
+                m_cfg = _RUST_CFG_ATTR_RE.match(inner)
+                if m_cfg and _cfg_requires_test(m_cfg.group(1)):
+                    pending_cfg_test = True
+            _advance_to(end + 1)
+            continue
+        if ch == "#" and i + 2 < n and clean[i + 1] == "!" and clean[i + 2] == "[":
+            end = _find_matching_delim(clean, i + 2, "[", "]")
+            if end == -1:
+                break
+            _advance_to(end + 1)
+            continue
+        if pending_cfg_test:
+            m_word = _RUST_IDENT_RE.match(clean, i)
+            if m_word:
+                word = m_word.group(0)
+                _advance_to(m_word.end())
+                if word == "pub":
+                    j = i
+                    while j < n and clean[j].isspace():
+                        j += 1
+                    if j < n and clean[j] == "(":
+                        vis_end = _find_matching_delim(clean, j, "(", ")")
+                        if vis_end != -1:
+                            _advance_to(vis_end + 1)
+                    continue
+                if word == "mod":
+                    j = i
+                    while j < n and clean[j].isspace():
+                        j += 1
+                    m_name = _RUST_IDENT_RE.match(clean, j)
+                    if m_name:
+                        mod_line = lineno + clean.count("\n", i, m_name.start())
+                        mod_name = m_name.group(0)
+                        k = m_name.end()
+                        while k < n and clean[k].isspace():
+                            k += 1
+                        if k < n and clean[k] == "{":
+                            errors.append(
+                                f"{rel}:{mod_line}: forbidden inline cfg(test) module "
+                                f"'mod {mod_name}' in production file (extract to sibling "
+                                "*_tests.rs or */tests.rs)"
+                            )
+                        _advance_to(k + 1 if k < n else m_name.end())
+                    pending_cfg_test = False
+                    continue
+                pending_cfg_test = False
+                continue
+            pending_cfg_test = False
+            i += 1
+            continue
+        i += 1
+
+
 def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
@@ -670,18 +929,13 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
             if "pull_request_target" in text:
                 errors.append(f"{rel}: pull_request_target is forbidden")
 
-        if (
-            rel.startswith("crates/")
-            and "/src/" in rel
-            and path.suffix == ".rs"
-            and not path.name.endswith("_tests.rs")
-            and path.name != "tests.rs"
-        ):
+        if rel.startswith("crates/") and _is_prod_rust_path(rel):
             if len(lines) > DEFAULT_MAX_PROD_RS_LINES:
                 errors.append(
                     f"{rel}: {len(lines)} lines exceeds maximum limit {DEFAULT_MAX_PROD_RS_LINES} "
                     f"(split into focused submodules or extract sibling *_tests.rs)"
                 )
+            check_rust_zero_inline_tests(rel, text, errors)
 
         if (
             (rel == "README.md" or (rel.startswith("docs/") and path.suffix == ".md"))

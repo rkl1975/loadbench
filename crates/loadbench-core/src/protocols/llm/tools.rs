@@ -2,8 +2,8 @@
 //!
 //! A [`ToolSchemaSet`] maps tool (function) names to compiled JSON Schemas using the existing
 //! `jsonschema` crate (no new dependency). It is attached to an
-//! [`LlmStreamSpec`](super::llm::LlmStreamSpec) and evaluated inside the single LLM choke point,
-//! so every assembled tool call in an [`LlmCallOutcome`](super::llm::LlmCallOutcome) is counted
+//! [`LlmStreamSpec`](super::LlmStreamSpec) and evaluated inside the single LLM choke point,
+//! so every assembled tool call in an [`LlmCallOutcome`](super::LlmCallOutcome) is counted
 //! as valid or invalid.
 //!
 //! Sources of schemas:
@@ -31,7 +31,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use thiserror::Error;
 
-use super::llm::LlmToolCall;
+use super::LlmToolCall;
 
 /// Upper bound on the number of tools registered in one set.
 pub const MAX_TOOL_SCHEMAS: usize = 256;
@@ -212,5 +212,5 @@ pub fn tool_call_is_valid(set: Option<&ToolSchemaSet>, call: &LlmToolCall) -> bo
 }
 
 #[cfg(test)]
-#[path = "llm_tools_tests.rs"]
+#[path = "tools_tests.rs"]
 mod tests;

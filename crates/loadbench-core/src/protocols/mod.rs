@@ -10,11 +10,7 @@ pub mod h3;
 #[cfg(feature = "llm")]
 pub mod llm;
 #[cfg(feature = "llm")]
-pub mod llm_conversation;
-#[cfg(feature = "llm")]
-pub mod llm_request;
-#[cfg(feature = "llm")]
-pub mod llm_tools;
+pub use llm::{conversation as llm_conversation, request as llm_request, tools as llm_tools};
 #[cfg(feature = "llm")]
 pub mod mcp_client;
 #[cfg(feature = "protocols")]

@@ -63,38 +63,23 @@ fn utc_datetime_epoch_leap_and_bounds() {
 }
 
 #[test]
-fn format_rfc3339_and_saturation() {
+fn format_unix_secs_iso8601_and_saturation() {
     assert_eq!(format_unix_secs_iso8601_sat(0), "1970-01-01T00:00:00Z");
-    assert_eq!(format_rfc3339_secs(0), "1970-01-01T00:00:00Z");
     assert_eq!(
         format_unix_secs_iso8601_sat(1_700_000_000),
         "2023-11-14T22:13:20Z"
     );
     assert_eq!(
-        format_rfc3339_secs(MAX_UNIX_SECS_YEAR_9999),
+        format_unix_secs_iso8601_sat(MAX_UNIX_SECS_YEAR_9999),
         "9999-12-31T23:59:59Z"
     );
     assert_eq!(
-        format_rfc3339_secs(MAX_UNIX_SECS_YEAR_9999 + 1),
+        format_unix_secs_iso8601_sat(MAX_UNIX_SECS_YEAR_9999 + 1),
         "9999-12-31T23:59:59Z"
     );
     assert_eq!(
         format_unix_secs_iso8601_sat(u64::MAX),
         "9999-12-31T23:59:59Z"
-    );
-
-    assert_eq!(format_rfc3339_nanos(0, 0), "1970-01-01T00:00:00Z");
-    assert_eq!(
-        format_rfc3339_nanos(1, 1_250_000_000),
-        "1970-01-01T00:00:02.25Z"
-    );
-    assert_eq!(
-        format_rfc3339_nanos(MAX_UNIX_SECS_YEAR_9999, 1_000_000_000),
-        "9999-12-31T23:59:59.999999999Z"
-    );
-    assert_eq!(
-        format_rfc3339_nanos(u64::MAX, 1_000_000_000),
-        "9999-12-31T23:59:59.999999999Z"
     );
 }
 

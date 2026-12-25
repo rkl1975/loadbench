@@ -21,16 +21,14 @@ use loadbench_core::safety::{
     JwksCache, OidcConfig, OidcError, OperatorPolicy, Role, VerifiedIdentity, ssrf_policy_for_idp,
 };
 use loadbench_core::transport::TlsOptions;
+use loadbench_core::util::crypto::{constant_time_eq_fixed, sha256_hex};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
-use subtle::ConstantTimeEq;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub use loadbench_core::safety::{
     JwksFetchFn, JwksFetchFuture, transport_jwks_fetcher, validate_oidc_config,
 };
-
-use crate::certs::sha256_hex;
 
 /// `OU` stamped on worker client certificates.
 pub const OU_WORKER: &str = "loadbench-worker";
@@ -292,7 +290,7 @@ pub fn verify_session_token_for_peer(
 ) -> bool {
     // cert fingerprint is not secret; the token comparison is constant-time on SHA-256 digests
     // so neither content nor length of the presented token leaks via timing.
-    let token_ok = bool::from(b.token_hash.ct_eq(&token_hash(presented)));
+    let token_ok = constant_time_eq_fixed(&b.token_hash, &token_hash(presented));
     let cert_ok = b.peer_cert_sha256 == peer.cert_sha256;
     token_ok & cert_ok
 }

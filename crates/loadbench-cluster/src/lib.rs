@@ -439,7 +439,10 @@ pub fn validate_endpoint_security(
                 .or_else(|| parsed_token.as_ref().and_then(|t| t.ca_pin_sha256.clone()));
 
             if let Some(expected) = expected_pin
-                && !constant_time_eq(expected.as_bytes(), actual_pin.as_bytes())
+                && !loadbench_core::util::crypto::constant_time_eq(
+                    expected.as_bytes(),
+                    actual_pin.as_bytes(),
+                )
             {
                 return Err(ClusterError::CaPinMismatch {
                     expected,
@@ -460,24 +463,6 @@ pub fn validate_endpoint_security(
             format!("unsupported scheme '{other}', expected https or http"),
         )),
     }
-}
-
-/// Constant-time byte slice equality check for join tokens and SHA-256 pins.
-///
-/// Both inputs are hashed with SHA-256 before fixed-length comparison so differing lengths do
-/// not early-return.
-#[must_use]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use ring::digest::{SHA256, digest};
-    use subtle::ConstantTimeEq;
-
-    let da = digest(&SHA256, a);
-    let db = digest(&SHA256, b);
-    let mut ha = [0u8; 32];
-    let mut hb = [0u8; 32];
-    ha.copy_from_slice(da.as_ref());
-    hb.copy_from_slice(db.as_ref());
-    bool::from(ha.ct_eq(&hb))
 }
 
 /// Worker-side `3 * heartbeat_interval` dead-man lease tracker.

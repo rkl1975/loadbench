@@ -19,7 +19,6 @@ pub struct LoopbackOptions {
 ///
 /// At most one trailing `.` is stripped when `opts.allow_trailing_dot` is `true`, so double
 /// trailing dots (`localhost..`) never match.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn is_loopback_host(host: &url::Host<String>, opts: LoopbackOptions) -> bool {
     match host {
@@ -55,7 +54,6 @@ pub fn is_loopback_host(host: &url::Host<String>, opts: LoopbackOptions) -> bool
 ///
 /// Fails closed (`false`) before URL parsing if `url` contains `{...}` or `${...}` template
 /// syntax (because `{` and `}` are permitted in WHATWG hostnames).
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn is_loopback_url(url: &str, opts: LoopbackOptions) -> bool {
     if contains_template_syntax(url) {

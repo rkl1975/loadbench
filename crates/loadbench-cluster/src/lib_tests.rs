@@ -1,8 +1,8 @@
 use loadbench_core::safety::OperatorPolicy;
+use loadbench_core::util::crypto::constant_time_eq;
 
 use super::{
     ClusterError, EndpointSecurityConfig, ParsedJoinToken, ValidatedTransport, WorkerPolicyCeiling,
-    constant_time_eq,
 };
 
 #[test]

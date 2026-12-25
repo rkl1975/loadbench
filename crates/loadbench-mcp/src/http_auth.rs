@@ -10,11 +10,11 @@ use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, Response, StatusCode, Version, header};
+use loadbench_core::util::crypto::constant_time_eq;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig as RustlsServerConfig};
-use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tower::{Layer, Service};
 
@@ -264,10 +264,7 @@ impl HttpAuthConfig {
         let Some(provided) = auth_header.strip_prefix("Bearer ") else {
             return false;
         };
-        let expected_bytes = expected.as_bytes();
-        let provided_bytes = provided.as_bytes();
-        expected_bytes.len() == provided_bytes.len()
-            && bool::from(expected_bytes.ct_eq(provided_bytes))
+        constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 }
 

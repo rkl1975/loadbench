@@ -11,6 +11,7 @@ use super::common::{
 };
 use super::curl::{HttpMethod, build_path_and_query, env_var_name, parse_url, upsert_header};
 use loadbench_core::safety::{is_sensitive_field_name, is_sensitive_header_name};
+use loadbench_core::util::text::percent_decode_lenient;
 
 /// Maximum steps written from one collection.
 pub const MAX_IMPORTED_STEPS: usize = 200;
@@ -161,42 +162,26 @@ fn split_url(
     Ok((target, host, parsed.path, parsed.query))
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn decode_query_component(raw: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$'
-            && bytes.get(i + 1) == Some(&b'{')
-            && let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == b'}')
-        {
-            let end = i + 2 + rel_end;
-            out.extend_from_slice(&bytes[i..=end]);
-            i = end + 1;
-            continue;
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        if start > 0 {
+            let segment = rest[..start].replace('+', " ");
+            out.extend_from_slice(&percent_decode_lenient(&segment));
         }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        let Some(rel_end) = rest[start + 2..].find('}') else {
+            let segment = rest[start..].replace('+', " ");
+            out.extend_from_slice(&percent_decode_lenient(&segment));
+            return String::from_utf8_lossy(&out).into_owned();
+        };
+        let end = start + 2 + rel_end;
+        out.extend_from_slice(&rest.as_bytes()[start..=end]);
+        rest = &rest[end + 1..];
+    }
+    if !rest.is_empty() {
+        let segment = rest.replace('+', " ");
+        out.extend_from_slice(&percent_decode_lenient(&segment));
     }
     String::from_utf8_lossy(&out).into_owned()
 }

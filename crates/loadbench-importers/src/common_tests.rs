@@ -46,3 +46,16 @@ fn userinfo_stripping_preserves_at_in_path_query_and_fragment() {
         "https://api.example.com/users/@me?email=a@b.com"
     );
 }
+
+#[test]
+fn shared_naming_helpers_preserve_exact_empty_fallbacks() {
+    assert_eq!(sanitize_identifier("  Get /Org-Item! "), "get_org_item");
+    assert_eq!(sanitize_identifier("!!!"), "");
+    assert_eq!(sanitize_env_name("  x-my--key  ", ""), "X_MY_KEY");
+    assert_eq!(sanitize_env_name("!!!", ""), "");
+    assert_eq!(sanitize_env_name("!!!", "SECRET"), "SECRET");
+    let mut used = HashSet::new();
+    assert_eq!(deduplicate_name("op", &mut used), "op");
+    assert_eq!(deduplicate_name("op", &mut used), "op_2");
+    assert_eq!(deduplicate_name("op", &mut used), "op_3");
+}

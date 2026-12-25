@@ -97,3 +97,18 @@ fn graphql_templates_and_url_query_encoding_are_consistent() {
     );
     assert_eq!(res.yaml.matches("q=hello+world").count(), 1, "{}", res.yaml);
 }
+
+#[test]
+fn decode_query_component_preserves_placeholders_and_leniently_decodes() {
+    assert_eq!(decode_query_component("${A%20B}"), "${A%20B}");
+    assert_eq!(decode_query_component("${A+B}"), "${A+B}");
+    assert_eq!(
+        decode_query_component("a+b%20${X%20Y}+c%21%zz%2"),
+        "a b ${X%20Y} c!%zz%2"
+    );
+    assert_eq!(
+        decode_query_component("pre+1${UNTERM+a%20b"),
+        "pre 1${UNTERM a b"
+    );
+    assert_eq!(decode_query_component("%c3%a9+${OK}"), "é ${OK}");
+}

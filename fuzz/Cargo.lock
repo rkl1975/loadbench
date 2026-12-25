@@ -1651,7 +1651,6 @@ dependencies = [
  "http",
  "loadbench-core",
  "percent-encoding",
- "saphyr",
  "serde",
  "serde_json",
  "thiserror",

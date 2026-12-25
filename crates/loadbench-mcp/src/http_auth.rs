@@ -10,11 +10,11 @@ use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, Response, StatusCode, Version, header};
+use loadbench_core::util::crypto::constant_time_eq;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig as RustlsServerConfig};
-use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tower::{Layer, Service};
 
@@ -264,10 +264,7 @@ impl HttpAuthConfig {
         let Some(provided) = auth_header.strip_prefix("Bearer ") else {
             return false;
         };
-        let expected_bytes = expected.as_bytes();
-        let provided_bytes = provided.as_bytes();
-        expected_bytes.len() == provided_bytes.len()
-            && bool::from(expected_bytes.ct_eq(provided_bytes))
+        constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 }
 
@@ -430,31 +427,5 @@ fn json_error_response(
 }
 
 #[cfg(test)]
-mod m9_redaction_tests {
-    use super::*;
-
-    #[test]
-    fn mtls_and_http_auth_debug_are_redacted() {
-        let mtls = MtlsConfig {
-            server_cert_pem: b"cert-pem-not-real".to_vec(),
-            server_key_pem: b"key-pem-not-real".to_vec(),
-            client_ca_pem: b"ca-pem-not-real".to_vec(),
-        };
-        let auth = HttpAuthConfig {
-            bearer_token: Some("bearer-token-not-real".to_string()),
-            require_mtls: true,
-            allowed_hosts: vec!["127.0.0.1".to_string()],
-            allowed_origins: vec![],
-        };
-        let dbg = format!("{mtls:?} {auth:#?}");
-        for secret in [
-            "key-pem-not-real",
-            "cert-pem-not-real",
-            "bearer-token-not-real",
-        ] {
-            assert!(!dbg.contains(secret), "{dbg}");
-        }
-        assert!(dbg.contains("[REDACTED]"));
-        assert!(dbg.contains("127.0.0.1"));
-    }
-}
+#[path = "http_auth_tests.rs"]
+mod m9_redaction_tests;

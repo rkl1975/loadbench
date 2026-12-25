@@ -412,7 +412,7 @@ fn rfc3339_parsing() {
 
 #[test]
 fn utc_breakdown_and_amz_dates() {
-    let t = utc_from_system_time(now()).unwrap();
+    let t = UtcDateTime::from_system_time(now()).unwrap();
     assert_eq!(
         (t.year, t.month, t.day, t.hour, t.minute, t.second),
         (2015, 8, 30, 12, 36, 0)
@@ -430,7 +430,7 @@ fn utc_breakdown_and_amz_dates() {
 
 #[test]
 fn percent_decode_handles_malformed_escapes() {
-    assert_eq!(percent_decode("a%20b%2"), b"a b%2");
-    assert_eq!(percent_decode("%zz%41"), b"%zzA");
-    assert_eq!(percent_decode("+"), b"+");
+    assert_eq!(percent_decode_lenient("a%20b%2"), b"a b%2");
+    assert_eq!(percent_decode_lenient("%zz%41"), b"%zzA");
+    assert_eq!(percent_decode_lenient("+"), b"+");
 }

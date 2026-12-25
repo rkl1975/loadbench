@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use loadbench_core::util::datetime;
+
 use super::reader::{Collector, RawRecord, STOP, map_json_err};
 use super::types::ReplayReadError;
 
@@ -600,34 +602,8 @@ fn otlp_span_to_raw(span: OtlpSpan) -> SpanOutcome {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Timestamps (no chrono/time dependency)
+// Timestamps
 // ---------------------------------------------------------------------------------------------
-
-/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
-pub(super) fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
-    let y = if m <= 2 { y.checked_sub(1)? } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era.checked_mul(146_097)?
-        .checked_add(doe)?
-        .checked_sub(719_468)
-}
-
-fn is_leap_year(y: i64) -> bool {
-    (y.rem_euclid(4) == 0 && y.rem_euclid(100) != 0) || y.rem_euclid(400) == 0
-}
-
-fn days_in_month(y: i64, mo: u32) -> Option<u32> {
-    match mo {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 => Some(if is_leap_year(y) { 29 } else { 28 }),
-        _ => None,
-    }
-}
 
 fn civil_to_nanos(
     y: i64,
@@ -638,11 +614,11 @@ fn civil_to_nanos(
     s: u32,
     frac_nanos: u32,
 ) -> Option<i128> {
-    let max_day = days_in_month(y, mo)?;
-    if !(1..=max_day).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    let max_day = datetime::days_in_month(y, mo);
+    if max_day == 0 || !(1..=max_day).contains(&d) || h > 23 || mi > 59 || s > 60 {
         return None;
     }
-    let days = i128::from(days_from_civil(y, mo, d)?);
+    let days = i128::from(datetime::days_from_civil(y, mo, d)?);
     let secs = days * 86_400 + i128::from(h) * 3600 + i128::from(mi) * 60 + i128::from(s);
     Some(secs * 1_000_000_000 + i128::from(frac_nanos))
 }
@@ -668,44 +644,6 @@ fn parse_offset_secs(s: &str) -> Option<i128> {
         0
     };
     Some(sign * (hours * 3600 + mins * 60))
-}
-
-/// Parse an RFC 3339 / ISO 8601 timestamp (`T` or space separator, optional fraction, optional
-/// offset, default UTC) into nanoseconds since the Unix epoch.
-pub(super) fn parse_iso8601_nanos(s: &str) -> Option<i128> {
-    let s = s.trim();
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    let num = |a: usize, z: usize| s.get(a..z)?.parse::<u32>().ok();
-    let y = i64::from(num(0, 4)?);
-    let (mo, d, h, mi, sec) = (
-        num(5, 7)?,
-        num(8, 10)?,
-        num(11, 13)?,
-        num(14, 16)?,
-        num(17, 19)?,
-    );
-    let mut idx = 19;
-    let mut frac = 0u32;
-    if b.get(idx) == Some(&b'.') {
-        let digits: String = s[idx + 1..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if digits.is_empty() {
-            return None;
-        }
-        let mut padded = digits.chars().take(9).collect::<String>();
-        while padded.len() < 9 {
-            padded.push('0');
-        }
-        frac = padded.parse().ok()?;
-        idx += 1 + digits.len();
-    }
-    let offset = parse_offset_secs(&s[idx..])?;
-    Some(civil_to_nanos(y, mo, d, h, mi, sec, frac)? - offset * 1_000_000_000)
 }
 
 /// Parse Nginx `$time_local` (`10/Oct/2000:13:55:36 -0700`).
@@ -766,7 +704,7 @@ pub(super) fn parse_timestamp_str(s: &str) -> Option<i128> {
     if s.is_empty() || s == "-" {
         return None;
     }
-    if let Some(n) = parse_iso8601_nanos(s) {
+    if let Some(n) = datetime::parse_iso8601_nanos(s) {
         return Some(n);
     }
     if let Ok(int) = s.parse::<i128>() {

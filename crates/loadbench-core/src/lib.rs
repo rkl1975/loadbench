@@ -16,3 +16,4 @@ pub use loadbench_scripting as scripting;
 pub mod telemetry;
 pub mod thresholds;
 pub mod transport;
+pub mod util;

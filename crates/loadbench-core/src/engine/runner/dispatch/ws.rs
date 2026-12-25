@@ -21,9 +21,10 @@ use crate::protocols::{
 };
 use crate::safety::EphemeralTaintGuard;
 use crate::transport::TimeoutPhase;
+use crate::util::text::truncate_utf8;
 
 use super::super::helpers::{
-    AtomicCounterGuard, parse_retry_after, taint_step_request_headers, truncate_utf8, wait_for_stop,
+    AtomicCounterGuard, parse_retry_after, taint_step_request_headers, wait_for_stop,
 };
 use super::super::hooks::{HookRequest, btree_to_header_map};
 use super::super::runtime::{CachedWsConnection, WsRuntimeState};
@@ -207,7 +208,7 @@ pub(super) async fn execute_ws_step_smoke(
                     });
                     serde_json::to_string(&summary_json)
                         .ok()
-                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                        .map(|s| truncate_utf8(&guard.scrub_str(&s), 1024).to_owned())
                 },
                 check_fn: move |jb| {
                     let gql_check_res = if let Some(gql) = ws_ref.graphql.as_ref() {
@@ -238,9 +239,16 @@ pub(super) async fn execute_ws_step_smoke(
             message,
         })) => {
             let resp_hdrs = header_map_to_pairs(&headers);
-            let body_snip = body_snippet
-                .as_deref()
-                .map(|s| exec.taint_guard.scrub_str(truncate_utf8(s, 1024)));
+            let body_snip = body_snippet.as_deref().map(|s| {
+                // `protocols/ws.rs` slices upgrade error bodies at 4096 bytes and
+                // `String::from_utf8_lossy` never shrinks length.
+                let scrubbed = if s.len() >= 4096 {
+                    exec.taint_guard.scrub_truncated_str(s)
+                } else {
+                    exec.taint_guard.scrub_str(s)
+                };
+                truncate_utf8(&scrubbed, 1024).to_owned()
+            });
             exec.push_response_error_trace(
                 "WS",
                 &url,
@@ -451,6 +459,7 @@ pub(super) async fn execute_ws_step_iteration(
                 resp_hdrs,
                 resp_body_bytes,
                 err_resp_body,
+                resp_body_truncated: false,
                 json_body,
                 hook_taint_json_override,
                 hook_body_override,
@@ -488,6 +497,9 @@ pub(super) async fn execute_ws_step_iteration(
             message: message.clone(),
             resp_hdrs: header_map_to_pairs(headers),
             resp_body: body_snippet.as_deref().map(str::as_bytes),
+            // `protocols/ws.rs` slices upgrade error bodies at 4096 bytes and
+            // `String::from_utf8_lossy` never shrinks length.
+            resp_body_truncated: body_snippet.as_deref().is_some_and(|s| s.len() >= 4096),
         },
         Err(WsAttemptError::Protocol(ref err)) => StepOutcome::ProtocolError {
             status: None,
@@ -495,6 +507,7 @@ pub(super) async fn execute_ws_step_iteration(
             message: err.to_string(),
             resp_hdrs: Vec::new(),
             resp_body: None,
+            resp_body_truncated: false,
         },
     };
     exec.finish_outcome(

@@ -4,11 +4,11 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use loadbench_core::util::crypto::sha256_hex;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, SanType,
 };
-use ring::digest::{SHA256, digest};
 
 use crate::ClusterError;
 use crate::authz::{OU_COORDINATOR, OU_OPERATOR, OU_WORKER, WORKER_POOL_CN};
@@ -109,17 +109,6 @@ impl std::fmt::Debug for ClusterPki {
             .field("operator", &REDACTED)
             .finish()
     }
-}
-
-/// Compute lowercase hex SHA-256 fingerprint of DER-encoded certificate bytes.
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let d = digest(&SHA256, bytes);
-    let mut out = String::with_capacity(d.as_ref().len() * 2);
-    for b in d.as_ref() {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 /// Compute lowercase hex SHA-256 fingerprint of the first certificate in a PEM bundle.

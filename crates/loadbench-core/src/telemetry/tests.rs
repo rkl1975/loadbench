@@ -19,11 +19,22 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use crate::safety::{Redactor, SsrfPolicy};
 use crate::transport::pool::TokioIo;
 use crate::transport::{
-    DnsMode, DnsResolver, RequestBody, SharedDnsResolver, TlsOptions, TransportRequest,
+    DnsMode, DnsResolver, RequestBody, SharedDnsResolver, TlsOptions, TransportPool,
+    TransportRequest,
 };
 
-use super::prometheus::{build_custom_headers, build_telemetry_pool, format_collector_error_body};
+use super::prometheus::{
+    build_custom_headers, build_telemetry_pool_with_transport, format_collector_error_body,
+};
 use super::*;
+
+fn build_telemetry_pool(
+    timeout: Duration,
+    ssrf_policy: SsrfPolicy,
+) -> Result<TransportPool, TelemetryError> {
+    let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default())?);
+    build_telemetry_pool_with_transport(timeout, ssrf_policy, dns, TlsOptions::default())
+}
 
 #[test]
 fn collector_error_body_scrubs_llm_provider_credential_headers() {
@@ -60,6 +71,33 @@ fn collector_error_body_scrubs_llm_provider_credential_headers() {
     let mut scrubbed = headers.clone();
     redactor.scrub_http_headers(&mut scrubbed);
     assert_eq!(scrubbed.get("openai-organization").unwrap(), "[REDACTED]");
+}
+
+#[test]
+fn collector_error_body_drops_secret_spanning_scrub_input_cap() {
+    let redactor = Redactor::new();
+    let filler_sec = ["pad_", &"p".repeat(1020)].concat();
+    let edge_sec = ["edge_", &"e".repeat(120)].concat();
+    assert!(redactor.add_global_secret(&filler_sec));
+    assert!(redactor.add_global_secret(&edge_sec));
+
+    // Shrink the pre-cap text well below MAX_COLLECTOR_ERROR_BODY_BYTES (1024) by repeating
+    // `filler_sec` across almost the entire 64 KiB cap, then place `edge_sec` crossing the cap.
+    let mut body = String::new();
+    let target_before_edge = 64 * 1024 - 40;
+    while body.len() + filler_sec.len() <= target_before_edge {
+        body.push_str(&filler_sec);
+    }
+    let gap = target_before_edge - body.len();
+    body.push_str(&"x".repeat(gap));
+    body.push_str(&edge_sec);
+    assert!(body.len() > 64 * 1024);
+
+    let out = format_collector_error_body(body.as_bytes(), &redactor);
+    assert!(!out.contains("edge_"), "cap-spanning secret leaked: {out}");
+    assert!(!out.contains("pad_"), "filler secret leaked: {out}");
+    assert!(out.len() <= MAX_COLLECTOR_ERROR_BODY_BYTES);
+    assert!(out.ends_with("..."), "expected ellipsis: {out}");
 }
 
 fn sample_snapshot() -> TelemetrySnapshot {

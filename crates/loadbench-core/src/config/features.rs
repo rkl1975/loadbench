@@ -2,11 +2,12 @@
 
 use serde_json::Value;
 
-use super::loader::{ConfigError, escape_json_pointer};
+use super::loader::ConfigError;
 use super::semantics::{all_spec_steps, scenario_steps};
 use super::types::{
     ExtractSource, GrpcMode, HooksConfig, Spec, SpecKind, StepConfig, StepProtocol,
 };
+use crate::util::text::escape_json_pointer;
 
 /// Cargo optional feature flags compiled into this `loadbench-core` build.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

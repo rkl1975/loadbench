@@ -484,21 +484,18 @@ fn parse_http_url(what: &str, raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-fn is_loopback_host(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
-}
-
 /// Validate an [`OidcConfig`]: http(s) issuer, `https://` JWKS URL (plain `http://` only for
 /// loopback hosts), non-empty audience and role claim.
 pub fn validate_oidc_config(cfg: &OidcConfig) -> Result<(), String> {
     parse_http_url("--oidc-issuer", &cfg.issuer)?;
     let jwks = parse_http_url("--jwks-url", &cfg.jwks_url)?;
-    if jwks.scheme() != "https" && !is_loopback_host(&jwks) {
+    let loopback = jwks.host().is_some_and(|h| {
+        crate::util::net::is_loopback_host(
+            &h.to_owned(),
+            crate::util::net::LoopbackOptions::default(),
+        )
+    });
+    if jwks.scheme() != "https" && !loopback {
         return Err(
             "--jwks-url must use https:// (http:// is only accepted for loopback hosts)"
                 .to_string(),

@@ -55,6 +55,7 @@ use loadbench_core::safety::{
     MaxRpsLimiter, Redactor, SsrfPolicy, is_sensitive_header_name, is_sensitive_query_param,
 };
 use loadbench_core::transport::{RequestBody, TransportError, TransportPool, TransportRequest};
+use loadbench_core::util::text::truncate_utf8;
 
 /// Default concurrent in-flight request ceiling when none is configured.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 256;
@@ -825,17 +826,6 @@ async fn run_replay_input(
     summary.dispatch_lag_p99_ms = lag_stats.p99_ms;
     summary.dispatch_lag_max_ms = lag_stats.max_ms;
     Ok(summary)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 #[cfg(test)]

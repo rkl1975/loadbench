@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::loader::validate_against_schema;
 use super::*;
 
 const VALID_SPEC: &str = r#"

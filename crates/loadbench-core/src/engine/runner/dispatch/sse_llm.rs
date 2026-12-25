@@ -18,9 +18,10 @@ use crate::metrics::MetricKey;
 use crate::metrics::{PhaseStamp, StatusClass};
 use crate::protocols::{ProtocolError, SseConfig, SseStreamSummary, run_sse_stream};
 use crate::safety::EphemeralTaintGuard;
+use crate::util::text::truncate_utf8;
 
 use super::super::helpers::{
-    AtomicCounterGuard, parse_retry_after, taint_step_request_headers, truncate_utf8, wait_for_stop,
+    AtomicCounterGuard, parse_retry_after, taint_step_request_headers, wait_for_stop,
 };
 #[cfg(feature = "llm")]
 use super::super::helpers::{record_agg_sample, record_agg_samples, wait_for_hard_stop};
@@ -198,7 +199,12 @@ pub(super) async fn execute_sse_step_smoke(
                         .or_else(|| {
                             summary_ref.raw_error_body.as_deref().map(|b| {
                                 let raw = String::from_utf8_lossy(b);
-                                let scrubbed = guard.scrub_str(&raw);
+                                // `protocols/sse.rs` caps `raw_error_body` at 4096 bytes.
+                                let scrubbed = if b.len() >= 4096 {
+                                    guard.scrub_truncated_str(&raw)
+                                } else {
+                                    guard.scrub_str(&raw)
+                                };
                                 truncate_utf8(&scrubbed, 512).to_owned()
                             })
                         });
@@ -211,7 +217,7 @@ pub(super) async fn execute_sse_step_smoke(
                     });
                     serde_json::to_string(&summary_json)
                         .ok()
-                        .map(|s| guard.scrub_str(truncate_utf8(&s, 1024)))
+                        .map(|s| truncate_utf8(&guard.scrub_str(&s), 1024).to_owned())
                 },
                 check_fn: move |jb| {
                     if let Err(chk_err) = evaluate_compiled_sse_checks(
@@ -385,6 +391,11 @@ pub(super) async fn execute_sse_step_iteration(
                 .or_else(|| json_body.as_ref().and_then(|v| serde_json::to_vec(v).ok()))
                 .or_else(|| summary.events.last().map(|ev| ev.data.to_vec()));
             let resp_body_bytes = sse_resp_body_vec.as_deref();
+            // `protocols/sse.rs` caps `raw_error_body` at 4096 bytes.
+            let resp_body_truncated = summary
+                .raw_error_body
+                .as_ref()
+                .is_some_and(|b| b.len() >= 4096);
             StepOutcome::Success(StepSuccessOutcome {
                 latencies: PrimaryLatencies::Single(summary.stream_duration),
                 status_class: StatusClass::from_status(Some(status)),
@@ -397,6 +408,7 @@ pub(super) async fn execute_sse_step_iteration(
                 resp_hdrs,
                 resp_body_bytes,
                 err_resp_body: resp_body_bytes,
+                resp_body_truncated,
                 json_body,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -427,6 +439,7 @@ pub(super) async fn execute_sse_step_iteration(
             message: err.to_string(),
             resp_hdrs: Vec::new(),
             resp_body: None,
+            resp_body_truncated: false,
         },
     };
     exec.finish_outcome(

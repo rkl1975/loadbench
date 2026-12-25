@@ -1,6 +1,6 @@
 //! YAML rendering and secret rewriting shared by collection importers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use serde_json::Value;
@@ -162,6 +162,59 @@ pub(crate) fn unique_name(raw: &str, fallback: &str, used: &mut BTreeSet<String>
     candidate
 }
 
+/// Return `base` if unused, or `base_2`, `base_3`, ... until an unused name is found.
+pub(crate) fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Normalize an arbitrary label into a lowercase ASCII snake_case identifier.
+pub(crate) fn sanitize_identifier(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Normalize an arbitrary label into an uppercase ASCII `ENV_VAR`-style name, returning
+/// `empty_fallback` when no ASCII alphanumeric characters remain.
+pub(crate) fn sanitize_env_name(raw: &str, empty_fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        empty_fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Render a complete `kind: http` spec. `allow_hosts` is omitted when empty.
 pub(crate) fn render_http_spec(
     target: &str,
@@ -241,53 +294,5 @@ fn write_step(out: &mut String, step: &ImportedStep) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn uncommon_secret_headers_and_json_fields_are_rewritten() {
-        let mut env = BTreeSet::new();
-        for (name, value, want) in [
-            ("Authorization", "Bearer abc", "Bearer ${AUTH_TOKEN}"),
-            ("X-Vendor-Token", "abc", "${X_VENDOR_TOKEN}"),
-            ("X-Vendor-Token", "${MY_TOKEN}", "${MY_TOKEN}"),
-            ("Accept", "text/plain", "text/plain"),
-        ] {
-            let mut v = value.to_string();
-            rewrite_secret_header(name, &mut v, &mut env);
-            assert_eq!(v, want);
-        }
-        let mut body = json!({ "user": "a", "nested": [{ "password": "p" }], "max_tokens": 5 });
-        rewrite_secret_json(&mut body, &mut env);
-        assert_eq!(
-            body,
-            json!({ "user": "a", "nested": [{ "password": "${PASSWORD}" }], "max_tokens": 5 })
-        );
-        assert!(env.contains("X_VENDOR_TOKEN") && env.contains("PASSWORD"));
-    }
-
-    #[test]
-    fn env_names_and_unique_names() {
-        assert_eq!(env_var_name("9 lives-key"), "_9_LIVES_KEY");
-        let mut used = BTreeSet::new();
-        assert_eq!(unique_name(" a ", "x", &mut used), "a");
-        assert_eq!(unique_name("a", "x", &mut used), "a (2)");
-        assert_eq!(unique_name("", "x", &mut used), "x");
-        let mut env = BTreeSet::new();
-        collect_env_vars("${A_1}/${bad}/${9X}/${B", &mut env);
-        assert_eq!(env.into_iter().collect::<Vec<_>>(), ["A_1"]);
-    }
-
-    #[test]
-    fn userinfo_stripping_preserves_at_in_path_query_and_fragment() {
-        assert_eq!(
-            strip_userinfo("https://api.example.com/users/@me?email=a@b.com#frag"),
-            "https://api.example.com/users/@me?email=a@b.com#frag"
-        );
-        assert_eq!(
-            strip_userinfo("https://u:p@api.example.com/users/@me?email=a@b.com"),
-            "https://api.example.com/users/@me?email=a@b.com"
-        );
-    }
-}
+#[path = "common_tests.rs"]
+mod tests;

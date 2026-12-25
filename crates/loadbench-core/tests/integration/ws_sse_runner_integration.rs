@@ -218,16 +218,18 @@ async fn spawn_ws_app_server() -> (SocketAddr, Arc<WsTestStats>, tokio::task::Jo
 
 async fn spawn_ws_http_reject_server(
     status: u16,
-    body: &'static str,
+    body: impl Into<String>,
 ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hits);
+    let body = Arc::new(body.into());
 
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let hits_conn = Arc::clone(&hits_clone);
+            let body_conn = Arc::clone(&body);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 1024];
@@ -246,8 +248,8 @@ async fn spawn_ws_http_reject_server(
                 hits_conn.fetch_add(1, Ordering::SeqCst);
                 let resp = format!(
                     "HTTP/1.1 {status} Rejected\r\nContent-Type: application/json\r\nX-Reject-Reason: denied\r\nSet-Cookie: sess=top_secret_upgrade_cookie\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    body_conn.len(),
+                    body_conn
                 );
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.shutdown().await;
@@ -1775,4 +1777,492 @@ scenarios:
     );
 
     flaky_server.abort();
+}
+
+#[tokio::test]
+async fn ws_smoke_and_error_ring_scrub_secrets_across_1024_and_4096_caps() {
+    let (eff, ssrf) = build_policy(true, None);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+
+    // 1. Normal WS frame: tainted secret straddling the 512-byte last_frame cap in smoke trace.
+    {
+        let (ws_addr, _stats, ws_server) = spawn_ws_app_server().await;
+        let frame_secret = "ws_frame_boundary_val_000000_tail";
+        // `spawn_ws_app_server` wraps echoes in `{"auth":null,"echo":"..."}` (21-byte prefix),
+        // so 481 padding bytes places `frame_secret` at byte 502, straddling the 512-byte cap.
+        let payload = format!("{}{frame_secret}_after", "p".repeat(481));
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "ws"
+target: "ws://{ws_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "ws_frame_cap"
+    steps:
+      - name: "echo"
+        ws:
+          path: "/ws"
+          send_text: "{payload}"
+          frames: 1
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret(frame_secret));
+        let runner = ScenarioRunner::new(
+            spec,
+            eff.clone(),
+            Some(ssrf.clone()),
+            redactor,
+            default_transport(Duration::from_secs(2)),
+            Arc::clone(&dns),
+            16,
+        )
+        .await
+        .unwrap();
+        let smoke = runner.run_smoke().await.unwrap();
+        assert!(smoke.passed, "ws smoke failed: {smoke:?}");
+        let snip = smoke.steps[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("ws smoke snippet");
+        assert!(
+            !snip.contains(&frame_secret[..8]),
+            "ws frame secret prefix leaked across 512-byte cap: {snip}"
+        );
+        assert!(snip.contains(REDACTED), "expected [REDACTED] in {snip}");
+        ws_server.abort();
+    }
+
+    // 2. WS upgrade error: tainted secret straddling the 1024-byte snippet cap (smoke + load).
+    {
+        let upgrade_secret = "ws_upgrade_1024_val_000000_tail";
+        let reject_body = format!("{}{upgrade_secret}_after", "q".repeat(1014));
+        let (rej_addr, _hits, rej_server) = spawn_ws_http_reject_server(401, reject_body).await;
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "ws"
+target: "ws://{rej_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "ws_upgrade_1024"
+    steps:
+      - name: "upgrade"
+        ws:
+          path: "/ws"
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret(upgrade_secret));
+        let runner = ScenarioRunner::new(
+            spec,
+            eff.clone(),
+            Some(ssrf.clone()),
+            redactor,
+            default_transport(Duration::from_secs(2)),
+            Arc::clone(&dns),
+            16,
+        )
+        .await
+        .unwrap();
+
+        let smoke = runner.run_smoke().await.unwrap();
+        assert!(!smoke.passed);
+        let smoke_snip = smoke.steps[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("ws upgrade smoke snippet");
+        assert!(
+            !smoke_snip.contains(&upgrade_secret[..8]),
+            "ws upgrade secret prefix leaked across 1024-byte cap in smoke: {smoke_snip}"
+        );
+        assert!(
+            smoke_snip.contains(REDACTED),
+            "expected [REDACTED] in smoke snippet: {smoke_snip}"
+        );
+
+        let res = runner.run_with_details(false).await.unwrap();
+        assert!(!res.summary.errors.is_empty());
+        let err_snip = res.summary.errors[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("ws upgrade error ring snippet");
+        assert!(
+            !err_snip.contains(&upgrade_secret[..8]),
+            "ws upgrade secret prefix leaked across 1024-byte cap in error ring: {err_snip}"
+        );
+        assert!(
+            err_snip.contains(REDACTED),
+            "expected [REDACTED] in error ring snippet: {err_snip}"
+        );
+        rej_server.abort();
+    }
+
+    // 3. WS upgrade error: shrinking redactions followed by a secret crossing the 4096-byte cap.
+    {
+        let long_secret = format!("long_ws_cap_val_{}", "a".repeat(112)); // 128 bytes
+        let tail_secret = "tail_ws_4096_val_crossing_cap_end";
+        let mut reject_body = long_secret.repeat(31); // 3968 bytes -> 310 bytes after redaction
+        reject_body.push_str(&"x".repeat(4096 - reject_body.len() - 10)); // 4086 bytes -> 428 bytes
+        reject_body.push_str(tail_secret); // bytes 4086..4096 carry 10-byte prefix
+
+        let (rej_addr, _hits, rej_server) = spawn_ws_http_reject_server(401, reject_body).await;
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "ws"
+target: "ws://{rej_addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "ws_upgrade_4096"
+    steps:
+      - name: "upgrade"
+        ws:
+          path: "/ws"
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret(&long_secret));
+        assert!(redactor.add_global_secret(tail_secret));
+        let runner = ScenarioRunner::new(
+            spec,
+            eff.clone(),
+            Some(ssrf.clone()),
+            redactor,
+            default_transport(Duration::from_secs(2)),
+            Arc::clone(&dns),
+            16,
+        )
+        .await
+        .unwrap();
+
+        let smoke = runner.run_smoke().await.unwrap();
+        assert!(!smoke.passed);
+        let smoke_snip = smoke.steps[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("ws 4096 smoke snippet");
+        assert!(
+            !smoke_snip.contains(&tail_secret[..6]),
+            "ws 4096-capped tail prefix leaked in smoke: {smoke_snip}"
+        );
+        assert!(
+            smoke_snip.contains(REDACTED),
+            "expected [REDACTED] in smoke snippet: {smoke_snip}"
+        );
+
+        let res = runner.run_with_details(false).await.unwrap();
+        assert!(!res.summary.errors.is_empty());
+        let err_snip = res.summary.errors[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("ws 4096 error ring snippet");
+        assert!(
+            !err_snip.contains(&tail_secret[..6]),
+            "ws 4096-capped tail prefix leaked in summary.errors: {err_snip}"
+        );
+        assert!(
+            err_snip.contains(REDACTED),
+            "expected [REDACTED] in summary.errors snippet: {err_snip}"
+        );
+        rej_server.abort();
+    }
+}
+
+#[tokio::test]
+async fn sse_smoke_and_error_ring_scrub_secrets_across_1024_and_4096_caps() {
+    let (eff, ssrf) = build_policy(true, None);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+
+    let event_secret = "sse_event_boundary_val_000000_tail";
+    let err_512_secret = "sse_err_512_val_000000_tail";
+    let err_1024_secret = "sse_err_1024_val_000000_tail";
+    let long_secret = format!("long_sse_cap_val_{}", "b".repeat(111)); // 128 bytes
+    let tail_secret = "tail_sse_4096_val_crossing_cap_end";
+
+    let sse_event_data = format!("{}{event_secret}_after", "e".repeat(502));
+    let mut err_1024_body = format!("{}{err_512_secret}", "m".repeat(502));
+    err_1024_body.push_str(&"n".repeat(1014 - err_1024_body.len()));
+    err_1024_body.push_str(err_1024_secret);
+    err_1024_body.push_str("_after");
+
+    let mut err_4096_body = long_secret.repeat(31); // 3968 bytes -> 310 bytes after redaction
+    err_4096_body.push_str(&"x".repeat(4096 - err_4096_body.len() - 10)); // 4086 bytes -> 428 bytes
+    err_4096_body.push_str(tail_secret); // bytes 4086..4096 carry 10-byte prefix
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let event_body_arc = Arc::new(format!("data: {sse_event_data}\n\n"));
+    let err_1024_arc = Arc::new(err_1024_body);
+    let err_4096_arc = Arc::new(err_4096_body);
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let ev_b = Arc::clone(&event_body_arc);
+            let e1024_b = Arc::clone(&err_1024_arc);
+            let e4096_b = Arc::clone(&err_4096_arc);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let ev_b = Arc::clone(&ev_b);
+                    let e1024_b = Arc::clone(&e1024_b);
+                    let e4096_b = Arc::clone(&e4096_b);
+                    async move {
+                        let resp = match req.uri().path() {
+                            "/event" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Full::new(Bytes::from(ev_b.as_bytes().to_vec())))
+                                .unwrap(),
+                            "/err-1024" => Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from(e1024_b.as_bytes().to_vec())))
+                                .unwrap(),
+                            "/err-4096" => Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from(e4096_b.as_bytes().to_vec())))
+                                .unwrap(),
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TestHyperIo(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 1. Normal SSE event: secret straddling the 512-byte last_event_data cap in smoke trace.
+    {
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "sse"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "sse_event_cap"
+    steps:
+      - name: "stream"
+        sse:
+          method: "GET"
+          path: "/event"
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret(event_secret));
+        let runner = ScenarioRunner::new(
+            spec,
+            eff.clone(),
+            Some(ssrf.clone()),
+            redactor,
+            default_transport(Duration::from_secs(2)),
+            Arc::clone(&dns),
+            16,
+        )
+        .await
+        .unwrap();
+        let smoke = runner.run_smoke().await.unwrap();
+        assert!(smoke.passed, "sse event smoke failed: {smoke:?}");
+        let snip = smoke.steps[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("sse event smoke snippet");
+        assert!(
+            !snip.contains(&event_secret[..8]),
+            "sse event secret prefix leaked across 512-byte cap: {snip}"
+        );
+        assert!(snip.contains(REDACTED), "expected [REDACTED] in {snip}");
+    }
+
+    // 2. SSE error body: secrets straddling 512-byte (smoke) and 1024-byte (error ring) caps.
+    {
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "sse"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "sse_err_1024"
+    steps:
+      - name: "stream"
+        sse:
+          method: "GET"
+          path: "/err-1024"
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret(err_512_secret));
+        assert!(redactor.add_global_secret(err_1024_secret));
+        let runner = ScenarioRunner::new(
+            spec,
+            eff.clone(),
+            Some(ssrf.clone()),
+            redactor,
+            default_transport(Duration::from_secs(2)),
+            Arc::clone(&dns),
+            16,
+        )
+        .await
+        .unwrap();
+
+        let smoke = runner.run_smoke().await.unwrap();
+        assert!(!smoke.passed);
+        let smoke_snip = smoke.steps[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("sse err 1024 smoke snippet");
+        assert!(
+            !smoke_snip.contains(&err_512_secret[..8]),
+            "sse 512-byte secret prefix leaked in smoke: {smoke_snip}"
+        );
+        assert!(
+            !smoke_snip.contains(&err_1024_secret[..8]),
+            "sse 1024-byte secret prefix leaked in smoke: {smoke_snip}"
+        );
+        assert!(
+            smoke_snip.contains(REDACTED),
+            "expected [REDACTED] in smoke snippet: {smoke_snip}"
+        );
+
+        let res = runner.run_with_details(false).await.unwrap();
+        assert!(!res.summary.errors.is_empty());
+        let err_snip = res.summary.errors[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("sse err 1024 error ring snippet");
+        assert!(
+            !err_snip.contains(&err_512_secret[..8]),
+            "sse 512-byte secret prefix leaked in summary.errors: {err_snip}"
+        );
+        assert!(
+            !err_snip.contains(&err_1024_secret[..8]),
+            "sse 1024-byte secret prefix leaked in summary.errors: {err_snip}"
+        );
+        assert!(
+            err_snip.contains(REDACTED),
+            "expected [REDACTED] in summary.errors snippet: {err_snip}"
+        );
+    }
+
+    // 3. SSE error body: shrinking redactions followed by a secret crossing the 4096-byte cap.
+    {
+        let yaml = format!(
+            r#"
+version: "1"
+kind: "sse"
+target: "http://{addr}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "sse_err_4096"
+    steps:
+      - name: "stream"
+        sse:
+          method: "GET"
+          path: "/err-4096"
+"#
+        );
+        let spec = validate_str_with_env(&yaml, &ProcessEnv, EnvOptions::default())
+            .unwrap()
+            .spec
+            .unwrap();
+        let redactor = Redactor::new();
+        assert!(redactor.add_global_secret(&long_secret));
+        assert!(redactor.add_global_secret(tail_secret));
+        let runner = ScenarioRunner::new(
+            spec,
+            eff.clone(),
+            Some(ssrf.clone()),
+            redactor,
+            default_transport(Duration::from_secs(2)),
+            Arc::clone(&dns),
+            16,
+        )
+        .await
+        .unwrap();
+
+        let smoke = runner.run_smoke().await.unwrap();
+        assert!(!smoke.passed);
+        let smoke_snip = smoke.steps[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("sse err 4096 smoke snippet");
+        assert!(
+            !smoke_snip.contains(&tail_secret[..6]),
+            "sse 4096-capped tail prefix leaked in smoke: {smoke_snip}"
+        );
+        assert!(
+            smoke_snip.contains(REDACTED),
+            "expected [REDACTED] in smoke snippet: {smoke_snip}"
+        );
+
+        let res = runner.run_with_details(false).await.unwrap();
+        assert!(!res.summary.errors.is_empty());
+        let err_snip = res.summary.errors[0]
+            .response_body_snippet
+            .as_deref()
+            .expect("sse err 4096 error ring snippet");
+        assert!(
+            !err_snip.contains(&tail_secret[..6]),
+            "sse 4096-capped tail prefix leaked in summary.errors: {err_snip}"
+        );
+        assert!(
+            err_snip.contains(REDACTED),
+            "expected [REDACTED] in summary.errors snippet: {err_snip}"
+        );
+    }
+
+    server.abort();
 }

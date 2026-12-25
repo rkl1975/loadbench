@@ -60,12 +60,7 @@ pub use types::{
     WsSubprotocol, parse_duration,
 };
 
-use loader::escape_json_pointer;
-#[cfg(test)]
-use loader::{normalize_unresolved_placeholders_for_semantics, validate_against_schema};
 pub(crate) use semantics::all_spec_steps;
-#[cfg(test)]
-use semantics::validate_spec_semantics_inner;
 
 #[cfg(test)]
 mod agentic_loop_tests;

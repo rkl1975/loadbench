@@ -354,3 +354,52 @@ paths:
         .expect("operation security: [] should override broken root security");
     assert_eq!(res.imported_steps, 1);
 }
+
+#[test]
+fn yaml_parser_enforces_size_cap_doc_count_and_non_string_keys() {
+    let oversized = "a".repeat(loadbench_core::config::MAX_YAML_BYTES + 1);
+    let err = import_openapi_str(&oversized).unwrap_err();
+    assert!(
+        matches!(err, OpenApiImportError::Yaml(ref msg) if msg.contains("maximum size")),
+        "{err}"
+    );
+
+    let multi_doc = "openapi: '3.0.3'\n---\nopenapi: '3.0.3'\n";
+    let err = import_openapi_str(multi_doc).unwrap_err();
+    assert!(
+        matches!(err, OpenApiImportError::Yaml(ref msg) if msg == "expected exactly 1 YAML document, found 2"),
+        "{err}"
+    );
+
+    let dup_cross_type = r#"
+openapi: "3.0.3"
+info: { title: Dup Keys, version: "1.0" }
+servers: [{ url: https://api.example.com }]
+paths:
+  /ping:
+    get:
+      responses:
+        200: { description: int key }
+        "200": { description: str key }
+"#;
+    let err = import_openapi_str(dup_cross_type).unwrap_err();
+    assert!(
+        matches!(err, OpenApiImportError::Yaml(ref msg) if msg.contains("duplicate")),
+        "{err}"
+    );
+
+    let non_string_keys = r#"
+openapi: "3.0.3"
+info: { title: Non String Keys, version: "1.0" }
+servers: [{ url: https://api.example.com }]
+paths:
+  /ping:
+    get:
+      operationId: ping
+      responses:
+        200: { description: ok }
+        true: { description: bool key }
+"#;
+    let res = import_openapi_str(non_string_keys).expect("int/bool YAML keys stay allowed");
+    assert_eq!(res.imported_steps, 1);
+}

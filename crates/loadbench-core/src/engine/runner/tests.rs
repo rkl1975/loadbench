@@ -1,4 +1,23 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::dispatch::{
+    ExtraSeries, PrimaryLatencies, StepAccountingCtx, StepAccountingState, StepCheckResult,
+    StepOutcome, StepPostOutcome, StepSuccessOutcome, account_step_outcome,
+};
+use super::init::register_step_sensitive_headers;
 use super::*;
+use crate::config::{ConfigError, ExecutorKind, ExtractFailurePolicy, PhaseConfig};
+use crate::engine::lifecycle::ShutdownSignal;
+#[cfg(any(feature = "protocols", feature = "http3"))]
+use crate::metrics::MetricKey;
+use crate::metrics::StatusClass;
+use crate::metrics::histogram::new_u64_aggregate;
+#[cfg(feature = "protocols")]
+use crate::protocols::ProtocolConnector;
+use crate::transport::ShutdownController;
 
 #[test]
 fn think_time_parses_all_distributions_and_samples_non_negative() {
@@ -1462,6 +1481,7 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 resp_hdrs: Vec::new(),
                 resp_body_bytes: None,
                 err_resp_body: None,
+                resp_body_truncated: false,
                 json_body: None,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -1496,6 +1516,7 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 resp_hdrs: Vec::new(),
                 resp_body_bytes: None,
                 err_resp_body: None,
+                resp_body_truncated: false,
                 json_body: None,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -1530,6 +1551,7 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 resp_hdrs: Vec::new(),
                 resp_body_bytes: None,
                 err_resp_body: None,
+                resp_body_truncated: false,
                 json_body: None,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -1561,6 +1583,7 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 message: "ws upgrade rejected".to_string(),
                 resp_hdrs: Vec::new(),
                 resp_body: Some(b"forbidden"),
+                resp_body_truncated: false,
             },
         );
         assert!(matches!(post, StepPostOutcome::Continue));
@@ -1588,6 +1611,7 @@ async fn account_step_outcome_status_classes_and_counters_across_outcomes() {
                 message: "connection reset".to_string(),
                 resp_hdrs: Vec::new(),
                 resp_body: None,
+                resp_body_truncated: false,
             },
         );
         assert!(matches!(post, StepPostOutcome::Continue));
@@ -1673,6 +1697,7 @@ async fn account_step_outcome_taints_secret_extracts_before_error_recording() {
             resp_hdrs: Vec::new(),
             resp_body_bytes: Some(body.as_bytes()),
             err_resp_body: Some(body.as_bytes()),
+            resp_body_truncated: false,
             json_body: Some(json_val),
             hook_taint_json_override: None,
             hook_body_override: None,
@@ -1740,6 +1765,7 @@ async fn account_step_outcome_records_quic_handshake_series() {
             resp_hdrs: Vec::new(),
             resp_body_bytes: None,
             err_resp_body: None,
+            resp_body_truncated: false,
             json_body: None,
             hook_taint_json_override: None,
             hook_body_override: None,
@@ -1829,6 +1855,7 @@ async fn account_step_outcome_records_ws_sse_and_grpc_extra_series() {
             resp_hdrs: Vec::new(),
             resp_body_bytes: None,
             err_resp_body: None,
+            resp_body_truncated: false,
             json_body: None,
             hook_taint_json_override: None,
             hook_body_override: None,
@@ -1864,6 +1891,7 @@ async fn account_step_outcome_records_ws_sse_and_grpc_extra_series() {
             resp_hdrs: Vec::new(),
             resp_body_bytes: None,
             err_resp_body: None,
+            resp_body_truncated: false,
             json_body: None,
             hook_taint_json_override: None,
             hook_body_override: None,
@@ -2097,6 +2125,7 @@ async fn account_step_outcome_after_response_skip_jump_and_abort() {
                 resp_hdrs: Vec::new(),
                 resp_body_bytes: None,
                 err_resp_body: None,
+                resp_body_truncated: false,
                 json_body: None,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -2158,6 +2187,7 @@ async fn account_step_outcome_after_response_skip_jump_and_abort() {
                 resp_hdrs: Vec::new(),
                 resp_body_bytes: None,
                 err_resp_body: None,
+                resp_body_truncated: false,
                 json_body: None,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -2221,6 +2251,7 @@ async fn account_step_outcome_after_response_skip_jump_and_abort() {
                 resp_hdrs: Vec::new(),
                 resp_body_bytes: Some(body.as_bytes()),
                 err_resp_body: Some(body.as_bytes()),
+                resp_body_truncated: false,
                 json_body: Some(json_val),
                 hook_taint_json_override: None,
                 hook_body_override: None,

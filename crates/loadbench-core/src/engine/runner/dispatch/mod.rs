@@ -391,6 +391,7 @@ impl IterStepCtx<'_, '_> {
             None,
             &[],
             None,
+            false,
         );
         record_agg_counters(
             &self.rt.histogram_aggregator,

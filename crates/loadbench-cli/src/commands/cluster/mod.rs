@@ -2,7 +2,6 @@
 
 mod console;
 mod coordinator;
-mod coordinator_spec;
 mod worker;
 
 #[cfg(test)]

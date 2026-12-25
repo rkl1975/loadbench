@@ -69,8 +69,5 @@ pub use types::{
 };
 
 #[cfg(test)]
-use parsers::{days_from_civil, parse_iso8601_nanos, parse_nginx_local_nanos, parse_timestamp_str};
-
-#[cfg(test)]
 #[path = "replay_tests.rs"]
 mod tests;

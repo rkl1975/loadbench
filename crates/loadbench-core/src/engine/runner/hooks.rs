@@ -30,13 +30,14 @@ pub(super) enum HookStepControl {
 
 /// Reject hook runtimes disabled by the MCP sandbox (Rhai via `allow_scripting`, WASM via
 /// `allow_wasm`, independently).
-#[allow(clippy::fn_params_excessive_bools, unused_variables)]
+#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn hooks_sandbox_check(
     has_rhai: bool,
     allow_scripting: bool,
     has_wasm: bool,
     allow_wasm: bool,
 ) -> Result<(), RunnerError> {
+    let _ = (has_rhai, allow_scripting, has_wasm, allow_wasm);
     #[cfg(feature = "scripting")]
     if has_rhai && !allow_scripting {
         return Err(RunnerError::Scripting(
@@ -768,11 +769,17 @@ mod imp {
         pub(in super::super) path: String,
         pub(in super::super) headers: BTreeMap<String, String>,
         pub(in super::super) body: String,
-        #[allow(dead_code)]
+        #[cfg_attr(
+            not(any(feature = "scripting", feature = "wasm-hooks")),
+            allow(dead_code)
+        )]
         pub(in super::super) vars: BTreeMap<String, String>,
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(feature = "scripting", feature = "wasm-hooks")),
+        allow(dead_code)
+    )]
     pub(in super::super) struct HookResponse {
         pub(in super::super) status: u16,
         pub(in super::super) headers: BTreeMap<String, String>,

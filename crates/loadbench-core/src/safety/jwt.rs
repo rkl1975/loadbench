@@ -291,6 +291,7 @@ impl JwtSigningKey {
 
     /// Public JWK (`use: "sig"`, `alg` bound) matching this key.
     #[must_use]
+    // allow-public-api: used by auth_token_integration, ui_oidc_rbac, oidc_rbac_tests, and rpc_authz_matrix
     pub fn public_jwk(&self, kid: Option<&str>) -> Jwk {
         let mut jwk = Jwk {
             kty: self.alg.kty().to_string(),

@@ -87,12 +87,6 @@ impl GrpcMode {
     pub const fn streams_requests(self) -> bool {
         matches!(self, Self::ClientStreaming | Self::BidiStreaming)
     }
-
-    /// Returns `true` when the server sends a stream of messages.
-    #[must_use]
-    pub const fn streams_responses(self) -> bool {
-        matches!(self, Self::ServerStreaming | Self::BidiStreaming)
-    }
 }
 
 /// Upper bound on `max_messages` when rows are drawn from a `stream_feeder`.

@@ -117,8 +117,9 @@ impl OidcConfig {
     }
 
     /// Set the leeway (clamped to [`MAX_OIDC_LEEWAY`]).
+    #[cfg(test)]
     #[must_use]
-    pub fn with_leeway(mut self, leeway: Duration) -> Self {
+    pub(crate) fn with_leeway(mut self, leeway: Duration) -> Self {
         self.leeway = leeway.min(MAX_OIDC_LEEWAY);
         self
     }
@@ -357,7 +358,8 @@ impl JwksCache {
     }
 
     /// Number of keys currently cached.
-    pub async fn key_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) async fn key_count(&self) -> usize {
         self.state.read().await.set.keys.len()
     }
 

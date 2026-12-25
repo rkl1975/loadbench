@@ -125,6 +125,7 @@ impl ScenarioRunner {
     /// Totals over every LLM call made so far (requires the `llm` feature).
     #[cfg(feature = "llm")]
     #[must_use]
+    // allow-public-api: used by llm_* integration tests
     pub fn llm_totals(&self) -> crate::engine::llm_exec::LlmRunTotals {
         self.runtime.llm_stats.snapshot()
     }
@@ -132,6 +133,7 @@ impl ScenarioRunner {
     /// Totals over every `agentic_loop` task run so far (requires the `llm` feature).
     #[cfg(feature = "llm")]
     #[must_use]
+    // allow-public-api: used by llm_agentic_integration
     pub fn agentic_totals(&self) -> crate::engine::agentic::AgenticRunTotals {
         self.runtime.agentic_stats.snapshot()
     }
@@ -420,6 +422,7 @@ impl ScenarioRunner {
 
     /// Subscribe to pacer control changes.
     #[must_use]
+    // allow-public-api: used by pacer_control integration test
     pub fn subscribe_pacer_control(&self) -> watch::Receiver<PacerControl> {
         self.runtime.pacer_control.subscribe()
     }

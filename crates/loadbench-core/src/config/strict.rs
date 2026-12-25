@@ -100,6 +100,7 @@ pub fn lint_strict(validated: &ValidatedSpec) -> Vec<StrictWarning> {
 /// Run every `--strict` lint over a raw (schema-valid) spec document with an explicit
 /// deprecation list. Exposed for tests and embedders; [`lint_strict`] is the CLI entry point.
 #[must_use]
+// allow-public-api: library API used by proptest_invariants
 pub fn lint_document(document: &Value, deprecated: &[DeprecatedField]) -> Vec<StrictWarning> {
     lint_document_inner(document, deprecated, &[])
 }
@@ -329,6 +330,7 @@ impl UrlLint<'_> {
 /// `{{template}}` placeholders. Placeholders only in the userinfo, port or path do not hide the
 /// host. Never panics, for any input.
 #[must_use]
+// allow-public-api: used by fuzz_yaml_spec and proptest_invariants
 pub fn plaintext_non_loopback_host(raw: &str) -> Option<(&'static str, String)> {
     classify(raw).map(|found| (found.scheme, found.host))
 }

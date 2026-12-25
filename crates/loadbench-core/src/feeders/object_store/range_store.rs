@@ -645,6 +645,7 @@ fn same_credential_scope(a: &str, b: &str) -> bool {
 
 /// Align an arbitrary `[slice_start, slice_end)` byte range in a remote object to `\n`
 /// boundaries so that no UTF-8 character or line is ever split across worker slices.
+// allow-public-api: re-exported at loadbench_core::feeders::object_store::align_slice_to_newlines
 pub async fn align_slice_to_newlines(
     store: &HttpRangeStore,
     total_len: u64,

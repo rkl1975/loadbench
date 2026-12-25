@@ -130,6 +130,7 @@ impl RunReport {
     }
 
     /// Scrub through `redactor` and write pretty-printed JSON to `writer`.
+    // allow-public-api: crate library API used by loadbench-cli diff_tests
     pub fn write_json<W: Write>(
         &self,
         mut writer: W,
@@ -246,14 +247,6 @@ impl GeneratorHealth {
 
     /// p99 dispatch-lag threshold (ms) above which the generator is considered saturated.
     pub const DISPATCH_LAG_WARN_P99_MS: f64 = 50.0;
-
-    /// Returns `true` if `worker_cpu_pct > 85.0` or `dropped_iterations > 0`.
-    #[must_use]
-    pub fn has_warnings(&self) -> bool {
-        self.worker_cpu_pct > Self::CPU_WARN_THRESHOLD_PCT
-            || self.dropped_iterations > 0
-            || self.dispatch_lag_p99_ms > Self::DISPATCH_LAG_WARN_P99_MS
-    }
 
     /// Return explicit human-readable generator-health warnings.
     #[must_use]

@@ -398,8 +398,9 @@ impl RunHistoryStore {
     }
 
     /// Return the [`RunIndexEntry`] for the currently pinned baseline, if any.
+    #[cfg(test)]
     #[must_use]
-    pub fn get_pinned_baseline(&self) -> Option<&RunIndexEntry> {
+    pub(crate) fn get_pinned_baseline(&self) -> Option<&RunIndexEntry> {
         let pinned_id = self.index.pinned_baseline.as_deref()?;
         self.index.runs.iter().find(|r| r.run_id == pinned_id)
     }

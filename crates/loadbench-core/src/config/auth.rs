@@ -285,14 +285,6 @@ impl AuthConfig {
         Ok(Some(dur))
     }
 
-    /// Whether a token strategy (`step`, `oauth2_client_credentials`, `jwt_assertion`) is set.
-    #[must_use]
-    pub fn has_token_strategy(&self) -> bool {
-        self.step.is_some()
-            || self.oauth2_client_credentials.is_some()
-            || self.jwt_assertion.is_some()
-    }
-
     /// Copy of this config keeping only the strategies workers execute themselves
     /// (`aws_sigv4`, `mtls_client_rotation`); coordinator-only token strategies are stripped.
     /// Returns `None` when nothing worker-side remains.

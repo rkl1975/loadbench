@@ -308,7 +308,8 @@ impl H3TimingRecorder {
     }
 
     /// Record a failed HTTP/3 attempt counter.
-    pub fn record_failure(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn record_failure(&mut self) {
         self.requests_total = self.requests_total.saturating_add(1);
         self.requests_failed = self.requests_failed.saturating_add(1);
         self.worker_buf.record_counters(
@@ -478,6 +479,7 @@ impl H3Client {
 
     /// Return the local socket addresses of lazily initialized IPv4 and IPv6 endpoints, if any.
     #[must_use]
+    // allow-public-api: used by h3_integration
     pub fn endpoint_local_addrs(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {
         (
             self.v4_endpoint.get().and_then(|ep| ep.local_addr().ok()),

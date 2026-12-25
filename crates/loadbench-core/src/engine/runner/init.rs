@@ -126,7 +126,8 @@ pub(super) async fn build_runner_runtime(
     dns: crate::transport::SharedDnsResolver,
     error_ring_capacity: usize,
     feeders: Vec<(String, Arc<Feeder>)>,
-    #[allow(unused_mut)] mut options: RunnerOptions,
+    #[cfg_attr(not(any(feature = "protocols", feature = "http3")), allow(unused_mut))]
+    mut options: RunnerOptions,
 ) -> Result<Arc<RunnerRuntime>, RunnerError> {
     crate::config::check_spec_features(spec)?;
 

@@ -181,6 +181,7 @@ impl McpSandbox {
 
     /// Session-wide LLM cost ledger (`None` when no operator cost cap is configured).
     #[must_use]
+    // allow-public-api: used by llm_budget_integration and loadbench-cli mcp_tests
     pub fn session_cost_ledger(&self) -> Option<&Arc<CostLedger>> {
         self.session_cost.as_ref()
     }

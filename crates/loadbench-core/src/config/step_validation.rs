@@ -12,6 +12,7 @@ use super::types::{
 };
 
 /// Validate a single HTTP step's method, body mutual-exclusion, extractors, hooks, and checks.
+// allow-public-api: re-exported at loadbench_core::config::validate_step
 pub fn validate_step(step: &StepConfig, instance_path: &str) -> Result<(), ConfigError> {
     validate_step_for_kind(SpecKind::Http, step, instance_path)
 }

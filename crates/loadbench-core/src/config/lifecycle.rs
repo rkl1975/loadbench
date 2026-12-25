@@ -22,6 +22,7 @@ pub type Setup = Vec<StepConfig>;
 pub type Teardown = Vec<StepConfig>;
 
 /// Validate `setup`, `teardown`, and `auth` blocks without requiring live HTTP transport.
+// allow-public-api: re-exported at loadbench_core::config::validate_lifecycle
 pub fn validate_lifecycle(
     setup: &[StepConfig],
     teardown: &[StepConfig],

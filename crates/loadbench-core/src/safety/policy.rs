@@ -547,7 +547,8 @@ impl MaxRpsLimiter {
 
     /// Perform [`Self::check`] and record any shed request into `delta.policy_throttled_total`
     /// without touching `delta.http_req_failed`.
-    pub fn check_with_delta(&self, delta: &mut CounterDelta) -> Result<(), PolicyThrottled> {
+    #[cfg(test)]
+    pub(crate) fn check_with_delta(&self, delta: &mut CounterDelta) -> Result<(), PolicyThrottled> {
         match self.check() {
             Ok(()) => Ok(()),
             Err(err) => {

@@ -53,6 +53,7 @@ impl<W: Write> NdjsonWriter<W> {
 }
 
 /// Convenience helper to write a slice of [`TimeSeriesBucket`]s as NDJSON.
+// allow-public-api: re-exported at loadbench_report::write_ndjson_buckets and tested in v1_contract
 pub fn write_ndjson_buckets<W: Write>(
     writer: W,
     buckets: &[TimeSeriesBucket],

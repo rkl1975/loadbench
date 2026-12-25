@@ -274,7 +274,7 @@ impl ProtocolConnector {
     /// Validate policy ceilings (`max_rps`, `max_in_flight`), URI scheme, host allowlist,
     /// and canonical SSRF CIDR rules, resolving DNS via [`SharedDnsResolver`] and returning
     /// the pinned [`SocketAddr`], stripped server name, DNS duration, and in-flight permit.
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
     pub(crate) async fn resolve_pinned(
         &self,
         uri: &Uri,

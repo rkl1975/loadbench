@@ -109,6 +109,7 @@ pub fn render_html_report_with_baseline(
 }
 
 /// Scrub `report` through `redactor` and write the rendered offline HTML report to `writer`.
+// allow-public-api: re-exported at loadbench_report::write_html_report
 pub fn write_html_report<W: Write>(
     mut writer: W,
     report: &RunReport,

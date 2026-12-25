@@ -53,6 +53,7 @@ impl ShutdownController {
 
     /// Wait up to `graceful_stop` for in-flight requests to drain.
     /// Returns `true` if all in-flight requests drained before the deadline.
+    // allow-public-api: used by transport_integration
     pub async fn wait_graceful_stop(&self, graceful_stop: Duration) -> bool {
         self.trigger_shutdown();
         if self.in_flight.load(Ordering::SeqCst) == 0 {

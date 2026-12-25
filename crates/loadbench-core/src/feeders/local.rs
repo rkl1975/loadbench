@@ -262,15 +262,6 @@ impl Feeder {
         Self::open_with_options(name, config, FeederOptions::default()).await
     }
 
-    /// Open a feeder from a pre-opened [`std::fs::File`] (e.g. opened via `cap-std`).
-    pub async fn open_std_file(
-        name: impl Into<String>,
-        config: FeederConfig,
-        file: File,
-    ) -> Result<Self, FeederError> {
-        Self::open_std_file_with_options(name, config, file, FeederOptions::default()).await
-    }
-
     /// Open a feeder from a pre-opened [`std::fs::File`] with explicit [`FeederOptions`].
     pub async fn open_std_file_with_options(
         name: impl Into<String>,
@@ -614,8 +605,8 @@ impl Feeder {
     }
 
     /// Hot-row cache statistics for indexed remote `object_store` feeders.
-    #[cfg(feature = "object-store")]
-    pub fn hot_row_cache_stats(&self) -> Option<object_store::HotRowCacheStats> {
+    #[cfg(all(test, feature = "object-store"))]
+    pub(crate) fn hot_row_cache_stats(&self) -> Option<object_store::HotRowCacheStats> {
         match &self.backend {
             FeederBackend::ObjectStoreIndexed(indexed) => Some(indexed.cache_stats()),
             _ => None,

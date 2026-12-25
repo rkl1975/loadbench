@@ -3,6 +3,7 @@
 mod args;
 mod bootstrap;
 mod finalize;
+mod spec_prepare;
 mod spec_run;
 mod wait_loop;
 

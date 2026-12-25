@@ -1,4 +1,7 @@
+use serde_json::{Map, json};
+
 use super::*;
+use crate::config::{LlmProfile, LlmToolConfig};
 
 fn tool() -> LlmToolConfig {
     LlmToolConfig {

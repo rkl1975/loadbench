@@ -25,10 +25,10 @@ use serde_json::{Map, Value};
 
 use crate::util::text::truncate_string_in_place;
 
-use super::llm::{LlmToolCall, estimate_tokens_from_chars};
-use super::llm_request::{
+use super::request::{
     LlmMessage, LlmMessageToolCall, LlmRequestEstimate, messages_field, render_messages, text_chars,
 };
+use super::{LlmToolCall, estimate_tokens_from_chars};
 use crate::config::{AgenticLoopConfig, LlmProfile};
 
 /// Effective limits of one `sse.agentic_loop`.
@@ -316,5 +316,5 @@ pub fn assistant_tool_turn(
 }
 
 #[cfg(test)]
-#[path = "llm_conversation_tests.rs"]
+#[path = "conversation_tests.rs"]
 mod tests;

@@ -12,16 +12,15 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use crate::protocols::{GraphQlWsOutcome, GrpcStreamOutcome};
 use crate::safety::EphemeralTaintGuard;
 
-#[cfg(feature = "protocols")]
-use super::super::helpers::record_agg_samples;
-use super::super::helpers::{
-    record_agg_counters, record_agg_sample, record_latency, record_step_error,
-    record_step_error_with_count, taint_and_apply_extracts, taint_secret_extracts,
-};
+use super::super::error_rec::{record_step_error, record_step_error_with_count};
 use super::super::hooks::{
     HookResponse, HookStepControl, invoke_after_response, pairs_to_btree, template_ctx_to_btree,
 };
+#[cfg(feature = "protocols")]
+use super::super::metrics_rec::record_agg_samples;
+use super::super::metrics_rec::{record_agg_counters, record_agg_sample, record_latency};
 use super::super::runtime::{RunnerRuntime, ScenarioMetricsRuntime};
+use super::super::taint_rec::{taint_and_apply_extracts, taint_secret_extracts};
 use super::super::types::{CompiledScenario, CompiledScenarioStep, SmokeStepTrace};
 use super::{SmokeStepCtx, StepDispatchFlow};
 

@@ -25,11 +25,11 @@ use crate::metrics::{CounterDelta, PhaseStamp};
 use crate::safety::EphemeralTaintGuard;
 use crate::transport::VuCookieJar;
 
-use super::helpers::{record_agg_counters, record_step_error};
+use super::error_rec::{record_pre_dispatch_hook_error, record_step_error};
 use super::hooks::{
-    HookRequest, HookStepControl, invoke_before_request, pairs_to_btree,
-    record_pre_dispatch_hook_error, template_ctx_to_btree,
+    HookRequest, HookStepControl, invoke_before_request, pairs_to_btree, template_ctx_to_btree,
 };
+use super::metrics_rec::record_agg_counters;
 use super::runtime::{RunnerRuntime, ScenarioMetricsRuntime};
 use super::types::{CompiledScenario, CompiledScenarioStep, SmokeStepTrace};
 

@@ -11,10 +11,9 @@ use crate::metrics::StatusClass;
 use crate::protocols::{H3Client, H3Config, ProtocolError};
 use crate::transport::{RequestBody, TransportRequest};
 
-use super::super::helpers::{
-    AtomicCounterGuard, parse_retry_after, scrub_and_truncate_smoke_bytes,
-    scrub_and_truncate_smoke_str, wait_for_stop,
-};
+use super::super::metrics_rec::AtomicCounterGuard;
+use super::super::schedule_util::{parse_retry_after, wait_for_stop};
+use super::super::taint_rec::{scrub_and_truncate_smoke_bytes, scrub_and_truncate_smoke_str};
 use super::{
     ExtraSeries, IterStepCtx, PrimaryLatencies, SmokeResponseOutcome, SmokeStepCtx,
     StepCheckResult, StepDispatchFlow, StepOutcome, StepSuccessOutcome,

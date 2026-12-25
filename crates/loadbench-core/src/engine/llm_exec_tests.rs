@@ -1,5 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::budget::{HeldBudget, ReserveError, reserve_waiting_for_in_flight};
+use super::executor::CancelGuard;
 use super::*;
 use crate::config::LlmProfile;
+use crate::protocols::llm::{LlmCallOutcome, LlmObserver, LlmStreamSpec};
+use crate::protocols::llm_request::LlmRequestEstimate;
+use crate::safety::{CostLedger, LlmCostRule};
 
 #[test]
 fn cancel_guard_records_once_only_when_armed() {

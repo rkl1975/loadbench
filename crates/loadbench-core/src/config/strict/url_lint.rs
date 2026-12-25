@@ -117,9 +117,9 @@ pub(super) fn is_format_or_separator(c: char) -> bool {
 }
 
 /// `true` when a host came wholly or partly from a resolved `${ENV}` value. Each form of the
-/// host is checked — the normalised host as printed (punycode, compressed IPv6, dotted-quad
-/// IPv4) and the raw host as written in the resolved value (IDN, uncompressed IPv6, `10.1`,
-/// percent-encoding) — so normalisation cannot hide where it came from. A form matches when
+/// host is checked (the normalised host as printed: punycode, compressed IPv6, dotted-quad
+/// IPv4; and the raw host as written in the resolved value: IDN, uncompressed IPv6, `10.1`,
+/// percent-encoding) so normalisation cannot hide where it came from. A form matches when
 /// some resolved value contains it, or it contains a resolved value of at least 3 bytes (the
 /// threshold `redact_resolved_values` uses). Case-insensitive.
 fn host_from_resolved_env(forms: &[&str], resolved_env: &[String]) -> bool {

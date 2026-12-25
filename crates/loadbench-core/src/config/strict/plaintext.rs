@@ -105,7 +105,7 @@ fn parse_host(host_raw: &str) -> Option<url::Host<String>> {
     parsed.host().map(|h| h.to_owned())
 }
 
-/// The authority of the text after `scheme:` — leading `/` / `\` are skipped, and the
+/// The authority of the text after `scheme:`: leading `/` / `\` are skipped, and the
 /// authority ends at the first `/`, `\`, `?` or `#` (special-scheme rules).
 fn authority(after_colon: &str) -> &str {
     let rest = after_colon.trim_start_matches(['/', '\\']);

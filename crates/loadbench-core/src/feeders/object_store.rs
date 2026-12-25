@@ -20,8 +20,5 @@ pub use sidecar::{
 };
 
 #[cfg(test)]
-use sidecar::SIDE_CAR_MAGIC;
-
-#[cfg(test)]
 #[path = "object_store_tests.rs"]
 mod tests;

@@ -1,3 +1,4 @@
+use super::sidecar::SIDE_CAR_MAGIC;
 use super::*;
 use std::collections::HashMap;
 use std::convert::Infallible;

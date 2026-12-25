@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-#[cfg(test)]
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
@@ -19,8 +17,6 @@ use crate::transport::{
     DnsError, PoolMode, SharedDnsResolver, ShutdownController, TlsOptions, TransportConfig,
     TransportError, TransportPool, TransportTimeouts,
 };
-#[cfg(test)]
-use crate::transport::{DnsMode, DnsResolver};
 
 /// Default Prometheus/OTLP histogram latency bucket boundaries in seconds.
 pub const DEFAULT_LATENCY_BUCKETS_SECS: &[f64] = &[
@@ -450,15 +446,6 @@ pub(crate) fn build_custom_headers(
         headers.insert(header_name, header_value);
     }
     Ok(headers)
-}
-
-#[cfg(test)]
-pub(crate) fn build_telemetry_pool(
-    timeout: Duration,
-    ssrf_policy: SsrfPolicy,
-) -> Result<TransportPool, TelemetryError> {
-    let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default())?);
-    build_telemetry_pool_with_transport(timeout, ssrf_policy, dns, TlsOptions::default())
 }
 
 pub(crate) fn build_telemetry_pool_with_transport(

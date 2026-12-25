@@ -4,7 +4,7 @@
 - **Date:** 2026-12-25
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0018`, `ADR-0019`, `ADR-0020`
-- **Related Issues / PRs:** TBD (patched after publishing `F1..F7` Epics in `M18..M20`)
+- **Related Issues / PRs:** PR #468; Epics #469, #476 (`M18`), #481, #487, #493, #497 (`M19`), #502 (`M20`); Maintainer issues #507 (post-`M18`), #508 (post-`M20`)
 - **Affected Subsystems:** All 8 workspace crates (`loadbench-{scripting,core,importers,report,mcp,cluster,cli,operator}`), root `Cargo.toml` / `Cargo.lock`, `crates/loadbench-{core,cli,cluster,mcp}/Cargo.toml`, `scripts/lint-invariants.py`, `scripts/tests/test_lint_invariants.py`, `AGENTS.md`, `docs/architecture-and-contributing.md`
 
 ---
@@ -26,13 +26,13 @@
 
 ## 3. Considered Options
 
-1. **Option 1 (Chosen):** Three sequential milestones (`M18` inline-test extraction + `loadbench_core::util` & zero-bloat crate reuse -> Maintainer PR `#T1`; `M19` holistic prod decomposition across all 8 crates; `M20` split 7 `>1,000L` unit-test files -> Maintainer PR `#T2`).
+1. **Option 1 (Chosen):** Three sequential milestones (`M18` inline-test extraction + `loadbench_core::util` & zero-bloat crate reuse -> Maintainer issue #507; `M19` holistic prod decomposition across all 8 crates; `M20` split 7 `>1,000L` unit-test files -> Maintainer issue #508).
 2. **Option 2:** Introduce a new L0 crate `crates/loadbench-common` and shift `ADR-0019` layer assignments for all 8 existing crates.
 3. **Option 3:** Keep hand-rolled pure-Rust helpers inside `loadbench_core::util` without promoting `time` / `httpdate` to direct workspace dependencies.
 
 ## 4. Decision Outcome
 
-**Chosen option:** **Option 1 - Three-Milestone Holistic Decomposition with `loadbench_core::util` and Existing `Cargo.lock` Crates**, because it eliminates all 86 inline-test files and duplicated primitives first (`M18`), locks in the zero-inline-tests ratchet before refactoring (`#T1`), cleanly decomposes all 8 crates by responsibility without `ADR-0019` layer churn (`M19`), aligns the 7 giant unit-test files (`M20`), and enables thin-index `<= 150L` and `600L` prod-file guardrails (`#T2`).
+**Chosen option:** **Option 1 - Three-Milestone Holistic Decomposition with `loadbench_core::util` and Existing `Cargo.lock` Crates**, because it eliminates all 86 inline-test files and duplicated primitives first (`M18`), locks in the zero-inline-tests ratchet before refactoring (#507), cleanly decomposes all 8 crates by responsibility without `ADR-0019` layer churn (`M19`), aligns the 7 giant unit-test files (`M20`), and enables thin-index `<= 150L` and `600L` prod-file guardrails (#508).
 
 ### Consequences
 
@@ -42,7 +42,7 @@
   - Preserves `ADR-0019` acyclic layer graph (`loadbench-scripting` remains pure L0 with its own 6-line `sha256_hex`) and leaves `loadbench-report/src/stats.rs`, `schedule/CronExpr`, and `safety/jwt.rs` (`ring`) hand-rolled to avoid `statrs`/`cron`/`jsonwebtoken` bloat or policy violations.
 - **Negative / Trade-offs:**
   - More small files across `crates/*/src/`; mitigated by thin indexes, explicit `pub use` re-exports, and updated `AGENTS.md` module map.
-  - Two short maintainer governance PRs (`#T1` post-`M18`, `#T2` post-`M20`) are required because `.factory.toml` protects `scripts/lint-invariants.py`, `docs/adr/**`, and `AGENTS.md`.
+  - Two short maintainer governance PRs (#507 post-`M18`, #508 post-`M20`) are required because `.factory.toml` protects `scripts/lint-invariants.py`, `docs/adr/**`, and `AGENTS.md`.
 - **Security & FinOps Impact:**
   - **Tenant Isolation / Auth Impact:** No security boundary weakening; centralizing `constant_time_eq` via `subtle::ConstantTimeEq` and PEM parsing via `rustls_pki_types::pem::PemObject` reduces bespoke crypto-adjacent code while preserving `Zeroizing<Vec<u8>>`, SEC1/encrypted-key rejections, `Redactor` scrub-before-truncate semantics, and `.gitleaks.toml` path allowlists.
   - **Monthly Cloud / AI Cost Impact:** `$0` cloud cost; smaller focused files reduce review and agent token consumption.
@@ -63,5 +63,5 @@
 
 ## 6. Verification & Rollback Plan
 
-- **Verification:** Each story passes `just test-fast`, targeted `just test-crate <crate>` / slim `--no-default-features` check, `python3 scripts/lint-invariants.py`, and `RUSTDOCFLAGS="-D rustdoc::broken-intra-doc-links" cargo doc --no-deps -p <crate> --all-features`. Stories changing Cargo manifests (`S18.7`, `S18.10`) and every milestone PR run `KEEP_CACHE=1 just verify` and `./scripts/bench.sh --keep-cache` (enforcing 15 MiB slim / 35 MiB full budgets). `#T1` and `#T2` add `scripts/tests/test_lint_invariants.py` coverage.
+- **Verification:** Each story passes `just test-fast`, targeted `just test-crate <crate>` / slim `--no-default-features` check, `python3 scripts/lint-invariants.py`, and `RUSTDOCFLAGS="-D rustdoc::broken-intra-doc-links" cargo doc --no-deps -p <crate> --all-features`. Stories changing Cargo manifests (`S18.7`, `S18.10`) and every milestone PR run `KEEP_CACHE=1 just verify` and `./scripts/bench.sh --keep-cache` (enforcing 15 MiB slim / 35 MiB full budgets). #507 and #508 add `scripts/tests/test_lint_invariants.py` coverage.
 - **Rollback / Migration:** All changes preserve `v1` public contracts and `pub use` paths; any individual story or milestone PR can be reverted cleanly with `git revert`.

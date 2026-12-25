@@ -72,7 +72,7 @@ pub fn render_html_report_with_baseline(
     );
     let _ = writeln!(
         out,
-        "<title>loadbench Report — {}</title>",
+        "<title>loadbench Report &mdash; {}</title>",
         escape_html(&scrubbed_report.run_id)
     );
     let _ = writeln!(out, "<style>{INLINE_CSS}</style>");

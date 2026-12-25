@@ -9,8 +9,8 @@ use crate::sandbox::SandboxError;
 /// One MCP tool invocation's slice of the session LLM budget (#181).
 ///
 /// The run gets its own [`CostLedger`] capped at the granted amount (attach it with
-/// `RunnerOptions::with_cost_ledger`). When the hold is dropped — after the run finishes, or
-/// immediately if the runner never starts — the session ledger is settled with the run's settled
+/// `RunnerOptions::with_cost_ledger`). When the hold is dropped (after the run finishes, or
+/// immediately if the runner never starts), the session ledger is settled with the run's settled
 /// spend plus any still-outstanding reservations (conservative, never clamped to the grant, so an
 /// overspending run is charged in full), refunding the rest.
 #[derive(Debug)]

@@ -23,6 +23,8 @@ use std::collections::VecDeque;
 
 use serde_json::{Map, Value};
 
+use crate::util::text::truncate_string_in_place;
+
 use super::llm::{LlmToolCall, estimate_tokens_from_chars};
 use super::llm_request::{
     LlmMessage, LlmMessageToolCall, LlmRequestEstimate, messages_field, render_messages, text_chars,
@@ -241,20 +243,6 @@ impl ConversationState {
     }
 }
 
-/// Truncate `s` to at most `max_bytes` bytes on a UTF-8 character boundary. Returns `true`
-/// when anything was cut.
-pub fn truncate_on_char_boundary(s: &mut String, max_bytes: usize) -> bool {
-    if s.len() <= max_bytes {
-        return false;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
-    true
-}
-
 /// Assistant tool-call turn built from one LLM response, bounded by `limits`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssistantToolTurn {
@@ -299,7 +287,7 @@ pub fn assistant_tool_turn(
         .take(limits.max_tool_calls_per_turn)
         .map(|c| {
             let mut arguments = c.arguments.clone();
-            if truncate_on_char_boundary(&mut arguments, limits.max_tool_argument_bytes)
+            if truncate_string_in_place(&mut arguments, limits.max_tool_argument_bytes)
                 || c.arguments_truncated
             {
                 truncated_arguments += 1;

@@ -225,10 +225,10 @@ fn tool_turn_caps_call_count_and_argument_bytes() {
 #[test]
 fn truncate_respects_char_boundaries() {
     let mut s = "a\u{1F600}b".to_string(); // 1 + 4 + 1 bytes
-    assert!(truncate_on_char_boundary(&mut s, 3));
+    assert!(truncate_string_in_place(&mut s, 3));
     assert_eq!(s, "a");
     let mut short = "abc".to_string();
-    assert!(!truncate_on_char_boundary(&mut short, 3));
+    assert!(!truncate_string_in_place(&mut short, 3));
 }
 
 #[test]

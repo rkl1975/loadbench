@@ -601,7 +601,10 @@ pub(crate) fn validate_tool_handlers(
         });
     }
     for (name, handler) in &cfg.tool_handlers {
-        let path = format!("{base}/tool_handlers/{}", super::escape_json_pointer(name));
+        let path = format!(
+            "{base}/tool_handlers/{}",
+            crate::util::text::escape_json_pointer(name)
+        );
         validate_tool_handler(name, handler, &path)?;
     }
     Ok(())
@@ -656,7 +659,10 @@ pub(crate) fn tool_handler_urls<'a>(
 ) -> Vec<(String, &'a str)> {
     let mut out = Vec::new();
     for (name, handler) in &cfg.tool_handlers {
-        let path = format!("{base}/tool_handlers/{}", super::escape_json_pointer(name));
+        let path = format!(
+            "{base}/tool_handlers/{}",
+            crate::util::text::escape_json_pointer(name)
+        );
         if let Some(http) = &handler.http {
             out.push((format!("{path}/http/url"), http.url.as_str()));
         }

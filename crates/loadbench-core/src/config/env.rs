@@ -6,6 +6,7 @@ use serde_json::{Number, Value};
 
 use super::types::parse_duration;
 use super::{ConfigError, SourceSpan};
+use crate::util::text::escape_json_pointer;
 
 /// Options controlling post-parse environment variable resolution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -193,10 +194,6 @@ fn walk_and_resolve(
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
-}
-
-fn escape_json_pointer(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
 }
 
 /// If `raw` is strictly `${VAR_NAME}` matching `[A-Z_][A-Z0-9_]*`, return `Some("VAR_NAME")`.

@@ -26,10 +26,11 @@ use crate::config::MAX_AGENTIC_TURNS;
 pub use crate::metrics::agentic::{AgentTurnStats, AgenticSummary};
 use crate::protocols::llm::LlmStreamSpec;
 use crate::protocols::llm_conversation::{
-    ConversationLimits, ConversationState, assistant_tool_turn, truncate_on_char_boundary,
+    ConversationLimits, ConversationState, assistant_tool_turn,
 };
 use crate::protocols::llm_request::LlmMessage;
 use crate::protocols::{ProtocolConnector, ProtocolError, SseConfig, SseStreamSummary};
+use crate::util::text::truncate_string_in_place;
 
 /// One tool call handed to a [`ToolExecutor`].
 #[derive(Debug, Clone, Copy)]
@@ -498,7 +499,7 @@ async fn agentic_loop_inner(
             if let Some(redactor) = sink.redactor() {
                 out.content = redactor.scrub_str(&out.content);
             }
-            if truncate_on_char_boundary(&mut out.content, limits.max_tool_result_bytes) {
+            if truncate_string_in_place(&mut out.content, limits.max_tool_result_bytes) {
                 stats.tool_results_truncated.fetch_add(1, Ordering::Relaxed);
             }
             run.tool_calls_executed += 1;

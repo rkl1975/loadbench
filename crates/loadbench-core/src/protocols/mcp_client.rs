@@ -38,9 +38,9 @@ pub use crate::config::tool_handlers::{
     is_reserved_mcp_header,
 };
 
-use super::llm_conversation::truncate_on_char_boundary;
 use super::sse::SseFramer;
 use super::{ProtocolConnector, ProtocolError};
+use crate::util::text::truncate_string_in_place;
 
 /// MCP protocol revision offered in `initialize` (the server may negotiate another one).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -606,7 +606,7 @@ pub fn tool_result_text_redacted(
     if let Some(r) = redactor {
         content = r.scrub_str(&content);
     }
-    let truncated = truncate_on_char_boundary(&mut content, max_result_bytes);
+    let truncated = truncate_string_in_place(&mut content, max_result_bytes);
     Ok(McpToolResult {
         content,
         is_error,

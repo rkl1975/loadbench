@@ -269,3 +269,28 @@ fn snapshot_since_tracks_cursor_bursts_and_wraparound() {
     let steps3: Vec<&str> = capped.iter().map(|r| r.step.as_str()).collect();
     assert_eq!(steps3, vec!["e6", "e7"]);
 }
+
+#[test]
+fn ring_buffer_truncates_multibyte_utf8_cleanly_without_replacement_char() {
+    let ring = ErrorRingBuffer::with_snippet_limit(2, 4);
+    let redactor = Redactor::new();
+
+    ring.record(
+        RawErrorSample {
+            scenario: "s",
+            step: "utf8",
+            method: "POST",
+            url: "https://example.com/",
+            status: Some(500),
+            error: "boom",
+            request_headers: &[],
+            request_body: Some("a🦀b".as_bytes()), // 1 + 4 + 1 bytes
+            response_headers: &[],
+            response_body: None,
+        },
+        &redactor,
+    );
+
+    let snap = ring.snapshot();
+    assert_eq!(snap[0].request_body_snippet.as_deref(), Some("a..."));
+}

@@ -17,6 +17,7 @@ use crate::transport::{
     DnsError, PoolMode, SharedDnsResolver, ShutdownController, TlsOptions, TransportConfig,
     TransportError, TransportPool, TransportTimeouts,
 };
+use crate::util::text::truncate_utf8_with_ellipsis;
 
 /// Default Prometheus/OTLP histogram latency bucket boundaries in seconds.
 pub const DEFAULT_LATENCY_BUCKETS_SECS: &[f64] = &[
@@ -400,30 +401,21 @@ pub(crate) fn format_collector_error_body(body: &[u8], redactor: &Redactor) -> S
     }
     let slice = &body[..body.len().min(MAX_COLLECTOR_SCRUB_INPUT_BYTES)];
     let raw = String::from_utf8_lossy(slice);
-    let scrubbed = redactor.scrub_str(&raw);
-    let truncated = truncate_utf8_with_ellipsis(&scrubbed, MAX_COLLECTOR_ERROR_BODY_BYTES);
+    let scrubbed = if body.len() > MAX_COLLECTOR_SCRUB_INPUT_BYTES {
+        redactor.scrub_truncated_str(&raw)
+    } else {
+        redactor.scrub_str(&raw)
+    };
+    let truncated = truncate_utf8_with_ellipsis(&scrubbed, MAX_COLLECTOR_ERROR_BODY_BYTES, true);
     if body.len() > MAX_COLLECTOR_SCRUB_INPUT_BYTES && !truncated.ends_with("...") {
-        truncate_utf8_with_ellipsis(&format!("{truncated}..."), MAX_COLLECTOR_ERROR_BODY_BYTES)
+        truncate_utf8_with_ellipsis(
+            &format!("{truncated}..."),
+            MAX_COLLECTOR_ERROR_BODY_BYTES,
+            true,
+        )
     } else {
         truncated
     }
-}
-
-fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || s.is_empty() {
-        return String::new();
-    }
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = String::with_capacity(end + 3);
-    out.push_str(&s[..end]);
-    out.push_str("...");
-    out
 }
 
 pub(crate) fn build_custom_headers(

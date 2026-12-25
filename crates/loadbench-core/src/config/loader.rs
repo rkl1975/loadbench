@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
-use serde_json::{Map, Number, Value};
+use saphyr::{LoadableYamlNode, MarkedYaml};
+use serde_json::{Number, Value};
 use thiserror::Error;
 
 use super::env::{self, EnvLookup, EnvOptions, EnvViolation};
@@ -13,6 +13,8 @@ use super::semantics::{validate_spec, validate_spec_semantics_inner};
 use super::types::{
     self, MAX_AGENTIC_CONTEXT_TOKENS, MAX_TOOL_PAYLOAD_BYTES, ReplayConfig, Spec, SpecKind,
 };
+use crate::util::text::escape_json_pointer;
+use crate::util::yaml::{YamlJsonError, YamlJsonOptions, marked_to_json};
 
 /// Embedded v1 JSON Schema (`https://loadbench.dev/schemas/v1.json`).
 pub const SPEC_V1_SCHEMA_JSON: &str = include_str!("../../../../schemas/loadbench-spec.v1.json");
@@ -238,8 +240,34 @@ pub fn validate_str_with_options(
     }
 
     let mut spans = HashMap::new();
-    let mut node_count = 0usize;
-    let value = marked_to_json(&docs[0], "", 0, &mut node_count, &mut spans)?;
+    const YAML_OPTS: YamlJsonOptions = YamlJsonOptions {
+        reject_duplicate_keys: true,
+        allow_non_string_keys: true,
+        allow_representation: true,
+        max_depth: MAX_YAML_DEPTH,
+        max_nodes: Some(MAX_YAML_NODES),
+    };
+    let value = marked_to_json(
+        &docs[0],
+        &YAML_OPTS,
+        Some(&mut |ptr, line, col| {
+            spans.insert(ptr.to_string(), SourceSpan { line, col });
+        }),
+    )
+    .map_err(|err| match err {
+        YamlJsonError::Parse(msg) => ConfigError::YamlParse(msg),
+        YamlJsonError::DocumentCount(n) => ConfigError::DocumentCount(n),
+        YamlJsonError::MaxDepthExceeded => ConfigError::MaxDepthExceeded {
+            max_depth: MAX_YAML_DEPTH,
+        },
+        YamlJsonError::MaxNodesExceeded => ConfigError::MaxNodesExceeded {
+            max_nodes: MAX_YAML_NODES,
+        },
+        YamlJsonError::Unsupported { line, col, detail } => ConfigError::UnsupportedYaml {
+            span: SourceSpan { line, col },
+            detail,
+        },
+    })?;
 
     validate_against_schema(&value, &spans, &[])?;
     // Raw (pre-`${ENV}`) check: feeder object-store credentials must be env placeholders.
@@ -438,110 +466,4 @@ pub fn replay_config_from_value(document: &Value) -> Result<Option<ReplayConfig>
         .map_err(|e| ConfigError::Deserialization(format!("replay block: {e}")))?;
     cfg.validate()?;
     Ok(Some(cfg))
-}
-
-fn span_of(node: &MarkedYaml<'_>) -> SourceSpan {
-    SourceSpan {
-        line: node.span.start.line(),
-        col: node.span.start.col() + 1,
-    }
-}
-
-pub(super) fn escape_json_pointer(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
-}
-
-fn scalar_to_json(scalar: &Scalar<'_>, span: SourceSpan) -> Result<Value, ConfigError> {
-    match scalar {
-        Scalar::Null => Ok(Value::Null),
-        Scalar::Boolean(b) => Ok(Value::Bool(*b)),
-        Scalar::Integer(i) => Ok(Value::Number((*i).into())),
-        Scalar::FloatingPoint(f) => Number::from_f64(f.into_inner()).map(Value::Number).ok_or(
-            ConfigError::UnsupportedYaml {
-                span,
-                detail: "non-finite floating point value (NaN/Inf)",
-            },
-        ),
-        Scalar::String(s) => Ok(Value::String(s.to_string())),
-    }
-}
-
-fn key_to_string(key: &MarkedYaml<'_>) -> Result<String, ConfigError> {
-    let span = span_of(key);
-    match &key.data {
-        YamlData::Value(Scalar::String(s)) => Ok(s.to_string()),
-        YamlData::Value(Scalar::Integer(i)) => Ok(i.to_string()),
-        YamlData::Value(Scalar::Boolean(b)) => Ok(b.to_string()),
-        _ => Err(ConfigError::UnsupportedYaml {
-            span,
-            detail: "mapping keys must be strings, integers, or booleans",
-        }),
-    }
-}
-
-fn marked_to_json(
-    node: &MarkedYaml<'_>,
-    pointer: &str,
-    depth: usize,
-    node_count: &mut usize,
-    spans: &mut HashMap<String, SourceSpan>,
-) -> Result<Value, ConfigError> {
-    if depth > MAX_YAML_DEPTH {
-        return Err(ConfigError::MaxDepthExceeded {
-            max_depth: MAX_YAML_DEPTH,
-        });
-    }
-    *node_count += 1;
-    if *node_count > MAX_YAML_NODES {
-        return Err(ConfigError::MaxNodesExceeded {
-            max_nodes: MAX_YAML_NODES,
-        });
-    }
-
-    let span = span_of(node);
-    spans.insert(pointer.to_string(), span);
-
-    match &node.data {
-        YamlData::Value(scalar) => scalar_to_json(scalar, span),
-        YamlData::Sequence(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                let child_ptr = format!("{pointer}/{idx}");
-                out.push(marked_to_json(
-                    item,
-                    &child_ptr,
-                    depth + 1,
-                    node_count,
-                    spans,
-                )?);
-            }
-            Ok(Value::Array(out))
-        }
-        YamlData::Mapping(entries) => {
-            let mut map = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                let key_str = key_to_string(k)?;
-                if map.contains_key(&key_str) {
-                    return Err(ConfigError::UnsupportedYaml {
-                        span: span_of(k),
-                        detail: "duplicate mapping key",
-                    });
-                }
-                let child_ptr = format!("{pointer}/{}", escape_json_pointer(&key_str));
-                let val = marked_to_json(v, &child_ptr, depth + 1, node_count, spans)?;
-                map.insert(key_str, val);
-            }
-            Ok(Value::Object(map))
-        }
-        YamlData::Tagged(_, inner) => marked_to_json(inner, pointer, depth + 1, node_count, spans),
-        YamlData::Representation(raw, _, _) => Ok(Value::String(raw.to_string())),
-        YamlData::Alias(_) => Err(ConfigError::UnsupportedYaml {
-            span,
-            detail: "unresolved YAML alias",
-        }),
-        YamlData::BadValue => Err(ConfigError::UnsupportedYaml {
-            span,
-            detail: "invalid YAML scalar value",
-        }),
-    }
 }

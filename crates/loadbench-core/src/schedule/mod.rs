@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::safety::Redactor;
 use crate::transport::{RequestBody, TransportError, TransportPool, TransportRequest};
+use crate::util::datetime::UtcDateTime;
 
 /// Errors produced by cron parsing, scheduling, or alert dispatching.
 #[derive(Debug, Error)]
@@ -109,8 +110,10 @@ impl CronExpr {
     /// Return `true` if the given UTC Unix timestamp (seconds) matches this cron expression.
     /// Seconds are ignored (minute granularity).
     pub fn matches_utc(&self, unix_secs: u64) -> bool {
-        let dt = UtcDateTime::from_unix_secs(unix_secs);
-        self.matches_date(dt.year, dt.month, dt.day, dt.dow)
+        let Some(dt) = UtcDateTime::from_unix_secs(unix_secs) else {
+            return false;
+        };
+        self.matches_date(dt.year, dt.month, dt.day, dt.weekday)
             && self.hours.contains(&dt.hour)
             && self.minutes.contains(&dt.minute)
     }
@@ -137,9 +140,11 @@ impl CronExpr {
         let max_ts = now_unix_secs.saturating_add(8 * 366 * 86_400);
 
         while candidate <= max_ts {
-            let dt = UtcDateTime::from_unix_secs(candidate);
+            let Some(dt) = UtcDateTime::from_unix_secs(candidate) else {
+                break;
+            };
 
-            if !self.matches_date(dt.year, dt.month, dt.day, dt.dow) {
+            if !self.matches_date(dt.year, dt.month, dt.day, dt.weekday) {
                 // Skip to 00:00 of the next UTC day.
                 let day_start = candidate - (dt.hour as u64 * 3600 + dt.minute as u64 * 60);
                 candidate = day_start + 86_400;
@@ -262,48 +267,6 @@ fn parse_bound(expr: &str, raw: &str, min: u32, max: u32) -> Result<u32, Schedul
         });
     }
     Ok(val)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UtcDateTime {
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    dow: u32,
-}
-
-impl UtcDateTime {
-    /// Decompose UTC Unix seconds using Howard Hinnant's `civil_from_days` algorithm.
-    fn from_unix_secs(unix_secs: u64) -> Self {
-        let days = (unix_secs / 86_400) as i64;
-        let rem = (unix_secs % 86_400) as u32;
-        let hour = rem / 3_600;
-        let minute = (rem % 3_600) / 60;
-        // 1970-01-01 was Thursday (4, with 0 = Sunday).
-        let dow = (days + 4).rem_euclid(7) as u32;
-
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64; // [0, 146096]
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-        let y = (yoe as i64) + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-        let mp = (5 * doy + 2) / 153; // [0, 11]
-        let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-        let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-        let year = y + if m <= 2 { 1 } else { 0 };
-
-        Self {
-            year,
-            month: m as u32,
-            day: d as u32,
-            hour,
-            minute,
-            dow,
-        }
-    }
 }
 
 /// Structured SLO regression alert payload input.

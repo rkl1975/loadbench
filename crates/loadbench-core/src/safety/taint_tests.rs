@@ -725,3 +725,47 @@ fn scrub_truncated_str_redacts_crossing_secret_and_drops_sliced_tail() {
     assert!(!scrubbed_padded.contains("sk_alpha"));
     assert!(!scrubbed_padded.contains("sk_beta"));
 }
+
+#[test]
+fn ephemeral_guard_scrub_truncated_str_redacts_global_and_ephemeral_across_4096_cap() {
+    let global_sec = ["glb_", &"g".repeat(120)].concat();
+    let eph_sec = ["eph_", &"e".repeat(96)].concat();
+    let r = Redactor::new();
+    assert!(r.add_global_secret(&global_sec));
+    let mut guard = r.ephemeral_guard();
+    assert!(guard.add_ephemeral_secret(&eph_sec));
+
+    // Fill so earlier shrinking redactions (`global_sec` -> `[REDACTED]`) precede a sliced
+    // ephemeral secret spanning the 4096-byte upstream cap (e.g. WS/SSE error snippets).
+    let repeats = 30;
+    let mut raw = String::new();
+    for _ in 0..repeats {
+        raw.push_str(&global_sec);
+    }
+    let tail_prefix_len = 4096 - raw.len() - 40;
+    raw.push_str(&"p".repeat(tail_prefix_len));
+    raw.push_str(&eph_sec);
+    let sliced = &raw[..4096];
+
+    let scrubbed = guard.scrub_truncated_str(sliced);
+    assert!(!scrubbed.contains("glb_"), "global prefix leaked");
+    assert!(!scrubbed.contains("eph_"), "ephemeral prefix leaked");
+    assert!(scrubbed.contains(REDACTED));
+
+    // Also verify the reverse pairing: shrinking ephemeral redactions preceding a sliced global
+    // secret crossing byte 4096.
+    let repeats_rev = 37;
+    let mut raw_rev = String::new();
+    for _ in 0..repeats_rev {
+        raw_rev.push_str(&eph_sec);
+    }
+    let pad_rev = 4096 - raw_rev.len() - 40;
+    raw_rev.push_str(&"q".repeat(pad_rev));
+    raw_rev.push_str(&global_sec);
+    let sliced_rev = &raw_rev[..4096];
+
+    let scrubbed_rev = guard.scrub_truncated_str(sliced_rev);
+    assert!(!scrubbed_rev.contains("eph_"), "ephemeral prefix leaked");
+    assert!(!scrubbed_rev.contains("glb_"), "global prefix leaked");
+    assert!(scrubbed_rev.contains(REDACTED));
+}

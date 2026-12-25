@@ -25,7 +25,8 @@ use http::{HeaderMap, HeaderValue, Method, Uri};
 use ring::hmac;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::sigv4::{percent_decode, utc_from_system_time};
+use crate::util::datetime::format_http_date_rfc1123;
+use crate::util::text::percent_decode_lenient;
 
 /// `x-ms-version` sent when the request does not already carry one.
 pub const AZURE_STORAGE_VERSION: &str = "2021-08-06";
@@ -239,8 +240,8 @@ fn string_to_sign(
         .filter(|p| !p.is_empty())
     {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let name = String::from_utf8_lossy(&percent_decode(k)).to_lowercase();
-        let value = String::from_utf8_lossy(&percent_decode(v)).into_owned();
+        let name = String::from_utf8_lossy(&percent_decode_lenient(k)).to_lowercase();
+        let value = String::from_utf8_lossy(&percent_decode_lenient(v)).into_owned();
         match params.iter_mut().find(|(n, _)| *n == name) {
             Some((_, values)) => values.push(value),
             None => params.push((name, vec![value])),
@@ -273,21 +274,7 @@ fn push_collapsed(out: &mut String, value: &str) {
 /// # Errors
 /// [`AzureSignError::TimeOutOfRange`] for pre-epoch or year > 9999 times.
 pub fn rfc1123(now: SystemTime) -> Result<String, AzureSignError> {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let t = utc_from_system_time(now).map_err(|_| AzureSignError::TimeOutOfRange)?;
-    Ok(format!(
-        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-        DAYS[t.weekday as usize],
-        t.day,
-        MONTHS[(t.month - 1) as usize],
-        t.year,
-        t.hour,
-        t.minute,
-        t.second
-    ))
+    format_http_date_rfc1123(now).ok_or(AzureSignError::TimeOutOfRange)
 }
 
 /// Remove Shared Key authentication headers (`authorization`, `x-ms-date`, `x-ms-version`)

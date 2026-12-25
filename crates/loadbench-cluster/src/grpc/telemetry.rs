@@ -14,7 +14,7 @@ use loadbench_core::telemetry::{
 };
 use tokio::sync::{RwLock, watch};
 
-use super::coordinator_state::CoordinatorState;
+use super::coordinator::CoordinatorState;
 use crate::ClusterError;
 
 /// Coordinator-side telemetry exporter configuration (`#[cfg(feature = "telemetry")]`).

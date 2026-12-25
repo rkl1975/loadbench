@@ -1,4 +1,18 @@
-use super::*;
+use std::time::{Duration, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use ring::rand::SystemRandom;
+use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair};
+use serde_json::{Map, Value};
+
+use crate::safety::taint::REDACTED;
+
+use super::{
+    GCP_DEFAULT_TOKEN_URI, GcpServiceAccountKey, Jwk, JwkSet, JwtAlg, JwtError, JwtSigningKey,
+    MAX_JWT_BYTES, build_assertion_claims, client_credentials_form, decode_unverified_header,
+    jwt_bearer_form, parse_token_response, sign_jwt, verify_jws,
+};
 
 /// ring's public 2048-bit RSA test key (`ring/tests/rsa_test_private_key_2048.p8`), stored
 /// without PEM armor; test-only, never a real credential.

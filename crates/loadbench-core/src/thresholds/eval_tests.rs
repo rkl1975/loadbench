@@ -1,4 +1,9 @@
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
 use super::*;
+use crate::config::AbortOnConfig;
+use crate::thresholds::ExitCode;
 
 #[test]
 fn parses_and_evaluates_all_supported_metrics() {

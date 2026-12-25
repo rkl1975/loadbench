@@ -36,5 +36,4 @@ pub use pricing::{
 };
 
 #[cfg(test)]
-#[path = "cost_tests.rs"]
 mod tests;

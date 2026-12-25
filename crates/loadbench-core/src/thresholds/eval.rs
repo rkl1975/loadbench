@@ -78,8 +78,9 @@ impl ThresholdMetric {
     }
 
     /// Whether this metric represents a latency duration.
+    #[cfg(test)]
     #[must_use]
-    pub const fn is_duration(self) -> bool {
+    pub(crate) const fn is_duration(self) -> bool {
         matches!(
             self,
             Self::HttpReqDuration

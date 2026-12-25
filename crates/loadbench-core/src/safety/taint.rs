@@ -233,7 +233,8 @@ impl Redactor {
 
     /// Create a [`Redactor`] with an explicit `public_env` allowlist of env var names
     /// that will never be added to the global taint set.
-    pub fn with_public_env<I, S>(public_env: I) -> Self
+    #[cfg(test)]
+    pub(crate) fn with_public_env<I, S>(public_env: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -246,7 +247,8 @@ impl Redactor {
 
     /// Add a resolved `${ENV_VAR}` value to the global taint set unless `name` is in
     /// `public_env` or `value` is shorter than [`MIN_TAINT_LEN`] characters.
-    pub fn add_env_secret(&self, name: &str, value: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn add_env_secret(&self, name: &str, value: &str) -> bool {
         if self.public_env.contains(name) {
             return false;
         }
@@ -418,7 +420,8 @@ impl<'a> EphemeralTaintGuard<'a> {
     }
 
     /// Taint a feeder column value if `column` is listed in `sensitive_columns`.
-    pub fn taint_feeder_column(
+    #[cfg(test)]
+    pub(crate) fn taint_feeder_column(
         &mut self,
         column: &str,
         value: &str,

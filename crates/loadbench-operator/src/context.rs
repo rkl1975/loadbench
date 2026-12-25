@@ -76,6 +76,7 @@ pub async fn patch_loadtest_status_with_rv(
 
 /// Merge-patch `LoadTest` `/status` subresource after fetching the current `LoadTest` to
 /// enforce `resourceVersion` optimistic concurrency and reject overwrites of terminal phases.
+// allow-public-api: re-exported at loadbench_operator::patch_loadtest_status and used in reconcile_loadtest_tests
 pub async fn patch_loadtest_status(
     api: &Api<LoadTest>,
     name: &str,
@@ -111,25 +112,6 @@ pub async fn patch_loadtest_status_fields_with_rv(
         .patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
         .await?;
     Ok(Some(updated))
-}
-
-/// Merge-patch specific `LoadTest` `/status` fields without overwriting unrelated status fields,
-/// guarded by `resourceVersion` and terminal-phase checks.
-pub async fn patch_loadtest_status_fields(
-    api: &Api<LoadTest>,
-    name: &str,
-    status_patch: serde_json::Value,
-) -> Result<()> {
-    let cur = api.get(name).await?;
-    let _ = patch_loadtest_status_fields_with_rv(
-        api,
-        name,
-        status_patch,
-        cur.metadata.resource_version.as_deref(),
-        cur.status.as_ref().map(|st| st.phase),
-    )
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

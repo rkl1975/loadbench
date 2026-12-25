@@ -1,6 +1,5 @@
 //! Lazy per-thread `Histogram<u32>` shards and `Histogram<u64>` run-total aggregates.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -181,8 +180,9 @@ impl WorkerMetricsBuffer {
     }
 
     /// Number of lazily allocated shards currently held by this worker thread.
+    #[cfg(test)]
     #[must_use]
-    pub fn allocated_shard_count(&self) -> usize {
+    pub(crate) fn allocated_shard_count(&self) -> usize {
         self.shards.len()
     }
 
@@ -232,22 +232,6 @@ impl WorkerMetricsBuffer {
         })
     }
 
-    /// Non-blocking flush over a bounded `mpsc::Sender<MetricsFlushPayload>`.
-    pub fn try_flush_to(
-        &mut self,
-        tx: &mpsc::Sender<MetricsFlushPayload>,
-    ) -> Result<bool, HistogramError> {
-        let payload = self.drain_payload()?;
-        if payload.is_empty() {
-            return Ok(false);
-        }
-        tx.try_send(payload).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => HistogramError::ChannelFull,
-            mpsc::error::TrySendError::Closed(_) => HistogramError::ChannelClosed,
-        })?;
-        Ok(true)
-    }
-
     /// Async flush over a bounded `mpsc::Sender<MetricsFlushPayload>`.
     pub async fn flush_to(
         &mut self,
@@ -262,18 +246,6 @@ impl WorkerMetricsBuffer {
             .map_err(|_| HistogramError::ChannelClosed)?;
         Ok(true)
     }
-}
-
-thread_local! {
-    static WORKER_METRICS_BUFFER: RefCell<WorkerMetricsBuffer> = RefCell::new(WorkerMetricsBuffer::new());
-}
-
-/// Access the current runtime worker thread's lazily allocated [`WorkerMetricsBuffer`].
-pub fn with_worker_metrics<F, R>(f: F) -> R
-where
-    F: FnOnce(&mut WorkerMetricsBuffer) -> R,
-{
-    WORKER_METRICS_BUFFER.with(|cell| f(&mut cell.borrow_mut()))
 }
 
 /// Merge an in-memory `Histogram<u32>` shard directly into a `Histogram<u64>` aggregate.
@@ -490,8 +462,9 @@ impl HistogramAggregator {
     }
 
     /// Aggregated counters for a specific [`PhaseStamp`].
+    #[cfg(test)]
     #[must_use]
-    pub fn phase_counters(&self, stamp: PhaseStamp) -> CounterDelta {
+    pub(crate) fn phase_counters(&self, stamp: PhaseStamp) -> CounterDelta {
         self.counters_by_phase
             .get(&stamp)
             .copied()

@@ -109,7 +109,8 @@ impl CronExpr {
 
     /// Return `true` if the given UTC Unix timestamp (seconds) matches this cron expression.
     /// Seconds are ignored (minute granularity).
-    pub fn matches_utc(&self, unix_secs: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn matches_utc(&self, unix_secs: u64) -> bool {
         let Some(dt) = UtcDateTime::from_unix_secs(unix_secs) else {
             return false;
         };

@@ -122,6 +122,7 @@ impl DynamicGrpcStream {
     }
 
     /// Collect all remaining messages in the stream.
+    // allow-public-api: used by grpc_integration
     pub async fn collect_all(mut self) -> Result<Vec<DynamicMessage>, ProtocolError> {
         let mut out = Vec::new();
         while let Some(msg) = self.next_message().await? {

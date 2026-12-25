@@ -151,13 +151,6 @@ impl TransportPool {
         self.request_signer = Some(signer);
     }
 
-    /// Builder form of [`Self::set_request_signer`].
-    #[must_use]
-    pub fn with_request_signer(mut self, signer: Arc<SigV4RequestSigner>) -> Self {
-        self.set_request_signer(signer);
-        self
-    }
-
     /// The configured per-request signer, if any.
     #[must_use]
     pub fn request_signer(&self) -> Option<&Arc<SigV4RequestSigner>> {

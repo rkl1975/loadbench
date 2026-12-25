@@ -345,8 +345,9 @@ pub fn student_t_two_sided_p(t: f64, df: f64) -> f64 {
 }
 
 /// Upper-tail probability `P(T > t)` for Student's t distribution.
+#[cfg(test)]
 #[must_use]
-pub fn student_t_sf(t: f64, df: f64) -> f64 {
+pub(crate) fn student_t_sf(t: f64, df: f64) -> f64 {
     let half = student_t_two_sided_p(t, df) / 2.0;
     if t >= 0.0 { half } else { 1.0 - half }
 }

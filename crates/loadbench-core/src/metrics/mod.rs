@@ -229,21 +229,6 @@ pub fn step_json_series_multiplier(kind: crate::config::SpecKind, step: &Value) 
     protocol_series_multiplier(step_kind)
 }
 
-/// Estimate total metric label series (`sum(steps_per_scenario) × status_class [× phases]`).
-#[must_use]
-pub fn estimate_label_cardinality(
-    steps_per_scenario: &[usize],
-    phase_count: usize,
-    include_phase_timings: bool,
-) -> usize {
-    estimate_label_cardinality_for_kind(
-        crate::config::SpecKind::Http,
-        steps_per_scenario,
-        phase_count,
-        include_phase_timings,
-    )
-}
-
 /// Estimate total metric label series accounting for protocol sub-series multipliers
 /// (`sum(steps_per_scenario) × protocol_multiplier × status_class [× phases]`).
 #[must_use]

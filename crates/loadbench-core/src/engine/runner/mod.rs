@@ -142,6 +142,7 @@ impl ScenarioRunner {
 
     /// Construct a [`ScenarioRunner`] using pre-opened [`Feeder`] instances (e.g. opened via `cap-std`).
     #[allow(clippy::too_many_arguments)]
+    // allow-public-api: ADR-0010 public constructor used by feeder_shard_core
     pub async fn new_with_feeders(
         spec: Spec,
         effective_policy: EffectivePolicy,

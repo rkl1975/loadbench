@@ -349,7 +349,8 @@ pub fn evaluate_check_with_protocol(
 }
 
 /// Evaluate a [`CheckConfig`] against an HTTP status code, SSE event count, and optional JSON body.
-pub fn evaluate_check_with_events(
+#[cfg(test)]
+pub(crate) fn evaluate_check_with_events(
     check: &CheckConfig,
     status_code: Option<u16>,
     events_total: Option<usize>,

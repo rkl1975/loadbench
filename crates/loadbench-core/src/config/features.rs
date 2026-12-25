@@ -67,8 +67,9 @@ impl CompiledFeatures {
     }
 
     /// Return the subset of `required` feature names that this build does not support.
+    #[cfg(test)]
     #[must_use]
-    pub fn missing_from(&self, required: &[&'static str]) -> Vec<&'static str> {
+    pub(crate) fn missing_from(&self, required: &[&'static str]) -> Vec<&'static str> {
         required
             .iter()
             .copied()

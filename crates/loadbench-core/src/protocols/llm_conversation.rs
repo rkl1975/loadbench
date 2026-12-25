@@ -176,8 +176,9 @@ impl ConversationState {
     }
 
     /// Number of entries in [`Self::messages`].
+    #[cfg(test)]
     #[must_use]
-    pub fn messages_len(&self) -> usize {
+    pub(crate) fn messages_len(&self) -> usize {
         self.pinned.len()
             + self
                 .exchanges
@@ -192,8 +193,9 @@ impl ConversationState {
     }
 
     /// Retained exchanges (assistant turn + its tool results).
+    #[cfg(test)]
     #[must_use]
-    pub fn exchanges_len(&self) -> usize {
+    pub(crate) fn exchanges_len(&self) -> usize {
         self.exchanges.len()
     }
 

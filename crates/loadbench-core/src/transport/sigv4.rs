@@ -57,9 +57,11 @@ pub const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 /// `x-amz-content-sha256` header name (S3 only).
 pub const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
 /// Lowercase hex SHA-256 of an empty payload.
+// allow-public-api: SigV4 public signing constant used by sigv4_vectors integration tests
 pub const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 /// Payload hash literal for S3 requests whose body is not hashed.
+// allow-public-api: SigV4 public S3 unsigned-payload signing constant
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 /// IMDS base endpoint (link-local; fetching it must be gated on `allow_metadata`).
@@ -166,13 +168,6 @@ impl SigV4Credentials {
     #[must_use]
     pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
         self.session_token = Some(token.into());
-        self
-    }
-
-    /// Attach an expiry.
-    #[must_use]
-    pub fn with_expiration(mut self, expiration: SystemTime) -> Self {
-        self.expiration = Some(expiration);
         self
     }
 
@@ -803,8 +798,9 @@ pub fn build_assume_role_with_web_identity_form_body(
 /// usable as a GET query or a POST `application/x-www-form-urlencoded` body.
 ///
 /// The result contains the web-identity token; treat it as a secret.
+#[cfg(test)]
 #[must_use]
-pub fn build_assume_role_with_web_identity_query(
+pub(crate) fn build_assume_role_with_web_identity_query(
     role_arn: &str,
     session_name: &str,
     web_identity_token: &str,

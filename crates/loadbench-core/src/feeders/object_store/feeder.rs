@@ -150,7 +150,8 @@ impl ObjectStoreIndexedFeeder {
     }
 
     /// Return bounded hot-row cache statistics.
-    pub fn cache_stats(&self) -> HotRowCacheStats {
+    #[cfg(test)]
+    pub(crate) fn cache_stats(&self) -> HotRowCacheStats {
         self.cache.stats()
     }
 

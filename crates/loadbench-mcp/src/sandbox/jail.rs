@@ -46,6 +46,7 @@ impl SandboxEnv {
     /// Create a [`SandboxEnv`] backed by an explicit map (for deterministic unit tests),
     /// filtered strictly by `allowlist`.
     #[must_use]
+    // allow-public-api: used by fuzz_mcp_sandbox, integration tests, and loadbench-scripting tests
     pub fn from_map(allowlist: BTreeSet<String>, vars: BTreeMap<String, String>) -> Self {
         Self {
             allowlist,
@@ -492,6 +493,7 @@ impl McpSandbox {
     ///
     /// No MCP tool runs importers today, so importer sources are deliberately *not* spec keys in
     /// `JAILED_PATH_KEYS`; any future `init` tool must call this before reading a path.
+    // allow-public-api: used by fuzz_mcp_sandbox and sandbox_jail integration tests
     pub fn validate_importer_path(&self, raw_path: &str) -> Result<(), SandboxError> {
         match self.jail.open_dir(raw_path, false) {
             Ok(_) => Ok(()),

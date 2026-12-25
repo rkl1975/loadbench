@@ -548,7 +548,8 @@ fn id_matches(got: Option<&Value>, id: u64) -> bool {
 /// Flatten a `tools/call` result into tool text cut to `max_result_bytes`: `text` parts
 /// verbatim (joined by newlines), other parts as compact JSON, `structuredContent` when
 /// `content` is empty.
-pub fn tool_result_text(
+#[cfg(test)]
+pub(crate) fn tool_result_text(
     result: &Value,
     max_result_bytes: usize,
 ) -> Result<McpToolResult, McpClientError> {

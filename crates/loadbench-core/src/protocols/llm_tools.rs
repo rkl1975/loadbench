@@ -82,8 +82,9 @@ impl ToolSchemaSet {
     }
 
     /// Whether `name` has a compiled schema.
+    #[cfg(test)]
     #[must_use]
-    pub fn has_schema(&self, name: &str) -> bool {
+    pub(crate) fn has_schema(&self, name: &str) -> bool {
         self.validators.contains_key(name)
     }
 

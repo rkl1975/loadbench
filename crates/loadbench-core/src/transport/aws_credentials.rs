@@ -335,6 +335,7 @@ impl AwsCredentialProvider {
 
     /// Number of network credential fetches performed so far.
     #[must_use]
+    // allow-public-api: used by transport_auth_integration
     pub fn fetch_count(&self) -> u64 {
         self.fetches.load(std::sync::atomic::Ordering::Relaxed)
     }

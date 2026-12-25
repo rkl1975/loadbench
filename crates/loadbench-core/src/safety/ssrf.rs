@@ -283,15 +283,10 @@ impl SsrfPolicy {
         Ok(())
     }
 
-    /// Resolve an optional proxy URL from process environment variables.
-    /// Returns `Ok(None)` when `respect_proxy_env` is `false` (the default).
-    pub fn proxy_for_scheme(&self, target_scheme: &str) -> Result<Option<Url>, SsrfError> {
-        self.proxy_for_scheme_with_env(target_scheme, |k| std::env::var(k).ok())
-    }
-
     /// Resolve an optional proxy URL using a caller-supplied environment lookup function.
     /// Returns `Ok(None)` when `respect_proxy_env` is `false` (the default).
-    pub fn proxy_for_scheme_with_env<F>(
+    #[cfg(test)]
+    pub(crate) fn proxy_for_scheme_with_env<F>(
         &self,
         target_scheme: &str,
         get_env: F,

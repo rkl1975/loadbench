@@ -103,12 +103,6 @@ impl UniqueBatchLeaser {
         }
     }
 
-    /// Configure whether mid-batch in-flight remainders are quarantined (`true`, default)
-    /// or re-leased (`false`).
-    pub fn set_quarantine_in_flight(&mut self, quarantine: bool) {
-        self.quarantine_in_flight = quarantine;
-    }
-
     /// Lease the next batch of up to `requested_rows` (or `default_batch_size`) for `worker_id`.
     ///
     /// Returns `None` when all rows have been leased or quarantined.
@@ -257,21 +251,10 @@ impl UniqueBatchLeaser {
     }
 
     /// Number of currently active leases.
+    #[cfg(test)]
     #[must_use]
-    pub fn active_lease_count(&self) -> usize {
+    pub(crate) fn active_lease_count(&self) -> usize {
         self.active_leases.len()
-    }
-
-    /// Number of queued unconsumed ranges waiting for re-lease.
-    #[must_use]
-    pub fn re_leasable_count(&self) -> usize {
-        self.re_leasable.len()
-    }
-
-    /// Quarantined ranges recorded from crashed in-flight leases.
-    #[must_use]
-    pub fn quarantined_batches(&self) -> &[QuarantinedBatch] {
-        &self.quarantined
     }
 
     /// Configured lease TTL.

@@ -357,6 +357,7 @@ impl CoordinatorState {
     /// otherwise preserves the provided `start_at_unix_ms`. Use
     /// [`Self::broadcast_start_run_scheduled`] to compute RTT-compensated
     /// `T_lead = max(500ms, max_rtt / 2 + 100ms)`.
+    // allow-public-api: called by loadbench-cluster integration tests
     pub async fn broadcast_start_run(&self, cmd: StartRunCommand) -> u32 {
         match self.try_broadcast_start_run(cmd).await {
             Ok(delivered) => delivered,
@@ -372,6 +373,7 @@ impl CoordinatorState {
     ///
     /// Fails closed (returns `(0, StartSchedule::default())` without dispatching any commands) if
     /// the coordinator or any worker lacks required capabilities.
+    // allow-public-api: called by loadbench-cli cluster tests and loadbench-cluster integration tests
     pub async fn broadcast_start_run_scheduled(
         &self,
         cmd: StartRunCommand,

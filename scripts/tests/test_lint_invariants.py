@@ -274,6 +274,119 @@ class LintInvariantsTests(unittest.TestCase):
                 else:
                     os.environ["SFA_BASE_SHA"] = old_env
 
+    def test_zero_inline_tests_and_non_prod_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            _init_rust_repo(repo)
+            mod = _load_linter(repo)
+
+            long_body = "\n".join(f"fn helper_{i}() {{}}" for i in range(1005)) + "\n"
+            excluded_files = {
+                "crates/loadbench-core/src/foo/tests/helpers.rs": (
+                    long_body + "#[test]\nfn ok_in_tests_dir() {}\n"
+                ),
+                "crates/loadbench-core/src/test_support.rs": (
+                    long_body + "#[cfg(test)]\nmod tests {}\n"
+                ),
+                "crates/loadbench-core/src/testkit.rs": (
+                    long_body + "#[tokio::test]\nasync fn ok_in_testkit() {}\n"
+                ),
+                "crates/loadbench-core/src/testsupport.rs": (
+                    long_body + "#[cfg(test)]\nmod tests {}\n"
+                ),
+            }
+            for rel, content in excluded_files.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            allowed_prod = repo / "crates/loadbench-core/src/allowed.rs"
+            allowed_prod.write_text(
+                "\n".join(
+                    [
+                        "#[cfg(test)]",
+                        '#[path = "allowed_tests.rs"]',
+                        "mod tests;",
+                        "",
+                        "#[cfg(test)]",
+                        "use std::collections::HashMap;",
+                        "mod prod_after_cfg_use {",
+                        "    pub fn ok() -> i32 { 1 }",
+                        "}",
+                        "",
+                        "#[cfg(not(test))]",
+                        "mod prod_only {",
+                        "    pub fn ok() -> i32 { 2 }",
+                        "}",
+                        "",
+                        '#[cfg(all(feature = "x", not(test)))]',
+                        "mod prod_feat_only {",
+                        "    pub fn ok() -> i32 { 3 }",
+                        "}",
+                        "",
+                        "// #[test]",
+                        "/* /* #[cfg(test)] */ mod tests {} */",
+                        'pub fn text_examples() -> &\'static str { "#[test] #[cfg(test)] mod tests {}" }',
+                        'pub fn raw_example() -> &\'static str { r#"#[tokio::test]\n#[cfg(test)]\nmod tests {}"# }',
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            bad_prod = repo / "crates/loadbench-core/src/bad.rs"
+            bad_prod.write_text(
+                "\n".join(
+                    [
+                        "#[cfg(test)]",
+                        "#[allow(unused)]",
+                        "pub(crate) mod tests {",
+                        "}",
+                        "",
+                        "#[cfg(",
+                        "    all(",
+                        '        not(feature = "off"),',
+                        "        test",
+                        "    )",
+                        ")]",
+                        "mod compound_tests {",
+                        "}",
+                        "",
+                        "#[cfg(all(test, not(feature = \"off\")))]",
+                        "mod compound_first_tests {",
+                        "}",
+                        "",
+                        "#[test]",
+                        "fn bare_test() {}",
+                        "",
+                        '#[tokio::test(flavor = "multi_thread")]',
+                        "async fn tokio_test() {}",
+                        "",
+                        "#[std::prelude::v1::test]",
+                        "fn qualified_test() {}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            _git(repo, "add", ".")
+            errors: list[str] = []
+            mod.check_tracked_files(mod.git_tracked_files(), errors)
+
+            for rel in excluded_files:
+                self.assertFalse(any(rel in e for e in errors), (rel, errors))
+            self.assertFalse(any("allowed.rs" in e for e in errors), errors)
+
+            bad_errors = [e for e in errors if "crates/loadbench-core/src/bad.rs:" in e]
+            self.assertEqual(len(bad_errors), 6, bad_errors)
+            self.assertTrue(any("mod tests" in e for e in bad_errors), bad_errors)
+            self.assertTrue(any("mod compound_tests" in e for e in bad_errors), bad_errors)
+            self.assertTrue(any("mod compound_first_tests" in e for e in bad_errors), bad_errors)
+            self.assertTrue(any("#[test]" in e for e in bad_errors), bad_errors)
+            self.assertTrue(any("tokio::test" in e for e in bad_errors), bad_errors)
+            self.assertTrue(any("std::prelude::v1::test" in e for e in bad_errors), bad_errors)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 use super::*;
 use loadbench_core::config::{self, EnvOptions, ProcessEnv};
+use security::append_cookie_header;
 
 #[test]
 fn openapi_yaml_30_imports_multi_step_and_security_schemes() {

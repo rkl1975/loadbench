@@ -62,12 +62,13 @@ impl ArrivalSchedule {
     /// For `Ramping`, integrates `r(t) = r0 + a * t` where `a = (r1 - r0) / T`, solving
     /// `r0 * t + 0.5 * a * t^2 = k` via the cancellation-free quadratic form:
     /// `t_k = (2 * k) / (r0 + sqrt(r0^2 + 2 * a * k))`.
+    #[cfg(test)]
     #[must_use]
-    pub fn arrival_offset(&self, k: u64) -> Option<Duration> {
+    pub(crate) fn arrival_offset(&self, k: u64) -> Option<Duration> {
         self.arrival_offset_f(k as f64)
     }
 
-    /// Continuous-index variant of [`Self::arrival_offset`]: schedule offset at which the
+    /// Continuous-index variant of `arrival_offset`: schedule offset at which the
     /// cumulative arrival count reaches `kf` (`kf >= 0`).
     pub(super) fn arrival_offset_f(&self, kf: f64) -> Option<Duration> {
         let dur_secs = self.duration().as_secs_f64();
@@ -186,15 +187,6 @@ impl PhaseSchedule {
             | Self::ConstantVus { duration, .. }
             | Self::RampingVus { duration, .. } => duration,
         }
-    }
-
-    /// Returns `true` for open-loop arrival-rate executors.
-    #[must_use]
-    pub fn is_open_loop(&self) -> bool {
-        matches!(
-            self,
-            Self::ConstantArrivalRate { .. } | Self::RampingArrivalRate { .. }
-        )
     }
 }
 

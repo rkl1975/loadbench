@@ -1,4 +1,9 @@
+#[cfg(unix)]
+use super::sigint::{sigint_registration_warning, spawn_sigint_listener};
 use super::*;
+use loadbench_core::engine::ShutdownSignal;
+use loadbench_core::transport::ShutdownController;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[test]

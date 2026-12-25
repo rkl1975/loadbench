@@ -82,8 +82,14 @@ fn taint_set_wipe_clears_all_variants() {
     );
 }
 
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use http::{HeaderMap, HeaderValue};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Value, json};
+
+use super::taint_set::TaintSet;
 use super::*;
-use serde_json::json;
 
 #[test]
 fn short_and_public_env_vars_are_not_tainted() {

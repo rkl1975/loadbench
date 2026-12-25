@@ -17,10 +17,9 @@ use crate::engine::retry::{AttemptOutcome, execute_with_retry};
 use crate::metrics::StatusClass;
 use crate::transport::{RequestBody, TransportError};
 
-use super::super::helpers::{
-    parse_retry_after, scrub_and_truncate_smoke_bytes, taint_step_request_headers,
-};
 use super::super::hooks::{HookRequest, btree_to_header_map};
+use super::super::schedule_util::parse_retry_after;
+use super::super::taint_rec::{scrub_and_truncate_smoke_bytes, taint_step_request_headers};
 #[cfg(feature = "http3")]
 use super::h3;
 use super::{

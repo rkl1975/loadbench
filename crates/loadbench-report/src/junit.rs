@@ -29,6 +29,7 @@ fn scrub_xml(input: &str, redactor: &Redactor) -> String {
 
 /// Render a [`RunReport`] as JUnit XML, scrubbing all strings via `redactor`.
 #[must_use]
+// allow-public-api: re-exported at loadbench_report::report_to_junit_xml and tested in v1_contract
 pub fn report_to_junit_xml(report: &RunReport, redactor: &Redactor) -> String {
     let scrubbed = report.scrubbed(redactor);
     let mut xml = String::new();

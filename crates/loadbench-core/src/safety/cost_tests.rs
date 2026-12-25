@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use super::*;
 
 fn price(input: f64, output: f64) -> ModelPricing {
@@ -291,7 +293,8 @@ fn loopback_detection() {
 #[cfg(feature = "llm")]
 mod plan {
     use super::super::*;
-    use crate::config::{EnvOptions, ProcessEnv, validate_str_with_env};
+    use crate::config::{ConfigError, EnvOptions, ProcessEnv, Spec, validate_str_with_env};
+    use crate::safety::EffectivePolicy;
 
     fn spec(kind: &str, target: &str, extra: &str, steps: &str) -> Spec {
         let yaml = format!(

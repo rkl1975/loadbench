@@ -1,7 +1,9 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, UNIX_EPOCH};
 
+use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper::server::conn::http1;
@@ -11,9 +13,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
+use super::utc::UtcDateTime;
 use super::*;
-use crate::safety::SsrfPolicy;
-use crate::transport::{DnsMode, DnsResolver, ShutdownController, TransportConfig};
+use crate::safety::{Redactor, SsrfPolicy};
+use crate::transport::{
+    DnsMode, DnsResolver, ShutdownController, TransportConfig, TransportError, TransportPool,
+};
 
 struct TokioIo(TcpStream);
 

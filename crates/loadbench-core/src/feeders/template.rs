@@ -84,7 +84,8 @@ impl CompiledTemplate {
     }
 
     /// Returns `true` when the template contains only literal text.
-    pub fn is_static(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_static(&self) -> bool {
         self.segments
             .iter()
             .all(|seg| matches!(seg, TemplateSegment::Literal(_)))
@@ -96,7 +97,8 @@ impl CompiledTemplate {
     }
 
     /// Returns all variable names referenced by `{{var}}` segments.
-    pub fn referenced_variables(&self) -> Vec<&str> {
+    #[cfg(test)]
+    pub(crate) fn referenced_variables(&self) -> Vec<&str> {
         self.segments
             .iter()
             .filter_map(|seg| match seg {

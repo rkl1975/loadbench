@@ -165,6 +165,7 @@ impl RotatingClientCert {
 
     /// DER of the currently installed leaf certificate.
     #[must_use]
+    // allow-public-api: used by transport_auth_integration and loadbench-cluster secret_rotation
     pub fn current_leaf_der(&self) -> Option<Vec<u8>> {
         self.current().cert.first().map(|c| c.as_ref().to_vec())
     }

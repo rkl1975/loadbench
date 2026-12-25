@@ -1,4 +1,12 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use loadbench_core::config::{FeederConfig, FeederMode, Spec};
+use loadbench_core::safety::Redactor;
+
 use super::*;
+use crate::coordinator::WorkerSlice;
+use crate::pb;
 
 fn slice(id: &str, vus: u64) -> WorkerSlice {
     WorkerSlice {
@@ -227,6 +235,9 @@ fn per_vu_plan_uses_max_in_flight_for_arrival_rate_and_rejects_zero_slots() {
 #[cfg(not(feature = "object-store"))]
 #[tokio::test]
 async fn slim_build_fails_fast_for_remote_zipf_per_vu_and_unique_feeders() {
+    use loadbench_core::feeders::ObjectStoreAuthOptions;
+    use loadbench_core::safety::SsrfPolicy;
+
     for mode in [FeederMode::Zipf, FeederMode::PerVu, FeederMode::Unique] {
         let mut spec: Spec = serde_json::from_value(serde_json::json!({
             "version": "1",

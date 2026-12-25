@@ -1,5 +1,7 @@
+use tokio::sync::mpsc;
+
 use super::*;
-use crate::metrics::StatusClass;
+use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 
 fn sample_key(step: &str) -> MetricKey {
     MetricKey {

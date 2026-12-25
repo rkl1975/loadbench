@@ -1,4 +1,8 @@
+use super::super::llm_exec::LlmOutcomeSink;
 use super::*;
+use crate::protocols::llm::LlmStreamSpec;
+use crate::protocols::llm_conversation::ConversationLimits;
+use crate::protocols::{ProtocolConnector, SseConfig};
 
 #[tokio::test]
 async fn placeholder_executor_is_deterministic_json() {

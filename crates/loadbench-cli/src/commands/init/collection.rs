@@ -6,15 +6,15 @@ use std::process::ExitCode;
 use loadbench_importers::collection::{CollectionImportError, CollectionImportResult};
 use loadbench_importers::{bruno, insomnia};
 
-use super::init::finalize_imported_yaml;
+use super::finalize_imported_yaml;
 
 /// Execute `loadbench init --from-insomnia <export.json|yaml> [-o loadbench.yaml]`.
-pub fn run_init_from_insomnia(path: &Path, output: Option<&Path>) -> ExitCode {
+pub(super) fn run_init_from_insomnia(path: &Path, output: Option<&Path>) -> ExitCode {
     finish(insomnia::import_insomnia_file(path), output)
 }
 
 /// Execute `loadbench init --from-bruno <dir> [-o loadbench.yaml]`.
-pub fn run_init_from_bruno(dir: &Path, output: Option<&Path>) -> ExitCode {
+pub(super) fn run_init_from_bruno(dir: &Path, output: Option<&Path>) -> ExitCode {
     finish(bruno::import_bruno_dir(dir), output)
 }
 
@@ -32,5 +32,5 @@ fn finish(
 }
 
 #[cfg(test)]
-#[path = "init_collection_tests.rs"]
+#[path = "collection_tests.rs"]
 mod tests;

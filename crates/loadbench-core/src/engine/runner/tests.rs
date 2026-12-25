@@ -1,4 +1,23 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::dispatch::{
+    ExtraSeries, PrimaryLatencies, StepAccountingCtx, StepAccountingState, StepCheckResult,
+    StepOutcome, StepPostOutcome, StepSuccessOutcome, account_step_outcome,
+};
+use super::init::register_step_sensitive_headers;
 use super::*;
+use crate::config::{ConfigError, ExecutorKind, ExtractFailurePolicy, PhaseConfig};
+use crate::engine::lifecycle::ShutdownSignal;
+#[cfg(any(feature = "protocols", feature = "http3"))]
+use crate::metrics::MetricKey;
+use crate::metrics::StatusClass;
+use crate::metrics::histogram::new_u64_aggregate;
+#[cfg(feature = "protocols")]
+use crate::protocols::ProtocolConnector;
+use crate::transport::ShutdownController;
 
 #[test]
 fn think_time_parses_all_distributions_and_samples_non_negative() {

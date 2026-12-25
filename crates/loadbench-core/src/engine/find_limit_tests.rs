@@ -1,4 +1,8 @@
+use std::time::Duration;
+
 use super::*;
+use crate::config::{ExecutorKind, Spec};
+use crate::engine::runner::DetailedRunSummary;
 
 /// Synthetic target: M/D/c-like hockey stick with capacity `capacity` rps. Below capacity p99
 /// is `base_ms`; above it p99 grows linearly with the overload. A virtual clock advances by

@@ -7,7 +7,6 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use loadbench_core::config::{AbortOnConfig, ConfigError};
 use loadbench_core::thresholds::{AbortOnDecision, AbortOnEvaluator};
 use serde::{Deserialize, Serialize};
 
@@ -271,8 +270,9 @@ impl WorkerRttProbes {
     }
 
     /// Returns `true` once 3 probes have been collected.
+    #[cfg(test)]
     #[must_use]
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.samples.len() >= READY_RTT_PROBE_COUNT
     }
 
@@ -414,13 +414,6 @@ impl CoordinatorClusterPlanner {
         self.global_abort_on = Some(evaluator);
     }
 
-    /// Configure global `abort_on` from [`AbortOnConfig`].
-    pub fn set_abort_on_config(&mut self, cfg: &AbortOnConfig) -> Result<(), ConfigError> {
-        self.global_abort_on = Some(AbortOnEvaluator::from_config(cfg)?);
-        self.abort_on_limit = Some(cfg.error_rate);
-        Ok(())
-    }
-
     /// Record the `abort_on` error-rate threshold (for live breaker-margin reporting only).
     pub fn set_abort_on_limit(&mut self, error_rate: f64) {
         self.abort_on_limit = Some(error_rate);
@@ -486,8 +479,9 @@ impl CoordinatorClusterPlanner {
     }
 
     /// Returns `true` when all active workers have completed 3 RTT probes.
+    #[cfg(test)]
     #[must_use]
-    pub fn all_workers_rtt_ready(&self) -> bool {
+    pub(crate) fn all_workers_rtt_ready(&self) -> bool {
         !self.active_workers.is_empty()
             && self.active_workers.iter().all(|id| {
                 self.rtt_probes
@@ -582,12 +576,6 @@ impl CoordinatorClusterPlanner {
         Some(decision)
     }
 
-    /// Number of active workers tracked by this planner.
-    #[must_use]
-    pub fn active_worker_count(&self) -> usize {
-        self.active_workers.len()
-    }
-
     /// Whether `worker_id` is currently tracked as an active worker.
     #[must_use]
     pub fn is_active_worker(&self, worker_id: &str) -> bool {
@@ -615,13 +603,9 @@ impl WorkerLocalAbortFallback {
     }
 
     /// Mark whether the worker is currently partitioned from the coordinator.
-    pub fn set_partitioned(&mut self, partitioned: bool) {
+    #[cfg(test)]
+    pub(crate) fn set_partitioned(&mut self, partitioned: bool) {
         self.partitioned = partitioned;
-    }
-
-    #[must_use]
-    pub const fn is_partitioned(&self) -> bool {
-        self.partitioned
     }
 
     #[must_use]

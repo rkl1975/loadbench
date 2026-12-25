@@ -169,6 +169,7 @@ impl ClusterMetricsMerger {
     ///
     /// Deserializes all `V2DeflateSerializer` payloads and validates all `status_class` labels
     /// before mutating any state so a corrupt payload cannot poison deduplication or counters.
+    // allow-public-api: called by fuzz/fuzz_targets/fuzz_cluster_proto.rs and crate tests
     pub fn merge_delta(&mut self, msg: &MetricsDeltaMsg) -> Result<MergeOutcome, MergeError> {
         self.merge_delta_with_redactor(msg, None)
     }
@@ -551,11 +552,6 @@ impl ClusterMetricsMerger {
         self.duplicate_bucket_count
     }
 
-    #[must_use]
-    pub fn seen_count(&self) -> usize {
-        self.seen_buckets.len()
-    }
-
     /// Aggregate error rate (`total_http_req_failed / total_http_reqs`).
     #[must_use]
     pub fn error_rate(&self) -> f64 {
@@ -623,7 +619,8 @@ impl BoundedDeltaBuffer {
     }
 
     /// Acknowledge and remove all buffered deltas with `bucket_seq <= last_bucket_seq`.
-    pub fn ack_up_to(&mut self, last_bucket_seq: u64) -> usize {
+    #[cfg(test)]
+    pub(crate) fn ack_up_to(&mut self, last_bucket_seq: u64) -> usize {
         let before = self.queue.len();
         self.queue.retain(|msg| msg.bucket_seq > last_bucket_seq);
         before.saturating_sub(self.queue.len())

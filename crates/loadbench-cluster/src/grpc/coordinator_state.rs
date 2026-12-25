@@ -23,8 +23,8 @@ use crate::coordinator::{ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDro
 use crate::data_sync::{FeederBundle, ProtoBundleData, SecretSet, UniqueBatchLeaser, WasmBundle};
 use crate::merge::{ClusterMetricsMerger, sanitize_error_tail_entry};
 use crate::pb::{
-    ClusterLiveEvent, ControlCommand, HeartbeatPingCommand, PauseRunCommand, ResumeRunCommand,
-    WorkerLiveStatus, control_command,
+    ClusterLiveEvent, ControlCommand, PauseRunCommand, ResumeRunCommand, WorkerLiveStatus,
+    control_command,
 };
 
 /// TLS configuration for the coordinator gRPC server.
@@ -527,6 +527,7 @@ impl CoordinatorState {
     }
 
     /// Clone of the merged `Histogram<u64>` run-total aggregate.
+    // allow-public-api: called by loadbench-cluster integration tests (sharding_rebalance.rs)
     pub async fn merged_histogram(&self) -> Histogram<u64> {
         self.merger.lock().await.histogram_clone()
     }
@@ -600,6 +601,7 @@ impl CoordinatorState {
     }
 
     /// Register a chunked [`FeederBundle`] for worker download via `StreamFeederBundle`.
+    // allow-public-api: called by loadbench-cluster integration tests (data_sync_tests.rs)
     pub async fn register_feeder_bundle(&self, bundle: FeederBundle) {
         self.feeder_bundles
             .write()
@@ -625,6 +627,7 @@ impl CoordinatorState {
     /// Verify both coordinator compiled features (`check_spec_features`) and every registered
     /// worker's compiled features against all optional capabilities required by `spec`
     /// (`protocols`, `http3`, `telemetry`, `scripting`, `llm`, `m5-spec`).
+    // allow-public-api: called by loadbench-cluster integration tests
     pub async fn check_worker_feature_parity(&self, spec: &Spec) -> Result<(), ClusterError> {
         self.check_worker_feature_parity_with_policy(spec, &EffectivePolicy::default())
             .await
@@ -710,6 +713,7 @@ impl CoordinatorState {
     /// Atomically verify worker feature parity against `spec` and bind `required_spec_features`
     /// so subsequent late-joining workers missing required features are rejected at `register_worker`
     /// and `control_stream` (closing the pre-flight -> `broadcast_start_run_scheduled` TOCTOU window).
+    // allow-public-api: called by loadbench-cli cluster tests and loadbench-cluster integration tests
     pub async fn check_and_bind_feature_parity(&self, spec: &Spec) -> Result<(), ClusterError> {
         self.check_and_bind_feature_parity_with_policy(spec, &EffectivePolicy::default())
             .await
@@ -870,6 +874,7 @@ impl CoordinatorState {
     }
 
     /// Read the merged [`ClusterMetricsMerger`] state via closure.
+    // allow-public-api: called by loadbench-cli cluster tests and loadbench-cluster integration tests
     pub async fn with_merger<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&ClusterMetricsMerger) -> R,
@@ -897,35 +902,15 @@ impl CoordinatorState {
     }
 
     /// Register a [`UniqueBatchLeaser`] for dynamic `unique` feeder batch leasing.
+    // allow-public-api: called by loadbench-cluster integration tests (data_sync_tests.rs)
     pub async fn register_unique_leaser(&self, leaser: UniqueBatchLeaser, name: impl Into<String>) {
         self.unique_leasers.lock().await.insert(name.into(), leaser);
     }
 
-    /// Expire stale `unique` batch leases across all registered leasers.
-    pub async fn expire_stale_unique_leases(&self, now: Instant) {
-        let mut leasers = self.unique_leasers.lock().await;
-        for leaser in leasers.values_mut() {
-            leaser.expire_stale_leases(now);
-        }
-    }
-
     /// Record an RTT probe sample for `worker_id` during `READY`.
+    // allow-public-api: called by loadbench-cluster integration tests (sharding_rebalance.rs)
     pub async fn record_worker_rtt_probe(&self, worker_id: &str, rtt: Duration) {
         self.planner.lock().await.record_rtt_probe(worker_id, rtt);
-    }
-
-    /// Send `count` `HeartbeatPingCommand` probes to all connected workers during `READY`.
-    pub async fn send_rtt_probes(&self, count: usize) -> u32 {
-        let mut delivered = 0u32;
-        for seq in 1..=count as u64 {
-            delivered = self
-                .broadcast_control(control_command::Payload::Ping(HeartbeatPingCommand {
-                    seq,
-                    server_time_unix_ms: unix_ms_now(),
-                }))
-                .await;
-        }
-        delivered
     }
 
     pub(super) fn remove_session_binding(&self, worker_id: &str) {

@@ -161,7 +161,7 @@ mod dashboard_wiring {
         Ok(None)
     }
 
-    #[allow(clippy::unused_async)]
+    #[cfg_attr(not(feature = "dashboard"), allow(clippy::unused_async))]
     pub(super) async fn start(
         _ui_config: UiConfig,
         _state: &Arc<CoordinatorState>,
@@ -261,7 +261,7 @@ mod tui_wiring {
             std::future::pending::<()>().await;
         }
 
-        #[allow(clippy::unused_async)]
+        #[cfg_attr(not(feature = "tui"), allow(clippy::unused_async))]
         pub(super) async fn finish(self) {}
     }
 }

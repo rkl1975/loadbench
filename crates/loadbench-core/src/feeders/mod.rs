@@ -13,7 +13,7 @@ pub mod local;
 #[cfg(feature = "object-store")]
 pub mod object_store;
 #[cfg(feature = "object-store")]
-pub mod object_store_auth;
+pub use object_store::auth as object_store_auth;
 pub mod shard;
 pub mod template;
 #[cfg(test)]

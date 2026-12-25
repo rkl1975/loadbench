@@ -5,6 +5,7 @@
 //! [`crate::safety::SsrfPolicy`] enforcement (`hyper` + `tokio-rustls` `ring`, zero `reqwest` /
 //! banned C deps).
 
+pub mod auth;
 mod feeder;
 mod range_store;
 mod sidecar;

@@ -19,11 +19,22 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
 use crate::safety::{Redactor, SsrfPolicy};
 use crate::transport::pool::TokioIo;
 use crate::transport::{
-    DnsMode, DnsResolver, RequestBody, SharedDnsResolver, TlsOptions, TransportRequest,
+    DnsMode, DnsResolver, RequestBody, SharedDnsResolver, TlsOptions, TransportPool,
+    TransportRequest,
 };
 
-use super::prometheus::{build_custom_headers, build_telemetry_pool, format_collector_error_body};
+use super::prometheus::{
+    build_custom_headers, build_telemetry_pool_with_transport, format_collector_error_body,
+};
 use super::*;
+
+fn build_telemetry_pool(
+    timeout: Duration,
+    ssrf_policy: SsrfPolicy,
+) -> Result<TransportPool, TelemetryError> {
+    let dns: SharedDnsResolver = Arc::new(DnsResolver::new(DnsMode::default())?);
+    build_telemetry_pool_with_transport(timeout, ssrf_policy, dns, TlsOptions::default())
+}
 
 #[test]
 fn collector_error_body_scrubs_llm_provider_credential_headers() {

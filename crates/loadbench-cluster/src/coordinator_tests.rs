@@ -1,3 +1,7 @@
+use std::time::{Duration, Instant};
+
+use loadbench_core::thresholds::AbortOnEvaluator;
+
 use super::*;
 
 #[test]

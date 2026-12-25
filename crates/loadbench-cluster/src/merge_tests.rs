@@ -1,6 +1,10 @@
+use loadbench_core::engine::runner::{LIVE_ERROR_MESSAGE_MAX_CHARS, LIVE_ERROR_TAIL_CAP};
 use loadbench_core::metrics::histogram::new_u32_shard;
+use loadbench_core::metrics::{CounterDelta, MetricKey, PhaseStamp, StatusClass};
+use loadbench_core::safety::Redactor;
 
 use super::*;
+use crate::pb::{ErrorTailEntry, MetricsDeltaMsg, SeriesMetricsDelta};
 
 #[test]
 fn lossless_v2_deflate_merge_and_idempotent_dedup() {

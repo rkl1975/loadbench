@@ -3,41 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-#[cfg(test)]
-use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(test)]
-use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::config::Spec;
-#[cfg(test)]
-use crate::config::{ConfigError, ExecutorKind, ExtractFailurePolicy, PhaseConfig};
-#[cfg(test)]
-use crate::engine::lifecycle::ShutdownSignal;
 use crate::engine::lifecycle::{
     AuthRefresher, CompiledStepKind, join_target_and_path, run_setup, run_teardown,
     start_auth_refresh,
 };
 use crate::engine::pacer::{PacerConfig, PhaseSchedule, run_phase_controlled};
 use crate::feeders::{Feeder, FeederOutcome};
-#[cfg(all(test, any(feature = "protocols", feature = "http3")))]
-use crate::metrics::MetricKey;
-#[cfg(test)]
-use crate::metrics::StatusClass;
 use crate::metrics::error_ring::RawErrorSample;
-#[cfg(test)]
-use crate::metrics::histogram::new_u64_aggregate;
 use crate::metrics::{CounterDelta, PhaseStamp};
-#[cfg(all(test, feature = "protocols"))]
-use crate::protocols::ProtocolConnector;
 use crate::safety::{EffectivePolicy, EphemeralTaintGuard, Redactor, SsrfPolicy};
-#[cfg(test)]
-use crate::transport::ShutdownController;
 use crate::transport::{TransportConfig, VuCookieJar};
 
 mod dispatch;
@@ -69,11 +49,6 @@ pub use types::{
     TeardownSummary, ThinkTime,
 };
 
-#[cfg(test)]
-use dispatch::{
-    ExtraSeries, PrimaryLatencies, StepAccountingCtx, StepAccountingState, StepCheckResult,
-    StepOutcome, StepPostOutcome, StepSuccessOutcome, account_step_outcome,
-};
 use dispatch::{
     LoadStepMode, SmokeStepMode, StepDispatchFlow, StepExecCtx, StepExecutionMode, execute_step,
 };
@@ -84,8 +59,6 @@ use helpers::{
     record_agg_counters, record_dispatch_lag, wait_for_hard_stop, wait_for_stop,
 };
 use hooks::{hooks_sandbox_check, spec_has_rhai_hooks};
-#[cfg(test)]
-use init::register_step_sensitive_headers;
 use runtime::RunnerRuntime;
 use telemetry::start_telemetry_run;
 use types::{CompiledScenario, CompiledScenarioStep};

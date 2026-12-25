@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use loadbench_core::config::{AuthConfig, HooksConfig, MAX_YAML_BYTES, RhaiScriptSource, Spec};
-use ring::digest::{Context as DigestContext, SHA256};
+use loadbench_core::util::crypto::sha256_hex;
 
 use super::DataSyncError;
 use crate::pb;
@@ -52,20 +52,6 @@ pub fn validate_local_bundle_size(
         });
     }
     Ok(size_bytes)
-}
-
-/// Compute lowercase hex SHA-256 digest of `bytes`.
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut ctx = DigestContext::new(&SHA256);
-    ctx.update(bytes);
-    let digest = ctx.finish();
-    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
-    for b in digest.as_ref() {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
 }
 
 /// A local feeder bundle split into `<= 1 MB` chunks for gRPC streaming.

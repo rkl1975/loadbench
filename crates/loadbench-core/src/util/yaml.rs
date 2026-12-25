@@ -58,7 +58,6 @@ pub type SpanVisitor<'a> = &'a mut dyn FnMut(&str, usize, usize);
 /// When `on_span` is `Some`, it is invoked with `(json_pointer, line, col)` (1-based `line` and
 /// `col = start.col() + 1`) for every visited node. For `YamlData::Tagged`, the inner node is
 /// converted under the same pointer so `on_span` receives the inner span.
-// allow-public-api: consumed by #478-#480 migrations
 pub fn marked_to_json(
     node: &MarkedYaml<'_>,
     opts: &YamlJsonOptions,
@@ -72,7 +71,6 @@ pub fn marked_to_json(
 /// Parse a single-document YAML string and convert it into a [`serde_json::Value`].
 ///
 /// Rejects empty or multi-document inputs with [`YamlJsonError::DocumentCount`].
-// allow-public-api: consumed by #478-#480 migrations
 pub fn parse_yaml_str_to_json(input: &str, opts: &YamlJsonOptions) -> Result<Value, YamlJsonError> {
     let docs = MarkedYaml::load_from_str(input).map_err(|e| YamlJsonError::Parse(e.to_string()))?;
     if docs.len() != 1 {

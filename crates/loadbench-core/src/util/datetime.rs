@@ -6,14 +6,10 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// Maximum Unix timestamp representable in year `9999` (`9999-12-31T23:59:59Z`).
-// allow-public-api: consumed by #478-#480 migrations
 pub const MAX_UNIX_SECS_YEAR_9999: u64 = 253_402_300_799;
 
 /// Saturated RFC 3339 string returned for second-precision timestamps beyond year `9999`.
 const SATURATED_YEAR_9999_SECS: &str = "9999-12-31T23:59:59Z";
-
-/// Saturated RFC 3339 string returned for nanosecond-precision timestamps beyond year `9999`.
-const SATURATED_YEAR_9999_NANOS: &str = "9999-12-31T23:59:59.999999999Z";
 
 /// Broken-down UTC calendar timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +28,6 @@ impl UtcDateTime {
     /// Decompose `unix_secs` into a UTC calendar timestamp.
     ///
     /// Returns `None` when `unix_secs` exceeds year `9999` ([`MAX_UNIX_SECS_YEAR_9999`]).
-    // allow-public-api: consumed by #478-#480 migrations
     #[must_use]
     pub fn from_unix_secs(unix_secs: u64) -> Option<Self> {
         if unix_secs > MAX_UNIX_SECS_YEAR_9999 {
@@ -54,7 +49,6 @@ impl UtcDateTime {
     /// Decompose a [`SystemTime`] into a UTC calendar timestamp.
     ///
     /// Returns `None` for pre-epoch times or times beyond year `9999`.
-    // allow-public-api: consumed by #478-#480 migrations
     #[must_use]
     pub fn from_system_time(time: SystemTime) -> Option<Self> {
         let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -64,7 +58,6 @@ impl UtcDateTime {
 
 /// Format UTC Unix seconds as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), saturating at
 /// `9999-12-31T23:59:59Z` for timestamps beyond year `9999`.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn format_unix_secs_iso8601_sat(unix_secs: u64) -> String {
     if unix_secs > MAX_UNIX_SECS_YEAR_9999 {
@@ -80,39 +73,9 @@ pub fn format_unix_secs_iso8601_sat(unix_secs: u64) -> String {
         .unwrap_or_else(|_| SATURATED_YEAR_9999_SECS.to_string())
 }
 
-/// Format UTC Unix seconds as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), saturating at
-/// `9999-12-31T23:59:59Z` for timestamps beyond year `9999`.
-// allow-public-api: consumed by #478-#480 migrations
-#[must_use]
-pub fn format_rfc3339_secs(unix_secs: u64) -> String {
-    format_unix_secs_iso8601_sat(unix_secs)
-}
-
-/// Format UTC Unix seconds + nanoseconds as RFC 3339, carrying `nanos >= 1_000_000_000` into
-/// seconds and saturating at `9999-12-31T23:59:59.999999999Z` beyond year `9999`.
-// allow-public-api: consumed by #478-#480 migrations
-#[must_use]
-pub fn format_rfc3339_nanos(unix_secs: u64, nanos: u32) -> String {
-    let carry_secs = u64::from(nanos / 1_000_000_000);
-    let subsec = nanos % 1_000_000_000;
-    let Some(total_secs) = unix_secs.checked_add(carry_secs) else {
-        return SATURATED_YEAR_9999_NANOS.to_string();
-    };
-    if total_secs > MAX_UNIX_SECS_YEAR_9999 {
-        return SATURATED_YEAR_9999_NANOS.to_string();
-    }
-    let total_nanos = i128::from(total_secs) * 1_000_000_000 + i128::from(subsec);
-    let Ok(dt) = OffsetDateTime::from_unix_timestamp_nanos(total_nanos) else {
-        return SATURATED_YEAR_9999_NANOS.to_string();
-    };
-    dt.format(&Rfc3339)
-        .unwrap_or_else(|_| SATURATED_YEAR_9999_NANOS.to_string())
-}
-
 /// Format a [`SystemTime`] as an RFC 1123 HTTP date (`Tue, 14 Nov 2023 22:13:20 GMT`).
 ///
 /// Returns `None` for pre-epoch timestamps or timestamps beyond year `9999`.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn format_http_date_rfc1123(time: SystemTime) -> Option<String> {
     let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -126,7 +89,6 @@ pub fn format_http_date_rfc1123(time: SystemTime) -> Option<String> {
 /// Days since `1970-01-01` for a proleptic Gregorian date (Howard Hinnant's algorithm).
 ///
 /// Returns `None` when `m` is outside `1..=12` or when arithmetic overflows `i64`.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     if !(1..=12).contains(&m) {
@@ -144,7 +106,6 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 }
 
 /// Number of days in Gregorian `(year, month)`, or `0` if `month` is outside `1..=12`.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub const fn days_in_month(year: i64, month: u32) -> u32 {
     let is_leap =
@@ -163,7 +124,6 @@ pub const fn days_in_month(year: i64, month: u32) -> u32 {
 ///
 /// Accepts leap second `60`, truncates fractional seconds beyond 9 digits, and rejects pre-epoch
 /// timestamps when `reject_pre_epoch` is `true`.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn parse_rfc3339_nanos(input: &str, reject_pre_epoch: bool) -> Option<i128> {
     let (base_nanos, rest) = parse_date_time_prefix(input.trim())?;
@@ -180,7 +140,6 @@ pub fn parse_rfc3339_nanos(input: &str, reject_pre_epoch: bool) -> Option<i128> 
 /// Unix epoch.
 ///
 /// Accepts leap second `60` and truncates fractional seconds beyond 9 digits.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn parse_iso8601_nanos(input: &str) -> Option<i128> {
     let (base_nanos, rest) = parse_date_time_prefix(input.trim())?;

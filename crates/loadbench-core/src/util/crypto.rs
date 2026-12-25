@@ -7,7 +7,6 @@ use subtle::ConstantTimeEq;
 ///
 /// Both inputs are SHA-256-digested into fixed 32-byte buffers before calling
 /// [`subtle::ConstantTimeEq::ct_eq`].
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let da = digest(&SHA256, a);
@@ -20,21 +19,18 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Compare two fixed-size byte arrays in constant time (e.g., pre-hashed SHA-256 digests).
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn constant_time_eq_fixed<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
 /// Compute the lowercase hexadecimal SHA-256 digest of `data`.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
     bytes_to_lower_hex(digest(&SHA256, data).as_ref())
 }
 
 /// Encode `bytes` as lowercase hexadecimal ASCII.
-// allow-public-api: consumed by #478-#480 migrations
 #[must_use]
 pub fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -44,18 +40,6 @@ pub fn bytes_to_lower_hex(bytes: &[u8]) -> String {
         out.push(HEX[usize::from(b & 0x0f)] as char);
     }
     out
-}
-
-/// Decode a single ASCII hex digit into its nibble value (`0..=15`).
-// allow-public-api: consumed by #478-#480 migrations
-#[must_use]
-pub const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

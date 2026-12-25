@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use tonic::Status;
 
 use super::unix_ms_now;
+use crate::ClusterError;
 use crate::authz::{OidcVerifier, SessionBinding};
 use crate::coordinator::{ClusterWorkload, CoordinatorClusterPlanner, OnWorkerDrop};
 use crate::data_sync::{FeederBundle, ProtoBundleData, SecretSet, UniqueBatchLeaser, WasmBundle};
@@ -25,7 +26,6 @@ use crate::pb::{
     ClusterLiveEvent, ControlCommand, HeartbeatPingCommand, PauseRunCommand, ResumeRunCommand,
     WorkerLiveStatus, control_command,
 };
-use crate::{ClusterError, constant_time_eq};
 
 /// TLS configuration for the coordinator gRPC server.
 ///
@@ -938,6 +938,6 @@ impl CoordinatorState {
         let Some(expected) = &self.expected_token else {
             return true;
         };
-        constant_time_eq(expected.as_bytes(), provided.as_bytes())
+        loadbench_core::util::crypto::constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 }

@@ -35,22 +35,7 @@ fn sha256_hex_matches_known_vectors() {
 }
 
 #[test]
-fn bytes_to_lower_hex_and_hex_nibble() {
+fn bytes_to_lower_hex_encodes_bytes() {
     assert_eq!(bytes_to_lower_hex(&[]), "");
     assert_eq!(bytes_to_lower_hex(&[0x00, 0x0a, 0x1f, 0xff]), "000a1fff");
-
-    for (b, expected) in [
-        (b'0', Some(0)),
-        (b'9', Some(9)),
-        (b'a', Some(10)),
-        (b'f', Some(15)),
-        (b'A', Some(10)),
-        (b'F', Some(15)),
-        (b'g', None),
-        (b'G', None),
-        (b'/', None),
-        (b':', None),
-    ] {
-        assert_eq!(hex_nibble(b), expected);
-    }
 }

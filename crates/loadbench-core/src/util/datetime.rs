@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// Maximum Unix timestamp representable in year `9999` (`9999-12-31T23:59:59Z`).
-pub const MAX_UNIX_SECS_YEAR_9999: u64 = 253_402_300_799;
+const MAX_UNIX_SECS_YEAR_9999: u64 = 253_402_300_799;
 
 /// Saturated RFC 3339 string returned for second-precision timestamps beyond year `9999`.
 const SATURATED_YEAR_9999_SECS: &str = "9999-12-31T23:59:59Z";
@@ -27,7 +27,7 @@ pub struct UtcDateTime {
 impl UtcDateTime {
     /// Decompose `unix_secs` into a UTC calendar timestamp.
     ///
-    /// Returns `None` when `unix_secs` exceeds year `9999` ([`MAX_UNIX_SECS_YEAR_9999`]).
+    /// Returns `None` when `unix_secs` exceeds year `9999` (`9999-12-31T23:59:59Z`).
     #[must_use]
     pub fn from_unix_secs(unix_secs: u64) -> Option<Self> {
         if unix_secs > MAX_UNIX_SECS_YEAR_9999 {

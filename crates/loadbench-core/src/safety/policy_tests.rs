@@ -1,5 +1,8 @@
 use std::time::{Duration, Instant};
 
+use crate::config::SafetyConfig;
+use crate::metrics::CounterDelta;
+
 use super::*;
 
 #[test]

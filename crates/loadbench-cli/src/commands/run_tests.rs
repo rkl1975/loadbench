@@ -1,8 +1,55 @@
-use super::*;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
 #[cfg(not(feature = "http3"))]
 use h3_quinn as _;
+use loadbench_core::config::{self, EnvOptions, ProcessEnv, Spec};
+use loadbench_core::engine::{DetailedRunSummary, ScenarioRunner};
+use loadbench_core::metrics::DEFAULT_ERROR_RING_CAPACITY;
+use loadbench_core::safety::{OperatorCliOverrides, OperatorPolicy, Redactor};
+use loadbench_core::transport::{DnsMode, DnsResolver, TransportConfig};
 #[cfg(not(feature = "http3"))]
 use rcgen as _;
+
+use super::execute::run_async;
+use super::repeat::{
+    build_repeat_run_samples, cooldown_exceeds_repeat_ceiling, repeat_ceiling_reached,
+};
+use super::report::format_llm_summary_line;
+use super::*;
+use crate::commands::common::build_ssrf_policy;
+use crate::exit_codes;
+
+fn build_run_report(
+    spec: &Spec,
+    summary: &loadbench_core::engine::RunSummary,
+    elapsed_secs: f64,
+) -> loadbench_report::RunReport {
+    let stats = loadbench_report::LatencyStats {
+        samples: summary.http_reqs_total,
+        min: 0.0,
+        mean: summary.p50_service_ms,
+        p50: summary.p50_service_ms,
+        p90: summary.p95_service_ms,
+        p95: summary.p95_service_ms,
+        p99: summary.p99_service_ms,
+        max: summary.p99_service_ms,
+    };
+    let (_, threshold_outcomes) =
+        loadbench_core::engine::evaluate_run_thresholds_detailed(&spec.thresholds, summary);
+    loadbench_report::assemble_run_report(
+        loadbench_report::RunReportMetadata {
+            run_id: loadbench_report::generate_run_id(),
+            timestamp: loadbench_report::current_utc_timestamp(),
+            target: spec.target.clone(),
+            duration_secs: elapsed_secs,
+        },
+        summary,
+        stats,
+        &threshold_outcomes,
+    )
+}
 
 fn minimal_spec(thresholds: Vec<String>) -> Spec {
     let mut yaml = String::from(

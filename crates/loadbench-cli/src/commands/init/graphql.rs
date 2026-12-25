@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::Args;
 use loadbench_importers::graphql;
 
-use super::init::finalize_imported_yaml;
+use super::finalize_imported_yaml;
 
 /// Network policy flags for endpoint introspection.
 #[derive(Debug, Clone, Default, Args)]
@@ -64,7 +64,7 @@ impl InitNetworkArgs {
 }
 
 /// Execute `loadbench init --from-graphql <PATH_OR_URL> [-o loadbench.yaml]`.
-pub fn run_init_from_graphql(
+pub(super) fn run_init_from_graphql(
     source: &str,
     network: &InitNetworkArgs,
     output: Option<&Path>,
@@ -143,7 +143,7 @@ fn introspect(
         custom_ca_pem: network
             .tls_ca
             .as_deref()
-            .map(super::common::load_tls_ca_pem)
+            .map(crate::commands::common::load_tls_ca_pem)
             .transpose()
             .map_err(config_err)?,
         ..Default::default()
@@ -167,5 +167,5 @@ fn introspect(
 }
 
 #[cfg(test)]
-#[path = "init_graphql_tests.rs"]
+#[path = "graphql_tests.rs"]
 mod tests;

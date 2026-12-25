@@ -5,10 +5,10 @@ use std::process::ExitCode;
 
 use loadbench_importers::openapi;
 
-use super::init::finalize_imported_yaml;
+use super::finalize_imported_yaml;
 
 /// Execute `loadbench init --from-openapi <spec.yaml|json> [-o loadbench.yaml]`.
-pub fn run_init_from_openapi(openapi_path: &Path, output: Option<&Path>) -> ExitCode {
+pub(super) fn run_init_from_openapi(openapi_path: &Path, output: Option<&Path>) -> ExitCode {
     let result = match openapi::import_openapi_file(openapi_path) {
         Ok(res) => res,
         Err(err) => {
@@ -21,5 +21,5 @@ pub fn run_init_from_openapi(openapi_path: &Path, output: Option<&Path>) -> Exit
 }
 
 #[cfg(test)]
-#[path = "init_openapi_tests.rs"]
+#[path = "openapi_tests.rs"]
 mod tests;

@@ -241,53 +241,5 @@ fn write_step(out: &mut String, step: &ImportedStep) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn uncommon_secret_headers_and_json_fields_are_rewritten() {
-        let mut env = BTreeSet::new();
-        for (name, value, want) in [
-            ("Authorization", "Bearer abc", "Bearer ${AUTH_TOKEN}"),
-            ("X-Vendor-Token", "abc", "${X_VENDOR_TOKEN}"),
-            ("X-Vendor-Token", "${MY_TOKEN}", "${MY_TOKEN}"),
-            ("Accept", "text/plain", "text/plain"),
-        ] {
-            let mut v = value.to_string();
-            rewrite_secret_header(name, &mut v, &mut env);
-            assert_eq!(v, want);
-        }
-        let mut body = json!({ "user": "a", "nested": [{ "password": "p" }], "max_tokens": 5 });
-        rewrite_secret_json(&mut body, &mut env);
-        assert_eq!(
-            body,
-            json!({ "user": "a", "nested": [{ "password": "${PASSWORD}" }], "max_tokens": 5 })
-        );
-        assert!(env.contains("X_VENDOR_TOKEN") && env.contains("PASSWORD"));
-    }
-
-    #[test]
-    fn env_names_and_unique_names() {
-        assert_eq!(env_var_name("9 lives-key"), "_9_LIVES_KEY");
-        let mut used = BTreeSet::new();
-        assert_eq!(unique_name(" a ", "x", &mut used), "a");
-        assert_eq!(unique_name("a", "x", &mut used), "a (2)");
-        assert_eq!(unique_name("", "x", &mut used), "x");
-        let mut env = BTreeSet::new();
-        collect_env_vars("${A_1}/${bad}/${9X}/${B", &mut env);
-        assert_eq!(env.into_iter().collect::<Vec<_>>(), ["A_1"]);
-    }
-
-    #[test]
-    fn userinfo_stripping_preserves_at_in_path_query_and_fragment() {
-        assert_eq!(
-            strip_userinfo("https://api.example.com/users/@me?email=a@b.com#frag"),
-            "https://api.example.com/users/@me?email=a@b.com#frag"
-        );
-        assert_eq!(
-            strip_userinfo("https://u:p@api.example.com/users/@me?email=a@b.com"),
-            "https://api.example.com/users/@me?email=a@b.com"
-        );
-    }
-}
+#[path = "common_tests.rs"]
+mod tests;

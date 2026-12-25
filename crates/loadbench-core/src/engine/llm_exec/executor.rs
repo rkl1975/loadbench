@@ -21,7 +21,7 @@ pub struct LlmCall {
     pub stream: Result<SseStreamSummary, ProtocolError>,
 }
 
-/// Settles the reservation and records the outcome exactly once — on completion, or on drop if
+/// Settles the reservation and records the outcome exactly once: on completion, or on drop if
 /// the call future is cancelled mid-flight.
 pub(super) struct CancelGuard<'a> {
     pub(super) observer: LlmObserver,

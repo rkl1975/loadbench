@@ -277,7 +277,7 @@ pub fn llm_dial_targets(spec: &Spec) -> Vec<LlmDialTarget> {
 ///
 /// Fails with a [`ConfigError`] (exit `3`) when:
 /// * a non-loopback step's model has no pricing in spec `pricing`, operator-policy `pricing` or
-///   the (empty) built-in table — unknown models fail closed;
+///   the (empty) built-in table (unknown models fail closed);
 /// * a cost cap is active, the run is operator-managed (`--policy` or MCP sandbox), and a step
 ///   omits a literal `max_tokens` (standalone CLI reserves [`DEFAULT_RESERVATION_MAX_TOKENS`]);
 /// * a cost cap is active, the run is operator-managed, and a non-loopback step's model (exact

@@ -126,7 +126,7 @@ impl CostLedger {
         })
     }
 
-    /// Atomically reserve `min(max_nano_usd, cap - committed)` — the largest grant that still fits
+    /// Atomically reserve `min(max_nano_usd, cap - committed)`: the largest grant that still fits
     /// the cap (#181: an MCP session hands each `run_test` / `find_limit` a slice of its remaining
     /// `--max-cost-usd` budget). Without a cap the full `max_nano_usd` is reserved. Fails (without
     /// tripping the breaker) when nothing is left or the breaker has already tripped.

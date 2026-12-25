@@ -32,8 +32,12 @@ FORBIDDEN_TRACKED_GLOBS = (
 )
 
 # Maximum line count for every non-test production Rust file under crates/*/src/**/*.rs
-# (zero grandfathered exemptions per ADR-0020).
-DEFAULT_MAX_PROD_RS_LINES = 1000
+# (zero grandfathered exemptions per ADR-0020 and ADR-0024).
+DEFAULT_MAX_PROD_RS_LINES = 600
+
+# Maximum line count for lib.rs, mod.rs, and parent module files declaring at least one
+# non-#[cfg(test)] external `mod <name>;` submodule (excludes main.rs and leaf files).
+DEFAULT_MAX_THIN_INDEX_LINES = 150
 
 # Map high-churn crates/modules to canonical non-ADR docs for pre-review doc sync.
 CODE_TO_DOCS_MAP: dict[str, tuple[str, ...]] = {
@@ -786,6 +790,29 @@ def _cfg_requires_test(expr: str) -> bool:
     return False
 
 
+def _cfg_is_test_only(expr: str) -> bool:
+    """Return True iff cfg predicate holds only under #[cfg(test)] (strict for thin-index)."""
+    s = expr.strip()
+    if not s:
+        return False
+    if s == "test":
+        return True
+    paren = s.find("(")
+    if paren > 0 and s.endswith(")"):
+        op = s[:paren].strip()
+        inner = s[paren + 1 : -1]
+        if op == "not":
+            return False
+        parts = _split_top_level_commas(inner)
+        if not parts:
+            return False
+        if op == "all":
+            return any(_cfg_is_test_only(part) for part in parts)
+        if op == "any":
+            return all(_cfg_is_test_only(part) for part in parts)
+    return False
+
+
 def _is_forbidden_test_attr(attr_inner: str) -> bool:
     head = attr_inner.split("(", 1)[0]
     norm = re.sub(r"\s+", "", head).lstrip(":")
@@ -894,6 +921,87 @@ def check_rust_zero_inline_tests(rel: str, text: str, errors: list[str]) -> None
         i += 1
 
 
+def _is_thin_index_rust_file(rel: str, text: str) -> bool:
+    """Return True if a prod Rust file is lib.rs, mod.rs, or owns a non-test external submodule."""
+    name = rel.rsplit("/", 1)[-1]
+    if name == "main.rs":
+        return False
+    if name in {"lib.rs", "mod.rs"}:
+        return True
+    clean = _strip_rust_comments_and_literals(text)
+    n = len(clean)
+    i = 0
+    brace_depth = 0
+    pending_cfg_test = False
+    while i < n:
+        ch = clean[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            pending_cfg_test = False
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            pending_cfg_test = False
+            i += 1
+            continue
+        if ch == "#" and i + 1 < n and clean[i + 1] == "[":
+            end = _find_matching_delim(clean, i + 1, "[", "]")
+            if end == -1:
+                break
+            if brace_depth == 0:
+                inner = clean[i + 2 : end].strip()
+                m_cfg = _RUST_CFG_ATTR_RE.match(inner)
+                if m_cfg and _cfg_is_test_only(m_cfg.group(1)):
+                    pending_cfg_test = True
+            i = end + 1
+            continue
+        if ch == "#" and i + 2 < n and clean[i + 1] == "!" and clean[i + 2] == "[":
+            end = _find_matching_delim(clean, i + 2, "[", "]")
+            if end == -1:
+                break
+            i = end + 1
+            continue
+        if brace_depth > 0:
+            i += 1
+            continue
+        m_word = _RUST_IDENT_RE.match(clean, i)
+        if m_word:
+            word = m_word.group(0)
+            i = m_word.end()
+            if word == "pub":
+                j = i
+                while j < n and clean[j].isspace():
+                    j += 1
+                if j < n and clean[j] == "(":
+                    vis_end = _find_matching_delim(clean, j, "(", ")")
+                    if vis_end != -1:
+                        i = vis_end + 1
+                continue
+            if word == "mod":
+                j = i
+                while j < n and clean[j].isspace():
+                    j += 1
+                m_name = _RUST_IDENT_RE.match(clean, j)
+                if m_name:
+                    k = m_name.end()
+                    while k < n and clean[k].isspace():
+                        k += 1
+                    if k < n and clean[k] == ";" and not pending_cfg_test:
+                        return True
+                    i = k if k < n else m_name.end()
+                pending_cfg_test = False
+                continue
+            pending_cfg_test = False
+            continue
+        pending_cfg_test = False
+        i += 1
+    return False
+
+
 def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
@@ -934,6 +1042,11 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
                 errors.append(
                     f"{rel}: {len(lines)} lines exceeds maximum limit {DEFAULT_MAX_PROD_RS_LINES} "
                     f"(split into focused submodules or extract sibling *_tests.rs)"
+                )
+            if _is_thin_index_rust_file(rel, text) and len(lines) > DEFAULT_MAX_THIN_INDEX_LINES:
+                errors.append(
+                    f"{rel}: {len(lines)} lines exceeds thin-index limit {DEFAULT_MAX_THIN_INDEX_LINES} "
+                    "(keep lib.rs, mod.rs, and parent index files thin re-export routers)"
                 )
             check_rust_zero_inline_tests(rel, text, errors)
 

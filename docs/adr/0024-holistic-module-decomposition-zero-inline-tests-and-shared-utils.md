@@ -1,6 +1,6 @@
 # ADR-0024: Holistic Responsibility-Driven Module Decomposition, Zero Inline Tests, and Shared Utility Primitives
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-25
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0018`, `ADR-0019`, `ADR-0020`
@@ -44,7 +44,7 @@
 - **Negative / Trade-offs:**
   - More small files across `crates/*/src/`; mitigated by thin indexes, explicit `pub use` re-exports, and updated `AGENTS.md` module map.
   - Two short maintainer governance PRs (#507 post-`M18` as a manual pre-`M19` gate, #508 post-`M20`) are required because `.factory.toml` protects `scripts/lint-invariants.py`, `docs/adr/**`, and `AGENTS.md`.
-  - Release tags `v1.0.9`/`v1.0.10`/`v1.0.11` remain deferred until `Proposed` `ADR-0022`, `ADR-0023`, and `ADR-0024` are resolved/accepted per `AGENTS.md`. Open security issues #396, #397, and #403 should be serialized outside `M19` to avoid merge conflicts.
+  - Release tags `v1.0.9`/`v1.0.10`/`v1.0.11` remain deferred until `Proposed` `ADR-0022` and `ADR-0023` are resolved/accepted per `AGENTS.md` (`ADR-0024` accepted in `#508`). Open security issues #396, #397, and #403 should be serialized outside `M19` to avoid merge conflicts.
 - **Security & FinOps Impact:**
   - **Tenant Isolation / Auth Impact:** Strengthens security: SHA-256 pre-hashing removes length-oracle timing leaks in `cli`/`mcp` while avoiding double-hashing `cluster/authz.rs:295`'s `[u8; 32]` token hashes; fail-closed `YamlJsonOptions` preserves duplicate-key rejection and explicit node/size caps across `config/loader.rs`, `safety/policy.rs`, and `importers/openapi.rs`; parameterized `util::net` (`LoopbackOptions`) prevents relaxing `safety/oidc.rs` HTTPS policy; scrub-before-truncate fixes and `EphemeralTaintGuard::scrub_truncated_str` prevent prefix leaks across truncation and upstream 4 KiB WS/SSE slicing boundaries; retaining `safety/jwt.rs::decode_private_key_pem` avoids `PemObject`'s un-zeroized `b64_buf`, raw-line `IllegalSectionStart` errors, and multi-block `ENCRYPTED PRIVATE KEY` skips.
   - **Monthly Cloud / AI Cost Impact:** `$0` cloud cost; crate-scoped worker verification avoids redundant full-workspace builds inside parallel workers, and smaller focused files reduce review and agent token consumption.

@@ -387,6 +387,81 @@ class LintInvariantsTests(unittest.TestCase):
             self.assertTrue(any("tokio::test" in e for e in bad_errors), bad_errors)
             self.assertTrue(any("std::prelude::v1::test" in e for e in bad_errors), bad_errors)
 
+    def test_thin_index_and_600l_prod_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            _init_rust_repo(repo)
+            mod = _load_linter(repo)
+
+            def _lines(n: int, prefix: str = "") -> str:
+                head = prefix.splitlines() if prefix else []
+                body = [f"fn f_{i}() {{}}" for i in range(n - len(head))]
+                return "\n".join(head + body) + "\n"
+
+            files = {
+                "crates/loadbench-core/src/lib.rs": _lines(151),
+                "crates/loadbench-core/src/sub/mod.rs": _lines(150),
+                "crates/loadbench-core/src/fat_mod/mod.rs": _lines(151),
+                "crates/loadbench-core/src/parent_ok.rs": _lines(150, "mod child;"),
+                "crates/loadbench-core/src/parent_bad.rs": _lines(151, "pub mod child;"),
+                "crates/loadbench-core/src/parent_any_test_feat.rs": _lines(
+                    151, '#[cfg(any(test, feature = "foo"))]\nmod child;'
+                ),
+                "crates/loadbench-core/src/parent_not_test.rs": _lines(
+                    151, "#[cfg(not(test))]\npub(crate) mod child;"
+                ),
+                "crates/loadbench-core/src/parent_reset_after_fn.rs": _lines(
+                    151, "#[cfg(test)]\nfn h() {}\npub(super) mod child;"
+                ),
+                "crates/loadbench-core/src/parent_reset_after_test_mod.rs": _lines(
+                    151, '#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\nmod child;'
+                ),
+                "crates/loadbench-core/src/leaf_cfg_test.rs": (
+                    _lines(200)
+                    + '#[cfg(test)]\n#[path = "leaf_cfg_test_tests.rs"]\npub(crate) mod tests;\n'
+                    + '#[cfg(all(test, unix))]\n#[path = "leaf_unix_tests.rs"]\nmod unix_tests;\n'
+                    + "// mod fake;\n"
+                    + '#[doc = "mod doc_fake;"]\n'
+                    + 'fn s() -> &\'static str { "mod str_fake;" }\n'
+                    + "mod inline_inner { pub fn ok() {} }\n"
+                    + "macro_rules! m { () => { mod in_macro; }; }\n"
+                ),
+                "crates/loadbench-cli/src/main.rs": _lines(184, "mod commands;"),
+                "crates/loadbench-core/src/prod_600.rs": _lines(600),
+                "crates/loadbench-core/src/prod_601.rs": _lines(601),
+            }
+            for rel, content in files.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            _git(repo, "add", ".")
+            errors: list[str] = []
+            mod.check_tracked_files(mod.git_tracked_files(), errors)
+
+            for ok_rel in (
+                "crates/loadbench-core/src/sub/mod.rs",
+                "crates/loadbench-core/src/parent_ok.rs",
+                "crates/loadbench-core/src/leaf_cfg_test.rs",
+                "crates/loadbench-cli/src/main.rs",
+                "crates/loadbench-core/src/prod_600.rs",
+            ):
+                self.assertFalse(any(ok_rel in e for e in errors), (ok_rel, errors))
+
+            for bad_idx in (
+                "lib.rs: 151 lines exceeds thin-index limit 150",
+                "fat_mod/mod.rs: 151 lines exceeds thin-index limit 150",
+                "parent_bad.rs: 151 lines exceeds thin-index limit 150",
+                "parent_any_test_feat.rs: 151 lines exceeds thin-index limit 150",
+                "parent_not_test.rs: 151 lines exceeds thin-index limit 150",
+                "parent_reset_after_fn.rs: 151 lines exceeds thin-index limit 150",
+                "parent_reset_after_test_mod.rs: 151 lines exceeds thin-index limit 150",
+            ):
+                self.assertTrue(any(bad_idx in e for e in errors), (bad_idx, errors))
+            self.assertTrue(
+                any("prod_601.rs: 601 lines exceeds maximum limit 600" in e for e in errors), errors
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

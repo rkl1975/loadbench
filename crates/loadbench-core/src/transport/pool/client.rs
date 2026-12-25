@@ -2,6 +2,7 @@
 
 #[allow(clippy::module_inception)]
 mod client;
+mod dial;
 mod hyper_io;
 mod tls;
 

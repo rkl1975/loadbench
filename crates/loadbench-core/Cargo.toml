@@ -42,6 +42,7 @@ hdrhistogram.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+httpdate.workspace = true
 hyper.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
@@ -59,7 +60,9 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_path.workspace = true
 snap = { version = "1.1", optional = true }
+subtle.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }

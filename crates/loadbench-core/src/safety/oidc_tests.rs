@@ -451,6 +451,17 @@ fn validate_oidc_config_accepts_https_and_loopback_and_rejects_invalid() {
             "lb",
         ),
         OidcConfig::new(
+            "https://idp.example.com",
+            "http://evil.localhost/jwks",
+            "lb",
+        ),
+        OidcConfig::new("https://idp.example.com", "http://localhost./jwks", "lb"),
+        OidcConfig::new(
+            "https://idp.example.com",
+            "http://[::ffff:127.0.0.1]/jwks",
+            "lb",
+        ),
+        OidcConfig::new(
             "ftp://idp.example.com",
             "https://idp.example.com/jwks",
             "lb",

@@ -23,13 +23,14 @@ use thiserror::Error;
 pub use bundles::{
     DEFAULT_MAX_BUNDLE_BYTES, FeederBundle, FeederBundleAssembler, MAX_FEEDER_CHUNK_BYTES,
     MAX_PROTO_INLINE_BYTES, ProtoBundleAssembler, ProtoBundleData, is_remote_feeder_uri,
-    prepare_worker_spec, sha256_hex, validate_local_bundle_size, verify_inline_proto_bundle,
+    prepare_worker_spec, validate_local_bundle_size, verify_inline_proto_bundle,
 };
 pub use lifecycle::{CoordinatorAuthHandle, CoordinatorLifecycleOrchestrator};
 pub use llm_policy::{
     apply_coordinator_llm_policy, apply_worker_llm_policy, assign_global_vu_offsets,
     coordinator_llm_preflight, llm_pricing_to_proto, shard_cost_cap_nano,
 };
+pub use loadbench_core::util::crypto::{sha256_hex, sha256_hex as wasm_sha256_hex};
 pub use secrets::{
     SECRET_KEY_AWS_ACCESS_KEY_ID, SECRET_KEY_AWS_SECRET_ACCESS_KEY, SECRET_KEY_AWS_SESSION_TOKEN,
     SECRET_KEY_AWS_WEB_IDENTITY_TOKEN, SECRET_KEY_MTLS_CLIENT_CERT_PEM,
@@ -41,8 +42,7 @@ pub use unique_lease::{
 };
 pub use wasm::{
     MAX_WASM_BUNDLE_MODULE_BYTES, WASM_BUNDLE_CHUNK_BYTES, WASM_CONTENT_REF_PREFIX, WasmBundle,
-    parse_wasm_content_ref, prepare_worker_spec_with_wasm, wasm_sha256_hex,
-    worker_spec_wasm_hashes,
+    parse_wasm_content_ref, prepare_worker_spec_with_wasm, worker_spec_wasm_hashes,
 };
 
 /// Deterministic CLI exit code for pre-flight rejections (e.g. `> 50 MB` local feeder).

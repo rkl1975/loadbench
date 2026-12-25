@@ -51,14 +51,8 @@ use crate::protocols::mcp_client::McpClient;
 use crate::protocols::{
     DynamicGrpcClient, ProtocolConnector, ProtocolError, resolve_method_in_pool,
 };
-
-/// `splitmix64` finaliser used to derive per-VU seeds.
-const fn splitmix64(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
+use crate::util::prng::splitmix64;
+use crate::util::text::truncate_string_in_place;
 
 /// Seed of the latency `StdRng` of VU `vu_id` for a mock handler seeded with `seed`.
 #[must_use]
@@ -320,10 +314,7 @@ impl HttpHandler {
                     Some(r) => r.scrub_str(&raw),
                     None => raw.into_owned(),
                 };
-                crate::protocols::llm_conversation::truncate_on_char_boundary(
-                    &mut content,
-                    max_result_bytes,
-                );
+                truncate_string_in_place(&mut content, max_result_bytes);
                 ToolOutput {
                     content,
                     is_error: !resp.status.is_success(),
@@ -485,10 +476,7 @@ impl GrpcHandler {
         if let Some(r) = redactor {
             content = r.scrub_str(&content);
         }
-        crate::protocols::llm_conversation::truncate_on_char_boundary(
-            &mut content,
-            max_result_bytes,
-        );
+        truncate_string_in_place(&mut content, max_result_bytes);
         ToolOutput {
             content,
             is_error: false,

@@ -4,11 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+use loadbench_core::util::yaml::{YamlJsonError, YamlJsonOptions, parse_yaml_str_to_json};
 use serde_json::{Map, Number, Value};
 use thiserror::Error;
 
-use super::common::{ImportedBody, ImportedScenario, ImportedStep, render_http_spec};
+use super::common::{
+    ImportedBody, ImportedScenario, ImportedStep, deduplicate_name, render_http_spec,
+    sanitize_env_name, sanitize_identifier,
+};
 use super::curl::{
     CurlImportError, HttpMethod, build_path_and_query, parse_url, rewrite_sensitive_header,
     upsert_header,
@@ -230,69 +233,26 @@ pub(crate) fn parse_openapi_value(input: &str) -> Result<Value, OpenApiImportErr
         return Ok(serde_json::from_str(input)?);
     }
 
-    let docs =
-        MarkedYaml::load_from_str(input).map_err(|e| OpenApiImportError::Yaml(e.to_string()))?;
-    if docs.len() != 1 {
+    if input.len() > loadbench_core::config::MAX_YAML_BYTES {
         return Err(OpenApiImportError::Yaml(format!(
-            "expected exactly 1 YAML document, found {}",
-            docs.len()
+            "YAML input exceeds maximum size of {} bytes",
+            loadbench_core::config::MAX_YAML_BYTES
         )));
     }
-    yaml_to_json(&docs[0], 0)
-}
 
-fn yaml_to_json(node: &MarkedYaml<'_>, depth: usize) -> Result<Value, OpenApiImportError> {
-    if depth > 64 {
-        return Err(OpenApiImportError::Yaml(
-            "maximum YAML nesting depth exceeded".to_string(),
-        ));
-    }
-
-    match &node.data {
-        YamlData::Value(scalar) => match scalar {
-            Scalar::Null => Ok(Value::Null),
-            Scalar::Boolean(b) => Ok(Value::Bool(*b)),
-            Scalar::Integer(i) => Ok(Value::Number((*i).into())),
-            Scalar::FloatingPoint(f) => Number::from_f64(f.into_inner())
-                .map(Value::Number)
-                .ok_or_else(|| {
-                    OpenApiImportError::Yaml("non-finite floating point value".to_string())
-                }),
-            Scalar::String(s) => Ok(Value::String(s.to_string())),
-        },
-        YamlData::Sequence(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json(item, depth + 1)?);
-            }
-            Ok(Value::Array(out))
+    let opts = YamlJsonOptions {
+        reject_duplicate_keys: true,
+        allow_non_string_keys: true,
+        allow_representation: true,
+        max_depth: 64,
+        max_nodes: Some(65_536),
+    };
+    parse_yaml_str_to_json(input, &opts).map_err(|err| match err {
+        YamlJsonError::DocumentCount(n) => {
+            OpenApiImportError::Yaml(format!("expected exactly 1 YAML document, found {n}"))
         }
-        YamlData::Mapping(entries) => {
-            let mut map = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                let key_str = match &k.data {
-                    YamlData::Value(Scalar::String(s)) => s.to_string(),
-                    YamlData::Value(Scalar::Integer(i)) => i.to_string(),
-                    YamlData::Value(Scalar::Boolean(b)) => b.to_string(),
-                    _ => {
-                        return Err(OpenApiImportError::Yaml(
-                            "mapping keys must be strings, integers, or booleans".to_string(),
-                        ));
-                    }
-                };
-                map.insert(key_str, yaml_to_json(v, depth + 1)?);
-            }
-            Ok(Value::Object(map))
-        }
-        YamlData::Tagged(_, inner) => yaml_to_json(inner, depth + 1),
-        YamlData::Representation(raw, _, _) => Ok(Value::String(raw.to_string())),
-        YamlData::Alias(_) => Err(OpenApiImportError::Yaml(
-            "unresolved YAML alias".to_string(),
-        )),
-        YamlData::BadValue => Err(OpenApiImportError::Yaml(
-            "invalid YAML scalar value".to_string(),
-        )),
-    }
+        other => OpenApiImportError::Yaml(other.to_string()),
+    })
 }
 
 fn extract_server_target(
@@ -414,7 +374,7 @@ fn api_key_env_var(param_name: &str) -> String {
         "x-auth-token" | "x-access-token" | "auth_token" => "AUTH_TOKEN".to_string(),
         "token" => "TOKEN".to_string(),
         _ => {
-            let norm = sanitize_env_name(param_name);
+            let norm = sanitize_env_name(param_name, "");
             if norm.is_empty() {
                 "API_KEY".to_string()
             } else {
@@ -830,50 +790,6 @@ fn resolve_path_template(raw_path: &str, path_param_values: &BTreeMap<String, St
     }
 
     out
-}
-
-fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base}_{suffix}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-fn sanitize_identifier(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_underscore = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_underscore = false;
-        } else if !prev_underscore && !out.is_empty() {
-            out.push('_');
-            prev_underscore = true;
-        }
-    }
-    out.trim_matches('_').to_string()
-}
-
-fn sanitize_env_name(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_underscore = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_uppercase());
-            prev_underscore = false;
-        } else if !prev_underscore && !out.is_empty() {
-            out.push('_');
-            prev_underscore = true;
-        }
-    }
-    out.trim_matches('_').to_string()
 }
 
 #[cfg(test)]

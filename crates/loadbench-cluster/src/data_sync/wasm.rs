@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use loadbench_core::config::{HooksConfig, RhaiScriptSource, Spec};
-use ring::digest::SHA256;
+use loadbench_core::util::crypto::{constant_time_eq, sha256_hex};
 
 use super::{DataSyncError, prepare_worker_spec};
 use crate::pb;
@@ -47,7 +47,7 @@ impl WasmBundle {
                 bytes.len()
             )));
         }
-        let hash = wasm_sha256_hex(bytes);
+        let hash = sha256_hex(bytes);
         self.modules
             .entry(hash.clone())
             .or_insert_with(|| Arc::from(bytes));
@@ -65,8 +65,8 @@ impl WasmBundle {
                 bytes.len()
             )));
         }
-        let actual = wasm_sha256_hex(bytes);
-        if !crate::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        let actual = sha256_hex(bytes);
+        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
             return Err(DataSyncError::InvalidConfig(format!(
                 "wasm bundle module hash mismatch (expected sha256 {expected})"
             )));
@@ -136,13 +136,6 @@ impl WasmBundle {
                 .collect(),
         )
     }
-}
-
-/// Lowercase hex SHA-256 of `bytes`.
-#[must_use]
-pub fn wasm_sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&SHA256, bytes);
-    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Parse a worker-spec `wasm_path` of the form `sha256:<64 lowercase hex>`.

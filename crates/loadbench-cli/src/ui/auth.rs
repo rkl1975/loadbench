@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use loadbench_core::safety::Role;
-use subtle::ConstantTimeEq;
+use loadbench_core::util::crypto::constant_time_eq;
 use tower::{Layer, Service};
 
 use super::oidc::{self, AuthenticatedRole, UiOidcVerifier};
@@ -71,7 +71,7 @@ impl SseTicketStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Constant-time compare against every live ticket (no early exit on a match).
         tickets.iter().fold(false, |found, (ticket, exp)| {
-            found | (constant_time_eq(value, ticket) & (*exp > now))
+            found | (constant_time_eq(value.as_bytes(), ticket.as_bytes()) & (*exp > now))
         })
     }
 }
@@ -147,7 +147,7 @@ impl SecurityConfig {
             .filter(|t| !t.is_empty());
         if let Some(token) = token {
             if let Some(expected) = self.static_bearer()
-                && constant_time_eq(expected, token)
+                && constant_time_eq(expected.as_bytes(), token.as_bytes())
             {
                 return Ok((Role::Admin, None));
             }
@@ -207,7 +207,8 @@ impl SecurityConfig {
             })
             .any(|value| {
                 let value = value.trim();
-                (!self.sse_ticket.is_empty() && constant_time_eq(value, &self.sse_ticket))
+                (!self.sse_ticket.is_empty()
+                    && constant_time_eq(value.as_bytes(), self.sse_ticket.as_bytes()))
                     || self.sse_sessions.is_valid(value, now)
             })
     }
@@ -218,12 +219,6 @@ impl SecurityConfig {
 /// is handed to the page via the URL fragment, which never reaches the server).
 fn is_public_asset_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::GET && (path == "/" || path.starts_with("/assets/"))
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
 }
 
 #[derive(Clone)]
@@ -400,7 +395,7 @@ pub(super) fn is_valid_csrf(headers: &HeaderMap, expected: &str) -> bool {
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    !provided.is_empty() && constant_time_eq(provided, expected)
+    !provided.is_empty() && constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
 pub(super) fn csrf_forbidden_response() -> Response<Body> {

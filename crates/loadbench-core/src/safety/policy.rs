@@ -7,14 +7,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
-use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+use saphyr::{LoadableYamlNode, MarkedYaml};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Number, Value};
 use thiserror::Error;
 
 use crate::config::{AbortOnConfig, MAX_YAML_BYTES, MAX_YAML_DEPTH, SafetyConfig};
 use crate::metrics::CounterDelta;
 use crate::safety::{PricingTable, SsrfPolicy};
+use crate::util::yaml::{YamlJsonError, YamlJsonOptions, marked_to_json};
 
 /// Errors raised when loading, intersecting, or evaluating operator safety policies.
 #[derive(Debug, Error)]
@@ -168,7 +168,21 @@ impl OperatorPolicy {
             return Err(SafetyPolicyError::DocumentCount(docs.len()));
         }
 
-        let json = marked_to_json(&docs[0], 0)?;
+        let opts = YamlJsonOptions {
+            max_depth: MAX_YAML_DEPTH,
+            ..YamlJsonOptions::default()
+        };
+        let json = marked_to_json(&docs[0], &opts, None).map_err(|err| match err {
+            YamlJsonError::Parse(msg) => SafetyPolicyError::YamlParse(msg),
+            YamlJsonError::DocumentCount(n) => SafetyPolicyError::DocumentCount(n),
+            YamlJsonError::MaxDepthExceeded => SafetyPolicyError::MaxDepthExceeded {
+                max_depth: MAX_YAML_DEPTH,
+            },
+            YamlJsonError::MaxNodesExceeded => {
+                SafetyPolicyError::UnsupportedYaml("YAML node count exceeded maximum")
+            }
+            YamlJsonError::Unsupported { detail, .. } => SafetyPolicyError::UnsupportedYaml(detail),
+        })?;
         let mut policy: Self = serde_json::from_value(json)
             .map_err(|e| SafetyPolicyError::Deserialize(e.to_string()))?;
         if policy.max_hook_operations == Some(0) {
@@ -700,54 +714,6 @@ fn intersect_u16_lists(a: &[u16], b: &[u16]) -> Option<Vec<u16>> {
                 .collect();
             if inter.is_empty() { None } else { Some(inter) }
         }
-    }
-}
-
-fn marked_to_json(node: &MarkedYaml<'_>, depth: usize) -> Result<Value, SafetyPolicyError> {
-    if depth > MAX_YAML_DEPTH {
-        return Err(SafetyPolicyError::MaxDepthExceeded {
-            max_depth: MAX_YAML_DEPTH,
-        });
-    }
-
-    match &node.data {
-        YamlData::Value(scalar) => scalar_to_json(scalar),
-        YamlData::Sequence(items) => {
-            let mut arr = Vec::with_capacity(items.len());
-            for item in items {
-                arr.push(marked_to_json(item, depth + 1)?);
-            }
-            Ok(Value::Array(arr))
-        }
-        YamlData::Mapping(entries) => {
-            let mut map = Map::new();
-            for (k, v) in entries {
-                let key = match &k.data {
-                    YamlData::Value(Scalar::String(s)) => s.to_string(),
-                    _ => return Err(SafetyPolicyError::UnsupportedYaml("non-string mapping key")),
-                };
-                map.insert(key, marked_to_json(v, depth + 1)?);
-            }
-            Ok(Value::Object(map))
-        }
-        YamlData::Alias(_) => Err(SafetyPolicyError::UnsupportedYaml("YAML aliases")),
-        YamlData::BadValue => Err(SafetyPolicyError::UnsupportedYaml("invalid YAML value")),
-        YamlData::Representation(_, _, _) => Err(SafetyPolicyError::UnsupportedYaml(
-            "raw YAML representation",
-        )),
-        YamlData::Tagged(_, inner) => marked_to_json(inner, depth + 1),
-    }
-}
-
-fn scalar_to_json(scalar: &Scalar<'_>) -> Result<Value, SafetyPolicyError> {
-    match scalar {
-        Scalar::Null => Ok(Value::Null),
-        Scalar::Boolean(b) => Ok(Value::Bool(*b)),
-        Scalar::Integer(i) => Ok(Value::Number(Number::from(*i))),
-        Scalar::FloatingPoint(f) => Number::from_f64(f.into_inner())
-            .map(Value::Number)
-            .ok_or(SafetyPolicyError::UnsupportedYaml("non-finite float")),
-        Scalar::String(s) => Ok(Value::String(s.to_string())),
     }
 }
 

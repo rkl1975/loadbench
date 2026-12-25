@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use super::loader::normalize_unresolved_placeholders_for_semantics;
+use super::semantics::validate_spec_semantics_inner;
 use super::*;
 use crate::safety::SsrfPolicy;
 

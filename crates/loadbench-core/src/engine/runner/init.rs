@@ -501,7 +501,7 @@ fn init_protocol_clients(
     #[cfg(feature = "protocols")]
     let ws = if crate::config::spec_requires_ws(spec) && options.max_ws_connections.is_some() {
         Some(WsRuntimeState {
-            max_connections: options.max_ws_connections.map(&per_target_cap),
+            max_connections: options.max_ws_connections.map(per_target_cap),
             clients: WsClientPool::default(),
         })
     } else {

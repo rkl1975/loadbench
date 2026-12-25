@@ -85,6 +85,7 @@ where
     pub(in super::super) resp_hdrs: Vec<(String, String)>,
     pub(in super::super) resp_body_bytes: Option<&'a [u8]>,
     pub(in super::super) err_resp_body: Option<&'a [u8]>,
+    pub(in super::super) resp_body_truncated: bool,
     pub(in super::super) json_body: Option<Value>,
     #[cfg_attr(
         not(any(feature = "scripting", feature = "wasm-hooks")),
@@ -111,6 +112,7 @@ where
         message: String,
         resp_hdrs: Vec<(String, String)>,
         resp_body: Option<&'a [u8]>,
+        resp_body_truncated: bool,
     },
 }
 
@@ -173,6 +175,7 @@ where
             message,
             resp_hdrs,
             resp_body,
+            resp_body_truncated,
         } => {
             record_protocol_error(
                 &ac,
@@ -182,6 +185,7 @@ where
                 &message,
                 &resp_hdrs,
                 resp_body,
+                resp_body_truncated,
             );
             return StepPostOutcome::Continue;
         }
@@ -204,6 +208,7 @@ where
             ok.hook_status,
             &ok.resp_hdrs,
             ok.resp_body_bytes,
+            ok.resp_body_truncated,
             ok.json_body.as_ref(),
             ok.hook_taint_json_override.as_ref(),
             ok.hook_body_override,
@@ -219,11 +224,13 @@ where
         &ok.resp_hdrs,
         ok.resp_body_bytes,
         ok.err_resp_body,
+        ok.resp_body_truncated,
         ok.json_body.as_ref(),
         ok.check_fn,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_protocol_error(
     ac: &StepAccountingCtx<'_>,
     state: &mut StepAccountingState<'_, '_>,
@@ -232,6 +239,7 @@ fn record_protocol_error(
     message: &str,
     resp_hdrs: &[(String, String)],
     resp_body: Option<&[u8]>,
+    resp_body_truncated: bool,
 ) {
     increment_status_class_counter(ac.rt, status_class);
     *state.step_failed = true;
@@ -270,6 +278,7 @@ fn record_protocol_error(
         ac.req_body_bytes,
         resp_hdrs,
         resp_body,
+        resp_body_truncated,
     );
 }
 
@@ -634,6 +643,7 @@ fn run_after_response_hook(
     hook_status: u16,
     resp_hdrs: &[(String, String)],
     resp_body_bytes: Option<&[u8]>,
+    resp_body_truncated: bool,
     json_body: Option<&Value>,
     hook_taint_json_override: Option<&Value>,
     hook_body_override: Option<String>,
@@ -692,6 +702,7 @@ fn run_after_response_hook(
                 ac.req_body_bytes,
                 resp_hdrs,
                 resp_body_bytes,
+                resp_body_truncated,
             );
             record_agg_counters(
                 &ac.rt.histogram_aggregator,
@@ -721,6 +732,7 @@ fn evaluate_checks_and_extracts<F>(
     resp_hdrs: &[(String, String)],
     resp_body_bytes: Option<&[u8]>,
     err_resp_body: Option<&[u8]>,
+    resp_body_truncated: bool,
     json_body: Option<&Value>,
     check_fn: F,
 ) -> StepPostOutcome
@@ -755,6 +767,7 @@ where
                 ac.req_body_bytes,
                 resp_hdrs,
                 err_resp_body,
+                resp_body_truncated,
             );
         }
         StepCheckResult::ProtocolStatusFailed(msg) => {
@@ -773,6 +786,7 @@ where
                 ac.req_body_bytes,
                 resp_hdrs,
                 err_resp_body,
+                resp_body_truncated,
             );
         }
     }
@@ -796,6 +810,7 @@ where
             ac.req_body_bytes,
             resp_hdrs,
             resp_body_bytes,
+            resp_body_truncated,
         );
         if ac.scenario.on_extract_failure == ExtractFailurePolicy::AbortIteration {
             *state.aborted_by_extract = true;

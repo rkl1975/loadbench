@@ -23,7 +23,6 @@ dashboard = [
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:serde",
-    "dep:subtle",
     "dep:tokio-rustls",
     "dep:tokio-stream",
     "dep:tower",
@@ -53,7 +52,6 @@ rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
-subtle = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 tokio-stream = { workspace = true, features = ["sync"], optional = true }

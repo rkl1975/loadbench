@@ -569,12 +569,5 @@ mod imp {
 pub(super) use imp::{TelemetryRuntime, compile_telemetry_runtime, start_telemetry_run};
 
 #[cfg(all(test, not(feature = "telemetry")))]
-mod tests {
-    use super::imp::{TelemetryRunHandle, TelemetryRuntime};
-
-    #[test]
-    fn telemetry_stubs_are_zero_sized() {
-        assert_eq!(std::mem::size_of::<TelemetryRuntime>(), 0);
-        assert_eq!(std::mem::size_of::<TelemetryRunHandle>(), 0);
-    }
-}
+#[path = "telemetry_tests.rs"]
+mod tests;

@@ -23,7 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::{ConfigError, LlmProfile, Spec, SpecKind, StepConfig};
-use crate::safety::{EffectivePolicy, canonicalize_ip};
+use crate::safety::EffectivePolicy;
 
 /// nano-USD per USD.
 pub const NANO_USD_PER_USD: u64 = 1_000_000_000;
@@ -458,18 +458,14 @@ pub fn is_loopback_url(url: &str) -> bool {
     if is_templated(url) {
         return false;
     }
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    match parsed.host() {
-        Some(url::Host::Domain(d)) => {
-            let d = d.trim_end_matches('.').to_ascii_lowercase();
-            d == "localhost" || d.ends_with(".localhost")
-        }
-        Some(url::Host::Ipv4(ip)) => canonicalize_ip(ip.into()).is_loopback(),
-        Some(url::Host::Ipv6(ip)) => canonicalize_ip(ip.into()).is_loopback(),
-        None => false,
-    }
+    crate::util::net::is_loopback_url(
+        url,
+        crate::util::net::LoopbackOptions {
+            allow_localhost_subdomains: true,
+            allow_trailing_dot: true,
+            allow_ipv4_mapped: true,
+        },
+    )
 }
 
 /// URL an LLM step dials, mirroring the runtime `join_target_and_path`: an absolute `sse.path`

@@ -15,16 +15,5 @@ pub use schedule::{
 pub use vu_pool::{VuSlot, VuSlotPool};
 
 #[cfg(test)]
-use clock::{ClosedGate, OpenPlan, PhaseClock};
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
-#[cfg(test)]
-use std::time::{Duration, Instant};
-#[cfg(test)]
-use tokio::sync::watch;
-
-#[cfg(test)]
 #[path = "pacer_tests.rs"]
 mod tests;

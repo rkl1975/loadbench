@@ -25,6 +25,7 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp};
 #[cfg(feature = "protocols")]
 use crate::protocols::{DynamicGrpcClient, ProtocolError, resolve_method_in_pool};
 use crate::safety::{EphemeralTaintGuard, is_sensitive_field_name, is_sensitive_header_name};
+use crate::util::text::truncate_utf8;
 
 #[cfg(feature = "protocols")]
 use super::runtime::CachedGrpcClient;
@@ -137,17 +138,6 @@ pub(super) fn record_agg_counters(
     guard.record_counters(stamp, delta);
 }
 
-pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 pub(super) fn taint_step_request_headers(
     rt: &RunnerRuntime,
     headers: &[(String, String)],
@@ -220,6 +210,7 @@ pub(super) fn record_step_error(
     req_body: Option<&[u8]>,
     resp_hdrs: &[(String, String)],
     resp_body: Option<&[u8]>,
+    resp_body_truncated: bool,
 ) {
     record_step_error_with_count(
         rt,
@@ -236,6 +227,7 @@ pub(super) fn record_step_error(
         req_body,
         resp_hdrs,
         resp_body,
+        resp_body_truncated,
     );
 }
 
@@ -255,6 +247,7 @@ pub(super) fn record_step_error_with_count(
     req_body: Option<&[u8]>,
     resp_hdrs: &[(String, String)],
     resp_body: Option<&[u8]>,
+    resp_body_truncated: bool,
 ) {
     if increment_failed {
         rt.http_req_failed.fetch_add(1, Ordering::Relaxed);
@@ -274,6 +267,7 @@ pub(super) fn record_step_error_with_count(
             request_body: req_body,
             response_headers: resp_hdrs,
             response_body: resp_body,
+            response_body_truncated: resp_body_truncated,
         },
         taint_guard,
     );

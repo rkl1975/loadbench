@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::LlmProfile;
 use crate::protocols::llm_request::LlmRequestEstimate;
+use crate::util::text::truncate_utf8;
 
 use super::types::{
     LlmEvent, LlmToolCall, LlmUsage, MAX_RETAINED_ARRIVALS, MAX_RETAINED_CONTENT_BYTES,
@@ -74,7 +75,7 @@ impl LlmAccumulator {
                 self.content_chars += t.chars().count() as u64;
                 let room = MAX_RETAINED_CONTENT_BYTES.saturating_sub(self.content.len());
                 if room > 0 {
-                    self.content.push_str(truncate_to_boundary(&t, room));
+                    self.content.push_str(truncate_utf8(&t, room));
                 }
             }
             LlmEvent::Reasoning(t) => {
@@ -101,7 +102,7 @@ impl LlmAccumulator {
                     if id.len() > MAX_TOOL_CALL_ID_BYTES {
                         acc.truncated = true;
                     }
-                    acc.id = Some(truncate_to_boundary(&id, MAX_TOOL_CALL_ID_BYTES).to_string());
+                    acc.id = Some(truncate_utf8(&id, MAX_TOOL_CALL_ID_BYTES).to_string());
                 }
                 if let Some(n) = d.name {
                     let room = MAX_TOOL_NAME_BYTES.saturating_sub(acc.name.len());
@@ -109,7 +110,7 @@ impl LlmAccumulator {
                         acc.truncated = true;
                     }
                     if room > 0 {
-                        acc.name.push_str(truncate_to_boundary(&n, room));
+                        acc.name.push_str(truncate_utf8(&n, room));
                     }
                 }
                 let room = MAX_TOOL_ARGUMENT_BYTES.saturating_sub(acc.arguments.len());
@@ -117,8 +118,7 @@ impl LlmAccumulator {
                     acc.truncated = true;
                 }
                 if room > 0 {
-                    acc.arguments
-                        .push_str(truncate_to_boundary(&d.arguments, room));
+                    acc.arguments.push_str(truncate_utf8(&d.arguments, room));
                 }
             }
             LlmEvent::Finish(r) => self.finish_reason = Some(r),
@@ -216,17 +216,6 @@ impl LlmAccumulator {
             |n| (n, TokenSource::Server),
         )
     }
-}
-
-fn truncate_to_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 /// Everything known about one LLM request after it ended (cleanly or not).

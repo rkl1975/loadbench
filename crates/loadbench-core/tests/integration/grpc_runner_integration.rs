@@ -140,20 +140,21 @@ impl tonic::server::UnaryService<DynamicMessage> for OrderUnarySvc {
                     Ok(resp)
                 }
                 "CreateOrder" => {
+                    let mut order_id = "ord-42".to_string();
                     if let Some(sku) = req
                         .get_field_by_name("sku")
                         .and_then(|v| v.as_str().map(ToOwned::to_owned))
                     {
+                        if let Some(echoed) = sku.strip_prefix("echo_boundary:") {
+                            order_id = echoed.to_string();
+                        }
                         stats.seen_skus.lock().unwrap().push(sku);
                     }
                     let desc = pool
                         .get_message_by_name("orders.v1.CreateOrderReply")
                         .expect("CreateOrderReply");
                     let mut reply = DynamicMessage::new(desc);
-                    reply.set_field_by_name(
-                        "order_id",
-                        prost_reflect::Value::String("ord-42".to_string()),
-                    );
+                    reply.set_field_by_name("order_id", prost_reflect::Value::String(order_id));
                     reply.set_field_by_name(
                         "status",
                         prost_reflect::Value::String("CREATED".to_string()),
@@ -174,6 +175,9 @@ impl tonic::server::UnaryService<DynamicMessage> for OrderUnarySvc {
                     match mode.as_str() {
                         "not_found" => Err(Status::not_found("order missing")),
                         "unavailable" => Err(Status::unavailable("backend overloaded")),
+                        s if s.starts_with("echo_boundary:") => Err(Status::internal(
+                            s.trim_start_matches("echo_boundary:").to_string(),
+                        )),
                         _ => Err(Status::internal("unexpected failure")),
                     }
                 }
@@ -1478,4 +1482,135 @@ scenarios:
         }
         other => panic!("expected SemanticValidation error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn grpc_smoke_snippet_scrubs_secret_straddling_1024_cap() {
+    let temp = TempProtoDir::new("smoke_boundary");
+    let (addr, _stats, server) = spawn_order_server(temp.pool.clone(), ReflectionMode::V1).await;
+    let (effective, ssrf) = build_policy(true, None);
+    let dns = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
+
+    // 1. JSON response body: secret straddling the 1024-byte snippet cap.
+    // Serialized JSON begins with `{"orderId":"` (12 bytes), so 1002 padding bytes puts
+    // the secret at byte 1014, straddling byte 1024.
+    let json_secret = "grpc_json_1024_val_000000_tail";
+    let sku_payload = format!("echo_boundary:{}{json_secret}_after", "g".repeat(1002));
+    let yaml_ok = format!(
+        r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  descriptor_set: "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "grpc_json_1024"
+    steps:
+      - name: "create"
+        grpc:
+          method: "orders.v1.OrderService/CreateOrder"
+          json:
+            sku: "{sku_payload}"
+            qty: 1
+        checks:
+          - grpc_status: 0
+"#,
+        temp.descriptor_set_binpb.display()
+    );
+    let spec_ok = validate_str_with_env(&yaml_ok, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let redactor_ok = Redactor::new();
+    assert!(redactor_ok.add_global_secret(json_secret));
+    let runner_ok = ScenarioRunner::new(
+        spec_ok,
+        effective.clone(),
+        Some(ssrf.clone()),
+        redactor_ok,
+        default_transport(Duration::from_secs(1)),
+        Arc::clone(&dns),
+        16,
+    )
+    .await
+    .unwrap();
+    let smoke_ok = runner_ok.run_smoke().await.unwrap();
+    assert!(smoke_ok.passed, "grpc json smoke failed: {smoke_ok:?}");
+    let snip_ok = smoke_ok.steps[0]
+        .response_body_snippet
+        .as_deref()
+        .expect("grpc json smoke snippet");
+    assert!(
+        !snip_ok.contains(&json_secret[..8]),
+        "grpc json secret prefix leaked across 1024-byte cap: {snip_ok}"
+    );
+    assert!(
+        snip_ok.contains(REDACTED),
+        "expected [REDACTED] in grpc json smoke snippet: {snip_ok}"
+    );
+
+    // 2. Non-OK status_message (`response_json == None`): secret straddling byte 1024.
+    let err_secret = "grpc_err_1024_val_000000_tail";
+    let mode_payload = format!("echo_boundary:{}{err_secret}_after", "h".repeat(1014));
+    let yaml_err = format!(
+        r#"
+version: "1"
+kind: "grpc"
+target: "http://{addr}"
+grpc:
+  descriptor_set: "{}"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "50ms"
+scenarios:
+  - name: "grpc_err_1024"
+    steps:
+      - name: "trigger"
+        grpc:
+          method: "orders.v1.OrderService/TriggerError"
+          json:
+            mode: "{mode_payload}"
+"#,
+        temp.descriptor_set_binpb.display()
+    );
+    let spec_err = validate_str_with_env(&yaml_err, &ProcessEnv, EnvOptions::default())
+        .unwrap()
+        .spec
+        .unwrap();
+    let redactor_err = Redactor::new();
+    assert!(redactor_err.add_global_secret(err_secret));
+    let runner_err = ScenarioRunner::new(
+        spec_err,
+        effective,
+        Some(ssrf),
+        redactor_err,
+        default_transport(Duration::from_secs(1)),
+        dns,
+        16,
+    )
+    .await
+    .unwrap();
+    let smoke_err = runner_err.run_smoke().await.unwrap();
+    assert!(!smoke_err.passed);
+    let snip_err = smoke_err.steps[0]
+        .response_body_snippet
+        .as_deref()
+        .expect("grpc error status_message smoke snippet");
+    assert!(
+        !snip_err.contains(&err_secret[..8]),
+        "grpc status_message secret prefix leaked across 1024-byte cap: {snip_err}"
+    );
+    assert!(
+        snip_err.contains(REDACTED),
+        "expected [REDACTED] in grpc status_message smoke snippet: {snip_err}"
+    );
+
+    server.abort();
 }

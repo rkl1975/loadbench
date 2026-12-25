@@ -9,7 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
-use super::common::{ImportedBody, ImportedScenario, ImportedStep, render_http_spec};
+use super::common::{
+    ImportedBody, ImportedScenario, ImportedStep, deduplicate_name, render_http_spec,
+    sanitize_env_name, sanitize_identifier,
+};
 use super::curl::{
     CurlImportError, HttpMethod, build_path_and_query, header_is_json, parse_url,
     rewrite_sensitive_header, upsert_header,
@@ -596,7 +599,7 @@ fn apply_postman_auth(
             {
                 "API_KEY".to_string()
             } else {
-                sanitize_env_name(&key_name)
+                sanitize_env_name(&key_name, "SECRET")
             };
             env_vars.insert(env_name.clone());
 
@@ -751,13 +754,13 @@ fn substitute_postman_vars(
         };
         let var_name = after_open[..end].trim();
         if is_secret_var_name(var_name) {
-            let env_name = sanitize_env_name(var_name);
+            let env_name = sanitize_env_name(var_name, "SECRET");
             env_vars.insert(env_name.clone());
             let _ = write!(out, "${{{env_name}}}");
         } else if let Some(val) = variables.get(var_name) {
             out.push_str(val);
         } else {
-            let env_name = sanitize_env_name(var_name);
+            let env_name = sanitize_env_name(var_name, "SECRET");
             env_vars.insert(env_name.clone());
             let _ = write!(out, "${{{env_name}}}");
         }
@@ -847,55 +850,6 @@ fn build_step_label(folder_path: &[String], item_name: Option<&str>, index: usiz
         format!("step_{index}")
     } else {
         parts.join("_")
-    }
-}
-
-fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base}_{suffix}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-fn sanitize_identifier(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_underscore = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_underscore = false;
-        } else if !prev_underscore && !out.is_empty() {
-            out.push('_');
-            prev_underscore = true;
-        }
-    }
-    out.trim_matches('_').to_string()
-}
-
-fn sanitize_env_name(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_underscore = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_uppercase());
-            prev_underscore = false;
-        } else if !prev_underscore && !out.is_empty() {
-            out.push('_');
-            prev_underscore = true;
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "SECRET".to_string()
-    } else {
-        trimmed.to_string()
     }
 }
 

@@ -2,10 +2,11 @@
 
 use super::features::check_spec_features;
 use super::lifecycle;
-use super::loader::{ConfigError, escape_json_pointer};
+use super::loader::ConfigError;
 use super::step_validation;
 use super::tool_handlers;
 use super::types::{ExecutorKind, Spec, SpecKind, StepConfig, parse_duration};
+use crate::util::text::escape_json_pointer;
 
 /// Iterate over every scenario step with its JSON pointer.
 pub(super) fn scenario_steps(spec: &Spec) -> impl Iterator<Item = (String, &StepConfig)> {

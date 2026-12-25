@@ -1,6 +1,9 @@
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+use loadbench_core::util::datetime::{days_from_civil, parse_iso8601_nanos};
+
+use super::parsers::{parse_nginx_local_nanos, parse_timestamp_str};
 use super::*;
 
 fn collect(
@@ -378,4 +381,20 @@ fn nginx_year_bounds_and_days_from_civil_guard_overflow() {
     assert!(parse_nginx_local_nanos("10/Oct/9999:13:55:36 +0000").is_some());
     assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
     assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+}
+
+#[test]
+fn iso8601_preserves_leap_second_relaxed_offsets_and_pre_epoch_i128() {
+    let base = parse_iso8601_nanos("2016-12-31T23:59:59Z").unwrap();
+    assert_eq!(
+        parse_iso8601_nanos("2016-12-31T23:59:60Z"),
+        Some(base + 1_000_000_000)
+    );
+    assert_eq!(parse_iso8601_nanos("2017-01-01T01:59:59+02"), Some(base));
+    assert_eq!(parse_iso8601_nanos("2016-12-31T18:29:59-0530"), Some(base));
+    assert_eq!(parse_iso8601_nanos("2016-12-31T23:59:59"), Some(base));
+    assert_eq!(
+        parse_iso8601_nanos("1969-12-31T23:59:59Z"),
+        Some(-1_000_000_000)
+    );
 }

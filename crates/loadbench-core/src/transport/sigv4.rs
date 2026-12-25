@@ -38,9 +38,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::{AUTHORIZATION, HOST};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
-use ring::{digest, hmac};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
+use ring::hmac;
 use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::util::crypto::bytes_to_lower_hex;
+pub use crate::util::crypto::sha256_hex;
+use crate::util::datetime::{UtcDateTime, parse_rfc3339_nanos};
+use crate::util::text::percent_decode_lenient;
 
 /// SigV4 algorithm identifier.
 pub const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -400,7 +406,7 @@ impl SigV4Signer {
         let k_region = hmac_sha256(&k_date, self.region.as_bytes());
         let k_service = hmac_sha256(&k_region, self.service.as_bytes());
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()))
+        bytes_to_lower_hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()))
     }
 }
 
@@ -416,22 +422,6 @@ pub fn strip_sigv4_headers(headers: &mut HeaderMap) {
     headers.remove(X_AMZ_DATE);
     headers.remove(X_AMZ_SECURITY_TOKEN);
     headers.remove(X_AMZ_CONTENT_SHA256);
-}
-
-/// Lowercase hex SHA-256 of `data` (the SigV4 payload hash).
-#[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex(digest::digest(&digest::SHA256, data).as_ref())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0f)] as char);
-    }
-    out
 }
 
 /// Build the canonical request and the `SignedHeaders` list.
@@ -516,7 +506,7 @@ fn canonical_uri(path: &str, options: CanonicalOptions) -> String {
     if options.double_encode_path {
         uri_encode(path.as_bytes(), false)
     } else {
-        uri_encode(&percent_decode(path), false)
+        uri_encode(&percent_decode_lenient(path), false)
     }
 }
 
@@ -547,8 +537,8 @@ fn canonical_query(query: &str) -> String {
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             (
-                uri_encode(&percent_decode(k), true),
-                uri_encode(&percent_decode(v), true),
+                uri_encode(&percent_decode_lenient(k), true),
+                uri_encode(&percent_decode_lenient(v), true),
             )
         })
         .collect();
@@ -560,126 +550,34 @@ fn canonical_query(query: &str) -> String {
         .join("&")
 }
 
+const AWS_UNRESERVED_ENCODE_SLASH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+const AWS_UNRESERVED_KEEP_SLASH: &AsciiSet = &AWS_UNRESERVED_ENCODE_SLASH.remove(b'/');
+
 /// AWS `UriEncode`: keep RFC 3986 unreserved bytes (and `/` unless `encode_slash`),
 /// percent-encode everything else with uppercase hex.
 #[doc(hidden)]
 #[must_use]
 pub fn uri_encode(input: &[u8], encode_slash: bool) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
-        if unreserved || (b == b'/' && !encode_slash) {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[usize::from(b >> 4)] as char);
-            out.push(HEX[usize::from(b & 0x0f)] as char);
-        }
-    }
-    out
-}
-
-/// Percent-decode (`%XX` only; `+` is left alone; malformed escapes are kept literally).
-pub(crate) fn percent_decode(input: &str) -> Vec<u8> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (val(bytes[i + 1]), val(bytes[i + 2]))
-        {
-            out.push(h << 4 | l);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
+    let set = if encode_slash {
+        AWS_UNRESERVED_ENCODE_SLASH
+    } else {
+        AWS_UNRESERVED_KEEP_SLASH
+    };
+    percent_encode(input, set).to_string()
 }
 
 // ---------------------------------------------------------------------------
-// Time helpers (shared with `azure`).
+// Time helpers.
 // ---------------------------------------------------------------------------
-
-/// Broken-down UTC time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UtcTime {
-    pub year: i64,
-    pub month: u32,
-    pub day: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub second: u32,
-    /// 0 = Sunday.
-    pub weekday: u32,
-}
-
-pub(crate) fn utc_from_system_time(t: SystemTime) -> Result<UtcTime, SigV4Error> {
-    let secs = t
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| SigV4Error::TimeOutOfRange)?
-        .as_secs();
-    let secs = i64::try_from(secs).map_err(|_| SigV4Error::TimeOutOfRange)?;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    if year > 9999 {
-        return Err(SigV4Error::TimeOutOfRange);
-    }
-    // `rem` < 86_400 and `(days + 4).rem_euclid(7)` < 7, so the casts are lossless.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(UtcTime {
-        year,
-        month,
-        day,
-        hour: (rem / 3600) as u32,
-        minute: (rem % 3600 / 60) as u32,
-        second: (rem % 60) as u32,
-        weekday: (days + 4).rem_euclid(7) as u32,
-    })
-}
-
-/// Howard Hinnant's `civil_from_days`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// Howard Hinnant's `days_from_civil`.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(m);
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
 
 /// `(x-amz-date "YYYYMMDDTHHMMSSZ", scope date "YYYYMMDD")`.
 fn amz_dates(now: SystemTime) -> Result<(String, String), SigV4Error> {
-    let t = utc_from_system_time(now)?;
+    let t = UtcDateTime::from_system_time(now).ok_or(SigV4Error::TimeOutOfRange)?;
     let date = format!("{:04}{:02}{:02}", t.year, t.month, t.day);
     let full = format!("{date}T{:02}{:02}{:02}Z", t.hour, t.minute, t.second);
     Ok((full, date))
@@ -691,85 +589,14 @@ fn amz_dates(now: SystemTime) -> Result<(String, String), SigV4Error> {
 /// # Errors
 /// [`SigV4Error::InvalidTimestamp`] on any syntax error or a pre-epoch result.
 pub fn parse_rfc3339(input: &str) -> Result<SystemTime, SigV4Error> {
-    let err = || SigV4Error::InvalidTimestamp;
-    let s = input.trim().as_bytes();
-    let num = |range: std::ops::Range<usize>| -> Result<u32, SigV4Error> {
-        let part = s.get(range).ok_or_else(err)?;
-        if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
-            return Err(err());
-        }
-        part.iter()
-            .try_fold(0u32, |acc, b| {
-                acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))
-            })
-            .ok_or_else(err)
-    };
-    if s.len() < 20
-        || s[4] != b'-'
-        || s[7] != b'-'
-        || !matches!(s[10], b'T' | b't' | b' ')
-        || s[13] != b':'
-        || s[16] != b':'
-    {
-        return Err(err());
-    }
-    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(i64::from(year), month)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return Err(err());
-    }
-    let mut i = 19;
-    let mut nanos = 0u32;
-    if s[i] == b'.' {
-        i += 1;
-        let start = i;
-        while i < s.len() && s[i].is_ascii_digit() {
-            if i - start < 9 {
-                nanos = nanos * 10 + u32::from(s[i] - b'0');
-            }
-            i += 1;
-        }
-        if i == start {
-            return Err(err());
-        }
-        for _ in (i - start)..9 {
-            nanos *= 10;
-        }
-    }
-    let offset_secs: i64 = match s.get(i) {
-        Some(b'Z' | b'z') if i + 1 == s.len() => 0,
-        Some(sign @ (b'+' | b'-')) if i + 6 == s.len() && s[i + 3] == b':' => {
-            let (oh, om) = (num(i + 1..i + 3)?, num(i + 4..i + 6)?);
-            if oh > 23 || om > 59 {
-                return Err(err());
-            }
-            let off = i64::from(oh * 3600 + om * 60);
-            if *sign == b'+' { off } else { -off }
-        }
-        _ => return Err(err()),
-    };
-    let days = days_from_civil(i64::from(year), month, day);
-    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
-        - offset_secs;
-    let secs = u64::try_from(secs).map_err(|_| err())?;
+    let nanos = parse_rfc3339_nanos(input, true).ok_or(SigV4Error::InvalidTimestamp)?;
+    let secs =
+        u64::try_from(nanos.div_euclid(1_000_000_000)).map_err(|_| SigV4Error::InvalidTimestamp)?;
+    let subsec =
+        u32::try_from(nanos.rem_euclid(1_000_000_000)).map_err(|_| SigV4Error::InvalidTimestamp)?;
     UNIX_EPOCH
-        .checked_add(Duration::new(secs, nanos))
-        .ok_or_else(err)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 31,
-    }
+        .checked_add(Duration::new(secs, subsec))
+        .ok_or(SigV4Error::InvalidTimestamp)
 }
 
 // ---------------------------------------------------------------------------

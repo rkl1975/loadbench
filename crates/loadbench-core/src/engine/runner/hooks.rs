@@ -137,6 +137,7 @@ pub(super) fn record_pre_dispatch_hook_error(
         req_body,
         &[],
         None,
+        false,
     );
     record_agg_counters(
         &rt.histogram_aggregator,
@@ -857,12 +858,5 @@ pub(super) use imp::{
 };
 
 #[cfg(all(test, not(any(feature = "scripting", feature = "wasm-hooks"))))]
-mod tests {
-    use super::{CompiledStepHooks, HookCompileCtx};
-
-    #[test]
-    fn hook_stubs_are_zero_sized() {
-        assert_eq!(std::mem::size_of::<CompiledStepHooks>(), 0);
-        assert_eq!(std::mem::size_of::<HookCompileCtx<'_>>(), 0);
-    }
-}
+#[path = "hooks_tests.rs"]
+mod tests;

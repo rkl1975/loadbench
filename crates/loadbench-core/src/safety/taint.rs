@@ -350,77 +350,7 @@ impl Redactor {
     /// replacements pull it inside a caller's display limit.
     pub fn scrub_truncated_str(&self, input: &str) -> String {
         let guard = self.global.read().expect("redactor lock poisoned");
-        let variants = guard.variants();
-        let max_v = variants.iter().map(String::len).max().unwrap_or(0);
-        if max_v <= 1 {
-            return scrub_text_with_variants(input, variants, &[]);
-        }
-
-        // `+ 3` accounts for a split trailing UTF-8 char turned into U+FFFD by `from_utf8_lossy`.
-        let mut unsafe_start = input
-            .len()
-            .saturating_sub(max_v.saturating_sub(1).saturating_add(3));
-        while unsafe_start > 0 && !input.is_char_boundary(unsafe_start) {
-            unsafe_start -= 1;
-        }
-
-        #[derive(Clone, Copy)]
-        enum Seg {
-            Orig(usize, usize),
-            Redacted,
-        }
-
-        let mut segments = vec![Seg::Orig(0, input.len())];
-        for variant in variants {
-            let v_len = variant.len();
-            let mut next_segments = Vec::with_capacity(segments.len());
-            for seg in segments {
-                match seg {
-                    Seg::Redacted => next_segments.push(Seg::Redacted),
-                    Seg::Orig(start, end) => {
-                        let mut cur = start;
-                        while let Some(rel) = input[cur..end].find(variant.as_str()) {
-                            let m_start = cur + rel;
-                            let m_end = m_start + v_len;
-                            if m_start > cur {
-                                next_segments.push(Seg::Orig(cur, m_start));
-                            }
-                            next_segments.push(Seg::Redacted);
-                            cur = m_end;
-                        }
-                        if cur < end {
-                            next_segments.push(Seg::Orig(cur, end));
-                        }
-                    }
-                }
-            }
-            segments = next_segments;
-        }
-
-        let mut out = String::with_capacity(input.len().min(unsafe_start + REDACTED.len()));
-        for seg in segments {
-            match seg {
-                Seg::Redacted => out.push_str(REDACTED),
-                Seg::Orig(start, end) => {
-                    if end <= unsafe_start {
-                        out.push_str(&input[start..end]);
-                    } else {
-                        if start < unsafe_start {
-                            let mut safe_end = unsafe_start;
-                            while safe_end > start && !input.is_char_boundary(safe_end) {
-                                safe_end -= 1;
-                            }
-                            out.push_str(&input[start..safe_end]);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        out = scrub_url_userinfo_in_text(&out);
-        out = scrub_query_params_in_text(&out);
-        out = scrub_inline_headers_in_text(&out);
-        out
+        scrub_truncated_text_with_variants(input, guard.variants(), &[])
     }
 
     /// Scrub a URL string: redacts sensitive query parameters (`key`, `api_key`, `token`, `sig`)
@@ -559,6 +489,17 @@ impl<'a> EphemeralTaintGuard<'a> {
         scrub_text_with_variants(input, guard.variants(), self.ephemeral.variants())
     }
 
+    /// Scrub a stream-truncated text payload using both global and ephemeral taints.
+    ///
+    /// Complete matches anywhere in `input` (including matches crossing `unsafe_start`) are
+    /// replaced with `[REDACTED]`, while any unredacted original bytes starting at or after
+    /// `unsafe_start` are discarded so a sliced secret tail cannot leak even if earlier shrinking
+    /// replacements pull it inside a caller's display limit.
+    pub fn scrub_truncated_str(&self, input: &str) -> String {
+        let guard = self.redactor.global.read().expect("redactor lock poisoned");
+        scrub_truncated_text_with_variants(input, guard.variants(), self.ephemeral.variants())
+    }
+
     /// Scrub a URL string using both global and ephemeral taints plus query-param scrubbing.
     pub fn scrub_url(&self, url: &str) -> String {
         self.scrub_str(url)
@@ -591,6 +532,94 @@ impl Drop for EphemeralTaintGuard<'_> {
 
 fn scrub_text_with_variants(input: &str, global: &[String], ephemeral: &[String]) -> String {
     let mut out = apply_variants(input, global, ephemeral);
+    out = scrub_url_userinfo_in_text(&out);
+    out = scrub_query_params_in_text(&out);
+    out = scrub_inline_headers_in_text(&out);
+    out
+}
+
+fn scrub_truncated_text_with_variants(
+    input: &str,
+    global: &[String],
+    ephemeral: &[String],
+) -> String {
+    if global.is_empty() && ephemeral.is_empty() {
+        return scrub_text_with_variants(input, global, ephemeral);
+    }
+
+    // Merge references and sort longest-first so longer encoded variants match before substrings.
+    let mut all: Vec<&str> = Vec::with_capacity(global.len() + ephemeral.len());
+    all.extend(global.iter().map(String::as_str));
+    all.extend(ephemeral.iter().map(String::as_str));
+    all.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    all.dedup();
+
+    let max_v = all.first().map_or(0, |v| v.len());
+    if max_v <= 1 {
+        return scrub_text_with_variants(input, global, ephemeral);
+    }
+
+    // `+ 3` accounts for a split trailing UTF-8 char turned into U+FFFD by `from_utf8_lossy`.
+    let mut unsafe_start = input
+        .len()
+        .saturating_sub(max_v.saturating_sub(1).saturating_add(3));
+    while unsafe_start > 0 && !input.is_char_boundary(unsafe_start) {
+        unsafe_start -= 1;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Seg {
+        Orig(usize, usize),
+        Redacted,
+    }
+
+    let mut segments = vec![Seg::Orig(0, input.len())];
+    for variant in all {
+        let v_len = variant.len();
+        let mut next_segments = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match seg {
+                Seg::Redacted => next_segments.push(Seg::Redacted),
+                Seg::Orig(start, end) => {
+                    let mut cur = start;
+                    while let Some(rel) = input[cur..end].find(variant) {
+                        let m_start = cur + rel;
+                        let m_end = m_start + v_len;
+                        if m_start > cur {
+                            next_segments.push(Seg::Orig(cur, m_start));
+                        }
+                        next_segments.push(Seg::Redacted);
+                        cur = m_end;
+                    }
+                    if cur < end {
+                        next_segments.push(Seg::Orig(cur, end));
+                    }
+                }
+            }
+        }
+        segments = next_segments;
+    }
+
+    let mut out = String::with_capacity(input.len().min(unsafe_start + REDACTED.len()));
+    for seg in segments {
+        match seg {
+            Seg::Redacted => out.push_str(REDACTED),
+            Seg::Orig(start, end) => {
+                if end <= unsafe_start {
+                    out.push_str(&input[start..end]);
+                } else {
+                    if start < unsafe_start {
+                        let mut safe_end = unsafe_start;
+                        while safe_end > start && !input.is_char_boundary(safe_end) {
+                            safe_end -= 1;
+                        }
+                        out.push_str(&input[start..safe_end]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
     out = scrub_url_userinfo_in_text(&out);
     out = scrub_query_params_in_text(&out);
     out = scrub_inline_headers_in_text(&out);

@@ -7,7 +7,12 @@ mod multipart;
 mod shutdown;
 mod types;
 
-pub(crate) use client::{TokioExecutor, TokioIo, build_client_config};
+#[cfg(feature = "protocols")]
+pub(crate) use client::TokioExecutor;
+#[cfg(any(feature = "protocols", feature = "telemetry"))]
+pub(crate) use client::TokioIo;
+#[cfg(any(feature = "protocols", feature = "http3"))]
+pub(crate) use client::build_client_config;
 pub use client::{TransportPool, validate_tls_options};
 pub use cookies::VuCookieJar;
 pub use multipart::{MultipartForm, MultipartPart};

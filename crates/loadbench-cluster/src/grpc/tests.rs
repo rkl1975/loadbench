@@ -9,11 +9,11 @@ use loadbench_core::thresholds::AbortOnEvaluator;
 use tokio::sync::{mpsc, watch};
 use tonic::{Request, Response, Status};
 
-use super::coordinator_state::RegisteredWorker;
-use super::worker_exec::{
-    clamp_optional_u64, execute_worker_spec_run, start_run_max_in_flight, start_run_max_rps,
+use super::coordinator::RegisteredWorker;
+use super::worker::{
+    clamp_optional_u64, execute_worker_spec_run, join_run_task, start_run_max_in_flight,
+    start_run_max_rps,
 };
-use super::worker_session::join_run_task;
 use super::*;
 use crate::coordinator::{ClusterWorkload, OnWorkerDrop, WorkerDropAction};
 use crate::pb::cluster_service_client::ClusterServiceClient;

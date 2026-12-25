@@ -59,12 +59,12 @@ fn cron_parses_wildcards_steps_ranges_lists_and_dow_sunday() {
     // 2026-11-29 is Sunday; 09:30 UTC
     // Days from 1970-01-01 to 2026-11-29: let's verify via UtcDateTime
     let ts_match = 1_795_944_600; // 2026-11-29 09:30:00 UTC? Let's check UtcDateTime directly
-    let dt = UtcDateTime::from_unix_secs(ts_match);
+    let dt = UtcDateTime::from_unix_secs(ts_match).expect("valid timestamp");
     assert_eq!(
         (dt.year, dt.month, dt.day, dt.hour, dt.minute),
         (2026, 11, 29, 9, 30)
     );
-    assert_eq!(dt.dow, 0); // Sunday
+    assert_eq!(dt.weekday, 0); // Sunday
     assert!(expr.matches_utc(ts_match));
 
     // 09:31 does not match */15
@@ -78,7 +78,7 @@ fn cron_next_timestamp_and_duration_advance_accurately() {
     let expr = CronExpr::parse("30 14 * * *").expect("valid cron");
     // 2026-11-29 14:29:15 UTC -> next is 2026-11-29 14:30:00 UTC (45s later)
     let now_secs = 1_795_962_555;
-    let dt = UtcDateTime::from_unix_secs(now_secs);
+    let dt = UtcDateTime::from_unix_secs(now_secs).expect("valid timestamp");
     assert_eq!((dt.hour, dt.minute), (14, 29));
     let next = expr.next_timestamp_after(now_secs).expect("next");
     assert_eq!(next, now_secs + 45);
@@ -97,7 +97,7 @@ fn cron_handles_leap_day_and_rejects_impossible_date() {
     let leap = CronExpr::parse("0 0 29 2 *").expect("valid leap cron");
     // 2026-11-29 00:00:00 UTC -> next Feb 29 is 2028-02-29 00:00:00 UTC
     let next = leap.next_timestamp_after(1_795_910_400).expect("leap next");
-    let dt = UtcDateTime::from_unix_secs(next);
+    let dt = UtcDateTime::from_unix_secs(next).expect("valid timestamp");
     assert_eq!(
         (dt.year, dt.month, dt.day, dt.hour, dt.minute),
         (2028, 2, 29, 0, 0)

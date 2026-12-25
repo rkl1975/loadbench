@@ -25,6 +25,7 @@ use crate::metrics::{CounterDelta, MetricKey, PhaseStamp};
 #[cfg(feature = "protocols")]
 use crate::protocols::{DynamicGrpcClient, ProtocolError, resolve_method_in_pool};
 use crate::safety::{EphemeralTaintGuard, is_sensitive_field_name, is_sensitive_header_name};
+use crate::util::text::truncate_utf8;
 
 #[cfg(feature = "protocols")]
 use super::runtime::CachedGrpcClient;
@@ -135,17 +136,6 @@ pub(super) fn record_agg_counters(
 ) {
     let mut guard = agg.lock().unwrap_or_else(|p| p.into_inner());
     guard.record_counters(stamp, delta);
-}
-
-pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 pub(super) fn taint_step_request_headers(

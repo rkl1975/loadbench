@@ -23,6 +23,8 @@
 //! is never split between workers.
 
 use std::sync::Mutex;
+
+use crate::util::prng::splitmix64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::SeedableRng;
@@ -272,13 +274,6 @@ pub fn worker_seed(base_seed: u64, worker_index: u32) -> u64 {
     splitmix64(
         base_seed.wrapping_add((u64::from(worker_index) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     )
-}
-
-fn splitmix64(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 fn validate_offsets(offsets: &[u64], file_len: u64) -> Result<(), FeederError> {

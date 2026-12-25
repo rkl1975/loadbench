@@ -32,11 +32,11 @@
 //! pointer segments are escaped.
 
 use std::fmt;
-use std::net::IpAddr;
 
 use serde_json::Value;
 
 use super::ValidatedSpec;
+use crate::util::net::{LoopbackOptions, is_loopback_host};
 
 /// Rule id for plaintext `http://` / `ws://` / `grpc://` target, base URL, MCP and collector
 /// endpoints.
@@ -375,7 +375,14 @@ fn classify(raw: &str) -> Option<PlaintextHost<'_>> {
         let parsed = url::Url::parse(&format!("http:{after_colon}")).ok()?;
         parsed.host()?.to_owned()
     };
-    if host_is_loopback(&host) {
+    if is_loopback_host(
+        &host,
+        LoopbackOptions {
+            allow_localhost_subdomains: false,
+            allow_trailing_dot: true,
+            allow_ipv4_mapped: true,
+        },
+    ) {
         return None;
     }
     let printed = match host {
@@ -401,19 +408,6 @@ fn classify(raw: &str) -> Option<PlaintextHost<'_>> {
         host: printed,
         raw_host,
     })
-}
-
-fn host_is_loopback(host: &url::Host<String>) -> bool {
-    match host {
-        url::Host::Domain(name) => {
-            let name = name.strip_suffix('.').unwrap_or(name);
-            name.eq_ignore_ascii_case("localhost")
-        }
-        url::Host::Ipv4(ip) => IpAddr::V4(*ip).is_loopback(),
-        url::Host::Ipv6(ip) => {
-            IpAddr::V6(*ip).is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
 }
 
 /// Parse a literal host (no placeholders) with WHATWG host rules.

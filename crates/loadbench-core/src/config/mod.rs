@@ -60,7 +60,6 @@ pub use types::{
     WsSubprotocol, parse_duration,
 };
 
-use loader::escape_json_pointer;
 pub(crate) use semantics::all_spec_steps;
 
 #[cfg(test)]

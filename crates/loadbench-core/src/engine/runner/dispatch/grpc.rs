@@ -20,9 +20,10 @@ use crate::protocols::{
     grpc_code_to_status_class,
 };
 use crate::safety::EphemeralTaintGuard;
+use crate::util::text::truncate_utf8;
 
 use super::super::helpers::{
-    AtomicCounterGuard, record_step_error, taint_step_request_headers, truncate_utf8, wait_for_stop,
+    AtomicCounterGuard, record_step_error, taint_step_request_headers, wait_for_stop,
 };
 use super::super::hooks::{HookRequest, btree_to_header_map};
 use super::super::runtime::{CachedGrpcClient, GrpcRuntimeState, GrpcTarget, RunnerRuntime};
@@ -199,11 +200,14 @@ pub(super) async fn execute_grpc_step_smoke(
                 make_body_snip: |guard: &EphemeralTaintGuard<'_>| {
                     if let Some(json) = &outcome_ref.response_json {
                         serde_json::to_string(json).ok().map(|s| {
-                            let trunc = truncate_utf8(&s, 1024);
-                            guard.scrub_str(trunc)
+                            let scrubbed = guard.scrub_str(&s);
+                            truncate_utf8(&scrubbed, 1024).to_owned()
                         })
                     } else if !outcome_ref.status_message.is_empty() {
-                        Some(guard.scrub_str(truncate_utf8(&outcome_ref.status_message, 1024)))
+                        Some(
+                            truncate_utf8(&guard.scrub_str(&outcome_ref.status_message), 1024)
+                                .to_owned(),
+                        )
                     } else {
                         None
                     }

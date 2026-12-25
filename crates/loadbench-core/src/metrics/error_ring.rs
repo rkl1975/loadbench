@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::safety::taint::{EphemeralTaintGuard, Redactor};
+use crate::util::text::truncate_utf8_with_ellipsis;
 
 /// Default maximum number of error records retained in the ring buffer.
 pub const DEFAULT_ERROR_RING_CAPACITY: usize = 64;
@@ -256,20 +257,7 @@ fn scrub_and_truncate_utf8_snippet(
     }
     let raw = String::from_utf8_lossy(bytes);
     let scrubbed = scrub(&raw);
-    truncate_utf8_snippet(scrubbed.as_bytes(), max_bytes)
-}
-
-fn truncate_utf8_snippet(bytes: &[u8], max_bytes: usize) -> String {
-    if max_bytes == 0 || bytes.is_empty() {
-        return String::new();
-    }
-    if bytes.len() <= max_bytes {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let slice = &bytes[..max_bytes];
-    let mut text = String::from_utf8_lossy(slice).into_owned();
-    text.push_str("...");
-    text
+    truncate_utf8_with_ellipsis(&scrubbed, max_bytes, false)
 }
 
 #[cfg(test)]

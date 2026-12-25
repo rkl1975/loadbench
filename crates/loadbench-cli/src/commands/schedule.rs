@@ -8,5 +8,4 @@ pub use args::ScheduleArgs;
 pub use loop_runner::execute_schedule;
 
 #[cfg(test)]
-#[path = "schedule_tests.rs"]
 mod tests;

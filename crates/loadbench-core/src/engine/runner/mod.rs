@@ -777,6 +777,7 @@ async fn bind_iteration_feeders(
                         request_body: None,
                         response_headers: &[],
                         response_body: None,
+                        response_body_truncated: false,
                     },
                     taint_guard,
                 );

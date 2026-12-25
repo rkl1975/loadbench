@@ -286,6 +286,7 @@ pub(super) async fn execute_http_step_iteration(
                 resp_hdrs,
                 resp_body_bytes: Some(&resp.body),
                 err_resp_body: Some(&resp.body),
+                resp_body_truncated: false,
                 json_body,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -307,6 +308,7 @@ pub(super) async fn execute_http_step_iteration(
             message: err.to_string(),
             resp_hdrs: Vec::new(),
             resp_body: None,
+            resp_body_truncated: false,
         },
     };
     exec.finish_outcome(

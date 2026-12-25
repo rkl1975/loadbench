@@ -137,6 +137,7 @@ pub(super) fn record_pre_dispatch_hook_error(
         req_body,
         &[],
         None,
+        false,
     );
     record_agg_counters(
         &rt.histogram_aggregator,

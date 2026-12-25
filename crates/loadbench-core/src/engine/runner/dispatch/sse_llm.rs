@@ -391,6 +391,11 @@ pub(super) async fn execute_sse_step_iteration(
                 .or_else(|| json_body.as_ref().and_then(|v| serde_json::to_vec(v).ok()))
                 .or_else(|| summary.events.last().map(|ev| ev.data.to_vec()));
             let resp_body_bytes = sse_resp_body_vec.as_deref();
+            // `protocols/sse.rs` caps `raw_error_body` at 4096 bytes.
+            let resp_body_truncated = summary
+                .raw_error_body
+                .as_ref()
+                .is_some_and(|b| b.len() >= 4096);
             StepOutcome::Success(StepSuccessOutcome {
                 latencies: PrimaryLatencies::Single(summary.stream_duration),
                 status_class: StatusClass::from_status(Some(status)),
@@ -403,6 +408,7 @@ pub(super) async fn execute_sse_step_iteration(
                 resp_hdrs,
                 resp_body_bytes,
                 err_resp_body: resp_body_bytes,
+                resp_body_truncated,
                 json_body,
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -433,6 +439,7 @@ pub(super) async fn execute_sse_step_iteration(
             message: err.to_string(),
             resp_hdrs: Vec::new(),
             resp_body: None,
+            resp_body_truncated: false,
         },
     };
     exec.finish_outcome(

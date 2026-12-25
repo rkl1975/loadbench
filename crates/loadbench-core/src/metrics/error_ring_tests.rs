@@ -20,6 +20,7 @@ fn ring_buffer_strictly_bounded_evicts_oldest() {
                 request_body: None,
                 response_headers: &[],
                 response_body: None,
+                response_body_truncated: false,
             },
             &redactor,
         );
@@ -74,6 +75,7 @@ fn ring_buffer_redacts_headers_tokens_query_params_and_bodies_before_serializati
             request_body: Some(req_body.as_bytes()),
             response_headers: &resp_headers,
             response_body: Some(resp_body),
+            response_body_truncated: false,
         },
         &guard,
     );
@@ -131,6 +133,7 @@ fn ring_buffer_redacts_llm_provider_credential_headers() {
             request_body: Some(br#"{"model":"m"}"#),
             response_headers: &resp_headers,
             response_body: Some(resp_body),
+            response_body_truncated: false,
         },
         &guard,
     );
@@ -168,6 +171,7 @@ fn zero_capacity_ring_stores_nothing() {
             request_body: None,
             response_headers: &[],
             response_body: None,
+            response_body_truncated: false,
         },
         &redactor,
     );
@@ -197,6 +201,7 @@ fn snippet_cap_cannot_leak_secret_prefix_sliced_by_truncation() {
             request_body: Some(body.as_bytes()),
             response_headers: &[],
             response_body: Some(body.as_bytes()),
+            response_body_truncated: false,
         },
         &guard,
     );
@@ -239,6 +244,7 @@ fn snapshot_since_tracks_cursor_bursts_and_wraparound() {
                 request_body: None,
                 response_headers: &[],
                 response_body: None,
+                response_body_truncated: false,
             },
             &redactor,
         );
@@ -287,10 +293,88 @@ fn ring_buffer_truncates_multibyte_utf8_cleanly_without_replacement_char() {
             request_body: Some("a🦀b".as_bytes()), // 1 + 4 + 1 bytes
             response_headers: &[],
             response_body: None,
+            response_body_truncated: false,
         },
         &redactor,
     );
 
     let snap = ring.snapshot();
     assert_eq!(snap[0].request_body_snippet.as_deref(), Some("a..."));
+}
+
+#[test]
+fn ring_buffer_scrubs_upstream_truncated_body_without_leaking_tail_prefix() {
+    let ring = ErrorRingBuffer::new(4);
+    let redactor = Redactor::new();
+    let long_secret = format!("long_ring_secret_{}", "a".repeat(111)); // 128 bytes
+    let tail_global = "tail_global_secret_crossing_4096_cap";
+    let tail_ephemeral = "tail_ephem_secret_crossing_4096_cap";
+    assert!(redactor.add_global_secret(&long_secret));
+    assert!(redactor.add_global_secret(tail_global));
+
+    let mut guard = redactor.ephemeral_guard();
+    assert!(guard.add_ephemeral_secret(tail_ephemeral));
+
+    // 31 * 128 = 3968 bytes -> shrinks to 31 * 10 = 310 bytes after redaction.
+    // + 118 bytes padding = 4086 bytes -> 428 bytes after redaction.
+    // + 10-byte prefix of tail secret sliced at byte 4096 -> sits at bytes 428..438,
+    // well inside the 1024-byte ErrorRingBuffer snippet cap.
+    let build_sliced = |tail: &str| {
+        let mut raw = long_secret.repeat(31);
+        raw.push_str(&"x".repeat(4096 - raw.len() - 10));
+        raw.push_str(tail);
+        raw[..4096].to_string()
+    };
+
+    let sliced_global = build_sliced(tail_global);
+    ring.record(
+        RawErrorSample {
+            scenario: "ws",
+            step: "upgrade",
+            method: "WS",
+            url: "ws://127.0.0.1/ws",
+            status: Some(401),
+            error: "HTTP 401",
+            request_headers: &[],
+            request_body: None,
+            response_headers: &[],
+            response_body: Some(sliced_global.as_bytes()),
+            response_body_truncated: true,
+        },
+        &redactor,
+    );
+
+    let sliced_ephem = build_sliced(tail_ephemeral);
+    ring.record_with_guard(
+        RawErrorSample {
+            scenario: "sse",
+            step: "stream",
+            method: "GET",
+            url: "http://127.0.0.1/sse",
+            status: Some(500),
+            error: "HTTP 500",
+            request_headers: &[],
+            request_body: None,
+            response_headers: &[],
+            response_body: Some(sliced_ephem.as_bytes()),
+            response_body_truncated: true,
+        },
+        &guard,
+    );
+
+    let snap = ring.snapshot();
+    assert_eq!(snap.len(), 2);
+    let snip_global = snap[0].response_body_snippet.as_deref().unwrap();
+    assert!(
+        !snip_global.contains(&tail_global[..6]),
+        "global tail prefix leaked in record(): {snip_global}"
+    );
+    assert!(snip_global.contains(REDACTED));
+
+    let snip_ephem = snap[1].response_body_snippet.as_deref().unwrap();
+    assert!(
+        !snip_ephem.contains(&tail_ephemeral[..6]),
+        "ephemeral tail prefix leaked in record_with_guard(): {snip_ephem}"
+    );
+    assert!(snip_ephem.contains(REDACTED));
 }

@@ -32,6 +32,10 @@ pub struct RawErrorSample<'a> {
     pub request_body: Option<&'a [u8]>,
     pub response_headers: &'a [(String, String)],
     pub response_body: Option<&'a [u8]>,
+    /// True when `response_body` was already truncated upstream (e.g., 4096-byte WS upgrade
+    /// or SSE error body cap), so scrubbing must use `scrub_truncated_str` to discard any
+    /// unredacted tail that could contain a sliced secret prefix.
+    pub response_body_truncated: bool,
 }
 
 /// Redacted error record stored in [`ErrorRingBuffer`].
@@ -148,7 +152,11 @@ impl ErrorRingBuffer {
         });
         let resp_snippet = sample.response_body.filter(|b| !b.is_empty()).map(|b| {
             scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| {
-                redactor.scrub_str(raw)
+                if sample.response_body_truncated {
+                    redactor.scrub_truncated_str(raw)
+                } else {
+                    redactor.scrub_str(raw)
+                }
             })
         });
 
@@ -176,7 +184,13 @@ impl ErrorRingBuffer {
             scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| guard.scrub_str(raw))
         });
         let resp_snippet = sample.response_body.filter(|b| !b.is_empty()).map(|b| {
-            scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| guard.scrub_str(raw))
+            scrub_and_truncate_utf8_snippet(b, self.max_snippet_bytes, |raw| {
+                if sample.response_body_truncated {
+                    guard.scrub_truncated_str(raw)
+                } else {
+                    guard.scrub_str(raw)
+                }
+            })
         });
 
         let record = ErrorRecord {

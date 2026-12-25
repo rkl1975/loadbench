@@ -210,6 +210,7 @@ pub(super) fn record_step_error(
     req_body: Option<&[u8]>,
     resp_hdrs: &[(String, String)],
     resp_body: Option<&[u8]>,
+    resp_body_truncated: bool,
 ) {
     record_step_error_with_count(
         rt,
@@ -226,6 +227,7 @@ pub(super) fn record_step_error(
         req_body,
         resp_hdrs,
         resp_body,
+        resp_body_truncated,
     );
 }
 
@@ -245,6 +247,7 @@ pub(super) fn record_step_error_with_count(
     req_body: Option<&[u8]>,
     resp_hdrs: &[(String, String)],
     resp_body: Option<&[u8]>,
+    resp_body_truncated: bool,
 ) {
     if increment_failed {
         rt.http_req_failed.fetch_add(1, Ordering::Relaxed);
@@ -264,6 +267,7 @@ pub(super) fn record_step_error_with_count(
             request_body: req_body,
             response_headers: resp_hdrs,
             response_body: resp_body,
+            response_body_truncated: resp_body_truncated,
         },
         taint_guard,
     );

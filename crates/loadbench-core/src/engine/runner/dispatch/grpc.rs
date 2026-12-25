@@ -273,6 +273,7 @@ pub(super) async fn execute_grpc_step_iteration(
                     None,
                     &[],
                     None,
+                    false,
                 );
                 exec.rt.feeder_exhausted_error.store(true, Ordering::SeqCst);
                 exec.rt.shutdown_signal.trigger_graceful_stop();
@@ -429,6 +430,7 @@ pub(super) async fn execute_grpc_step_iteration(
                 resp_hdrs,
                 resp_body_bytes,
                 err_resp_body: resp_body_bytes,
+                resp_body_truncated: false,
                 json_body: call.response_json.clone(),
                 hook_taint_json_override: None,
                 hook_body_override: None,
@@ -456,6 +458,7 @@ pub(super) async fn execute_grpc_step_iteration(
             message: err.to_string(),
             resp_hdrs: Vec::new(),
             resp_body: None,
+            resp_body_truncated: false,
         },
     };
     exec.finish_outcome(

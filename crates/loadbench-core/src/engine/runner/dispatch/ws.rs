@@ -459,6 +459,7 @@ pub(super) async fn execute_ws_step_iteration(
                 resp_hdrs,
                 resp_body_bytes,
                 err_resp_body,
+                resp_body_truncated: false,
                 json_body,
                 hook_taint_json_override,
                 hook_body_override,
@@ -496,6 +497,9 @@ pub(super) async fn execute_ws_step_iteration(
             message: message.clone(),
             resp_hdrs: header_map_to_pairs(headers),
             resp_body: body_snippet.as_deref().map(str::as_bytes),
+            // `protocols/ws.rs` slices upgrade error bodies at 4096 bytes and
+            // `String::from_utf8_lossy` never shrinks length.
+            resp_body_truncated: body_snippet.as_deref().is_some_and(|s| s.len() >= 4096),
         },
         Err(WsAttemptError::Protocol(ref err)) => StepOutcome::ProtocolError {
             status: None,
@@ -503,6 +507,7 @@ pub(super) async fn execute_ws_step_iteration(
             message: err.to_string(),
             resp_hdrs: Vec::new(),
             resp_body: None,
+            resp_body_truncated: false,
         },
     };
     exec.finish_outcome(

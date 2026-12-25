@@ -2,15 +2,20 @@
 //! connection pooling, `cookie_store`, multipart bodies, cold-handshake timings, and timeouts.
 
 mod client;
+mod cookies;
 mod multipart;
 mod shutdown;
 mod types;
 
-pub(crate) use client::{
-    TokioExecutor, TokioIo, build_client_config, build_client_config_with_resolver,
-};
+#[cfg(feature = "protocols")]
+pub(crate) use client::TokioExecutor;
+#[cfg(any(feature = "protocols", feature = "telemetry"))]
+pub(crate) use client::TokioIo;
+#[cfg(any(feature = "protocols", feature = "http3"))]
+pub(crate) use client::build_client_config;
 pub use client::{TransportPool, validate_tls_options};
-pub use multipart::{MultipartForm, MultipartPart, VuCookieJar};
+pub use cookies::VuCookieJar;
+pub use multipart::{MultipartForm, MultipartPart};
 pub use shutdown::ShutdownController;
 pub use types::{
     HandshakeTimings, HttpProtocol, MAX_RESPONSE_BODY_BYTES, PoolMode, RequestBody, TimeoutPhase,

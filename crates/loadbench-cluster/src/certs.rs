@@ -154,6 +154,7 @@ pub fn generate_ca(
 }
 
 /// Generate a leaf certificate signed by `ca_params` / `ca_key`.
+// allow-public-api: called by loadbench-cluster integration tests (authz_tests.rs, rpc_authz_matrix.rs)
 pub fn generate_leaf_cert(
     ca_params: &CertificateParams,
     ca_key: &KeyPair,
@@ -322,6 +323,7 @@ pub fn generate_cluster_pki_in_memory(
 
 /// Generate a complete cluster mTLS PKI (`ca`, `coordinator`, and N `worker` certs)
 /// and write them to `out_dir`.
+// allow-public-api: called by loadbench-cluster integration tests
 pub fn write_cluster_certs(
     out_dir: &Path,
     coordinator_sans: &[String],

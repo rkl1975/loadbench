@@ -1,3 +1,7 @@
+use std::net::{IpAddr, SocketAddr};
+
+use url::Url;
+
 use super::*;
 
 #[test]

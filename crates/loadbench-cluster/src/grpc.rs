@@ -1,20 +1,18 @@
 //! `tonic` gRPC coordinator server and worker client with mandatory mTLS,
 //! CA-pinned join tokens, `3x` heartbeat dead-man lease, and separate control RPCs.
 
-mod coordinator_dispatch;
-mod coordinator_state;
+mod coordinator;
 mod retry;
 mod service;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 #[cfg(test)]
 mod tests;
-mod worker_exec;
-mod worker_session;
+mod worker;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use coordinator_state::{CoordinatorState, CoordinatorTlsConfig};
+pub use coordinator::{CoordinatorState, CoordinatorTlsConfig};
 pub use retry::{
     ConnectRetryConfig, connect_coordinator_client, connect_coordinator_client_with_retry,
     is_transient_connect_error,
@@ -25,16 +23,14 @@ pub use telemetry::{
     CompiledCoordinatorTelemetry, CoordinatorTelemetryConfig, CoordinatorTelemetryHandle,
 };
 #[cfg(feature = "protocols")]
-pub use worker_exec::resolve_spec_proto_bundle;
-pub use worker_exec::{
+pub use worker::resolve_spec_proto_bundle;
+pub use worker::{
+    ClientCertReloadState, WorkerRuntimeState, WorkerSessionOptions,
     apply_phase_allocations_to_worker_spec, apply_slice_to_worker_spec, fetch_feeder_bundle,
     fetch_feeder_bundle_with_session, fetch_proto_bundle, fetch_proto_bundle_with_session,
     fetch_verified_proto_bundle, fetch_verified_proto_bundle_with_session,
-    fetch_wasm_module_with_session,
-};
-pub use worker_session::{
-    ClientCertReloadState, WorkerRuntimeState, WorkerSessionOptions, run_worker_session,
-    run_worker_session_with_options, run_worker_session_with_retry,
+    fetch_wasm_module_with_session, run_worker_session, run_worker_session_with_options,
+    run_worker_session_with_retry,
 };
 
 pub(crate) fn unix_ms_now() -> u64 {

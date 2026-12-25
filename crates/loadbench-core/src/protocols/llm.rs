@@ -20,8 +20,11 @@
 //! are passed through lower-cased.
 
 mod accumulator;
+pub mod conversation;
 mod decoder;
 mod observer;
+pub mod request;
+pub mod tools;
 mod types;
 
 pub use crate::config::{LlmCustomPaths, LlmProfile};

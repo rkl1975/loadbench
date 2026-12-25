@@ -11,6 +11,7 @@ use crate::json::RunReport;
 /// Render a [`RunReport`] as a GitHub-flavored Markdown PR summary, scrubbing all
 /// strings via `redactor`.
 #[must_use]
+// allow-public-api: re-exported at loadbench_report::render_run_summary and tested in v1_contract
 pub fn render_run_summary(report: &RunReport, redactor: &Redactor) -> String {
     let r = report.scrubbed(redactor);
     let mut md = String::new();

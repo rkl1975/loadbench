@@ -95,6 +95,7 @@ impl SecretSet {
 
     /// Attach additional resolved env-var taint secrets (never exposed in `SharedVars`).
     #[must_use]
+    // allow-public-api: called by loadbench-cluster integration tests (data_sync_tests.rs, worker_reset_tests.rs)
     pub fn with_taint_secrets(mut self, secrets: Vec<String>) -> Self {
         self.taint_secrets = secrets;
         self
@@ -360,6 +361,7 @@ impl WorkerSecretStore {
 
     /// Load the current `arc-swap` taint value set lock-free.
     #[must_use]
+    // allow-public-api: called by loadbench-cluster integration tests (data_sync_tests.rs, worker_reset_tests.rs)
     pub fn current_taints(&self) -> Arc<BTreeSet<String>> {
         self.taint_values.load_full()
     }

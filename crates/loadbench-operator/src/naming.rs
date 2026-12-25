@@ -1,9 +1,5 @@
 //! Stable names, labels, ports, and Secret keys shared by every reconciler.
 
-/// CRD API group.
-pub const GROUP: &str = "loadbench.dev";
-/// CRD API version.
-pub const VERSION: &str = "v1alpha1";
 /// Server-side apply field manager.
 pub const FIELD_MANAGER: &str = "loadbench-operator";
 

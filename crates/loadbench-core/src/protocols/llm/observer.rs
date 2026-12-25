@@ -56,6 +56,7 @@ impl LlmObserver {
 
     /// Build the outcome once the stream ended.
     #[must_use]
+    // allow-public-api: used by llm_integration
     pub fn into_outcome(self, profile: LlmProfile, end: StreamEnd) -> LlmCallOutcome {
         self.outcome(profile, end)
     }

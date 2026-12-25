@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -8,16 +10,20 @@ use super::dispatch::{
     StepOutcome, StepPostOutcome, StepSuccessOutcome, account_step_outcome,
 };
 use super::init::register_step_sensitive_headers;
+use super::metrics_rec::{dispatch_lag_p99_ms, record_dispatch_lag};
+use super::schedule_util::build_phase_schedule;
 use super::*;
 use crate::config::{ConfigError, ExecutorKind, ExtractFailurePolicy, PhaseConfig};
 use crate::engine::lifecycle::ShutdownSignal;
+use crate::engine::pacer::PhaseSchedule;
 #[cfg(any(feature = "protocols", feature = "http3"))]
 use crate::metrics::MetricKey;
-use crate::metrics::StatusClass;
 use crate::metrics::histogram::new_u64_aggregate;
+use crate::metrics::{PhaseStamp, StatusClass};
 #[cfg(feature = "protocols")]
 use crate::protocols::ProtocolConnector;
-use crate::transport::ShutdownController;
+use crate::safety::{Redactor, SsrfPolicy};
+use crate::transport::{ShutdownController, TransportConfig};
 
 #[test]
 fn think_time_parses_all_distributions_and_samples_non_negative() {
@@ -2294,7 +2300,7 @@ fn smoke_snippet_scrubs_secret_spanning_truncation_boundary() {
     for cap in [512usize, 1024usize] {
         let prefix = "x".repeat(cap - 10);
         let body = format!("{prefix}{token}_after");
-        let snip = super::helpers::scrub_and_truncate_smoke_bytes(&guard, body.as_bytes(), cap)
+        let snip = super::taint_rec::scrub_and_truncate_smoke_bytes(&guard, body.as_bytes(), cap)
             .expect("non-empty body must produce snippet");
         assert!(snip.len() <= cap, "snippet exceeded cap {cap}");
         assert!(
@@ -2308,7 +2314,7 @@ fn smoke_snippet_scrubs_secret_spanning_truncation_boundary() {
     }
 
     assert!(
-        super::helpers::scrub_and_truncate_smoke_bytes(&guard, b"", 512).is_none(),
+        super::taint_rec::scrub_and_truncate_smoke_bytes(&guard, b"", 512).is_none(),
         "empty body must return None"
     );
 }

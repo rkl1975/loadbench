@@ -12,7 +12,7 @@
 //! ```
 //!
 //! `Content-Length` is empty when zero. `Date` is always empty because `x-ms-date` is set.
-//! Call [`strip_azure_auth_headers`] before re-signing (e.g. on a same-origin redirect).
+//! Strip Azure Shared Key auth headers before re-signing (e.g. on a same-origin redirect).
 
 use std::fmt;
 use std::time::SystemTime;
@@ -279,7 +279,8 @@ pub fn rfc1123(now: SystemTime) -> Result<String, AzureSignError> {
 
 /// Remove Shared Key authentication headers (`authorization`, `x-ms-date`, `x-ms-version`)
 /// so the request can be re-signed.
-pub fn strip_azure_auth_headers(headers: &mut HeaderMap) {
+#[cfg(test)]
+pub(crate) fn strip_azure_auth_headers(headers: &mut HeaderMap) {
     headers.remove(AUTHORIZATION);
     headers.remove(X_MS_DATE);
     headers.remove(X_MS_VERSION);

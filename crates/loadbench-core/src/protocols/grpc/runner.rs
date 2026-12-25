@@ -58,6 +58,7 @@ pub struct GrpcRunSummary {
 
 /// Run a concurrent dynamic gRPC unary scenario through [`ProtocolConnector`],
 /// recording per-RPC latency into `Histogram<u64>`.
+// allow-public-api: re-exported at loadbench_core::protocols::grpc::run_grpc_scenario and used by grpc_integration
 pub async fn run_grpc_scenario(
     connector: Arc<ProtocolConnector>,
     pool: DescriptorPool,

@@ -2,7 +2,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
 
-/// `base64("test-key-not-real")` — a fake, low-entropy key.
+/// `base64("test-key-not-real")` - a fake, low-entropy key.
 const KEY_B64: &str = "dGVzdC1rZXktbm90LXJlYWw=";
 
 fn creds() -> AzureSharedKeyCredentials {

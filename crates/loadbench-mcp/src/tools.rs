@@ -1,11 +1,16 @@
 //! MCP tool definitions, async `run_id` registry, and sandboxed tool handlers.
 
-mod handlers_analysis;
-mod handlers_run;
+mod control;
+mod diff;
+mod dispatch;
+mod find_limit;
 mod registry;
+mod replay;
+mod run;
 mod schemas;
+mod validate;
 
-pub use handlers_run::dispatch_tool;
+pub use dispatch::dispatch_tool;
 pub use registry::{RunRegistry, RunStatus};
 pub use schemas::{all_tools, get_tool_by_name};
 

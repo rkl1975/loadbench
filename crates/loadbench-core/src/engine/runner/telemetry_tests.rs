@@ -1,4 +1,4 @@
-use super::imp::{TelemetryRunHandle, TelemetryRuntime};
+use super::stub::{TelemetryRunHandle, TelemetryRuntime};
 
 #[test]
 fn telemetry_stubs_are_zero_sized() {

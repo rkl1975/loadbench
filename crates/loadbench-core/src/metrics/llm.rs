@@ -126,7 +126,7 @@ impl LlmTelemetrySummary {
     #[must_use]
     pub fn tool_call_valid_rate(&self) -> Option<f64> {
         (self.tool_calls_total > 0)
-            .then(|| self.tool_calls_valid as f64 / self.tool_calls_total as f64)
+            .then_some(self.tool_calls_valid as f64 / self.tool_calls_total as f64)
     }
 
     /// Token throughput (tokens/sec) for `kind` (`input`, `output` or `cached`).

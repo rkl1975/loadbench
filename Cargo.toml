@@ -17,7 +17,7 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-license-file = "LICENSE"
+license = "Apache-2.0"
 homepage = "https://loadbench.dev"
 repository = "https://github.com/rkl1975/loadbench"
 

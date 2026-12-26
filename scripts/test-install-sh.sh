@@ -4,7 +4,7 @@
 # Builds fake releases under a temp dir and points install.sh at them, two ways:
 #   * through the test-only LOADBENCH_INSTALL_TEST_BASE_URL=file://... hook (real curl, file://);
 #   * through a fake `curl` on PATH that serves the same files for the real
-#     https://github.com/... and https://api.github.com/... URLs, so the production HTTPS code
+#     https://github.com/... release and redirect URLs, so the production HTTPS code
 #     path (HTTP status handling, curl hardening flags, latest-tag resolution) runs offline too.
 # The repository pin (LOADBENCH_REPO rejection) and the cosign signer identity are exercised
 # unchanged; cosign itself is replaced by a stub that reports a configurable `cosign version`
@@ -78,7 +78,7 @@ COSIGN_PATH="${FAKE_COSIGN_DIR}:${NOCOSIGN_PATH}"
 
 # Stub curl for the HTTPS code path. Appends its argv (one call per line) to FAKE_CURL_LOG and
 # serves https://github.com/<owner>/<repo>/releases/download/<tag>/<name> from
-# ${FAKE_CURL_ROOT}/<tag>/<name> and the latest-release API from ${FAKE_CURL_ROOT}/latest.json.
+# ${FAKE_CURL_ROOT}/<tag>/<name> and the latest-release redirect from ${FAKE_CURL_ROOT}/latest_tag.
 # Missing files answer HTTP 404. FAKE_CURL_CODE_FOR=<name> + FAKE_CURL_CODE=<code> answers that
 # asset with another HTTP status; FAKE_CURL_RC_FOR=<name> + FAKE_CURL_RC=<n> fails it with curl
 # exit <n> (DNS/TLS/timeout stand-in).
@@ -100,9 +100,18 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "${url}" in
-  https://api.github.com/repos/*/releases/latest)
-    name="latest.json"
-    src="${FAKE_CURL_ROOT:?}/latest.json"
+  https://github.com/*/releases/latest)
+    name="latest_tag"
+    src="${FAKE_CURL_ROOT:?}/latest_tag"
+    if [ ! -f "${src}" ]; then
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
+    if [ -n "${wfmt}" ]; then
+      tag="$(cat "${src}")"
+      printf 'https://github.com/rkl1975/loadbench/releases/tag/%s' "${tag}"
+    fi
+    exit 0
     ;;
   https://github.com/*/releases/download/*)
     rest="${url#https://github.com/*/releases/download/}"
@@ -571,25 +580,25 @@ run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_R
 check "https: archive download timeout (curl exit 28) aborts" "$(rc_is 1)"
 check "https: archive download timeout installs nothing" "$(not_installed "${CASE}")"
 
-# Latest-release resolution through the (fake) GitHub API, including tag validation.
+# Latest-release resolution through the (fake) GitHub redirect URL, including tag validation.
 ROOT_LATEST="${WORK}/rel-latest-root"
 cp -R "${ROOT_HAPPY}" "${ROOT_LATEST}"
-printf '{\n  "url": "x",\n  "tag_name": "%s",\n  "name": "x"\n}\n' "${TAG}" > "${ROOT_LATEST}/latest.json"
+printf '%s' "${TAG}" > "${ROOT_LATEST}/latest_tag"
 
 next_case
 run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_LATEST}" -- --allow-unsigned --install-dir "${CASE}/bin"
-check "https: latest resolves through the API and installs" "$(rc_is 0)"
+check "https: latest resolves through the redirect URL and installs" "$(rc_is 0)"
 check "https: latest install is the archive payload" "$(installed "${CASE}")"
-check "https: API call uses hardened curl" "$(curl_hardened "${CASE}")"
+check "https: redirect lookup uses hardened curl" "$(curl_hardened "${CASE}")"
 
 for bad_tag in "../../evil" "v1/2" "v1..2"; do
   ROOT_BADLATEST="${WORK}/rel-badlatest-${n}"
   mkdir -p "${ROOT_BADLATEST}"
-  printf '{"tag_name": "%s"}\n' "${bad_tag}" > "${ROOT_BADLATEST}/latest.json"
+  printf '%s' "${bad_tag}" > "${ROOT_BADLATEST}/latest_tag"
   next_case
   run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_BADLATEST}" -- --allow-unsigned --install-dir "${CASE}/bin"
-  check "https: latest tag_name '${bad_tag}' from the API is rejected" "$(rc_is 1)"
-  check "https: latest tag_name '${bad_tag}' is reported" "$(out_has "invalid release tag")"
+  check "https: latest tag '${bad_tag}' from the redirect URL is rejected" "$(rc_is 1)"
+  check "https: latest tag '${bad_tag}' is reported" "$(out_has "invalid release tag")"
 done
 
 echo

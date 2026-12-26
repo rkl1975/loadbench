@@ -168,19 +168,22 @@ jobs:
           # since it may embed input bytes) and sanitizer SUMMARY lines only. Hex dumps, Base64
           # inputs and assertion messages are never kept.
           {
-            grep -E '^[[:space:]]*#[0-9]+ ' fuzz-run.log \
-              | sed -E 's/[^[:print:]]//g' | cut -c1-200 | head -n 40 || true
-            grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log | head -n 1 || true
-            grep -E '^SUMMARY: ' fuzz-run.log | sed -E 's/[^[:print:]]//g' | cut -c1-200 | head -n 3 || true
+            grep -E '^[[:space:]]*#[0-9]+ 0x[0-9a-f]+ ' fuzz-run.log \
+              | sed -E 's/[^[:print:]]//g' | tr -d '`' | cut -c1-200 | head -n 40 || true
+            grep -E "^thread '[^']+' (\([0-9]+\) )?panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log \
+              | grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" | tr -d '`' | head -n 1 || true
+            grep -E '^SUMMARY: ' fuzz-run.log | sed -E 's/[^[:print:]]//g' | tr -d '`' | cut -c1-200 | head -n 3 || true
           } > crash-report/trace.txt
           # Crash signature for issue de-duplication: target + crash kind + panic location + the
           # top 3 project frames (addresses, offsets and symbol hashes stripped; sanitizer,
           # libFuzzer, libc and std/core/alloc panic machinery skipped) + sanitizer summary kind.
-          panic_loc=$(grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log \
-            | head -n 1 | sed -E 's/^panicked at //' || true)
-          top_frames=$(grep -E '^[[:space:]]*#[0-9]+ ' fuzz-run.log \
-            | sed -nE 's/^[[:space:]]*#[0-9]+ (0x[0-9a-f]+ )?in ([^ ]+).*/\2/p' \
+          panic_loc=$(grep -E "^thread '[^']+' (\([0-9]+\) )?panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log \
+            | grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" \
+            | head -n 1 | sed -E 's/^panicked at //' | tr -d '`' || true)
+          top_frames=$(grep -E '^[[:space:]]*#[0-9]+ 0x[0-9a-f]+ ' fuzz-run.log \
+            | sed -nE 's/^[[:space:]]*#[0-9]+ 0x[0-9a-f]+ in ([^ ]+).*/\1/p' \
             | sed -E 's/::h[0-9a-f]{16}$//' \
+            | sed -E 's/[^[:print:]]//g' | tr -d '`' \
             | grep -vE '^(_|<unknown>|std::|core::|alloc::|<(std|core|alloc)::|fuzzer::|libfuzzer_sys::|LLVMFuzzer|rust_fuzzer_test_input|rust_panic|rust_begin_unwind|panic_abort::|main$|abort$|raise$|gsignal$)' \
             | head -n 3 | paste -sd ';' - || true)
           summary_kind=$(grep -oE '^SUMMARY: [A-Za-z]+: [A-Za-z_-]+' fuzz-run.log | head -n 1 || true)
@@ -281,9 +284,18 @@ jobs:
             short=${sha:0:12}
             marker="fuzz-signature: ${sig}"
 
-            # 1. Exact crash input already tracked (issue body or a comment): nothing to add.
-            dup_input=$(gh issue list --state open --label fuzz --search "${sha} in:body,comments" \
-              --json number --jq '.[0].number // empty')
+            # 1. Exact crash input already tracked by bot-authored body/comment on an open fuzz
+            # issue containing a fuzz-signature marker (ignores comments from external users).
+            dup_input=$(gh issue list --state open --label fuzz --search "${sha} in:body,comments" --limit 50 \
+              --json number,author,body,comments | jq -r --arg s "${sha}" '
+                [.[] | select(
+                  (.author.login == "github-actions[bot]" or .author.login == "app/github-actions")
+                  and (.body | contains("fuzz-signature:"))
+                  and (
+                    (.body | contains($s))
+                    or any(.comments[]?; (.author.login == "github-actions[bot]" or .author.login == "app/github-actions") and (.body | contains($s)))
+                  )
+                )][0].number // empty')
             if [ -n "$dup_input" ]; then
               echo "Crash input ${short} already tracked in #${dup_input}; skipping."
               continue
@@ -293,7 +305,8 @@ jobs:
             existing="${filed[$sig]:-}"
             if [ -z "$existing" ]; then
               existing=$(gh issue list --state open --label fuzz --search "${sig} in:body" --limit 50 \
-                --json number,body | jq -r --arg m "$marker" '[.[] | select(.body | contains($m))][0].number // empty')
+                --json number,author,body | jq -r --arg m "$marker" '
+                  [.[] | select((.author.login == "github-actions[bot]" or .author.login == "app/github-actions") and (.body | contains($m)))][0].number // empty')
             fi
             if [ -n "$existing" ]; then
               jq -r '"Another crash input with the same signature was found.\n\nKind: `\(.kind)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)"' \
@@ -303,10 +316,18 @@ jobs:
               continue
             fi
 
-            # 3. New signature: open an issue. Body: target, signature, digest, size, run link and
-            # the sanitized trace only; never raw input.
-            jq -r --arg tc "$FUZZ_TOOLCHAIN" '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nPanic location: `\(.panic_location)`\nTop frames: `\(.top_frames)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nThe crash input is not attached (it never leaves the runner). To reproduce, run the target locally over the corpus (`cargo +\($tc) fuzz run \(.target) fuzz/corpus/\(.target)`), or start a manual Fuzz run and use the signature and trace in its redacted crash-report artifact to narrow the input; see fuzz/README.md."' \
-              "$r" > body.md
+            # 3. New signature: open an issue. For security-boundary targets, omit panic location,
+            # top frames, and stack trace from the public issue so untriaged details stay private.
+            case "$target" in
+              fuzz_ssrf_ip|fuzz_wasm_hook|fuzz_mcp_sandbox|fuzz_auth_jwt_sigv4|fuzz_cluster_proto|fuzz_replay_and_http_auth)
+                jq -r '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nThis target covers a security boundary, so panic location, stack frames, and trace details are omitted from the public issue pending private triage. If you suspect a vulnerability, report it privately per SECURITY.md."' \
+                  "$r" > body.md
+                ;;
+              *)
+                jq -r --arg tc "$FUZZ_TOOLCHAIN" '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nPanic location: `\(.panic_location)`\nTop frames: `\(.top_frames)`\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nSanitized stack trace (truncated):\n\n```\n\(.trace)\n```\n\nThe crash input is not attached (it never leaves the runner). To reproduce, run the target locally over the corpus (`cargo +\($tc) fuzz run \(.target) fuzz/corpus/\(.target)`), or start a manual Fuzz run and use the signature and trace in its redacted crash-report artifact to narrow the input; see fuzz/README.md."' \
+                  "$r" > body.md
+                ;;
+            esac
             url=$(gh issue create --title "fuzz: ${kind} in ${target} (${sig})" --label fuzz --body-file body.md)
             echo "Opened ${url}"
             filed[$sig]="${url##*/}"

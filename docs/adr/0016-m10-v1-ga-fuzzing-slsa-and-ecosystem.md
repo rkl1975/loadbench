@@ -8,6 +8,8 @@
 - **Related Issues / PRs:** Milestone `#10` (M10 / `v1.0.0`), Epics `#157`, `#160`, `#163`
 - **Affected Subsystems:** `Cargo.toml` (`exclude = ["fuzz"]`), `schemas/loadbench-spec.v1.json`, `loadbench-report`, `loadbench-cli` (`main.rs`, `commands/run.rs`), `Dockerfile.operator`, `.github/workflows/` (`ci.yml`, `fuzz.yml`, `stage.yml`, `release.yml`, `site.yml`), `fuzz/` (new isolated crate), `install.sh`, `SECURITY.md`, `docs/site/`
 
+> **v1.0.0 Implementation Note:** SLSA Build provenance shipped at **L2** (L3 is planned via an isolated reusable workflow; see [`SECURITY.md`](../../SECURITY.md)). `loadbench validate --strict` lints for unpinned remote feeders are deferred to `1.1` (see [`docs/compatibility-v1.md`](../compatibility-v1.md)).
+
 ---
 
 ## 1. Context and Problem Statement

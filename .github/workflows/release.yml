@@ -20,7 +20,7 @@ name: Promote Stage to Prod
 #   ancestor of `main`, and verify-before-sign pins `--source-ref refs/heads/main`. Dispatch
 #   stage.yml from main.
 # - `stage-manifest.json` is resolved by the `resolve` job BEFORE any checkout; `promote` checks
-#   out the exact Stage commit (`stage_sha`) so Formula/loadbench.rb renders from the commit that
+#   out the exact Stage commit (`stage_sha`) so packaging/homebrew/loadbench.rb.tmpl renders from the commit that
 #   was built, and re-checks that the downloaded manifest still names the same commit and digests.
 # - Non-attested Stage files are checked against the checked-out Stage commit: `install.sh` must
 #   be byte-identical to the repository `install.sh`, and `v1.json` / `loadbench-spec.v1.json` to
@@ -80,6 +80,7 @@ jobs:
   resolve:
     name: Validate inputs & resolve Stage manifest
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read # download stage-manifest.json from the Stage release
     outputs:
@@ -184,6 +185,7 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: read # pull the Stage GHCR images by digest
@@ -242,6 +244,7 @@ jobs:
     name: Promote Immutable Stage Build to Prod
     needs: [resolve, scan]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment: production
     permissions:
       contents: write # read Stage release, create Prod release + upload assets
@@ -374,7 +377,7 @@ jobs:
               -e "s/__SHA256_MACOS_X64__/${SHA_MAC_X64}/g" \
               -e "s/__SHA256_LINUX_ARM64__/${SHA_LINUX_ARM64}/g" \
               -e "s/__SHA256_LINUX_X64__/${SHA_LINUX_X64}/g" \
-              Formula/loadbench.rb > prod-dist/loadbench.rb
+              packaging/homebrew/loadbench.rb.tmpl > prod-dist/loadbench.rb
             FORMULA_READY="true"
           else
             echo "Partial target Stage release detected; skipping Homebrew formula generation."
@@ -533,6 +536,7 @@ jobs:
     # Pre-releases (version contains '-') never update the tap.
     if: inputs.dry_run != true && needs.promote.outputs.formula_ready == 'true' && needs.resolve.outputs.prerelease != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: production
     permissions:
       contents: read # GITHUB_TOKEN is not used to push; the tap is pushed with HOMEBREW_TAP_TOKEN

@@ -3,7 +3,8 @@ name = "loadbench-cli"
 version.workspace = true
 edition.workspace = true
 publish = false
-license-file.workspace = true
+description = "Single-binary loadbench CLI for local, CI/CD, TUI, dashboard, MCP, and cluster load testing."
+license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 

@@ -143,13 +143,13 @@ async fn spawn_h3_app_server(
                         "/login" => (
                             StatusCode::OK,
                             serde_json::json!({
-                                "token": "sec_h3_tok_12345",
+                                "token": "demo-h3-val-12345",
                                 "user": "alice",
                             })
                             .to_string(),
                         ),
                         "/profile" => {
-                            let ok = auth.as_deref() == Some("Bearer sec_h3_tok_12345");
+                            let ok = auth.as_deref() == Some("Bearer demo-h3-val-12345");
                             (
                                 if ok {
                                     StatusCode::OK
@@ -189,7 +189,7 @@ async fn spawn_h3_app_server(
                         "/partial_secret" => (
                             StatusCode::BAD_REQUEST,
                             serde_json::json!({
-                                "token": "partial_h3_secret_777",
+                                "token": "demo-h3-part-777",
                             })
                             .to_string(),
                         ),
@@ -297,7 +297,7 @@ scenarios:
             .lock()
             .unwrap()
             .iter()
-            .any(|h| h.as_deref() == Some("Bearer sec_h3_tok_12345"))
+            .any(|h| h.as_deref() == Some("Bearer demo-h3-val-12345"))
     );
 
     // HistogramAggregator must record both `<step>` and `<step>:quic_handshake` series.
@@ -572,7 +572,7 @@ scenarios:
     assert!(!partial_res.summary.errors.is_empty());
     let serialized_errors = serde_json::to_string(&partial_res.summary.errors).unwrap();
     assert!(
-        !serialized_errors.contains("partial_h3_secret_777"),
+        !serialized_errors.contains("demo-h3-part-777"),
         "secret leaked into ErrorRingBuffer: {serialized_errors}"
     );
     assert!(serialized_errors.contains(REDACTED));

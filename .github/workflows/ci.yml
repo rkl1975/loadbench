@@ -13,7 +13,7 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Least privilege: the workflow-level token has no scopes; each job asks for `contents: read` only.
 permissions: {}
@@ -30,6 +30,7 @@ jobs:
   rust-all:
     name: Rust (all-features, fmt)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -83,8 +84,9 @@ jobs:
 
   rust-slim:
     name: Rust (no-default-features)
-    if: ${{ inputs.mode == 'full' }}
+    if: ${{ github.event_name == 'push' || inputs.mode == 'full' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -124,8 +126,9 @@ jobs:
 
   feature-clippy:
     name: Rust (feature-clippy)
-    if: ${{ inputs.mode == 'full' }}
+    if: ${{ github.event_name == 'push' || inputs.mode == 'full' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -219,6 +222,7 @@ jobs:
   security:
     name: Security (gitleaks, deny, fuzz deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       # workflow_dispatch only: gitleaks scans the checked-out history and needs no PR API access.
       # Add `pull-requests: read` here if a `pull_request` trigger is enabled after the repository

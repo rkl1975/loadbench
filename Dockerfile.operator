@@ -15,9 +15,16 @@ RUN --mount=type=cache,id=loadbench-cargo-registry-${TARGETARCH:-default},target
     --mount=type=cache,id=loadbench-operator-target-${TARGETARCH:-default},target=/src/target,sharing=locked \
     RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --release --locked -p loadbench-operator --bin loadbench-operator \
-    && cp target/release/loadbench-operator /loadbench-operator
+    && cp target/release/loadbench-operator /loadbench-operator \
+    && (! ldd /loadbench-operator 2>&1 | grep -q '=>')
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+LABEL org.opencontainers.image.title="loadbench-operator" \
+      org.opencontainers.image.description="Kubernetes CRD operator for distributed loadbench LoadTest and LoadTestCluster resources" \
+      org.opencontainers.image.url="https://loadbench.dev" \
+      org.opencontainers.image.source="https://github.com/rkl1975/loadbench" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /loadbench-operator /usr/local/bin/loadbench-operator
+COPY --from=build /src/LICENSE /src/NOTICE /src/THIRD_PARTY_LICENSES.txt /licenses/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/loadbench-operator"]

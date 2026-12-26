@@ -10,7 +10,7 @@
 
 ## 1. Context and Problem Statement
 
-A 6-agent independent cross-model codebase review (3x Opus 5.5 + 3x Gemini 4 Neon) identified structural friction that slows down both human engineers and AI coding agents while hiding real security and verification blind spots:
+A 6-agent independent cross-model codebase review identified structural friction that slows down both human engineers and AI coding agents while hiding real security and verification blind spots:
 
 1. **Monolith files with dense inline `#[cfg(feature)]` gates and inline tests:** `crates/loadbench-core/src/engine/runner.rs` (~12k lines, 269+ feature gates), `crates/loadbench-cluster/src/grpc.rs` (~5.7k lines), `crates/loadbench-core/src/config/mod.rs` (~4.7k lines), `crates/loadbench-cli/src/commands/cluster.rs` (~3.5k lines), `crates/loadbench-mcp/src/sandbox.rs` (~2.8k lines), and `crates/loadbench-cli/src/ui/mod.rs` (~2.8k lines) exceed single-read context budgets and force mirrored edits across duplicated dispatch paths (`execute_iteration` vs `run_smoke`).
 2. **Hidden sync contracts and live drift:** `fuzz/Cargo.toml` enables zero optional features on `loadbench-mcp` and `loadbench-cluster`, silently compiling stubbed `#[cfg(not(feature = "..."))]` paths in fuzz targets; CI skips `bans` and `sources` on `fuzz/deny.toml`; `loadbench-cluster` still derives `Debug` on several secret-bearing protobuf messages and structs; `loadbench-operator` defaults `--image` to `:1.0.0` (missing the `v` prefix published by `release.yml`); and prose docs drifted from canonical manifests and ADRs.

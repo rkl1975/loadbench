@@ -516,11 +516,11 @@ scenarios:
         hooks:
           before_request:
             script: |
-              req.set_var("auth_token", "tok_secret_leak_123");
+              req.set_var("auth_token", "demo-hook-val-123");
               "continue"
           after_response:
             script: |
-              resp.abort("aborting because tok_secret_leak_123 failed");
+              resp.abort("aborting because demo-hook-val-123 failed");
       - name: "never_reached"
         get: "/skipped-middle"
 "#
@@ -532,7 +532,7 @@ scenarios:
     let (eff_a, ssrf_a) = build_policy(&spec_a, None);
     let dns_a = Arc::new(DnsResolver::new(DnsMode::Cache).unwrap());
     let redactor_a = Redactor::new();
-    redactor_a.add_env_secrets([("API_SECRET_KEY", "tok_secret_leak_123")]);
+    redactor_a.add_env_secrets([("API_SECRET_KEY", "demo-hook-val-123")]);
     let runner_a = ScenarioRunner::new_with_options(
         spec_a,
         eff_a,
@@ -550,7 +550,7 @@ scenarios:
     assert!(!res_a.summary.errors.is_empty());
     let err_msg = &res_a.summary.errors[0].error;
     assert!(
-        !err_msg.contains("tok_secret_leak_123"),
+        !err_msg.contains("demo-hook-val-123"),
         "AbortIteration leaked secret: {err_msg}"
     );
     assert!(err_msg.contains(REDACTED), "expected [REDACTED]: {err_msg}");

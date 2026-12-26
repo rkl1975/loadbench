@@ -1,7 +1,13 @@
 # syntax=docker/dockerfile:1
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+LABEL org.opencontainers.image.title="loadbench-operator" \
+      org.opencontainers.image.description="Kubernetes CRD operator for distributed loadbench LoadTest and LoadTestCluster resources" \
+      org.opencontainers.image.url="https://loadbench.dev" \
+      org.opencontainers.image.source="https://github.com/rkl1975/loadbench" \
+      org.opencontainers.image.licenses="Apache-2.0"
 ARG TARGETARCH
 COPY stage-operator-bins/${TARGETARCH}/loadbench-operator /usr/local/bin/loadbench-operator
+COPY LICENSE NOTICE THIRD_PARTY_LICENSES.txt /licenses/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/loadbench-operator"]

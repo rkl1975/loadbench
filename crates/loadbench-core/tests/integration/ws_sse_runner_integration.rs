@@ -172,7 +172,7 @@ async fn spawn_ws_app_server() -> (SocketAddr, Arc<WsTestStats>, tokio::task::Jo
                                 let b64_msg = base64::engine::general_purpose::STANDARD
                                     .encode(b"binary-secret-payload");
                                 serde_json::json!({
-                                    "token": "ws_secret_tok_12345",
+                                    "token": "demo-ws-val-12345",
                                     "b64": b64_msg,
                                     "echo": txt.as_str(),
                                 })
@@ -182,7 +182,7 @@ async fn spawn_ws_app_server() -> (SocketAddr, Arc<WsTestStats>, tokio::task::Jo
                                     "path": req_path,
                                     "auth": seen_auth,
                                     "echo": txt.as_str(),
-                                    "secret_leak": "ws_secret_tok_12345",
+                                    "secret_leak": "demo-ws-val-12345",
                                 })
                                 .to_string()
                             };
@@ -336,7 +336,7 @@ scenarios:
         .as_deref()
         .expect("ws smoke snippet");
     assert!(
-        !snip0.contains("ws_secret_tok_12345"),
+        !snip0.contains("demo-ws-val-12345"),
         "secret token leaked in smoke snippet: {snip0}"
     );
     assert!(snip0.contains(REDACTED));
@@ -633,10 +633,7 @@ scenarios:
     );
     for err in &res.summary.errors {
         let snip = err.response_body_snippet.as_deref().unwrap_or("");
-        assert!(
-            !snip.contains("ws_secret_tok_12345"),
-            "leaked secret: {snip}"
-        );
+        assert!(!snip.contains("demo-ws-val-12345"), "leaked secret: {snip}");
         assert!(snip.contains(REDACTED));
     }
     server.abort();

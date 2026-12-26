@@ -280,20 +280,24 @@ resolve_version() {
     exit 1
   fi
 
-  local api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  local api_json tag
-  api_json="$(curl_get -fsSL "${api_url}")" \
-    || { echo "error: failed to query ${api_url}" >&2; exit 1; }
-  tag="$(printf '%s\n' "${api_json}" | awk '
-    /"tag_name"[[:space:]]*:/ && !found {
-      sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "")
-      sub(/".*/, "")
-      print
-      found=1
-    }
-  ')"
+  local latest_url="https://github.com/${REPO}/releases/latest"
+  local effective_url lower_effective lower_prefix tag
+  effective_url="$(curl_get -fsSLI -o /dev/null -w '%{url_effective}' "${latest_url}")" \
+    || { echo "error: failed to resolve latest release from ${latest_url}" >&2; exit 1; }
+  lower_effective="$(printf '%s' "${effective_url}" | tr '[:upper:]' '[:lower:]')"
+  lower_prefix="$(printf 'https://github.com/%s/releases/tag/' "${REPO}" | tr '[:upper:]' '[:lower:]')"
+  case "${lower_effective}" in
+    "${lower_prefix}"*) tag="${effective_url:${#lower_prefix}}" ;;
+    *)
+      echo "error: failed to resolve latest release tag from ${latest_url}" >&2
+      exit 1
+      ;;
+  esac
+  tag="${tag%%\?*}"
+  tag="${tag%%#*}"
+  tag="${tag%/}"
   if [ -z "${tag}" ]; then
-    echo "error: failed to resolve latest release tag from ${api_url}" >&2
+    echo "error: failed to resolve latest release tag from ${latest_url}" >&2
     exit 1
   fi
   validate_tag "${tag}" || exit 1

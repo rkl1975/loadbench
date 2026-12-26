@@ -56,7 +56,7 @@ shasum -a 256 --ignore-missing -c SHA256SUMS.txt      # macOS</code></pre>
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$' \
   SHA256SUMS.txt</code></pre>
-<p>A passing check, followed by a passing checksum check, means the archive is the one the release workflow published. Each archive also has its own bundle (<code>&lt;archive&gt;.tar.gz.bundle</code>), and so do the release copy of <code>install.sh</code> (<code>install.sh.bundle</code>) and every SBOM file (<code>&lt;sbom&gt;.json.bundle</code>). Verify them the same way, with the file as the last argument. <code>install.sh</code> runs the <code>SHA256SUMS.txt</code> check by default (pass <code>--allow-unsigned</code> to opt out for legacy/private releases or missing <code>cosign</code>).</p>
+<p>A passing check, followed by a passing checksum check, means the archive is the one the release workflow published. Each archive also has its own bundle (<code>&lt;archive&gt;.tar.gz.bundle</code>), and so do the release copy of <code>install.sh</code> (<code>install.sh.bundle</code>) and every SBOM file (<code>&lt;sbom&gt;.json.bundle</code>). Verify them the same way, with the file as the last argument. <code>install.sh</code> runs this Cosign verification of <code>SHA256SUMS.txt</code> by default (pass <code>--allow-unsigned</code> to opt out of Cosign only; SHA-256 checksum verification always runs).</p>
 <p>Do not loosen the identity pin to a prefix or wildcard: a signature from any other workflow, branch or repository must fail.</p>
 
 <h2 id="images">3. Container image signatures</h2>
@@ -103,7 +103,7 @@ gh attestation verify "oci://ghcr.io/rkl1975/loadbench@$DIGEST" \
 </main>
 <footer class="site-footer">
 <div class="wrap">
-<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>loadbench v1.0.0. Apache-2.0; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
 <p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
 </div>
 </footer>

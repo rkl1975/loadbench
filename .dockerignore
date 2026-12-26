@@ -4,3 +4,9 @@
 *spec*.md
 SPEC.md
 .DS_Store
+certs/
+*.key
+*.pem
+.env
+.env.*
+fuzz/target

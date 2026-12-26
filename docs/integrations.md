@@ -91,8 +91,8 @@ loadbench ui --bind 127.0.0.1:9090 --runs-dir ~/.loadbench/runs
   ```
   Generate the operator cert with `loadbench certs --operators alice` (see [Distributed Cluster](./distributed-cluster.md#upgrading-from-v07-regenerate-your-mtls-certificates)). Known limitation: `recent_errors` (the error tail) is empty for cluster runs.
 - **Security Hardening:**
-  - Refuses to bind non-loopback addresses without `--bearer-token` / `LOADBENCH_UI_TOKEN` (exits `3`); the same applies to `coordinator --ui-bind`, whose token flag is `--ui-bearer-token` (also `LOADBENCH_UI_TOKEN`). The coordinator's UI Host allowlist flag is `--ui-allow-hosts` (not `--allow-hosts`, which is the workload SSRF allowlist).
-  - The bearer token is handed to the browser in the URL fragment (`http://host:9090/#token=<TOKEN>`). Fragments are not sent to the server or written to access logs; the page keeps the token in memory, strips it from the address bar, and sends it as `Authorization: Bearer` on `fetch` calls (the SSE stream authenticates separately because `EventSource` cannot set headers).
+  - Refuses to bind non-loopback addresses without `--bearer-token` / `LOADBENCH_UI_TOKEN` or OIDC (`--oidc-issuer` / `--jwks-url` / `--oidc-audience`), and requires TLS (`--tls-cert` / `--tls-key` for `loadbench ui`; `--ui-tls-cert` / `--ui-tls-key` for `coordinator --ui-bind`) unless `--allow-insecure-http` / `--ui-allow-insecure-http` is passed (exits `3`). The coordinator's UI Host allowlist flag is `--ui-allow-hosts` (not `--allow-hosts`, which is the workload SSRF allowlist).
+  - The bearer token is handed to the browser in the URL fragment (`https://host:9090/#token=<TOKEN>`). Fragments are not sent to the server or written to access logs; the page keeps the token in memory, strips it from the address bar, and sends it as `Authorization: Bearer` on `fetch` calls (the SSE stream authenticates separately because `EventSource` cannot set headers).
   - Enforces `Host`/`Origin` validation (`403`) and an ephemeral CSRF token header on all mutating endpoints (`POST /api/scale`, `POST /api/pause`, `POST /api/resume`, `POST /api/stop`, `tag`, `pin-baseline`) even on `127.0.0.1`.
 
 ---

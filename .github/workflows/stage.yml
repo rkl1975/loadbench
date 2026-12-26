@@ -66,6 +66,7 @@ jobs:
   plan:
     name: Plan Stage Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -139,6 +140,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_macos == 'true'
     runs-on: macos-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write # attest-build-provenance (Sigstore OIDC)
@@ -186,7 +188,7 @@ jobs:
             rm -rf "${STAGE_DIR}"
             mkdir -p "${STAGE_DIR}"
             cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
-            cp LICENSE README.md "${STAGE_DIR}/"
+            cp LICENSE NOTICE THIRD_PARTY_LICENSES.txt README.md "${STAGE_DIR}/"
             chmod +x "${STAGE_DIR}/loadbench"
             tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
@@ -246,6 +248,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write # attest-build-provenance (Sigstore OIDC)
@@ -301,7 +304,7 @@ jobs:
           rm -rf "${STAGE_DIR}" dist provenance
           mkdir -p "${STAGE_DIR}" dist provenance
           cp "target/${TARGET}/release/loadbench" "${STAGE_DIR}/loadbench"
-          cp LICENSE README.md "${STAGE_DIR}/"
+          cp LICENSE NOTICE THIRD_PARTY_LICENSES.txt README.md "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/loadbench"
           tar -czf "dist/${ARCHIVE}" "${STAGE_DIR}"
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
@@ -381,6 +384,7 @@ jobs:
     needs: [plan, build_linux]
     if: needs.plan.outputs.build_container == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write # push image + attestation to GHCR
@@ -482,6 +486,8 @@ jobs:
           tags: |
             ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.sha_tag }}
             ${{ steps.meta.outputs.image_ref }}:stage
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Generate container SPDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -519,6 +525,7 @@ jobs:
     needs: [plan, build_linux]
     if: needs.plan.outputs.build_container == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write # push image + attestation to GHCR
@@ -620,6 +627,8 @@ jobs:
           tags: |
             ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.sha_tag }}
             ${{ steps.meta.outputs.image_ref }}:stage
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Generate operator container SPDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -657,6 +666,7 @@ jobs:
     needs: [plan, build_macos, build_linux, package_container, package_operator_container]
     if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.build_macos.result == 'success' || needs.build_macos.result == 'skipped') && (needs.build_linux.result == 'success' || needs.build_linux.result == 'skipped') && (needs.package_container.result == 'success' || needs.package_container.result == 'skipped') && (needs.package_operator_container.result == 'success' || needs.package_operator_container.result == 'skipped') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write # create the Stage pre-release + upload assets
     steps:

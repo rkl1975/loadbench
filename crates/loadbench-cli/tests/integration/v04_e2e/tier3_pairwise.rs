@@ -984,8 +984,7 @@ async fn t3_10_mcp_plus_grpc_descriptor_set_workspace_jail_and_redactor() {
     tmp.write_file("protos/svc.binpb", pool.encode_to_vec());
 
     let (grpc_addr, _p, _cap, grpc_srv) =
-        spawn_mock_orders_grpc_server(ReflectionMode::None, Some("mcp_api_key_secret_310".into()))
-            .await;
+        spawn_mock_orders_grpc_server(ReflectionMode::None, Some("demo-grpc-val-310".into())).await;
 
     let mut client = McpStdioClient::spawn(
         &[
@@ -995,7 +994,7 @@ async fn t3_10_mcp_plus_grpc_descriptor_set_workspace_jail_and_redactor() {
             "--env-allow",
             "API_KEY",
         ],
-        &[("API_KEY", "mcp_api_key_secret_310")],
+        &[("API_KEY", "demo-grpc-val-310")],
         None,
     );
 
@@ -1053,7 +1052,7 @@ scenarios:
     assert_eq!(results["status"], "completed", "results={results}");
     let res_text = results.to_string();
     assert!(
-        !res_text.contains("mcp_api_key_secret_310"),
+        !res_text.contains("demo-grpc-val-310"),
         "API_KEY leaked in MCP get_results! {res_text}"
     );
     assert!(

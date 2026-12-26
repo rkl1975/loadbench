@@ -1048,7 +1048,7 @@ async fn sec027_remote_sidecar_caps_newline_free_line_carry() {
     };
 
     let bad_store = HttpRangeStore::new(
-        &format!("http://127.0.0.1:{}/huge_line.csv", srv.addr.port()),
+        format!("http://127.0.0.1:{}/huge_line.csv", srv.addr.port()),
         policy.clone(),
     )
     .unwrap();
@@ -1061,7 +1061,7 @@ async fn sec027_remote_sidecar_caps_newline_free_line_carry() {
     );
 
     let ok_store = HttpRangeStore::new(
-        &format!("http://127.0.0.1:{}/normal.csv", srv.addr.port()),
+        format!("http://127.0.0.1:{}/normal.csv", srv.addr.port()),
         policy,
     )
     .unwrap();

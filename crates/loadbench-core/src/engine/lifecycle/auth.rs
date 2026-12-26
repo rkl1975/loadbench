@@ -83,6 +83,7 @@ pub async fn start_auth_refresh(
 
     let target = target_base.to_string();
     let handle = tokio::spawn(async move {
+        let mut consecutive_failures: u32 = 0;
         loop {
             tokio::select! {
                 biased;
@@ -96,9 +97,15 @@ pub async fn start_auth_refresh(
                         .run_once(&target, &pool, ssrf_policy.as_ref(), &shared_vars, &redactor)
                         .await
                     {
-                        Ok(d) => d,
-                        // Best-effort: keep the previous token and retry on the base cadence.
-                        Err(_) => source.retry_interval(),
+                        Ok(d) => {
+                            consecutive_failures = 0;
+                            d
+                        }
+                        // Best-effort: keep the previous token and back off on repeated errors.
+                        Err(_) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            source.retry_backoff(consecutive_failures)
+                        }
                     };
                 }
             }
@@ -106,6 +113,91 @@ pub async fn start_auth_refresh(
     });
 
     Ok(AuthRefresher { stop_tx, handle })
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+struct LoadedJwtKey {
+    key: Arc<JwtSigningKey>,
+    sha256: [u8; 32],
+}
+
+/// Reloadable JWT signing key backed by [`SecretFileSource`].
+///
+/// Pre-loaded sources (MCP / ADR-0022 one-shot snapshots) stay pinned with zero filesystem I/O.
+/// Reloadable sources re-read the key on each assertion refresh, compare SHA-256 content hashes,
+/// and parse the replacement before swapping so corrupt or missing files fail closed without
+/// overwriting the last valid key.
+struct ReloadableJwtKey {
+    alg: JwtAlg,
+    path: String,
+    secret_files: SecretFileSource,
+    loaded: std::sync::Mutex<LoadedJwtKey>,
+}
+
+impl ReloadableJwtKey {
+    fn load_initial(
+        path: String,
+        alg: JwtAlg,
+        secret_files: SecretFileSource,
+        redactor: &Redactor,
+    ) -> Result<Self, LifecycleError> {
+        let pem = secret_files
+            .read(&path)
+            .map_err(|e| auth_error("jwt_assertion", redactor.scrub_str(&e.to_string())))?;
+        let key = JwtSigningKey::from_pem(&pem, alg)
+            .map_err(|e| auth_error("jwt_assertion", redactor.scrub_str(&e.to_string())))?;
+        let sha256 = sha256_bytes(&pem);
+        Ok(Self {
+            alg,
+            path,
+            secret_files,
+            loaded: std::sync::Mutex::new(LoadedJwtKey {
+                key: Arc::new(key),
+                sha256,
+            }),
+        })
+    }
+
+    fn current_or_reload(&self, redactor: &Redactor) -> Result<Arc<JwtSigningKey>, LifecycleError> {
+        if !self.secret_files.supports_reload() {
+            let guard = self
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Ok(Arc::clone(&guard.key));
+        }
+        let pem = self
+            .secret_files
+            .read(&self.path)
+            .map_err(|e| auth_error("jwt_assertion", redactor.scrub_str(&e.to_string())))?;
+        let digest = sha256_bytes(&pem);
+        {
+            let guard = self
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.sha256 == digest {
+                return Ok(Arc::clone(&guard.key));
+            }
+        }
+        let new_key = Arc::new(
+            JwtSigningKey::from_pem(&pem, self.alg)
+                .map_err(|e| auth_error("jwt_assertion", redactor.scrub_str(&e.to_string())))?,
+        );
+        let mut guard = self
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.key = Arc::clone(&new_key);
+        guard.sha256 = digest;
+        Ok(new_key)
+    }
 }
 
 /// A compiled auth token strategy.
@@ -119,8 +211,8 @@ enum AuthTokenSource {
         fallback: Duration,
     },
     Jwt {
-        cfg: JwtAssertionConfig,
-        key: Arc<JwtSigningKey>,
+        cfg: Box<JwtAssertionConfig>,
+        key: ReloadableJwtKey,
         ttl: Duration,
         fallback: Duration,
     },
@@ -161,17 +253,18 @@ impl AuthTokenSource {
             }));
         }
         if let Some(cfg) = &auth.jwt_assertion {
-            let alg =
-                JwtAlg::parse(&cfg.alg).map_err(|e| auth_error("jwt_assertion", e.to_string()))?;
-            let pem = secret_files
-                .read(&cfg.private_key_path)
-                .map_err(|e| auth_error("jwt_assertion", e.to_string()))?;
-            let key = JwtSigningKey::from_pem(&pem, alg)
-                .map_err(|e| auth_error("jwt_assertion", e.to_string()))?;
+            let alg = JwtAlg::parse(&cfg.alg)
+                .map_err(|e| auth_error("jwt_assertion", redactor.scrub_str(&e.to_string())))?;
+            let key = ReloadableJwtKey::load_initial(
+                cfg.private_key_path.clone(),
+                alg,
+                secret_files.clone(),
+                redactor,
+            )?;
             let ttl = cfg.ttl_duration()?;
             return Ok(Some(Self::Jwt {
-                cfg: cfg.clone(),
-                key: Arc::new(key),
+                cfg: Box::new(cfg.clone()),
+                key,
                 ttl,
                 fallback: base_interval.unwrap_or_else(|| refresh_fraction(ttl)),
             }));
@@ -179,12 +272,16 @@ impl AuthTokenSource {
         Ok(None)
     }
 
-    fn retry_interval(&self) -> Duration {
+    fn retry_backoff(&self, consecutive_failures: u32) -> Duration {
         match self {
             Self::Step { interval, .. } => *interval,
             Self::OAuth2 { fallback, .. } | Self::Jwt { fallback, .. } => {
-                // Retry failed acquisitions sooner than the steady-state cadence.
-                (*fallback / 4).max(Duration::from_secs(1))
+                // Retry transient failures promptly, then back off exponentially up to 30s.
+                let base =
+                    (*fallback / 4).clamp(Duration::from_millis(100), Duration::from_secs(1));
+                let cap = (*fallback).clamp(Duration::from_secs(1), Duration::from_secs(30));
+                let shift = consecutive_failures.saturating_sub(1).min(10);
+                base.saturating_mul(1u32 << shift).min(cap)
             }
         }
     }
@@ -265,6 +362,7 @@ impl AuthTokenSource {
                 ttl,
                 fallback,
             } => {
+                let signing_key = key.current_or_reload(redactor)?;
                 let subject = cfg.subject.as_deref().unwrap_or(&cfg.issuer);
                 let claims = build_assertion_claims(
                     &cfg.issuer,
@@ -275,7 +373,7 @@ impl AuthTokenSource {
                     None,
                 );
                 let assertion = Zeroizing::new(
-                    sign_jwt(cfg.kid.as_deref(), &claims, key)
+                    sign_jwt(cfg.kid.as_deref(), &claims, &signing_key)
                         .map_err(|e| auth_error("jwt_assertion", e.to_string()))?,
                 );
                 if let Some(token_url) = &cfg.token_url {

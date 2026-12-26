@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -756,6 +757,188 @@ async fn gcs_token_response_accepts_pq_sized_jwt_and_rejects_over_64kib() {
     let err = store_over.get_range(0, 2).await.unwrap_err().to_string();
     assert!(err.contains("exceeds maximum allowed size"), "{err}");
     assert!(!err.contains("gcs-over-"), "token leaked: {err}");
+}
+
+struct TempCredFile {
+    path: std::path::PathBuf,
+}
+
+impl TempCredFile {
+    fn new(contents: &[u8]) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "loadbench-gcs-rot-{}-{id}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temp SA json");
+        Self { path }
+    }
+
+    fn overwrite(&self, contents: &[u8]) {
+        std::fs::write(&self.path, contents).expect("overwrite temp SA json");
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempCredFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn rsa_pkcs1_pem() -> String {
+    let pkcs8 = STANDARD.decode(RING_TEST_RSA_PKCS8_B64).unwrap();
+    // PKCS#8 header for rsaEncryption is 26 bytes; remainder is PKCS#1 RSAPrivateKey DER.
+    let b64 = STANDARD.encode(&pkcs8[26..]);
+    let label = ["RSA", "PRIVATE", "KEY"].join(" ");
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn extract_assertion_from_form(body: &[u8]) -> String {
+    let text = std::str::from_utf8(body).unwrap();
+    url::form_urlencoded::parse(text.as_bytes())
+        .find(|(k, _)| k == "assertion")
+        .map(|(_, v)| v.into_owned())
+        .expect("assertion form field")
+}
+
+#[tokio::test]
+async fn gs_service_account_rotates_credentials_file_fails_closed_on_invalid_and_recovers() {
+    use loadbench_core::safety::{JwtAlg, JwtSigningKey, decode_unverified_header, verify_jws};
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_srv = Arc::clone(&counter);
+    let responder: Responder = Arc::new(move |req: &Captured| {
+        if req.path() == "/token" {
+            let n = counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let body = format!(r#"{{"access_token":"tok-rot-{n}","expires_in":1}}"#);
+            (200, Vec::new(), body.into_bytes())
+        } else {
+            range_reply(req)
+        }
+    });
+    let (ca_pem, acceptor) = test_tls();
+    let (port, seen, _h) = spawn_mock_with_tls(responder, Some(acceptor)).await;
+    let rsa_pub = JwtSigningKey::from_pem(rsa_pem().as_bytes(), JwtAlg::Rs256)
+        .unwrap()
+        .public_jwk(None);
+
+    let sa_v1 = serde_json::json!({
+        "type": "service_account",
+        "client_email": "svc-v1@demo.iam.gserviceaccount.com",
+        "private_key_id": "sa-key-1",
+        "private_key": rsa_pem(),
+        "token_uri": format!("https://127.0.0.1:{port}/token"),
+    });
+    let sa_v2 = serde_json::json!({
+        "type": "service_account",
+        "client_email": "svc-v2@demo.iam.gserviceaccount.com",
+        "private_key_id": "sa-key-2",
+        "private_key": rsa_pkcs1_pem(),
+        "token_uri": format!("https://127.0.0.1:{port}/token"),
+    });
+    let sa_downgrade = serde_json::json!({
+        "type": "service_account",
+        "client_email": "svc-bad@demo.iam.gserviceaccount.com",
+        "private_key_id": "sa-key-bad",
+        "private_key": rsa_pem(),
+        "token_uri": format!("http://127.0.0.1:{port}/token"),
+    });
+    let sa_v3 = serde_json::json!({
+        "type": "service_account",
+        "client_email": "svc-v3@demo.iam.gserviceaccount.com",
+        "private_key_id": "sa-key-3",
+        "private_key": rsa_pem(),
+        "token_uri": format!("https://127.0.0.1:{port}/token"),
+    });
+
+    let cred_file = TempCredFile::new(&serde_json::to_vec(&sa_v1).unwrap());
+    let redactor = Redactor::new();
+    let options = ObjectStoreAuthOptions {
+        secret_files: SecretFileSource::filesystem(),
+        redactor: Some(redactor.clone()),
+        custom_ca_pem: Some(ca_pem),
+        ..Default::default()
+    };
+    let cfg = store_cfg(|o| {
+        o.endpoint_url = Some(format!("https://127.0.0.1:{port}"));
+        o.credentials_file = Some(cred_file.path_str());
+    });
+    let store = HttpRangeStore::with_object_store(
+        "gs://bkt/obj.csv",
+        policy(&[port], &[]),
+        Some(&cfg),
+        &options,
+    )
+    .unwrap();
+
+    // Initial token uses sa-key-1 / svc-v1.
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    assert!(!redactor.scrub_str("tok-rot-1").contains("tok-rot-1"));
+
+    // Rotate credentials file in place to PKCS#1 sa-key-2 / svc-v2.
+    cred_file.overwrite(&serde_json::to_vec(&sa_v2).unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    assert!(!redactor.scrub_str("tok-rot-2").contains("tok-rot-2"));
+
+    // Corrupt replacement fails closed without leaking marker or calling the token endpoint.
+    let bad_marker = ["invalid", "secret", "marker-xyz"].join("-");
+    cred_file.overwrite(format!("not-json {bad_marker}").as_bytes());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let err = store.get_range(0, 2).await.unwrap_err().to_string();
+    assert!(!err.contains(&bad_marker), "marker leaked: {err}");
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Non-HTTPS token_uri downgrade on rotation fails closed after backoff #1 (250ms).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cred_file.overwrite(&serde_json::to_vec(&sa_downgrade).unwrap());
+    let err = store.get_range(0, 2).await.unwrap_err().to_string();
+    assert!(err.contains("must be an https URL"), "{err}");
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Valid sa-key-3 recovers cleanly after backoff #2 (500ms).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    cred_file.overwrite(&serde_json::to_vec(&sa_v3).unwrap());
+    assert_eq!(&store.get_range(0, 2).await.unwrap()[..], b"id");
+    assert!(!redactor.scrub_str("tok-rot-3").contains("tok-rot-3"));
+
+    let reqs = seen.lock().unwrap().clone();
+    let token_reqs: Vec<_> = reqs.iter().filter(|r| r.path() == "/token").collect();
+    assert_eq!(token_reqs.len(), 3);
+    for (req, expected_kid, expected_iss) in [
+        (
+            token_reqs[0],
+            "sa-key-1",
+            "svc-v1@demo.iam.gserviceaccount.com",
+        ),
+        (
+            token_reqs[1],
+            "sa-key-2",
+            "svc-v2@demo.iam.gserviceaccount.com",
+        ),
+        (
+            token_reqs[2],
+            "sa-key-3",
+            "svc-v3@demo.iam.gserviceaccount.com",
+        ),
+    ] {
+        let assertion = extract_assertion_from_form(&req.body);
+        let header = decode_unverified_header(&assertion).unwrap();
+        assert_eq!(header.kid.as_deref(), Some(expected_kid));
+        let claims = verify_jws(&assertion, &rsa_pub).unwrap();
+        assert_eq!(claims["iss"], expected_iss);
+    }
 }
 
 // ---------------------------------------------------------------------------

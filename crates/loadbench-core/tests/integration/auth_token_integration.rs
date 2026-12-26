@@ -20,7 +20,9 @@ use loadbench_core::engine::secret_files::SecretFileSource;
 use loadbench_core::engine::start_auth_refresh;
 use loadbench_core::feeders::TemplateContext;
 use loadbench_core::safety::SsrfPolicy;
-use loadbench_core::safety::{JwtAlg, JwtSigningKey, MAX_JWT_BYTES, Redactor, verify_jws};
+use loadbench_core::safety::{
+    JwkSet, JwksCache, JwtAlg, JwtSigningKey, MAX_JWT_BYTES, Redactor, verify_jws,
+};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TlsOptions, TransportAuthOptions,
     TransportConfig, TransportPool, TransportTimeouts, build_transport_auth,
@@ -788,4 +790,229 @@ async fn oauth2_token_response_accepts_pq_sized_jwt_and_rejects_over_256kib() {
     assert!(!msg.contains("tok-over-"), "token leaked: {msg}");
     assert_eq!(vars_over.load().get("access_token"), None);
     srv.abort();
+}
+
+struct TempSecretFile {
+    path: std::path::PathBuf,
+}
+
+impl TempSecretFile {
+    fn new(tag: &str, contents: &[u8]) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "loadbench-jwt-rot-{tag}-{}-{id}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temp key");
+        Self { path }
+    }
+
+    fn overwrite(&self, contents: &[u8]) {
+        std::fs::write(&self.path, contents).expect("overwrite temp key");
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempSecretFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+async fn wait_for_token_change(vars: &SharedVars, previous: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some(cur) = vars.load().get("access_token")
+            && cur != previous
+        {
+            return cur.to_string();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for rotated JWT token"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn jwt_assertion_rotates_key_in_place_across_overlapping_keys_and_recovers_from_invalid_replacement()
+ {
+    let pem_v1 = ec_key_pem();
+    let pem_v2 = ec_key_pem();
+    let pem_v3 = ec_key_pem();
+    let pub_v1 = JwtSigningKey::from_pem(pem_v1.as_bytes(), JwtAlg::Es256)
+        .unwrap()
+        .public_jwk(None);
+    let pub_v2 = JwtSigningKey::from_pem(pem_v2.as_bytes(), JwtAlg::Es256)
+        .unwrap()
+        .public_jwk(None);
+    let pub_v3 = JwtSigningKey::from_pem(pem_v3.as_bytes(), JwtAlg::Es256)
+        .unwrap()
+        .public_jwk(None);
+
+    let key_file = TempSecretFile::new("self-signed", pem_v1.as_bytes());
+    let auth = AuthConfig {
+        refresh_interval: Some("1s".to_string()),
+        jwt_assertion: Some(JwtAssertionConfig {
+            private_key_path: key_file.path_str(),
+            alg: "ES256".to_string(),
+            kid: None,
+            issuer: "loadbench-test-issuer".to_string(),
+            subject: Some("loadbench-test-subject".to_string()),
+            audience: "https://idp.loadbench.test/token".to_string(),
+            ttl: Some("1s".to_string()),
+            token_url: None,
+            scope: Some("api.read".to_string()),
+            token_var: None,
+        }),
+        ..AuthConfig::default()
+    };
+    let vars = shared_vars();
+    let redactor = Redactor::new();
+    let refresher = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        pool(),
+        None,
+        Arc::clone(&vars),
+        redactor.clone(),
+        &SecretFileSource::filesystem(),
+    )
+    .await
+    .expect("initial self-signed assertion");
+
+    let tok_v1 = vars
+        .load()
+        .get("access_token")
+        .map(str::to_string)
+        .expect("tok_v1 published");
+    assert!(verify_jws(&tok_v1, &pub_v1).is_ok());
+    assert!(verify_jws(&tok_v1, &pub_v2).is_err());
+    assert!(redactor.is_globally_tainted(&tok_v1));
+
+    // Overlapping JWKS verifies both old and new tokens during key transition.
+    let overlap_jwks = serde_json::to_vec(&JwkSet {
+        keys: vec![pub_v1.clone(), pub_v2.clone()],
+    })
+    .unwrap();
+    let jwks_cache = JwksCache::default();
+    assert!(
+        jwks_cache
+            .verify(&tok_v1, || std::future::ready(Ok(overlap_jwks.clone())))
+            .await
+            .is_ok()
+    );
+
+    // Rotate in place to v2.
+    key_file.overwrite(pem_v2.as_bytes());
+    let tok_v2 = wait_for_token_change(&vars, &tok_v1).await;
+    assert!(verify_jws(&tok_v2, &pub_v2).is_ok());
+    assert!(verify_jws(&tok_v2, &pub_v1).is_err());
+    assert!(redactor.is_globally_tainted(&tok_v2));
+    assert!(
+        jwks_cache
+            .verify(&tok_v2, || std::future::ready(Ok(overlap_jwks.clone())))
+            .await
+            .is_ok()
+    );
+
+    // Invalid replacement fails closed and leaves last valid token intact.
+    let bad_marker = ["synthetic", "corrupt", "pem"].join("-");
+    key_file.overwrite(format!("not a pem {bad_marker}").as_bytes());
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let during_bad = vars
+        .load()
+        .get("access_token")
+        .map(str::to_string)
+        .expect("previous token retained");
+    assert_eq!(during_bad, tok_v2);
+    assert!(!during_bad.contains(&bad_marker));
+
+    // Recover with valid v3 key.
+    key_file.overwrite(pem_v3.as_bytes());
+    let tok_v3 = wait_for_token_change(&vars, &tok_v2).await;
+    assert!(verify_jws(&tok_v3, &pub_v3).is_ok());
+    assert!(verify_jws(&tok_v3, &pub_v2).is_err());
+    refresher.stop().await;
+}
+
+#[tokio::test]
+async fn jwt_assertion_bearer_grant_rotates_key_across_token_exchange() {
+    let server = spawn_token_server(Mode::Issue).await;
+    let pem_v1 = ec_key_pem();
+    let pem_v2 = ec_key_pem();
+    let pub_v1 = JwtSigningKey::from_pem(pem_v1.as_bytes(), JwtAlg::Es256)
+        .unwrap()
+        .public_jwk(Some("rot-kid"));
+    let pub_v2 = JwtSigningKey::from_pem(pem_v2.as_bytes(), JwtAlg::Es256)
+        .unwrap()
+        .public_jwk(Some("rot-kid"));
+
+    let key_file = TempSecretFile::new("bearer-grant", pem_v1.as_bytes());
+    let auth = AuthConfig {
+        jwt_assertion: Some(JwtAssertionConfig {
+            private_key_path: key_file.path_str(),
+            alg: "ES256".to_string(),
+            kid: Some("rot-kid".to_string()),
+            issuer: "loadbench-test-issuer".to_string(),
+            subject: Some("loadbench-test-subject".to_string()),
+            audience: "https://idp.loadbench.test/token".to_string(),
+            ttl: Some("2m".to_string()),
+            token_url: Some(format!(
+                "http://127.0.0.1:{}/oauth/token",
+                server.addr.port()
+            )),
+            scope: Some("api.read".to_string()),
+            token_var: None,
+        }),
+        ..AuthConfig::default()
+    };
+    let vars = shared_vars();
+    let refresher = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        pool(),
+        None,
+        Arc::clone(&vars),
+        Redactor::new(),
+        &SecretFileSource::filesystem(),
+    )
+    .await
+    .expect("initial jwt-bearer exchange");
+
+    let first_assertion = {
+        let seen = server.seen.lock().unwrap();
+        form(&seen[0].body)
+            .get("assertion")
+            .cloned()
+            .expect("first assertion")
+    };
+    assert!(verify_jws(&first_assertion, &pub_v1).is_ok());
+
+    key_file.overwrite(pem_v2.as_bytes());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let rotated = {
+            let seen = server.seen.lock().unwrap();
+            seen.iter().skip(1).any(|req| {
+                form(&req.body)
+                    .get("assertion")
+                    .is_some_and(|a| verify_jws(a, &pub_v2).is_ok())
+            })
+        };
+        if rotated {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for rotated bearer-grant assertion"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    refresher.stop().await;
 }

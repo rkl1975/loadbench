@@ -318,7 +318,10 @@ pub(crate) fn build_store_auth(
                 ))
             })?;
             let source = BearerTokenSource::service_account(
+                path.to_string(),
+                &bytes,
                 key,
+                options.secret_files.clone(),
                 ssrf_policy,
                 dns,
                 redactor.clone(),

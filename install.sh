@@ -281,11 +281,13 @@ resolve_version() {
   fi
 
   local latest_url="https://github.com/${REPO}/releases/latest"
-  local effective_url tag
+  local effective_url lower_effective lower_prefix tag
   effective_url="$(curl_get -fsSLI -o /dev/null -w '%{url_effective}' "${latest_url}")" \
     || { echo "error: failed to resolve latest release from ${latest_url}" >&2; exit 1; }
-  case "${effective_url}" in
-    */releases/tag/*) tag="${effective_url##*/releases/tag/}" ;;
+  lower_effective="$(printf '%s' "${effective_url}" | tr '[:upper:]' '[:lower:]')"
+  lower_prefix="$(printf 'https://github.com/%s/releases/tag/' "${REPO}" | tr '[:upper:]' '[:lower:]')"
+  case "${lower_effective}" in
+    "${lower_prefix}"*) tag="${effective_url:${#lower_prefix}}" ;;
     *)
       echo "error: failed to resolve latest release tag from ${latest_url}" >&2
       exit 1

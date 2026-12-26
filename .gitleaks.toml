@@ -58,8 +58,9 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Historical PEM header string builders and SEC1 detection marker in test/helper code"
+description = "PEM header string builders and SEC1 detection marker in test/helper code"
 condition = "AND"
+regexTarget = "secret"
 paths = [
     '''crates/loadbench-cli/tests/ui_oidc_rbac\.rs$''',
     '''crates/loadbench-core/tests/object_store_auth_integration\.rs$''',
@@ -71,7 +72,7 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Historical Azure SharedKey known-answer test vectors (testaccount)"
+description = "Azure SharedKey known-answer test vectors (testaccount)"
 condition = "AND"
 paths = [
     '''crates/loadbench-core/src/transport/azure\.rs$''',
@@ -79,6 +80,17 @@ paths = [
 regexes = [
     '''rWo\+OtrRGOdTJp6gC83CJyOmdpFc6U/vMOzgcPxEYeQ=''',
     '''NrkcoNrd5lN10ZnRyHfIpDa2BvpFpb0MM9yN82kq0gY=''',
+]
+
+[[allowlists]]
+description = "Historical synthetic WebIdentityToken test assertion (pre-refactor path)"
+condition = "AND"
+regexTarget = "line"
+paths = [
+    '''crates/loadbench-cluster/tests/cluster_tests\.rs$''',
+]
+regexes = [
+    '''WebIdentityToken=eyJhbGciOiJSUzI1NiJ9"''',
 ]
 
 [[allowlists]]
@@ -91,7 +103,6 @@ paths = [
     '''crates/loadbench-core/src/protocols/mcp_client\.rs$''',
     '''crates/loadbench-core/src/engine/tool_dispatch\.rs$''',
     '''crates/loadbench-mcp/tests/sandbox_integration\.rs$''',
-    '''crates/loadbench-cluster/tests/cluster_tests\.rs$''',
     '''crates/loadbench-core/src/safety/taint\.rs$''',
     '''crates/loadbench-core/src/scripting/rhai_hook\.rs$''',
     '''crates/loadbench-core/src/telemetry/mod\.rs$''',
@@ -110,7 +121,6 @@ regexes = [
     '''sk_mcp_boundary_secret_12345678''',
     '''sk_boundary_leak_secret_123456''',
     '''AKIDTESTISOLATION001/''',
-    '''eyJhbGciOiJSUzI1NiJ9''',
     '''tok_val_987654''',
     '''initial_secret_123''',
     '''otlp_secret_456''',

@@ -180,9 +180,10 @@ jobs:
           panic_loc=$(grep -E "^thread '[^']+' (\([0-9]+\) )?panicked at [^:]+:[0-9]+:[0-9]+" fuzz-run.log \
             | grep -oE "panicked at [^:]+:[0-9]+:[0-9]+" \
             | head -n 1 | sed -E 's/^panicked at //' | tr -d '`' || true)
-          top_frames=$(grep -E '^[[:space:]]*#[0-9]+ ' fuzz-run.log \
-            | sed -nE 's/^[[:space:]]*#[0-9]+ (0x[0-9a-f]+ )?in ([^ ]+).*/\2/p' \
+          top_frames=$(grep -E '^[[:space:]]*#[0-9]+ 0x[0-9a-f]+ ' fuzz-run.log \
+            | sed -nE 's/^[[:space:]]*#[0-9]+ 0x[0-9a-f]+ in ([^ ]+).*/\1/p' \
             | sed -E 's/::h[0-9a-f]{16}$//' \
+            | sed -E 's/[^[:print:]]//g' | tr -d '`' \
             | grep -vE '^(_|<unknown>|std::|core::|alloc::|<(std|core|alloc)::|fuzzer::|libfuzzer_sys::|LLVMFuzzer|rust_fuzzer_test_input|rust_panic|rust_begin_unwind|panic_abort::|main$|abort$|raise$|gsignal$)' \
             | head -n 3 | paste -sd ';' - || true)
           summary_kind=$(grep -oE '^SUMMARY: [A-Za-z]+: [A-Za-z_-]+' fuzz-run.log | head -n 1 || true)
@@ -288,9 +289,10 @@ jobs:
             dup_input=$(gh issue list --state open --label fuzz --search "${sha} in:body,comments" --limit 50 \
               --json number,author,body,comments | jq -r --arg s "${sha}" '
                 [.[] | select(
-                  (.body | contains("fuzz-signature:"))
+                  (.author.login == "github-actions[bot]" or .author.login == "app/github-actions")
+                  and (.body | contains("fuzz-signature:"))
                   and (
-                    ((.author.login == "github-actions[bot]" or .author.login == "app/github-actions") and (.body | contains($s)))
+                    (.body | contains($s))
                     or any(.comments[]?; (.author.login == "github-actions[bot]" or .author.login == "app/github-actions") and (.body | contains($s)))
                   )
                 )][0].number // empty')
@@ -317,7 +319,7 @@ jobs:
             # 3. New signature: open an issue. For security-boundary targets, omit panic location,
             # top frames, and stack trace from the public issue so untriaged details stay private.
             case "$target" in
-              fuzz_ssrf_ip|fuzz_wasm_hook|fuzz_mcp_sandbox|fuzz_auth_jwt_sigv4|fuzz_cluster_proto)
+              fuzz_ssrf_ip|fuzz_wasm_hook|fuzz_mcp_sandbox|fuzz_auth_jwt_sigv4|fuzz_cluster_proto|fuzz_replay_and_http_auth)
                 jq -r '"Target: `\(.target)`\nKind: `\(.kind)`\nfuzz-signature: \(.signature)\nCrash input sha256: `\(.sha256)` (\(.size_bytes) bytes; input not attached)\nRun: \(.run_url)\n\nThis target covers a security boundary, so panic location, stack frames, and trace details are omitted from the public issue pending private triage. If you suspect a vulnerability, report it privately per SECURITY.md."' \
                   "$r" > body.md
                 ;;

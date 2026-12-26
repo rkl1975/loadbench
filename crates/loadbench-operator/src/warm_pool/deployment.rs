@@ -140,6 +140,9 @@ pub fn build_worker_deployment(ltc: &LoadTestCluster, ctx: &Context) -> Result<D
             format!("{POLICY_MOUNT}/{POLICY_CONFIGMAP_KEY}"),
             "--worker-id".to_string(),
             "$(POD_NAME)".to_string(),
+            "--operator-strict-assets".to_string(),
+            "--max-bundle-bytes".to_string(),
+            ctx.config.max_bundle_bytes.to_string(),
         ]),
         env: Some(env),
         resources: ltc

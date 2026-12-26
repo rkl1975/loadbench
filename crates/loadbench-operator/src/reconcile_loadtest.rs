@@ -14,6 +14,8 @@ pub const TLS_MOUNT: &str = "/etc/loadbench/tls";
 pub const SPEC_MOUNT: &str = "/etc/loadbench/spec";
 /// Mount path of the operator policy ConfigMap.
 pub const POLICY_MOUNT: &str = "/etc/loadbench/policy";
+/// Mount path of projected scenario assets (coordinator only, ADR-0022).
+pub use crate::assets::ASSETS_MOUNT;
 /// Default ConfigMap key holding the spec YAML.
 pub const DEFAULT_SPEC_KEY: &str = "loadbench.yaml";
 /// Default heartbeat interval in seconds.

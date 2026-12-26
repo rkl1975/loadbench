@@ -357,6 +357,9 @@ Usage: loadbench coordinator [OPTIONS]
 - `--ui-tls-cert <PATH>`, `--ui-tls-key <PATH>` — Serve the coordinator dashboard over HTTPS. OIDC or a non-loopback `--ui-bind` requires them unless `--ui-allow-insecure-http` is passed (unsafe).
 - `--tui` — Show the interactive TUI on the coordinator (`--features tui`; see [Integrations §3](./integrations.md#3-live-terminal-ui---tui)).
 - `--max-bundle-bytes <N>` (default `52428800` / 50 MB)
+- `--operator-strict-assets`: Enforce the ADR-0022 strict operator asset boundary for all spec-controlled file inputs (enabled automatically by `loadbench-operator`)
+- `--operator-asset-root <DIR>`: Operator-managed read-only asset directory root (e.g. `/etc/loadbench/assets`)
+- `--operator-asset-ref <NAME=configmap|secret>` (repeatable): Declared logical asset reference name and backing Kubernetes object kind
 - `--run-id <ID>`, `--allow-insecure-http` (dev only)
 - `--spec <PATH>` — Optional `loadbench.yaml` specification to orchestrate across workers (enforces worker `CompiledFeatures` parity, distributes `ProtoBundle`, exports coordinator telemetry)
 - `--policy <PATH>` — Optional read-only operator safety policy YAML path
@@ -377,6 +380,8 @@ Usage: loadbench worker [OPTIONS] --connect <URL>
 
 - `--connect <URL>` (required), `--ca <CA>`, `--cert <CERT>`, `--key <KEY>`, `--token <TOKEN>` (supports `ca256:<sha256>:<secret>`), `--ca-pin <SHA256>`, `--worker-id <ID>`, `--allow-insecure-http`
 - `--policy`, `--max-rps`, `--max-in-flight`, `--allow-hosts`, `--allow-loopback`, `--allow-private-cidrs`, `--tls-ca <PATH>`
+- `--operator-strict-assets`: Enforce strict worker validation rejecting residual plain paths and requiring verified bundles/sentinels (enabled automatically by `loadbench-operator`)
+- `--max-bundle-bytes <N>` (default `52428800` / 50 MB): Per-feeder and aggregate local feeder bundle byte cap enforced by the worker assembler
 - `--max-runs <N>` (`$LOADBENCH_MAX_RUNS`) — Warm-worker mode: keep the process alive and serve up to `N` runs back-to-back, resetting all per-run state (runner, secret store, cookies, cost ledger) between runs, then exit. Used by `LoadTestCluster` pools.
 - The join token may also be supplied via `$LOADBENCH_JOIN_TOKEN` instead of `--token` (keeps it out of the process list).
 - **Authorization:** worker RPCs require a client cert with `OU=loadbench-worker` and `CN` equal to `--worker-id`, or the shared pool cert (`CN=loadbench-worker-pool`) plus the session token returned by `RegisterWorker`.

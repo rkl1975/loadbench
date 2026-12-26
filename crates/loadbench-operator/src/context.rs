@@ -26,6 +26,8 @@ pub struct OperatorConfig {
     pub requeue_interval: Duration,
     pub job_ttl_seconds: i32,
     pub observe_interval: Duration,
+    /// Maximum local feeder bundle size propagated to coordinator and worker pods (ADR-0022).
+    pub max_bundle_bytes: u64,
 }
 
 /// Shared state handed to every reconcile call.

@@ -544,6 +544,12 @@ struct CoordinatorCliContract {
     #[arg(long)]
     max_bundle_bytes: Option<u64>,
     #[arg(long)]
+    operator_strict_assets: bool,
+    #[arg(long)]
+    operator_asset_root: Option<PathBuf>,
+    #[arg(long = "operator-asset-ref")]
+    operator_asset_ref: Vec<String>,
+    #[arg(long)]
     spec: Option<PathBuf>,
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -626,6 +632,10 @@ struct WorkerCliContract {
     allow_private_cidrs: bool,
     #[arg(long)]
     tls_ca: Option<PathBuf>,
+    #[arg(long)]
+    operator_strict_assets: bool,
+    #[arg(long)]
+    max_bundle_bytes: Option<u64>,
 }
 
 fn parse_cli_contract(args: &[String]) -> Result<LoadbenchSubcommandContract, clap::Error> {
@@ -649,6 +659,7 @@ fn test_context() -> (Context, watch::Sender<bool>) {
             requeue_interval: Duration::from_secs(30),
             job_ttl_seconds: 3600,
             observe_interval: Duration::from_millis(500),
+            max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
         },
         is_leader: rx,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),
@@ -693,6 +704,75 @@ async fn cli_arg_parity_for_operator_builders_and_k8s_manifests() {
             assert_eq!(c.min_workers, 3);
             assert!(c.ca.is_some() && c.cert.is_some() && c.key.is_some());
             assert!(c.spec.is_some() && c.policy.is_some() && c.run_id.is_some());
+            assert!(c.operator_strict_assets);
+            assert_eq!(
+                c.operator_asset_root.as_deref(),
+                Some(Path::new("/etc/loadbench/assets"))
+            );
+            assert_eq!(
+                c.max_bundle_bytes,
+                Some(loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES)
+            );
+            assert!(c.operator_asset_ref.is_empty());
+        }
+        other => panic!("expected Coordinator subcommand, got {other:?}"),
+    }
+
+    // 1b. Operator `build_coordinator_job` with explicit assetRefs
+    let lt_assets: LoadTest = serde_json::from_value(serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": { "name": "parity-assets", "namespace": "default", "uid": "uid-assets", "generation": 1 },
+        "spec": {
+            "specConfigMapRef": { "name": "my-spec" },
+            "workers": 2,
+            "assetRefs": [
+                {
+                    "name": "data",
+                    "configMap": {
+                        "name": "cm-assets",
+                        "items": [{ "key": "users.csv", "path": "users.csv" }]
+                    }
+                },
+                {
+                    "name": "creds",
+                    "secret": {
+                        "name": "sec-assets",
+                        "items": [{ "key": "key.pem", "path": "key.pem" }]
+                    }
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    let coord_assets_job =
+        build_coordinator_job(&lt_assets, &ctx, &policy).expect("build_coordinator_job assetRefs");
+    let coord_assets_args = coord_assets_job
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap()
+        .containers
+        .into_iter()
+        .next()
+        .unwrap()
+        .args
+        .expect("coordinator assetRefs args");
+    match parse_cli_contract(&coord_assets_args)
+        .expect("build_coordinator_job assetRefs args match CLI contract")
+    {
+        LoadbenchSubcommandContract::Coordinator(c) => {
+            assert!(c.operator_strict_assets);
+            assert_eq!(
+                c.operator_asset_root.as_deref(),
+                Some(Path::new("/etc/loadbench/assets"))
+            );
+            assert_eq!(
+                c.max_bundle_bytes,
+                Some(loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES)
+            );
+            assert_eq!(c.operator_asset_ref, vec!["creds=secret", "data=configmap"]);
         }
         other => panic!("expected Coordinator subcommand, got {other:?}"),
     }
@@ -719,6 +799,11 @@ async fn cli_arg_parity_for_operator_builders_and_k8s_manifests() {
             assert!(w.policy.is_some());
             assert_eq!(w.max_rps, Some(500));
             assert_eq!(w.max_in_flight, Some(100));
+            assert!(w.operator_strict_assets);
+            assert_eq!(
+                w.max_bundle_bytes,
+                Some(loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES)
+            );
         }
         other => panic!("expected Worker subcommand, got {other:?}"),
     }
@@ -751,6 +836,11 @@ async fn cli_arg_parity_for_operator_builders_and_k8s_manifests() {
             assert!(w.ca.is_some() && w.cert.is_some() && w.key.is_some() && w.ca_pin.is_some());
             assert!(w.policy.is_some());
             assert_eq!(w.worker_id.as_deref(), Some("$(POD_NAME)"));
+            assert!(w.operator_strict_assets);
+            assert_eq!(
+                w.max_bundle_bytes,
+                Some(loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES)
+            );
         }
         other => panic!("expected Worker subcommand, got {other:?}"),
     }

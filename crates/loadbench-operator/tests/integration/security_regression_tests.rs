@@ -476,7 +476,104 @@ async fn sec001_rejects_unowned_or_mismatched_coordinator_service() {
                 },
                 "spec": {
                     "clusterIP": "None",
-                    "selector": { "app": "attacker" }
+                    "selector": { "app": "attacker" },
+                    "ports": [{
+                        "name": "grpc",
+                        "protocol": "TCP",
+                        "port": 50051,
+                        "targetPort": 50051
+                    }]
+                }
+            }),
+        ),
+        (
+            "missing ports",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": svc_name,
+                    "namespace": "ns",
+                    "ownerReferences": policy_owner_ref("lt1", "uid-1")
+                },
+                "spec": {
+                    "clusterIP": "None",
+                    "selector": {
+                        "loadbench.dev/loadtest": "lt1",
+                        "loadbench.dev/role": "coordinator"
+                    }
+                }
+            }),
+        ),
+        (
+            "wrong targetPort int",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": svc_name,
+                    "namespace": "ns",
+                    "ownerReferences": policy_owner_ref("lt1", "uid-1")
+                },
+                "spec": {
+                    "clusterIP": "None",
+                    "selector": {
+                        "loadbench.dev/loadtest": "lt1",
+                        "loadbench.dev/role": "coordinator"
+                    },
+                    "ports": [{
+                        "protocol": "TCP",
+                        "port": 50051,
+                        "targetPort": 8080
+                    }]
+                }
+            }),
+        ),
+        (
+            "named targetPort",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": svc_name,
+                    "namespace": "ns",
+                    "ownerReferences": policy_owner_ref("lt1", "uid-1")
+                },
+                "spec": {
+                    "clusterIP": "None",
+                    "selector": {
+                        "loadbench.dev/loadtest": "lt1",
+                        "loadbench.dev/role": "coordinator"
+                    },
+                    "ports": [{
+                        "protocol": "TCP",
+                        "port": 50051,
+                        "targetPort": "evil"
+                    }]
+                }
+            }),
+        ),
+        (
+            "wrong protocol",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": svc_name,
+                    "namespace": "ns",
+                    "ownerReferences": policy_owner_ref("lt1", "uid-1")
+                },
+                "spec": {
+                    "clusterIP": "None",
+                    "selector": {
+                        "loadbench.dev/loadtest": "lt1",
+                        "loadbench.dev/role": "coordinator"
+                    },
+                    "ports": [{
+                        "protocol": "UDP",
+                        "port": 50051,
+                        "targetPort": 50051
+                    }]
                 }
             }),
         ),
@@ -508,6 +605,54 @@ async fn sec001_rejects_unowned_or_mismatched_coordinator_service() {
         );
         assert!(s.jobs.is_empty(), "{label}: no jobs created");
     }
+
+    // Allowed: owned headless Service with matching selector and single TCP 50051 port proceeds.
+    let (ctx, handle) = make_ctx(OperatorPolicy::default());
+    let store = Arc::new(Mutex::new(MockStore::new()));
+    let lt_val = serde_json::json!({
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "metadata": {
+            "name": "lt1", "namespace": "ns", "uid": "uid-1", "generation": 1,
+            "finalizers": [FINALIZER]
+        },
+        "spec": { "specConfigMapRef": { "name": "my-spec" }, "workers": 1 }
+    });
+    {
+        let mut s = store.lock().unwrap();
+        s.loadtests.insert("lt1".to_string(), lt_val.clone());
+        s.services.insert(
+            svc_name,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": loadtest_coordinator_service("lt1"),
+                    "namespace": "ns",
+                    "ownerReferences": policy_owner_ref("lt1", "uid-1")
+                },
+                "spec": {
+                    "clusterIP": "None",
+                    "selector": {
+                        "loadbench.dev/loadtest": "lt1",
+                        "loadbench.dev/role": "coordinator"
+                    },
+                    "ports": [{
+                        "name": "grpc",
+                        "protocol": "TCP",
+                        "port": 50051,
+                        "targetPort": 50051
+                    }]
+                }
+            }),
+        );
+    }
+    spawn_store(handle, Arc::clone(&store));
+    let lt: LoadTest = serde_json::from_value(lt_val).unwrap();
+    reconcile_lt(Arc::new(lt), Arc::clone(&ctx)).await.unwrap();
+    let s = store.lock().unwrap();
+    assert_eq!(s.loadtests["lt1"]["status"]["phase"], "Provisioning");
+    assert_eq!(s.jobs.len(), 2);
 }
 
 #[tokio::test]

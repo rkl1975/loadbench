@@ -11,8 +11,11 @@
 //! * The TLS listener uses `rustls` (ring provider) + `tokio-rustls` + `hyper-util`.
 
 use std::fmt;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
@@ -186,24 +189,94 @@ impl UiTlsConfig {
 pub(crate) const MAX_DASHBOARD_CONNECTIONS: usize = 256;
 pub(crate) const DASHBOARD_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DASHBOARD_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DASHBOARD_H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const DASHBOARD_H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const DASHBOARD_H2_MAX_CONCURRENT_STREAMS: u32 = 256;
+
+/// Connection, handshake, header/first-request, and HTTP/2 keepalive bounds for the dashboard.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DashboardServerLimits {
+    pub(crate) max_connections: usize,
+    pub(crate) tls_handshake_timeout: Duration,
+    pub(crate) header_read_timeout: Duration,
+    pub(crate) h2_keepalive_interval: Duration,
+    pub(crate) h2_keepalive_timeout: Duration,
+}
+
+impl Default for DashboardServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_DASHBOARD_CONNECTIONS,
+            tls_handshake_timeout: DASHBOARD_TLS_HANDSHAKE_TIMEOUT,
+            header_read_timeout: DASHBOARD_HEADER_READ_TIMEOUT,
+            h2_keepalive_interval: DASHBOARD_H2_KEEPALIVE_INTERVAL,
+            h2_keepalive_timeout: DASHBOARD_H2_KEEPALIVE_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FirstRequestService<S> {
+    inner: S,
+    seen: Arc<AtomicBool>,
+}
+
+impl<S, Req> tower::Service<Req> for FirstRequestService<S>
+where
+    S: tower::Service<Req>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Req) -> Self::Future {
+        self.seen.store(true, Ordering::Release);
+        self.inner.call(req)
+    }
+}
+
+async fn drive_with_first_request_deadline<F: Future>(
+    conn: F,
+    seen: Arc<AtomicBool>,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    tokio::pin!(conn);
+    let mut deadline_armed = true;
+    loop {
+        tokio::select! {
+            _ = &mut conn => break,
+            _ = &mut deadline, if deadline_armed => {
+                if !seen.load(Ordering::Acquire) {
+                    break;
+                }
+                deadline_armed = false;
+            }
+        }
+    }
+}
 
 /// Serve `app` over TLS or plain HTTP on `listener` with bounded concurrency, TLS handshake
-/// timeout, and HTTP/1 header-read timeout until `shutdown` flips to `true`.
+/// timeout, HTTP/1 header-read timeout, HTTP/2 keepalive/stream caps, and a single-shot
+/// first-request deadline until `shutdown` flips to `true`.
 pub(crate) async fn serve_bounded(
     listener: TcpListener,
     app: Router,
     tls: Option<&UiTlsConfig>,
     mut shutdown: watch::Receiver<bool>,
-    max_connections: usize,
-    tls_handshake_timeout: Duration,
-    header_read_timeout: Duration,
+    limits: DashboardServerLimits,
 ) -> std::io::Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
     use hyper_util::service::TowerToHyperService;
 
     let acceptor = tls.map(|cfg| tokio_rustls::TlsAcceptor::from(cfg.server_config()));
-    let conn_limit = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
     let mut conns = tokio::task::JoinSet::new();
     if *shutdown.borrow_and_update() {
         return Ok(());
@@ -237,26 +310,38 @@ pub(crate) async fn serve_bounded(
                     builder
                         .http1()
                         .timer(TokioTimer::new())
-                        .header_read_timeout(header_read_timeout);
+                        .header_read_timeout(limits.header_read_timeout);
+                    builder
+                        .http2()
+                        .timer(TokioTimer::new())
+                        .max_concurrent_streams(DASHBOARD_H2_MAX_CONCURRENT_STREAMS)
+                        .keep_alive_interval(Some(limits.h2_keepalive_interval))
+                        .keep_alive_timeout(limits.h2_keepalive_timeout);
+                    let first_request_seen = Arc::new(AtomicBool::new(false));
+                    let svc = TowerToHyperService::new(FirstRequestService {
+                        inner: app,
+                        seen: Arc::clone(&first_request_seen),
+                    });
                     if let Some(acceptor) = acceptor {
                         let Ok(Ok(stream)) =
-                            tokio::time::timeout(tls_handshake_timeout, acceptor.accept(tcp)).await
+                            tokio::time::timeout(limits.tls_handshake_timeout, acceptor.accept(tcp))
+                                .await
                         else {
                             return;
                         };
-                        let _ = builder
-                            .serve_connection_with_upgrades(
-                                TokioIo::new(stream),
-                                TowerToHyperService::new(app),
-                            )
-                            .await;
+                        drive_with_first_request_deadline(
+                            builder.serve_connection_with_upgrades(TokioIo::new(stream), svc),
+                            first_request_seen,
+                            limits.header_read_timeout,
+                        )
+                        .await;
                     } else {
-                        let _ = builder
-                            .serve_connection_with_upgrades(
-                                TokioIo::new(tcp),
-                                TowerToHyperService::new(app),
-                            )
-                            .await;
+                        drive_with_first_request_deadline(
+                            builder.serve_connection_with_upgrades(TokioIo::new(tcp), svc),
+                            first_request_seen,
+                            limits.header_read_timeout,
+                        )
+                        .await;
                     }
                 });
             }
@@ -279,9 +364,7 @@ pub(crate) async fn serve_tls(
         app,
         Some(tls),
         shutdown,
-        MAX_DASHBOARD_CONNECTIONS,
-        DASHBOARD_TLS_HANDSHAKE_TIMEOUT,
-        DASHBOARD_HEADER_READ_TIMEOUT,
+        DashboardServerLimits::default(),
     )
     .await
 }

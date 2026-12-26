@@ -24,7 +24,10 @@ pub use local::{
     Feeder, FeederError, FeederFormat, FeederOptions, FeederOutcome, FeederRow,
     ObjectStoreAuthOptions, PreloadedFeederBytes, is_remote_uri,
 };
-pub use remote_uri::{DEFAULT_S3_REGION, resolve_object_store_uri, resolve_object_uri};
+pub use remote_uri::{
+    DEFAULT_S3_REGION, resolve_object_store_uri, resolve_object_uri,
+    validate_object_store_endpoint, validate_s3_region,
+};
 pub use shard::{FeederShard, FeederShardPlan};
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};
 

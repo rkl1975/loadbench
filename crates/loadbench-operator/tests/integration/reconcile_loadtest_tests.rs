@@ -2460,7 +2460,13 @@ async fn reconcile_coordinator_job_failed_transitions_loadtest_and_releases_pool
                     "selector": {
                         "loadbench.dev/loadtest": "lt1",
                         "loadbench.dev/role": "coordinator"
-                    }
+                    },
+                    "ports": [{
+                        "name": "grpc",
+                        "protocol": "TCP",
+                        "port": 50051,
+                        "targetPort": 50051
+                    }]
                 }
             }),
         );
@@ -2605,7 +2611,13 @@ async fn reconcile_coordinator_job_complete_recovers_succeeded_only_when_non_ter
                         "selector": {
                             "loadbench.dev/loadtest": "lt1",
                             "loadbench.dev/role": "coordinator"
-                        }
+                        },
+                        "ports": [{
+                            "name": "grpc",
+                            "protocol": "TCP",
+                            "port": 50051,
+                            "targetPort": 50051
+                        }]
                     }
                 }),
             );

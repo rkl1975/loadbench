@@ -62,3 +62,40 @@ fn rejects_authority_confusion_and_dot_segment_traversal() {
         );
     }
 }
+
+#[test]
+fn validates_s3_region_in_resolve_object_store_uri() {
+    for good in ["us-east-1", "eu-central-1", "ap-southeast-2"] {
+        let cfg = FeederObjectStoreConfig {
+            endpoint_url: None,
+            region: Some(good.to_string()),
+            path_style: None,
+            credentials_file: None,
+            credentials: None,
+        };
+        let uri = resolve_object_store_uri("s3://my-bucket/users.csv", &cfg).unwrap();
+        assert_eq!(
+            uri.to_string(),
+            format!("https://my-bucket.s3.{good}.amazonaws.com/users.csv")
+        );
+    }
+    for bad in [
+        "",
+        "us-east-1.attacker.example",
+        "us-east-1/foo",
+        "us-east-1?x=1",
+        "us_east_1",
+    ] {
+        let cfg = FeederObjectStoreConfig {
+            endpoint_url: None,
+            region: Some(bad.to_string()),
+            path_style: None,
+            credentials_file: None,
+            credentials: None,
+        };
+        assert!(
+            resolve_object_store_uri("s3://my-bucket/users.csv", &cfg).is_err(),
+            "accepted bad region: {bad}"
+        );
+    }
+}

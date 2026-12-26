@@ -55,9 +55,13 @@ async fn serve_http_with_limits_enforces_header_timeout_and_connection_cap() {
         let _ = serve_http_with_limits(
             LoadbenchMcpServer::new(),
             cfg,
-            1,
-            Duration::from_millis(120),
-            Duration::from_millis(120),
+            HttpServerLimits {
+                max_connections: 1,
+                tls_handshake_timeout: Duration::from_millis(120),
+                header_read_timeout: Duration::from_millis(120),
+                h2_keepalive_interval: Duration::from_secs(5),
+                h2_keepalive_timeout: Duration::from_millis(120),
+            },
         )
         .await;
     });
@@ -132,9 +136,13 @@ async fn serve_http_with_limits_times_out_stalled_tls_handshake() {
         let _ = serve_http_with_limits(
             LoadbenchMcpServer::new(),
             cfg,
-            2,
-            Duration::from_millis(120),
-            Duration::from_millis(120),
+            HttpServerLimits {
+                max_connections: 2,
+                tls_handshake_timeout: Duration::from_millis(120),
+                header_read_timeout: Duration::from_millis(120),
+                h2_keepalive_interval: Duration::from_secs(5),
+                h2_keepalive_timeout: Duration::from_millis(120),
+            },
         )
         .await;
     });
@@ -148,5 +156,117 @@ async fn serve_http_with_limits_times_out_stalled_tls_handshake() {
         .unwrap_or(0);
     assert_eq!(n, 0);
 
+    srv.abort();
+}
+
+#[tokio::test]
+async fn serve_http_with_limits_closes_stalled_h2c_connection_and_releases_permit() {
+    async fn read_until_eof(stream: &mut TcpStream) {
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    // (a) h2c preface + empty SETTINGS closes via HTTP/2 keepalive timeout well before header deadline.
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_addr = std_listener.local_addr().unwrap();
+    drop(std_listener);
+    let cfg = HttpServerConfig {
+        bind_addr,
+        auth: HttpAuthConfig {
+            bearer_token: Some("synthetic-mcp-tok".to_string()),
+            require_mtls: false,
+            allowed_hosts: HttpAuthConfig::default_loopback_hosts(bind_addr),
+            allowed_origins: vec![],
+        },
+        mtls: None,
+        allow_insecure_http: false,
+    };
+    let srv = tokio::spawn(async move {
+        let _ = serve_http_with_limits(
+            LoadbenchMcpServer::new(),
+            cfg,
+            HttpServerLimits {
+                max_connections: 1,
+                tls_handshake_timeout: Duration::from_secs(5),
+                header_read_timeout: Duration::from_secs(5),
+                h2_keepalive_interval: Duration::from_millis(80),
+                h2_keepalive_timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut h2_idle = TcpStream::connect(bind_addr).await.unwrap();
+    h2_idle
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), read_until_eof(&mut h2_idle))
+        .await
+        .expect("idle h2c connection should close on HTTP/2 keepalive timeout");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut ok = TcpStream::connect(bind_addr).await.unwrap();
+    let req = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer synthetic-mcp-tok\r\nConnection: close\r\n\r\n",
+        bind_addr.port()
+    );
+    ok.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), ok.read_to_end(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 "));
+    srv.abort();
+
+    // (b) h2c preface-only (no SETTINGS) closes promptly via the first-request deadline.
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_addr = std_listener.local_addr().unwrap();
+    drop(std_listener);
+    let cfg = HttpServerConfig {
+        bind_addr,
+        auth: HttpAuthConfig {
+            bearer_token: Some("synthetic-mcp-tok".to_string()),
+            require_mtls: false,
+            allowed_hosts: HttpAuthConfig::default_loopback_hosts(bind_addr),
+            allowed_origins: vec![],
+        },
+        mtls: None,
+        allow_insecure_http: false,
+    };
+    let srv = tokio::spawn(async move {
+        let _ = serve_http_with_limits(
+            LoadbenchMcpServer::new(),
+            cfg,
+            HttpServerLimits {
+                max_connections: 1,
+                tls_handshake_timeout: Duration::from_secs(5),
+                header_read_timeout: Duration::from_millis(120),
+                h2_keepalive_interval: Duration::from_secs(5),
+                h2_keepalive_timeout: Duration::from_millis(120),
+            },
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut preface_only = TcpStream::connect(bind_addr).await.unwrap();
+    preface_only
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_millis(400),
+        read_until_eof(&mut preface_only),
+    )
+    .await
+    .expect("preface-only h2c connection should close on first-request deadline");
     srv.abort();
 }

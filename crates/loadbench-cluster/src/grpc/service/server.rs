@@ -72,6 +72,9 @@ impl AsyncWrite for PermitTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(err) = self.check_handshake_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 

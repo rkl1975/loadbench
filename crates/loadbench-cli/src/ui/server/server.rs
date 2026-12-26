@@ -52,9 +52,7 @@ pub async fn spawn_dashboard_server(
             app,
             None,
             shutdown,
-            oidc::MAX_DASHBOARD_CONNECTIONS,
-            oidc::DASHBOARD_TLS_HANDSHAKE_TIMEOUT,
-            oidc::DASHBOARD_HEADER_READ_TIMEOUT,
+            oidc::DashboardServerLimits::default(),
         )
         .await
     });

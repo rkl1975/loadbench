@@ -2,7 +2,11 @@
 
 use std::borrow::Cow;
 
-use loadbench_core::feeders::FeederError;
+use loadbench_core::config::types::FeederObjectStoreConfig;
+use loadbench_core::feeders::{
+    FeederError, resolve_object_store_uri, resolve_object_uri, validate_object_store_endpoint,
+    validate_s3_region,
+};
 use loadbench_core::safety::{Redactor, SsrfPolicy};
 
 use super::SandboxError;
@@ -215,4 +219,152 @@ pub(super) fn validate_remote_feeder_url(
         return Err(SandboxError::Feeder(FeederError::Ssrf(err)));
     }
     Ok(())
+}
+
+fn json_contains_env_placeholder(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains("${"),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_env_placeholder),
+        serde_json::Value::Object(map) => map.values().any(json_contains_env_placeholder),
+        _ => false,
+    }
+}
+
+fn validate_endpoint_if_present(
+    endpoint_raw: Option<&str>,
+    policy: &SsrfPolicy,
+    has_unresolved_env: bool,
+) -> Result<(), SandboxError> {
+    if let Some(ep) = endpoint_raw {
+        if !(has_unresolved_env && ep.contains("${")) {
+            validate_object_store_endpoint(ep).map_err(SandboxError::Feeder)?;
+        }
+        validate_remote_feeder_url(ep, policy, has_unresolved_env)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_spec_remote_feeder(
+    path: &str,
+    object_store: Option<&FeederObjectStoreConfig>,
+    policy: &SsrfPolicy,
+    has_unresolved_env: bool,
+) -> Result<(), SandboxError> {
+    let endpoint_raw = object_store.and_then(|o| o.endpoint_url.as_deref());
+    if has_http_scheme(path) {
+        validate_remote_feeder_url(path, policy, has_unresolved_env)?;
+        return validate_endpoint_if_present(endpoint_raw, policy, has_unresolved_env);
+    }
+
+    let region_raw = object_store.and_then(|o| o.region.as_deref());
+    let endpoint_unresolved = has_unresolved_env && endpoint_raw.is_some_and(|e| e.contains("${"));
+    let region_unresolved = has_unresolved_env && region_raw.is_some_and(|r| r.contains("${"));
+
+    if !(has_unresolved_env && path.contains("${")) {
+        if endpoint_unresolved || (endpoint_raw.is_none() && region_unresolved) {
+            resolve_object_uri(path).map_err(SandboxError::Feeder)?;
+            if let Some(region) = region_raw
+                && !region_unresolved
+            {
+                validate_s3_region(region).map_err(SandboxError::Feeder)?;
+            }
+        } else {
+            let resolved = match object_store {
+                Some(os_cfg) if endpoint_raw.is_some() && region_unresolved => {
+                    let mut effective = os_cfg.clone();
+                    effective.region = None;
+                    resolve_object_store_uri(path, &effective)
+                }
+                Some(os_cfg) => resolve_object_store_uri(path, os_cfg),
+                None => resolve_object_uri(path),
+            }
+            .map_err(SandboxError::Feeder)?;
+            validate_remote_feeder_url(&resolved.to_string(), policy, has_unresolved_env)?;
+        }
+    } else if let Some(region) = region_raw
+        && !region_unresolved
+    {
+        validate_s3_region(region).map_err(SandboxError::Feeder)?;
+    }
+
+    validate_endpoint_if_present(endpoint_raw, policy, has_unresolved_env)
+}
+
+pub(super) fn validate_document_remote_feeder(
+    path: &str,
+    object_store_val: Option<&serde_json::Value>,
+    policy: &SsrfPolicy,
+    has_unresolved_env: bool,
+) -> Result<(), SandboxError> {
+    let Some(os_val) = object_store_val.filter(|v| !v.is_null()) else {
+        return validate_spec_remote_feeder(path, None, policy, has_unresolved_env);
+    };
+    if has_http_scheme(path) {
+        validate_remote_feeder_url(path, policy, has_unresolved_env)?;
+        let ep = os_val
+            .get("endpoint_url")
+            .and_then(serde_json::Value::as_str);
+        return validate_endpoint_if_present(ep, policy, has_unresolved_env);
+    }
+
+    match serde_json::from_value::<FeederObjectStoreConfig>(os_val.clone()) {
+        Ok(os_cfg) => validate_spec_remote_feeder(path, Some(&os_cfg), policy, has_unresolved_env),
+        Err(err) => {
+            if !(has_unresolved_env && json_contains_env_placeholder(os_val)) {
+                return Err(SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                    "invalid feeder object_store configuration: {err}"
+                ))));
+            }
+            let Some(obj) = os_val.as_object() else {
+                return Err(SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                    "invalid feeder object_store configuration: {err}"
+                ))));
+            };
+            let opt_str = |key: &str| -> Result<Option<String>, SandboxError> {
+                match obj.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(SandboxError::Feeder(FeederError::InvalidConfig(format!(
+                        "invalid feeder object_store.{key}: expected string"
+                    )))),
+                }
+            };
+            let endpoint_url = opt_str("endpoint_url")?;
+            let region = opt_str("region")?;
+            let (path_style, path_style_unresolved) = match obj.get("path_style") {
+                None | Some(serde_json::Value::Null) => (None, false),
+                Some(serde_json::Value::Bool(b)) => (Some(*b), false),
+                Some(serde_json::Value::String(s)) if s.contains("${") => (None, true),
+                Some(_) => {
+                    return Err(SandboxError::Feeder(FeederError::InvalidConfig(
+                        "invalid feeder object_store.path_style: expected boolean".to_string(),
+                    )));
+                }
+            };
+            if !path_style_unresolved {
+                let partial = FeederObjectStoreConfig {
+                    endpoint_url,
+                    region,
+                    path_style,
+                    credentials_file: None,
+                    credentials: None,
+                };
+                return validate_spec_remote_feeder(
+                    path,
+                    Some(&partial),
+                    policy,
+                    has_unresolved_env,
+                );
+            }
+            if !(has_unresolved_env && path.contains("${")) {
+                resolve_object_uri(path).map_err(SandboxError::Feeder)?;
+            }
+            if let Some(ref r) = region
+                && !(has_unresolved_env && r.contains("${"))
+            {
+                validate_s3_region(r).map_err(SandboxError::Feeder)?;
+            }
+            validate_endpoint_if_present(endpoint_url.as_deref(), policy, has_unresolved_env)
+        }
+    }
 }

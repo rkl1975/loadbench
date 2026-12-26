@@ -92,7 +92,23 @@ fn validate_az_account_and_container(
     Ok(())
 }
 
-fn parse_endpoint(raw: &str) -> Result<Url, FeederError> {
+/// Validate an S3 region name (`[A-Za-z0-9-]+`, non-empty).
+pub fn validate_s3_region(region: &str) -> Result<(), FeederError> {
+    if region.is_empty()
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(FeederError::InvalidConfig(format!(
+            "invalid s3 region '{region}' (allowed: non-empty [A-Za-z0-9-])"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a custom `object_store.endpoint_url` (must be `http://` or `https://` with a host
+/// and without userinfo, query, or fragment).
+pub fn validate_object_store_endpoint(raw: &str) -> Result<Url, FeederError> {
     let url = Url::parse(raw.trim()).map_err(|_| {
         FeederError::InvalidConfig(
             "object_store.endpoint_url must be an absolute http:// or https:// URL".to_string(),
@@ -141,7 +157,7 @@ fn resolve_object_uri_with_options(
         ))
     };
     let endpoint = match cfg.and_then(|c| c.endpoint_url.as_deref()) {
-        Some(e) => Some(parse_endpoint(e)?),
+        Some(e) => Some(validate_object_store_endpoint(e)?),
         None => None,
     };
 
@@ -153,6 +169,9 @@ fn resolve_object_uri_with_options(
                 .ok_or_else(|| invalid("s3://bucket/key"))?;
             validate_s3_bucket(raw, bucket)?;
             let key = validate_object_key(raw, key, "s3 key")?;
+            if let Some(region) = cfg.and_then(|c| c.region.as_deref()) {
+                validate_s3_region(region)?;
+            }
             let path_style = cfg.and_then(|c| c.path_style).unwrap_or(endpoint.is_some());
             match (cfg, &endpoint, path_style) {
                 (_, Some(ep), true) => {

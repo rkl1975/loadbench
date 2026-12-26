@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Service};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use k8s_openapi::jiff::Timestamp;
 use kube::api::PostParams;
 use kube::runtime::controller::{Action, Controller};
@@ -29,7 +30,8 @@ use crate::context::{
 use crate::crd::{LoadTest, LoadTestPhase};
 use crate::error::{OperatorError, Result};
 use crate::naming::{
-    coordinator_dns, has_controller_owner, loadtest_mtls_secret, loadtest_workers_job,
+    COORDINATOR_PORT, coordinator_dns, has_controller_owner, loadtest_mtls_secret,
+    loadtest_workers_job,
 };
 use crate::policy::{effective_policy_for, load_operator_policy, validate_loadtest};
 use crate::secrets::ensure_mtls_secret;
@@ -292,9 +294,24 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         }
         let expected_spec = expected_svc.spec.as_ref();
         let actual_spec = existing.spec.as_ref();
+        let ports_match = actual_spec
+            .and_then(|s| s.ports.as_deref())
+            .is_some_and(|ports| {
+                matches!(
+                    ports,
+                    [port]
+                        if port.port == COORDINATOR_PORT
+                            && matches!(
+                                port.target_port,
+                                None | Some(IntOrString::Int(COORDINATOR_PORT))
+                            )
+                            && matches!(port.protocol.as_deref(), None | Some("TCP"))
+                )
+            });
         if actual_spec.and_then(|s| s.cluster_ip.as_deref()) != Some("None")
             || actual_spec.and_then(|s| s.selector.as_ref())
                 != expected_spec.and_then(|s| s.selector.as_ref())
+            || !ports_match
         {
             return fail_loadtest(
                 lt,
@@ -303,7 +320,7 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
                 "CoordinatorServiceConflict",
                 format!(
                     "coordinator Service '{svc_name}' spec does not match expected headless \
-                     Service selector for LoadTest '{name}'"
+                     Service selector and port for LoadTest '{name}'"
                 ),
             )
             .await;

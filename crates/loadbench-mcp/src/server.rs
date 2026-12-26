@@ -1,8 +1,10 @@
 //! MCP server handler and `stdio` / Streamable HTTP transport runners.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -30,6 +32,53 @@ use tower::ServiceExt as _;
 const MAX_HTTP_CONNECTIONS: usize = 256;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
+
+/// Connection, handshake, header/first-request, and HTTP/2 keepalive bounds for the MCP server.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpServerLimits {
+    pub(crate) max_connections: usize,
+    pub(crate) tls_handshake_timeout: Duration,
+    pub(crate) header_read_timeout: Duration,
+    pub(crate) h2_keepalive_interval: Duration,
+    pub(crate) h2_keepalive_timeout: Duration,
+}
+
+impl Default for HttpServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_HTTP_CONNECTIONS,
+            tls_handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
+            header_read_timeout: HTTP_HEADER_READ_TIMEOUT,
+            h2_keepalive_interval: HTTP2_KEEPALIVE_INTERVAL,
+            h2_keepalive_timeout: HTTP2_KEEPALIVE_TIMEOUT,
+        }
+    }
+}
+
+async fn drive_with_first_request_deadline<F: Future>(
+    conn: F,
+    seen: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Option<F::Output> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    tokio::pin!(conn);
+    let mut deadline_armed = true;
+    loop {
+        tokio::select! {
+            out = &mut conn => return Some(out),
+            _ = &mut deadline, if deadline_armed => {
+                if !seen.load(Ordering::Acquire) {
+                    return None;
+                }
+                deadline_armed = false;
+            }
+        }
+    }
+}
 
 use crate::http_auth::{
     HttpAuthConfig, HttpAuthError, HttpAuthLayer, MtlsConfig, MtlsPeerVerified,
@@ -231,23 +280,14 @@ pub async fn serve_http(
     server: LoadbenchMcpServer,
     config: HttpServerConfig,
 ) -> Result<(), McpServerError> {
-    serve_http_with_limits(
-        server,
-        config,
-        MAX_HTTP_CONNECTIONS,
-        TLS_HANDSHAKE_TIMEOUT,
-        HTTP_HEADER_READ_TIMEOUT,
-    )
-    .await
+    serve_http_with_limits(server, config, HttpServerLimits::default()).await
 }
 
 /// Internal runner accepting explicit connection and timeout bounds for deterministic tests.
 pub(crate) async fn serve_http_with_limits(
     server: LoadbenchMcpServer,
     mut config: HttpServerConfig,
-    max_connections: usize,
-    tls_handshake_timeout: Duration,
-    header_read_timeout: Duration,
+    limits: HttpServerLimits,
 ) -> Result<(), McpServerError> {
     config.validate_transport()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
@@ -256,7 +296,7 @@ pub(crate) async fn serve_http_with_limits(
         config.auth.resolve_ephemeral_port(local_addr.port());
     }
     let router = build_http_router(server, config.auth)?;
-    let conn_limit = Arc::new(Semaphore::new(max_connections.max(1)));
+    let conn_limit = Arc::new(Semaphore::new(limits.max_connections.max(1)));
 
     let acceptor = match config.mtls {
         Some(mtls) => {
@@ -291,11 +331,18 @@ pub(crate) async fn serve_http_with_limits(
             builder
                 .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(header_read_timeout);
+                .header_read_timeout(limits.header_read_timeout);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
+                .keep_alive_interval(Some(limits.h2_keepalive_interval))
+                .keep_alive_timeout(limits.h2_keepalive_timeout);
+            let first_request_seen = Arc::new(AtomicBool::new(false));
 
             if let Some(acceptor) = acceptor {
                 let tls_stream = match tokio::time::timeout(
-                    tls_handshake_timeout,
+                    limits.tls_handshake_timeout,
                     acceptor.accept(stream),
                 )
                 .await
@@ -311,27 +358,43 @@ pub(crate) async fn serve_http_with_limits(
                     }
                 };
                 let io = TokioIo::new(tls_stream);
+                let seen = Arc::clone(&first_request_seen);
                 let svc = TowerToHyperService::new(tower::service_fn(
                     move |mut req: Request<hyper::body::Incoming>| {
+                        seen.store(true, Ordering::Release);
                         req.extensions_mut().insert(MtlsPeerVerified);
                         let mapped = req.map(Body::new);
                         let router = router.clone();
                         async move { Ok::<_, Infallible>(router.oneshot(mapped).await.unwrap()) }
                     },
                 ));
-                if let Err(err) = builder.serve_connection(io, svc).await {
+                if let Some(Err(err)) = drive_with_first_request_deadline(
+                    builder.serve_connection(io, svc),
+                    first_request_seen,
+                    limits.header_read_timeout,
+                )
+                .await
+                {
                     eprintln!("loadbench mcp: HTTP connection error from {peer_addr}: {err}");
                 }
             } else {
                 let io = TokioIo::new(stream);
+                let seen = Arc::clone(&first_request_seen);
                 let svc = TowerToHyperService::new(tower::service_fn(
                     move |req: Request<hyper::body::Incoming>| {
+                        seen.store(true, Ordering::Release);
                         let mapped = req.map(Body::new);
                         let router = router.clone();
                         async move { Ok::<_, Infallible>(router.oneshot(mapped).await.unwrap()) }
                     },
                 ));
-                if let Err(err) = builder.serve_connection(io, svc).await {
+                if let Some(Err(err)) = drive_with_first_request_deadline(
+                    builder.serve_connection(io, svc),
+                    first_request_seen,
+                    limits.header_read_timeout,
+                )
+                .await
+                {
                     eprintln!("loadbench mcp: HTTP connection error from {peer_addr}: {err}");
                 }
             }

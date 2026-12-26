@@ -21,12 +21,11 @@ impl CoordinatorService {
     ) -> Result<Response<ReceiverStream<Result<FeederBundleChunk, Status>>>, Status> {
         self.authorize_worker(&request, &request.get_ref().worker_id)?;
         let req = request.into_inner();
-        let run_id = if req.run_id.is_empty() {
-            self.state.run_id.clone()
-        } else {
-            req.run_id
-        };
-        let chunks = {
+        if !req.run_id.is_empty() && req.run_id != self.state.run_id {
+            return Err(Status::not_found(format!("unknown run '{}'", req.run_id)));
+        }
+        let run_id = self.state.run_id.clone();
+        let bundle = {
             let bundles = self.state.feeder_bundles.read().await;
             let Some(bundle) = bundles.get(&req.feeder_name) else {
                 return Err(Status::not_found(format!(
@@ -34,12 +33,16 @@ impl CoordinatorService {
                     req.feeder_name
                 )));
             };
-            bundle.to_proto_chunks(&run_id)
+            bundle.clone()
         };
 
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
-            for chunk in chunks {
+            let total_chunks = bundle.chunk_count();
+            for idx in 0..total_chunks {
+                let Some(chunk) = bundle.chunk_at(&run_id, idx) else {
+                    break;
+                };
                 if tx.send(Ok(chunk)).await.is_err() {
                     break;
                 }

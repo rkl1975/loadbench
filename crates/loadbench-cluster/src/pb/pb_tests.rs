@@ -19,11 +19,20 @@ fn secret_entries_are_redacted_in_debug_output() {
                 is_secret: false,
             },
         ],
+        feeder_bundles: vec![FeederBundleMeta {
+            feeder_name: "users".into(),
+            format: "csv".into(),
+            total_bytes: 42,
+            bundle_sha256: "a".repeat(64),
+            diagnostic_label: "data/users.csv".into(),
+        }],
         ..StartRunCommand::default()
     };
     let dbg = format!("{cmd:?}");
     assert!(!dbg.contains("test-secret-not-real"), "{dbg}");
     assert!(!dbg.contains("do-not-print-spec-yaml"), "{dbg}");
+    assert!(dbg.contains("feeder_bundles"), "{dbg}");
+    assert!(dbg.contains("data/users.csv"), "{dbg}");
     assert!(dbg.contains("[REDACTED]"), "{dbg}");
     assert!(
         dbg.contains(&format!("[REDACTED; {} bytes]", cmd.spec_yaml.len())),

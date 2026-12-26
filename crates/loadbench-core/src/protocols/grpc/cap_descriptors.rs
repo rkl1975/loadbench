@@ -15,7 +15,6 @@ use crate::safety::cap_fs::{CapDir, PathPolicy, validate_relative_path};
 /// Explicit `proto_files` are preloaded under their canonical names. Transitive imports resolve
 /// against `include_dirs` in effective order (first matching root wins), with `GoogleFileResolver`
 /// retained for well-known types.
-// allow-public-api: consumed by loadbench-cluster strict gRPC preflight (#403)
 pub fn load_descriptor_pool_from_cap_dir(
     cap_dir: &CapDir,
     proto_files: &[String],

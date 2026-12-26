@@ -89,7 +89,14 @@ pub(in crate::engine::runner) async fn open_spec_feeders(
             },
             ..crate::feeders::FeederOptions::default()
         };
-        let feeder = if !crate::feeders::is_remote_uri(&cfg.path)
+        let feeder = if options.preloaded_feeder_bytes.is_none()
+            && cfg.path == crate::config::WORKER_PRELOADED_FEEDER_BYTES_PATH
+        {
+            return Err(FeederError::InvalidConfig(format!(
+                "local feeder '{name}' requires preloaded feeder bytes"
+            ))
+            .into());
+        } else if !crate::feeders::is_remote_uri(&cfg.path)
             && let Some(preloaded_map) = &options.preloaded_feeder_bytes
         {
             let preloaded = preloaded_map.get(name).cloned().ok_or_else(|| {

@@ -18,7 +18,10 @@ mod probe;
 mod secrets;
 
 pub use plan_proto::{plan_feeder_shards, shard_to_msg, shards_from_msgs};
-pub use probe::{FeederShardSource, feeder_base_seed, load_feeder_shard_sources};
+pub use probe::{
+    FeederShardSource, feeder_base_seed, load_feeder_shard_sources,
+    load_remote_feeder_shard_sources,
+};
 pub use secrets::{
     FEEDER_SECRET_PREFIX, feeder_credentials_file_key, feeder_secret_name,
     inject_feeder_object_store_secrets, preload_feeder_credentials_files,

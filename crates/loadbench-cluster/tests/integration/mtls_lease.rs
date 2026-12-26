@@ -233,6 +233,7 @@ async fn mtls_join_token_policy_clamping_and_control_rpcs() {
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -1055,6 +1056,7 @@ async fn prune_prerun_dropped_workers_cleans_closed_and_expired_without_abort() 
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -1200,6 +1202,7 @@ async fn half_registered_worker_without_control_stream_is_pruned_and_never_abort
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -1380,6 +1383,7 @@ async fn post_start_run_late_workers_rejected_and_never_stall_or_abort() {
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -1606,6 +1610,7 @@ async fn dispatched_worker_drop_under_continue_removes_from_dispatched_set() {
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;

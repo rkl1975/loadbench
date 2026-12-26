@@ -96,6 +96,7 @@ scenarios:
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
                     phase_allocations: Vec::new(),
+                    feeder_bundles: Vec::new(),
                 },
                 1,
                 Some(1),
@@ -579,6 +580,7 @@ mod metrics_ack_and_sharding_tests {
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
         }
     }
 
@@ -716,6 +718,7 @@ mod metrics_ack_and_sharding_tests {
                     features: CompiledFeatures::current(),
                     feeder_sharding: true,
                     per_phase_sharding: false,
+                    strict_feeder_bundles: false,
                 },
             );
         }
@@ -858,6 +861,7 @@ fn compiled_features_from_roundtrip_preserves_all_fields() {
     let pb_true = PbCompiledFeatures::from(all_true);
     assert!(pb_true.feeder_sharding);
     assert!(pb_true.per_phase_sharding);
+    assert!(pb_true.strict_feeder_bundles);
     assert_eq!(CompiledFeatures::from(&pb_true), all_true);
 
     let alternating = CompiledFeatures {
@@ -874,11 +878,13 @@ fn compiled_features_from_roundtrip_preserves_all_fields() {
     let pb_alt = PbCompiledFeatures::from(alternating);
     assert!(pb_alt.feeder_sharding);
     assert!(pb_alt.per_phase_sharding);
+    assert!(pb_alt.strict_feeder_bundles);
     assert_eq!(CompiledFeatures::from(&pb_alt), alternating);
 
     let all_false = CompiledFeatures::default();
     let pb_false = PbCompiledFeatures::from(all_false);
     assert!(pb_false.feeder_sharding);
     assert!(pb_false.per_phase_sharding);
+    assert!(pb_false.strict_feeder_bundles);
     assert_eq!(CompiledFeatures::from(&pb_false), all_false);
 }

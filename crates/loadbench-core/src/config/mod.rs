@@ -56,7 +56,8 @@ pub use types::{
     ObjectStoreCredentials, ObjectStoreScheme, OnExhausted, OtlpSpecConfig, PhaseConfig,
     RemoteWriteSpecConfig, ReplayConfig, ReplayFormat, RetryConfig, RhaiScriptSource, SafetyConfig,
     ScenarioConfig, Spec, SpecKind, SsePreset, SseStepConfig, StepConfig, StepProtocol,
-    TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig, WsStepConfig,
+    TOOL_HANDLER_WILDCARD, TelemetryConfig, Timeouts, ToolHandlerConfig,
+    WORKER_PRELOADED_FEEDER_BYTES_PATH, WORKER_PRELOADED_GRPC_DESCRIPTOR_PATH, WsStepConfig,
     WsSubprotocol, parse_duration,
 };
 

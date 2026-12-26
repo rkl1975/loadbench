@@ -10,11 +10,15 @@ use loadbench_cluster::data_sync::ProtoBundleData;
 use loadbench_cluster::data_sync::{
     WasmBundle, collect_worker_spec_secrets, prepare_worker_spec_with_wasm,
 };
+use loadbench_cluster::feeder_shard::{FeederShardSource, load_remote_feeder_shard_sources};
 use loadbench_cluster::grpc::CoordinatorState;
 #[cfg(feature = "protocols")]
 use loadbench_cluster::grpc::resolve_spec_proto_bundle;
 #[cfg(feature = "telemetry")]
 use loadbench_cluster::grpc::{CompiledCoordinatorTelemetry, CoordinatorTelemetryConfig};
+use loadbench_cluster::operator_assets::{
+    OperatorAssetPolicy, OperatorAssetResolver, PreparedAssetSet, strict_aws_env_filter,
+};
 use loadbench_cluster::pb::ProtoBundle;
 use loadbench_core::config::{self, ConfigError, Spec};
 use loadbench_core::safety::{
@@ -53,6 +57,14 @@ pub(super) struct SpecRunPlan {
     pub(super) spec_yaml: String,
     #[cfg(feature = "protocols")]
     proto_bundle_data: Option<ProtoBundleData>,
+    pub(super) feeder_bundle_metas: Vec<loadbench_cluster::pb::FeederBundleMeta>,
+    pub(super) feeder_secrets: Vec<loadbench_cluster::pb::SecretEntry>,
+    prepared_assets: Option<PreparedAssetSet>,
+    precomputed_feeder_shards: Option<Vec<FeederShardSource>>,
+    pub(super) strict_one_shot_secret_files:
+        Option<loadbench_core::engine::secret_files::SecretFileSource>,
+    pub(super) strict_mtls_secret_files:
+        Option<loadbench_core::engine::secret_files::SecretFileSource>,
     pub(super) run_id: String,
     abort_on_eval: Option<loadbench_core::thresholds::AbortOnEvaluator>,
 }
@@ -98,6 +110,7 @@ pub(super) async fn prepare_spec_run(
     spec: &Spec,
     resolved_secrets: &[String],
     custom_ca_pem: Option<&[u8]>,
+    strict_policy: Option<OperatorAssetPolicy>,
 ) -> Result<SpecRunPlan, ExitCode> {
     let base_policy = match &args.policy {
         Some(policy_path) => OperatorPolicy::from_file(policy_path).map_err(|err| {
@@ -202,36 +215,156 @@ pub(super) async fn prepare_spec_run(
         None => None,
     };
 
-    // H1 + H4: preload and validate `auth.aws_sigv4` and `auth.mtls_client_rotation` on the
-    // original `&spec` before `prepare_worker_spec_with_wasm` strips host paths and static keys.
-    preload_spec_auth(spec, &redactor)?;
+    let (
+        wasm_bundle,
+        worker_env_secrets,
+        spec_yaml,
+        proto_bundle_data,
+        feeder_bundle_metas,
+        feeder_secrets,
+        prepared_assets,
+        precomputed_feeder_shards,
+        strict_one_shot_secret_files,
+        strict_mtls_secret_files,
+    ) = if let Some(policy) = strict_policy {
+        let resolver = OperatorAssetResolver::open(policy).map_err(|err| {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            ExitCode::from(err.exit_code())
+        })?;
+        let prepared = PreparedAssetSet::prepare(spec, &resolver, &redactor).map_err(|err| {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            ExitCode::from(err.exit_code())
+        })?;
+        #[cfg(feature = "scripting")]
+        if let Err(err) =
+            loadbench_core::engine::validate_spec_rhai_hooks(&prepared.validation_spec, &redactor)
+        {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            return Err(ExitCode::from(3));
+        }
+        #[cfg(feature = "wasm-hooks")]
+        {
+            let preloaded_wasm = prepared.wasm_bundle.to_preloaded_modules();
+            if let Err(err) = loadbench_core::engine::validate_spec_wasm_hooks_with_preloaded(
+                &prepared.validation_spec,
+                &redactor,
+                Some(&preloaded_wasm),
+            ) {
+                eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                return Err(ExitCode::from(3));
+            }
+        }
+        #[cfg(feature = "protocols")]
+        let proto_data: Option<ProtoBundleData> = if prepared.proto_bundle.is_some() {
+            prepared.proto_bundle.clone()
+        } else if config::spec_requires_grpc(spec) {
+            resolve_spec_proto_bundle(
+                spec,
+                ssrf_policy.clone(),
+                timeouts,
+                Arc::clone(&dns),
+                &transport_config.tls,
+                args.max_bundle_bytes,
+            )
+            .await
+            .map_err(|err| {
+                eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                exit_code_for_cluster_error(&err)
+            })?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "protocols"))]
+        let proto_data: Option<()> = None;
 
-    // WASM hook modules are content-addressed into a bundle streamed to workers via
-    // `StreamWasmBundle`; workers never receive host paths.
-    let (worker_spec, wasm_bundle) = prepare_worker_spec_with_wasm(spec).map_err(|err| {
-        eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-        ExitCode::from(err.exit_code())
-    })?;
-    let worker_env_secrets = collect_worker_spec_secrets(&worker_spec, resolved_secrets);
-    let spec_yaml = serde_json::to_string(&worker_spec).map_err(|err| {
-        eprintln!("error: failed to serialize worker spec: {err}");
-        ExitCode::from(3)
-    })?;
+        let remote_auth = loadbench_core::feeders::ObjectStoreAuthOptions {
+            secret_files: prepared.feeder_secret_files.clone(),
+            redactor: Some(redactor.clone()),
+            dns: Some(Arc::clone(&dns)),
+            aws: loadbench_core::transport::AwsCredentialProviderOptions {
+                env: strict_aws_env_filter(),
+                ..Default::default()
+            },
+            custom_ca_pem: transport_config.tls.custom_ca_pem.clone(),
+        };
+        let mut all_shards = prepared.local_feeder_shard_sources.clone();
+        let remote_shards =
+            load_remote_feeder_shard_sources(spec, &ssrf_policy, &redactor, &remote_auth)
+                .await
+                .map_err(|err| {
+                    eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+                    ExitCode::from(err.exit_code())
+                })?;
+        all_shards.extend(remote_shards);
 
-    #[cfg(feature = "protocols")]
-    let proto_bundle_data: Option<ProtoBundleData> = resolve_spec_proto_bundle(
-        spec,
-        ssrf_policy.clone(),
-        timeouts,
-        Arc::clone(&dns),
-        &transport_config.tls,
-        args.max_bundle_bytes,
-    )
-    .await
-    .map_err(|err| {
-        eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
-        exit_code_for_cluster_error(&err)
-    })?;
+        let worker_env = collect_worker_spec_secrets(&prepared.worker_spec, resolved_secrets);
+        let spec_json = prepared.worker_spec_json.clone();
+        let metas = prepared.feeder_bundle_metas.clone();
+        let f_secrets = prepared.feeder_secrets.clone();
+        let one_shot = prepared.auth_one_shot_secret_files.clone();
+        let mtls = prepared.auth_mtls_secret_files.clone();
+        let wasm = prepared.wasm_bundle.clone();
+        (
+            wasm,
+            worker_env,
+            spec_json,
+            proto_data,
+            metas,
+            f_secrets,
+            Some(prepared),
+            Some(all_shards),
+            Some(one_shot),
+            mtls,
+        )
+    } else {
+        // H1 + H4: preload and validate `auth.aws_sigv4` and `auth.mtls_client_rotation` on the
+        // original `&spec` before `prepare_worker_spec_with_wasm` strips host paths and static keys.
+        preload_spec_auth(spec, &redactor)?;
+
+        // WASM hook modules are content-addressed into a bundle streamed to workers via
+        // `StreamWasmBundle`; workers never receive host paths.
+        let (worker_spec, wasm_bundle) = prepare_worker_spec_with_wasm(spec).map_err(|err| {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            ExitCode::from(err.exit_code())
+        })?;
+        let worker_env_secrets = collect_worker_spec_secrets(&worker_spec, resolved_secrets);
+        let spec_yaml = serde_json::to_string(&worker_spec).map_err(|err| {
+            eprintln!("error: failed to serialize worker spec: {err}");
+            ExitCode::from(3)
+        })?;
+
+        #[cfg(feature = "protocols")]
+        let proto_bundle_data: Option<ProtoBundleData> = resolve_spec_proto_bundle(
+            spec,
+            ssrf_policy.clone(),
+            timeouts,
+            Arc::clone(&dns),
+            &transport_config.tls,
+            args.max_bundle_bytes,
+        )
+        .await
+        .map_err(|err| {
+            eprintln!("error: {}", redactor.scrub_str(&err.to_string()));
+            exit_code_for_cluster_error(&err)
+        })?;
+        #[cfg(not(feature = "protocols"))]
+        let proto_bundle_data: Option<()> = None;
+
+        (
+            wasm_bundle,
+            worker_env_secrets,
+            spec_yaml,
+            proto_bundle_data,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    #[cfg(not(feature = "protocols"))]
+    let _ = proto_bundle_data;
 
     let run_id = args
         .run_id
@@ -270,6 +403,12 @@ pub(super) async fn prepare_spec_run(
         spec_yaml,
         #[cfg(feature = "protocols")]
         proto_bundle_data,
+        feeder_bundle_metas,
+        feeder_secrets,
+        prepared_assets,
+        precomputed_feeder_shards,
+        strict_one_shot_secret_files,
+        strict_mtls_secret_files,
         run_id,
         abort_on_eval,
     })
@@ -306,9 +445,16 @@ pub(super) async fn init_coordinator_state(
             .set_env_taint_secrets(std::mem::take(&mut plan.worker_env_secrets))
             .await;
     }
-    state
-        .register_wasm_bundle(std::mem::take(&mut plan.wasm_bundle))
-        .await;
+    if let Some(prepared) = plan.prepared_assets.take() {
+        state.register_prepared_assets(&prepared).await;
+    } else {
+        state
+            .register_wasm_bundle(std::mem::take(&mut plan.wasm_bundle))
+            .await;
+    }
+    if let Some(shards) = plan.precomputed_feeder_shards.take() {
+        state.set_precomputed_feeder_shards(shards).await;
+    }
 
     #[cfg(feature = "protocols")]
     let proto_bundle_proto = if let Some(bundle) = plan.proto_bundle_data.take() {

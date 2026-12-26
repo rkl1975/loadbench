@@ -51,6 +51,27 @@ pub async fn load_feeder_shard_sources(
     redactor: &Redactor,
     auth: &ObjectStoreAuthOptions,
 ) -> Result<Vec<FeederShardSource>, DataSyncError> {
+    load_feeder_shard_sources_inner(spec, ssrf_policy, redactor, auth, false).await
+}
+
+/// Like [`load_feeder_shard_sources`], skipping non-remote feeders so strict operator mode
+/// never accesses the local filesystem during remote `.idx` probing (ADR-0022).
+pub async fn load_remote_feeder_shard_sources(
+    spec: &Spec,
+    ssrf_policy: &SsrfPolicy,
+    redactor: &Redactor,
+    auth: &ObjectStoreAuthOptions,
+) -> Result<Vec<FeederShardSource>, DataSyncError> {
+    load_feeder_shard_sources_inner(spec, ssrf_policy, redactor, auth, true).await
+}
+
+async fn load_feeder_shard_sources_inner(
+    spec: &Spec,
+    ssrf_policy: &SsrfPolicy,
+    redactor: &Redactor,
+    auth: &ObjectStoreAuthOptions,
+    remote_only: bool,
+) -> Result<Vec<FeederShardSource>, DataSyncError> {
     // M5: taint credentials (inline + credentials_file) across ALL feeder modes before any
     // remote index probe can emit an error.
     taint_all_feeder_credentials(spec, &auth.secret_files, redactor);
@@ -58,6 +79,9 @@ pub async fn load_feeder_shard_sources(
     let mut out = Vec::new();
     for (name, cfg) in &spec.feeders {
         if !FeederShardPlan::is_sharded_mode(cfg.mode) {
+            continue;
+        }
+        if remote_only && !loadbench_core::feeders::is_remote_uri(&cfg.path) {
             continue;
         }
         #[cfg(not(feature = "object-store"))]

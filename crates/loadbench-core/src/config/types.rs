@@ -12,7 +12,7 @@ mod telemetry;
 mod timeouts;
 
 pub use extract_check::{CheckConfig, ExtractConfig, ExtractSource};
-pub use feeder::{FeederConfig, FeederMode, OnExhausted};
+pub use feeder::{FeederConfig, FeederMode, OnExhausted, WORKER_PRELOADED_FEEDER_BYTES_PATH};
 pub use hooks::{HookSource, HookSourceKind, HooksConfig, RhaiScriptSource};
 pub use llm::{
     AgenticLoopConfig, DEFAULT_MAX_TOOL_CALLS_PER_TURN, DEFAULT_PROMPT_COLUMN,
@@ -29,6 +29,7 @@ pub use replay::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, ReplayConfig, ReplayFormat}
 pub use spec::{
     AbortOnConfig, BackoffStrategy, ExecutorKind, ExtractFailurePolicy, GrpcSpecConfig,
     PhaseConfig, RetryConfig, SafetyConfig, ScenarioConfig, Spec, SpecKind,
+    WORKER_PRELOADED_GRPC_DESCRIPTOR_PATH,
 };
 pub use step::{
     GraphQlRequestConfig, GrpcMode, GrpcStepConfig, MAX_STREAM_FEEDER_MESSAGES, SsePreset,

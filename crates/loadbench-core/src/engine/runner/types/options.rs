@@ -219,7 +219,6 @@ impl RunnerOptions {
     /// Install pre-loaded local feeder byte snapshots keyed by feeder name (ADR-0022).
     /// When set, non-remote feeders must come exclusively from this map and never read disk.
     #[must_use]
-    // allow-public-api: consumed by loadbench-cluster strict operator asset boundary (#403)
     pub fn with_preloaded_feeder_bytes(
         mut self,
         feeders: BTreeMap<String, crate::feeders::PreloadedFeederBytes>,

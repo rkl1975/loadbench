@@ -423,17 +423,20 @@ pub fn validate_spec_rhai_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), 
     validate_spec_hooks_filtered(spec, &mut hooks)
 }
 
-/// Load and compile every WASM hook value (`wasm_path` file readability / size, `wasm_inline`
-/// base64 and 1 MiB cap, ABI v1 imports/exports, store limits) across `spec` without creating a
-/// full [`ScenarioRunner`](super::super::ScenarioRunner). Rhai hook values are skipped (see `validate_spec_rhai_hooks`).
-///
-/// # Errors
-///
-/// [`RunnerError::WasmHook`] for module errors (never containing module bytes) or
-/// [`RunnerError::Config`] for unreadable paths / invalid hook shapes.
+/// Load and compile every WASM hook value across `spec` without creating a full [`ScenarioRunner`](super::super::ScenarioRunner).
 #[cfg(feature = "wasm-hooks")]
 pub fn validate_spec_wasm_hooks(spec: &Spec, redactor: &Redactor) -> Result<(), RunnerError> {
-    let mut hooks = HookCompileCtx::new(redactor, HookKindFilter::WasmOnly, None);
+    validate_spec_wasm_hooks_with_preloaded(spec, redactor, None)
+}
+
+/// Like [`validate_spec_wasm_hooks`], resolving `wasm_path` from `preloaded_wasm` when `Some` (ADR-0022).
+#[cfg(feature = "wasm-hooks")]
+pub fn validate_spec_wasm_hooks_with_preloaded(
+    spec: &Spec,
+    redactor: &Redactor,
+    preloaded_wasm: Option<&BTreeMap<String, Arc<[u8]>>>,
+) -> Result<(), RunnerError> {
+    let mut hooks = HookCompileCtx::new(redactor, HookKindFilter::WasmOnly, preloaded_wasm);
     validate_spec_hooks_filtered(spec, &mut hooks)?;
     // Scenario steps are covered above; also validate the spec-level, setup, teardown and
     // `auth.step` hook blocks so a broken module there fails at validate time, not at run.

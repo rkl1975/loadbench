@@ -68,6 +68,10 @@ message CompiledFeatures {
   // Worker understands `StartRunCommand.phase_allocations` (deterministic per-phase coordinator
   // sharding) and sleeps through zero-work phases to keep multi-phase timelines synchronized.
   bool per_phase_sharding = 10;
+  // Worker understands `StartRunCommand.feeder_bundles` and strict operator asset boundaries
+  // (ADR-0022). Older workers leaving it `false` are refused when strict assets or feeder
+  // bundles are active.
+  bool strict_feeder_bundles = 11;
 }
 
 message RegisterWorkerRequest {
@@ -213,6 +217,19 @@ message StartRunCommand {
   // When non-empty, workers apply these exact phase targets instead of locally rescaling phases
   // against peak VUs/rate.
   repeated PhaseAllocation phase_allocations = 20;
+  // Authoritative metadata for coordinator-streamed local feeder bundles (ADR-0022).
+  repeated FeederBundleMeta feeder_bundles = 21;
+}
+
+// Authoritative metadata for one local feeder bundle streamed via `StreamFeederBundle` (ADR-0022).
+message FeederBundleMeta {
+  string feeder_name = 1;
+  // "csv" | "jsonl"
+  string format = 2;
+  uint64 total_bytes = 3;
+  // Lowercase 64-character hex SHA-256 of the complete feeder payload.
+  string bundle_sha256 = 4;
+  string diagnostic_label = 5;
 }
 
 // Coordinator-computed deterministic per-phase allocation for one worker.

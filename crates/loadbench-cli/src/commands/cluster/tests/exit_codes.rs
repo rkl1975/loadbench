@@ -243,6 +243,7 @@ async fn coordinator_completion_deadline_exits_4_and_broadcasts_aborted_stop() {
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
         })
         .await
         .expect("dispatch start run");

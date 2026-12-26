@@ -494,6 +494,7 @@ async fn workers_without_llm_are_refused_for_llm_specs() {
                 object_store: false,
                 ceiling_presence: true,
                 per_phase_sharding: true,
+                strict_feeder_bundles: true,
             }),
         })
         .await
@@ -599,6 +600,7 @@ async fn required_spec_features_and_policy_parity_enforce_llm_for_cost_controls(
                 object_store: false,
                 ceiling_presence: true,
                 per_phase_sharding: true,
+                strict_feeder_bundles: true,
             }),
         })
         .await
@@ -754,6 +756,7 @@ scenarios:
                 object_store: false,
                 ceiling_presence: true,
                 per_phase_sharding: true,
+                strict_feeder_bundles: true,
             }),
         })
         .await
@@ -814,6 +817,7 @@ scenarios:
                 object_store: true,
                 ceiling_presence: true,
                 per_phase_sharding: true,
+                strict_feeder_bundles: true,
             }),
         })
         .await

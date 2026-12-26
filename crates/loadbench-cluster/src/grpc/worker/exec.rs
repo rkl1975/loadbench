@@ -15,13 +15,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Request;
 
 #[cfg(feature = "protocols")]
-use super::fetch_bundles::fetch_verified_proto_bundle_with_session;
-use super::fetch_bundles::fetch_wasm_module_with_session;
+use super::fetch_bundles::fetch_verified_proto_bundle_with_limit;
+use super::fetch_bundles::{
+    fetch_verified_feeder_bundle_with_session, fetch_wasm_module_with_session,
+};
 use super::runtime_state::{ClientCertReloadState, WorkerRuntimeState};
 use super::session::{WorkerSessionOptions, with_session_token};
 use super::slice::{apply_phase_allocations_to_worker_spec, apply_slice_to_worker_spec};
 #[cfg(feature = "protocols")]
-use crate::data_sync::verify_inline_proto_bundle;
+use crate::data_sync::verify_inline_proto_bundle_with_limit;
 use crate::data_sync::{
     DataSyncError, SECRET_KEY_AWS_ACCESS_KEY_ID, SECRET_KEY_AWS_SECRET_ACCESS_KEY,
     SECRET_KEY_AWS_SESSION_TOKEN, SECRET_KEY_AWS_WEB_IDENTITY_TOKEN,
@@ -87,6 +89,23 @@ pub(in crate::grpc) async fn execute_worker_spec_run(
     for (_, target) in scenario_targets(&worker_spec) {
         policy_ceiling.check_target_url(&target)?;
     }
+    let worker_secrets = runtime_state.secret_store.current_secret_set();
+    if session_options.strict_operator_assets {
+        crate::operator_assets::validate_strict_worker_spec(
+            &worker_spec,
+            &start,
+            &worker_secrets,
+            session_options.max_bundle_bytes,
+        )
+        .map_err(ClusterError::DataSync)?;
+    } else if !start.feeder_bundles.is_empty() {
+        let _ = crate::operator_assets::validate_feeder_bundle_metas(
+            &worker_spec,
+            &start.feeder_bundles,
+            session_options.max_bundle_bytes,
+        )
+        .map_err(ClusterError::DataSync)?;
+    }
     // Defense in depth: workers never run lifecycle steps, coordinator-only auth token
     // strategies, or export telemetry directly. Worker-side `aws_sigv4` /
     // `mtls_client_rotation` survive symmetrically with `prepare_worker_spec`.
@@ -110,7 +129,6 @@ pub(in crate::grpc) async fn execute_worker_spec_run(
 
     // H1 / H4 / M8: rehydrate worker-side `aws_sigv4` static credentials, preloaded
     // `web_identity_token_file` bytes, and `mtls_client_rotation` PEMs from `SecretSet`.
-    let worker_secrets = runtime_state.secret_store.current_secret_set();
     let find_worker_secret = |name: &str| -> Option<String> {
         worker_secrets
             .entries
@@ -197,16 +215,17 @@ pub(in crate::grpc) async fn execute_worker_spec_run(
     #[cfg(feature = "protocols")]
     let preloaded_descriptor_pool = if let Some(bundle) = &start.proto_bundle {
         let bytes = if bundle.streamed {
-            fetch_verified_proto_bundle_with_session(
+            fetch_verified_proto_bundle_with_limit(
                 &mut client,
                 &worker_id,
                 &start.run_id,
                 bundle,
+                session_options.max_bundle_bytes,
                 runtime_state.session_token().as_deref(),
             )
             .await?
         } else {
-            verify_inline_proto_bundle(bundle)?
+            verify_inline_proto_bundle_with_limit(bundle, session_options.max_bundle_bytes)?
         };
         Some(
             loadbench_core::protocols::load_descriptor_pool_from_bytes(&bytes).map_err(|e| {
@@ -253,6 +272,23 @@ pub(in crate::grpc) async fn execute_worker_spec_run(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = wasm_bundle;
 
+    let preloaded_feeders =
+        if session_options.strict_operator_assets || !start.feeder_bundles.is_empty() {
+            Some(
+                fetch_preloaded_feeders(
+                    &mut client,
+                    &worker_id,
+                    &start.run_id,
+                    &start.feeder_bundles,
+                    session_options.max_bundle_bytes,
+                    runtime_state.session_token().as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
     let mut effective = policy_ceiling.policy.intersect(&worker_spec.safety);
     // Coordinator `--policy` (review round 1): D5 strict rules + operator price floors, and
     // #181: this worker's `floor(cap / W)` nano-USD shard of the global LLM budget.
@@ -287,6 +323,12 @@ pub(in crate::grpc) async fn execute_worker_spec_run(
         .with_sleep_zero_work_phases(true);
     if deny_aws_env {
         runner_options = runner_options.with_aws_env(Arc::new(|_| None));
+    } else if session_options.strict_operator_assets {
+        runner_options =
+            runner_options.with_aws_env(crate::operator_assets::strict_aws_env_filter());
+    }
+    if let Some(feeders) = preloaded_feeders {
+        runner_options = runner_options.with_preloaded_feeder_bytes(feeders);
     }
     if let Some((cert_pem, key_pem)) = initial_mtls_pem {
         runner_options = runner_options.with_preloaded_client_cert_pem(cert_pem, key_pem);
@@ -490,4 +532,57 @@ pub(in crate::grpc) async fn execute_worker_spec_run(
             Ok(())
         }
     }
+}
+
+async fn fetch_preloaded_feeders(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    metas: &[crate::pb::FeederBundleMeta],
+    max_bundle_bytes: u64,
+    session_token: Option<&str>,
+) -> Result<
+    std::collections::BTreeMap<String, loadbench_core::feeders::PreloadedFeederBytes>,
+    ClusterError,
+> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut total_downloaded = 0u64;
+    for meta in metas {
+        let format = crate::operator_assets::parse_feeder_format(&meta.format)
+            .map_err(ClusterError::DataSync)?;
+        let bytes = fetch_verified_feeder_bundle_with_session(
+            client,
+            worker_id,
+            run_id,
+            meta,
+            max_bundle_bytes,
+            session_token,
+        )
+        .await?;
+        total_downloaded = total_downloaded
+            .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| {
+                ClusterError::DataSync(DataSyncError::BundleTooLarge {
+                    path: "aggregate-feeders".to_string(),
+                    size_bytes: u64::MAX,
+                    max_bytes: max_bundle_bytes,
+                })
+            })?;
+        if total_downloaded > max_bundle_bytes {
+            return Err(ClusterError::DataSync(DataSyncError::BundleTooLarge {
+                path: "aggregate-feeders".to_string(),
+                size_bytes: total_downloaded,
+                max_bytes: max_bundle_bytes,
+            }));
+        }
+        map.insert(
+            meta.feeder_name.clone(),
+            loadbench_core::feeders::PreloadedFeederBytes {
+                format,
+                bytes: Arc::from(bytes),
+                diagnostic_label: meta.diagnostic_label.clone(),
+            },
+        );
+    }
+    Ok(map)
 }

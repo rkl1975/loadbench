@@ -367,7 +367,7 @@ Usage: loadbench coordinator [OPTIONS]
 - `--allow-hosts <ALLOW_HOSTS>` — Override allowed target/telemetry hosts (comma-separated)
 - `--allow-loopback` — Allow loopback targets/collectors (`127.0.0.0/8`, `::1`)
 - `--allow-private-cidrs` — Allow private RFC1918 / ULA / CGNAT CIDRs
-- `--allow-non-loopback-metrics` — Allow `telemetry.metrics_server.bind` on non-loopback addresses (warns at startup if `auth_token` is set over plain HTTP)
+- `--allow-non-loopback-metrics`: Allow `telemetry.metrics_server.bind` on non-loopback addresses (warns at startup if `auth_token` is set over plain HTTP)
 - `--min-workers <N>` (default `1`) — Minimum number of workers required before starting `--spec` pre-flight and dispatch
 - `--connections <N>` — Total gRPC/WS connections to shard across workers. Within a worker, a mixed spec splits its share evenly across distinct gRPC/WS targets (at least one connection per target).
 - `--tls-ca <PATH>` — Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS

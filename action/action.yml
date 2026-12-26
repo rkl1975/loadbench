@@ -66,6 +66,7 @@ runs:
   using: "composite"
   steps:
     - name: Install loadbench
+      id: install
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
@@ -73,33 +74,65 @@ runs:
       run: |
         INPUT_VERSION="${INPUT_VERSION:-latest}"
         VERSION_RE='^(latest|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)$'
+        TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
         if [[ ! "${INPUT_VERSION}" =~ ${VERSION_RE} ]] || [[ "${INPUT_VERSION}" == *".."* ]]; then
           echo "::error::version must be 'latest' or a release tag like 'v1.0.0' (got '${INPUT_VERSION}')"
           exit 3
         fi
         INSTALL_DIR="${RUNNER_TEMP}/loadbench-bin"
         mkdir -p "${INSTALL_DIR}"
-        INSTALL_ARGS=(--version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}")
+        COSIGN_FLAG=""
         case "${INPUT_REQUIRE_COSIGN}" in
-          true) INSTALL_ARGS+=(--require-cosign) ;;
-          false|"") INSTALL_ARGS+=(--allow-unsigned) ;;
+          true) COSIGN_FLAG="--require-cosign" ;;
+          false|"") COSIGN_FLAG="--allow-unsigned" ;;
           *)
             echo "::error::require-cosign must be 'true' or 'false' (got '${INPUT_REQUIRE_COSIGN}')"
             exit 3
             ;;
         esac
         if [ -f "${GITHUB_ACTION_PATH}/../install.sh" ]; then
-          bash "${GITHUB_ACTION_PATH}/../install.sh" "${INSTALL_ARGS[@]}"
+          bash "${GITHUB_ACTION_PATH}/../install.sh" --version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}" "${COSIGN_FLAG}"
         else
-          if [ "${INPUT_VERSION}" = "latest" ]; then
-            INSTALL_URL="https://github.com/rkl1975/loadbench/releases/latest/download/install.sh"
-          else
-            INSTALL_URL="https://github.com/rkl1975/loadbench/releases/download/${INPUT_VERSION}/install.sh"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          RESOLVED_VERSION="${INPUT_VERSION}"
+          if [ "${RESOLVED_VERSION}" = "latest" ]; then
+            EFFECTIVE_URL="$(curl -q -fsSLI --proto '=https' --proto-redir '=https' \
+              --connect-timeout 20 --max-time 60 \
+              -o /dev/null -w '%{url_effective}' \
+              "https://github.com/rkl1975/loadbench/releases/latest")"
+            RESOLVED_VERSION="${EFFECTIVE_URL##*/releases/tag/}"
+            if [[ ! "${RESOLVED_VERSION}" =~ ${TAG_RE} ]] || [[ "${RESOLVED_VERSION}" == *".."* ]]; then
+              echo "::error::failed to resolve a valid latest release tag (got '${RESOLVED_VERSION}')"
+              exit 3
+            fi
           fi
+          BASE_URL="https://github.com/rkl1975/loadbench/releases/download/${RESOLVED_VERSION}"
           curl -q -fsSL --proto '=https' --proto-redir '=https' \
             --connect-timeout 20 --max-time 600 \
-            "${INSTALL_URL}" \
-            | bash -s -- "${INSTALL_ARGS[@]}"
+            -o "${TMP_DIR}/install.sh" \
+            "${BASE_URL}/install.sh"
+          if [ "${INPUT_REQUIRE_COSIGN}" = "true" ]; then
+            if ! command -v cosign >/dev/null 2>&1; then
+              echo "::error::require-cosign is true but cosign is not installed on PATH"
+              exit 3
+            fi
+            COSIGN_VER="$(cosign version 2>/dev/null | sed -n 's/^[[:space:]]*GitVersion:[[:space:]]*v\{0,1\}\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+            if [ -z "${COSIGN_VER}" ] || [ "${COSIGN_VER}" -lt 3 ]; then
+              echo "::error::require-cosign requires cosign v3.0.0 or later (found '${COSIGN_VER:-unknown}')"
+              exit 3
+            fi
+            curl -q -fsSL --proto '=https' --proto-redir '=https' \
+              --connect-timeout 20 --max-time 600 \
+              -o "${TMP_DIR}/install.sh.bundle" \
+              "${BASE_URL}/install.sh.bundle"
+            cosign verify-blob \
+              --bundle "${TMP_DIR}/install.sh.bundle" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              --certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$' \
+              "${TMP_DIR}/install.sh"
+          fi
+          bash "${TMP_DIR}/install.sh" --version "${RESOLVED_VERSION}" --install-dir "${INSTALL_DIR}" "${COSIGN_FLAG}"
         fi
         echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
 

@@ -7,7 +7,7 @@ use clap::Args;
 
 /// Coordinator live-console flags. `--ui-*` HTTP flags are distinct from the SSRF
 /// `--allow-hosts` target allowlist.
-#[derive(Debug, Clone, Default, Args)]
+#[derive(Clone, Default, Args)]
 pub struct CoordinatorUiArgs {
     /// Serve the embedded web dashboard on this address with live cluster control
     /// (requires the `dashboard` feature; non-loopback binds require a bearer token)
@@ -55,4 +55,27 @@ pub struct CoordinatorUiArgs {
     /// Interactive terminal console with live cluster controls (requires the `tui` feature)
     #[arg(long)]
     pub tui: bool,
+}
+
+impl std::fmt::Debug for CoordinatorUiArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoordinatorUiArgs")
+            .field("ui_bind", &self.ui_bind)
+            .field(
+                "ui_bearer_token",
+                &self.ui_bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ui_allow_hosts", &self.ui_allow_hosts)
+            .field("ui_allow_origins", &self.ui_allow_origins)
+            .field("ui_runs_dir", &self.ui_runs_dir)
+            .field("ui_tls_cert", &self.ui_tls_cert)
+            .field("ui_tls_key", &self.ui_tls_key)
+            .field("ui_allow_insecure_http", &self.ui_allow_insecure_http)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("jwks_url", &self.jwks_url)
+            .field("oidc_audience", &self.oidc_audience)
+            .field("oidc_role_claim", &self.oidc_role_claim)
+            .field("tui", &self.tui)
+            .finish()
+    }
 }

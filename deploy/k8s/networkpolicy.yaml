@@ -1,6 +1,8 @@
 # Default-deny for every loadbench pod in the namespace, plus explicit allows.
-# Adjust the "targets" egress rule to the system under test. The cloud metadata
-# endpoint (IMDS, 169.254.169.254/32) is excluded from every egress allow.
+# Adjust the "targets" egress rule to the system under test. Link-local/IMDS
+# (169.254.0.0/16), Alibaba metadata (100.100.100.200/32), and Azure wireserver
+# (168.63.129.16/32) are excluded from every IPv4 egress allow; IPv6 egress is
+# denied by loadbench-default-deny.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -68,12 +70,32 @@ spec:
       ports:
         - protocol: TCP
           port: 50051
-    # Load targets (HTTP/HTTPS); IMDS is explicitly excepted.
+---
+# Load targets, auth/OAuth2, telemetry, feeder metadata, and OIDC JWKS (HTTP/HTTPS)
+# for coordinator and worker pods only (operator pods are excluded).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: loadbench-targets-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loadbench
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values:
+          - operator
+  policyTypes:
+    - Egress
+  egress:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+              - 168.63.129.16/32
       ports:
         - protocol: TCP
           port: 80
@@ -97,7 +119,9 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+              - 168.63.129.16/32
       ports:
         - protocol: TCP
           port: 6443

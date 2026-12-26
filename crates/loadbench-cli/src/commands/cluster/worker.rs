@@ -18,7 +18,7 @@ use super::exit_code_for_cluster_error;
 use crate::commands::common::load_tls_ca_pem;
 
 /// Arguments for `loadbench worker`.
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct WorkerArgs {
     /// Coordinator gRPC endpoint (e.g. https://127.0.0.1:50051)
     #[arg(long)]
@@ -78,6 +78,31 @@ pub struct WorkerArgs {
         default_value_t = loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES
     )]
     pub max_bundle_bytes: u64,
+}
+
+impl std::fmt::Debug for WorkerArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerArgs")
+            .field("connect", &self.connect)
+            .field("ca", &self.ca)
+            .field("cert", &self.cert)
+            .field("key", &self.key)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("ca_pin", &self.ca_pin)
+            .field("max_runs", &self.max_runs)
+            .field("worker_id", &self.worker_id)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("policy", &self.policy)
+            .field("max_rps", &self.max_rps)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_loopback", &self.allow_loopback)
+            .field("allow_private_cidrs", &self.allow_private_cidrs)
+            .field("tls_ca", &self.tls_ca)
+            .field("operator_strict_assets", &self.operator_strict_assets)
+            .field("max_bundle_bytes", &self.max_bundle_bytes)
+            .finish()
+    }
 }
 
 /// Execute `loadbench worker`.

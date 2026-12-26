@@ -121,6 +121,39 @@ impl SseFramer {
         self.last_event_id.as_ref()
     }
 
+    fn drain_fast_path(
+        &mut self,
+        chunk: &Bytes,
+        mut pos: usize,
+        arrival: Instant,
+        events: &mut Vec<SseEvent>,
+    ) {
+        while let Ok((line_end, next_pos)) = find_line_end_from(chunk, pos) {
+            let line = chunk.slice(pos..line_end);
+            if let Some(ev) = self.process_line(line, arrival) {
+                events.push(ev);
+            }
+            if self.check_overflow() {
+                return;
+            }
+            pos = next_pos;
+        }
+        if pos < chunk.len() {
+            if self.current_data_bytes.saturating_add(chunk.len() - pos) > self.max_event_bytes {
+                // Never buffer an oversized partial line.
+                self.trip_overflow();
+                return;
+            }
+            self.buf.extend_from_slice(&chunk[pos..]);
+            self.scan_offset = if chunk.last() == Some(&b'\r') {
+                self.buf.len() - 1
+            } else {
+                self.buf.len()
+            };
+            self.check_overflow();
+        }
+    }
+
     /// Feed a `Bytes` chunk received at `arrival` (`Instant::now()` from `poll_frame()`)
     /// and return all complete [`SseEvent`]s parsed from it.
     pub fn push_chunk(&mut self, chunk: Bytes, arrival: Instant) -> Vec<SseEvent> {
@@ -131,58 +164,69 @@ impl SseFramer {
 
         // Fast zero-copy path when no partial line is buffered: slice directly from `chunk`.
         if self.buf.is_empty() {
-            let mut pos = 0usize;
-            while let Ok((line_end, next_pos)) = find_line_end_from(&chunk, pos) {
-                let line = chunk.slice(pos..line_end);
-                if let Some(ev) = self.process_line(line, arrival) {
-                    events.push(ev);
-                }
-                if self.check_overflow() {
-                    return events;
-                }
-                pos = next_pos;
-            }
-            if pos < chunk.len() {
-                if chunk.len() - pos > self.max_event_bytes {
-                    // Never buffer an oversized partial line.
-                    self.trip_overflow();
-                    return events;
-                }
-                self.buf.extend_from_slice(&chunk[pos..]);
-                self.scan_offset = if chunk.last() == Some(&b'\r') {
-                    self.buf.len() - 1
-                } else {
-                    self.buf.len()
-                };
-                self.check_overflow();
-            }
+            self.drain_fast_path(&chunk, 0, arrival, &mut events);
             return events;
         }
 
-        // Boundary path: append to `buf`, scan only the unscanned suffix from `scan_offset`,
-        // and freeze complete lines as zero-copy `Bytes` slices.
-        self.buf.extend_from_slice(&chunk);
-        loop {
-            match find_line_end_from(&self.buf, self.scan_offset) {
-                Ok((line_end, next_pos)) => {
-                    let line_buf = self.buf.split_to(next_pos);
-                    self.scan_offset = 0;
-                    let line = line_buf.freeze().slice(..line_end);
-                    if let Some(ev) = self.process_line(line, arrival) {
-                        events.push(ev);
-                    }
-                    if self.check_overflow() {
-                        return events;
-                    }
-                }
-                Err(next_scan) => {
-                    self.scan_offset = next_scan;
-                    break;
-                }
+        // Boundary path: if the previous chunk ended on `\r`, finish that line immediately
+        // and consume a matching leading `\n` before switching to the zero-copy fast path.
+        if self.buf.last() == Some(&b'\r') {
+            let line_len = self.buf.len() - 1;
+            let line = self.buf.split().freeze().slice(..line_len);
+            self.scan_offset = 0;
+            let pos = usize::from(chunk[0] == b'\n');
+            if let Some(ev) = self.process_line(line, arrival) {
+                events.push(ev);
             }
+            if self.check_overflow() {
+                return events;
+            }
+            self.drain_fast_path(&chunk, pos, arrival, &mut events);
+            return events;
         }
-        self.check_overflow();
 
+        // Scan only up to the remaining byte budget before copying into `self.buf`, so an
+        // oversized unterminated chunk trips overflow with zero copy while a multi-event chunk
+        // larger than `max_event_bytes` still parses every event cleanly.
+        let remaining = self
+            .max_event_bytes
+            .saturating_sub(self.buf.len().saturating_add(self.current_data_bytes));
+        let prefix_len = chunk.len().min(remaining.saturating_add(1));
+        let Some(rel) = chunk[..prefix_len]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        else {
+            if chunk.len() > remaining {
+                self.trip_overflow();
+                return events;
+            }
+            self.buf.extend_from_slice(&chunk);
+            self.scan_offset = self.buf.len();
+            self.check_overflow();
+            return events;
+        };
+
+        if chunk[rel] == b'\r' && rel + 1 == chunk.len() {
+            self.buf.extend_from_slice(&chunk);
+            self.scan_offset = self.buf.len() - 1;
+            self.check_overflow();
+            return events;
+        }
+        let next_pos = if chunk[rel] == b'\r' && chunk.get(rel + 1) == Some(&b'\n') {
+            rel + 2
+        } else {
+            rel + 1
+        };
+        self.buf.extend_from_slice(&chunk[..rel]);
+        let line = self.buf.split().freeze();
+        self.scan_offset = 0;
+        if let Some(ev) = self.process_line(line, arrival) {
+            events.push(ev);
+        }
+        if self.check_overflow() {
+            return events;
+        }
+        self.drain_fast_path(&chunk, next_pos, arrival, &mut events);
         events
     }
 

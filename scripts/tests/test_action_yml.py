@@ -162,5 +162,175 @@ exit 99
             self.assertFalse(self.argv_log.exists(), f"{overrides} must not invoke loadbench")
 
 
+def extract_install_script() -> str:
+    text = ACTION_YML.read_text(encoding="utf-8")
+    match = re.search(
+        r"id:\s*install\b.*?run:\s*\|\n(.*?)(?=\n    - name:)",
+        text,
+        flags=re.S,
+    )
+    if not match:
+        raise AssertionError("could not locate install step run block in action/action.yml")
+    lines = match.group(1).splitlines()
+    return "\n".join(line[8:] if line.startswith("        ") else line for line in lines) + "\n"
+
+
+class TestActionYmlInstallStep(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="loadbench-action-install-"))
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir()
+        self.runner_temp = self.tmp / "runner-temp"
+        self.runner_temp.mkdir()
+        self.gh_path = self.tmp / "github_path"
+        self.gh_path.write_text("", encoding="utf-8")
+        self.action_dir = self.tmp / "standalone-action"
+        self.action_dir.mkdir()
+        self.log = self.tmp / "calls.log"
+        self.script = extract_install_script()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_exec(self, path: Path, body: str) -> None:
+        path.write_text(body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def _install_curl_stub(self, bundle_ok: bool = True, latest_tag: str = "v1.2.3") -> None:
+        bundle_cmd = (
+            'printf "fake-bundle" > "${out}"'
+            if bundle_ok
+            else 'exit 22'
+        )
+        self._write_exec(
+            self.bin_dir / "curl",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+is_head=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    -fsSLI) is_head=1; shift ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf 'curl %s\\n' "${{url}}" >> "{self.log}"
+if [ "${{is_head}}" -eq 1 ]; then
+  printf 'https://github.com/rkl1975/loadbench/releases/tag/{latest_tag}'
+  exit 0
+fi
+if [[ "${{url}}" == */install.sh.bundle ]]; then
+  {bundle_cmd}
+  exit 0
+fi
+cat > "${{out}}" <<'EOF'
+#!/usr/bin/env bash
+printf 'install.sh %s\\n' "$*" >> "{self.log}"
+EOF
+""",
+        )
+
+    def _install_cosign_stub(self, version: str = "v3.1.6", verify_ok: bool = True) -> None:
+        verify_exit = "0" if verify_ok else "1"
+        self._write_exec(
+            self.bin_dir / "cosign",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = "version" ]; then
+  printf 'GitVersion:    {version}\\n'
+  exit 0
+fi
+printf 'cosign %s\\n' "$*" >> "{self.log}"
+exit {verify_exit}
+""",
+        )
+
+    def _run(
+        self,
+        version: str = "latest",
+        require_cosign: str = "true",
+        action_dir: Path | None = None,
+        extra_path: str = "",
+    ) -> subprocess.CompletedProcess[str]:
+        path_val = f"{self.bin_dir}:{extra_path}" if extra_path else f"{self.bin_dir}:/usr/bin:/bin"
+        env = {
+            "PATH": path_val,
+            "RUNNER_TEMP": str(self.runner_temp),
+            "GITHUB_PATH": str(self.gh_path),
+            "GITHUB_ACTION_PATH": str(action_dir or self.action_dir),
+            "INPUT_VERSION": version,
+            "INPUT_REQUIRE_COSIGN": require_cosign,
+        }
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", self.script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_remote_fallback_verifies_bundle_and_resolves_latest_once(self) -> None:
+        self._install_curl_stub(bundle_ok=True, latest_tag="v1.2.3")
+        self._install_cosign_stub(version="v3.1.6", verify_ok=True)
+        res = self._run(version="latest", require_cosign="true")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("/releases/download/v1.2.3/install.sh" in c for c in calls), calls)
+        self.assertTrue(any("/releases/download/v1.2.3/install.sh.bundle" in c for c in calls), calls)
+        self.assertTrue(any(c.startswith("cosign verify-blob") for c in calls), calls)
+        self.assertTrue(any("install.sh --version v1.2.3" in c and "--require-cosign" in c for c in calls), calls)
+
+    def test_remote_fallback_fails_closed_on_missing_or_old_cosign_or_bad_bundle(self) -> None:
+        self._install_curl_stub(bundle_ok=True)
+        # Missing cosign.
+        res = self._run(version="v1.2.3", require_cosign="true")
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertFalse(any(c.startswith("install.sh") for c in self.log.read_text().splitlines()))
+
+        # Outdated cosign v2.
+        self.log.unlink()
+        self._install_cosign_stub(version="v2.4.1", verify_ok=True)
+        res = self._run(version="v1.2.3", require_cosign="true")
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertFalse(any(c.startswith("install.sh") for c in self.log.read_text().splitlines()))
+
+        # Invalid signature.
+        self.log.unlink()
+        self._install_cosign_stub(version="v3.1.6", verify_ok=False)
+        res = self._run(version="v1.2.3", require_cosign="true")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c.startswith("install.sh") for c in self.log.read_text().splitlines()))
+
+        # Missing bundle.
+        self.log.unlink()
+        self._install_curl_stub(bundle_ok=False)
+        self._install_cosign_stub(version="v3.1.6", verify_ok=True)
+        res = self._run(version="v1.2.3", require_cosign="true")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c.startswith("install.sh") for c in self.log.read_text().splitlines()))
+
+    def test_remote_fallback_allow_unsigned_and_local_path_work(self) -> None:
+        self._install_curl_stub(bundle_ok=False)
+        res = self._run(version="v1.2.3", require_cosign="false")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("install.sh --version v1.2.3" in c and "--allow-unsigned" in c for c in calls), calls)
+
+        self.log.unlink()
+        local_action = self.tmp / "repo" / "action"
+        local_action.mkdir(parents=True)
+        self._write_exec(
+            local_action.parent / "install.sh",
+            f'#!/usr/bin/env bash\nprintf "local-install %s\\n" "$*" >> "{self.log}"\n',
+        )
+        res_local = self._run(version="latest", require_cosign="false", action_dir=local_action)
+        self.assertEqual(res_local.returncode, 0, res_local.stderr)
+        self.assertIn("local-install --version latest", self.log.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -104,3 +104,29 @@ fn framer_parses_18x1mib_frames_in_8kib_chunks_linearly() {
         "18x1MiB framing took too long: {elapsed:?}"
     );
 }
+
+#[test]
+fn framer_boundary_path_handles_oversized_and_multi_event_chunks() {
+    let t0 = Instant::now();
+
+    // Unterminated oversized chunk on boundary path trips overflow without buffering the chunk.
+    let mut f = SseFramer::with_max_event_bytes(64);
+    assert!(f.push_chunk(Bytes::from_static(b"data: "), t0).is_empty());
+    let evs = f.push_chunk(Bytes::from(vec![b'z'; 4096]), t0);
+    assert!(evs.is_empty());
+    assert!(f.overflowed());
+
+    // Multi-event chunk larger than max_event_bytes starting on a boundary line parses all events.
+    let mut f = SseFramer::with_max_event_bytes(64);
+    assert!(f.push_chunk(Bytes::from_static(b"da"), t0).is_empty());
+    let mut chunk = b"ta: 0\n\n".to_vec();
+    for i in 1..=20 {
+        chunk.extend_from_slice(format!("data: {i}\n\n").as_bytes());
+    }
+    assert!(chunk.len() > 64);
+    let evs = f.push_chunk(Bytes::from(chunk), t0);
+    assert!(!f.overflowed());
+    assert_eq!(evs.len(), 21);
+    assert_eq!(evs[0].data, Bytes::from_static(b"0"));
+    assert_eq!(evs[20].data, Bytes::from_static(b"20"));
+}

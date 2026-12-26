@@ -287,3 +287,74 @@ fn required_features_flag_llm_for_spec_and_policy_cost_controls() {
         "{merged:?}"
     );
 }
+
+#[test]
+fn secret_bearing_config_debug_impls_redact_values() {
+    use std::collections::{BTreeMap, HashMap};
+    let secret_tok = "synthetic-cfg-debug-tok";
+    let secret_hdr = "synthetic-cfg-hdr-val";
+    let secret_q = "synthetic-cfg-query-val";
+    let headers = BTreeMap::from([
+        ("Authorization".to_string(), format!("Bearer {secret_hdr}")),
+        ("X-Custom".to_string(), "visible-custom".to_string()),
+    ]);
+    let rw = RemoteWriteSpecConfig {
+        endpoint: format!("https://metrics.example.com/write?api_key={secret_q}"),
+        headers: headers.clone(),
+        timeout: "10s".to_string(),
+        interval: "15s".to_string(),
+    };
+    let otlp = OtlpSpecConfig {
+        endpoint: format!("https://otel.example.com/v1?api_key={secret_q}"),
+        headers,
+        timeout: "10s".to_string(),
+        interval: "15s".to_string(),
+    };
+    let ms = MetricsServerSpecConfig {
+        bind: "127.0.0.1:9090".to_string(),
+        auth_token: Some(secret_tok.to_string()),
+    };
+    let resolved = crate::config::env::ResolvedEnvResult {
+        value: serde_json::json!({ "secret": secret_tok }),
+        has_unresolved: false,
+        resolved_secrets: vec![secret_tok.to_string()],
+    };
+    let mut leaked_spec = minimal_http_spec();
+    leaked_spec.target = format!("https://user:{secret_tok}@api.example.com/?api_key={secret_q}");
+    leaked_spec.scenarios[0].steps[0]
+        .headers
+        .insert("Authorization".to_string(), format!("Bearer {secret_hdr}"));
+    let validated = ValidatedSpec {
+        document: ValidatedDocument {
+            value: serde_json::json!({ "secret": secret_tok }),
+            spans: HashMap::new(),
+        },
+        spec: Some(leaked_spec),
+        has_unresolved_env: true,
+        resolved_secrets: vec![secret_tok.to_string()],
+    };
+
+    for (name, out) in [
+        ("rw", format!("{rw:?}")),
+        ("rw#", format!("{rw:#?}")),
+        ("otlp", format!("{otlp:?}")),
+        ("otlp#", format!("{otlp:#?}")),
+        ("ms", format!("{ms:?}")),
+        ("ms#", format!("{ms:#?}")),
+        ("resolved", format!("{resolved:?}")),
+        ("resolved#", format!("{resolved:#?}")),
+        ("validated", format!("{validated:?}")),
+        ("validated#", format!("{validated:#?}")),
+    ] {
+        assert!(!out.contains(secret_tok), "{name} leaked tok: {out}");
+        assert!(!out.contains(secret_hdr), "{name} leaked hdr: {out}");
+        assert!(!out.contains(secret_q), "{name} leaked query: {out}");
+    }
+    let rw_dbg = format!("{rw:?}");
+    assert!(rw_dbg.contains("<redacted>"), "{rw_dbg}");
+    assert!(rw_dbg.contains("visible-custom"), "{rw_dbg}");
+    assert!(rw_dbg.contains("15s"), "{rw_dbg}");
+    let ms_dbg = format!("{ms:?}");
+    assert!(ms_dbg.contains("127.0.0.1:9090"), "{ms_dbg}");
+    assert!(ms_dbg.contains("<redacted>"), "{ms_dbg}");
+}

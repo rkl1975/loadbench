@@ -77,7 +77,7 @@ pub(super) async fn read_capped(
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| ProtocolError::Http(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
-            if out.len() + data.len() > max_bytes {
+            if out.len().saturating_add(data.len()) > max_bytes {
                 return Err(McpClientError::ResponseTooLarge {
                     method,
                     limit: max_bytes,
@@ -104,7 +104,7 @@ pub(super) async fn read_sse_response(
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        read += data.len();
+        read = read.saturating_add(data.len());
         if read > max_bytes {
             return Err(McpClientError::ResponseTooLarge {
                 method,

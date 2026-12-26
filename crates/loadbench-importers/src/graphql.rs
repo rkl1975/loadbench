@@ -233,17 +233,13 @@ pub fn import_graphql_file(
     path: &std::path::Path,
     extra_headers: &[(String, String)],
 ) -> Result<GraphQlImportResult, GraphQlImportError> {
-    let io_err = |reason: String| GraphQlImportError::Io {
-        path: path.display().to_string(),
-        reason,
-    };
-    let size = std::fs::metadata(path)
-        .map_err(|e| io_err(e.to_string()))?
-        .len();
-    if size > MAX_SCHEMA_BYTES as u64 {
-        return Err(io_err(format!("file exceeds {MAX_SCHEMA_BYTES} bytes")));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| io_err(e.to_string()))?;
+    let text =
+        crate::common::read_bounded_utf8_file(path, MAX_SCHEMA_BYTES as u64).map_err(|e| {
+            GraphQlImportError::Io {
+                path: path.display().to_string(),
+                reason: e.into_io(path).to_string(),
+            }
+        })?;
     let is_json = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));

@@ -5,7 +5,11 @@ This directory contains Kubernetes manifests for running a distributed `loadbenc
 ## Prerequisites
 
 - A `loadbench` container image built with the `cluster` feature enabled (`ghcr.io/rkl1975/loadbench:v1.0.0` is built with `CARGO_FEATURES=all`, which already includes `cluster`; custom builds need at least `CARGO_FEATURES=cluster`).
-- `kubectl` configured for your target namespace.
+- `kubectl` configured for a dedicated target namespace (examples below use `loadbench`):
+
+```bash
+kubectl create namespace loadbench
+```
 
 ## 1. Generate mTLS Certificates & CA Pin
 
@@ -14,7 +18,7 @@ Generate the cluster CA, coordinator cert (with the headless service DNS SANs), 
 ```bash
 loadbench certs \
   --out-dir ./certs \
-  --coordinator-san loadbench-coordinator,loadbench-coordinator.default.svc.cluster.local,localhost,127.0.0.1 \
+  --coordinator-san loadbench-coordinator,loadbench-coordinator.loadbench.svc.cluster.local,localhost,127.0.0.1 \
   --workers loadbench-worker-pool
 ```
 
@@ -23,12 +27,12 @@ Note the `ca_pin_sha256` value printed by `loadbench certs`.
 ## 2. Create Kubernetes TLS Secrets
 
 ```bash
-kubectl create secret generic loadbench-coordinator-tls \
+kubectl create secret generic loadbench-coordinator-tls -n loadbench \
   --from-file=ca.crt=./certs/ca.crt \
   --from-file=coordinator.crt=./certs/coordinator.crt \
   --from-file=coordinator.key=./certs/coordinator.key
 
-kubectl create secret generic loadbench-worker-tls \
+kubectl create secret generic loadbench-worker-tls -n loadbench \
   --from-file=ca.crt=./certs/ca.crt \
   --from-file=worker.crt=./certs/loadbench-worker-pool.crt \
   --from-file=worker.key=./certs/loadbench-worker-pool.key
@@ -39,7 +43,7 @@ kubectl create secret generic loadbench-worker-tls \
 Update `deploy/k8s/ca-pin-configmap.yaml` (which defines both the `loadbench-ca-pin` `ConfigMap` for `COORDINATOR_ENDPOINT`/`CA_PIN_SHA256` and the `loadbench-join-token` `Secret` for `JOIN_TOKEN` as `ca256:<ca_pin_sha256>:<secret>`), then apply:
 
 ```bash
-kubectl apply -f deploy/k8s/ca-pin-configmap.yaml
+kubectl apply -f deploy/k8s/ca-pin-configmap.yaml -n loadbench
 ```
 
 ## 4. Apply the Default-Deny NetworkPolicy
@@ -47,17 +51,17 @@ kubectl apply -f deploy/k8s/ca-pin-configmap.yaml
 The network policies are part of the canonical install path, not an optional hardening step:
 
 ```bash
-kubectl apply -f deploy/k8s/networkpolicy.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml -n loadbench
 ```
 
-They default-deny pod traffic, allow coordinator ingress on `50051`, permit DNS and `80`/`443` egress, exclude the cloud metadata address `169.254.169.254/32`, and permit operator-to-API-server egress.
+They default-deny pod traffic, allow coordinator ingress on `50051`, permit DNS and `80`/`443` egress for coordinator and worker pods (excluding `operator`), exclude link-local/IMDS (`169.254.0.0/16`), Alibaba metadata (`100.100.100.200/32`), and Azure wireserver (`168.63.129.16/32`), and permit operator-to-API-server egress.
 
 ## 5. Deploy Coordinator & Workers
 
 ```bash
-kubectl apply -f deploy/k8s/coordinator-service.yaml
-kubectl apply -f deploy/k8s/coordinator-job.yaml
-kubectl apply -f deploy/k8s/worker-job.yaml
+kubectl apply -f deploy/k8s/coordinator-service.yaml -n loadbench
+kubectl apply -f deploy/k8s/coordinator-job.yaml -n loadbench
+kubectl apply -f deploy/k8s/worker-job.yaml -n loadbench
 ```
 
 Workers discover the coordinator via the headless `loadbench-coordinator` `Service`, verify the coordinator CA against `CA_PIN_SHA256`, and authenticate over mTLS using `JOIN_TOKEN`.

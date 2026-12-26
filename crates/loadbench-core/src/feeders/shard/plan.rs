@@ -83,6 +83,7 @@ impl FeederShard {
                 self.row_start, self.row_end, self.total_rows
             )));
         }
+        validate_offsets(offsets, file_len)?;
         let (bs, be) = byte_bounds(offsets, file_len, self.row_start, self.row_end);
         if bs != self.byte_start || be != self.byte_end {
             return Err(FeederError::InvalidConfig(format!(
@@ -248,24 +249,28 @@ pub fn worker_seed(base_seed: u64, worker_index: u32) -> u64 {
     )
 }
 
-fn validate_offsets(offsets: &[u64], file_len: u64) -> Result<(), FeederError> {
+pub(crate) fn check_offsets(offsets: &[u64], file_len: u64) -> Result<(), String> {
     let mut prev: Option<u64> = None;
     for (i, &off) in offsets.iter().enumerate() {
         if off >= file_len {
-            return Err(FeederError::InvalidConfig(format!(
+            return Err(format!(
                 "feeder index row {i} starts at byte {off}, beyond the object length {file_len}"
-            )));
+            ));
         }
         if let Some(p) = prev
             && off <= p
         {
-            return Err(FeederError::InvalidConfig(format!(
+            return Err(format!(
                 "feeder index offsets are not strictly increasing at row {i}"
-            )));
+            ));
         }
         prev = Some(off);
     }
     Ok(())
+}
+
+fn validate_offsets(offsets: &[u64], file_len: u64) -> Result<(), FeederError> {
+    check_offsets(offsets, file_len).map_err(FeederError::InvalidConfig)
 }
 
 fn validate_vu_split(

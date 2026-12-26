@@ -171,21 +171,28 @@ pub fn import_openapi_str(input: &str) -> Result<OpenApiImportResult, OpenApiImp
 /// Load an OpenAPI 3.0/3.1 YAML or JSON file from disk and convert it into a
 /// schema-valid `loadbench.yaml` document.
 pub fn import_openapi_file(path: &Path) -> Result<OpenApiImportResult, OpenApiImportError> {
-    let contents = std::fs::read_to_string(path)?;
+    let contents =
+        crate::common::read_bounded_utf8_file(path, loadbench_core::config::MAX_YAML_BYTES as u64)
+            .map_err(|e| e.into_io(path))?;
     import_openapi_str(&contents)
 }
 
 pub(crate) fn parse_openapi_value(input: &str) -> Result<Value, OpenApiImportError> {
     let trimmed = input.trim_start();
-    if trimmed.starts_with('{') {
-        return Ok(serde_json::from_str(input)?);
-    }
-
     if input.len() > loadbench_core::config::MAX_YAML_BYTES {
+        if trimmed.starts_with('{') {
+            return Err(OpenApiImportError::InvalidSpec(format!(
+                "JSON input exceeds maximum size of {} bytes",
+                loadbench_core::config::MAX_YAML_BYTES
+            )));
+        }
         return Err(OpenApiImportError::Yaml(format!(
             "YAML input exceeds maximum size of {} bytes",
             loadbench_core::config::MAX_YAML_BYTES
         )));
+    }
+    if trimmed.starts_with('{') {
+        return Ok(serde_json::from_str(input)?);
     }
 
     let opts = YamlJsonOptions {

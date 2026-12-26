@@ -14,10 +14,10 @@ pub struct UntrustedResponseBody {
 /// Name of the fence element wrapping untrusted snippets.
 const UNTRUSTED_FENCE_TAG: &str = "untrusted_response_body";
 
-/// Neutralise every closing fence tag inside an untrusted payload, ASCII case-insensitively:
-/// `</untrusted_response_body`, `</UNTRUSTED_RESPONSE_BODY`, `</Untrusted_Response_Body`,
-/// `</ uNtRuStEd_response_body` (whitespace after `</`) and so on all become `<\/...` with the
-/// original spelling kept, so a payload can never close the fence early (M6 #179).
+/// Neutralise every opening or closing fence tag inside an untrusted payload, ASCII
+/// case-insensitively: `</untrusted_response_body`, `</ uNtRuStEd_response_body` become `<\/...`,
+/// and `<untrusted_response_body`, `< UNTRUSTED_RESPONSE_BODY` become `<\...` with the original
+/// spelling kept, so a payload can never open a spoofed fence or close the fence early (M6 #179).
 #[must_use]
 pub fn escape_untrusted_fence(body: &str) -> String {
     let bytes = body.as_bytes();
@@ -25,17 +25,23 @@ pub fn escape_untrusted_fence(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut copied = 0usize;
     let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
-            let mut j = i + 2;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let is_close = bytes.get(i + 1) == Some(&b'/');
+            let mut j = if is_close { i + 2 } else { i + 1 };
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
             if bytes.len() - j >= tag.len() && bytes[j..j + tag.len()].eq_ignore_ascii_case(tag) {
                 // `<` and `/` are ASCII, so these are char boundaries.
                 out.push_str(&body[copied..i]);
-                out.push_str("<\\/");
-                copied = i + 2;
+                if is_close {
+                    out.push_str("<\\/");
+                    copied = i + 2;
+                } else {
+                    out.push_str("<\\");
+                    copied = i + 1;
+                }
                 i = j + tag.len();
                 continue;
             }
@@ -101,6 +107,12 @@ fn frame_untrusted_request_body_snippet(
             frame_untrusted(&b, "request_body", status, url)
         }
     })
+}
+
+/// Frame an untrusted error string (e.g. runner error, replay transport/read error) with
+/// `source` and an attribute-safe `url`.
+pub(crate) fn frame_untrusted_error(body: &str, source: &str, url: &str) -> String {
+    frame_untrusted(body, source, None, url)
 }
 
 /// Frame the untrusted fields of [`ErrorRecord`]s returned to MCP callers (`get_results`).

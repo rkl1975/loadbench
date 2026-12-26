@@ -83,8 +83,8 @@ fn seq_strings(seq: &[YamlOwned]) -> Vec<String> {
         .collect()
 }
 
-/// Collect `group/resource` pairs from the single structured `Role` document in `rbac.yaml`.
-fn role_rules(docs: &[YamlOwned]) -> BTreeSet<String> {
+/// Collect `group/resource -> sorted verbs` from the single structured `Role` document in `rbac.yaml`.
+fn role_rule_verbs(docs: &[YamlOwned]) -> std::collections::BTreeMap<String, BTreeSet<String>> {
     let roles: Vec<&YamlOwned> = docs
         .iter()
         .filter(|d| mapping_str(d, "kind") == Some("Role"))
@@ -96,7 +96,8 @@ fn role_rules(docs: &[YamlOwned]) -> BTreeSet<String> {
     );
     let role = roles[0];
     let rules = mapping_seq(role, "rules").expect("Role.rules sequence");
-    let mut out = BTreeSet::new();
+    let mut out: std::collections::BTreeMap<String, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
     for rule in rules {
         let groups = seq_strings(mapping_seq(rule, "apiGroups").expect("rule.apiGroups"));
         let resources = seq_strings(mapping_seq(rule, "resources").expect("rule.resources"));
@@ -110,7 +111,9 @@ fn role_rules(docs: &[YamlOwned]) -> BTreeSet<String> {
         );
         for g in &groups {
             for r in &resources {
-                out.insert(format!("{g}/{r}"));
+                out.entry(format!("{g}/{r}"))
+                    .or_default()
+                    .extend(verbs.iter().cloned());
             }
         }
     }
@@ -137,24 +140,62 @@ fn rbac_is_namespaced_and_exact() {
         }
     }
 
-    let expected: BTreeSet<String> = [
-        "batch/jobs",
-        "apps/deployments",
-        "/services",
-        "/secrets",
-        "/configmaps",
-        "coordination.k8s.io/leases",
-        "loadbench.dev/loadtests",
-        "loadbench.dev/loadtests/status",
-        "loadbench.dev/loadtests/finalizers",
-        "loadbench.dev/loadtestclusters",
-        "loadbench.dev/loadtestclusters/status",
-        "loadbench.dev/loadtestclusters/finalizers",
+    let expected: std::collections::BTreeMap<String, BTreeSet<String>> = [
+        (
+            "batch/jobs",
+            &["get", "list", "watch", "create", "delete"][..],
+        ),
+        (
+            "apps/deployments",
+            &["get", "list", "watch", "create", "patch"][..],
+        ),
+        ("/services", &["get", "create", "delete"][..]),
+        ("/secrets", &["get", "create", "delete"][..]),
+        ("/configmaps", &["get", "create"][..]),
+        (
+            "coordination.k8s.io/leases",
+            &["get", "create", "update"][..],
+        ),
+        (
+            "loadbench.dev/loadtests",
+            &["get", "list", "watch", "patch"][..],
+        ),
+        (
+            "loadbench.dev/loadtestclusters",
+            &["get", "list", "watch"][..],
+        ),
+        ("loadbench.dev/loadtests/status", &["patch"][..]),
+        ("loadbench.dev/loadtestclusters/status", &["patch"][..]),
+        ("loadbench.dev/loadtests/finalizers", &["update"][..]),
+        ("loadbench.dev/loadtestclusters/finalizers", &["update"][..]),
     ]
     .into_iter()
-    .map(str::to_string)
+    .map(|(k, vs)| (k.to_string(), vs.iter().map(|v| (*v).to_string()).collect()))
     .collect();
-    assert_eq!(role_rules(&docs), expected);
+    let actual = role_rule_verbs(&docs);
+    assert_eq!(actual, expected);
+    for forbidden in ["list", "watch", "update", "patch"] {
+        assert!(
+            !actual["/secrets"].contains(forbidden),
+            "secrets must not allow {forbidden}"
+        );
+        assert!(
+            !actual["/services"].contains(forbidden),
+            "services must not allow {forbidden}"
+        );
+    }
+    for forbidden in ["list", "watch", "update", "patch", "delete"] {
+        assert!(
+            !actual["/configmaps"].contains(forbidden),
+            "configmaps must not allow {forbidden}"
+        );
+    }
+    for forbidden in ["update", "patch"] {
+        assert!(
+            !actual["batch/jobs"].contains(forbidden),
+            "jobs must not allow {forbidden}"
+        );
+    }
 }
 
 #[test]
@@ -162,9 +203,11 @@ fn networkpolicy_is_default_deny_and_blocks_imds() {
     let docs = deploy_yaml("k8s/networkpolicy.yaml");
     assert!(!docs.is_empty());
 
+    let required_excepts = ["169.254.0.0/16", "100.100.100.200/32", "168.63.129.16/32"];
     let mut found_default_deny = false;
     let mut saw_port_50051 = false;
     let mut saw_port_53 = false;
+    let mut saw_targets_policy = false;
     let mut imds_except_count = 0usize;
     let mut open_cidr_count = 0usize;
 
@@ -190,6 +233,23 @@ fn networkpolicy_is_default_deny_and_blocks_imds() {
             );
         }
 
+        if name == "loadbench-targets-egress" {
+            saw_targets_policy = true;
+            let exprs = mapping_get(spec, "podSelector")
+                .and_then(|ps| mapping_seq(ps, "matchExpressions"))
+                .expect("loadbench-targets-egress must exclude operator via matchExpressions");
+            assert!(
+                exprs.iter().any(|e| {
+                    mapping_str(e, "key") == Some("app.kubernetes.io/component")
+                        && mapping_str(e, "operator") == Some("NotIn")
+                        && mapping_seq(e, "values")
+                            .map(seq_strings)
+                            .is_some_and(|v| v == vec!["operator".to_string()])
+                }),
+                "loadbench-targets-egress must exclude operator pods"
+            );
+        }
+
         for dir in ["ingress", "egress"] {
             let Some(rules) = mapping_seq(spec, dir) else {
                 continue;
@@ -200,6 +260,12 @@ fn networkpolicy_is_default_deny_and_blocks_imds() {
                         match mapping_get(p, "port").and_then(YamlOwned::as_integer) {
                             Some(50051) => saw_port_50051 = true,
                             Some(53) => saw_port_53 = true,
+                            Some(80 | 443) => {
+                                assert_eq!(
+                                    name, "loadbench-targets-egress",
+                                    "80/443 egress must live in loadbench-targets-egress (excluding operator)"
+                                );
+                            }
                             _ => {}
                         }
                     }
@@ -220,15 +286,22 @@ fn networkpolicy_is_default_deny_and_blocks_imds() {
                     let excepts = mapping_seq(ip_block, "except")
                         .map(seq_strings)
                         .unwrap_or_default();
-                    if excepts.iter().any(|e| e == "169.254.169.254/32") {
-                        imds_except_count += 1;
+                    for exc in &excepts {
+                        assert!(
+                            !exc.contains(':'),
+                            "IPv4 ipBlock.except in {name} must not contain IPv6 CIDR {exc}"
+                        );
                     }
                     if cidr == "0.0.0.0/0" {
                         open_cidr_count += 1;
+                        let has_all = required_excepts
+                            .iter()
+                            .all(|req| excepts.iter().any(|e| e == req));
                         assert!(
-                            excepts.iter().any(|e| e == "169.254.169.254/32"),
-                            "0.0.0.0/0 egress in {name} must exclude IMDS"
+                            has_all,
+                            "0.0.0.0/0 egress in {name} must exclude {required_excepts:?}, got {excepts:?}"
                         );
+                        imds_except_count += 1;
                     }
                 }
             }
@@ -236,6 +309,10 @@ fn networkpolicy_is_default_deny_and_blocks_imds() {
     }
 
     assert!(found_default_deny, "missing loadbench-default-deny policy");
+    assert!(
+        saw_targets_policy,
+        "missing loadbench-targets-egress policy"
+    );
     assert!(saw_port_50051, "missing gRPC port 50051 rule");
     assert!(saw_port_53, "missing DNS port 53 rule");
     assert!(open_cidr_count > 0);

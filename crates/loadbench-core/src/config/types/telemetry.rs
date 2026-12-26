@@ -30,7 +30,7 @@ impl Default for TelemetryConfig {
 }
 
 /// Prometheus Remote Write push exporter settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteWriteSpecConfig {
     pub endpoint: String,
     #[serde(default)]
@@ -42,7 +42,7 @@ pub struct RemoteWriteSpecConfig {
 }
 
 /// OTLP/HTTP protobuf metrics push exporter settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OtlpSpecConfig {
     pub endpoint: String,
     #[serde(default)]
@@ -54,13 +54,66 @@ pub struct OtlpSpecConfig {
 }
 
 /// Embedded `/metrics` Prometheus text exposition server settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsServerSpecConfig {
     /// Loopback bind address by default (`"127.0.0.1:9090"`); non-loopback binds require `--allow-non-loopback-metrics`.
     #[serde(default = "default_loopback_bind")]
     pub bind: String,
     #[serde(default)]
     pub auth_token: Option<String>,
+}
+
+struct RedactedBTreeHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedBTreeHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(k, v)| {
+                let shown = if crate::safety::is_sensitive_header_name(k) {
+                    "<redacted>"
+                } else {
+                    v.as_str()
+                };
+                (k, shown)
+            }))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RemoteWriteSpecConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let endpoint = crate::safety::Redactor::new().scrub_url(&self.endpoint);
+        f.debug_struct("RemoteWriteSpecConfig")
+            .field("endpoint", &endpoint)
+            .field("headers", &RedactedBTreeHeaders(&self.headers))
+            .field("timeout", &self.timeout)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OtlpSpecConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let endpoint = crate::safety::Redactor::new().scrub_url(&self.endpoint);
+        f.debug_struct("OtlpSpecConfig")
+            .field("endpoint", &endpoint)
+            .field("headers", &RedactedBTreeHeaders(&self.headers))
+            .field("timeout", &self.timeout)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MetricsServerSpecConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsServerSpecConfig")
+            .field("bind", &self.bind)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for MetricsServerSpecConfig {

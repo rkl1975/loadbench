@@ -127,9 +127,12 @@ impl CompiledStep {
                     source,
                 })?;
         let full_url = join_target_and_path(target_base, &rendered_path);
-        let uri: Uri = full_url.parse().map_err(|e| LifecycleError::InvalidUri {
-            uri: full_url.clone(),
-            detail: format!("{e}"),
+        let uri: Uri = full_url.parse().map_err(|e: http::uri::InvalidUri| {
+            let r = crate::safety::Redactor::new();
+            LifecycleError::InvalidUri {
+                uri: r.scrub_url(&full_url),
+                detail: r.scrub_str(&e.to_string()),
+            }
         })?;
 
         let headers = render_header_map(&self.label, compiled_headers, ctx)?;
@@ -246,9 +249,12 @@ impl CompiledStep {
                     source,
                 })?;
         let full_url = join_target_and_path(target_base, &rendered_path);
-        let uri: Uri = full_url.parse().map_err(|e| LifecycleError::InvalidUri {
-            uri: full_url.clone(),
-            detail: format!("{e}"),
+        let uri: Uri = full_url.parse().map_err(|e: http::uri::InvalidUri| {
+            let r = crate::safety::Redactor::new();
+            LifecycleError::InvalidUri {
+                uri: r.scrub_url(&full_url),
+                detail: r.scrub_str(&e.to_string()),
+            }
         })?;
 
         let headers = render_header_map(&self.label, compiled_headers, ctx)?;
@@ -338,9 +344,12 @@ impl CompiledStep {
                     source,
                 })?;
         let full_url = join_target_and_path(target_base, &rendered_path);
-        let uri: Uri = full_url.parse().map_err(|e| LifecycleError::InvalidUri {
-            uri: full_url.clone(),
-            detail: format!("{e}"),
+        let uri: Uri = full_url.parse().map_err(|e: http::uri::InvalidUri| {
+            let r = crate::safety::Redactor::new();
+            LifecycleError::InvalidUri {
+                uri: r.scrub_url(&full_url),
+                detail: r.scrub_str(&e.to_string()),
+            }
         })?;
 
         let mut headers = render_header_map(&self.label, compiled_headers, ctx)?;

@@ -20,7 +20,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::{FeederConfig, FeederMode, OnExhausted};
-use crate::feeders::{Feeder, FeederError, FeederOptions, FeederOutcome, ObjectStoreAuthOptions};
+use crate::feeders::{
+    Feeder, FeederError, FeederFormat, FeederOptions, FeederOutcome, ObjectStoreAuthOptions,
+};
 use crate::safety::{Redactor, SsrfPolicy};
 
 struct TokioIo(TcpStream);
@@ -991,4 +993,81 @@ fn sec007_anonymous_range_store_validates_ssrf_pre_dns_at_construction() {
         .expect_err("anonymous store must reject IMDS URL before any request");
     assert_eq!(err.exit_code(), 3);
     assert!(matches!(err, FeederError::Ssrf(_)), "{err:?}");
+}
+
+#[test]
+fn sec016_sidecar_decode_rejects_invalid_interior_offsets() {
+    for bad_offsets in [
+        vec![0, 50, 20, 80],
+        vec![0, 50, 80, 20],
+        vec![0, 10, 10],
+        vec![0, 100],
+    ] {
+        let idx = SidecarIndex {
+            format: FeederFormat::Csv,
+            file_len: 100,
+            headers: vec!["id".to_string()],
+            offsets: bad_offsets.clone(),
+        };
+        let encoded = idx.encode().unwrap();
+        let err = SidecarIndex::decode(&encoded, Path::new("bad.idx"))
+            .expect_err(&format!("expected rejection for {bad_offsets:?}"));
+        assert!(
+            matches!(err, FeederError::InvalidIndex { .. }),
+            "expected InvalidIndex for {bad_offsets:?}, got {err:?}"
+        );
+    }
+
+    let ok = SidecarIndex {
+        format: FeederFormat::Csv,
+        file_len: 100,
+        headers: vec!["id".to_string()],
+        offsets: vec![0, 20, 50, 80],
+    };
+    let encoded = ok.encode().unwrap();
+    let decoded = SidecarIndex::decode(&encoded, Path::new("ok.idx")).unwrap();
+    assert_eq!(decoded.offsets, vec![0, 20, 50, 80]);
+}
+
+#[tokio::test]
+async fn sec027_remote_sidecar_caps_newline_free_line_carry() {
+    let cap = super::sidecar::MAX_REMOTE_SIDECAR_LINE_BYTES;
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/huge_line.csv".to_string(),
+        MockRoute::Data(vec![b'a'; cap + 128]),
+    );
+    routes.insert(
+        "/normal.csv".to_string(),
+        MockRoute::Data(b"id,name\n1,alice\n2,bob\n3,carol\n".to_vec()),
+    );
+    let srv = spawn_mock_range_server(routes).await;
+    let policy = SsrfPolicy {
+        allow_loopback: Some(vec![srv.addr.port()]),
+        ..SsrfPolicy::default()
+    };
+
+    let bad_store = HttpRangeStore::new(
+        format!("http://127.0.0.1:{}/huge_line.csv", srv.addr.port()),
+        policy.clone(),
+    )
+    .unwrap();
+    let err = build_remote_sidecar_index_with_store(&bad_store, Some(FeederFormat::Csv), 1024)
+        .await
+        .expect_err("newline-free oversized line must fail with InvalidIndex");
+    assert!(
+        matches!(err, FeederError::InvalidIndex { .. }),
+        "expected InvalidIndex, got {err:?}"
+    );
+
+    let ok_store = HttpRangeStore::new(
+        format!("http://127.0.0.1:{}/normal.csv", srv.addr.port()),
+        policy,
+    )
+    .unwrap();
+    let idx = build_remote_sidecar_index_with_store(&ok_store, Some(FeederFormat::Csv), 8)
+        .await
+        .expect("normal multi-chunk remote CSV must succeed");
+    assert_eq!(idx.headers, vec!["id", "name"]);
+    assert_eq!(idx.offsets.len(), 3);
 }

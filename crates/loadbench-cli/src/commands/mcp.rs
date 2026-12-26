@@ -11,7 +11,7 @@ use loadbench_mcp::{
 };
 
 /// Arguments for `loadbench mcp`.
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct McpArgs {
     /// Run Streamable HTTP transport on the given socket address (e.g. 127.0.0.1:8080)
     /// instead of stdio.
@@ -89,6 +89,38 @@ pub struct McpArgs {
     /// for the model, or `"*"`): the MCP caller's spec `pricing` alone is not trusted.
     #[arg(long)]
     pub allow_external_llm: bool,
+}
+
+impl std::fmt::Debug for McpArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpArgs")
+            .field("http", &self.http)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_origins", &self.allow_origins)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("tls_client_ca", &self.tls_client_ca)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("workspace_root", &self.workspace_root)
+            .field("policy", &self.policy)
+            .field("env_allow", &self.env_allow)
+            .field("allow_loopback", &self.allow_loopback)
+            .field("allow_private_cidrs", &self.allow_private_cidrs)
+            .field("max_rps", &self.max_rps)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("max_duration", &self.max_duration)
+            .field("allow_setup_teardown", &self.allow_setup_teardown)
+            .field("allow_rhai", &self.allow_rhai)
+            .field("allow_object_store", &self.allow_object_store)
+            .field("allow_wasm", &self.allow_wasm)
+            .field("max_cost_nano_usd", &self.max_cost_nano_usd)
+            .field("allow_external_llm", &self.allow_external_llm)
+            .finish()
+    }
 }
 
 /// Build the operator SSRF/safety policy from [`McpArgs`].

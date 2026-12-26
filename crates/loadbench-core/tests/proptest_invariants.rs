@@ -460,11 +460,20 @@ mod sidecar {
     fn index() -> impl Strategy<Value = SidecarIndex> {
         (
             prop_oneof![Just(FeederFormat::Csv), Just(FeederFormat::Jsonl)],
-            any::<u64>(),
             prop::collection::vec(any::<String>(), 0..8),
-            prop::collection::vec(any::<u64>(), 0..64),
+            prop::collection::btree_set(0u64..u64::MAX, 0..64),
         )
-            .prop_map(|(format, file_len, headers, offsets)| SidecarIndex {
+            .prop_flat_map(|(format, headers, offset_set)| {
+                let offsets: Vec<u64> = offset_set.into_iter().collect();
+                let min_len = offsets.last().map_or(0, |&last| last + 1);
+                (
+                    Just(format),
+                    Just(headers),
+                    Just(offsets),
+                    min_len..=u64::MAX,
+                )
+            })
+            .prop_map(|(format, headers, offsets, file_len)| SidecarIndex {
                 format,
                 file_len,
                 headers,

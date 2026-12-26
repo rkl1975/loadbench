@@ -151,7 +151,10 @@ impl ObjectStoreIndexedFeeder {
             let max_rows = (self.cache.stats().capacity / 4).max(1);
             while last < n
                 && last - idx < max_rows
-                && self.row_end_byte(last) - start <= self.readahead_bytes
+                && self
+                    .row_end_byte(last)
+                    .checked_sub(start)
+                    .is_some_and(|len| len <= self.readahead_bytes)
             {
                 last += 1;
             }
@@ -170,9 +173,31 @@ impl ObjectStoreIndexedFeeder {
 
         let mut wanted = None;
         for k in idx..last {
-            let a = usize::try_from(self.index.offsets[k] - start).unwrap_or(usize::MAX);
-            let b = usize::try_from(self.row_end_byte(k) - start).unwrap_or(usize::MAX);
-            let slice = &bytes[a.min(bytes.len())..b.min(bytes.len())];
+            let a_u64 = self.index.offsets[k].checked_sub(start).ok_or_else(|| {
+                FeederError::InvalidIndex {
+                    path: self.path.clone(),
+                    detail: format!("row {} offset underflow", self.row_base + k as u64),
+                }
+            })?;
+            let b_u64 = self.row_end_byte(k).checked_sub(start).ok_or_else(|| {
+                FeederError::InvalidIndex {
+                    path: self.path.clone(),
+                    detail: format!("row {} end offset underflow", self.row_base + k as u64),
+                }
+            })?;
+            let a = usize::try_from(a_u64)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len());
+            let b = usize::try_from(b_u64)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len());
+            if a > b {
+                return Err(FeederError::InvalidIndex {
+                    path: self.path.clone(),
+                    detail: format!("row {} inverted byte bounds", self.row_base + k as u64),
+                });
+            }
+            let slice = &bytes[a..b];
             let global = self.row_base + k as u64;
             let values = match self.index.format {
                 FeederFormat::Csv => parse_csv_row_bytes(&self.path, &self.index.headers, slice)?,

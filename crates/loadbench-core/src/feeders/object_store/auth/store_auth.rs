@@ -207,8 +207,17 @@ pub(crate) fn build_store_auth(
                 }
                 redactor.add_global_secret(sas);
                 for pair in sas.split('&') {
-                    if let Some(sig) = pair.strip_prefix("sig=") {
+                    if let Some((k, sig)) = pair.split_once('=')
+                        && k.eq_ignore_ascii_case("sig")
+                    {
                         redactor.add_global_secret(sig);
+                        let decoded = crate::util::text::percent_decode_lenient(sig);
+                        if let Ok(decoded_str) = std::str::from_utf8(&decoded)
+                            && !decoded_str.is_empty()
+                            && decoded_str != sig
+                        {
+                            redactor.add_global_secret(decoded_str);
+                        }
                     }
                 }
                 return Ok(StoreAuth::AzureSas(Arc::new(Zeroizing::new(

@@ -1016,3 +1016,125 @@ async fn jwt_assertion_bearer_grant_rotates_key_across_token_exchange() {
     }
     refresher.stop().await;
 }
+
+#[tokio::test]
+async fn oauth2_basic_and_jwt_assertion_taint_transformed_secrets_and_scrub_invalid_uri() {
+    let server = spawn_token_server(Mode::Issue).await;
+    let redactor = Redactor::new();
+    let vars = shared_vars();
+    let auth = oauth2_auth(&server, OAuth2ClientAuthMethod::ClientSecretBasic);
+    let refresher = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        pool(),
+        None,
+        Arc::clone(&vars),
+        redactor.clone(),
+        &SecretFileSource::filesystem(),
+    )
+    .await
+    .expect("oauth2 basic refresh");
+    let expected_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"))
+    );
+    let scrubbed = redactor.scrub_str(&format!("leaked {expected_basic} ok-marker"));
+    assert!(!scrubbed.contains(&expected_basic), "{scrubbed}");
+    assert!(scrubbed.contains("ok-marker"), "{scrubbed}");
+    refresher.stop().await;
+
+    let jwt_server = spawn_token_server(Mode::Issue).await;
+    let pem = ec_key_pem();
+    let key_file = TempSecretFile::new("taint-jwt", pem.as_bytes());
+    let jwt_redactor = Redactor::new();
+    let jwt_auth = AuthConfig {
+        jwt_assertion: Some(JwtAssertionConfig {
+            private_key_path: key_file.path_str(),
+            alg: "ES256".to_string(),
+            kid: Some("taint-kid".to_string()),
+            issuer: "loadbench-test-issuer".to_string(),
+            subject: Some("loadbench-test-subject".to_string()),
+            audience: "https://idp.loadbench.test/token".to_string(),
+            ttl: Some("2m".to_string()),
+            token_url: Some(format!(
+                "http://127.0.0.1:{}/oauth/token",
+                jwt_server.addr.port()
+            )),
+            scope: None,
+            token_var: None,
+        }),
+        ..AuthConfig::default()
+    };
+    let jwt_refresher = start_auth_refresh(
+        &jwt_auth,
+        "http://127.0.0.1",
+        pool(),
+        None,
+        shared_vars(),
+        jwt_redactor.clone(),
+        &SecretFileSource::filesystem(),
+    )
+    .await
+    .expect("jwt bearer exchange");
+    let assertion = {
+        let seen = jwt_server.seen.lock().unwrap();
+        form(&seen[0].body)
+            .get("assertion")
+            .cloned()
+            .expect("assertion sent")
+    };
+    let scrubbed_jwt = jwt_redactor.scrub_str(&format!("echo {assertion} keep-marker"));
+    assert!(!scrubbed_jwt.contains(&assertion), "{scrubbed_jwt}");
+    assert!(scrubbed_jwt.contains("keep-marker"), "{scrubbed_jwt}");
+    jwt_refresher.stop().await;
+
+    let bad_auth = AuthConfig {
+        oauth2_client_credentials: Some(OAuth2ClientCredentialsConfig {
+            token_url: "http://user:synthetic-auth-pw@bad host/token?api_key=synthetic-auth-key"
+                .to_string(),
+            client_id: CLIENT_ID.to_string(),
+            client_secret: CLIENT_SECRET.to_string(),
+            scope: None,
+            audience: None,
+            auth_method: None,
+            token_var: None,
+        }),
+        ..AuthConfig::default()
+    };
+    let err = start_auth_refresh(
+        &bad_auth,
+        "http://127.0.0.1",
+        pool(),
+        None,
+        shared_vars(),
+        Redactor::new(),
+        &SecretFileSource::filesystem(),
+    )
+    .await
+    .err()
+    .expect("invalid token_url must fail");
+    assert!(matches!(err, LifecycleError::InvalidUri { .. }), "{err:?}");
+    let msg = err.to_string();
+    assert!(!msg.contains("synthetic-auth-pw"), "{msg}");
+    assert!(!msg.contains("synthetic-auth-key"), "{msg}");
+
+    let step = loadbench_core::config::StepConfig {
+        get: Some("/bad path?api_key=synthetic-render-key".to_string()),
+        ..Default::default()
+    };
+    let compiled = loadbench_core::engine::lifecycle::CompiledStep::compile(&step, 0, "/steps/0")
+        .expect("compile step");
+    let render_err = compiled
+        .render_request(
+            "http://user:synthetic-render-pw@example.com",
+            &TemplateContext::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(render_err, LifecycleError::InvalidUri { .. }),
+        "{render_err:?}"
+    );
+    let rmsg = render_err.to_string();
+    assert!(!rmsg.contains("synthetic-render-pw"), "{rmsg}");
+    assert!(!rmsg.contains("synthetic-render-key"), "{rmsg}");
+}

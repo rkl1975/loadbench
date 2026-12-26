@@ -222,3 +222,15 @@ fn non_loopback_http_bind_requires_mtls_or_allow_insecure_http() {
         );
     }
 }
+
+#[test]
+fn mcp_args_redacts_bearer_token_in_debug() {
+    let secret = "synthetic-mcp-debug-tok";
+    let mut args = base_args();
+    args.bearer_token = Some(secret.to_string());
+    for out in [format!("{args:?}"), format!("{args:#?}")] {
+        assert!(!out.contains(secret), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+        assert!(out.contains("127.0.0.1:8080"), "{out}");
+    }
+}

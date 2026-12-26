@@ -188,7 +188,9 @@ pub fn import_har_str(input: &str) -> Result<HarImportResult, HarImportError> {
 
 /// Load a `.har` file from disk and convert it into a schema-valid `loadbench.yaml` document.
 pub fn import_har_file(path: &Path) -> Result<HarImportResult, HarImportError> {
-    let contents = std::fs::read_to_string(path)?;
+    let contents =
+        crate::common::read_bounded_utf8_file(path, crate::common::MAX_IMPORTER_FILE_BYTES)
+            .map_err(|e| e.into_io(path))?;
     import_har_str(&contents)
 }
 

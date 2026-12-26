@@ -340,6 +340,7 @@ impl AuthTokenSource {
                             "Basic {}",
                             base64::engine::general_purpose::STANDARD.encode(creds.as_bytes())
                         ));
+                        redactor.add_header_secret(&basic);
                         (Zeroizing::new(ser.finish()), Some(basic))
                     }
                 };
@@ -377,6 +378,7 @@ impl AuthTokenSource {
                         .map_err(|e| auth_error("jwt_assertion", e.to_string()))?,
                 );
                 if let Some(token_url) = &cfg.token_url {
+                    redactor.add_header_secret(&assertion);
                     let body = Zeroizing::new(jwt_bearer_form(&assertion, cfg.scope.as_deref()));
                     let token = request_token(
                         "jwt_assertion",
@@ -425,10 +427,13 @@ async fn request_token(
     ssrf_policy: Option<&SsrfPolicy>,
     redactor: &Redactor,
 ) -> Result<OAuthToken, LifecycleError> {
-    let uri: Uri = token_url.parse().map_err(|e| LifecycleError::InvalidUri {
-        uri: token_url.to_string(),
-        detail: format!("{e}"),
-    })?;
+    let uri: Uri =
+        token_url
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| LifecycleError::InvalidUri {
+                uri: redactor.scrub_url(token_url),
+                detail: redactor.scrub_str(&e.to_string()),
+            })?;
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -459,8 +464,8 @@ async fn request_token(
     let policy = ssrf_policy.or_else(|| pool.ssrf_policy());
     if let Some(policy) = policy {
         let url = url::Url::parse(token_url).map_err(|e| LifecycleError::InvalidUri {
-            uri: token_url.to_string(),
-            detail: format!("{e}"),
+            uri: redactor.scrub_url(token_url),
+            detail: redactor.scrub_str(&e.to_string()),
         })?;
         policy
             .validate_url_pre_dns(&url)

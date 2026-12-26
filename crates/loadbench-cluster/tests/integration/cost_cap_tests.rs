@@ -42,6 +42,7 @@ fn start_cmd(run_id: &str, cap: Option<u64>) -> StartRunCommand {
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
         phase_allocations: Vec::new(),
+        feeder_bundles: Vec::new(),
     }
 }
 
@@ -502,6 +503,7 @@ scenarios:
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
         })
         .await;
     assert_eq!(delivered, 2);

@@ -55,6 +55,8 @@ pub(in crate::grpc) struct RegisteredWorker {
     pub(in crate::grpc) feeder_sharding: bool,
     /// Worker reported `CompiledFeatures.per_phase_sharding` (#235).
     pub(in crate::grpc) per_phase_sharding: bool,
+    /// Worker reported `CompiledFeatures.strict_feeder_bundles` (ADR-0022).
+    pub(in crate::grpc) strict_feeder_bundles: bool,
 }
 
 /// Shared coordinator state.
@@ -76,6 +78,9 @@ pub struct CoordinatorState {
     pub(in crate::grpc) redactor: Redactor,
     pub(in crate::grpc) bound_spec_features: RwLock<Option<Vec<(&'static str, &'static str)>>>,
     pub(in crate::grpc) feeder_bundles: RwLock<HashMap<String, FeederBundle>>,
+    pub(in crate::grpc) strict_operator_assets: AtomicBool,
+    pub(in crate::grpc) precomputed_feeder_shards:
+        RwLock<Option<Vec<crate::feeder_shard::FeederShardSource>>>,
     pub(in crate::grpc) proto_bundles: RwLock<HashMap<String, ProtoBundleData>>,
     /// Content-addressed WASM hook modules served by `StreamWasmBundle` (M9 #155).
     pub(in crate::grpc) wasm_bundle: RwLock<WasmBundle>,
@@ -173,6 +178,8 @@ impl CoordinatorState {
             redactor: Redactor::new(),
             bound_spec_features: RwLock::new(None),
             feeder_bundles: RwLock::new(HashMap::new()),
+            strict_operator_assets: AtomicBool::new(false),
+            precomputed_feeder_shards: RwLock::new(None),
             proto_bundles: RwLock::new(HashMap::new()),
             wasm_bundle: RwLock::new(WasmBundle::default()),
             unique_leasers: Mutex::new(HashMap::new()),

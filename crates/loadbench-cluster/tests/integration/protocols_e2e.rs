@@ -312,6 +312,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -450,6 +451,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -613,6 +615,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -972,6 +975,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -1141,6 +1145,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -1252,6 +1257,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -1507,6 +1513,7 @@ scenarios:
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
                     phase_allocations: Vec::new(),
+                    feeder_bundles: Vec::new(),
                     ..StartRunCommand::default()
                 })
                 .await;
@@ -1585,6 +1592,7 @@ scenarios:
                     feeder_shards: Vec::new(),
                     feeder_secrets: Vec::new(),
                     phase_allocations: Vec::new(),
+                    feeder_bundles: Vec::new(),
                     ..StartRunCommand::default()
                 })
                 .await;
@@ -1738,6 +1746,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;
@@ -1883,6 +1892,7 @@ scenarios:
                 feeder_shards: Vec::new(),
                 feeder_secrets: Vec::new(),
                 phase_allocations: Vec::new(),
+                feeder_bundles: Vec::new(),
                 ..StartRunCommand::default()
             })
             .await;

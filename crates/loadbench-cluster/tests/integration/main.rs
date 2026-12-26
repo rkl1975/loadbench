@@ -13,6 +13,7 @@ mod feeder_shard_tests;
 mod metrics_ack_and_sharding_tests;
 mod mtls_lease;
 mod oidc_rbac_tests;
+mod operator_assets_tests;
 mod protocols_e2e;
 mod rpc_authz_matrix;
 mod secret_rotation;

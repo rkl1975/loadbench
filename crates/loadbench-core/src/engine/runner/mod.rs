@@ -29,7 +29,7 @@ mod tests;
 #[cfg(feature = "scripting")]
 pub use hooks::validate_spec_rhai_hooks;
 #[cfg(feature = "wasm-hooks")]
-pub use hooks::validate_spec_wasm_hooks;
+pub use hooks::{validate_spec_wasm_hooks, validate_spec_wasm_hooks_with_preloaded};
 pub use snapshot::latency_stats_from_hist;
 pub use thresholds::{
     evaluate_run_thresholds, evaluate_run_thresholds_detailed, evaluate_thresholds_with_stats,

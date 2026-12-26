@@ -112,7 +112,6 @@ impl SecretFileSource {
     /// (ADR-0022). Never touches ambient `std::fs`.
     #[cfg(feature = "cap-fs")]
     #[must_use]
-    // allow-public-api: consumed by loadbench-cluster strict operator asset boundary (#403)
     pub fn capability(cap_dir: CapDir, allowed_paths: BTreeSet<String>) -> Self {
         Self {
             backend: SecretFileBackend::Capability {

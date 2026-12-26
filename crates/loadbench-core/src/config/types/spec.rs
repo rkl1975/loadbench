@@ -66,6 +66,9 @@ pub enum SpecKind {
     Llm,
 }
 
+/// Virtual placeholder path for coordinator-streamed gRPC `FileDescriptorSet` bytes on workers (ADR-0022).
+pub const WORKER_PRELOADED_GRPC_DESCRIPTOR_PATH: &str = "<preloaded:grpc_descriptor>";
+
 /// Top-level gRPC descriptor/reflection configuration (required when `kind: grpc`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrpcSpecConfig {

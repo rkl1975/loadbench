@@ -21,6 +21,8 @@ fn cli_worker_plaintext_token_exits_3() {
         allow_loopback: false,
         allow_private_cidrs: false,
         tls_ca: None,
+        operator_strict_assets: false,
+        max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
     };
     assert_eq!(execute_worker(&args), ExitCode::from(3));
 }

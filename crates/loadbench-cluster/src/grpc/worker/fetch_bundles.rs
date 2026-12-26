@@ -151,13 +151,33 @@ pub async fn fetch_verified_proto_bundle_with_session(
     expected: &crate::pb::ProtoBundle,
     session_token: Option<&str>,
 ) -> Result<Vec<u8>, ClusterError> {
+    fetch_verified_proto_bundle_with_limit(
+        client,
+        worker_id,
+        run_id,
+        expected,
+        DEFAULT_MAX_BUNDLE_BYTES,
+        session_token,
+    )
+    .await
+}
+
+/// Like [`fetch_verified_proto_bundle_with_session`], enforcing an explicit `max_bundle_bytes` ceiling.
+pub async fn fetch_verified_proto_bundle_with_limit(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    expected: &crate::pb::ProtoBundle,
+    max_bundle_bytes: u64,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
     if expected.bundle_sha256.trim().is_empty() {
         return Err(ClusterError::DataSync(DataSyncError::InvalidConfig(
             "ProtoBundle must include a non-empty bundle_sha256".to_string(),
         )));
     }
     let mut assembler = ProtoBundleAssembler::with_expected(
-        DEFAULT_MAX_BUNDLE_BYTES,
+        max_bundle_bytes,
         expected.total_bytes,
         &expected.bundle_sha256,
     )?;
@@ -272,13 +292,60 @@ pub async fn fetch_feeder_bundle_with_session(
         .into_inner();
 
     let mut assembler = FeederBundleAssembler::new();
+    let mut completed = None;
     while let Some(chunk) = stream.message().await? {
         if let Some(bytes) = assembler.push_chunk(chunk)? {
-            return Ok(bytes);
+            completed = Some(bytes);
         }
     }
 
-    Err(ClusterError::DataSync(DataSyncError::InvalidConfig(
-        format!("feeder bundle stream '{feeder_name}' ended before final chunk"),
-    )))
+    completed.ok_or_else(|| {
+        ClusterError::DataSync(DataSyncError::InvalidConfig(format!(
+            "feeder bundle stream '{feeder_name}' ended before final chunk"
+        )))
+    })
+}
+
+/// Download and verify a local feeder bundle bound to authoritative `StartRunCommand.feeder_bundles`
+/// metadata, draining past `is_last` so any trailing chunk fails closed (ADR-0022).
+pub async fn fetch_verified_feeder_bundle_with_session(
+    client: &mut ClusterServiceClient<tonic::transport::Channel>,
+    worker_id: &str,
+    run_id: &str,
+    meta: &crate::pb::FeederBundleMeta,
+    max_bundle_bytes: u64,
+    session_token: Option<&str>,
+) -> Result<Vec<u8>, ClusterError> {
+    let mut assembler = FeederBundleAssembler::with_expected(
+        max_bundle_bytes,
+        run_id,
+        &meta.feeder_name,
+        meta.total_bytes,
+        &meta.bundle_sha256,
+    )?;
+    let mut stream = client
+        .stream_feeder_bundle(with_session_token(
+            Request::new(FeederBundleRequest {
+                worker_id: worker_id.to_string(),
+                run_id: run_id.to_string(),
+                feeder_name: meta.feeder_name.clone(),
+            }),
+            session_token,
+        ))
+        .await?
+        .into_inner();
+
+    let mut completed = None;
+    while let Some(chunk) = stream.message().await? {
+        if let Some(bytes) = assembler.push_chunk(chunk)? {
+            completed = Some(bytes);
+        }
+    }
+
+    completed.ok_or_else(|| {
+        ClusterError::DataSync(DataSyncError::IncompleteBundle {
+            received: assembler.received_bytes(),
+            expected: meta.total_bytes,
+        })
+    })
 }

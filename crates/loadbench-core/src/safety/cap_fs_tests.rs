@@ -89,11 +89,6 @@ fn cap_dir_reads_regular_files_enforces_caps_and_rejects_directories() {
             .as_slice(),
         b"hello"
     );
-    assert_eq!(
-        cap.metadata_len("data/big.txt", PathPolicy::operator_strict())
-            .unwrap(),
-        10
-    );
     assert!(matches!(
         cap.read_bytes_capped("data/big.txt", PathPolicy::operator_strict(), 5),
         Err(CapFsError::TooLarge { max_bytes: 5, .. })

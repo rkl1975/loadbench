@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::FeederObjectStoreConfig;
 
+/// Virtual placeholder path for coordinator-streamed local feeder bytes on workers (ADR-0022).
+pub const WORKER_PRELOADED_FEEDER_BYTES_PATH: &str = "<preloaded:feeder_bytes>";
+
 /// Test-data feeder configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeederConfig {

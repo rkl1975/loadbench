@@ -20,10 +20,12 @@ use loadbench_core::config::ConfigError;
 use loadbench_core::engine::lifecycle::LifecycleError;
 use thiserror::Error;
 
+pub(crate) use bundles::is_valid_sha256_hex;
 pub use bundles::{
     DEFAULT_MAX_BUNDLE_BYTES, FeederBundle, FeederBundleAssembler, MAX_FEEDER_CHUNK_BYTES,
     MAX_PROTO_INLINE_BYTES, ProtoBundleAssembler, ProtoBundleData, is_remote_feeder_uri,
     prepare_worker_spec, validate_local_bundle_size, verify_inline_proto_bundle,
+    verify_inline_proto_bundle_with_limit,
 };
 pub use lifecycle::{CoordinatorAuthHandle, CoordinatorLifecycleOrchestrator};
 pub use llm_policy::{

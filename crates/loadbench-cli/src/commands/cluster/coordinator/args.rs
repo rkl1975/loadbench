@@ -1,10 +1,14 @@
 //! CLI argument definition and workload derivation for `loadbench coordinator`.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Args;
 use loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES;
+use loadbench_cluster::operator_assets::{
+    MAX_WORKER_SPEC_BYTES, OperatorAssetPolicy, parse_operator_asset_ref,
+};
 use loadbench_core::config::{
     ExecutorKind, Spec, parse_duration, spec_requires_grpc, spec_requires_ws,
 };
@@ -44,6 +48,15 @@ pub struct CoordinatorArgs {
     /// Maximum local feeder bundle size in bytes before requiring shared/object storage (default 50 MB)
     #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
     pub max_bundle_bytes: u64,
+    /// Enforce ADR-0022 strict operator asset boundary for all spec-controlled file inputs
+    #[arg(long)]
+    pub operator_strict_assets: bool,
+    /// Operator-managed directory root mounted read-only on the coordinator (e.g. /etc/loadbench/assets)
+    #[arg(long, value_name = "DIR")]
+    pub operator_asset_root: Option<PathBuf>,
+    /// Declared logical asset reference mapping (`<name>=configmap|secret`, repeatable)
+    #[arg(long = "operator-asset-ref", value_name = "NAME=configmap|secret")]
+    pub operator_asset_refs: Vec<String>,
     /// Optional loadbench.yaml specification to orchestrate across workers
     #[arg(long, value_name = "PATH")]
     pub spec: Option<PathBuf>,
@@ -79,6 +92,34 @@ pub struct CoordinatorArgs {
     /// Live operator consoles (`--ui-bind`, `--tui`; M8 #136 / #143)
     #[command(flatten)]
     pub ui: CoordinatorUiArgs,
+}
+
+/// Build the validated [`OperatorAssetPolicy`] when any strict operator flag is set.
+pub(super) fn build_operator_asset_policy(
+    args: &CoordinatorArgs,
+) -> Result<Option<OperatorAssetPolicy>, String> {
+    if !args.operator_strict_assets
+        && args.operator_asset_root.is_none()
+        && args.operator_asset_refs.is_empty()
+    {
+        return Ok(None);
+    }
+    if !args.operator_asset_refs.is_empty() && args.operator_asset_root.is_none() {
+        return Err("--operator-asset-ref requires --operator-asset-root".to_string());
+    }
+    let mut asset_refs = BTreeMap::new();
+    for raw in &args.operator_asset_refs {
+        let (name, kind) = parse_operator_asset_ref(raw).map_err(|e| e.to_string())?;
+        if asset_refs.insert(name.clone(), kind).is_some() {
+            return Err(format!("duplicate --operator-asset-ref name '{name}'"));
+        }
+    }
+    Ok(Some(OperatorAssetPolicy {
+        asset_root: args.operator_asset_root.clone(),
+        asset_refs,
+        max_bundle_bytes: args.max_bundle_bytes,
+        max_worker_spec_bytes: MAX_WORKER_SPEC_BYTES,
+    }))
 }
 
 pub(in crate::commands::cluster) fn derive_cluster_workload(

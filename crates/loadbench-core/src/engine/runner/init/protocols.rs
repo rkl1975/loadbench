@@ -214,6 +214,13 @@ fn load_grpc_descriptor_pool(
     if let Some(pool) = preloaded {
         Ok(Some(pool))
     } else if let Some(desc_path) = grpc_cfg.descriptor_set.as_deref() {
+        if desc_path == crate::config::WORKER_PRELOADED_GRPC_DESCRIPTOR_PATH {
+            return Err(RunnerError::Config(ConfigError::SemanticValidation {
+                instance_path: "/grpc/descriptor_set".to_string(),
+                message: "gRPC descriptor set '<preloaded:grpc_descriptor>' was not pre-loaded"
+                    .to_string(),
+            }));
+        }
         let bytes = read_descriptor_set_file(desc_path).map_err(|e| {
             RunnerError::Config(ConfigError::SemanticValidation {
                 instance_path: "/grpc/descriptor_set".to_string(),

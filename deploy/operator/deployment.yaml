@@ -29,7 +29,10 @@ spec:
           type: RuntimeDefault
       containers:
         - name: operator
-          image: ghcr.io/rkl1975/loadbench-operator:latest
+          # Pinned to the release tag matching Cargo.toml (bump on release PRs). For production,
+          # resolve and pin @sha256:<digest> from stage-manifest.json and verify with cosign/gh attestation
+          # (see SECURITY.md). Note: SHA-256 digest pins guarantee integrity, not post-quantum signatures.
+          image: ghcr.io/rkl1975/loadbench-operator:v1.0.0
           imagePullPolicy: IfNotPresent
           args:
             - --operator-policy-configmap

@@ -32,6 +32,6 @@
 | [ADR-0019](./0019-build-speed-test-consolidation-and-core-crate-split.md) | Build Speed, Integration Test Binary Consolidation, and `loadbench-core` Crate Split | Accepted |
 | [ADR-0020](./0020-zero-ratchet-production-file-decomposition.md) | Zero-Ratchet Production Rust File Decomposition and Module Boundary Enforcement | Accepted |
 | [ADR-0021](./0021-operator-image-digest-allowlist.md) | Constrain Operator `spec.image` Overrides to Exact Immutable Digests | Accepted |
-| [ADR-0022](./0022-strict-operator-asset-boundary.md) | Strict Operator Asset Boundary for Cluster File Inputs | Proposed |
+| [ADR-0022](./0022-strict-operator-asset-boundary.md) | Strict Operator Asset Boundary for Cluster File Inputs | Accepted |
 | [ADR-0023](./0023-test-execution-speed-and-nextest-parallelism.md) | Test Execution Speed, Nextest Un-Serialization, and Verify Leg Trimming | Accepted |
 | [ADR-0024](./0024-holistic-module-decomposition-zero-inline-tests-and-shared-utils.md) | Holistic Responsibility-Driven Module Decomposition, Zero Inline Tests, and Shared Utility Primitives | Accepted |

@@ -462,6 +462,104 @@ class LintInvariantsTests(unittest.TestCase):
                 any("prod_601.rs: 601 lines exceeds maximum limit 600" in e for e in errors), errors
             )
 
+    def test_cluster_core_direct_fs_allowlist_and_ambient_cap_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            _init_rust_repo(repo)
+            mod = _load_linter(repo)
+
+            files = {
+                "crates/loadbench-cluster/src/bad_std.rs": (
+                    "pub fn f() { let _ = std::fs::read(\"x\"); }\n"
+                ),
+                "crates/loadbench-cluster/src/bad_tokio.rs": (
+                    "pub async fn f() { let _ = tokio::fs::read(\"x\").await; }\n"
+                ),
+                "crates/loadbench-core/src/bad_file.rs": (
+                    "use std::fs::File;\npub fn f() { let _ = File::open(\"x\"); }\n"
+                ),
+                "crates/loadbench-core/src/bad_opts.rs": (
+                    "pub fn f() { let _ = fs::OpenOptions::new(); }\n"
+                ),
+                "crates/loadbench-core/src/bad_protox.rs": (
+                    "pub fn f() { let _ = protox::Compiler::new([\"a\"]); }\n"
+                ),
+                "crates/loadbench-cluster/src/bad_ambient.rs": (
+                    "pub fn f() { let _ = cap_std::fs::Dir::open_ambient_dir(\"x\", cap_std::ambient_authority()); }\n"
+                ),
+                "crates/loadbench-cluster/src/bad_std_alias.rs": (
+                    "use std::fs as f;\npub fn g() { let _ = f::read(\"x\"); }\n"
+                ),
+                "crates/loadbench-core/src/bad_file_alias.rs": (
+                    "use std::fs::File as F;\npub fn g() { let _ = F::open(\"x\"); }\n"
+                ),
+                "crates/loadbench-cluster/src/bad_tokio_alias.rs": (
+                    "use tokio::fs as tfs;\npub async fn g() { let _ = tfs::read(\"x\").await; }\n"
+                ),
+                "crates/loadbench-core/src/bad_brace_import.rs": (
+                    "use std::fs::{read, metadata};\npub fn g() { let _ = (read, metadata); }\n"
+                ),
+                "crates/loadbench-core/src/bad_fs_rm.rs": (
+                    "pub fn g() { let _ = fs::remove_dir_all(\"x\"); }\n"
+                ),
+                "crates/loadbench-core/src/bad_fs_exists.rs": (
+                    "pub fn g() { let _ = fs::exists(\"x\"); }\n"
+                ),
+                "crates/loadbench-cluster/src/bad_cap_alias.rs": (
+                    "use cap_std::ambient_authority as aa;\npub fn g() { let _ = aa(); }\n"
+                ),
+                "crates/loadbench-core/src/ok_signature_and_comments.rs": (
+                    "use std::fs::File;\n"
+                    "// std::fs::read(\"x\") File::open(\"x\") protox::compile()\n"
+                    "pub fn msg() -> &'static str { \"tokio::fs::read open_ambient_dir\" }\n"
+                    "pub fn take_file(_f: File) {}\n"
+                ),
+                "crates/loadbench-cluster/src/data_sync/wasm.rs": (
+                    "pub fn ok_allowlisted() { let _ = std::fs::read(\"x\"); }\n"
+                ),
+                "crates/loadbench-core/src/safety/cap_fs.rs": (
+                    "pub fn ok_cap() { let _ = cap_std::ambient_authority(); }\n"
+                ),
+                "crates/loadbench-cluster/src/bad_std_tests.rs": (
+                    "#[test]\nfn t() { let _ = std::fs::read(\"x\"); }\n"
+                ),
+            }
+            for rel, content in files.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            _git(repo, "add", ".")
+            errors: list[str] = []
+            mod.check_tracked_files(mod.git_tracked_files(), errors)
+
+            for bad_rel in (
+                "crates/loadbench-cluster/src/bad_std.rs",
+                "crates/loadbench-cluster/src/bad_tokio.rs",
+                "crates/loadbench-core/src/bad_file.rs",
+                "crates/loadbench-core/src/bad_opts.rs",
+                "crates/loadbench-core/src/bad_protox.rs",
+                "crates/loadbench-cluster/src/bad_ambient.rs",
+                "crates/loadbench-cluster/src/bad_std_alias.rs",
+                "crates/loadbench-core/src/bad_file_alias.rs",
+                "crates/loadbench-cluster/src/bad_tokio_alias.rs",
+                "crates/loadbench-core/src/bad_brace_import.rs",
+                "crates/loadbench-core/src/bad_fs_rm.rs",
+                "crates/loadbench-core/src/bad_fs_exists.rs",
+                "crates/loadbench-cluster/src/bad_cap_alias.rs",
+            ):
+                self.assertTrue(any(bad_rel in e for e in errors), (bad_rel, errors))
+
+            for ok_rel in (
+                "crates/loadbench-core/src/ok_signature_and_comments.rs",
+                "crates/loadbench-cluster/src/data_sync/wasm.rs",
+                "crates/loadbench-core/src/safety/cap_fs.rs",
+                "crates/loadbench-cluster/src/bad_std_tests.rs",
+            ):
+                self.assertFalse(
+                    any(e.startswith(f"{ok_rel}:") for e in errors), (ok_rel, errors)
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

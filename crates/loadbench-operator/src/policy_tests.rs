@@ -15,6 +15,7 @@ fn lt(workers: u32) -> LoadTest {
             image: None,
             cluster_ref: None,
             policy_config_map_ref: None,
+            asset_refs: Vec::new(),
             heartbeat_interval_seconds: None,
             ttl_seconds_after_finished: None,
             resources: None,

@@ -49,6 +49,14 @@ struct Args {
     /// Leader election identity.
     #[arg(long, env = "POD_NAME", default_value = "loadbench-operator")]
     identity: String,
+
+    /// Maximum bundle size in bytes propagated to coordinator and worker pods.
+    #[arg(
+        long,
+        default_value_t = loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    max_bundle_bytes: u64,
 }
 
 #[tokio::main]
@@ -95,6 +103,7 @@ async fn run(args: Args) -> loadbench_operator::Result<()> {
             requeue_interval: Duration::from_secs(30),
             job_ttl_seconds: 3600,
             observe_interval: Duration::from_millis(500),
+            max_bundle_bytes: args.max_bundle_bytes,
         },
         is_leader,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),

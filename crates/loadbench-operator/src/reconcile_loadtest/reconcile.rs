@@ -22,6 +22,7 @@ use super::manifests::{
     check_spec, coordinator_job_name, coordinator_service_name, image, loadtest_run_id,
     lt_namespace, owner_ref,
 };
+use crate::assets::{validate_asset_refs, verify_asset_refs_exist};
 use crate::context::{
     Context, patch_loadtest_status_fields_with_rv, patch_loadtest_status_with_rv,
 };
@@ -64,6 +65,35 @@ where
     }
 }
 
+async fn fail_loadtest(
+    lt: &LoadTest,
+    ctx: &Arc<Context>,
+    api: &Api<LoadTest>,
+    reason: &str,
+    msg: String,
+) -> Result<Action> {
+    let ns = lt_namespace(lt, ctx);
+    let name = lt.name_any();
+    let current_rv = lt.metadata.resource_version.as_deref();
+    let current_phase = lt.status.as_ref().map(|s| s.phase);
+    let mut status = lt.status.clone().unwrap_or_default();
+    status.observed_generation = lt.metadata.generation;
+    status.message = Some(msg.clone());
+    apply_phase_transition(
+        &mut status,
+        LoadTestPhase::Failed,
+        reason,
+        &msg,
+        Timestamp::now(),
+    );
+    let _ = patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase).await?;
+    stop_status_sync(ctx, &status_key(&ns, &name)).await;
+    if let Some(cluster) = &lt.spec.cluster_ref {
+        release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
+    }
+    Ok(Action::await_change())
+}
+
 async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result<Action> {
     let ns = lt_namespace(lt, ctx);
     let name = lt.name_any();
@@ -91,25 +121,14 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         Some(cm) => match load_operator_policy(&ctx.client, &ns, cm).await {
             Ok(p) => Some(p),
             Err(e) => {
-                let mut status = lt.status.clone().unwrap_or_default();
-                status.observed_generation = lt.metadata.generation;
-                let msg = format!("policyConfigMapRef: {e}");
-                status.message = Some(msg.clone());
-                apply_phase_transition(
-                    &mut status,
-                    LoadTestPhase::Failed,
+                return fail_loadtest(
+                    lt,
+                    ctx,
+                    api,
                     "PolicyConfigMapError",
-                    &msg,
-                    Timestamp::now(),
-                );
-                let _ =
-                    patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase)
-                        .await?;
-                stop_status_sync(ctx, &status_key(&ns, &name)).await;
-                if let Some(cluster) = &lt.spec.cluster_ref {
-                    release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
-                }
-                return Ok(Action::await_change());
+                    format!("policyConfigMapRef: {e}"),
+                )
+                .await;
             }
         },
         None => None,
@@ -119,24 +138,21 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         .and_then(|()| image(lt, ctx).map(|_| ()))
         .and_then(|()| validate_loadtest(lt, &policy))
     {
-        let mut status = lt.status.clone().unwrap_or_default();
-        status.observed_generation = lt.metadata.generation;
-        let msg = e.to_string();
-        status.message = Some(msg.clone());
-        apply_phase_transition(
-            &mut status,
-            LoadTestPhase::Failed,
-            "InvalidSpec",
-            &msg,
-            Timestamp::now(),
-        );
-        let _ =
-            patch_loadtest_status_with_rv(api, &name, &status, current_rv, current_phase).await?;
-        stop_status_sync(ctx, &status_key(&ns, &name)).await;
-        if let Some(cluster) = &lt.spec.cluster_ref {
-            release_cluster_if_held(ctx, &ns, cluster, &name, lt).await?;
+        return fail_loadtest(lt, ctx, api, "InvalidSpec", e.to_string()).await;
+    }
+
+    let validated_assets = match validate_asset_refs(&lt.spec.asset_refs) {
+        Ok(assets) => assets,
+        Err(e) => return fail_loadtest(lt, ctx, api, "InvalidAssetRefs", e.to_string()).await,
+    };
+    if current_phase.unwrap_or_default() == LoadTestPhase::Pending && !validated_assets.is_empty() {
+        match verify_asset_refs_exist(&ctx.client, &ns, &validated_assets).await {
+            Ok(()) => {}
+            Err(OperatorError::InvalidSpec(msg)) => {
+                return fail_loadtest(lt, ctx, api, "MissingAssetRef", msg).await;
+            }
+            Err(err) => return Err(err),
         }
-        return Ok(Action::await_change());
     }
 
     // With `clusterRef` the pool owns the CA / Secret (created by the pool reconciler), so no

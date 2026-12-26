@@ -2,12 +2,12 @@
 
 use k8s_openapi::api::core::v1::ResourceRequirements;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
-use kube::{CustomResource, CustomResourceExt};
+use kube::{CustomResource, CustomResourceExt, KubeSchema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Desired state of a single distributed load test run.
-#[derive(CustomResource, Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(CustomResource, Debug, Clone, PartialEq, Serialize, Deserialize, KubeSchema)]
 #[kube(
     group = "loadbench.dev",
     version = "v1alpha1",
@@ -36,6 +36,14 @@ pub struct LoadTestSpec {
     /// Optional ConfigMap with a narrowing policy (never widens the operator policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_config_map_ref: Option<String>,
+    /// Explicit namespace-local ConfigMap and Secret keys projected read-only under
+    /// `/etc/loadbench/assets/<name>/` on the coordinator (ADR-0022).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 32))]
+    #[x_kube(validation = Rule::new(
+        "self.all(a, self.filter(b, b.name == a.name).size() == 1)"
+    ).message("assetRefs[].name values must be unique"))]
+    pub asset_refs: Vec<AssetRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub heartbeat_interval_seconds: Option<u32>,
@@ -53,6 +61,69 @@ pub struct SpecRef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+}
+
+/// Explicit namespace-local ConfigMap or Secret asset projection (ADR-0022).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
+#[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new(
+    "has(self.configMap) != has(self.secret)"
+).message("assetRef must set exactly one of configMap or secret"))]
+pub struct AssetRef {
+    /// Logical first path segment visible to the scenario under `/etc/loadbench/assets/<name>/`.
+    #[schemars(
+        length(min = 1, max = 63),
+        regex(pattern = r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+    )]
+    pub name: String,
+    /// Non-secret ConfigMap keys (used for hooks, WASM, gRPC schemas, and local feeders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_map: Option<AssetObjectRef>,
+    /// Secret keys (used for JWT keys, target mTLS PEMs, and credential/token files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<AssetObjectRef>,
+}
+
+/// Same-namespace ConfigMap or Secret object reference with explicit key-to-path items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetObjectRef {
+    /// DNS-subdomain object name in the same namespace as the `LoadTest`.
+    #[schemars(
+        length(min = 1, max = 253),
+        regex(pattern = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+    )]
+    pub name: String,
+    /// Explicit keys to project (whole-object wildcard projection is disallowed).
+    #[schemars(length(min = 1, max = 64))]
+    #[x_kube(validation = Rule::new(
+        "self.all(a, self.filter(b, b.path == a.path).size() == 1)"
+    ).message("assetRef item paths must be unique within a reference"))]
+    #[x_kube(validation = Rule::new(
+        "self.all(a, self.all(b, a.path == b.path || !b.path.startsWith(a.path + '/')))"
+    ).message("assetRef item paths must not collide as file and directory prefixes"))]
+    pub items: Vec<AssetKeyPath>,
+}
+
+/// One ConfigMap or Secret key projected at a relative path under its asset reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetKeyPath {
+    /// Key inside the referenced ConfigMap or Secret.
+    #[schemars(length(min = 1, max = 253), regex(pattern = r"^[-._a-zA-Z0-9]+$"))]
+    #[x_kube(validation = Rule::new(
+        "self != '.' && self != '..'"
+    ).message("assetRef item key must not be '.' or '..'"))]
+    pub key: String,
+    /// Relative destination path under `<assetRef.name>/`.
+    #[schemars(length(min = 1, max = 256), regex(pattern = r"^[^/\\]+(/[^/\\]+)*$"))]
+    #[x_kube(validation = Rule::new(
+        "self.split('/').all(seg, seg != '.' && seg != '..')"
+    ).message("assetRef item path must not contain '.' or '..' segments"))]
+    #[x_kube(validation = Rule::new(
+        r"!self.matches('[\\x00-\\x1f\\x7f]') && !self.matches('^\\s|\\s$')"
+    ).message("assetRef item path must not contain control characters or leading/trailing whitespace"))]
+    pub path: String,
 }
 
 /// Lifecycle phase of a `LoadTest`.

@@ -33,6 +33,7 @@ async fn sync_loop_exits_immediately_when_not_leader() {
             requeue_interval: Duration::from_secs(30),
             job_ttl_seconds: 3600,
             observe_interval: Duration::from_millis(500),
+            max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
         },
         is_leader: rx,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),

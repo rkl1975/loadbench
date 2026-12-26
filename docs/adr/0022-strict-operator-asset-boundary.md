@@ -1,6 +1,6 @@
 # ADR-0022: Strict Operator Asset Boundary for Cluster File Inputs
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-19
 - **Deciders:** Engineering Architecture
 - **Related Issues / PRs:** #403
@@ -249,6 +249,7 @@ The implementation must extract the reusable parts of the MCP jail into a lower 
   - Worker inspection tests proving no scenario asset volume or plain credential path reaches workers, including separate ephemeral Job and warm-pool Deployment assertions.
   - A deterministic `scripts/lint-invariants.py` regression check for direct path-based filesystem reads in scoped core spec-input consumers and cluster ingestion/execution modules, plus behavioral tests showing new file-input classes fail closed until explicitly added to the matrix.
   - Full implementation PR gates: `KEEP_CACHE=1 just verify`, `just sync-crds`, and the required `scripts/bench.sh` gate for the touched files.
+  - Admission vs. reconcile split verified in `deploy/operator/crds.json`: CRD OpenAPI and CEL `x-kubernetes-validations` rules enforce `assetRefs` `maxItems: 32`, unique `assetRefs[].name`, ref-name DNS-label regex, exactly-one-of `configMap`/`secret`, object-name DNS-subdomain regex, `items` `1..=64`, unique item paths and non-overlapping file/directory prefixes within a reference, `key` grammar (excluding `.` and `..`), and `path` relative segments/control-char/whitespace checks; reconcile preflight revalidates all of those rules plus the aggregate `128`-item cap, URI-scheme rejection, projected-volume `..*` first-segment rejection, cross-reference prefix checks, and namespace-local object/key existence (key presence only).
 - **Rollback / Migration:**
   - The CRD change is additive; existing `LoadTest` objects without `assetRefs` remain schema-valid and simply fail closed if they reference file assets. Stock operator pods already lack auxiliary asset mounts, so strict enforcement does not remove a working stock-operator feature.
   - Non-operator CLI/cluster usage is unchanged, so rollback of the operator strict-mode wiring does not affect local users.

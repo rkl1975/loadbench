@@ -113,6 +113,7 @@ fn make_ctx(leader: bool) -> (Arc<Context>, MockHandle, watch::Sender<bool>) {
             requeue_interval: Duration::from_secs(30),
             job_ttl_seconds: 3600,
             observe_interval: Duration::from_millis(500),
+            max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
         },
         is_leader: rx,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),

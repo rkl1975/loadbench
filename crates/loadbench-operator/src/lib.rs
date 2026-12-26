@@ -2,6 +2,7 @@
 //! custom resources into coordinator / worker Jobs, Services, mTLS Secrets, and warm worker
 //! pools (M8, ADR-0014).
 
+pub mod assets;
 pub mod context;
 pub mod crd;
 pub mod error;
@@ -17,7 +18,8 @@ pub mod warm_pool;
 
 pub use context::{Context, OperatorConfig, patch_loadtest_status};
 pub use crd::{
-    ClusterPhase, LoadTest, LoadTestCluster, LoadTestClusterSpec, LoadTestClusterStatus,
-    LoadTestPhase, LoadTestSpec, LoadTestStatus, SpecRef, crd_manifest_json,
+    AssetKeyPath, AssetObjectRef, AssetRef, ClusterPhase, LoadTest, LoadTestCluster,
+    LoadTestClusterSpec, LoadTestClusterStatus, LoadTestPhase, LoadTestSpec, LoadTestStatus,
+    SpecRef, crd_manifest_json,
 };
 pub use error::{OperatorError, Result};

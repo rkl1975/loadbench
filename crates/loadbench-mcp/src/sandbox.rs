@@ -15,6 +15,7 @@ mod ssrf;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use fence::frame_untrusted_error;
 pub use fence::{
     UntrustedResponseBody, escape_untrusted_fence, frame_error_records,
     frame_untrusted_response_body,

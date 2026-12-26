@@ -24,7 +24,7 @@ pub enum RedirectHop {
 /// Prepare `headers` for the redirect hop `from -> to` (shared by
 /// [`execute_with_redirects`] and object-store range readers).
 ///
-/// * Cross-origin: removes every [`is_sensitive_header_name`] header (`authorization`,
+/// * Cross-origin: removes `Host` and every [`is_sensitive_header_name`] header (`authorization`,
 ///   `cookie`, `x-amz-*`, `x-ms-*`, provider API keys, ...). Callers must not sign the hop.
 /// * Same-origin with `signer`: strips prior SigV4 headers ([`strip_sigv4_headers`]) and
 ///   re-signs against `to` with `method` / `body` (payload SHA-256). An existing `Host`
@@ -44,6 +44,7 @@ pub async fn prepare_redirect_hop(
 ) -> Result<RedirectHop, TransportError> {
     if is_cross_origin(from, to) {
         strip_sensitive_headers(headers);
+        headers.remove(http::header::HOST);
         return Ok(RedirectHop::CrossOrigin);
     }
     if let Some(signer) = signer {

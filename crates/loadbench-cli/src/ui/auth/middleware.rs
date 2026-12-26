@@ -71,14 +71,26 @@ where
                     false,
                 ));
             }
-            let host_ok = host
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|h| security.host_allowed(h));
+            let uri_authority = req.uri().authority().map(|a| a.as_str());
+            let is_h2_or_h3 = matches!(
+                req.version(),
+                axum::http::Version::HTTP_2 | axum::http::Version::HTTP_3
+            );
+            let host_ok = match host {
+                Some(v) => v.to_str().ok().is_some_and(|h| {
+                    security.host_allowed(h)
+                        && uri_authority.is_none_or(|auth| h.eq_ignore_ascii_case(auth))
+                }),
+                None if is_h2_or_h3 => {
+                    uri_authority.is_some_and(|auth| security.host_allowed(auth))
+                }
+                None => false,
+            };
             if !host_ok {
                 return Ok(json_error_response(
                     StatusCode::FORBIDDEN,
                     "forbidden",
-                    "missing or disallowed Host header",
+                    "missing or disallowed Host or :authority header",
                     false,
                 ));
             }

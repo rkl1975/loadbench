@@ -14,7 +14,7 @@ use rmcp::model::CallToolResult;
 
 use super::dispatch::{json_text_result, transport_timeouts};
 use super::schemas::ReplayParams;
-use crate::sandbox::McpSandbox;
+use crate::sandbox::{McpSandbox, frame_untrusted_error};
 
 pub(super) async fn handle_replay(
     params: ReplayParams,
@@ -108,6 +108,22 @@ pub(super) async fn handle_replay(
         }
     })?;
 
+    let safe_target = redactor.scrub_str(&redactor.scrub_url(&params.target));
+    let framed_error_counts: BTreeMap<String, u64> =
+        scrub_error_counts(&summary.error_counts, &redactor)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    frame_untrusted_error(&k, "replay_transport_error", &safe_target),
+                    v,
+                )
+            })
+            .collect();
+    let framed_read_error = summary
+        .read_error
+        .as_deref()
+        .map(|e| frame_untrusted_error(&redactor.scrub_str(e), "replay_read_error", &safe_target));
+
     Ok(json_text_result(serde_json::json!({
         "events_read": summary.events_read,
         "requests_sent": summary.requests_sent,
@@ -127,12 +143,12 @@ pub(super) async fn handle_replay(
         "latency_p99_ms": summary.latency.p99_ms,
         "task_panics": summary.task_panics,
         "status_counts": summary.status_counts,
-        "error_counts": scrub_error_counts(&summary.error_counts, &redactor),
+        "error_counts": framed_error_counts,
         "dispatch_lag_p99_ms": summary.dispatch_lag_p99_ms,
         "dispatch_lag_max_ms": summary.dispatch_lag_max_ms,
         "records_read": summary.reader.records_read,
         "truncated": summary.reader.truncated,
-        "read_error": summary.read_error.as_deref().map(|e| redactor.scrub_str(e)),
+        "read_error": framed_read_error,
         "shutdown": summary.shutdown,
         "applied_limits": {
             "max_rps": effective.max_rps,

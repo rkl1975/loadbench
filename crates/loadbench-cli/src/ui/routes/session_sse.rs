@@ -1,4 +1,8 @@
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Body;
@@ -80,9 +84,51 @@ pub(super) async fn get_session(
     res
 }
 
+struct ExpiringStream<S> {
+    inner: Pin<Box<S>>,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    expired: bool,
+}
+
+impl<S: tokio_stream::Stream> tokio_stream::Stream for ExpiringStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.expired {
+            return Poll::Ready(None);
+        }
+        if let Some(deadline) = self.deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            self.expired = true;
+            return Poll::Ready(None);
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
 pub(super) async fn sse_events(
     State(state): State<DashboardState>,
+    expiry: Option<axum::Extension<SessionExpiry>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let (deadline, expired) = match expiry {
+        None => (None, false),
+        Some(axum::Extension(SessionExpiry(exp))) => {
+            if exp <= 0 {
+                (None, true)
+            } else {
+                let exp_time = UNIX_EPOCH.checked_add(Duration::from_secs(exp as u64));
+                match exp_time.and_then(|t| t.duration_since(SystemTime::now()).ok()) {
+                    Some(rem) if !rem.is_zero() => {
+                        let capped = rem.min(Duration::from_secs(86_400 * 365 * 10));
+                        (Some(Box::pin(tokio::time::sleep(capped))), false)
+                    }
+                    _ => (None, true),
+                }
+            }
+        }
+    };
+
     let initial = state.live_metrics.read().await.clone();
     let rx = state.events_tx.subscribe();
 
@@ -97,5 +143,11 @@ pub(super) async fn sse_events(
         Err(_) => None,
     });
 
-    Sse::new(initial_stream.chain(live_stream)).keep_alive(KeepAlive::default())
+    let stream = ExpiringStream {
+        inner: Box::pin(initial_stream.chain(live_stream)),
+        deadline,
+        expired,
+    };
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }

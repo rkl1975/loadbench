@@ -674,6 +674,77 @@ fn sse_cookie_expires_with_oidc_token_over_loopback_http() {
     run_sse_cookie_expiry(false);
 }
 
+/// SEC-011: an already-open SSE stream authenticated by either an OIDC bearer token or an
+/// OIDC-derived `loadbench_sse` cookie receives initial events and closes at `exp`.
+#[test]
+fn open_sse_streams_close_when_oidc_token_or_cookie_expires() {
+    use std::io::{Read, Write};
+
+    let keys = Keys::new();
+    let dash = start_dashboard(false, &keys);
+    let subsec_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .subsec_millis();
+    if subsec_ms > 700 {
+        std::thread::sleep(Duration::from_millis(u64::from(1005 - subsec_ms)));
+    }
+    let exp = now() + 2;
+    let mut short = claims(json!(["viewer"]));
+    short["exp"] = json!(exp);
+    let short_jwt = token(&keys.es, ES_KID, &short);
+
+    let (s, head) = dash.get_head(
+        "/api/session",
+        &[("Authorization", &format!("Bearer {short_jwt}"))],
+    );
+    assert_eq!(s, 200, "short-lived session: {head}");
+    let cookie_pair = head
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, v)| v.trim().split(';').next().unwrap().to_string())
+        })
+        .expect("loadbench_sse cookie");
+
+    let open_and_wait_eof = |auth_header: (&str, String)| {
+        let mut stream = std::net::TcpStream::connect(&dash.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let req = format!(
+            "GET /api/events HTTP/1.1\r\nHost: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            dash.addr, auth_header.0, auth_header.1
+        );
+        stream.write_all(req.as_bytes()).expect("write");
+        let mut out = Vec::new();
+        let start = std::time::Instant::now();
+        stream.read_to_end(&mut out).expect("read until EOF");
+        let elapsed = start.elapsed();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.starts_with("HTTP/1.1 200"), "SSE start: {text}");
+        assert!(
+            text.contains("event: metrics"),
+            "initial event missing: {text}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "SSE stream stayed open too long: {elapsed:?}"
+        );
+    };
+
+    // Open both streams concurrently before `exp` so both close at the same expiry deadline.
+    let auth_bearer = ("Authorization", format!("Bearer {short_jwt}"));
+    let auth_cookie = ("Cookie", cookie_pair);
+    std::thread::scope(|scope| {
+        let t1 = scope.spawn(|| open_and_wait_eof(auth_bearer));
+        let t2 = scope.spawn(|| open_and_wait_eof(auth_cookie));
+        t1.join().unwrap();
+        t2.join().unwrap();
+    });
+}
+
 #[test]
 fn oidc_rbac_matrix_over_tls() {
     run_matrix(true);

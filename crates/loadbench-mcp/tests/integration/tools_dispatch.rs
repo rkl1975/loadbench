@@ -617,4 +617,9 @@ async fn replay_scrubs_secrets_in_error_counts() {
     let key = errors.keys().next().unwrap();
     assert!(!key.contains(&addr.to_string()), "secret leaked in {key}");
     assert!(key.contains("[REDACTED]"), "expected redaction in {key}");
+    assert!(
+        key.starts_with("<untrusted_response_body source=\"replay_transport_error\"")
+            && key.ends_with("</untrusted_response_body>"),
+        "expected replay error_counts key to be framed: {key}"
+    );
 }

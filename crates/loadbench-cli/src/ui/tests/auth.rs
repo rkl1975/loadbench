@@ -30,9 +30,9 @@ fn sse_cookie_is_secure_under_tls_and_carries_max_age_for_sessions() {
 fn sse_session_tickets_expire_with_the_token() {
     let store = SseTicketStore::default();
     let ticket = store.mint(1_000, 900);
-    assert!(store.is_valid(&ticket, 999));
-    assert!(!store.is_valid(&ticket, 1_000), "expired at exp");
-    assert!(!store.is_valid("forged", 999));
+    assert_eq!(store.expiry(&ticket, 999), Some(1_000));
+    assert_eq!(store.expiry(&ticket, 1_000), None, "expired at exp");
+    assert_eq!(store.expiry("forged", 999), None);
     // Minting prunes expired tickets.
     let _ = store.mint(5_000, 2_000);
     assert_eq!(store.tickets.lock().unwrap().len(), 1);
@@ -46,7 +46,7 @@ fn sse_session_store_is_bounded() {
         let _ = store.mint(100 + i64::try_from(i).unwrap(), 0);
     }
     assert_eq!(store.tickets.lock().unwrap().len(), MAX_SSE_SESSION_TICKETS);
-    assert!(!store.is_valid(&first, 1), "soonest-expiring evicted");
+    assert_eq!(store.expiry(&first, 1), None, "soonest-expiring evicted");
 }
 
 #[test]
@@ -198,4 +198,135 @@ async fn bearer_auth_enforced_when_configured() {
         .await
         .unwrap();
     assert_eq!(auth_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn host_and_http2_authority_validation() {
+    use axum::http::Version;
+
+    let bind: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+    let cfg = DashboardConfig {
+        bind,
+        runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
+        bearer_token: None,
+        allowed_hosts: DashboardConfig::default_hosts(bind),
+        allowed_origins: DashboardConfig::default_origins(bind, false),
+        policy: OperatorPolicy::default(),
+        tls: None,
+        allow_insecure_http: false,
+        oidc: None,
+    };
+    let app = build_router(DashboardState::try_new(cfg).expect("DashboardState"));
+
+    let call = |req: Request<Body>| {
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status() }
+    };
+
+    // HTTP/2 and HTTP/3 with allowlisted :authority and no Host header succeed.
+    for ver in [Version::HTTP_2, Version::HTTP_3] {
+        assert_eq!(
+            call(
+                Request::builder()
+                    .version(ver)
+                    .uri("https://127.0.0.1:9090/api/runs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    // HTTP/2 missing both Host and :authority fails with 403.
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_2)
+                .uri("/api/runs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // HTTP/2 disallowed :authority fails with 403.
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_2)
+                .uri("https://evil.example:9090/api/runs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // HTTP/2 mismatched :authority and Host fails with 403.
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_2)
+                .uri("https://evil.example:9090/api/runs")
+                .header(header::HOST, "127.0.0.1:9090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // HTTP/2 duplicate Host keeps 400 BAD_REQUEST.
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_2)
+                .uri("https://127.0.0.1:9090/api/runs")
+                .header(header::HOST, "127.0.0.1:9090")
+                .header(header::HOST, "127.0.0.1:9090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // HTTP/1.1 absolute-form URI without Host fails with 403; mismatched Host fails with 403; matching succeeds.
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_11)
+                .uri("http://127.0.0.1:9090/api/runs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_11)
+                .uri("http://evil.example:9090/api/runs")
+                .header(header::HOST, "127.0.0.1:9090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            Request::builder()
+                .version(Version::HTTP_11)
+                .uri("http://127.0.0.1:9090/api/runs")
+                .header(header::HOST, "127.0.0.1:9090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        StatusCode::OK
+    );
 }

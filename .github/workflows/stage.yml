@@ -202,6 +202,9 @@ jobs:
           MACOS_TARGETS: ${{ needs.plan.outputs.macos_targets }}
           SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
+          # Pre-fetch all Cargo.lock crates (including workspace dev-dependencies needed by cargo metadata)
+          # while still enforcing --locked before running cargo-cyclonedx offline.
+          cargo fetch --locked
           for TARGET in ${MACOS_TARGETS}; do
             # CycloneDX from Cargo metadata (resolved --all-features dependency graph for TARGET).
             find crates -maxdepth 2 -name '*.cdx.json' -delete
@@ -316,6 +319,9 @@ jobs:
           TARGET: ${{ matrix.target }}
           SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
+          # Pre-fetch all Cargo.lock crates (including workspace dev-dependencies needed by cargo metadata)
+          # while still enforcing --locked before running cargo-cyclonedx offline.
+          cargo fetch --locked
           # CycloneDX from Cargo metadata (resolved --all-features dependency graph for TARGET).
           find crates -maxdepth 2 -name '*.cdx.json' -delete
           CARGO_NET_OFFLINE=true cargo cyclonedx --format json --all-features --target "${TARGET}"

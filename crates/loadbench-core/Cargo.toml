@@ -36,8 +36,8 @@ cookie_store.workspace = true
 csv.workspace = true
 futures-util = { workspace = true, optional = true }
 governor.workspace = true
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 hdrhistogram.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true

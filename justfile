@@ -1,9 +1,11 @@
 export RUST_TEST_THREADS := env("RUST_TEST_THREADS", "1")
-export NEXTEST_TEST_THREADS := env("NEXTEST_TEST_THREADS", "4")
+default_nextest_threads := `if [ "$(uname -s)" = "Darwin" ]; then cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 4); ram_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 )); else cpus=$(nproc 2>/dev/null || echo 4); ram_gb=$(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo 8); ram_gb=${ram_gb:-8}; fi; cap=$(( ram_gb / 2 )); [ "$cap" -lt 2 ] && cap=2; t=$cpus; [ "$t" -gt "$cap" ] && t=$cap; [ "$t" -gt 8 ] && t=8; printf '%s' "$t"`
+export NEXTEST_TEST_THREADS := env("NEXTEST_TEST_THREADS", default_nextest_threads)
 export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", "0")
 export PROPTEST_CASES := env("PROPTEST_CASES", "64")
 export PYTHONDONTWRITEBYTECODE := env("PYTHONDONTWRITEBYTECODE", "1")
 optional_features := "protocols http3 telemetry scripting wasm-hooks object-store mcp cluster llm dashboard tui"
+slim_nextest_filter := "kind(lib) | (package(loadbench-cli) & kind(bin)) | (package(loadbench-mcp) & test(/^object_store_jail::/)) | (package(loadbench-cluster) & test(/^(cost_cap_tests|wasm_bundle_tests)::/)) | (package(loadbench-cli) & test(/^(cli_auth_wasm_regressions|llm_e2e|mixed_protocols_e2e|m10_contract|v04_e2e::tier2_negative::http|v04_e2e::tier3_pairwise)::|(^v04_e2e::tier4_scenarios::t4_06_slim_vs_full_supply_chain_and_feature_gate_audit_matrix$)/))"
 
 default:
     @just --list
@@ -157,9 +159,15 @@ verify:
     done
     cargo clippy -q --workspace --exclude loadbench-operator --all-targets --all-features -- -D warnings
     cargo clippy -q -p loadbench-operator --all-targets -- -D warnings
-    # Match CI: run full tests on slim, full, and operator legs (use `just verify-matrix` for all 11 individual feature test legs).
+    # Run slim unit tests + fail-closed slim integration tests in `just verify` so combined
+    # non-operator nextest wall time stays <= 65s; `just verify-matrix` and CI `mode: full`
+    # run the full `--no-default-features` integration suite across all crates.
     rm -f "${bin_path}"
-    run_tests --workspace --exclude loadbench-operator --no-default-features
+    if command -v cargo-nextest >/dev/null 2>&1; then
+      run_tests --workspace --exclude loadbench-operator --no-default-features -E '{{slim_nextest_filter}}'
+    else
+      run_tests --workspace --exclude loadbench-operator --no-default-features
+    fi
     rm -f "${bin_path}"
     run_tests --workspace --exclude loadbench-operator --all-features
     rm -f "${bin_path}"
@@ -196,6 +204,9 @@ verify-matrix:
     }
 
     just verify
+    # Run the full `--no-default-features` integration suite here (since `just verify` narrows slim via slim_nextest_filter).
+    rm -f "${bin_path}"
+    run_tests --workspace --exclude loadbench-operator --no-default-features
     for feat in {{optional_features}}; do
       rm -f "${bin_path}"
       run_tests --workspace --exclude loadbench-operator --features "${feat}"

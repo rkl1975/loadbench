@@ -1,6 +1,6 @@
 # ADR-0023: Test Execution Speed, Nextest Un-Serialization, and Verify Leg Trimming
 
-- **Status:** `Proposed`
+- **Status:** `Accepted`
 - **Date:** 2026-12-20
 - **Deciders:** Engineering Architecture
 - **Extends:** `ADR-0017`, `ADR-0019`

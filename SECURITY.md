@@ -43,13 +43,13 @@ generated against systems you are not authorised to test (see the safety model i
 
 ### Automated fuzzing
 
-Once the repository is public, scheduled fuzz runs ([`fuzz.yml`](.github/workflows/fuzz.yml), see
-[`fuzz/README.md`](fuzz/README.md)) open **public** GitHub issues for new crashes. Those issues
-carry only a crash signature (target name, the crash input's sha256, and a truncated, sanitized
-stack trace); the crash input itself is never attached or uploaded. If you find, or suspect, that
-a fuzz crash has security impact, do not discuss it in that issue: report it privately as
-described above. The maintainers convert such an issue into a private security advisory, or lock
-and edit it, before any details are discussed.
+[`fuzz.yml`](.github/workflows/fuzz.yml) (see [`fuzz/README.md`](fuzz/README.md)) remains
+`workflow_dispatch`-only until its `schedule:` trigger is enabled. When scheduled fuzz runs are
+enabled, they open **public** GitHub issues for new crashes carrying only a crash signature (target
+name, the crash input's sha256, and a truncated, sanitized stack trace); the crash input itself is
+never attached or uploaded. If you find, or suspect, that a fuzz crash has security impact, do not
+discuss it in that issue: report it privately as described above. The maintainers convert such an
+issue into a private security advisory, or lock and edit it, before any details are discussed.
 
 ---
 
@@ -82,7 +82,8 @@ Every workflow (`ci.yml`, `bench.yml`, `fuzz.yml`, `site.yml`, `stage.yml`, `rel
 
 | Workflow / job | Scopes |
 | --- | --- |
-| `ci.yml` (all jobs), `bench.yml`, `site.yml`, `fuzz.yml` `fuzz` | `contents: read` |
+| `ci.yml` (`rust-all`, `rust-slim`, `feature-clippy`, `operator`, `fuzz-check`), `bench.yml`, `site.yml`, `fuzz.yml` `fuzz` | `contents: read` |
+| `ci.yml` `security` | `contents: read`, `pull-requests: read` (`gitleaks-action` PR commit scanning) |
 | `fuzz.yml` `report` | `issues: write` (runs only on a scheduled run of `main`; dormant while `schedule` is disabled) |
 | `stage.yml` `plan` | `contents: read` |
 | `stage.yml` `build_macos`, `build_linux` | `contents: read`, `id-token: write`, `attestations: write` |
@@ -111,13 +112,12 @@ all planned:
   branch) and are not covered by the provenance, so the build is not hermetic. L3 builds without
   shared caches (or with caches scoped to the isolated builder).
 
-> **Activation note.** GitHub artifact attestations, the verify-before-sign check, and Cosign
-> keyless signing (which writes to the public Sigstore Rekor transparency log) are gated on the
-> repository being public (`if: ${{ !github.event.repository.private }}`). They activate
-> automatically once the repository is public. Releases published while the repository was private
-> carry `SHA256SUMS.txt` and SBOMs but no `*.bundle` files or attestations; `install.sh` refuses to
-> install such releases by default (pass `install.sh --allow-unsigned` to fall back to HTTPS +
-> `SHA256SUMS.txt` intentionally).
+> **Activation note.** Public `v1.0.0+` releases from this repository are attested and signed
+> automatically. The `!github.event.repository.private` guard remains in place so private forks do
+> not publish metadata to the public Sigstore Rekor transparency log. Any release cut from a
+> private repository carries `SHA256SUMS.txt` and SBOMs only (no `*.bundle` files or
+> attestations); `install.sh` refuses unsigned releases by default unless `--allow-unsigned` is
+> passed.
 
 ### Signer identity
 
@@ -341,16 +341,12 @@ workflows themselves:
    GitHub pre-release: `make_latest` is false (so `releases/latest/download/install.sh` keeps
    serving the last stable release), no `:latest` image tags are pushed, and the `homebrew` job is
    skipped.
-5. **Private vulnerability reporting.** Settings → Code security → enable **Private vulnerability
-   reporting** so the **Report a vulnerability** button is available once the repository is
-   public.
-6. **Making the repository public** activates attestations and Cosign signing automatically.
-   Making the repository public does **not** automatically change the visibility of pre-existing
-   GHCR packages (`ghcr.io/rkl1975/loadbench`, `ghcr.io/rkl1975/loadbench-operator`) or
-   `rkl1975/homebrew-tap`; switch those to public in their respective settings before announcing a
-   release.
-   Stage builds made while the repository was private have **no attestations**, so the
-   verify-before-sign step cannot pass for them: after going public, run a new `stage.yml` build
-   from `main` before promoting, then a `release.yml` dry run (`dry_run: true`) to confirm the
-   verify-before-sign attestation checks before the first signed production release (dry runs skip
-   Cosign signing so non-`main` refs never write to Rekor).
+5. **Private vulnerability reporting.** Keep **Private vulnerability reporting** enabled under
+   Settings -> Code security so the **Report a vulnerability** button stays available.
+6. **Public visibility for related artifacts.** Repository visibility does not automatically sync
+   to pre-existing GHCR packages (`ghcr.io/rkl1975/loadbench`, `ghcr.io/rkl1975/loadbench-operator`)
+   or `rkl1975/homebrew-tap`; keep those set to public before announcing a release. Run `stage.yml`
+   from `main` on the public repository (Stage builds from private repositories carry no
+   attestations and cannot pass verify-before-sign), then run a `release.yml` dry run
+   (`dry_run: true`) to confirm the verify-before-sign attestation checks before the first signed
+   production release (dry runs skip Cosign signing so non-`main` refs never write to Rekor).

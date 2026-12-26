@@ -18,30 +18,29 @@ name: Site Integrity
 #   - zero broken internal links in the site, README.md, SECURITY.md and every
 #     docs/**/*.md file (no Markdown exclusions; ADRs and audits included)
 #
-# Triggers: workflow_dispatch only while the repository is private (ADR-0017:
-# zero automatic Actions minutes). Once the repository is public, enable the
-# push / pull_request triggers below so the checks run on every relevant change.
+# Triggers: runs automatically on push and pull_request changes affecting the site,
+# schemas, installer, or Markdown docs, plus manual workflow_dispatch.
 on:
   workflow_dispatch:
-  # push:
-  #   branches: [main]
-  #   paths:
-  #     - "docs/**"
-  #     - "README.md"
-  #     - "SECURITY.md"
-  #     - "schemas/loadbench-spec.v1.json"
-  #     - "install.sh"
-  #     - "scripts/check-site.py"
-  #     - ".github/workflows/site.yml"
-  # pull_request:
-  #   paths:
-  #     - "docs/**"
-  #     - "README.md"
-  #     - "SECURITY.md"
-  #     - "schemas/loadbench-spec.v1.json"
-  #     - "install.sh"
-  #     - "scripts/check-site.py"
-  #     - ".github/workflows/site.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "SECURITY.md"
+      - "schemas/loadbench-spec.v1.json"
+      - "install.sh"
+      - "scripts/check-site.py"
+      - ".github/workflows/site.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "SECURITY.md"
+      - "schemas/loadbench-spec.v1.json"
+      - "install.sh"
+      - "scripts/check-site.py"
+      - ".github/workflows/site.yml"
 
 permissions: {}
 

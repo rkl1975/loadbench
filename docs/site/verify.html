@@ -34,8 +34,8 @@
 <p class="lead">Every release can be checked in five ways: checksums, Sigstore signatures on the release files, container image signatures, build provenance, and software bills of materials (SBOMs).</p>
 
 <h2 id="availability">When signatures and attestations are available</h2>
-<div class="warn">
-<p>Cosign signing and build-provenance attestation steps in the release workflows only run when the GitHub repository is public. Signing a private release would publish its metadata to the public Rekor transparency log, so the steps are skipped while the repository is private. Releases made before the repository goes public have <code>SHA256SUMS.txt</code> and SBOMs, but no <code>.bundle</code> files or attestations.</p>
+<div class="note">
+<p>Every public <code>v1.0.0+</code> release includes Cosign keyless signatures (<code>.bundle</code> release assets and GHCR OCI signatures) and SLSA build-provenance attestations. Those steps stay gated on <code>!github.event.repository.private</code> so private forks never publish metadata to the public Rekor transparency log.</p>
 </div>
 <p>The provenance level is <strong>SLSA Build provenance (L2; L3 planned via reusable workflow)</strong>. Attestations are produced by the staging build workflow and signatures by the release workflow, which only promotes artifacts that staging already built. Archives are copied byte for byte, never rebuilt or re-packed.</p>
 

@@ -20,7 +20,7 @@ use loadbench_core::engine::secret_files::SecretFileSource;
 use loadbench_core::engine::start_auth_refresh;
 use loadbench_core::feeders::TemplateContext;
 use loadbench_core::safety::SsrfPolicy;
-use loadbench_core::safety::{JwtAlg, JwtSigningKey, Redactor, verify_jws};
+use loadbench_core::safety::{JwtAlg, JwtSigningKey, MAX_JWT_BYTES, Redactor, verify_jws};
 use loadbench_core::transport::{
     DnsMode, DnsResolver, PoolMode, ShutdownController, TlsOptions, TransportAuthOptions,
     TransportConfig, TransportPool, TransportTimeouts, build_transport_auth,
@@ -664,4 +664,128 @@ async fn oauth2_token_redirect_is_not_followed() {
         "redirect target received the token request"
     );
     assert_eq!(vars.load().get("access_token"), None);
+}
+
+#[tokio::test]
+async fn jwt_assertion_oversized_claims_rejected_before_publishing() {
+    let secret_marker = ["synthetic", "oversized", "claim"].join("-");
+    let pem = ec_key_pem();
+    let mut auth = jwt_auth(None);
+    if let Some(cfg) = auth.jwt_assertion.as_mut() {
+        cfg.issuer = format!("{secret_marker}-{}", "a".repeat(MAX_JWT_BYTES));
+    }
+    let vars = shared_vars();
+    let err = start_auth_refresh(
+        &auth,
+        "http://127.0.0.1",
+        pool(),
+        None,
+        Arc::clone(&vars),
+        Redactor::new(),
+        &preloaded_key(&pem),
+    )
+    .await
+    .err()
+    .expect("oversized JWT assertion must fail");
+    let msg = err.to_string();
+    assert!(
+        matches!(err, LifecycleError::Auth { ref strategy, .. } if strategy == "jwt_assertion"),
+        "unexpected error: {err:?}"
+    );
+    assert!(msg.contains(&MAX_JWT_BYTES.to_string()), "{msg}");
+    assert!(!msg.contains(&secret_marker), "claim leaked: {msg}");
+    assert_eq!(vars.load().get("access_token"), None);
+}
+
+#[tokio::test]
+async fn oauth2_token_response_accepts_pq_sized_jwt_and_rejects_over_256kib() {
+    let pq_token = format!(
+        "eyJhbGciOiJNTC1EU0EtODcifQ.{}.{}",
+        "c".repeat(4096),
+        "d".repeat(8192)
+    );
+    assert!(pq_token.len() > 12 * 1024);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pq_body =
+        format!(r#"{{"access_token":"{pq_token}","token_type":"Bearer","expires_in":60}}"#);
+    let oversized_tok = format!("tok-over-{}", "z".repeat(256 * 1024));
+    let oversized_body =
+        format!(r#"{{"access_token":"{oversized_tok}","token_type":"Bearer","expires_in":60}}"#);
+    let pq_body_srv = pq_body.clone();
+    let oversized_body_srv = oversized_body.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let pq_body = pq_body_srv.clone();
+            let oversized_body = oversized_body_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Some(req) = read_request(&mut sock, &mut buf).await else {
+                    return;
+                };
+                let body = if req.path == "/pq" {
+                    &pq_body
+                } else {
+                    &oversized_body
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let make_auth = |path: &str| AuthConfig {
+        oauth2_client_credentials: Some(OAuth2ClientCredentialsConfig {
+            token_url: format!("http://127.0.0.1:{}{path}", addr.port()),
+            client_id: CLIENT_ID.to_string(),
+            client_secret: CLIENT_SECRET.to_string(),
+            scope: None,
+            audience: None,
+            auth_method: Some(OAuth2ClientAuthMethod::ClientSecretPost),
+            token_var: None,
+        }),
+        ..AuthConfig::default()
+    };
+
+    let vars = shared_vars();
+    let redactor = Redactor::new();
+    let refresher = start_auth_refresh(
+        &make_auth("/pq"),
+        "http://127.0.0.1",
+        pool(),
+        None,
+        Arc::clone(&vars),
+        redactor.clone(),
+        &SecretFileSource::preloaded(BTreeMap::new()),
+    )
+    .await
+    .expect("PQ-sized OAuth token accepted");
+    assert_eq!(vars.load().get("access_token"), Some(pq_token.as_str()));
+    assert!(redactor.is_globally_tainted(&pq_token));
+    refresher.stop().await;
+
+    let vars_over = shared_vars();
+    let err = start_auth_refresh(
+        &make_auth("/oversized"),
+        "http://127.0.0.1",
+        pool(),
+        None,
+        Arc::clone(&vars_over),
+        Redactor::new(),
+        &SecretFileSource::preloaded(BTreeMap::new()),
+    )
+    .await
+    .err()
+    .expect("oversized OAuth response must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("256 KiB"), "{msg}");
+    assert!(!msg.contains("tok-over-"), "token leaked: {msg}");
+    assert_eq!(vars_over.load().get("access_token"), None);
+    srv.abort();
 }

@@ -309,6 +309,7 @@ Usage: loadbench mcp [OPTIONS]
 | `--allow-origins <ORIGIN>` | none | Allowed `Origin` header values for HTTP requests |
 | `--tls-cert <PATH>` / `--tls-key <PATH>` | none | Server cert/key PEMs for HTTPS with mandatory mTLS on `--http` (all three of `--tls-cert`, `--tls-key`, and `--tls-client-ca` must be provided together; server-only TLS is rejected with exit `3`) |
 | `--tls-client-ca <PATH>` | none | Client CA PEM for mandatory mTLS authentication on `--http` (required whenever `--tls-cert`/`--tls-key` are set) |
+| `--allow-insecure-http` | `false` | Allow unencrypted HTTP on a non-loopback `--http` bind address (bearer tokens travel in cleartext; prefer mTLS or a TLS-terminating proxy) |
 | `--workspace-root <PATH>` | `.` | Root directory for symlink-safe `cap-std` file jailing |
 | `--policy <PATH>` | none | Operator safety policy YAML |
 | `--env-allow <VAR>` | *(empty)* | Comma-separated env vars specs may access (ambient `AWS_*`/`GCP_*`/`AZURE_*` blocked by default) |

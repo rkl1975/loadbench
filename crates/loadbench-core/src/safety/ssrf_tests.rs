@@ -343,7 +343,8 @@ fn blocks_nat64_local_nat64_and_ipv4_compatible_v6() {
         ("64:ff9b::0.0.0.0", SsrfBlockReason::Unspecified),
         ("64:ff9b::255.255.255.255", SsrfBlockReason::Broadcast),
         ("64:ff9b::224.0.0.1", SsrfBlockReason::Multicast),
-        ("64:ff9b:1::1", SsrfBlockReason::PrivateCidr),
+        ("64:ff9b:1::1", SsrfBlockReason::Unspecified),
+        ("64:ff9b:1::10.0.0.1", SsrfBlockReason::PrivateCidr),
         ("64:ff9b:1::127.0.0.1", SsrfBlockReason::Loopback),
         (
             "64:ff9b:1::169.254.169.254",
@@ -381,9 +382,52 @@ fn blocks_nat64_local_nat64_and_ipv4_compatible_v6() {
     };
     assert!(
         private_only
-            .validate_ip("64:ff9b:1::1".parse().unwrap(), 80)
+            .validate_ip("64:ff9b:1::10.0.0.1".parse().unwrap(), 80)
             .is_ok()
     );
+    assert!(
+        private_only
+            .validate_ip("64:ff9b:1:0:0:1:10.0.0.1".parse().unwrap(), 80)
+            .is_ok()
+    );
+    assert!(
+        private_only
+            .validate_ip("64:ff9b:1::93.184.216.34".parse().unwrap(), 443)
+            .is_ok()
+    );
+    for (ip_str, expected) in [
+        ("64:ff9b:1::", SsrfBlockReason::Unspecified),
+        ("64:ff9b:1::0.0.0.1", SsrfBlockReason::Unspecified),
+        ("64:ff9b:1::1", SsrfBlockReason::Unspecified),
+        (
+            "64:ff9b:1:0:0:1:169.254.169.254",
+            SsrfBlockReason::MetadataLinkLocal,
+        ),
+        ("64:ff9b:1:0:0:1:127.0.0.1", SsrfBlockReason::Loopback),
+        (
+            "64:ff9b:1:a9fe:00a9:fe00:5db8:d822",
+            SsrfBlockReason::MetadataLinkLocal,
+        ),
+        (
+            "64:ff9b:1:00a9:00fe:a9fe:5db8:d822",
+            SsrfBlockReason::MetadataLinkLocal,
+        ),
+        (
+            "64:ff9b:1:0:00a9:fea9:fe00:1",
+            SsrfBlockReason::MetadataLinkLocal,
+        ),
+    ] {
+        let ip: IpAddr = ip_str.parse().unwrap();
+        assert_eq!(
+            private_only.validate_ip(ip, 80).unwrap_err(),
+            SsrfError::BlockedIp {
+                ip,
+                port: 80,
+                reason: expected,
+            },
+            "unexpected result for {ip_str}"
+        );
+    }
     assert!(matches!(
         private_only.validate_ip("64:ff9b::169.254.169.254".parse().unwrap(), 80),
         Err(SsrfError::BlockedIp {

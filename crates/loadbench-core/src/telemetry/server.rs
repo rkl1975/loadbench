@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
@@ -11,12 +12,15 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, Semaphore, watch};
 use tokio::task::JoinHandle;
 
-use crate::transport::pool::TokioIo;
+use crate::transport::pool::{TokioIo, TokioTimer};
 
 use super::prometheus::{PROMETHEUS_TEXT_CONTENT_TYPE, TelemetryError, TelemetrySnapshot};
+
+const MAX_METRICS_CONNECTIONS: usize = 256;
+const METRICS_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Handle to a running Prometheus `/metrics` HTTP scrape endpoint.
 pub struct MetricsServer {
@@ -41,10 +45,28 @@ impl MetricsServer {
         snapshot: Arc<RwLock<TelemetrySnapshot>>,
         auth_token: Option<String>,
     ) -> Result<Self, TelemetryError> {
+        Self::bind_with_limits(
+            addr,
+            snapshot,
+            auth_token,
+            MAX_METRICS_CONNECTIONS,
+            METRICS_HEADER_READ_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with_limits(
+        addr: SocketAddr,
+        snapshot: Arc<RwLock<TelemetrySnapshot>>,
+        auth_token: Option<String>,
+        max_connections: usize,
+        header_read_timeout: Duration,
+    ) -> Result<Self, TelemetryError> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let auth_token = auth_token.map(Arc::<str>::from);
+        let conn_limit = Arc::new(Semaphore::new(max_connections.max(1)));
 
         let task = tokio::spawn(async move {
             loop {
@@ -56,12 +78,21 @@ impl MetricsServer {
                         }
                     }
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
+                        let (stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
                         };
                         let snap = Arc::clone(&snapshot);
                         let tok = auth_token.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let snap = Arc::clone(&snap);
                                 let tok = tok.clone();
@@ -72,6 +103,8 @@ impl MetricsServer {
                                 }
                             });
                             let _ = http1::Builder::new()
+                                .timer(TokioTimer)
+                                .header_read_timeout(header_read_timeout)
                                 .serve_connection(TokioIo::new(stream), svc)
                                 .await;
                         });

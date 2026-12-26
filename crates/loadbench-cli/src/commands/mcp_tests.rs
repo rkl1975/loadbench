@@ -17,6 +17,7 @@ fn base_args() -> McpArgs {
         tls_cert: None,
         tls_key: None,
         tls_client_ca: None,
+        allow_insecure_http: false,
         workspace_root: PathBuf::from("."),
         policy: None,
         env_allow: Vec::new(),
@@ -189,4 +190,35 @@ fn http_allow_hosts_does_not_constrain_or_erase_operator_policy_allow_hosts() {
     );
 
     let _ = std::fs::remove_file(&policy_path);
+}
+
+#[test]
+fn non_loopback_http_bind_requires_mtls_or_allow_insecure_http() {
+    let make_cfg = |addr: &str, allow_insecure_http: bool| HttpServerConfig {
+        bind_addr: addr.parse().unwrap(),
+        auth: HttpAuthConfig {
+            bearer_token: Some("synthetic-mcp-tok".to_string()),
+            require_mtls: false,
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            allowed_origins: vec![],
+        },
+        mtls: None,
+        allow_insecure_http,
+    };
+    for addr in ["0.0.0.0:8080", "[::]:8080", "[::ffff:10.0.0.1]:8080"] {
+        assert!(
+            make_cfg(addr, false).validate_transport().is_err(),
+            "{addr} must be rejected without TLS or --allow-insecure-http"
+        );
+        assert!(
+            make_cfg(addr, true).validate_transport().is_ok(),
+            "{addr} allowed with explicit --allow-insecure-http"
+        );
+    }
+    for addr in ["127.0.0.1:0", "[::1]:0", "[::ffff:127.0.0.1]:0"] {
+        assert!(
+            make_cfg(addr, false).validate_transport().is_ok(),
+            "{addr} loopback plain HTTP allowed"
+        );
+    }
 }

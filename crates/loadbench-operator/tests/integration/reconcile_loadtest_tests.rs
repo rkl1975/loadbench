@@ -119,6 +119,15 @@ fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
         "data": { "policy.yaml": "max_rps: 100\nmax_in_flight: 999999\n" },
     }))
     .unwrap();
+    let lt_owner = serde_json::json!([{
+        "apiVersion": "loadbench.dev/v1alpha1",
+        "kind": "LoadTest",
+        "name": lt.metadata.name,
+        "uid": lt.metadata.uid,
+        "controller": true,
+        "blockOwnerDeletion": true
+    }]);
+    let is_delete_test = lt.metadata.deletion_timestamp.is_some();
     tokio::spawn(async move {
         while let Some((req, send)) = handle.next_request().await {
             let method = req.method().to_string();
@@ -136,6 +145,34 @@ fn spawn_fake_api(mut handle: Handle, lt: &LoadTest) -> Recorded {
                 "GET" if is_narrow_cm => (200, narrow_cm_json.clone()),
                 // Pool claim (`warm_pool::claim_pool`): GET then optimistic status PATCH.
                 "GET" | "PATCH" if is_pool => (200, ltc_json.clone()),
+                "GET" if is_delete_test
+                    && (path.contains("/jobs/")
+                        || path.contains("/services/")
+                        || path.contains("/secrets/")) =>
+                {
+                    let name = path.rsplit('/').next().unwrap();
+                    let (api_version, kind) = if path.contains("/jobs/") {
+                        ("batch/v1", "Job")
+                    } else if path.contains("/services/") {
+                        ("v1", "Service")
+                    } else {
+                        ("v1", "Secret")
+                    };
+                    (
+                        200,
+                        serde_json::to_vec(&serde_json::json!({
+                            "apiVersion": api_version,
+                            "kind": kind,
+                            "metadata": {
+                                "name": name,
+                                "namespace": "ns",
+                                "uid": format!("obj-{name}"),
+                                "ownerReferences": lt_owner
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                }
                 "GET" => (
                     404,
                     br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"nf"}"#.to_vec(),
@@ -172,7 +209,7 @@ fn coordinator_job_args_env_labels_and_hardening() {
     let (ctx, _h) = tokio_ctx();
     let lt = make_lt(serde_json::json!({}));
     let job = build_coordinator_job(&lt, &ctx, &OperatorPolicy::default()).unwrap();
-    assert_eq!(job.metadata.name.as_deref(), Some("lt1-coordinator"));
+    assert_eq!(job.metadata.name.as_deref(), Some("lt-lt1-coordinator"));
     let owners = job.metadata.owner_references.as_ref().unwrap();
     assert_eq!(owners[0].uid, "uid-1");
     assert_eq!(owners[0].kind, "LoadTest");
@@ -219,7 +256,7 @@ fn coordinator_job_args_env_labels_and_hardening() {
         .secret_key_ref
         .as_ref()
         .unwrap();
-    assert_eq!(sel.name, "lt1-mtls");
+    assert_eq!(sel.name, "lt-lt1-mtls");
     assert_eq!(sel.key, "join-token");
     // Only coordinator material is projected into the pod.
     let tls = pod
@@ -266,7 +303,7 @@ fn worker_job_parallelism_endpoint_and_policy_flags() {
         Some(approved_digest('a').as_str())
     );
     let job = build_worker_job(&lt, &ctx, &policy).unwrap();
-    assert_eq!(job.metadata.name.as_deref(), Some("lt1-workers"));
+    assert_eq!(job.metadata.name.as_deref(), Some("lt-lt1-workers"));
     let spec = job.spec.as_ref().unwrap();
     assert_eq!(spec.parallelism, Some(3));
     assert_eq!(spec.completions, Some(3));
@@ -277,7 +314,7 @@ fn worker_job_parallelism_endpoint_and_policy_flags() {
     let args = c.args.as_ref().unwrap();
     assert!(
         args.iter()
-            .any(|a| a == "https://lt1-coordinator.ns.svc:50051")
+            .any(|a| a == "https://lt-lt1-coordinator.ns.svc:50051")
     );
     assert!(args.iter().any(|a| a == "$(CA_PIN_SHA256)"));
     let pos = args.iter().position(|a| a == "--max-rps").unwrap();
@@ -547,7 +584,9 @@ async fn reconcile_valid_asset_refs_preflights_and_creates_coordinator_volume_on
     let coord_post = reqs
         .iter()
         .find(|(m, p, b)| {
-            m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs" && b.contains("lt1-coordinator")
+            m == "POST"
+                && p == "/apis/batch/v1/namespaces/ns/jobs"
+                && b.contains("lt-lt1-coordinator")
         })
         .expect("coordinator job POST");
     assert!(coord_post.2.contains("/etc/loadbench/assets"));
@@ -556,7 +595,7 @@ async fn reconcile_valid_asset_refs_preflights_and_creates_coordinator_volume_on
     let worker_post = reqs
         .iter()
         .find(|(m, p, b)| {
-            m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs" && b.contains("lt1-workers")
+            m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs" && b.contains("lt-lt1-workers")
         })
         .expect("worker job POST");
     assert!(worker_post.2.contains("--operator-strict-assets"));
@@ -681,7 +720,7 @@ fn service_selects_coordinator_pods() {
     let (ctx, _h) = tokio_ctx();
     let lt = make_lt(serde_json::json!({}));
     let svc = build_coordinator_service(&lt, &ctx, &OperatorPolicy::default()).unwrap();
-    assert_eq!(svc.metadata.name.as_deref(), Some("lt1-coordinator"));
+    assert_eq!(svc.metadata.name.as_deref(), Some("lt-lt1-coordinator"));
     assert_eq!(
         svc.metadata.owner_references.as_ref().unwrap()[0].uid,
         "uid-1"
@@ -739,8 +778,8 @@ async fn reconcile_creates_children_and_finalizer() {
         .filter(|(m, p, _)| m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs")
         .collect();
     assert_eq!(jobs.len(), 2);
-    assert!(jobs.iter().any(|j| j.2.contains("lt1-coordinator")));
-    assert!(jobs.iter().any(|j| j.2.contains("lt1-workers")));
+    assert!(jobs.iter().any(|j| j.2.contains("lt-lt1-coordinator")));
+    assert!(jobs.iter().any(|j| j.2.contains("lt-lt1-workers")));
     let secret = reqs
         .iter()
         .find(|(m, p, _)| m == "POST" && p.ends_with("/secrets"))
@@ -848,7 +887,7 @@ async fn reconcile_with_cluster_ref_uses_pool_secret_and_service() {
         .collect();
     assert_eq!(jobs.len(), 1);
     let job: serde_json::Value = serde_json::from_str(&jobs[0].2).unwrap();
-    assert_eq!(job["metadata"]["name"], "pool1-coordinator");
+    assert_eq!(job["metadata"]["name"], "ltc-pool1-coordinator");
     assert_eq!(job["metadata"]["ownerReferences"][0]["kind"], "LoadTest");
     assert_eq!(job["metadata"]["ownerReferences"][0]["uid"], "uid-1");
     let pod = &job["spec"]["template"]["spec"];
@@ -858,16 +897,16 @@ async fn reconcile_with_cluster_ref_uses_pool_secret_and_service() {
         .iter()
         .find(|v| v["name"] == "tls-certs")
         .unwrap();
-    assert_eq!(tls["secret"]["secretName"], "pool1-mtls");
+    assert_eq!(tls["secret"]["secretName"], "ltc-pool1-mtls");
     let env = &pod["containers"][0]["env"][0];
     assert_eq!(env["name"], "LOADBENCH_JOIN_TOKEN");
-    assert_eq!(env["valueFrom"]["secretKeyRef"]["name"], "pool1-mtls");
+    assert_eq!(env["valueFrom"]["secretKeyRef"]["name"], "ltc-pool1-mtls");
     let svc = reqs
         .iter()
         .find(|(m, p, _)| m == "POST" && p.ends_with("/services"))
         .expect("service");
     let svc: serde_json::Value = serde_json::from_str(&svc.2).unwrap();
-    assert_eq!(svc["metadata"]["name"], "pool1-coordinator");
+    assert_eq!(svc["metadata"]["name"], "ltc-pool1-coordinator");
     assert_eq!(svc["metadata"]["ownerReferences"][0]["uid"], "uid-1");
     assert_eq!(svc["spec"]["clusterIP"], "None");
 }
@@ -887,12 +926,12 @@ async fn reconcile_delete_with_cluster_ref_keeps_pool_secret() {
     assert!(has(
         &rec,
         "DELETE",
-        "/apis/batch/v1/namespaces/ns/jobs/pool1-coordinator"
+        "/apis/batch/v1/namespaces/ns/jobs/ltc-pool1-coordinator"
     ));
     assert!(has(
         &rec,
         "DELETE",
-        "/api/v1/namespaces/ns/services/pool1-coordinator"
+        "/api/v1/namespaces/ns/services/ltc-pool1-coordinator"
     ));
     let reqs = rec.lock().unwrap().clone();
     assert!(
@@ -916,22 +955,22 @@ async fn reconcile_delete_cleans_children_and_drops_finalizer() {
     assert!(has(
         &rec,
         "DELETE",
-        "/apis/batch/v1/namespaces/ns/jobs/lt1-workers"
+        "/apis/batch/v1/namespaces/ns/jobs/lt-lt1-workers"
     ));
     assert!(has(
         &rec,
         "DELETE",
-        "/apis/batch/v1/namespaces/ns/jobs/lt1-coordinator"
+        "/apis/batch/v1/namespaces/ns/jobs/lt-lt1-coordinator"
     ));
     assert!(has(
         &rec,
         "DELETE",
-        "/api/v1/namespaces/ns/services/lt1-coordinator"
+        "/api/v1/namespaces/ns/services/lt-lt1-coordinator"
     ));
     assert!(has(
         &rec,
         "DELETE",
-        "/api/v1/namespaces/ns/secrets/lt1-mtls"
+        "/api/v1/namespaces/ns/secrets/lt-lt1-mtls"
     ));
     let reqs = rec.lock().unwrap().clone();
     let patch = reqs.iter().find(|(m, _, _)| m == "PATCH").unwrap();
@@ -977,7 +1016,7 @@ async fn policy_config_map_ref_narrows_policy_for_coordinator_and_workers() {
         .find(|(m, p, _)| m == "POST" && p.ends_with("/configmaps"))
         .expect("per-run policy ConfigMap");
     let cm: serde_json::Value = serde_json::from_str(&cm.2).unwrap();
-    assert_eq!(cm["metadata"]["name"], "lt1-policy");
+    assert_eq!(cm["metadata"]["name"], "lt-lt1-policy");
     assert_eq!(cm["metadata"]["ownerReferences"][0]["uid"], "uid-1");
     let eff = OperatorPolicy::from_yaml_str(cm["data"]["policy.yaml"].as_str().unwrap()).unwrap();
     assert_eq!(eff.max_rps, Some(100));
@@ -998,14 +1037,14 @@ async fn policy_config_map_ref_narrows_policy_for_coordinator_and_workers() {
             .find(|v| v["name"] == "policy")
             .unwrap();
         assert_eq!(
-            pol["configMap"]["name"], "lt1-policy",
+            pol["configMap"]["name"], "lt-lt1-policy",
             "{}",
             job["metadata"]["name"]
         );
     }
     let worker = jobs
         .iter()
-        .find(|j| j["metadata"]["name"] == "lt1-workers")
+        .find(|j| j["metadata"]["name"] == "lt-lt1-workers")
         .unwrap();
     let args: Vec<&str> = worker["spec"]["template"]["spec"]["containers"][0]["args"]
         .as_array()
@@ -1240,6 +1279,13 @@ fn spawn_stateful_pool_api(mut handle: Handle) -> Arc<Mutex<StatefulPoolServer>>
                         status_err(409, "AlreadyExists")
                     }
                 }
+                ("GET", p) if p.starts_with("/api/v1/namespaces/ns/services/") => {
+                    let name = p.rsplit('/').next().unwrap();
+                    match s.services.get(name) {
+                        Some(svc) => json_resp(200, svc),
+                        None => status_err(404, "NotFound"),
+                    }
+                }
                 ("POST", "/api/v1/namespaces/ns/services") => {
                     let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let name = obj["metadata"]["name"].as_str().unwrap().to_string();
@@ -1383,11 +1429,11 @@ async fn pooled_sequential_loadtests_release_and_reuse_cluster() {
         assert_eq!(s.cluster["status"]["activeLoadTest"], "lt1");
         assert_eq!(s.cluster["status"]["phase"], "Busy");
         assert_eq!(
-            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.jobs["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-1"
         );
         assert_eq!(
-            s.services["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.services["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-1"
         );
     }
@@ -1403,7 +1449,7 @@ async fn pooled_sequential_loadtests_release_and_reuse_cluster() {
         assert_eq!(s.cluster["status"]["activeLoadTest"], "lt1");
         assert_eq!(s.loadtests["lt2"]["status"]["phase"], "Pending");
         assert_eq!(
-            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.jobs["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-1"
         );
     }
@@ -1438,12 +1484,12 @@ async fn pooled_sequential_loadtests_release_and_reuse_cluster() {
         let del_job_idx = s
             .log
             .iter()
-            .position(|(m, p)| m == "DELETE" && p.ends_with("/jobs/pool1-coordinator"))
+            .position(|(m, p)| m == "DELETE" && p.ends_with("/jobs/ltc-pool1-coordinator"))
             .expect("delete job");
         let del_svc_idx = s
             .log
             .iter()
-            .position(|(m, p)| m == "DELETE" && p.ends_with("/services/pool1-coordinator"))
+            .position(|(m, p)| m == "DELETE" && p.ends_with("/services/ltc-pool1-coordinator"))
             .expect("delete svc");
         let release_idx = s
             .log
@@ -1477,11 +1523,11 @@ async fn pooled_sequential_loadtests_release_and_reuse_cluster() {
         assert_eq!(s.cluster["status"]["activeLoadTest"], "lt2");
         assert_eq!(s.cluster["status"]["phase"], "Busy");
         assert_eq!(
-            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.jobs["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-2"
         );
         assert_eq!(
-            s.services["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.services["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-2"
         );
         assert_eq!(s.loadtests["lt2"]["status"]["phase"], "Provisioning");
@@ -1506,11 +1552,11 @@ async fn pooled_sequential_loadtests_release_and_reuse_cluster() {
         assert_eq!(s.cluster["status"]["activeLoadTest"], "lt2");
         assert_eq!(s.cluster["status"]["runsCompleted"], 1);
         assert_eq!(
-            s.jobs["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.jobs["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-2"
         );
         assert_eq!(
-            s.services["pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
+            s.services["ltc-pool1-coordinator"]["metadata"]["ownerReferences"][0]["uid"],
             "uid-2"
         );
     }
@@ -1715,7 +1761,7 @@ async fn reconcile_unifies_coordinator_job_run_id_and_status_run_id() {
     let reqs = rec.lock().unwrap().clone();
     let coord_post = reqs
         .iter()
-        .find(|(m, p, b)| m == "POST" && p.ends_with("/jobs") && b.contains("lt1-coordinator"))
+        .find(|(m, p, b)| m == "POST" && p.ends_with("/jobs") && b.contains("lt-lt1-coordinator"))
         .expect("coordinator Job POST");
     let job: k8s_openapi::api::batch::v1::Job = serde_json::from_str(&coord_post.2).unwrap();
     let job_run_id = coordinator_job_run_id(&job).expect("coordinator Job --run-id");
@@ -1746,7 +1792,7 @@ async fn reconcile_recovers_run_id_from_existing_immutable_coordinator_job() {
         serde_json::json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
-            "metadata": { "name": "pool1-coordinator", "namespace": "ns" },
+            "metadata": { "name": "ltc-pool1-coordinator", "namespace": "ns" },
             "spec": {
                 "template": {
                     "spec": {
@@ -1782,7 +1828,7 @@ async fn reconcile_recovers_run_id_from_existing_immutable_coordinator_job() {
         {
             let mut s = state.lock().unwrap();
             s.jobs
-                .insert("pool1-coordinator".to_string(), make_existing_job());
+                .insert("ltc-pool1-coordinator".to_string(), make_existing_job());
             s.loadtests.insert("lt1".to_string(), lt_val.clone());
         }
 
@@ -1836,7 +1882,7 @@ async fn reconcile_recovers_run_id_from_existing_immutable_coordinator_job() {
         {
             let mut s = state.lock().unwrap();
             s.jobs
-                .insert("pool1-coordinator".to_string(), make_existing_job());
+                .insert("ltc-pool1-coordinator".to_string(), make_existing_job());
             s.loadtests.insert("lt1".to_string(), lt_val.clone());
         }
 
@@ -1893,7 +1939,7 @@ async fn reconcile_recovers_run_id_from_existing_immutable_coordinator_job() {
         {
             let mut s = state.lock().unwrap();
             s.jobs
-                .insert("pool1-coordinator".to_string(), make_existing_job());
+                .insert("ltc-pool1-coordinator".to_string(), make_existing_job());
             s.loadtests.insert("lt1".to_string(), lt_val.clone());
         }
 
@@ -1973,7 +2019,7 @@ async fn reconcile_409_terminating_coordinator_job_requeues_without_adopting_run
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
-            "name": "pool1-coordinator",
+            "name": "ltc-pool1-coordinator",
             "namespace": "ns",
             "deletionTimestamp": "2026-01-01T00:00:00Z",
             "ownerReferences": [{
@@ -2002,7 +2048,7 @@ async fn reconcile_409_terminating_coordinator_job_requeues_without_adopting_run
     {
         let mut s = state.lock().unwrap();
         s.jobs
-            .insert("pool1-coordinator".to_string(), terminating_job);
+            .insert("ltc-pool1-coordinator".to_string(), terminating_job);
         s.loadtests.insert("lt2".to_string(), lt2_val.clone());
     }
 
@@ -2030,7 +2076,7 @@ async fn reconcile_409_foreign_owned_coordinator_job_requeues_without_adopting_r
                 "apiVersion": "batch/v1",
                 "kind": "Job",
                 "metadata": {
-                    "name": "pool1-coordinator",
+                    "name": "ltc-pool1-coordinator",
                     "namespace": "ns",
                     "ownerReferences": [{
                         "apiVersion": "loadbench.dev/v1alpha1",
@@ -2059,7 +2105,7 @@ async fn reconcile_409_foreign_owned_coordinator_job_requeues_without_adopting_r
                 "apiVersion": "batch/v1",
                 "kind": "Job",
                 "metadata": {
-                    "name": "pool1-coordinator",
+                    "name": "ltc-pool1-coordinator",
                     "namespace": "ns",
                     "labels": {
                         "loadbench.dev/loadtest": "lt-other"
@@ -2098,7 +2144,8 @@ async fn reconcile_409_foreign_owned_coordinator_job_requeues_without_adopting_r
         });
         {
             let mut s = state.lock().unwrap();
-            s.jobs.insert("pool1-coordinator".to_string(), foreign_job);
+            s.jobs
+                .insert("ltc-pool1-coordinator".to_string(), foreign_job);
             s.loadtests.insert("lt2".to_string(), lt2_val.clone());
         }
 
@@ -2151,12 +2198,12 @@ async fn e2e_unified_run_id_observe_once_and_warm_pool_release() {
         block_owner_deletion: Some(true),
     };
     let secret = build_mtls_secret(
-        "pool1-mtls",
+        "ltc-pool1-mtls",
         "ns",
         pool_owner,
         &[
             "127.0.0.1".to_string(),
-            "pool1-coordinator.ns.svc".to_string(),
+            "ltc-pool1-coordinator.ns.svc".to_string(),
         ],
     )
     .unwrap();
@@ -2188,7 +2235,7 @@ async fn e2e_unified_run_id_observe_once_and_warm_pool_release() {
     {
         let mut s = state.lock().unwrap();
         s.secrets.insert(
-            "pool1-mtls".to_string(),
+            "ltc-pool1-mtls".to_string(),
             serde_json::to_value(&secret).unwrap(),
         );
         s.loadtests.insert("lt1".to_string(), lt_val.clone());
@@ -2203,7 +2250,7 @@ async fn e2e_unified_run_id_observe_once_and_warm_pool_release() {
     let resolved_run_id = {
         let s = state.lock().unwrap();
         let job: k8s_openapi::api::batch::v1::Job =
-            serde_json::from_value(s.jobs["pool1-coordinator"].clone()).unwrap();
+            serde_json::from_value(s.jobs["ltc-pool1-coordinator"].clone()).unwrap();
         let job_run_id = coordinator_job_run_id(&job).expect("coordinator Job --run-id");
         assert_eq!(job_run_id, "uid-1");
         assert_eq!(s.loadtests["lt1"]["status"]["runId"], "uid-1");
@@ -2390,10 +2437,38 @@ async fn reconcile_coordinator_job_failed_transitions_loadtest_and_releases_pool
         let mut s = state.lock().unwrap();
         s.cluster["status"]["activeLoadTest"] = serde_json::json!("lt1");
         s.cluster["status"]["phase"] = serde_json::json!("Busy");
-        s.jobs.insert("pool1-coordinator".to_string(), coord_job);
+        s.jobs
+            .insert("ltc-pool1-coordinator".to_string(), coord_job);
         s.services.insert(
-            "pool1-coordinator".to_string(),
-            serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "pool1-coordinator"}}),
+            "ltc-pool1-coordinator".to_string(),
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "ltc-pool1-coordinator",
+                    "uid": "svc-uid-1",
+                    "ownerReferences": [{
+                        "apiVersion": "loadbench.dev/v1alpha1",
+                        "kind": "LoadTest",
+                        "name": "lt1",
+                        "uid": "uid-1",
+                        "controller": true
+                    }]
+                },
+                "spec": {
+                    "clusterIP": "None",
+                    "selector": {
+                        "loadbench.dev/loadtest": "lt1",
+                        "loadbench.dev/role": "coordinator"
+                    },
+                    "ports": [{
+                        "name": "grpc",
+                        "protocol": "TCP",
+                        "port": 50051,
+                        "targetPort": 50051
+                    }]
+                }
+            }),
         );
         s.loadtests.insert("lt1".to_string(), lt_val.clone());
     }
@@ -2455,8 +2530,8 @@ async fn reconcile_worker_job_failed_transitions_non_pooled_loadtest_to_failed()
     });
     {
         let mut s = state.lock().unwrap();
-        s.jobs.insert("lt1-coordinator".to_string(), coord_job);
-        s.jobs.insert("lt1-workers".to_string(), worker_job);
+        s.jobs.insert("lt-lt1-coordinator".to_string(), coord_job);
+        s.jobs.insert("lt-lt1-workers".to_string(), worker_job);
         s.loadtests.insert("lt1".to_string(), lt_val);
     }
 
@@ -2513,10 +2588,38 @@ async fn reconcile_coordinator_job_complete_recovers_succeeded_only_when_non_ter
             let mut s = state.lock().unwrap();
             s.cluster["status"]["activeLoadTest"] = serde_json::json!("lt1");
             s.cluster["status"]["phase"] = serde_json::json!("Busy");
-            s.jobs.insert("pool1-coordinator".to_string(), coord_job);
+            s.jobs
+                .insert("ltc-pool1-coordinator".to_string(), coord_job);
             s.services.insert(
-                "pool1-coordinator".to_string(),
-                serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "pool1-coordinator"}}),
+                "ltc-pool1-coordinator".to_string(),
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "ltc-pool1-coordinator",
+                        "uid": "svc-uid-1",
+                        "ownerReferences": [{
+                            "apiVersion": "loadbench.dev/v1alpha1",
+                            "kind": "LoadTest",
+                            "name": "lt1",
+                            "uid": "uid-1",
+                            "controller": true
+                        }]
+                    },
+                    "spec": {
+                        "clusterIP": "None",
+                        "selector": {
+                            "loadbench.dev/loadtest": "lt1",
+                            "loadbench.dev/role": "coordinator"
+                        },
+                        "ports": [{
+                            "name": "grpc",
+                            "protocol": "TCP",
+                            "port": 50051,
+                            "targetPort": 50051
+                        }]
+                    }
+                }),
             );
             s.loadtests.insert("lt1".to_string(), lt_val);
         }

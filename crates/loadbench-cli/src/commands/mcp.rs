@@ -35,6 +35,10 @@ pub struct McpArgs {
     /// Client CA certificate PEM path (enables mTLS authentication on --http).
     #[arg(long, value_name = "PATH")]
     pub tls_client_ca: Option<PathBuf>,
+    /// Allow unencrypted HTTP on a non-loopback --http bind address (bearer tokens travel in
+    /// cleartext; prefer mTLS or a TLS-terminating proxy).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
     /// Workspace root directory for cap-std file jailing (default: current directory).
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub workspace_root: PathBuf,
@@ -263,7 +267,12 @@ pub fn execute_mcp(args: &McpArgs) -> ExitCode {
             bind_addr,
             auth,
             mtls,
+            allow_insecure_http: args.allow_insecure_http,
         };
+        if let Err(err) = config.validate_transport() {
+            eprintln!("error: {err}");
+            return ExitCode::from(3);
+        }
 
         if let Err(err) = rt.block_on(serve_http(server, config)) {
             eprintln!("error: {err}");

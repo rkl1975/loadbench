@@ -9,7 +9,7 @@ Enabled with `--features mcp` ([`crates/loadbench-mcp/`](../crates/loadbench-mcp
 ### Transports & Authentication
 
 - **`stdio` (default for IDE / Desktop agents):** Strict JSON-RPC 2.0 frames on `stdout`; all diagnostic logs go strictly to `stderr`. Ready-to-use template: [`examples/mcp-client-config.json`](../examples/mcp-client-config.json).
-- **Streamable HTTP (`--http 127.0.0.1:8080`):** Powered by `rmcp` + `axum` + `tower` with mandatory bearer token (`--bearer-token` / `LOADBENCH_MCP_TOKEN`) or mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`), plus strict HTTP/2 `:authority`, duplicate/desynced `Host`, and `Origin` validation ([`crates/loadbench-mcp/src/http_auth.rs`](../crates/loadbench-mcp/src/http_auth.rs)) returning `401`/`403` before any tool runs. Notice `--allow-hosts` on `loadbench mcp` controls allowed HTTP `Host` headers and is **isolated** from workload SSRF `allow_hosts`.
+- **Streamable HTTP (`--http 127.0.0.1:8080`):** Powered by `rmcp` + `axum` + `tower` with mandatory bearer token (`--bearer-token` / `LOADBENCH_MCP_TOKEN`) or mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`), plus strict HTTP/2 `:authority`, duplicate/desynced `Host`, and `Origin` validation ([`crates/loadbench-mcp/src/http_auth.rs`](../crates/loadbench-mcp/src/http_auth.rs)) returning `401`/`403` before any tool runs. Non-loopback plain-HTTP binds are rejected with exit `3` unless mTLS or explicit `--allow-insecure-http` is configured. Notice `--allow-hosts` on `loadbench mcp` controls allowed HTTP `Host` headers and is **isolated** from workload SSRF `allow_hosts`.
 
 ### Sandboxing Guarantees ([`sandbox/`](../crates/loadbench-mcp/src/sandbox/))
 

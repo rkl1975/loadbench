@@ -428,5 +428,193 @@ scenarios:
         "metadata feeder URI must be rejected by SSRF preflight"
     );
 
+    // 4. Malformed s3:// authority confusion and disallowed default s3:// bucket host fail upfront.
+    let bad_s3_yaml = http_yaml.replace(
+        &format!("http://127.0.0.1:{}/users.csv", addr.port()),
+        "s3://attacker.example?x/users.csv",
+    );
+    assert!(
+        sandbox.validate_spec_yaml(&bad_s3_yaml, false).is_err(),
+        "authority-confused s3:// URI must be rejected"
+    );
+    let disallowed_s3_yaml = http_yaml.replace(
+        &format!("http://127.0.0.1:{}/users.csv", addr.port()),
+        "s3://my-bucket/users.csv",
+    );
+    assert!(
+        sandbox
+            .validate_spec_yaml(&disallowed_s3_yaml, false)
+            .is_err(),
+        "disallowed s3:// host must be rejected by allow_hosts preflight"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "object-store")]
+#[test]
+fn sec007_document_preflight_fails_closed_on_invalid_object_store_and_dot_segments() {
+    use loadbench_core::safety::{CidrPermissions, OperatorPolicy};
+
+    let (base, workspace) = temp_workspace("sec007_doc_preflight");
+    let policy = OperatorPolicy {
+        allow_hosts: Some(vec!["127.0.0.1".to_string()]),
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![9000],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sandbox = McpSandbox::new(McpSandboxConfig {
+        workspace_root: workspace,
+        operator_policy: policy,
+        allow_object_store: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Unknown object_store key fails closed even with allow_unresolved_env=true.
+    let bad_os_yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9000"
+feeders:
+  users:
+    path: "s3://my-bucket/users.csv"
+    object_store:
+      endpoint_url: "http://127.0.0.1:9000"
+      unknown_key: "bad"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    assert!(
+        sandbox.validate_spec_yaml(bad_os_yaml, true).is_err(),
+        "invalid object_store must fail closed even with allow_unresolved_env=true"
+    );
+
+    // 2. Unresolved endpoint_url still rejects literal dot-segment traversal in path.
+    let dot_seg_yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9000"
+feeders:
+  users:
+    path: "s3://my-bucket/a/../b"
+    object_store:
+      endpoint_url: "https://${UNSET_ENDPOINT}"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    let err = sandbox.validate_spec_yaml(dot_seg_yaml, true).expect_err(
+        "literal dot-segment key must be rejected even when endpoint_url is unresolved",
+    );
+    assert!(
+        err.to_string().contains("dot path segments"),
+        "expected dot path segment rejection, got: {err}"
+    );
+
+    // 3. Unresolved path_style fails closed, and schema-valid document-mode endpoint_url with
+    //    userinfo is rejected.
+    let bad_path_style_yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9000"
+feeders:
+  users:
+    path: "s3://my-bucket/users.csv"
+    object_store:
+      endpoint_url: "http://user:pass@127.0.0.1:9000"
+      path_style: "${UNSET_PATH_STYLE}"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    assert!(
+        sandbox
+            .validate_spec_yaml(bad_path_style_yaml, true)
+            .is_err(),
+        "unresolved path_style must fail closed"
+    );
+    let userinfo_yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9000"
+feeders:
+  users:
+    path: "s3://my-bucket/users.csv"
+    object_store:
+      endpoint_url: "http://user:pass@127.0.0.1:9000"
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    let err = sandbox
+        .validate_spec_yaml(userinfo_yaml, true)
+        .expect_err("endpoint_url with userinfo must fail preflight in document mode");
+    assert!(
+        err.to_string().contains("userinfo"),
+        "expected userinfo rejection, got: {err}"
+    );
+
+    // 4. In document mode (rate placeholder forces validated.spec = None), literal path_style:
+    //    false checks the derived virtual-hosted host (test-bucket.127.0.0.1) against allow_hosts.
+    let vhost_yaml = r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:9000"
+feeders:
+  users:
+    path: "s3://test-bucket/users.csv"
+    object_store:
+      endpoint_url: "http://127.0.0.1:9000"
+      path_style: false
+phases:
+  - name: "p1"
+    executor: "constant-arrival-rate"
+    rate: "${UNSET_RATE}"
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#;
+    let err = sandbox
+        .validate_spec_yaml(vhost_yaml, true)
+        .expect_err("derived virtual-hosted host must be checked against allow_hosts");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("test-bucket.127.0.0.1")
+            || msg.contains("allow_hosts")
+            || msg.contains("SSRF"),
+        "unexpected error (expected virtual-hosted host rejection): {msg}"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }

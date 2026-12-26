@@ -13,73 +13,13 @@ use crate::config::types::{FeederObjectStoreConfig, ObjectStoreScheme};
 use crate::feeders::object_store_auth::{
     StoreAuth, build_store_auth, resolve_object_store_uri, store_dns,
 };
+pub use crate::feeders::resolve_object_uri;
 use crate::feeders::{FeederError, ObjectStoreAuthOptions};
 use crate::safety::{Redactor, SsrfPolicy};
 use crate::transport::{
     PoolMode, RedirectHop, RequestBody, ShutdownController, TransportConfig, TransportError,
     TransportPool, TransportRequest, TransportResponse, prepare_redirect_hop,
 };
-
-/// Resolve `http://`, `https://`, `s3://`, `gs://`, or `az://` into an HTTP(S) [`Uri`].
-pub fn resolve_object_uri(raw: &str) -> Result<Uri, FeederError> {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let http_url = if lower.starts_with("http://") || lower.starts_with("https://") {
-        trimmed.to_string()
-    } else if let Some(rest) = trimmed
-        .strip_prefix("s3://")
-        .or_else(|| trimmed.strip_prefix("S3://"))
-    {
-        let (bucket, key) = rest.split_once('/').ok_or_else(|| {
-            FeederError::InvalidConfig(format!(
-                "invalid s3:// URI '{raw}' (expected s3://bucket/key)"
-            ))
-        })?;
-        if bucket.is_empty() || key.is_empty() {
-            return Err(FeederError::InvalidConfig(format!(
-                "invalid s3:// URI '{raw}' (expected s3://bucket/key)"
-            )));
-        }
-        format!("https://{bucket}.s3.amazonaws.com/{key}")
-    } else if let Some(rest) = trimmed
-        .strip_prefix("gs://")
-        .or_else(|| trimmed.strip_prefix("GS://"))
-    {
-        let (bucket, key) = rest.split_once('/').ok_or_else(|| {
-            FeederError::InvalidConfig(format!(
-                "invalid gs:// URI '{raw}' (expected gs://bucket/key)"
-            ))
-        })?;
-        if bucket.is_empty() || key.is_empty() {
-            return Err(FeederError::InvalidConfig(format!(
-                "invalid gs:// URI '{raw}' (expected gs://bucket/key)"
-            )));
-        }
-        format!("https://storage.googleapis.com/{bucket}/{key}")
-    } else if let Some(rest) = trimmed
-        .strip_prefix("az://")
-        .or_else(|| trimmed.strip_prefix("AZ://"))
-    {
-        let parts: Vec<&str> = rest.splitn(3, '/').collect();
-        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-            return Err(FeederError::InvalidConfig(format!(
-                "invalid az:// URI '{raw}' (expected az://account/container/blob)"
-            )));
-        }
-        format!(
-            "https://{}.blob.core.windows.net/{}/{}",
-            parts[0], parts[1], parts[2]
-        )
-    } else {
-        return Err(FeederError::InvalidConfig(format!(
-            "unsupported remote object URI scheme in '{raw}'"
-        )));
-    };
-
-    http_url
-        .parse::<Uri>()
-        .map_err(|err| FeederError::InvalidConfig(format!("invalid URI '{raw}': {err}")))
-}
 
 /// Pure-Rust HTTP Range client backed by `loadbench-core`'s SSRF-pinned [`TransportPool`].
 ///
@@ -147,7 +87,14 @@ impl HttpRangeStore {
             .with_ssrf_policy(ssrf_policy.clone());
 
         let (uri, auth) = match object_store {
-            None => (resolve_object_uri(&raw_uri)?, StoreAuth::Anonymous),
+            None => {
+                let uri = resolve_object_uri(&raw_uri)?;
+                let url = Url::parse(&uri.to_string()).map_err(|e| {
+                    FeederError::InvalidConfig(format!("invalid object-store URL: {e}"))
+                })?;
+                ssrf_policy.validate_url_pre_dns(&url)?;
+                (uri, StoreAuth::Anonymous)
+            }
             Some(cfg) => {
                 cfg.validate_for_path(&raw_uri, false)
                     .map_err(|(field, msg)| {

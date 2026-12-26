@@ -149,8 +149,8 @@ pub fn is_loopback_url(url: &str) -> bool {
     crate::util::net::is_loopback_url(
         url,
         crate::util::net::LoopbackOptions {
-            allow_localhost_subdomains: true,
-            allow_trailing_dot: true,
+            allow_localhost_subdomains: false,
+            allow_trailing_dot: false,
             allow_ipv4_mapped: true,
         },
     )

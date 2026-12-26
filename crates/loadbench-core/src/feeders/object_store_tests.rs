@@ -984,3 +984,11 @@ async fn deny_all_hosts_blocks_object_store_and_redirects() {
         crate::safety::SsrfError::HostNotAllowed { .. }
     ));
 }
+
+#[test]
+fn sec007_anonymous_range_store_validates_ssrf_pre_dns_at_construction() {
+    let err = HttpRangeStore::new("http://169.254.169.254/data.csv", SsrfPolicy::default())
+        .expect_err("anonymous store must reject IMDS URL before any request");
+    assert_eq!(err.exit_code(), 3);
+    assert!(matches!(err, FeederError::Ssrf(_)), "{err:?}");
+}

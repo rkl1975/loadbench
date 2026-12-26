@@ -22,9 +22,10 @@ use crate::context::Context;
 use crate::crd::LoadTest;
 use crate::error::{OperatorError, Result};
 use crate::image_policy::resolve_spec_image;
+pub use crate::naming::loadtest_policy_configmap;
 use crate::naming::{
-    COORDINATOR_PORT, LABEL_LOADTEST, LABEL_ROLE, ROLE_COORDINATOR, ROLE_WORKER, SECRET_KEY_CA_CRT,
-    SECRET_KEY_CA_PIN, SECRET_KEY_COORDINATOR_CRT, SECRET_KEY_COORDINATOR_KEY,
+    COORDINATOR_PORT, FIELD_MANAGER, LABEL_LOADTEST, LABEL_ROLE, ROLE_COORDINATOR, ROLE_WORKER,
+    SECRET_KEY_CA_CRT, SECRET_KEY_CA_PIN, SECRET_KEY_COORDINATOR_CRT, SECRET_KEY_COORDINATOR_KEY,
     SECRET_KEY_JOIN_TOKEN, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY, coordinator_dns,
     loadtest_coordinator_job, loadtest_coordinator_service, loadtest_mtls_secret,
     loadtest_workers_job,
@@ -140,13 +141,6 @@ fn mount(name: &str, path: &str, read_only: bool) -> VolumeMount {
         read_only: Some(read_only),
         ..Default::default()
     }
-}
-
-/// Name of the per-run policy ConfigMap generated when `policyConfigMapRef` narrows the
-/// operator policy.
-#[must_use]
-pub fn loadtest_policy_configmap(lt: &str) -> String {
-    format!("{lt}-policy")
 }
 
 /// Policy ConfigMap mounted into the run's pods: the generated per-run (narrowed) one when
@@ -480,8 +474,13 @@ pub fn build_policy_configmap(
     // JSON is valid YAML 1.2, which `OperatorPolicy::from_yaml_str` parses.
     let yaml = serde_json::to_string_pretty(policy)
         .map_err(|e| OperatorError::Policy(format!("serialize effective policy: {e}")))?;
+    let mut metadata = meta(lt, ctx, loadtest_policy_configmap(&lt.name_any()), "policy")?;
+    metadata.labels.get_or_insert_with(BTreeMap::new).insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        FIELD_MANAGER.to_string(),
+    );
     Ok(ConfigMap {
-        metadata: meta(lt, ctx, loadtest_policy_configmap(&lt.name_any()), "policy")?,
+        metadata,
         data: Some(BTreeMap::from([(
             crate::policy::POLICY_CONFIGMAP_KEY.to_string(),
             yaml,

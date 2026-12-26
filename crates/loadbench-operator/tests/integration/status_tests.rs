@@ -172,15 +172,18 @@ fn observe_target_resolves_pooled_and_per_run_targets() {
     let per_run = make_lt("lt1", None, serde_json::Value::Null);
     assert_eq!(
         observe_target(&per_run, "ns"),
-        ("lt1-mtls".to_string(), "lt1-coordinator.ns.svc".to_string())
+        (
+            "lt-lt1-mtls".to_string(),
+            "lt-lt1-coordinator.ns.svc".to_string(),
+        )
     );
 
     let pooled = make_lt("lt1", Some("pool1"), serde_json::Value::Null);
     assert_eq!(
         observe_target(&pooled, "ns"),
         (
-            "pool1-mtls".to_string(),
-            "pool1-coordinator.ns.svc".to_string()
+            "ltc-pool1-mtls".to_string(),
+            "ltc-pool1-coordinator.ns.svc".to_string()
         )
     );
 }
@@ -190,10 +193,10 @@ async fn build_observe_security_with_cluster_ref_loads_pool_secret() {
     let (ctx, mut handle, _tx) = make_ctx(true);
     let lt = make_lt("lt1", Some("pool1"), serde_json::Value::Null);
     let secret = build_mtls_secret(
-        "pool1-mtls",
+        "ltc-pool1-mtls",
         "ns",
         pool_owner(),
-        &["pool1-coordinator.ns.svc".to_string()],
+        &["ltc-pool1-coordinator.ns.svc".to_string()],
     )
     .unwrap();
     let secret_bytes = serde_json::to_vec(&secret).unwrap();
@@ -204,7 +207,7 @@ async fn build_observe_security_with_cluster_ref_loads_pool_secret() {
         while let Some((req, send)) = handle.next_request().await {
             let path = req.uri().path().to_string();
             paths_clone.lock().unwrap().push(path.clone());
-            if path == "/api/v1/namespaces/ns/secrets/pool1-mtls" {
+            if path == "/api/v1/namespaces/ns/secrets/ltc-pool1-mtls" {
                 send.send_response(json_response(200, secret_bytes.clone()));
             } else {
                 send.send_response(not_found_response());
@@ -217,9 +220,15 @@ async fn build_observe_security_with_cluster_ref_loads_pool_secret() {
     let _ = server.await;
 
     let recorded = paths.lock().unwrap().clone();
-    assert_eq!(recorded, vec!["/api/v1/namespaces/ns/secrets/pool1-mtls"]);
-    assert!(!recorded.iter().any(|p| p.contains("lt1-mtls")));
-    assert_eq!(security.endpoint, "https://pool1-coordinator.ns.svc:50051");
+    assert_eq!(
+        recorded,
+        vec!["/api/v1/namespaces/ns/secrets/ltc-pool1-mtls"]
+    );
+    assert!(!recorded.iter().any(|p| p.contains("lt-lt1-mtls")));
+    assert_eq!(
+        security.endpoint,
+        "https://ltc-pool1-coordinator.ns.svc:50051"
+    );
     assert!(validate_endpoint_security(&security).is_ok());
 }
 
@@ -233,10 +242,10 @@ async fn observe_once_with_cluster_ref_queries_pool_secret_before_connect() {
     );
     let lt_bytes = serde_json::to_vec(&lt).unwrap();
     let mut secret = build_mtls_secret(
-        "pool1-mtls",
+        "ltc-pool1-mtls",
         "ns",
         pool_owner(),
-        &["pool1-coordinator.ns.svc".to_string()],
+        &["ltc-pool1-coordinator.ns.svc".to_string()],
     )
     .unwrap();
     // Force an immediate pre-retry CaPinMismatch in validate_endpoint_security without sleeping.
@@ -254,7 +263,7 @@ async fn observe_once_with_cluster_ref_queries_pool_secret_before_connect() {
             paths_clone.lock().unwrap().push(path.clone());
             if path == "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1" {
                 send.send_response(json_response(200, lt_bytes.clone()));
-            } else if path == "/api/v1/namespaces/ns/secrets/pool1-mtls" {
+            } else if path == "/api/v1/namespaces/ns/secrets/ltc-pool1-mtls" {
                 send.send_response(json_response(200, secret_bytes.clone()));
             } else {
                 send.send_response(not_found_response());
@@ -287,10 +296,10 @@ async fn observe_once_with_cluster_ref_queries_pool_secret_before_connect() {
         recorded,
         vec![
             "/apis/loadbench.dev/v1alpha1/namespaces/ns/loadtests/lt1",
-            "/api/v1/namespaces/ns/secrets/pool1-mtls",
+            "/api/v1/namespaces/ns/secrets/ltc-pool1-mtls",
         ]
     );
-    assert!(!recorded.iter().any(|p| p.contains("lt1-mtls")));
+    assert!(!recorded.iter().any(|p| p.contains("lt-lt1-mtls")));
 }
 
 #[tokio::test]

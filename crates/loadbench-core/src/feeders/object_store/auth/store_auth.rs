@@ -6,7 +6,6 @@ use std::time::SystemTime;
 
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, HeaderValue, Method, Uri};
-use url::Url;
 use zeroize::Zeroizing;
 
 use super::bearer::BearerTokenSource;
@@ -15,153 +14,11 @@ use crate::config::types::{FeederObjectStoreConfig, ObjectStoreScheme};
 use crate::feeders::{FeederError, ObjectStoreAuthOptions};
 use crate::safety::{GcpServiceAccountKey, Redactor, SsrfPolicy};
 use crate::transport::azure::{AzureSharedKeyCredentials, apply_sas_token, sign_shared_key};
-use crate::transport::sigv4::uri_encode;
 use crate::transport::{
     AwsCredentialProvider, DnsMode, DnsResolver, SharedDnsResolver, SigV4RequestSigner,
 };
 
-/// Default AWS region when `object_store.region` is unset.
-pub const DEFAULT_S3_REGION: &str = "us-east-1";
-
-/// Resolve a `s3://` / `gs://` / `az://` feeder path into the HTTP(S) URI used for Range GETs
-/// under an `object_store` block (endpoint override, S3 path-style vs virtual-hosted).
-///
-/// Object keys / blob names are percent-encoded (RFC 3986 unreserved bytes and `/` kept).
-///
-/// # Errors
-/// [`FeederError::InvalidConfig`] for malformed paths, bucket / account names, or endpoints.
-pub fn resolve_object_store_uri(
-    raw: &str,
-    cfg: &FeederObjectStoreConfig,
-) -> Result<Uri, FeederError> {
-    let trimmed = raw.trim();
-    let scheme = ObjectStoreScheme::from_path(trimmed).ok_or_else(|| {
-        FeederError::InvalidConfig(format!(
-            "object_store is only valid for s3://, gs:// and az:// feeder paths (got '{raw}')"
-        ))
-    })?;
-    let rest = &trimmed[5..];
-    let invalid = |expected: &str| {
-        FeederError::InvalidConfig(format!(
-            "invalid {}:// URI '{raw}' (expected {expected})",
-            scheme.as_str()
-        ))
-    };
-    let endpoint = match cfg.endpoint_url.as_deref() {
-        Some(e) => Some(parse_endpoint(e)?),
-        None => None,
-    };
-    let http_url = match scheme {
-        ObjectStoreScheme::S3 => {
-            let (bucket, key) = rest
-                .split_once('/')
-                .filter(|(b, k)| !b.is_empty() && !k.is_empty())
-                .ok_or_else(|| invalid("s3://bucket/key"))?;
-            if !bucket
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-            {
-                return Err(FeederError::InvalidConfig(format!(
-                    "invalid s3 bucket name in '{raw}' (allowed: a-z 0-9 . -)"
-                )));
-            }
-            let key = uri_encode(key.as_bytes(), false);
-            let path_style = cfg.path_style.unwrap_or(endpoint.is_some());
-            match (&endpoint, path_style) {
-                (Some(ep), true) => format!("{}/{bucket}/{key}", ep.as_str().trim_end_matches('/')),
-                (Some(ep), false) => {
-                    let host = ep.host_str().unwrap_or_default();
-                    let port = ep.port().map(|p| format!(":{p}")).unwrap_or_default();
-                    format!(
-                        "{}://{bucket}.{host}{port}{}/{key}",
-                        ep.scheme(),
-                        ep.path().trim_end_matches('/')
-                    )
-                }
-                (None, path_style) => {
-                    let region = cfg.region.as_deref().unwrap_or(DEFAULT_S3_REGION);
-                    if path_style {
-                        format!("https://s3.{region}.amazonaws.com/{bucket}/{key}")
-                    } else {
-                        format!("https://{bucket}.s3.{region}.amazonaws.com/{key}")
-                    }
-                }
-            }
-        }
-        ObjectStoreScheme::Gs => {
-            let (bucket, key) = rest
-                .split_once('/')
-                .filter(|(b, k)| !b.is_empty() && !k.is_empty())
-                .ok_or_else(|| invalid("gs://bucket/key"))?;
-            if !bucket.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
-            }) {
-                return Err(FeederError::InvalidConfig(format!(
-                    "invalid gs bucket name in '{raw}' (allowed: a-z 0-9 . - _)"
-                )));
-            }
-            let key = uri_encode(key.as_bytes(), false);
-            match &endpoint {
-                Some(ep) => format!("{}/{bucket}/{key}", ep.as_str().trim_end_matches('/')),
-                None => format!("https://storage.googleapis.com/{bucket}/{key}"),
-            }
-        }
-        ObjectStoreScheme::Az => {
-            let parts: Vec<&str> = rest.splitn(3, '/').collect();
-            if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-                return Err(invalid("az://account/container/blob"));
-            }
-            let (account, container, blob) = (parts[0], parts[1], parts[2]);
-            if !account
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            {
-                return Err(FeederError::InvalidConfig(format!(
-                    "invalid azure storage account name in '{raw}' (allowed: a-z 0-9)"
-                )));
-            }
-            if !container
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'$')
-            {
-                return Err(FeederError::InvalidConfig(format!(
-                    "invalid azure container name in '{raw}' (allowed: a-z 0-9 - $)"
-                )));
-            }
-            let blob = uri_encode(blob.as_bytes(), false);
-            match &endpoint {
-                // The endpoint is the account's blob service endpoint (Azurite:
-                // `http://127.0.0.1:10000/devstoreaccount1`).
-                Some(ep) => format!("{}/{container}/{blob}", ep.as_str().trim_end_matches('/')),
-                None => format!("https://{account}.blob.core.windows.net/{container}/{blob}"),
-            }
-        }
-    };
-    http_url.parse::<Uri>().map_err(|e| {
-        FeederError::InvalidConfig(format!("invalid object-store URI for '{raw}': {e}"))
-    })
-}
-
-fn parse_endpoint(raw: &str) -> Result<Url, FeederError> {
-    let url = Url::parse(raw.trim()).map_err(|_| {
-        FeederError::InvalidConfig(
-            "object_store.endpoint_url must be an absolute http:// or https:// URL".to_string(),
-        )
-    })?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none_or(str::is_empty)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(FeederError::InvalidConfig(
-            "object_store.endpoint_url must be an http(s) URL without userinfo, query or fragment"
-                .to_string(),
-        ));
-    }
-    Ok(url)
-}
+pub use crate::feeders::remote_uri::{DEFAULT_S3_REGION, resolve_object_store_uri};
 
 /// Per-store authentication state (shared by derived `.idx` sidecar stores).
 #[derive(Clone)]

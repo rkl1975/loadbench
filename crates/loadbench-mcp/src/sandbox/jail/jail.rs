@@ -1,30 +1,23 @@
-use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
-use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File as CapFile};
+use loadbench_core::safety::cap_fs::{CapDir, CapFsError, PathPolicy};
 
 use crate::sandbox::SandboxError;
-
-const REMOTE_URI_SCHEMES: &[&str] = &[
-    "s3://", "gs://", "az://", "abfs://", "abfss://", "http://", "https://", "file://", "ftp://",
-];
 
 /// Maximum number of bytes read by [`WorkspaceJail::read_to_string`] (16 MiB).
 pub const MAX_JAILED_READ_BYTES: usize = 16 * 1024 * 1024;
 
-/// Symlink-safe workspace jail backed by `cap_std::fs::Dir`.
+/// Symlink-safe workspace jail backed by `loadbench_core::safety::cap_fs::CapDir` (`cap-std`).
 #[derive(Clone)]
 pub struct WorkspaceJail {
-    root: PathBuf,
-    dir: Arc<Dir>,
+    cap_dir: CapDir,
 }
 
 impl std::fmt::Debug for WorkspaceJail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceJail")
-            .field("root", &self.root)
+            .field("root", &self.cap_dir.root())
             .finish_non_exhaustive()
     }
 }
@@ -32,23 +25,20 @@ impl std::fmt::Debug for WorkspaceJail {
 impl WorkspaceJail {
     /// Open `root` as a `cap-std` directory capability handle.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, SandboxError> {
-        let root_path = root.as_ref().to_path_buf();
-        let dir = Dir::open_ambient_dir(&root_path, ambient_authority()).map_err(|source| {
-            SandboxError::WorkspaceOpen {
-                path: root_path.display().to_string(),
-                source,
-            }
+        let cap_dir = CapDir::open(root).map_err(|err| match err {
+            CapFsError::OpenRoot { path, source } => SandboxError::WorkspaceOpen { path, source },
+            other => SandboxError::PathTraversal {
+                path: String::new(),
+                reason: other.to_string(),
+            },
         })?;
-        Ok(Self {
-            root: root_path,
-            dir: Arc::new(dir),
-        })
+        Ok(Self { cap_dir })
     }
 
     /// Configured workspace root path.
     #[must_use]
     pub fn root(&self) -> &Path {
-        &self.root
+        self.cap_dir.root()
     }
 
     /// Validate that `raw_path` is a relative, non-escaping regular file inside the workspace jail,
@@ -58,32 +48,15 @@ impl WorkspaceJail {
         raw_path: &str,
         allow_object_store: bool,
     ) -> Result<CapFile, SandboxError> {
-        let rel = validate_jail_relative_path(
-            raw_path,
-            allow_object_store,
-            "remote URI cannot be opened as a local workspace file",
-        )?;
-
-        let file = self
-            .dir
-            .open(rel)
-            .map_err(|err| SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: format!("cap-std rejected path under workspace root: {err}"),
-            })?;
-
-        let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: format!("failed to inspect jailed file metadata: {err}"),
-        })?;
-        if !meta.is_file() {
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "path must refer to a regular file".to_string(),
-            });
-        }
-
-        Ok(file)
+        self.cap_dir
+            .open_file(raw_path, PathPolicy::workspace())
+            .map_err(|err| {
+                map_cap_err(
+                    err,
+                    allow_object_store,
+                    "remote URI cannot be opened as a local workspace file",
+                )
+            })
     }
 
     /// Verify that `raw_path` is a readable regular file inside the workspace jail.
@@ -104,24 +77,15 @@ impl WorkspaceJail {
         allow_object_store: bool,
         max_bytes: usize,
     ) -> Result<CapFile, SandboxError> {
-        let file = self.open_file(raw_path, allow_object_store)?;
-        let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: format!("failed to inspect jailed file metadata: {err}"),
-        })?;
-        if !meta.is_file() {
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "path must refer to a regular file".to_string(),
-            });
-        }
-        if meta.len() > max_bytes as u64 {
-            return Err(SandboxError::FileTooLarge {
-                path: raw_path.to_string(),
-                max_bytes,
-            });
-        }
-        Ok(file)
+        self.cap_dir
+            .open_file_capped(raw_path, PathPolicy::workspace(), max_bytes)
+            .map_err(|err| {
+                map_cap_err(
+                    err,
+                    allow_object_store,
+                    "remote URI cannot be opened as a local workspace file",
+                )
+            })
     }
 
     /// Verify that `raw_path` is a readable regular file inside the workspace jail whose
@@ -139,27 +103,14 @@ impl WorkspaceJail {
     /// Validate that `raw_path` is a relative, non-escaping directory inside the workspace jail,
     /// and open it via `cap-std` (`Dir::open_dir`) to prevent symlink escapes and TOCTOU races.
     pub fn open_dir(&self, raw_path: &str, allow_object_store: bool) -> Result<Dir, SandboxError> {
-        let rel = validate_jail_relative_path(
-            raw_path,
-            allow_object_store,
-            "remote URI cannot be opened as a local workspace directory",
-        )?;
-
-        if rel.components().all(|c| matches!(c, Component::CurDir)) {
-            return self
-                .dir
-                .try_clone()
-                .map_err(|err| SandboxError::PathTraversal {
-                    path: raw_path.to_string(),
-                    reason: format!("cap-std rejected directory path under workspace root: {err}"),
-                });
-        }
-
-        self.dir
-            .open_dir(rel)
-            .map_err(|err| SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: format!("cap-std rejected directory path under workspace root: {err}"),
+        self.cap_dir
+            .open_dir(raw_path, PathPolicy::workspace())
+            .map_err(|err| {
+                map_cap_err(
+                    err,
+                    allow_object_store,
+                    "remote URI cannot be opened as a local workspace directory",
+                )
             })
     }
 
@@ -190,39 +141,15 @@ impl WorkspaceJail {
         allow_object_store: bool,
         max_bytes: usize,
     ) -> Result<Vec<u8>, SandboxError> {
-        let file = self.open_file(raw_path, allow_object_store)?;
-        let meta = file.metadata().map_err(|err| SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: format!("failed to inspect jailed file metadata: {err}"),
-        })?;
-        if !meta.is_file() {
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "path must refer to a regular file".to_string(),
-            });
-        }
-        if meta.len() > max_bytes as u64 {
-            return Err(SandboxError::FileTooLarge {
-                path: raw_path.to_string(),
-                max_bytes,
-            });
-        }
-
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-        file.take((max_bytes as u64).saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|err| SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: format!("failed to read jailed file: {err}"),
-            })?;
-        if buf.len() > max_bytes {
-            return Err(SandboxError::FileTooLarge {
-                path: raw_path.to_string(),
-                max_bytes,
-            });
-        }
-
-        Ok(buf)
+        self.cap_dir
+            .read_bytes_capped(raw_path, PathPolicy::workspace(), max_bytes)
+            .map_err(|err| {
+                map_cap_err(
+                    err,
+                    allow_object_store,
+                    "remote URI cannot be opened as a local workspace file",
+                )
+            })
     }
 
     /// Read a regular UTF-8 file inside the workspace jail via `cap-std`, enforcing a strict
@@ -233,60 +160,38 @@ impl WorkspaceJail {
         allow_object_store: bool,
         max_bytes: usize,
     ) -> Result<String, SandboxError> {
-        let buf = self.read_bytes_capped(raw_path, allow_object_store, max_bytes)?;
-        String::from_utf8(buf).map_err(|err| SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: format!("jailed file is not valid UTF-8: {err}"),
-        })
+        self.cap_dir
+            .read_to_string_capped(raw_path, PathPolicy::workspace(), max_bytes)
+            .map_err(|err| {
+                map_cap_err(
+                    err,
+                    allow_object_store,
+                    "remote URI cannot be opened as a local workspace file",
+                )
+            })
     }
 }
 
-fn validate_jail_relative_path<'a>(
-    raw_path: &'a str,
-    allow_object_store: bool,
-    remote_reason: &str,
-) -> Result<&'a Path, SandboxError> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: "path must be non-empty and must not contain NUL bytes".to_string(),
-        });
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if REMOTE_URI_SCHEMES
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
-    {
-        if !allow_object_store {
-            return Err(SandboxError::ObjectStoreDisabled(raw_path.to_string()));
+fn map_cap_err(err: CapFsError, allow_object_store: bool, remote_reason: &str) -> SandboxError {
+    match err {
+        CapFsError::OpenRoot { path, source } => SandboxError::WorkspaceOpen { path, source },
+        CapFsError::RemoteUri { path } => {
+            if !allow_object_store {
+                SandboxError::ObjectStoreDisabled(path)
+            } else {
+                SandboxError::PathTraversal {
+                    path,
+                    reason: remote_reason.to_string(),
+                }
+            }
         }
-        return Err(SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: remote_reason.to_string(),
-        });
-    }
-
-    let rel = Path::new(trimmed);
-    if rel.is_absolute() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
-        return Err(SandboxError::PathTraversal {
-            path: raw_path.to_string(),
-            reason: "absolute paths are forbidden outside --workspace-root".to_string(),
-        });
-    }
-
-    for component in rel.components() {
-        if matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(SandboxError::PathTraversal {
-                path: raw_path.to_string(),
-                reason: "parent directory traversal ('..') is forbidden".to_string(),
-            });
+        CapFsError::TooLarge { path, max_bytes } => SandboxError::FileTooLarge { path, max_bytes },
+        CapFsError::InvalidPath { path, reason } | CapFsError::Io { path, reason } => {
+            SandboxError::PathTraversal { path, reason }
         }
+        CapFsError::InvalidUtf8 { path, reason } => SandboxError::PathTraversal {
+            path,
+            reason: format!("jailed file is not valid UTF-8: {reason}"),
+        },
     }
-
-    Ok(rel)
 }

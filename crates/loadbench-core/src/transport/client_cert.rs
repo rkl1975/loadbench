@@ -17,7 +17,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use rustls::SignatureScheme;
@@ -30,7 +30,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use crate::engine::secret_files::{SecretFileError, SecretFileSource};
+use crate::engine::secret_files::{SecretFileError, SecretFileSource, SecretFileStamp};
 
 /// Errors raised while loading or validating a client certificate / key pair.
 ///
@@ -66,7 +66,7 @@ pub struct RotatingClientCert {
     generation: AtomicU64,
     paths: Option<(String, String)>,
     secret_files: SecretFileSource,
-    last_seen: Mutex<Option<(FileStamp, FileStamp)>>,
+    last_seen: Mutex<Option<(SecretFileStamp, SecretFileStamp)>>,
     last_error: Mutex<Option<String>>,
     reload_lock: Mutex<()>,
     cached_pem: Mutex<Option<ClientCertPemPair>>,
@@ -83,23 +83,6 @@ impl fmt::Debug for RotatingClientCert {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
-fn stamp(path: &str, secret_files: &SecretFileSource) -> Option<FileStamp> {
-    if secret_files.forbids_filesystem() {
-        return None;
-    }
-    let meta = std::fs::metadata(path).ok()?;
-    Some(FileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    })
-}
-
 impl RotatingClientCert {
     /// Load the initial identity from `cert_path` / `key_path` via `secret_files`.
     ///
@@ -112,13 +95,11 @@ impl RotatingClientCert {
     ) -> Result<Self, ClientCertError> {
         let cert_path = cert_path.into();
         let key_path = key_path.into();
-        let stamps = if secret_files.forbids_filesystem() {
-            None
-        } else {
-            stamp(&cert_path, &secret_files).zip(stamp(&key_path, &secret_files))
-        };
         let cert_pem = secret_files.read(&cert_path)?;
         let key_pem = secret_files.read(&key_path)?;
+        let stamps = secret_files
+            .stamp_for_loaded(&cert_path, &cert_pem)
+            .zip(secret_files.stamp_for_loaded(&key_path, &key_pem));
         let key = certified_key_from_pem(&cert_pem, &key_pem)?;
         Ok(Self {
             current: ArcSwap::from_pointee(key),
@@ -191,8 +172,8 @@ impl RotatingClientCert {
 
     /// Re-read the certificate and key files, validate the pair, and swap atomically.
     ///
-    /// Returns `Ok(false)` for PEM-only resolvers or jailed (`forbids_filesystem()`) sources
-    /// (no filesystem files to re-read).
+    /// Returns `Ok(false)` for PEM-only resolvers or pre-loaded sources
+    /// (no reloadable backing files).
     ///
     /// # Errors
     /// Any [`ClientCertError`]; the previous identity and `last_seen` stamp are retained so
@@ -201,21 +182,33 @@ impl RotatingClientCert {
         let Some((cert_path, key_path)) = &self.paths else {
             return Ok(false);
         };
-        if self.secret_files.forbids_filesystem() {
+        if !self.secret_files.supports_reload() {
             return Ok(false);
         }
         let _reload_guard = self
             .reload_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let stamps = stamp(cert_path, &self.secret_files).zip(stamp(key_path, &self.secret_files));
         let result = (|| {
             let cert_pem = self.secret_files.read(cert_path)?;
             let key_pem = self.secret_files.read(key_path)?;
+            let stamps = self
+                .secret_files
+                .stamp_for_loaded(cert_path, &cert_pem)
+                .zip(self.secret_files.stamp_for_loaded(key_path, &key_pem));
             let key = certified_key_from_pem(&cert_pem, &key_pem)?;
-            Ok((key, (cert_pem.to_vec(), key_pem)))
+            Ok((key, (cert_pem.to_vec(), key_pem), stamps))
         })();
-        self.install(result)?;
+        let stamps = match result {
+            Ok((key, pem, stamps)) => {
+                self.install(Ok((key, pem)))?;
+                stamps
+            }
+            Err(err) => {
+                self.install(Err(err))?;
+                unreachable!("install(Err(_)) always returns Err")
+            }
+        };
         // Update `last_seen` ONLY after `certified_key_from_pem` + `install` succeed so a
         // torn write mid-rotation is retried on the next poll / SIGHUP.
         *self
@@ -265,27 +258,37 @@ impl RotatingClientCert {
         }
     }
 
-    /// `true` when either file's mtime/length differs from the last observed stamp.
+    /// `true` when either file's stamp differs from the last observed stamp.
     fn files_changed(&self) -> bool {
         let Some((cert_path, key_path)) = &self.paths else {
             return false;
         };
-        if self.secret_files.forbids_filesystem() {
+        if !self.secret_files.supports_reload() {
             return false;
         }
-        let now = stamp(cert_path, &self.secret_files).zip(stamp(key_path, &self.secret_files));
-        now.is_some()
-            && *self
-                .last_seen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                != now
+        let now = self
+            .secret_files
+            .content_stamp(cert_path)
+            .zip(self.secret_files.content_stamp(key_path));
+        let last = *self
+            .last_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (last, now) {
+            (Some(prev), Some(cur)) => prev != cur,
+            // If a previously valid rotating file becomes unreadable, oversized, or escapes the
+            // capability root, trigger `reload()` so `last_error()` records the failure while
+            // retaining the active identity.
+            (Some(_), None) => true,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        }
     }
 
-    /// Spawn the background watcher: polls file mtimes every `refresh_interval` and, on Unix,
+    /// Spawn the background watcher: polls file stamps every `refresh_interval` and, on Unix,
     /// reloads on `SIGHUP`. Reload errors are recorded ([`Self::last_error`]) and the previous
-    /// identity is retained. Returns `None` for PEM-only resolvers and for jailed (pre-loaded)
-    /// sources, whose bytes cannot change.
+    /// identity is retained. Returns `None` for PEM-only resolvers and for pre-loaded sources,
+    /// whose bytes cannot change.
     ///
     /// Must be called inside a Tokio runtime. The SIGHUP handler is registered before this
     /// returns.
@@ -294,7 +297,7 @@ impl RotatingClientCert {
         refresh_interval: Duration,
         mut stop: watch::Receiver<bool>,
     ) -> Option<JoinHandle<()>> {
-        if self.paths.is_none() || self.secret_files.forbids_filesystem() {
+        if self.paths.is_none() || !self.secret_files.supports_reload() {
             return None;
         }
         #[cfg(unix)]

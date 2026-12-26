@@ -44,7 +44,7 @@ inputs:
     required: false
     default: ""
   require-cosign:
-    description: "Pass --require-cosign to install.sh: fail unless the release checksums verify with cosign (v3.0.0 or later must be on PATH)"
+    description: "Set 'true' to pass --require-cosign (fails unless cosign v3.0.0 or later is on PATH and SHA256SUMS.txt.bundle verifies); default 'false' passes --allow-unsigned for stock runners without cosign or unsigned private-repo releases (invalid signatures still abort)"
     required: false
     default: "false"
 
@@ -82,7 +82,7 @@ runs:
         INSTALL_ARGS=(--version "${INPUT_VERSION}" --install-dir "${INSTALL_DIR}")
         case "${INPUT_REQUIRE_COSIGN}" in
           true) INSTALL_ARGS+=(--require-cosign) ;;
-          false|"") ;;
+          false|"") INSTALL_ARGS+=(--allow-unsigned) ;;
           *)
             echo "::error::require-cosign must be 'true' or 'false' (got '${INPUT_REQUIRE_COSIGN}')"
             exit 3

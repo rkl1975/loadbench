@@ -5,19 +5,22 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
 #   curl -fsSL ... | bash -s -- --version v1.0.0 --install-dir ~/.local/bin
-#   curl -fsSL ... | bash -s -- --require-cosign
+#   curl -fsSL ... | bash -s -- --allow-unsigned
 #
 # Verification (see SECURITY.md):
 #   1. SHA256SUMS.txt is required. The archive must match its exact line in SHA256SUMS.txt.
-#   2. If `cosign` is installed and SHA256SUMS.txt.bundle is published, SHA256SUMS.txt is verified
-#      with `cosign verify-blob` against the pinned release.yml@refs/heads/main signer identity.
-#      A failed signature verification always aborts the install. cosign v3.0.0 or later is
-#      required: an installed cosign that is older (or whose version cannot be determined) is
-#      treated like a missing cosign (warning, checksum-only; fatal with --require-cosign).
-#   3. --require-cosign makes the signature mandatory: a missing cosign binary or a missing
-#      SHA256SUMS.txt.bundle aborts the install instead of printing a warning.
+#   2. Cosign keyless signature verification of SHA256SUMS.txt against SHA256SUMS.txt.bundle
+#      is REQUIRED BY DEFAULT (signer pinned to release.yml@refs/heads/main). cosign v3.0.0 or
+#      later is required: a missing cosign binary, an installed cosign older than v3.0.0 (or
+#      whose version cannot be determined), or a missing SHA256SUMS.txt.bundle aborts the install
+#      before trusting the archive.
+#   3. --allow-unsigned opts out of the signature requirement when cosign is missing/too old or
+#      a release has no SHA256SUMS.txt.bundle (for example offline installs or releases cut while
+#      the repository was private), falling back with a warning to HTTPS + SHA256SUMS.txt. A
+#      failed signature verification STILL aborts the install. --require-cosign explicitly names
+#      the default fail-closed behavior and cannot be combined with --allow-unsigned.
 #   4. Only an HTTP 404 means "SHA256SUMS.txt.bundle is not published"; any other download error
-#      (DNS, TLS, timeouts, HTTP 5xx, ...) aborts the install.
+#      (DNS, TLS, timeouts, HTTP 5xx, ...) aborts the install, even with --allow-unsigned.
 #
 # Hardening: every curl call ignores ~/.curlrc (-q) and is restricted to HTTPS, redirects
 # included (--proto '=https' --proto-redir '=https'), and is bounded in time
@@ -49,7 +52,9 @@ REPO="${OFFICIAL_REPO}"
 VERSION="${LOADBENCH_VERSION:-latest}"
 INSTALL_DIR="${LOADBENCH_INSTALL_DIR:-}"
 ALLOW_CUSTOM_REPO="false"
-REQUIRE_COSIGN="false"
+REQUIRE_COSIGN="true"
+EXPLICIT_REQUIRE_COSIGN="false"
+ALLOW_UNSIGNED="false"
 TMP_DIR=""
 
 cleanup() {
@@ -68,8 +73,12 @@ Installs the loadbench binary from the official GitHub releases of ${OFFICIAL_RE
 Options:
   -v, --version <TAG>       Release tag to install (default: latest)
   -d, --install-dir <DIR>   Destination directory (default: ~/.local/bin or /usr/local/bin)
-      --require-cosign      Fail unless SHA256SUMS.txt is verified with cosign (keyless
-                            signature by ${OFFICIAL_REPO} release.yml on main)
+      --require-cosign      Require Cosign verification of SHA256SUMS.txt (default;
+                            keyless signature by ${OFFICIAL_REPO} release.yml on main)
+      --allow-unsigned      Allow checksum-only HTTPS fallback when cosign is missing,
+                            older than v${COSIGN_MIN_VERSION}, or SHA256SUMS.txt.bundle
+                            is not published (HTTP 404); invalid signatures and other
+                            download errors still abort
       --allow-custom-repo   Allow LOADBENCH_REPO=<owner/repo> to override the download
                             repository, for mirrors of the official ${OFFICIAL_REPO}
                             releases (the cosign signer identity stays pinned to the
@@ -83,11 +92,12 @@ Environment:
 
 Verification:
   The archive is always checked against its exact line in SHA256SUMS.txt (required).
-  If cosign is installed and SHA256SUMS.txt.bundle exists, SHA256SUMS.txt is verified with
-  cosign verify-blob (cosign v${COSIGN_MIN_VERSION} or later); a failed verification always
-  aborts. An installed cosign older than v${COSIGN_MIN_VERSION} is treated as missing. Without
-  --require-cosign a missing (or too old) cosign binary or a missing bundle prints a warning;
-  with it, the install aborts. Only HTTP 404 counts as "bundle not published"; other download
+  By default (or with --require-cosign), SHA256SUMS.txt must also verify with cosign verify-blob
+  (cosign v${COSIGN_MIN_VERSION} or later) against SHA256SUMS.txt.bundle: a missing cosign
+  binary, a cosign older than v${COSIGN_MIN_VERSION} (or unknown version), or a missing bundle
+  aborts the install. Pass --allow-unsigned to permit a checksum-only HTTPS fallback with a
+  warning when cosign or the bundle is unavailable. A failed signature verification always aborts,
+  even with --allow-unsigned. Only HTTP 404 counts as "bundle not published"; other download
   errors (including timeouts: --connect-timeout ${CURL_CONNECT_TIMEOUT}, --max-time ${CURL_MAX_TIME}) abort.
 EOF
 }
@@ -114,7 +124,13 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --require-cosign)
+      EXPLICIT_REQUIRE_COSIGN="true"
       REQUIRE_COSIGN="true"
+      shift
+      ;;
+    --allow-unsigned)
+      ALLOW_UNSIGNED="true"
+      REQUIRE_COSIGN="false"
       shift
       ;;
     --allow-custom-repo)
@@ -132,6 +148,10 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "${EXPLICIT_REQUIRE_COSIGN}" = "true" ] && [ "${ALLOW_UNSIGNED}" = "true" ]; then
+  die "--require-cosign and --allow-unsigned cannot be used together"
+fi
 
 if [ -n "${LOADBENCH_REPO+set}" ]; then
   if [ "${ALLOW_CUSTOM_REPO}" != "true" ]; then
@@ -381,22 +401,24 @@ verify_sums_signature() {
 
   if [ "${bundle_rc}" -ne 0 ]; then
     if [ "${REQUIRE_COSIGN}" = "true" ]; then
-      die "--require-cosign: no signature bundle published at ${bundle_url}"
+      die "no cosign signature bundle (SHA256SUMS.txt.bundle) published at ${bundle_url}.
+  Releases cut while the repository was private carry no Cosign bundles. Install a signed
+  release, or pass --allow-unsigned to intentionally fall back to HTTPS + SHA256SUMS.txt only."
     fi
-    warn "no cosign signature bundle (SHA256SUMS.txt.bundle) for this release; SHA256SUMS.txt is trusted via HTTPS only"
+    warn "no cosign signature bundle (SHA256SUMS.txt.bundle) for this release; proceeding because --allow-unsigned was passed (SHA256SUMS.txt is trusted via HTTPS only)"
     return 0
   fi
 
   case "${have_cosign}" in
     true) ;;
     too-old:*)
-      # --require-cosign with an unusable cosign was already rejected before any download.
-      warn "cosign ${have_cosign#too-old:} is older than v${COSIGN_MIN_VERSION} (or its version is unknown) and is treated as not installed; SHA256SUMS.txt signature NOT verified. Upgrade cosign to v${COSIGN_MIN_VERSION} or later (see SECURITY.md)"
+      # Default/--require-cosign mode with an unusable cosign was already rejected before download.
+      warn "cosign ${have_cosign#too-old:} is older than v${COSIGN_MIN_VERSION} (or its version is unknown); proceeding because --allow-unsigned was passed and SHA256SUMS.txt signature was NOT verified. Upgrade cosign to v${COSIGN_MIN_VERSION} or later (see SECURITY.md)"
       return 0
       ;;
     *)
-      # --require-cosign without cosign was already rejected before any download.
-      warn "cosign is not installed; SHA256SUMS.txt signature NOT verified. Install cosign v${COSIGN_MIN_VERSION} or later, or pass --require-cosign (see SECURITY.md)"
+      # Default/--require-cosign mode without cosign was already rejected before download.
+      warn "cosign is not installed; proceeding because --allow-unsigned was passed and SHA256SUMS.txt signature was NOT verified. Install cosign v${COSIGN_MIN_VERSION} or later (see SECURITY.md)"
       return 0
       ;;
   esac
@@ -431,11 +453,11 @@ main() {
     else
       have_cosign="too-old:${cosign_ver:-unknown}"
       if [ "${REQUIRE_COSIGN}" = "true" ]; then
-        die "--require-cosign was passed but the installed cosign (version ${cosign_ver:-unknown}) is older than v${COSIGN_MIN_VERSION} or its version cannot be determined; upgrade cosign (see https://docs.sigstore.dev/cosign/system_config/installation/)"
+        die "cosign verification is required by default, but the installed cosign (version ${cosign_ver:-unknown}) is older than v${COSIGN_MIN_VERSION} or its version cannot be determined. Upgrade cosign (https://docs.sigstore.dev/cosign/system_config/installation/), or pass --allow-unsigned to intentionally fall back to HTTPS + SHA256SUMS.txt only."
       fi
     fi
   elif [ "${REQUIRE_COSIGN}" = "true" ]; then
-    die "--require-cosign was passed but cosign is not installed (see https://docs.sigstore.dev/cosign/system_config/installation/)"
+    die "cosign verification is required by default, but cosign is not installed (v${COSIGN_MIN_VERSION} or later is required). Install cosign (https://docs.sigstore.dev/cosign/system_config/installation/), or pass --allow-unsigned to intentionally fall back to HTTPS + SHA256SUMS.txt only."
   fi
 
   local os arch target tag dest_dir

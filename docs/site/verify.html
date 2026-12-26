@@ -56,7 +56,7 @@ shasum -a 256 --ignore-missing -c SHA256SUMS.txt      # macOS</code></pre>
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$' \
   SHA256SUMS.txt</code></pre>
-<p>A passing check, followed by a passing checksum check, means the archive is the one the release workflow published. Each archive also has its own bundle (<code>&lt;archive&gt;.tar.gz.bundle</code>), and so do the release copy of <code>install.sh</code> (<code>install.sh.bundle</code>) and every SBOM file (<code>&lt;sbom&gt;.json.bundle</code>). Verify them the same way, with the file as the last argument. <code>install.sh --require-cosign</code> runs the <code>SHA256SUMS.txt</code> check for you.</p>
+<p>A passing check, followed by a passing checksum check, means the archive is the one the release workflow published. Each archive also has its own bundle (<code>&lt;archive&gt;.tar.gz.bundle</code>), and so do the release copy of <code>install.sh</code> (<code>install.sh.bundle</code>) and every SBOM file (<code>&lt;sbom&gt;.json.bundle</code>). Verify them the same way, with the file as the last argument. <code>install.sh</code> runs the <code>SHA256SUMS.txt</code> check by default (pass <code>--allow-unsigned</code> to opt out for legacy/private releases or missing <code>cosign</code>).</p>
 <p>Do not loosen the identity pin to a prefix or wildcard: a signature from any other workflow, branch or repository must fail.</p>
 
 <h2 id="images">3. Container image signatures</h2>

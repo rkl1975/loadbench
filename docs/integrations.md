@@ -151,7 +151,7 @@ Declaratively wired via top-level `telemetry:` in `loadbench.yaml` across `loadb
 
 ## 6. GitHub Action (`loadbench-action`)
 
-Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`). The action installs `loadbench` through [`install.sh`](../install.sh), so the binary is checked against the release `SHA256SUMS.txt` (see [`SECURITY.md`](../SECURITY.md)):
+Implemented in [`action/action.yml`](../action/action.yml) (with `version` defaulting to `"latest"`). The action installs `loadbench` through [`install.sh`](../install.sh), so the binary is checked against the release `SHA256SUMS.txt` (see [`SECURITY.md`](../SECURITY.md)). `require-cosign` defaults to `"false"` (passing `--allow-unsigned` so stock GitHub-hosted runners without `cosign` or unsigned private-repo releases still work; invalid signatures still abort); set `require-cosign: "true"` to pass `--require-cosign` once `cosign` v3.0.0+ is installed on `PATH`:
 
 ```yaml
 - uses: rkl1975/loadbench/action@v1.0.0

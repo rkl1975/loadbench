@@ -1139,6 +1139,7 @@ async fn strict_worker_rejects_forged_start_run_specs_before_runner_construction
             Vec::new(),
             true,
         ),
+        #[cfg(feature = "object-store")]
         (
             "plain object_store credentials_file even with feeder_secrets present",
             format!(

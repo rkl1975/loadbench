@@ -751,3 +751,108 @@ async fn metrics_server_enforces_header_timeout_and_connection_cap() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn metrics_server_rejects_duplicate_auth_header_and_wrong_length_token() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let snap = Arc::new(RwLock::new(sample_snapshot()));
+    let server = MetricsServer::bind_with_auth(
+        "127.0.0.1:0".parse().unwrap(),
+        snap,
+        Some("synthetic-metrics-tok".to_string()),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    let send = |raw_req: String| async move {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).to_string()
+    };
+
+    let ok = send(
+        "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer synthetic-metrics-tok\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    )
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+
+    let dup = send(
+        "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer synthetic-metrics-tok\r\nAuthorization: Bearer synthetic-metrics-tok\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    )
+    .await;
+    assert!(dup.starts_with("HTTP/1.1 401"), "{dup}");
+
+    let short = send(
+        "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer short\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    )
+    .await;
+    assert!(short.starts_with("HTTP/1.1 401"), "{short}");
+
+    server.shutdown().await;
+}
+
+#[test]
+fn cleartext_non_loopback_auth_warning_predicate() {
+    use super::server::cleartext_non_loopback_auth_warning;
+    for loopback in ["127.0.0.1:9090", "[::1]:9090", "[::ffff:127.0.0.1]:9090"] {
+        assert!(
+            cleartext_non_loopback_auth_warning(
+                loopback.parse().unwrap(),
+                Some("synthetic-metrics-tok")
+            )
+            .is_none(),
+            "unexpected warning for {loopback}"
+        );
+    }
+    for non_loopback in ["0.0.0.0:9090", "[::]:9090", "[::ffff:10.0.0.5]:9090"] {
+        let addr: SocketAddr = non_loopback.parse().unwrap();
+        assert!(cleartext_non_loopback_auth_warning(addr, None).is_none());
+        assert!(cleartext_non_loopback_auth_warning(addr, Some("   ")).is_none());
+        let warn = cleartext_non_loopback_auth_warning(addr, Some("synthetic-metrics-tok"))
+            .expect("must warn on non-loopback plain HTTP with auth_token");
+        assert!(warn.contains("cleartext"), "{warn}");
+        assert!(!warn.contains("synthetic-metrics-tok"), "{warn}");
+    }
+}
+
+#[test]
+fn exporter_configs_redact_sensitive_debug_fields() {
+    let secret_hdr = "synthetic-exp-hdr-val";
+    let secret_q = "synthetic-exp-query-val";
+    let otlp = OtlpConfig {
+        endpoint: format!("https://otel.example.com/v1/metrics?api_key={secret_q}"),
+        headers: vec![
+            ("Authorization".to_string(), format!("Bearer {secret_hdr}")),
+            ("X-Env".to_string(), "staging".to_string()),
+        ],
+        timeout: Duration::from_secs(7),
+    };
+    let rw = RemoteWriteConfig {
+        endpoint: format!("https://prom.example.com/api/v1/write?api_key={secret_q}"),
+        headers: vec![
+            ("X-Api-Key".to_string(), secret_hdr.to_string()),
+            ("X-Scope".to_string(), "tenant-a".to_string()),
+        ],
+        timeout: Duration::from_secs(9),
+    };
+    for out in [
+        format!("{otlp:?}"),
+        format!("{otlp:#?}"),
+        format!("{rw:?}"),
+        format!("{rw:#?}"),
+    ] {
+        assert!(!out.contains(secret_hdr), "{out}");
+        assert!(!out.contains(secret_q), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+    }
+    assert!(format!("{otlp:?}").contains("staging"));
+    assert!(format!("{rw:?}").contains("tenant-a"));
+}

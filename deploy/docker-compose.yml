@@ -6,6 +6,13 @@ services:
       args:
         CARGO_FEATURES: cluster
     user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
     command:
       - certs
       - --out-dir
@@ -27,6 +34,15 @@ services:
       certs-init:
         condition: service_completed_successfully
     user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      LOADBENCH_JOIN_TOKEN: ${JOIN_TOKEN:-local-dev-join-token}
     command:
       - coordinator
       - --listen
@@ -37,10 +53,8 @@ services:
       - /certs/coordinator.crt
       - --key
       - /certs/coordinator.key
-      - --token
-      - ${JOIN_TOKEN:-local-dev-join-token}
     ports:
-      - "50051:50051"
+      - "127.0.0.1:50051:50051"
     volumes:
       - cluster-certs:/certs:ro
 
@@ -57,6 +71,15 @@ services:
       coordinator:
         condition: service_started
     user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      LOADBENCH_JOIN_TOKEN: ${JOIN_TOKEN:-local-dev-join-token}
     command:
       - worker
       - --connect
@@ -69,8 +92,6 @@ services:
       - /certs/worker-1.key
       - --worker-id
       - worker-1
-      - --token
-      - ${JOIN_TOKEN:-local-dev-join-token}
     volumes:
       - cluster-certs:/certs:ro
 
@@ -87,6 +108,15 @@ services:
       coordinator:
         condition: service_started
     user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      LOADBENCH_JOIN_TOKEN: ${JOIN_TOKEN:-local-dev-join-token}
     command:
       - worker
       - --connect
@@ -99,8 +129,6 @@ services:
       - /certs/worker-2.key
       - --worker-id
       - worker-2
-      - --token
-      - ${JOIN_TOKEN:-local-dev-join-token}
     volumes:
       - cluster-certs:/certs:ro
 

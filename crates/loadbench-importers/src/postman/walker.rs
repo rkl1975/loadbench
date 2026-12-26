@@ -76,7 +76,9 @@ pub fn import_postman_str(input: &str) -> Result<PostmanImportResult, PostmanImp
 
 /// Load a Postman v2.1 collection JSON file from disk and convert it into `loadbench.yaml`.
 pub fn import_postman_file(path: &Path) -> Result<PostmanImportResult, PostmanImportError> {
-    let contents = std::fs::read_to_string(path)?;
+    let contents =
+        crate::common::read_bounded_utf8_file(path, crate::common::MAX_IMPORTER_FILE_BYTES)
+            .map_err(|e| e.into_io(path))?;
     import_postman_str(&contents)
 }
 

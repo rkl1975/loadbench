@@ -7,8 +7,9 @@ name: Promote Stage to Prod
 # - Least privilege: `permissions: {}` at the workflow level, per-job scopes below. `resolve`
 #   and `scan` only read; `homebrew` only reads and pushes the tap with the HOMEBREW_TAP_TOKEN
 #   secret, never GITHUB_TOKEN.
-# - Inputs are validated first: `stage_tag` must match ^[0-9A-Za-z._-]+$, `version` must match
-#   ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.]+)?$, and a non-dry-run promotion must be dispatched from
+# - Inputs are validated first: `stage_tag` must match ^[0-9A-Za-z][0-9A-Za-z._-]*$ (no '..'),
+#   `version` must match ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.]+)?$ (no '..'), and a non-dry-run
+#   promotion must be dispatched from
 #   refs/heads/main (the Cosign signer identity pinned by install.sh). These checks run as the
 #   first step of `resolve` and again as the first step of `promote`, the only job holding write
 #   scopes.
@@ -66,7 +67,7 @@ env:
   # Production version tag format (SemVer core + optional pre-release; no build metadata).
   VERSION_REGEXP: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
   # Stage release tag format (stage.yml default: stage-<shortsha>).
-  STAGE_TAG_REGEXP: '^[0-9A-Za-z._-]+$'
+  STAGE_TAG_REGEXP: '^[0-9A-Za-z][0-9A-Za-z._-]*$'
 
 permissions: {}
 
@@ -97,12 +98,12 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           DISPATCH_REF: ${{ github.ref }}
         run: |
-          if [[ ! "${STAGE_TAG}" =~ ${STAGE_TAG_REGEXP} ]]; then
-            echo "::error::stage_tag '${STAGE_TAG}' does not match ${STAGE_TAG_REGEXP} (e.g. stage-eb4b8cf)"
+          if [[ ! "${STAGE_TAG}" =~ ${STAGE_TAG_REGEXP} ]] || [[ "${STAGE_TAG}" == *".."* ]]; then
+            echo "::error::stage_tag '${STAGE_TAG}' must match ${STAGE_TAG_REGEXP} without '..' (e.g. stage-eb4b8cf)"
             exit 1
           fi
-          if [[ ! "${VERSION}" =~ ${VERSION_REGEXP} ]]; then
-            echo "::error::version '${VERSION}' does not match ${VERSION_REGEXP} (e.g. v1.0.0, v1.1.0-rc.1)"
+          if [[ ! "${VERSION}" =~ ${VERSION_REGEXP} ]] || [[ "${VERSION}" == *".."* ]]; then
+            echo "::error::version '${VERSION}' must match ${VERSION_REGEXP} without '..' (e.g. v1.0.0, v1.1.0-rc.1)"
             exit 1
           fi
           if [ "${DRY_RUN}" != "true" ] && [ "${DISPATCH_REF}" != "refs/heads/main" ]; then
@@ -128,7 +129,7 @@ jobs:
           RESOLVE_DIR="${RUNNER_TEMP}/stage-resolve"
           rm -rf "${RESOLVE_DIR}"
           mkdir -p "${RESOLVE_DIR}"
-          gh release download "${STAGE_TAG}" --repo "${REPO}" --pattern stage-manifest.json --dir "${RESOLVE_DIR}"
+          gh release download --repo "${REPO}" --pattern stage-manifest.json --dir "${RESOLVE_DIR}" -- "${STAGE_TAG}"
           python3 - "${RESOLVE_DIR}/stage-manifest.json" <<'PY'
           import json, os, re, sys
 
@@ -176,8 +177,12 @@ jobs:
           esac
 
   scan:
-    name: Trivy scan Stage GHCR digests (zero rebuild)
+    name: Trivy scan Stage GHCR digests (${{ matrix.platform }})
     needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -211,6 +216,7 @@ jobs:
         env:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
           image-ref: "${{ needs.resolve.outputs.image_ref }}@${{ needs.resolve.outputs.image_digest }}"
           format: "table"
@@ -224,6 +230,7 @@ jobs:
         env:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
           image-ref: "${{ needs.resolve.outputs.operator_image_ref }}@${{ needs.resolve.outputs.operator_image_digest }}"
           format: "table"
@@ -240,9 +247,8 @@ jobs:
       contents: write # read Stage release, create Prod release + upload assets
       packages: write # retag GHCR digests, push cosign image signatures
       id-token: write # Sigstore keyless OIDC (cosign)
-      # `attestations: write` is required by ADR-0016/#164; this workflow currently only reads
-      # (verify) attestations.
-      attestations: write
+      # Only reads/verifies Stage attestations (`gh attestation verify`); creates none.
+      attestations: read
     outputs:
       formula_ready: ${{ steps.prep.outputs.formula_ready }}
     steps:
@@ -257,12 +263,12 @@ jobs:
             echo "::error::production promotions must be dispatched from refs/heads/main (got ${DISPATCH_REF})"
             exit 1
           fi
-          if [[ ! "${STAGE_TAG}" =~ ${STAGE_TAG_REGEXP} ]]; then
-            echo "::error::stage_tag '${STAGE_TAG}' does not match ${STAGE_TAG_REGEXP}"
+          if [[ ! "${STAGE_TAG}" =~ ${STAGE_TAG_REGEXP} ]] || [[ "${STAGE_TAG}" == *".."* ]]; then
+            echo "::error::stage_tag '${STAGE_TAG}' must match ${STAGE_TAG_REGEXP} without '..'"
             exit 1
           fi
-          if [[ ! "${VERSION}" =~ ${VERSION_REGEXP} ]]; then
-            echo "::error::version '${VERSION}' does not match ${VERSION_REGEXP}"
+          if [[ ! "${VERSION}" =~ ${VERSION_REGEXP} ]] || [[ "${VERSION}" == *".."* ]]; then
+            echo "::error::version '${VERSION}' must match ${VERSION_REGEXP} without '..'"
             exit 1
           fi
 
@@ -278,7 +284,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           mkdir -p stage-dist prod-dist
-          gh release download "${STAGE_TAG}" --repo "${REPO}" --dir stage-dist
+          gh release download --repo "${REPO}" --dir stage-dist -- "${STAGE_TAG}"
 
       - name: Verify Stage SHA256 Checksums & manifest consistency
         env:
@@ -427,35 +433,28 @@ jobs:
           done
           echo "Verified stage.yml provenance (source ${STAGE_SHA} on refs/heads/main) for ${#SUBJECTS[@]} subject(s)."
 
-      # ---- Cosign keyless signing (public repositories only; decision Q2) ----
+      # ---- Cosign keyless signing (public repositories only; skipped on dry runs) ----
       - name: Install cosign
-        if: ${{ !github.event.repository.private }}
+        if: ${{ !github.event.repository.private && inputs.dry_run != true }}
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           # The installer's default at this pin; verifying users need cosign v3.0.0 or later.
           cosign-release: v3.1.6
 
       - name: Cosign sign-blob tarballs, SHA256SUMS.txt, install.sh & SBOMs (keyless, .bundle)
-        if: ${{ !github.event.repository.private }}
-        env:
-          DRY_RUN: ${{ inputs.dry_run }}
+        if: ${{ !github.event.repository.private && inputs.dry_run != true }}
         run: |
           shopt -s nullglob
           BLOBS=(prod-dist/*.tar.gz prod-dist/SHA256SUMS.txt prod-dist/install.sh prod-dist/*.cdx.json prod-dist/*.spdx.json)
           for BLOB in "${BLOBS[@]}"; do
             cosign sign-blob --yes --bundle "${BLOB}.bundle" "${BLOB}"
           done
-          # Self-verify with the identity install.sh pins. Production releases are dispatched from
-          # main (enforced above); dry runs may be dispatched from any branch of this workflow.
-          IDENTITY_REGEXP="${COSIGN_IDENTITY_REGEXP_MAIN}"
-          if [ "${DRY_RUN}" = "true" ]; then
-            IDENTITY_REGEXP='^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/.+$'
-          fi
+          # Self-verify with the exact main-branch identity pinned by install.sh.
           for BLOB in "${BLOBS[@]}"; do
             cosign verify-blob \
               --bundle "${BLOB}.bundle" \
               --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
-              --certificate-identity-regexp "${IDENTITY_REGEXP}" \
+              --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP_MAIN}" \
               "${BLOB}"
           done
           ls -l prod-dist/*.bundle

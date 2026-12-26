@@ -1320,12 +1320,169 @@ def check_slim_verify_coverage(errors: list[str], root: Path = ROOT) -> None:
                 )
 
 
+def _join_shell_continuations(text: str) -> list[tuple[int, str]]:
+    """Return `(start_lineno, joined_line)` ignoring full-line `#` comments."""
+    out: list[tuple[int, str]] = []
+    buf: list[str] = []
+    start = 1
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith("#")):
+            continue
+        if not buf:
+            start = lineno
+        if raw.rstrip().endswith("\\"):
+            buf.append(raw.rstrip()[:-1].rstrip())
+        else:
+            buf.append(raw)
+            out.append((start, " ".join(buf)))
+            buf = []
+    if buf:
+        out.append((start, " ".join(buf)))
+    return out
+
+
+def check_checkout_persist_credentials(errors: list[str], root: Path = ROOT) -> None:
+    wf_dir = root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return
+    for wf in sorted(wf_dir.glob("*.yml")):
+        rel = wf.relative_to(root).as_posix()
+        lines = wf.read_text(encoding="utf-8").splitlines()
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if "uses: actions/checkout@" in stripped and not stripped.startswith("#"):
+                indent = len(line) - len(line.lstrip(" "))
+                step_indent = indent if stripped.startswith("- ") else max(0, indent - 2)
+                has_persist_false = False
+                has_explicit_token = False
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j]
+                    n_stripped = nxt.strip()
+                    if not n_stripped or n_stripped.startswith("#"):
+                        j += 1
+                        continue
+                    n_indent = len(nxt) - len(nxt.lstrip(" "))
+                    if n_indent < step_indent or (
+                        n_indent == step_indent and n_stripped.startswith("- ")
+                    ) or (n_indent == step_indent and not stripped.startswith("- ")):
+                        break
+                    if re.match(r"^persist-credentials:\s*false\s*(?:#.*)?$", n_stripped):
+                        has_persist_false = True
+                    if re.match(r"^token:\s*\S+", n_stripped):
+                        has_explicit_token = True
+                    j += 1
+                if not has_persist_false and not has_explicit_token:
+                    errors.append(
+                        f"{rel}:{i + 1}: actions/checkout must set 'persist-credentials: false' "
+                        "(unless using an explicit non-default 'token:')"
+                    )
+                i = j
+                continue
+            i += 1
+
+
+def check_release_workflow_hardening(errors: list[str], root: Path = ROOT) -> None:
+    stage_path = root / ".github" / "workflows" / "stage.yml"
+    if stage_path.is_file():
+        stage_text = stage_path.read_text(encoding="utf-8")
+        if not re.search(
+            r're\.fullmatch\(r"\[0-9A-Za-z\]\[0-9A-Za-z\._-\]\*",\s*stage_tag\)',
+            stage_text,
+        ) or '".." in stage_tag' not in stage_text:
+            errors.append(
+                ".github/workflows/stage.yml: stage_tag must match ^[0-9A-Za-z][0-9A-Za-z._-]*$ and reject '..'"
+            )
+
+    rel_path = root / ".github" / "workflows" / "release.yml"
+    if not rel_path.is_file():
+        return
+    rel_text = rel_path.read_text(encoding="utf-8")
+    if not re.search(
+        r"(?m)^\s*STAGE_TAG_REGEXP:\s*'?\^\[0-9A-Za-z\]\[0-9A-Za-z\._-\]\*\$'?\s*$",
+        rel_text,
+    ):
+        errors.append(
+            ".github/workflows/release.yml: STAGE_TAG_REGEXP must be '^[0-9A-Za-z][0-9A-Za-z._-]*$'"
+        )
+    for var_name in ("STAGE_TAG", "VERSION"):
+        if not re.search(rf'\[\[\s*"\$\{{{var_name}\}}"\s*==\s*\*"\.\."\*\s*\]\]', rel_text):
+            errors.append(
+                f".github/workflows/release.yml: must reject '..' in {var_name}"
+            )
+    for lineno, joined in _join_shell_continuations(rel_text):
+        if "gh release download" not in joined:
+            continue
+        if not re.search(r'gh release download\b.*--\s+"\$\{STAGE_TAG\}"', joined):
+            errors.append(
+                f".github/workflows/release.yml:{lineno}: gh release download must place flags before '-- \"${{STAGE_TAG}}\"'"
+            )
+
+    promote_m = re.search(r"(?ms)^  promote:\n(.*?)(?:^  [A-Za-z0-9_-]+:|\Z)", rel_text)
+    if promote_m:
+        promote_body = promote_m.group(1)
+        if re.search(r"(?m)^\s*attestations:\s*write\b", promote_body):
+            errors.append(
+                ".github/workflows/release.yml: promote job must not grant 'attestations: write' (use 'attestations: read')"
+            )
+        sign_m = re.search(
+            r"(?ms)- name: Cosign sign-blob[^\n]*\n(.*?)(?=\n      - |\Z)",
+            promote_body,
+        )
+        if not sign_m or not re.search(
+            r"(?m)^\s*if:\s*.*inputs\.dry_run\s*!=\s*true",
+            sign_m.group(1),
+        ):
+            errors.append(
+                ".github/workflows/release.yml: Cosign sign-blob step must be gated on 'inputs.dry_run != true'"
+            )
+
+
+def check_scripts_no_unpinned_curl_pipe_bash(errors: list[str], root: Path = ROOT) -> None:
+    scripts_dir = root / "scripts"
+    if not scripts_dir.is_dir():
+        return
+    pipe_re = re.compile(r"\bcurl\b[^#]*\|\s*(?:env\s+)?(?:ba)?sh\b")
+    raw_main_re = re.compile(r"raw\.githubusercontent\.com/[^\s'\"]+/main/")
+    for script in sorted(scripts_dir.glob("*.sh")):
+        rel = script.relative_to(root).as_posix()
+        text = script.read_text(encoding="utf-8")
+        for lineno, joined in _join_shell_continuations(text):
+            if raw_main_re.search(joined):
+                errors.append(
+                    f"{rel}:{lineno}: unpinned raw.githubusercontent.com /main/ download is forbidden"
+                )
+            if pipe_re.search(joined):
+                errors.append(
+                    f"{rel}:{lineno}: unverified 'curl | bash/sh' pipeline is forbidden"
+                )
+
+
+def check_action_yml_no_unverified_curl_pipe_bash(errors: list[str], root: Path = ROOT) -> None:
+    action_path = root / "action" / "action.yml"
+    if not action_path.is_file():
+        return
+    pipe_re = re.compile(r"\bcurl\b[^#]*\|\s*(?:env\s+)?(?:ba)?sh\b")
+    for lineno, joined in _join_shell_continuations(action_path.read_text(encoding="utf-8")):
+        if pipe_re.search(joined):
+            errors.append(
+                f"action/action.yml:{lineno}: unverified 'curl | bash/sh' pipeline is forbidden"
+            )
+
+
 def main() -> int:
     errors: list[str] = []
     check_rust_toolchain_and_cargo(errors)
     check_direct_dependency_usage(errors)
     check_dockerfiles(errors)
     check_yaml_and_workflows(errors)
+    check_checkout_persist_credentials(errors)
+    check_release_workflow_hardening(errors)
+    check_scripts_no_unpinned_curl_pipe_bash(errors)
+    check_action_yml_no_unverified_curl_pipe_bash(errors)
     check_dependabot(errors)
     check_docs_and_agents(errors)
     check_feature_matrix_parity(errors)
@@ -1342,6 +1499,8 @@ def main() -> int:
     print("ok   direct dependency usage (normal dependencies have scanned non-test-file references)")
     print("ok   Dockerfiles (digest-pinned, non-floating tags, Debian 13+ distroless, consistent rust:*-alpine)")
     print("ok   GitHub workflows & action.yml (40-char SHA pins, permissions: {}, manual release/bench triggers)")
+    print("ok   checkout persist-credentials: false & release workflow hardening")
+    print("ok   scripts/*.sh & action/action.yml (no unpinned /main/ downloads or curl | bash)")
     print("ok   .github/dependabot.yml (cargo, github-actions, docker ecosystems complete)")
     print("ok   active docs & AGENTS.md (no stale hardcoded versions, build-safety & toolchain rules documented)")
     print("ok   feature-matrix parity (loadbench-cli [features], justfile, .github/workflows/ci.yml)")

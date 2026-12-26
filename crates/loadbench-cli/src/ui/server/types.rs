@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::super::oidc::{UiOidcVerifier, UiTlsConfig};
 
 /// CLI arguments for `loadbench ui`.
-#[derive(Debug, Clone, clap::Args)]
+#[derive(Clone, clap::Args)]
 pub struct UiArgs {
     /// Socket address to bind the dashboard HTTP server to.
     #[arg(long, default_value = "127.0.0.1:9090", value_name = "ADDR")]
@@ -226,8 +226,40 @@ pub struct RunSummaryEntry {
     pub report: RunReport,
 }
 
+impl std::fmt::Debug for UiArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiArgs")
+            .field("bind", &self.bind)
+            .field("runs_dir", &self.runs_dir)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_origins", &self.allow_origins)
+            .field("policy", &self.policy)
+            .field("max_rps", &self.max_rps)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("attach", &self.attach)
+            .field("ca", &self.ca)
+            .field("cert", &self.cert)
+            .field("key", &self.key)
+            .field("ca_pin", &self.ca_pin)
+            .field("run_id", &self.run_id)
+            .field("tui", &self.tui)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("jwks_url", &self.jwks_url)
+            .field("oidc_audience", &self.oidc_audience)
+            .field("oidc_role_claim", &self.oidc_role_claim)
+            .finish()
+    }
+}
+
 /// Security and runtime configuration for the dashboard HTTP server.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DashboardConfig {
     pub bind: SocketAddr,
     pub runs_dir: PathBuf,
@@ -241,6 +273,25 @@ pub struct DashboardConfig {
     pub allow_insecure_http: bool,
     /// OIDC bearer verifier (`--oidc-issuer`/`--jwks-url`/`--oidc-audience`).
     pub oidc: Option<Arc<UiOidcVerifier>>,
+}
+
+impl std::fmt::Debug for DashboardConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardConfig")
+            .field("bind", &self.bind)
+            .field("runs_dir", &self.runs_dir)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("policy", &self.policy)
+            .field("tls", &self.tls)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("oidc", &self.oidc)
+            .finish()
+    }
 }
 
 /// TLS / OIDC options for [`super::build_dashboard_config`].

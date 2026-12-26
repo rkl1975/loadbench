@@ -42,12 +42,23 @@ pub struct ValidatedDocument {
 
 /// Result of full spec validation including `${ENV_VAR}` interpolation, scalar coercion,
 /// post-coercion schema re-validation, and typed [`Spec`] deserialization.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ValidatedSpec {
     pub document: ValidatedDocument,
     pub spec: Option<Spec>,
     pub has_unresolved_env: bool,
     pub resolved_secrets: Vec<String>,
+}
+
+impl std::fmt::Debug for ValidatedSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedSpec")
+            .field("document", &"<redacted>")
+            .field("spec", &self.spec.as_ref().map(|_| "<redacted>"))
+            .field("has_unresolved_env", &self.has_unresolved_env)
+            .field("resolved_secrets", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Errors produced during spec loading and validation (mapped to CLI exit code `3`).

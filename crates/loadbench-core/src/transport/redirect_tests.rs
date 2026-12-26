@@ -539,3 +539,122 @@ async fn redirect_blocks_nat64_metadata_target() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_explicit_host_and_same_origin_keeps_it() {
+    let from = Url::parse("https://start.internal/a").unwrap();
+    let cross = Url::parse("https://target.internal/b").unwrap();
+    let same = Url::parse("https://start.internal/b").unwrap();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::HOST, "internal.vhost.local".parse().unwrap());
+    let hop = prepare_redirect_hop(&mut headers, &Method::GET, &from, &cross, b"", None)
+        .await
+        .unwrap();
+    assert_eq!(hop, RedirectHop::CrossOrigin);
+    assert!(!headers.contains_key(http::header::HOST));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::HOST, "internal.vhost.local".parse().unwrap());
+    let hop = prepare_redirect_hop(&mut headers, &Method::GET, &from, &same, b"", None)
+        .await
+        .unwrap();
+    assert_eq!(hop, RedirectHop::SameOrigin);
+    assert_eq!(
+        headers.get(http::header::HOST).unwrap(),
+        "internal.vhost.local"
+    );
+
+    // End-to-end: explicit Host header is rewritten to the new origin on cross-origin redirect.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let target_seen_c = Arc::clone(&target_seen);
+    let target_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = target_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            *target_seen_c.lock().unwrap() =
+                String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = origin_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://target.internal:{}/final\r\nContent-Length: 0\r\n\r\n",
+                target_addr.port()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut records = HashMap::new();
+    records.insert(
+        "start.internal".to_string(),
+        vec!["127.0.0.1".parse().unwrap()],
+    );
+    records.insert(
+        "target.internal".to_string(),
+        vec!["127.0.0.1".parse().unwrap()],
+    );
+    let dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, records));
+    let pool =
+        TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+    let policy = SsrfPolicy {
+        allow_loopback: Some(vec![origin_addr.port(), target_addr.port()]),
+        ..Default::default()
+    };
+    let mut req_headers = HeaderMap::new();
+    req_headers.insert(http::header::HOST, "internal.vhost.local".parse().unwrap());
+    let req = TransportRequest {
+        method: Method::GET,
+        uri: format!("http://start.internal:{}/start", origin_addr.port())
+            .parse::<Uri>()
+            .unwrap(),
+        headers: req_headers,
+        body: RequestBody::Empty,
+    };
+    let resp = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    origin_srv.abort();
+    target_srv.abort();
+    let seen = target_seen.lock().unwrap().clone();
+    assert!(!seen.contains("internal.vhost.local"), "{seen}");
+    assert!(
+        seen.contains(&format!("host: target.internal:{}", target_addr.port())),
+        "{seen}"
+    );
+}
+
+#[tokio::test]
+async fn execute_with_redirects_invalid_uri_scrubs_secrets() {
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::new(),
+    ));
+    let pool =
+        TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+    let policy = SsrfPolicy::default();
+    let bad_uri: Uri = "/relative?api_key=synthetic-redir-key".parse().unwrap();
+    let req = TransportRequest {
+        method: Method::GET,
+        uri: bad_uri,
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let err = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("synthetic-redir-key"), "{msg}");
+}

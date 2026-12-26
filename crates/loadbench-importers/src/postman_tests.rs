@@ -464,3 +464,27 @@ fn postman_structured_query_escapes_hash_and_preserves_trailing_params_and_env_v
     )
     .expect("generated YAML must pass validation");
 }
+
+#[test]
+fn postman_import_file_enforces_size_cap_and_allows_valid_file() {
+    let dir = std::env::temp_dir().join(format!("loadbench_postman_cap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let big = dir.join("big.json");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(crate::common::MAX_IMPORTER_FILE_BYTES + 1)
+        .unwrap();
+    let err = import_postman_file(&big).unwrap_err();
+    assert!(err.to_string().contains("maximum size"), "{err}");
+
+    let ok = dir.join("ok.json");
+    std::fs::write(
+        &ok,
+        r#"{"info":{"name":"t"},"item":[{"name":"ping","request":{"method":"GET","url":"https://api.example.com/ping"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(import_postman_file(&ok).unwrap().imported_steps, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

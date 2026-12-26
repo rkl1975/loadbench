@@ -227,5 +227,95 @@ priority = 1
         self.assertNotIn("'''", stripped)
 
 
+class CheckHygieneSecurityHardeningTests(unittest.TestCase):
+    def test_live_repo_security_hardening_checks_pass(self) -> None:
+        mod = _load_hygiene()
+        errors: list[str] = []
+        mod.check_checkout_persist_credentials(errors, REPO_ROOT)
+        mod.check_release_workflow_hardening(errors, REPO_ROOT)
+        mod.check_scripts_no_unpinned_curl_pipe_bash(errors, REPO_ROOT)
+        mod.check_action_yml_no_unverified_curl_pipe_bash(errors, REPO_ROOT)
+        self.assertEqual(errors, [])
+
+    def test_checkout_persist_credentials_rejects_missing_and_allows_explicit_token(self) -> None:
+        mod = _load_hygiene()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write(
+                root,
+                ".github/workflows/bad.yml",
+                "jobs:\n"
+                "  a:\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@0000000000000000000000000000000000000000 # v1\n"
+                "      - uses: actions/checkout@0000000000000000000000000000000000000000 # v1\n"
+                "        with:\n"
+                "          persist-credentials: false\n"
+                "      - uses: actions/checkout@0000000000000000000000000000000000000000 # v1\n"
+                "        with:\n"
+                "          token: ${{ secrets.TAP_TOKEN }}\n",
+            )
+            errors: list[str] = []
+            mod.check_checkout_persist_credentials(errors, root)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("bad.yml:4", errors[0])
+
+    def test_release_workflow_hardening_catches_regressions(self) -> None:
+        mod = _load_hygiene()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write(
+                root,
+                ".github/workflows/stage.yml",
+                'if not re.fullmatch(r"[0-9A-Za-z._-]+", stage_tag):\n    sys.exit(1)\n',
+            )
+            _write(
+                root,
+                ".github/workflows/release.yml",
+                "env:\n"
+                "  STAGE_TAG_REGEXP: '^[0-9A-Za-z._-]+$'\n"
+                "jobs:\n"
+                "  promote:\n"
+                "    permissions:\n"
+                "      attestations: write\n"
+                "    steps:\n"
+                "      - run: gh release download \"${STAGE_TAG}\" --repo \"${REPO}\"\n"
+                "      - name: Cosign sign-blob tarballs\n"
+                "        if: ${{ !github.event.repository.private }}\n"
+                "        run: echo sign\n",
+            )
+            errors: list[str] = []
+            mod.check_release_workflow_hardening(errors, root)
+            self.assertTrue(any("stage.yml" in e for e in errors), errors)
+            self.assertTrue(any("STAGE_TAG_REGEXP" in e for e in errors), errors)
+            self.assertTrue(any("gh release download" in e for e in errors), errors)
+            self.assertTrue(any("attestations: write" in e for e in errors), errors)
+            self.assertTrue(any("inputs.dry_run != true" in e for e in errors), errors)
+
+    def test_scripts_and_action_reject_unpinned_curl_pipe_bash(self) -> None:
+        mod = _load_hygiene()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write(
+                root,
+                "scripts/bad.sh",
+                "#!/usr/bin/env bash\n"
+                "curl -fsSL https://raw.githubusercontent.com/org/repo/main/install.sh \\\n"
+                "  | bash\n",
+            )
+            _write(
+                root,
+                "action/action.yml",
+                "run: |\n  curl -fsSL https://example.com/install.sh \\\n    | bash -s --\n",
+            )
+            s_errs: list[str] = []
+            a_errs: list[str] = []
+            mod.check_scripts_no_unpinned_curl_pipe_bash(s_errs, root)
+            mod.check_action_yml_no_unverified_curl_pipe_bash(a_errs, root)
+            self.assertTrue(any("/main/" in e for e in s_errs), s_errs)
+            self.assertTrue(any("curl | bash" in e for e in s_errs), s_errs)
+            self.assertEqual(len(a_errs), 1, a_errs)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,8 +87,11 @@ impl SecurityConfig {
         }
         // EventSource cannot send headers: the SSE stream alone also accepts the
         // HttpOnly SameSite=Strict cookie minted by an authenticated /api/session.
-        if first.is_none() && sse_route && self.sse_cookie_matches(headers) {
-            return Ok((Role::Viewer, None));
+        if first.is_none()
+            && sse_route
+            && let Some(exp) = self.sse_cookie_auth(headers)
+        {
+            return Ok((Role::Viewer, exp));
         }
         Err(AuthFailure::Unauthorized(
             "missing or invalid bearer token".to_string(),
@@ -109,11 +112,11 @@ impl SecurityConfig {
             .any(|allowed| allowed.eq_ignore_ascii_case(origin))
     }
 
-    /// `true` when a `Cookie` header carries the static [`SSE_COOKIE_NAME`] ticket or a
-    /// per-session ticket whose OIDC token has not yet expired.
-    fn sse_cookie_matches(&self, headers: &HeaderMap) -> bool {
+    /// Return `Some(None)` for the static [`SSE_COOKIE_NAME`] ticket, or `Some(Some(exp))` for
+    /// a per-session ticket whose OIDC token has not yet expired.
+    fn sse_cookie_auth(&self, headers: &HeaderMap) -> Option<Option<i64>> {
         let now = unix_now();
-        headers
+        for value in headers
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
@@ -123,12 +126,18 @@ impl SecurityConfig {
                     .strip_prefix(SSE_COOKIE_NAME)
                     .and_then(|rest| rest.strip_prefix('='))
             })
-            .any(|value| {
-                let value = value.trim();
-                (!self.sse_ticket.is_empty()
-                    && constant_time_eq(value.as_bytes(), self.sse_ticket.as_bytes()))
-                    || self.sse_sessions.is_valid(value, now)
-            })
+        {
+            let value = value.trim();
+            if !self.sse_ticket.is_empty()
+                && constant_time_eq(value.as_bytes(), self.sse_ticket.as_bytes())
+            {
+                return Some(None);
+            }
+            if let Some(exp) = self.sse_sessions.expiry(value, now) {
+                return Some(Some(exp));
+            }
+        }
+        None
     }
 }
 

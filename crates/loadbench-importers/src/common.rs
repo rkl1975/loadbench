@@ -2,8 +2,73 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::Path;
 
 use serde_json::Value;
+
+/// Default maximum local file size accepted by HAR and Postman importers (16 MiB).
+pub(crate) const MAX_IMPORTER_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    NotRegularFile,
+    TooLarge { max_bytes: u64 },
+    Io(std::io::Error),
+}
+
+/// Read a regular UTF-8 file from disk up to `max_bytes`.
+///
+/// Checks `metadata(path)?.is_file()` before opening so Unix FIFOs cannot block indefinitely,
+/// re-checks `is_file()` and `len()` on the opened descriptor to close TOCTOU swaps, and bounds
+/// the read with `take(max_bytes + 1)` to catch growing or pseudo-files.
+pub(crate) fn read_bounded_utf8_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, BoundedReadError> {
+    if !std::fs::metadata(path)
+        .map_err(BoundedReadError::Io)?
+        .is_file()
+    {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    let file = std::fs::File::open(path).map_err(BoundedReadError::Io)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    String::from_utf8(buf)
+        .map_err(|e| BoundedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+impl BoundedReadError {
+    pub(crate) fn into_io(self, path: &Path) -> std::io::Error {
+        match self {
+            Self::NotRegularFile => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("'{}' is not a regular file", path.display()),
+            ),
+            Self::TooLarge { max_bytes } => std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "'{}' exceeds maximum size of {max_bytes} bytes",
+                    path.display()
+                ),
+            ),
+            Self::Io(err) => err,
+        }
+    }
+}
 
 use super::curl::{
     HttpMethod, env_var_name, rewrite_sensitive_header, write_yaml_value, yaml_quote,

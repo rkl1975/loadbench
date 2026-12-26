@@ -25,6 +25,8 @@
 mod plan;
 mod runtime;
 
+#[cfg(feature = "object-store")]
+pub(crate) use plan::check_offsets;
 pub use plan::{FeederShard, FeederShardPlan, MAX_SHARD_WORKERS, worker_seed};
 pub(crate) use runtime::{ShardPick, ShardRuntime};
 

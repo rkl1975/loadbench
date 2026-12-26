@@ -51,6 +51,9 @@ pub struct SidecarIndex {
     pub offsets: Vec<u64>,
 }
 
+/// Maximum byte length of a single buffered line while indexing a remote feeder object.
+pub(crate) const MAX_REMOTE_SIDECAR_LINE_BYTES: usize = 1024 * 1024;
+
 impl SidecarIndex {
     /// Serialize the `.idx` sidecar into its compact binary representation.
     pub fn encode(&self) -> Result<Vec<u8>, FeederError> {
@@ -105,7 +108,13 @@ impl SidecarIndex {
             }
         };
         let file_len = u64::from_le_bytes(bytes[9..17].try_into().expect("8 bytes"));
-        let row_count = u64::from_le_bytes(bytes[17..25].try_into().expect("8 bytes")) as usize;
+        let row_count = usize::try_from(u64::from_le_bytes(
+            bytes[17..25].try_into().expect("8 bytes"),
+        ))
+        .map_err(|_| FeederError::InvalidIndex {
+            path: path.to_path_buf(),
+            detail: "row count overflow".to_string(),
+        })?;
         let header_len = u32::from_le_bytes(bytes[25..29].try_into().expect("4 bytes")) as usize;
 
         let header_end =
@@ -159,6 +168,12 @@ impl SidecarIndex {
         for &chunk in offset_chunks {
             offsets.push(u64::from_le_bytes(chunk));
         }
+        crate::feeders::shard::check_offsets(&offsets, file_len).map_err(|detail| {
+            FeederError::InvalidIndex {
+                path: path.to_path_buf(),
+                detail,
+            }
+        })?;
 
         Ok(Self {
             format,
@@ -285,10 +300,22 @@ pub async fn build_remote_sidecar_index_with_store(
     let mut need_csv_header = format == FeederFormat::Csv;
 
     while cursor < file_len {
-        let end = (cursor + chunk).min(file_len);
+        let end = cursor.saturating_add(chunk).min(file_len);
         let bytes = store.get_range(cursor, end).await?;
         if bytes.is_empty() {
             break;
+        }
+        let first_seg = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len());
+        if carry.len().saturating_add(first_seg) > MAX_REMOTE_SIDECAR_LINE_BYTES {
+            return Err(FeederError::InvalidIndex {
+                path: path_buf,
+                detail: format!(
+                    "remote feeder line exceeds maximum length ({MAX_REMOTE_SIDECAR_LINE_BYTES} bytes)"
+                ),
+            });
         }
         carry.extend_from_slice(&bytes);
         cursor = end;
@@ -308,7 +335,15 @@ pub async fn build_remote_sidecar_index_with_store(
                 .position(|&b| b == b'\n')
                 .map_or(split_at, |rel| pos + rel + 1);
             let line = &carry[pos..line_end];
-            let line_offset = carry_start_offset + pos as u64;
+            if line.len() > MAX_REMOTE_SIDECAR_LINE_BYTES {
+                return Err(FeederError::InvalidIndex {
+                    path: path_buf,
+                    detail: format!(
+                        "remote feeder line exceeds maximum length ({MAX_REMOTE_SIDECAR_LINE_BYTES} bytes)"
+                    ),
+                });
+            }
+            let line_offset = carry_start_offset.saturating_add(pos as u64);
             pos = line_end;
 
             if line.iter().all(|b| b.is_ascii_whitespace()) {
@@ -323,7 +358,15 @@ pub async fn build_remote_sidecar_index_with_store(
         }
 
         carry.drain(..split_at);
-        carry_start_offset += split_at as u64;
+        if carry.len() > MAX_REMOTE_SIDECAR_LINE_BYTES {
+            return Err(FeederError::InvalidIndex {
+                path: path_buf,
+                detail: format!(
+                    "remote feeder line exceeds maximum length ({MAX_REMOTE_SIDECAR_LINE_BYTES} bytes)"
+                ),
+            });
+        }
+        carry_start_offset = carry_start_offset.saturating_add(split_at as u64);
     }
 
     if format == FeederFormat::Csv && headers.is_empty() {

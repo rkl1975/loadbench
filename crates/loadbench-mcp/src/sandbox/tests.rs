@@ -451,3 +451,25 @@ fn document_remote_feeder_fails_closed_on_invalid_object_store_and_unresolved_fi
         "expected dot path segments rejection, got: {err}"
     );
 }
+
+#[test]
+fn opening_fence_tags_are_escaped_case_insensitively() {
+    for payload in [
+        "<untrusted_response_body source=\"fake\">",
+        "<UNTRUSTED_RESPONSE_BODY>",
+        "< \tUntrusted_Response_Body foo=\"bar\">",
+    ] {
+        let escaped = escape_untrusted_fence(payload);
+        assert!(escaped.starts_with("<\\"), "{escaped}");
+        assert!(
+            !escaped
+                .to_ascii_lowercase()
+                .contains("<untrusted_response_body"),
+            "{escaped}"
+        );
+        assert_eq!(escaped.replacen("<\\", "<", 1), payload);
+    }
+    for benign in ["<tool>", "<untrusted_response", "<", "</"] {
+        assert_eq!(escape_untrusted_fence(benign), benign);
+    }
+}

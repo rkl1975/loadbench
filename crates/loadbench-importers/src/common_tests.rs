@@ -59,3 +59,24 @@ fn shared_naming_helpers_preserve_exact_empty_fallbacks() {
     assert_eq!(deduplicate_name("op", &mut used), "op_2");
     assert_eq!(deduplicate_name("op", &mut used), "op_3");
 }
+
+#[test]
+fn read_bounded_utf8_file_rejects_directory_and_oversized_files() {
+    let dir = std::env::temp_dir().join(format!("loadbench_bounded_read_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    assert!(matches!(
+        read_bounded_utf8_file(&dir, 64),
+        Err(BoundedReadError::NotRegularFile)
+    ));
+    let ok = dir.join("ok.txt");
+    std::fs::write(&ok, "hello").unwrap();
+    assert_eq!(read_bounded_utf8_file(&ok, 5).unwrap(), "hello");
+    assert!(matches!(
+        read_bounded_utf8_file(&ok, 4),
+        Err(BoundedReadError::TooLarge { max_bytes: 4 })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -59,7 +59,7 @@ Usage: loadbench run [OPTIONS] [SPEC]
 | `--tui` | `false` | Enable live `ratatui` TUI (automatically enabled on interactive TTYs when built with `tui`; auto-disabled if stdout/stderr is non-TTY). Interactive: `+`/`-` rate, `p` pause/resume, `1`–`4`/`Tab` views, `x` stop, `q` quit, Ctrl+C interrupt (exit `130`) (see [Integrations §3](./integrations.md#3-live-terminal-ui---tui)) |
 | `--no-tui` | `false` | Explicitly disable live TUI even on a TTY |
 | `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
-| `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
+| `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise; warns at startup if `auth_token` is set over plain HTTP) |
 | `--repeat <N>` | `1` | Run the scenario `N` times back to back; every run is recorded in `RunReport.repeat_runs` (input for `loadbench compare`). The report summary is taken from the median-p95 run; exit is `130` if `SIGINT` arrived (during a run or a `--cooldown`), else `2` if any run aborted (`abort_on` / cost cap), else `1` if any run failed thresholds. Stops early (with a warning) once the operator `max_duration` is reached |
 | `--cooldown <DURATION>` | `0s` | Pause between repeats (e.g. `5s`, `500ms`) |
 | `--runs-dir <DIR>` | none | Persist the run report into a `RunHistoryStore` directory |
@@ -90,7 +90,7 @@ Usage: loadbench schedule [OPTIONS] [SPEC]
 | `--max-cost-usd <USD>` | none | LLM spend cap per scheduled run (`--features llm`); exact nano-USD, `min`-intersected with `--policy` / spec; a run that reaches it stops gracefully with exit `2` |
 | `--min-samples <N>` | `100` | Minimum sample count before evaluating `baseline_diff` thresholds |
 | `--tls-ca <PATH>` | none | Optional PEM-encoded CA certificate bundle to trust for HTTPS/gRPC/WS/SSE/HTTP3 targets |
-| `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise) |
+| `--allow-non-loopback-metrics` | `false` | Allow `telemetry.metrics_server.bind` on non-loopback addresses (exits `3` otherwise; warns at startup if `auth_token` is set over plain HTTP) |
 
 ---
 
@@ -367,7 +367,7 @@ Usage: loadbench coordinator [OPTIONS]
 - `--allow-hosts <ALLOW_HOSTS>` — Override allowed target/telemetry hosts (comma-separated)
 - `--allow-loopback` — Allow loopback targets/collectors (`127.0.0.0/8`, `::1`)
 - `--allow-private-cidrs` — Allow private RFC1918 / ULA / CGNAT CIDRs
-- `--allow-non-loopback-metrics` — Allow `telemetry.metrics_server.bind` on non-loopback addresses
+- `--allow-non-loopback-metrics`: Allow `telemetry.metrics_server.bind` on non-loopback addresses (warns at startup if `auth_token` is set over plain HTTP)
 - `--min-workers <N>` (default `1`) — Minimum number of workers required before starting `--spec` pre-flight and dispatch
 - `--connections <N>` — Total gRPC/WS connections to shard across workers. Within a worker, a mixed spec splits its share evenly across distinct gRPC/WS targets (at least one connection per target).
 - `--tls-ca <PATH>` — Optional PEM-encoded CA certificate bundle to trust for target/collector/reflection TLS

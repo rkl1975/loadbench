@@ -364,6 +364,27 @@ fn yaml_parser_enforces_size_cap_doc_count_and_non_string_keys() {
         "{err}"
     );
 
+    let oversized_json = format!(
+        "{{\"x\":\"{}\"}}",
+        "a".repeat(loadbench_core::config::MAX_YAML_BYTES + 1)
+    );
+    let err = import_openapi_str(&oversized_json).unwrap_err();
+    assert!(
+        matches!(err, OpenApiImportError::InvalidSpec(ref msg) if msg.contains("maximum size")),
+        "{err}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("loadbench_openapi_cap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.json");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(loadbench_core::config::MAX_YAML_BYTES as u64 + 1)
+        .unwrap();
+    let err = import_openapi_file(&big).unwrap_err();
+    assert!(err.to_string().contains("maximum size"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
     let multi_doc = "openapi: '3.0.3'\n---\nopenapi: '3.0.3'\n";
     let err = import_openapi_str(multi_doc).unwrap_err();
     assert!(

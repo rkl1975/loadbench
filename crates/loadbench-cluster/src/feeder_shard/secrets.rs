@@ -132,6 +132,10 @@ pub fn inject_feeder_object_store_secrets(
     for entry in entries {
         if !entry.value.is_empty() {
             redactor.add_global_secret(&entry.value);
+            let trimmed = entry.value.trim();
+            if !trimmed.is_empty() && trimmed != entry.value {
+                redactor.add_global_secret(trimmed);
+            }
         }
     }
     let mut files = BTreeMap::new();
@@ -266,5 +270,9 @@ fn taint_feeder_credentials(
         && !text.is_empty()
     {
         redactor.add_global_secret(text);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed != text {
+            redactor.add_global_secret(trimmed);
+        }
     }
 }

@@ -24,7 +24,7 @@ pub enum RedirectHop {
 /// Prepare `headers` for the redirect hop `from -> to` (shared by
 /// [`execute_with_redirects`] and object-store range readers).
 ///
-/// * Cross-origin: removes every [`is_sensitive_header_name`] header (`authorization`,
+/// * Cross-origin: removes `Host` and every [`is_sensitive_header_name`] header (`authorization`,
 ///   `cookie`, `x-amz-*`, `x-ms-*`, provider API keys, ...). Callers must not sign the hop.
 /// * Same-origin with `signer`: strips prior SigV4 headers ([`strip_sigv4_headers`]) and
 ///   re-signs against `to` with `method` / `body` (payload SHA-256). An existing `Host`
@@ -44,13 +44,13 @@ pub async fn prepare_redirect_hop(
 ) -> Result<RedirectHop, TransportError> {
     if is_cross_origin(from, to) {
         strip_sensitive_headers(headers);
+        headers.remove(http::header::HOST);
         return Ok(RedirectHop::CrossOrigin);
     }
     if let Some(signer) = signer {
-        let to_uri: Uri = to
-            .as_str()
-            .parse()
-            .map_err(|_| TransportError::InvalidUri(to.to_string()))?;
+        let to_uri: Uri = to.as_str().parse().map_err(|_| {
+            TransportError::InvalidUri(crate::safety::Redactor::new().scrub_url(to.as_str()))
+        })?;
         strip_sigv4_headers(headers);
         signer.sign(method, &to_uri, headers, body).await?;
     }
@@ -82,8 +82,11 @@ pub async fn execute_with_redirects(
     policy: &SsrfPolicy,
 ) -> Result<TransportResponse, TransportError> {
     let mut current_req = req;
-    let mut current_url = Url::parse(&current_req.uri.to_string())
-        .map_err(|_| TransportError::InvalidUri(current_req.uri.to_string()))?;
+    let mut current_url = Url::parse(&current_req.uri.to_string()).map_err(|_| {
+        TransportError::InvalidUri(
+            crate::safety::Redactor::new().scrub_url(&current_req.uri.to_string()),
+        )
+    })?;
     policy.validate_url_pre_dns(&current_url)?;
 
     let mut hop = 0usize;
@@ -113,10 +116,9 @@ pub async fn execute_with_redirects(
 
         hop += 1;
         let next_url = policy.validate_redirect_url(&current_url, location, hop)?;
-        let next_uri: Uri = next_url
-            .as_str()
-            .parse()
-            .map_err(|_| TransportError::InvalidUri(next_url.to_string()))?;
+        let next_uri: Uri = next_url.as_str().parse().map_err(|_| {
+            TransportError::InvalidUri(crate::safety::Redactor::new().scrub_url(next_url.as_str()))
+        })?;
 
         let (next_method, next_body) = match resp.status {
             StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND

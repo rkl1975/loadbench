@@ -19,11 +19,37 @@ use crate::transport::{
 use super::encode::encode_otlp_metrics_protobuf;
 
 /// Configuration for OTLP/HTTP protobuf metric export.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OtlpConfig {
     pub endpoint: String,
     pub headers: Vec<(String, String)>,
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for OtlpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct RedactedPairs<'a>(&'a [(String, String)]);
+        impl std::fmt::Debug for RedactedPairs<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list()
+                    .entries(self.0.iter().map(|(k, v)| {
+                        let shown = if crate::safety::is_sensitive_header_name(k) {
+                            "<redacted>"
+                        } else {
+                            v.as_str()
+                        };
+                        (k, shown)
+                    }))
+                    .finish()
+            }
+        }
+        let endpoint = Redactor::new().scrub_url(&self.endpoint);
+        f.debug_struct("OtlpConfig")
+            .field("endpoint", &endpoint)
+            .field("headers", &RedactedPairs(&self.headers))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl OtlpConfig {

@@ -156,10 +156,43 @@ elif [[ "${OS}" == "Linux" ]]; then
     esac
   done
 
-  # Ensure cargo-binstall for fast prebuilt binary installs (avoids slow source builds)
+  # Ensure cargo-binstall via pinned, SHA-256-verified release archive (avoids unpinned pipe-to-shell).
   if ! have cargo-binstall; then
-    curl -L --proto '=https' --tlsv1.2 -sSf \
-      https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+    BINSTALL_VERSION="v1.31.0"
+    case "${ARCH}" in
+      x86_64|amd64)
+        BINSTALL_ARCHIVE="cargo-binstall-x86_64-unknown-linux-musl.tgz"
+        BINSTALL_SHA256="de50c507b1af1c336d4d2f509af572a432a635d5555168d9990648a537ad4e1a"
+        ;;
+      aarch64|arm64)
+        BINSTALL_ARCHIVE="cargo-binstall-aarch64-unknown-linux-musl.tgz"
+        BINSTALL_SHA256="73c7779ddadec62e9186622613e2ac6c3afa5501b7dfbbefe06c095e053a54b9"
+        ;;
+      riscv64)
+        BINSTALL_ARCHIVE="cargo-binstall-riscv64gc-unknown-linux-musl.tgz"
+        BINSTALL_SHA256="224686ed5dc9740b05531d5ab9462ea5b2338ac9be54fab43392b817f3f198d6"
+        ;;
+      *)
+        echo "Unsupported Linux architecture for pinned cargo-binstall download: ${ARCH}" >&2
+        exit 1
+        ;;
+    esac
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "${TMP_DIR}"' EXIT
+    BINSTALL_URL="https://github.com/cargo-bins/cargo-binstall/releases/download/${BINSTALL_VERSION}/${BINSTALL_ARCHIVE}"
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout 20 --max-time 600 \
+      -o "${TMP_DIR}/${BINSTALL_ARCHIVE}" \
+      "${BINSTALL_URL}"
+    printf '%s  %s\n' "${BINSTALL_SHA256}" "${TMP_DIR}/${BINSTALL_ARCHIVE}" | sha256sum -c -
+    tar -xzf "${TMP_DIR}/${BINSTALL_ARCHIVE}" -C "${TMP_DIR}"
+    if [[ ! -f "${TMP_DIR}/cargo-binstall" || -L "${TMP_DIR}/cargo-binstall" ]]; then
+      echo "cargo-binstall archive did not contain a regular non-symlink binary" >&2
+      exit 1
+    fi
+    BIN_DIR="${CARGO_HOME:-${HOME}/.cargo}/bin"
+    mkdir -p "${BIN_DIR}"
+    install -m 0755 "${TMP_DIR}/cargo-binstall" "${BIN_DIR}/cargo-binstall"
   fi
 
   BINSTALL_PKGS=()
@@ -178,7 +211,9 @@ elif [[ "${OS}" == "Linux" ]]; then
   if ! have mold && ! have lld && ! have ld.lld && have apt-get && [[ "$(id -u)" -eq 0 || -n "$(command -v sudo || true)" ]]; then
     SUDO=""
     [[ "$(id -u)" -ne 0 ]] && SUDO="sudo"
-    ${SUDO} apt-get update -qq && ${SUDO} apt-get install -y -qq lld || true
+    if ${SUDO} apt-get update -qq; then
+      ${SUDO} apt-get install -y -qq lld || true
+    fi
   fi
 fi
 

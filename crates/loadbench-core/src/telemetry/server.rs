@@ -39,7 +39,7 @@ impl MetricsServer {
     }
 
     /// Bind and start serving `GET /metrics` on `addr` with optional Bearer token authentication
-    /// verified in constant time via `ring::constant_time::verify_slices_are_equal`.
+    /// verified in constant time via [`crate::util::crypto::constant_time_eq`].
     pub async fn bind_with_auth(
         addr: SocketAddr,
         snapshot: Arc<RwLock<TelemetrySnapshot>>,
@@ -64,6 +64,11 @@ impl MetricsServer {
     ) -> Result<Self, TelemetryError> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
+        if let Some(warning) =
+            cleartext_non_loopback_auth_warning(local_addr, auth_token.as_deref())
+        {
+            eprintln!("warning: {warning}");
+        }
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let auth_token = auth_token.map(Arc::<str>::from);
         let conn_limit = Arc::new(Semaphore::new(max_connections.max(1)));
@@ -133,14 +138,35 @@ impl MetricsServer {
     }
 }
 
+/// Return a startup warning when `/metrics` binds plain HTTP on a non-loopback address with
+/// Bearer `auth_token` configured (never includes the token value).
+pub(crate) fn cleartext_non_loopback_auth_warning(
+    addr: SocketAddr,
+    auth_token: Option<&str>,
+) -> Option<String> {
+    if crate::safety::canonicalize_ip(addr.ip()).is_loopback() {
+        return None;
+    }
+    auth_token.is_some_and(|t| !t.trim().is_empty()).then(|| {
+        format!(
+            "/metrics is serving plain HTTP on non-loopback address {addr} with Bearer auth_token; \
+             tokens travel in cleartext unless terminated behind TLS or a service mesh"
+        )
+    })
+}
+
 fn verify_bearer_auth(headers: &HeaderMap, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    let Some(raw) = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Some(raw) = first.to_str().ok() else {
         return false;
     };
     let trimmed = raw.trim();
@@ -158,8 +184,7 @@ fn verify_bearer_auth(headers: &HeaderMap, expected: &str) -> bool {
     if provided.is_empty() {
         return false;
     }
-    #[allow(deprecated)]
-    ring::constant_time::verify_slices_are_equal(expected.as_bytes(), provided.as_bytes()).is_ok()
+    crate::util::crypto::constant_time_eq(expected.as_bytes(), provided.as_bytes())
 }
 
 async fn handle_metrics_request(

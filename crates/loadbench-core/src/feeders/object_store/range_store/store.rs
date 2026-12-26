@@ -378,9 +378,13 @@ impl HttpRangeStore {
                 Ok(resp.body)
             }
             StatusCode::OK => {
-                let s = start as usize;
-                let e = (end_exclusive as usize).min(resp.body.len());
-                if s >= resp.body.len() {
+                let Ok(s) = usize::try_from(start) else {
+                    return Ok(Bytes::new());
+                };
+                let e = usize::try_from(end_exclusive)
+                    .unwrap_or(usize::MAX)
+                    .min(resp.body.len());
+                if s >= resp.body.len() || s >= e {
                     Ok(Bytes::new())
                 } else {
                     Ok(resp.body.slice(s..e))

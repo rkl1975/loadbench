@@ -93,7 +93,7 @@ loadbench worker \
 | Control: `ObserveCluster`, `ScaleRate`, `Pause`, `Resume`, `Stop` | `OU=loadbench-operator` (any name from `--operators`). Worker certs are denied even if they also carry the operator OU |
 | Worker: `RegisterWorker`, `Heartbeat`, `ControlStream`, `StreamMetrics`, feeder / `ProtoBundle` streams | `OU=loadbench-worker` with `CN` equal to the worker's `worker_id`, **or** the shared pool cert `CN=loadbench-worker-pool` plus the **session token** (`x-worker-session-token`) minted at `RegisterWorker` and checked on every later call (constant-time comparison of a SHA-256 binding to the cert fingerprint) |
 
-Certificates without an `OU`, or with the wrong role, are rejected. The join token (`--token`, or `$LOADBENCH_JOIN_TOKEN` on workers) is still required in addition to the certificate.
+Certificates without an `OU`, or with the wrong role, are rejected. The join token (`$LOADBENCH_JOIN_TOKEN` on both coordinator and workers, preferred over passing `--token` on argv) is still required in addition to the certificate.
 
 ---
 

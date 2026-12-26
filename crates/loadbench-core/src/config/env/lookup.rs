@@ -53,12 +53,22 @@ pub struct EnvViolation {
 }
 
 /// Result of post-parse `${ENV_VAR}` resolution and scalar coercion.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedEnvResult {
     pub value: Value,
     pub has_unresolved: bool,
     /// Resolved values collected for error-message redaction (never logged directly).
     pub resolved_secrets: Vec<String>,
+}
+
+impl std::fmt::Debug for ResolvedEnvResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedEnvResult")
+            .field("value", &"<redacted>")
+            .field("has_unresolved", &self.has_unresolved)
+            .field("resolved_secrets", &"<redacted>")
+            .finish()
+    }
 }
 
 /// If `raw` is strictly `${VAR_NAME}` matching `[A-Z_][A-Z0-9_]*`, return `Some("VAR_NAME")`.

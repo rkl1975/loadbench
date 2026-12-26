@@ -497,3 +497,61 @@ scenarios:
     drop(occupied);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cluster_args_redact_tokens_in_debug_and_help_documents_join_token_env() {
+    use clap::Parser;
+
+    let join_secret = "synthetic-cluster-join-tok";
+    let ui_secret = "synthetic-coord-ui-tok";
+    let mut coord = base_coordinator_args("127.0.0.1:50051".parse().unwrap(), None);
+    coord.token = Some(join_secret.to_string());
+    coord.ui.ui_bearer_token = Some(ui_secret.to_string());
+
+    let ui = coord.ui.clone();
+    let worker = WorkerArgs {
+        connect: "https://127.0.0.1:50051".to_string(),
+        ca: None,
+        cert: None,
+        key: None,
+        token: Some(join_secret.to_string()),
+        ca_pin: None,
+        max_runs: None,
+        worker_id: Some("w-dbg".to_string()),
+        allow_insecure_http: false,
+        policy: None,
+        max_rps: None,
+        max_in_flight: None,
+        allow_hosts: None,
+        allow_loopback: false,
+        allow_private_cidrs: false,
+        tls_ca: None,
+        operator_strict_assets: false,
+        max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
+    };
+
+    for out in [
+        format!("{coord:?}"),
+        format!("{coord:#?}"),
+        format!("{ui:?}"),
+        format!("{ui:#?}"),
+        format!("{worker:?}"),
+        format!("{worker:#?}"),
+    ] {
+        assert!(!out.contains(join_secret), "{out}");
+        assert!(!out.contains(ui_secret), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+    }
+    assert!(format!("{worker:?}").contains("w-dbg"));
+    assert!(format!("{coord:?}").contains("cli-test-run"));
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: CoordinatorArgs,
+    }
+    let help = <Cli as clap::CommandFactory>::command()
+        .render_help()
+        .to_string();
+    assert!(help.contains("LOADBENCH_JOIN_TOKEN"), "{help}");
+}

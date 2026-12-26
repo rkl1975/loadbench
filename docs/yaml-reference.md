@@ -358,8 +358,8 @@ grpc:
 telemetry:
   region: "us-east-1"                     # Default: "local"
   metrics_server:
-    bind: "127.0.0.1:9090"                # Non-loopback requires --allow-non-loopback-metrics
-    auth_token: "${METRICS_SCRAPE_TOKEN}" # Optional Bearer auth (constant-time via ring)
+    bind: "127.0.0.1:9090"                # Non-loopback requires --allow-non-loopback-metrics (warns if auth_token is set over plain HTTP)
+    auth_token: "${METRICS_SCRAPE_TOKEN}" # Optional Bearer auth (constant-time via SHA-256 + subtle; rejects duplicate Authorization headers)
   prometheus_remote_write:
     endpoint: "https://prom.staging.example.com/api/v1/write"
     headers: { Authorization: "Bearer ${PROM_WRITE_TOKEN}" }

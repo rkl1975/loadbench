@@ -7,7 +7,7 @@ use rmcp::model::CallToolResult;
 use super::dispatch::json_text_result;
 use super::registry::{RunRegistry, RunStatus, is_terminal_status};
 use super::schemas::{RunIdParams, ScaleLoadParams, StopTestParams};
-use crate::sandbox::{McpSandbox, frame_error_records};
+use crate::sandbox::{McpSandbox, frame_error_records, frame_untrusted_error};
 
 pub(super) async fn handle_get_live_metrics(
     params: RunIdParams,
@@ -50,11 +50,13 @@ pub(super) async fn handle_get_results(
     })?;
 
     if let Some(err) = &entry.error {
+        let safe_target = loadbench_core::safety::Redactor::new().scrub_url(&entry.target);
+        let framed = frame_untrusted_error(err, "runner_error", &safe_target);
         return Ok(json_text_result(serde_json::json!({
             "run_id": entry.run_id,
             "target": entry.target,
             "status": entry.status,
-            "error": err,
+            "error": framed,
         })));
     }
 

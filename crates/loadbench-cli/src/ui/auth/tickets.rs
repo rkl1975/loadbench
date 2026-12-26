@@ -49,16 +49,24 @@ impl SseTicketStore {
         ticket
     }
 
-    /// `true` when `value` is a minted ticket whose token has not expired at `now`.
-    pub(in crate::ui) fn is_valid(&self, value: &str, now: i64) -> bool {
+    /// Return `Some(exp)` when `value` matches a minted ticket that has not expired at `now`.
+    pub(in crate::ui) fn expiry(&self, value: &str, now: i64) -> Option<i64> {
         let tickets = self
             .tickets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Constant-time compare against every live ticket (no early exit on a match).
-        tickets.iter().fold(false, |found, (ticket, exp)| {
-            found | (constant_time_eq(value.as_bytes(), ticket.as_bytes()) & (*exp > now))
-        })
+        // Constant-time compare across every live ticket (no early exit on a match).
+        let (found, matched_exp) =
+            tickets
+                .iter()
+                .fold((0u8, 0i64), |(found, out_exp), (ticket, exp)| {
+                    let is_match =
+                        constant_time_eq(value.as_bytes(), ticket.as_bytes()) & (*exp > now);
+                    let mask = u8::from(is_match).wrapping_neg();
+                    let exp_mask = i64::from(is_match).wrapping_neg();
+                    (found | mask, (out_exp & !exp_mask) | (*exp & exp_mask))
+                });
+        (found != 0).then_some(matched_exp)
     }
 }
 

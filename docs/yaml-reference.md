@@ -147,7 +147,7 @@ auth:
     token_var: "access_token"             # optional
 ```
 
-**`jwt_assertion`** — signs a JWT with a PEM private key (`ring`; `alg` is `RS256`, `ES256` or `EdDSA`). Keys are PKCS#8 PEM (RSA, EC P-256, Ed25519) or PKCS#1 RSA PEM; SEC1 `BEGIN EC PRIVATE KEY` is rejected with a clear error. With `token_url` the assertion is exchanged through the RFC 7523 `jwt-bearer` grant (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`); without it the self-signed JWT is used directly as the bearer token. `jti` is random per assertion.
+**`jwt_assertion`:** signs a JWT with a PEM private key (`ring`; `alg` is `RS256`, `ES256` or `EdDSA`). Keys are PKCS#8 PEM (RSA, EC P-256, Ed25519) or PKCS#1 RSA PEM; SEC1 `BEGIN EC PRIVATE KEY` is rejected with a clear error. With `token_url` the assertion is exchanged through the RFC 7523 `jwt-bearer` grant (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`); without it the self-signed JWT is used directly as the bearer token. `jti` is random per assertion. When backed by a reloadable `SecretFileSource`, `private_key_path` is re-read on each refresh (SHA-256 change detection, validated before swap, fail-closed on invalid replacements with exponential backoff; `kid` stays fixed across in-place rotation).
 
 ```yaml
 auth:
@@ -256,7 +256,7 @@ feeders:
 | Scheme | Auth | Default URL |
 | :--- | :--- | :--- |
 | `s3://` | SigV4 (`service: s3`, single URI encode, `UNSIGNED-PAYLOAD` / empty-body hash for GET). `credentials.source` is `static` (default with `access_key_id`), `env`, `imds` (needs `allow_metadata`) or `web_identity` (token file via `credentials_file`) | virtual-hosted `https://<bucket>.s3.amazonaws.com/<key>`, or path-style `<endpoint_url>/<bucket>/<key>` |
-| `gs://` | `Authorization: Bearer` from a service-account JSON in `credentials_file` (cached, refreshed at `expires_in * 0.8`; the token endpoint is fetched through the SSRF policy limited to the token URI host, no redirects) or a pre-minted `credentials.access_token` | `https://storage.googleapis.com/<bucket>/<object>` or `endpoint_url` |
+| `gs://` | `Authorization: Bearer` from a service-account JSON in `credentials_file` (`RS256` per GCP's SA format; cached, refreshed at `expires_in * 0.8`, reloaded in place across refreshes when backed by a reloadable `SecretFileSource` with SSRF re-validation and fail-closed backoff; the token endpoint is fetched through the SSRF policy limited to the token URI host, no redirects) or a pre-minted `credentials.access_token` | `https://storage.googleapis.com/<bucket>/<object>` or `endpoint_url` |
 | `az://` | SharedKey from `credentials.account_key`, or `credentials.sas_token` (`sv=...&sig=...`) | `https://<account>.blob.core.windows.net/<container>/<blob>` or `endpoint_url` |
 
 Rules: every `credentials` value except `source` must be an exact `${ENV_VAR}` placeholder in the spec (literal secrets are rejected by validation); `credentials_file` is read through `SecretFileSource` (jailed and pre-loaded in MCP mode, never `std::fs`); resolved credentials and signed tokens are registered with the `Redactor` and never appear in error messages. Azure AD / managed identity is not supported. `object_store` on a non-object-store path is rejected. Example: [`aws-sigv4-s3-feeder.yaml`](../examples/aws-sigv4-s3-feeder.yaml).

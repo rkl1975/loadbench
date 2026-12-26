@@ -523,8 +523,685 @@ def check_feature_matrix_parity(errors: list[str], root: Path = ROOT) -> None:
                 )
 
 
-def check_nextest_binary_parity(errors: list[str]) -> None:
-    nextest_path = ROOT / ".config" / "nextest.toml"
+def _scan_rust_strip_comments_and_strings(text: str) -> str:
+    """Replace Rust comments and string/char literals with whitespace while preserving #[path = \"...\"] values."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    in_path_attr = False
+    attr_depth = 0
+    recent_ident = ""
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br#"..."#
+        raw_start = -1
+        if ch == "r" and (nxt == '"' or nxt == "#") and not recent_ident:
+            raw_start = i + 1
+        elif ch == "b" and nxt == "r" and i + 2 < n and (text[i + 2] == '"' or text[i + 2] == "#") and not recent_ident:
+            raw_start = i + 2
+        if raw_start != -1:
+            j = raw_start
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                end_pat = '"' + ("#" * hashes)
+                end_idx = text.find(end_pat, j + 1)
+                if end_idx == -1:
+                    end_idx = n
+                else:
+                    end_idx += len(end_pat)
+                span = text[i:end_idx]
+                if in_path_attr:
+                    out.append(span)
+                else:
+                    out.append("".join("\n" if c == "\n" else " " for c in span))
+                i = end_idx
+                recent_ident = ""
+                continue
+
+        # Normal or byte string literal: "..." or b"..."
+        if ch == '"' or (ch == "b" and nxt == '"' and not recent_ident):
+            start = i
+            i += 2 if ch == "b" else 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            span = text[start:i]
+            if in_path_attr:
+                out.append(span)
+            else:
+                out.append('""')
+                out.append("\n" * span.count("\n"))
+            recent_ident = ""
+            continue
+
+        # Char literal vs lifetime (handle escaped single quote '\'' cleanly)
+        if ch == "'" and i + 2 < n:
+            if text[i + 1] == "\\":
+                j = i + 2
+                if j < n:
+                    j += 1
+                end_q = text.find("'", j)
+                if end_q != -1 and end_q - i <= 10:
+                    out.append("''")
+                    i = end_q + 1
+                    recent_ident = ""
+                    continue
+            elif text[i + 2] == "'":
+                out.append("''")
+                i += 3
+                recent_ident = ""
+                continue
+
+        if ch == "#" and nxt == "[":
+            attr_depth = 1
+            out.append("#[")
+            i += 2
+            ahead = text[i : i + 24].lstrip()
+            in_path_attr = bool(re.match(r"^(?:path\s*=|cfg\s*\()", ahead))
+            recent_ident = ""
+            continue
+
+        if attr_depth > 0:
+            if ch == "[":
+                attr_depth += 1
+            elif ch == "]":
+                attr_depth -= 1
+                if attr_depth == 0:
+                    in_path_attr = False
+
+        if ch.isalnum() or ch == "_":
+            recent_ident += ch
+        else:
+            recent_ident = ""
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        if text[idx] == open_ch:
+            depth += 1
+        elif text[idx] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _is_test_attr(attr_body: str) -> bool:
+    head = attr_body.strip().split("(", 1)[0].strip()
+    return head == "test" or head.endswith("::test")
+
+
+def _extract_path_attr(attr_body: str) -> str | None:
+    m = re.match(r'^path\s*=\s*r?(#*)"([^"]*)"\1\s*$', attr_body.strip())
+    return m.group(2) if m else None
+
+
+def _attr_is_cfg_not_feature(attr_body: str) -> bool:
+    stripped = attr_body.strip()
+    cm = re.match(r"^cfg\s*\(", stripped)
+    if not cm:
+        return False
+    close_cfg = _find_matching_delim(stripped, cm.end() - 1, "(", ")")
+    inner = stripped[cm.end() : close_cfg] if close_cfg != -1 else stripped[cm.end() :]
+    for nm in re.finditer(r"\bnot\s*\(", inner):
+        close_not = _find_matching_delim(inner, nm.end() - 1, "(", ")")
+        not_body = inner[nm.end() : close_not] if close_not != -1 else inner[nm.end() :]
+        if re.search(r'\bfeature\s*=\s*(?:r#*)?"[^"]*"', not_body):
+            return True
+    return False
+
+
+def _collect_tests_in_block(
+    text: str,
+    start: int,
+    end: int,
+    file_path: Path,
+    mod_dir: Path,
+    mod_prefix: tuple[str, ...],
+    tests: set[str],
+    visited: set[tuple[Path, tuple[str, ...], bool]],
+    *,
+    cfg_not_only: bool = False,
+    inherited_cfg_not: bool = False,
+) -> None:
+    i = start
+    pending_test = False
+    pending_cfg_not = False
+    pending_path: str | None = None
+    in_stmt = False
+
+    while i < end:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+
+        if ch == "#" and i + 1 < end and text[i + 1] == "[":
+            close_idx = _find_matching_delim(text, i + 1, "[", "]")
+            if close_idx == -1:
+                break
+            attr_body = text[i + 2 : close_idx]
+            if _is_test_attr(attr_body):
+                pending_test = True
+            if cfg_not_only and _attr_is_cfg_not_feature(attr_body):
+                pending_cfg_not = True
+            path_val = _extract_path_attr(attr_body)
+            if path_val is not None:
+                pending_path = path_val
+            i = close_idx + 1
+            continue
+
+        if ch == "#" and i + 1 < end and text[i + 1] == "!" and i + 2 < end and text[i + 2] == "[":
+            close_idx = _find_matching_delim(text, i + 2, "[", "]")
+            if close_idx == -1:
+                break
+            if cfg_not_only and _attr_is_cfg_not_feature(text[i + 3 : close_idx]):
+                inherited_cfg_not = True
+            i = close_idx + 1
+            continue
+
+        if not in_stmt:
+            slice_tail = text[i:end]
+            mod_m = re.match(
+                r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])",
+                slice_tail,
+            )
+            if mod_m:
+                mod_name, delim = mod_m.group(1), mod_m.group(2)
+                after = i + mod_m.end()
+                child_prefix = mod_prefix + (mod_name,)
+                child_cfg_not = inherited_cfg_not or pending_cfg_not
+                if delim == ";":
+                    candidates: list[tuple[Path, Path]] = []
+                    if pending_path is not None:
+                        p1 = (mod_dir / pending_path).resolve()
+                        p2 = (file_path.parent / pending_path).resolve()
+                        candidates.append((p1, p1.parent))
+                        if p2 != p1:
+                            candidates.append((p2, p2.parent))
+                    else:
+                        c1 = (mod_dir / f"{mod_name}.rs").resolve()
+                        c2 = (mod_dir / mod_name / "mod.rs").resolve()
+                        candidates.append((c1, mod_dir / mod_name))
+                        candidates.append((c2, c2.parent))
+                    for child_file, child_mod_dir in candidates:
+                        if child_file.is_file():
+                            _collect_tests_in_file(
+                                child_file,
+                                child_mod_dir,
+                                child_prefix,
+                                tests,
+                                visited,
+                                cfg_not_only=cfg_not_only,
+                                inherited_cfg_not=child_cfg_not,
+                            )
+                            break
+                    pending_test = False
+                    pending_cfg_not = False
+                    pending_path = None
+                    i = after
+                    continue
+                close_brace = _find_matching_delim(text, after - 1, "{", "}")
+                if close_brace == -1:
+                    break
+                child_mod_dir = (
+                    (mod_dir / pending_path).resolve()
+                    if pending_path is not None
+                    else mod_dir / mod_name
+                )
+                pending_test = False
+                pending_cfg_not = False
+                pending_path = None
+                _collect_tests_in_block(
+                    text,
+                    after,
+                    close_brace,
+                    file_path,
+                    child_mod_dir,
+                    child_prefix,
+                    tests,
+                    visited,
+                    cfg_not_only=cfg_not_only,
+                    inherited_cfg_not=child_cfg_not,
+                )
+                i = close_brace + 1
+                continue
+
+            fn_m = re.match(
+                r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?"
+                r"(?:extern\s+\S+\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]",
+                slice_tail,
+            )
+            if fn_m:
+                if pending_test and (not cfg_not_only or inherited_cfg_not or pending_cfg_not):
+                    tests.add("::".join(mod_prefix + (fn_m.group(1),)))
+                pending_test = False
+                pending_cfg_not = False
+                pending_path = None
+                in_stmt = True
+                i += fn_m.end() - 1
+                continue
+
+        if ch == "{":
+            close_brace = _find_matching_delim(text, i, "{", "}")
+            if close_brace == -1:
+                break
+            pending_test = False
+            pending_cfg_not = False
+            pending_path = None
+            in_stmt = False
+            i = close_brace + 1
+            continue
+        if ch == "(":
+            close_paren = _find_matching_delim(text, i, "(", ")")
+            if close_paren == -1:
+                break
+            i = close_paren + 1
+            continue
+        if ch == ";":
+            pending_test = False
+            pending_cfg_not = False
+            pending_path = None
+            in_stmt = False
+            i += 1
+            continue
+
+        in_stmt = True
+        i += 1
+
+
+def _collect_tests_in_file(
+    file_path: Path,
+    mod_dir: Path,
+    mod_prefix: tuple[str, ...],
+    tests: set[str],
+    visited: set[tuple[Path, tuple[str, ...], bool]],
+    *,
+    cfg_not_only: bool = False,
+    inherited_cfg_not: bool = False,
+) -> None:
+    key = (file_path.resolve(), mod_prefix, inherited_cfg_not)
+    if key in visited:
+        return
+    visited.add(key)
+    raw = file_path.read_text(encoding="utf-8")
+    stripped = _scan_rust_strip_comments_and_strings(raw)
+    _collect_tests_in_block(
+        stripped,
+        0,
+        len(stripped),
+        file_path,
+        mod_dir,
+        mod_prefix,
+        tests,
+        visited,
+        cfg_not_only=cfg_not_only,
+        inherited_cfg_not=inherited_cfg_not,
+    )
+
+
+def _discover_workspace_tests(root: Path) -> dict[str, set[str]]:
+    pkg_tests: dict[str, set[str]] = {}
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return pkg_tests
+    for crate_dir in sorted(crates_dir.iterdir()):
+        manifest = crate_dir / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        pkg_name = data.get("package", {}).get("name", crate_dir.name)
+        found: set[str] = set()
+        visited: set[tuple[Path, tuple[str, ...], bool]] = set()
+
+        for entry_name in ("lib.rs", "main.rs"):
+            entry = crate_dir / "src" / entry_name
+            if entry.is_file():
+                _collect_tests_in_file(entry, entry.parent, (), found, visited)
+
+        tests_dir = crate_dir / "tests"
+        if tests_dir.is_dir():
+            for entry in sorted(tests_dir.iterdir()):
+                if entry.is_file() and entry.suffix == ".rs":
+                    _collect_tests_in_file(entry, tests_dir, (), found, visited)
+                elif entry.is_dir() and (entry / "main.rs").is_file():
+                    _collect_tests_in_file(entry / "main.rs", entry, (), found, visited)
+
+        pkg_tests[pkg_name] = found
+    return pkg_tests
+
+
+def _discover_cfg_not_feature_integration_tests(root: Path) -> dict[str, set[str]]:
+    pkg_tests: dict[str, set[str]] = {}
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return pkg_tests
+    for crate_dir in sorted(crates_dir.iterdir()):
+        manifest = crate_dir / "Cargo.toml"
+        tests_dir = crate_dir / "tests"
+        if not manifest.is_file() or not tests_dir.is_dir():
+            continue
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        pkg_name = data.get("package", {}).get("name", crate_dir.name)
+        found: set[str] = set()
+        visited: set[tuple[Path, tuple[str, ...], bool]] = set()
+        for entry in sorted(tests_dir.iterdir()):
+            if entry.is_file() and entry.suffix == ".rs":
+                _collect_tests_in_file(
+                    entry, tests_dir, (), found, visited, cfg_not_only=True
+                )
+            elif entry.is_dir() and (entry / "main.rs").is_file():
+                _collect_tests_in_file(
+                    entry / "main.rs", entry, (), found, visited, cfg_not_only=True
+                )
+        if found:
+            pkg_tests[pkg_name] = found
+    return pkg_tests
+
+
+def _split_top_level(expr: str, sep: str) -> list[str]:
+    """Split on top-level `sep` outside parens, char classes, regexes, and escapes."""
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_regex = False
+    in_class = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_regex:
+            if in_class:
+                if ch == "]":
+                    in_class = False
+            elif ch == "[":
+                in_class = True
+            elif ch == "/":
+                in_regex = False
+            i += 1
+            continue
+        if ch == "/" and not in_class:
+            in_regex = True
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "]":
+            in_class = False
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+        i += 1
+    parts.append(expr[start:])
+    return parts
+
+
+def _expand_single_level_alternations(pattern: str) -> list[str]:
+    """Expand unparenthesized top-level `|` and single-level `(...|...)` groups."""
+    top_branches = _split_top_level(pattern, "|")
+    if len(top_branches) > 1:
+        out: list[str] = []
+        for branch in top_branches:
+            out.extend(_expand_single_level_alternations(branch))
+        return out
+
+    groups: list[tuple[int, int, list[str]]] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i] == "\\":
+            i += 2
+            continue
+        if pattern[i] == "[":
+            i += 1
+            while i < n and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" else 1
+            i += 1
+            continue
+        if pattern[i] == "(":
+            depth = 1
+            j = i + 1
+            parts: list[str] = []
+            part_start = j
+            if pattern[j : j + 2] == "?:":
+                j += 2
+                part_start = j
+            has_nested = False
+            while j < n and depth > 0:
+                if pattern[j] == "\\":
+                    j += 2
+                    continue
+                if pattern[j] == "(":
+                    depth += 1
+                    has_nested = True
+                elif pattern[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        parts.append(pattern[part_start:j])
+                        break
+                elif pattern[j] == "|" and depth == 1:
+                    parts.append(pattern[part_start:j])
+                    part_start = j + 1
+                j += 1
+            if not has_nested and len(parts) > 1:
+                groups.append((i, j + 1, parts))
+            i = j + 1
+            continue
+        i += 1
+
+    if not groups:
+        return [pattern]
+    expanded = [pattern]
+    for start, end, parts in reversed(groups):
+        next_expanded: list[str] = []
+        for cur in expanded:
+            for alt in parts:
+                next_expanded.append(cur[:start] + alt + cur[end:])
+        expanded = next_expanded
+    return expanded
+
+
+def _read_nextest_paren_arg(text: str, open_paren_idx: int) -> int:
+    """Find matching ')' for a nextest predicate, respecting regex /.../ and backslash escapes."""
+    depth = 0
+    in_regex = False
+    in_class = False
+    i = open_paren_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_regex:
+            if in_class:
+                if ch == "]":
+                    in_class = False
+            elif ch == "[":
+                in_class = True
+            elif ch == "/":
+                in_regex = False
+            i += 1
+            continue
+        if ch == "/":
+            in_regex = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _extract_nextest_test_terms(
+    filter_expr: str, *, inclusive_only: bool = False
+) -> tuple[list[tuple[str | None, str]], list[str]]:
+    """Extract (package_or_none, test_arg) pairs and parse errors from a nextest filter."""
+    terms: list[tuple[str | None, str]] = []
+    parse_errors: list[str] = []
+
+    if inclusive_only:
+        for branch in _split_top_level(filter_expr, "|"):
+            b = branch.strip()
+            if not b or re.search(r"\bnot\b", b):
+                continue
+            inner = b
+            while inner.startswith("(") and _read_nextest_paren_arg(inner, 0) == len(inner) - 1:
+                inner = inner[1:-1].strip()
+            b_terms, b_errs = _extract_nextest_test_terms(inner, inclusive_only=False)
+            terms.extend(b_terms)
+            parse_errors.extend(b_errs)
+        return terms, parse_errors
+
+    pkg_re = re.compile(r"\bpackage\(([A-Za-z0-9_-]+)\)")
+    test_re = re.compile(r"\btest\(")
+
+    # Walk `&`-joined groups inside each `|` branch so package(X) scopes adjacent test(...) terms.
+    for branch in _split_top_level(filter_expr, "|"):
+        b = branch.strip()
+        while b.startswith("(") and _read_nextest_paren_arg(b, 0) == len(b) - 1:
+            b = b[1:-1].strip()
+        sub_parts = _split_top_level(b, "&")
+        branch_pkg: str | None = None
+        for sp in sub_parts:
+            pm = pkg_re.search(sp)
+            if pm:
+                branch_pkg = pm.group(1)
+                break
+        for sp in sub_parts:
+            sp_stripped = sp.strip()
+            if sp_stripped.startswith("(") and _read_nextest_paren_arg(sp_stripped, 0) == len(sp_stripped) - 1:
+                nested_terms, nested_errs = _extract_nextest_test_terms(
+                    sp_stripped[1:-1].strip(), inclusive_only=False
+                )
+                for npkg, narg in nested_terms:
+                    terms.append((npkg if npkg is not None else branch_pkg, narg))
+                parse_errors.extend(nested_errs)
+                continue
+            for m in test_re.finditer(sp):
+                close_idx = _read_nextest_paren_arg(sp, m.end() - 1)
+                if close_idx == -1:
+                    parse_errors.append(f"unclosed test(...) expression in filter: {filter_expr!r}")
+                    continue
+                arg = sp[m.end() : close_idx].strip()
+                if not arg:
+                    parse_errors.append(f"empty test() expression in filter: {filter_expr!r}")
+                    continue
+                terms.append((branch_pkg, arg))
+
+    return terms, parse_errors
+
+
+def _parse_nextest_matcher(arg: str) -> tuple[str, str]:
+    if arg.startswith("#/") and arg.endswith("/") and len(arg) >= 3:
+        return "regex", arg[2:-1]
+    if arg.startswith("/") and arg.endswith("/") and len(arg) >= 2:
+        return "regex", arg[1:-1]
+    if arg.startswith("="):
+        return "exact", arg[1:]
+    if arg.startswith("~"):
+        return "substr", arg[1:]
+    return "substr", arg
+
+
+def _term_matches_name(arg: str, name: str) -> tuple[bool, str | None]:
+    kind, val = _parse_nextest_matcher(arg)
+    if kind == "regex":
+        try:
+            return bool(re.search(val, name)), None
+        except re.error as exc:
+            return False, f"invalid regex {arg!r}: {exc}"
+    if kind == "exact":
+        return name == val, None
+    return val in name, None
+
+
+def _test_arg_matches(arg: str, candidates: set[str]) -> tuple[list[str], str | None]:
+    kind, val = _parse_nextest_matcher(arg)
+    if kind == "regex":
+        try:
+            compiled = re.compile(val)
+        except re.error as exc:
+            return [], f"invalid regex {arg!r}: {exc}"
+        unmatched: list[str] = []
+        if not any(compiled.search(name) for name in candidates):
+            unmatched.append(arg)
+        else:
+            for branch in _expand_single_level_alternations(val):
+                try:
+                    bre = re.compile(branch)
+                except re.error as exc:
+                    return [], f"invalid alternation regex {branch!r}: {exc}"
+                if not any(bre.search(name) for name in candidates):
+                    unmatched.append(f"/{branch}/")
+        return unmatched, None
+    for name in candidates:
+        ok, err = _term_matches_name(arg, name)
+        if err is not None:
+            return [], err
+        if ok:
+            return [], None
+    return [arg], None
+
+
+def check_nextest_binary_parity(errors: list[str], root: Path = ROOT) -> None:
+    nextest_path = root / ".config" / "nextest.toml"
     if not nextest_path.is_file():
         errors.append(".config/nextest.toml: missing file")
         return
@@ -532,21 +1209,115 @@ def check_nextest_binary_parity(errors: list[str]) -> None:
     text = nextest_path.read_text(encoding="utf-8")
     referenced = sorted(set(re.findall(r"\bbinary\(([A-Za-z0-9_-]+)\)", text)))
     available: set[str] = set()
-    for crate_dir in (ROOT / "crates").iterdir():
-        tests_dir = crate_dir / "tests"
-        if not tests_dir.is_dir():
-            continue
-        for entry in tests_dir.iterdir():
-            if entry.is_file() and entry.suffix == ".rs":
-                available.add(entry.stem)
-            elif entry.is_dir() and (entry / "main.rs").is_file():
-                available.add(entry.name)
+    crates_dir = root / "crates"
+    if crates_dir.is_dir():
+        for crate_dir in crates_dir.iterdir():
+            tests_dir = crate_dir / "tests"
+            if not tests_dir.is_dir():
+                continue
+            for entry in tests_dir.iterdir():
+                if entry.is_file() and entry.suffix == ".rs":
+                    available.add(entry.stem)
+                elif entry.is_dir() and (entry / "main.rs").is_file():
+                    available.add(entry.name)
 
     stale = [name for name in referenced if name not in available]
     if stale:
         errors.append(
             f".config/nextest.toml: binary(...) entries not matching any crates/*/tests/ target: {stale}"
         )
+
+    data = tomllib.loads(text)
+    pkg_tests = _discover_workspace_tests(root)
+    all_tests = set().union(*pkg_tests.values()) if pkg_tests else set()
+    profiles = data.get("profile", {})
+    if not isinstance(profiles, dict):
+        return
+    for prof_name, prof_cfg in profiles.items():
+        if not isinstance(prof_cfg, dict):
+            continue
+        overrides = prof_cfg.get("overrides", [])
+        if not isinstance(overrides, list):
+            continue
+        for idx, ov in enumerate(overrides):
+            if not isinstance(ov, dict):
+                continue
+            flt = ov.get("filter")
+            if not isinstance(flt, str):
+                continue
+            terms, parse_errors = _extract_nextest_test_terms(flt)
+            for perr in parse_errors:
+                errors.append(f".config/nextest.toml profile.{prof_name}.overrides[{idx}]: {perr}")
+            for pkg, arg in terms:
+                if pkg is not None:
+                    if pkg not in pkg_tests:
+                        errors.append(
+                            f".config/nextest.toml profile.{prof_name}.overrides[{idx}]: "
+                            f"unknown package({pkg})"
+                        )
+                        continue
+                    candidates = pkg_tests[pkg]
+                    scope = f"package({pkg})"
+                else:
+                    candidates = all_tests
+                    scope = "workspace"
+                unmatched, regex_err = _test_arg_matches(arg, candidates)
+                if regex_err is not None:
+                    errors.append(
+                        f".config/nextest.toml profile.{prof_name}.overrides[{idx}]: {regex_err}"
+                    )
+                for miss in unmatched:
+                    errors.append(
+                        f".config/nextest.toml profile.{prof_name}.overrides[{idx}]: "
+                        f"test({miss}) in {scope} matches 0 discovered tests"
+                    )
+
+
+def check_slim_verify_coverage(errors: list[str], root: Path = ROOT) -> None:
+    justfile_path = root / "justfile"
+    if not justfile_path.is_file():
+        errors.append("justfile: missing file for slim verify coverage check")
+        return
+    just_text = justfile_path.read_text(encoding="utf-8")
+    fm = re.search(r'(?m)^slim_nextest_filter\s*:=\s*(?:"([^"]+)"|\'([^\']+)\')', just_text)
+    if not fm:
+        # Full `--no-default-features` suite runs in `just verify`; nothing narrowed.
+        return
+    slim_filter = fm.group(1) if fm.group(1) is not None else fm.group(2)
+    terms, parse_errors = _extract_nextest_test_terms(slim_filter, inclusive_only=True)
+    for perr in parse_errors:
+        errors.append(f"justfile slim_nextest_filter: {perr}")
+
+    # Require `verify-matrix` to still execute the full `--no-default-features` suite.
+    vm = re.search(r"(?ms)^verify-matrix:\s*\n(.*?)(?:\n\S|\Z)", just_text)
+    if not vm or not re.search(
+        r"(?m)^\s*run_tests\s+--workspace\s+--exclude\s+loadbench-operator\s+--no-default-features(?:\s+#.*)?(?:\s+(?!.*-E\b).*)?$",
+        vm.group(1),
+    ):
+        errors.append(
+            "justfile: verify-matrix must run the full "
+            "`run_tests --workspace --exclude loadbench-operator --no-default-features` leg "
+            "when `just verify` narrows slim via slim_nextest_filter"
+        )
+
+    cfg_not_tests = _discover_cfg_not_feature_integration_tests(root)
+    for pkg, test_names in sorted(cfg_not_tests.items()):
+        for name in sorted(test_names):
+            matched = False
+            for term_pkg, arg in terms:
+                if term_pkg is not None and term_pkg != pkg:
+                    continue
+                ok, regex_err = _term_matches_name(arg, name)
+                if regex_err is not None:
+                    errors.append(f"justfile slim_nextest_filter: {regex_err}")
+                if ok:
+                    matched = True
+                    break
+            if not matched:
+                errors.append(
+                    f"justfile slim_nextest_filter: missing #[cfg(not(feature = ...))] "
+                    f"integration test {pkg}::{name}"
+                )
 
 
 def main() -> int:
@@ -559,6 +1330,7 @@ def main() -> int:
     check_docs_and_agents(errors)
     check_feature_matrix_parity(errors)
     check_nextest_binary_parity(errors)
+    check_slim_verify_coverage(errors)
 
     if errors:
         for err in errors:
@@ -573,7 +1345,8 @@ def main() -> int:
     print("ok   .github/dependabot.yml (cargo, github-actions, docker ecosystems complete)")
     print("ok   active docs & AGENTS.md (no stale hardcoded versions, build-safety & toolchain rules documented)")
     print("ok   feature-matrix parity (loadbench-cli [features], justfile, .github/workflows/ci.yml)")
-    print("ok   nextest binary parity (.config/nextest.toml vs crates/*/tests/)")
+    print("ok   nextest binary and test(...) filter parity (.config/nextest.toml vs crates/*)")
+    print("ok   slim verify coverage (cfg(not(feature = ...)) tests + verify-matrix full slim leg)")
     print("check-hygiene passed: 0 error(s)")
     return 0
 

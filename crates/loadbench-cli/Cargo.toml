@@ -7,7 +7,6 @@ description = "Single-binary loadbench CLI for local, CI/CD, TUI, dashboard, MCP
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-documentation.workspace = true
 
 [[bin]]
 name = "loadbench"

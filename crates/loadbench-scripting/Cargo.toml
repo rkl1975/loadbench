@@ -7,7 +7,6 @@ description = "Sandboxed Rhai and fuel-metered wasmi WASM hook runtimes for load
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-documentation.workspace = true
 
 [features]
 default = []

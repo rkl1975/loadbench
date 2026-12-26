@@ -7,7 +7,6 @@ description = "Core YAML config, execution engine, safety/SSRF, protocols, trans
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-documentation.workspace = true
 
 [features]
 default = []

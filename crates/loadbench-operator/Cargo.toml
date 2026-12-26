@@ -7,7 +7,6 @@ description = "Kubernetes CRD controller (LoadTest, LoadTestCluster) for distrib
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-documentation.workspace = true
 
 [lib]
 path = "src/lib.rs"

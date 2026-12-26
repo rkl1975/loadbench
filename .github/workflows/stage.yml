@@ -156,7 +156,7 @@ jobs:
           key: stage-macos
 
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
 
@@ -260,7 +260,7 @@ jobs:
           key: stage-${{ matrix.target }}
 
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
 
@@ -667,7 +667,7 @@ jobs:
           ls -lh dist/
 
       - name: Create Stage GitHub Pre-Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.plan.outputs.stage_tag }}
           target_commitish: ${{ needs.plan.outputs.sha }}

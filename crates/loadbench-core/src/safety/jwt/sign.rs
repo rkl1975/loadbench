@@ -17,7 +17,7 @@ use crate::safety::taint::REDACTED;
 
 use super::jwk::Jwk;
 use super::pem::{PemKeyKind, decode_private_key_pem};
-use super::types::{JwtAlg, JwtError, unix_secs};
+use super::types::{JwtAlg, JwtError, MAX_JWT_BYTES, unix_secs};
 
 enum SigningKeyInner {
     Rsa(RsaKeyPair),
@@ -124,6 +124,13 @@ impl JwtSigningKey {
         jwk
     }
 
+    fn signature_len(&self) -> usize {
+        match self.inner.as_ref() {
+            SigningKeyInner::Rsa(kp) => kp.public().modulus_len(),
+            SigningKeyInner::Ecdsa(_) | SigningKeyInner::Ed25519(_) => 64,
+        }
+    }
+
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, JwtError> {
         let rng = SystemRandom::new();
         match self.inner.as_ref() {
@@ -142,8 +149,20 @@ impl JwtSigningKey {
     }
 }
 
+const fn base64url_nopad_len(raw_len: usize) -> usize {
+    (raw_len / 3) * 4
+        + match raw_len % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        }
+}
+
 /// Sign `claims` as a compact JWS (`base64url(header).base64url(claims).base64url(sig)`, no
 /// padding). The header is `{"alg", "typ": "JWT", "kid"?}`.
+///
+/// Rejects tokens whose encoded length would exceed [`MAX_JWT_BYTES`] before signing so
+/// oversized assertions are never signed or published.
 pub fn sign_jwt(
     header_kid: Option<&str>,
     claims: &Value,
@@ -166,13 +185,34 @@ pub fn sign_jwt(
         serde_json::to_vec(claims)
             .map_err(|e| JwtError::Malformed(format!("claims serialization: {e}")))?,
     );
-    let mut signing_input = URL_SAFE_NO_PAD.encode(&header_json);
+    let encoded_header = URL_SAFE_NO_PAD.encode(&header_json);
+    let encoded_claims = Zeroizing::new(URL_SAFE_NO_PAD.encode(claims_json.as_slice()));
+    let expected_len = encoded_header
+        .len()
+        .saturating_add(1)
+        .saturating_add(encoded_claims.len())
+        .saturating_add(1)
+        .saturating_add(base64url_nopad_len(key.signature_len()));
+    if expected_len > MAX_JWT_BYTES {
+        return Err(JwtError::Malformed(format!(
+            "signed token exceeds {MAX_JWT_BYTES} bytes"
+        )));
+    }
+    // Pre-allocate the exact final token capacity so `push_str` never reallocates and leaves an
+    // unzeroized copy of the encoded claims on the heap.
+    let mut signing_input = Zeroizing::new(String::with_capacity(expected_len));
+    signing_input.push_str(&encoded_header);
     signing_input.push('.');
-    signing_input.push_str(&URL_SAFE_NO_PAD.encode(claims_json.as_slice()));
+    signing_input.push_str(&encoded_claims);
     let sig = key.sign(signing_input.as_bytes())?;
     signing_input.push('.');
     signing_input.push_str(&URL_SAFE_NO_PAD.encode(&sig));
-    Ok(signing_input)
+    if signing_input.len() > MAX_JWT_BYTES {
+        return Err(JwtError::Malformed(format!(
+            "signed token exceeds {MAX_JWT_BYTES} bytes"
+        )));
+    }
+    Ok(std::mem::take(&mut *signing_input))
 }
 
 /// Build RFC 7523 assertion claims: `iss`, `sub`, `aud`, `iat`, `exp = iat + ttl`, and a random

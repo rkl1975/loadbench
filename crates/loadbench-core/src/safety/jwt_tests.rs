@@ -270,6 +270,85 @@ fn crit_header_and_malformed_tokens_rejected() {
 }
 
 #[test]
+fn sign_jwt_enforces_max_jwt_bytes_exact_boundary_without_leaking_claims() {
+    let key = ed_key();
+    let secret_claim = ["synthetic", "claim", "do-not-echo"].join("-");
+    // Ed25519 signature is 64 bytes -> 86 base64url chars. Adjust kid length so we hit exact
+    // MAX_JWT_BYTES without tripping base64url's unreachable `4k + 1` residue.
+    let mut exact_token = None;
+    'search: for kid_len in 1..=4 {
+        let kid = "k".repeat(kid_len);
+        for pad_len in 11_800..12_400 {
+            let mut claims = sample_claims();
+            claims["secret_note"] = Value::from(secret_claim.as_str());
+            claims["pad"] = Value::from("p".repeat(pad_len));
+            if let Ok(tok) = sign_jwt(Some(&kid), &claims, &key)
+                && tok.len() == MAX_JWT_BYTES
+            {
+                exact_token = Some((kid, tok));
+                break 'search;
+            }
+        }
+    }
+    let (kid, tok) = exact_token.expect("found exact MAX_JWT_BYTES signed JWT");
+    assert_eq!(tok.len(), MAX_JWT_BYTES);
+    assert!(verify_jws(&tok, &key.public_jwk(Some(&kid))).is_ok());
+
+    let mut oversized = sample_claims();
+    oversized["secret_note"] = Value::from(secret_claim.as_str());
+    oversized["pad"] = Value::from("p".repeat(MAX_JWT_BYTES));
+    let err = sign_jwt(Some(&kid), &oversized, &key).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, JwtError::Malformed(_)), "{err:?}");
+    assert!(msg.contains(&MAX_JWT_BYTES.to_string()), "{msg}");
+    assert!(!msg.contains(&secret_claim), "claim leaked: {msg}");
+    assert!(!msg.contains("pppp"), "padding leaked: {msg}");
+}
+
+#[test]
+fn compact_jwt_size_budget_covers_pq_and_hybrid_signature_sizes() {
+    let roles: Vec<String> = (0..16).map(|i| format!("platform-group-{i}")).collect();
+    let claims = serde_json::json!({
+        "iss": "https://idp.example.com/realms/loadbench",
+        "aud": "loadbench-ui",
+        "sub": "operator-alice",
+        "exp": 1_700_003_600u64,
+        "roles": roles,
+    });
+    let payload_b64 = b64(&claims);
+
+    for (alg, raw_sig_bytes) in [
+        ("ML-DSA-44", 2420usize),
+        ("ML-DSA-65", 3309usize),
+        ("ML-DSA-87", 4627usize),
+        ("ML-DSA-87+ES256", 4691usize),
+    ] {
+        let header_b64 = b64(&serde_json::json!({ "alg": alg, "typ": "JWT", "kid": "pq-1" }));
+        let sig_b64 = URL_SAFE_NO_PAD.encode(vec![0x5Au8; raw_sig_bytes]);
+        let token = format!("{header_b64}.{payload_b64}.{sig_b64}");
+        assert!(
+            token.len() < MAX_JWT_BYTES,
+            "{alg} token ({} B) exceeds MAX_JWT_BYTES ({MAX_JWT_BYTES})",
+            token.len()
+        );
+        let parsed = decode_unverified_header(&token).expect("PQ-sized JWS passes framing cap");
+        assert_eq!(parsed.alg, alg);
+    }
+
+    // One byte past MAX_JWT_BYTES is rejected without echoing token contents.
+    let header_b64 = b64(&serde_json::json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": "pq-1" }));
+    let overhead = header_b64.len() + 1 + payload_b64.len() + 1;
+    let oversized_sig = "B".repeat(MAX_JWT_BYTES - overhead + 1);
+    let oversized = format!("{header_b64}.{payload_b64}.{oversized_sig}");
+    assert_eq!(oversized.len(), MAX_JWT_BYTES + 1);
+    let msg = decode_unverified_header(&oversized)
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains(&MAX_JWT_BYTES.to_string()), "{msg}");
+    assert!(!msg.contains("BBBB"), "{msg}");
+}
+
+#[test]
 fn errors_never_echo_the_token() {
     let jwk = rsa_key().public_jwk(None);
     let header = b64(&serde_json::json!({"alg": "none"}));

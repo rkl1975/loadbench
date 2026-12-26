@@ -4,7 +4,8 @@
 //! * JWKS is fetched only through a `TransportPool` pinned by
 //!   `ssrf_policy_for_idp(&OperatorPolicy, [issuer host, jwks host])` (`max_redirects: 0`,
 //!   extra hosts only from `OperatorPolicy.allow_idp_hosts`, CIDR opt-ins from `cidrs`),
-//!   with a 256 KiB body cap and the `JwksCache` unknown-`kid` cooldown (>= 60s).
+//!   with a 256 KiB body cap, `JwksCache` rotation refresh (cooldown >= 60s, 15m max age),
+//!   and bounded failure backoff.
 //! * Roles: `viewer` may only read/observe (`GET`); `operator` may also mutate (scale,
 //!   pause, resume, stop, tag, pin-baseline); `admin` is a superset of `operator`.
 //! * The TLS listener uses `rustls` (ring provider) + `tokio-rustls` + `hyper-util`.
@@ -45,7 +46,8 @@ impl fmt::Debug for UiOidcVerifier {
 }
 
 impl UiOidcVerifier {
-    /// Verifier with an injected fetcher and the default (60s) refresh cooldown.
+    /// Verifier with an injected fetcher and the default [`JwksCache`] policy (60s success
+    /// cooldown, 15m max age).
     #[must_use]
     pub fn new(config: OidcConfig, fetch: JwksFetchFn) -> Self {
         Self {

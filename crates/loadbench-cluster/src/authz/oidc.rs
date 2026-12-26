@@ -16,8 +16,9 @@ use super::mtls::{OU_OPERATOR, OU_WORKER, PeerIdentity, has_ou};
 /// gRPC metadata key carrying `Bearer <jwt>` for OIDC-authorized control RPCs.
 pub const AUTHORIZATION_METADATA: &str = "authorization";
 
-/// OIDC bearer-token verifier: pinned [`OidcConfig`] + [`JwksCache`] (unknown-`kid` cooldown,
-/// 256 KiB body cap) + an injected JWKS fetcher.
+/// OIDC bearer-token verifier: pinned [`OidcConfig`] + [`JwksCache`] (rotation refresh, >= 60s
+/// success cooldown, 15m max age, bounded failure backoff, 256 KiB body cap) + an injected JWKS
+/// fetcher.
 pub struct OidcVerifier {
     config: OidcConfig,
     cache: JwksCache,
@@ -34,7 +35,7 @@ impl fmt::Debug for OidcVerifier {
 }
 
 impl OidcVerifier {
-    /// Verifier with the default (60s) unknown-`kid` refresh cooldown.
+    /// Verifier with the default [`JwksCache`] policy (60s success cooldown, 15m max age).
     #[must_use]
     pub fn new(config: OidcConfig, fetch: JwksFetchFn) -> Self {
         Self::with_cache(config, JwksCache::default(), fetch)

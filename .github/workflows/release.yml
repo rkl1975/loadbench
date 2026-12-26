@@ -62,8 +62,8 @@ on:
 
 # Cosign signer identity pinned by install.sh and SECURITY.md (keep in sync).
 env:
-  COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
-  COSIGN_IDENTITY_REGEXP_MAIN: '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'
+  EXPECTED_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  EXPECTED_IDENTITY_REGEXP_MAIN: '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'
   # Production version tag format (SemVer core + optional pre-release; no build metadata).
   VERSION_REGEXP: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
   # Stage release tag format (stage.yml default: stage-<shortsha>).
@@ -456,8 +456,8 @@ jobs:
           for BLOB in "${BLOBS[@]}"; do
             cosign verify-blob \
               --bundle "${BLOB}.bundle" \
-              --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
-              --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP_MAIN}" \
+              --certificate-oidc-issuer "${EXPECTED_OIDC_ISSUER}" \
+              --certificate-identity-regexp "${EXPECTED_IDENTITY_REGEXP_MAIN}" \
               "${BLOB}"
           done
           ls -l prod-dist/*.bundle
@@ -476,8 +476,8 @@ jobs:
           for IMAGE in "${IMAGES[@]}"; do
             cosign sign --yes "${IMAGE}"
             cosign verify \
-              --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
-              --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP_MAIN}" \
+              --certificate-oidc-issuer "${EXPECTED_OIDC_ISSUER}" \
+              --certificate-identity-regexp "${EXPECTED_IDENTITY_REGEXP_MAIN}" \
               "${IMAGE}" > /dev/null
           done
 

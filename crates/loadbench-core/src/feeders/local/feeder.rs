@@ -8,13 +8,18 @@ use std::sync::atomic::AtomicU8;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::config::{FeederConfig, FeederMode};
-use crate::feeders::idx::{IndexedFeeder, build_indexed_feeder};
+use crate::feeders::idx::{
+    IndexedFeeder, build_indexed_feeder, build_indexed_feeder_from_bytes, index_feeder_bytes,
+};
 #[cfg(feature = "object-store")]
 use crate::feeders::object_store;
 use crate::feeders::shard::{FeederShard, FeederShardPlan};
 
+use super::bytes::InMemoryStreamFeeder;
 use super::stream::{STREAM_OPEN, StreamFeeder, read_initial_headers, run_stream_reader};
-use super::types::{FeederError, FeederFormat, FeederOptions, FeederOutcome, is_remote_uri};
+use super::types::{
+    FeederError, FeederFormat, FeederOptions, FeederOutcome, PreloadedFeederBytes, is_remote_uri,
+};
 
 #[cfg(not(feature = "object-store"))]
 fn reject_remote_or_object_store(config: &FeederConfig) -> Result<(), FeederError> {
@@ -37,6 +42,7 @@ pub struct Feeder {
 
 pub(in crate::feeders) enum FeederBackend {
     Stream(StreamFeeder),
+    InMemoryStream(InMemoryStreamFeeder),
     Indexed(Arc<IndexedFeeder>),
     #[cfg(feature = "object-store")]
     ObjectStoreIndexed(Arc<object_store::ObjectStoreIndexedFeeder>),
@@ -311,10 +317,145 @@ impl Feeder {
         })
     }
 
+    /// Open a local feeder strictly from an immutable in-memory snapshot (ADR-0022).
+    ///
+    /// Never touches the filesystem or infers format from `config.path`.
+    pub async fn open_bytes_with_options(
+        name: impl Into<String>,
+        config: FeederConfig,
+        preloaded: PreloadedFeederBytes,
+        options: FeederOptions,
+    ) -> Result<Self, FeederError> {
+        let name = name.into();
+        if options.channel_capacity == 0 {
+            return Err(FeederError::InvalidConfig(
+                "channel_capacity must be greater than 0".to_string(),
+            ));
+        }
+        if !options.zipf_exponent.is_finite() || options.zipf_exponent <= 0.0 {
+            return Err(FeederError::InvalidConfig(
+                "zipf_exponent must be a finite number > 0".to_string(),
+            ));
+        }
+
+        let label = PathBuf::from(preloaded.diagnostic_label);
+        let format = preloaded.format;
+        let bytes = preloaded.bytes;
+        match config.mode {
+            FeederMode::Shared | FeederMode::Unique => {
+                let label_clone = label.clone();
+                let (headers, offsets, bytes) = tokio::task::spawn_blocking(move || {
+                    let (headers, offsets) = index_feeder_bytes(&label_clone, format, &bytes)?;
+                    Ok::<_, FeederError>((headers, offsets, bytes))
+                })
+                .await
+                .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
+                let stream = InMemoryStreamFeeder::new(
+                    label,
+                    format,
+                    config.mode,
+                    config.on_exhausted,
+                    headers.clone(),
+                    config.sensitive_columns.clone(),
+                    bytes,
+                    offsets,
+                );
+                Ok(Self {
+                    name,
+                    config,
+                    format,
+                    headers,
+                    backend: FeederBackend::InMemoryStream(stream),
+                })
+            }
+            FeederMode::PerVu | FeederMode::Random | FeederMode::Zipf => {
+                let mode = config.mode;
+                let on_exhausted = config.on_exhausted;
+                let sensitive_columns = config.sensitive_columns.clone();
+                let zipf_exponent = options.zipf_exponent;
+                let indexed = tokio::task::spawn_blocking(move || {
+                    build_indexed_feeder_from_bytes(
+                        label,
+                        format,
+                        mode,
+                        on_exhausted,
+                        sensitive_columns,
+                        zipf_exponent,
+                        bytes,
+                    )
+                })
+                .await
+                .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
+                let headers = indexed.headers.clone();
+                Ok(Self {
+                    name,
+                    config,
+                    format,
+                    headers,
+                    backend: FeederBackend::Indexed(Arc::new(indexed)),
+                })
+            }
+        }
+    }
+
+    /// Open one worker's [`FeederShard`] strictly from an immutable in-memory snapshot (ADR-0022).
+    pub async fn open_shard_bytes(
+        name: impl Into<String>,
+        config: FeederConfig,
+        preloaded: PreloadedFeederBytes,
+        shard: FeederShard,
+        options: FeederOptions,
+    ) -> Result<Self, FeederError> {
+        let name = name.into();
+        if !options.zipf_exponent.is_finite() || options.zipf_exponent <= 0.0 {
+            return Err(FeederError::InvalidConfig(
+                "zipf_exponent must be a finite number > 0".to_string(),
+            ));
+        }
+        if config.mode != shard.mode || !FeederShardPlan::is_sharded_mode(shard.mode) {
+            return Err(FeederError::InvalidConfig(format!(
+                "feeder '{name}' mode {:?} cannot be opened as a {:?} shard",
+                config.mode, shard.mode
+            )));
+        }
+
+        let label = PathBuf::from(preloaded.diagnostic_label);
+        let format = preloaded.format;
+        let bytes = preloaded.bytes;
+        let mode = config.mode;
+        let on_exhausted = config.on_exhausted;
+        let sensitive_columns = config.sensitive_columns.clone();
+        let zipf_exponent = options.zipf_exponent;
+        let indexed = tokio::task::spawn_blocking(move || {
+            let mut indexed = build_indexed_feeder_from_bytes(
+                label,
+                format,
+                mode,
+                on_exhausted,
+                sensitive_columns,
+                zipf_exponent,
+                bytes,
+            )?;
+            indexed.apply_shard(shard)?;
+            Ok::<_, FeederError>(indexed)
+        })
+        .await
+        .map_err(|e| FeederError::TaskJoin(e.to_string()))??;
+
+        let headers = indexed.headers.clone();
+        Ok(Self {
+            name,
+            config,
+            format,
+            headers,
+            backend: FeederBackend::Indexed(Arc::new(indexed)),
+        })
+    }
+
     /// The worker shard this feeder was opened with, if any.
     pub fn shard(&self) -> Option<&FeederShard> {
         match &self.backend {
-            FeederBackend::Stream(_) => None,
+            FeederBackend::Stream(_) | FeederBackend::InMemoryStream(_) => None,
             FeederBackend::Indexed(indexed) => indexed.shard.as_ref().map(|s| &s.shard),
             #[cfg(feature = "object-store")]
             FeederBackend::ObjectStoreIndexed(indexed) => indexed.shard(),
@@ -325,6 +466,7 @@ impl Feeder {
     pub async fn next_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
         match &self.backend {
             FeederBackend::Stream(stream) => stream.next_row(self.config.on_exhausted).await,
+            FeederBackend::InMemoryStream(stream) => stream.next_row(),
             FeederBackend::Indexed(indexed) => {
                 let indexed = Arc::clone(indexed);
                 tokio::task::spawn_blocking(move || indexed.next_row(vu_id))
@@ -344,6 +486,7 @@ impl Feeder {
     pub async fn peek_row(&self, vu_id: usize) -> Result<FeederOutcome, FeederError> {
         match &self.backend {
             FeederBackend::Stream(stream) => stream.next_row(self.config.on_exhausted).await,
+            FeederBackend::InMemoryStream(stream) => stream.next_row(),
             FeederBackend::Indexed(indexed) => {
                 let indexed = Arc::clone(indexed);
                 tokio::task::spawn_blocking(move || indexed.peek_row(vu_id))
@@ -383,7 +526,7 @@ impl Feeder {
     /// Startup `Vec<u64>` byte-offset index for `per_vu`, `random`, and `zipf` modes.
     pub fn row_offsets(&self) -> Option<&[u64]> {
         match &self.backend {
-            FeederBackend::Stream(_) => None,
+            FeederBackend::Stream(_) | FeederBackend::InMemoryStream(_) => None,
             FeederBackend::Indexed(indexed) => Some(&indexed.offsets),
             #[cfg(feature = "object-store")]
             FeederBackend::ObjectStoreIndexed(indexed) => Some(indexed.offsets()),

@@ -52,6 +52,9 @@ pub struct RunnerOptions {
     /// opened with [`Feeder::open_shard`](crate::feeders::Feeder::open_shard) (only its `[byte_start, byte_end)` slice is read);
     /// every other feeder opens in full. Naming a feeder absent from the spec is an error.
     pub feeder_shards: BTreeMap<String, crate::feeders::FeederShard>,
+    /// Pre-loaded immutable local feeder byte snapshots keyed by feeder name (ADR-0022).
+    /// When `Some`, non-remote feeders must exist in this map and never touch the filesystem.
+    pub preloaded_feeder_bytes: Option<BTreeMap<String, crate::feeders::PreloadedFeederBytes>>,
     /// Secret file source for feeder `object_store.credentials_file` reads only (cluster
     /// workers pre-load coordinator-sent contents so they never read their own filesystem).
     /// `None` = use [`Self::secret_files`].
@@ -97,6 +100,13 @@ impl std::fmt::Debug for RunnerOptions {
             .field("disable_cert_watcher", &self.disable_cert_watcher)
             .field("has_aws_env", &self.aws_env.is_some())
             .field("feeder_shards", &self.feeder_shards)
+            .field(
+                "preloaded_feeder_bytes",
+                &self
+                    .preloaded_feeder_bytes
+                    .as_ref()
+                    .map(|m| m.keys().collect::<Vec<_>>()),
+            )
             .field("feeder_secret_files", &self.feeder_secret_files)
             .field("sleep_zero_work_phases", &self.sleep_zero_work_phases);
         #[cfg(feature = "llm")]
@@ -125,6 +135,7 @@ impl Default for RunnerOptions {
             disable_cert_watcher: false,
             aws_env: None,
             feeder_shards: BTreeMap::new(),
+            preloaded_feeder_bytes: None,
             feeder_secret_files: None,
             #[cfg(feature = "llm")]
             cost_ledger: None,
@@ -202,6 +213,18 @@ impl RunnerOptions {
         shards: BTreeMap<String, crate::feeders::FeederShard>,
     ) -> Self {
         self.feeder_shards = shards;
+        self
+    }
+
+    /// Install pre-loaded local feeder byte snapshots keyed by feeder name (ADR-0022).
+    /// When set, non-remote feeders must come exclusively from this map and never read disk.
+    #[must_use]
+    // allow-public-api: consumed by loadbench-cluster strict operator asset boundary (#403)
+    pub fn with_preloaded_feeder_bytes(
+        mut self,
+        feeders: BTreeMap<String, crate::feeders::PreloadedFeederBytes>,
+    ) -> Self {
+        self.preloaded_feeder_bytes = Some(feeders);
         self
     }
 

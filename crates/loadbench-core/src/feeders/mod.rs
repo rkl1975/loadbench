@@ -21,7 +21,7 @@ mod tests;
 
 pub use local::{
     Feeder, FeederError, FeederFormat, FeederOptions, FeederOutcome, FeederRow,
-    ObjectStoreAuthOptions, is_remote_uri,
+    ObjectStoreAuthOptions, PreloadedFeederBytes, is_remote_uri,
 };
 pub use shard::{FeederShard, FeederShardPlan};
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};

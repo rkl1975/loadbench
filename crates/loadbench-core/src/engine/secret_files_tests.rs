@@ -77,3 +77,74 @@ fn m6_filesystem_source_rejects_fifo_and_directory_without_blocking() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "cap-fs")]
+#[test]
+fn capability_source_enforces_allowlist_strict_paths_and_size_cap() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("lb-secret-cap-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(root.join("creds")).unwrap();
+    std::fs::write(root.join("creds/ok.pem"), b"cap-secret-1").unwrap();
+    std::fs::write(root.join("creds/unlisted.pem"), b"not-allowed").unwrap();
+    std::fs::write(
+        root.join("creds/huge.pem"),
+        vec![b'x'; (MAX_SECRET_FILE_BYTES + 1) as usize],
+    )
+    .unwrap();
+
+    let cap_dir = CapDir::open(&root).unwrap();
+    let src = SecretFileSource::capability(
+        cap_dir,
+        BTreeSet::from(["creds/ok.pem".to_string(), "creds/huge.pem".to_string()]),
+    );
+    assert!(src.forbids_filesystem());
+    assert!(src.supports_reload());
+    assert_eq!(
+        src.read("creds/ok.pem").unwrap().as_slice(),
+        b"cap-secret-1"
+    );
+    assert!(matches!(
+        src.read("creds/unlisted.pem"),
+        Err(SecretFileError::NotPreloaded { .. })
+    ));
+    assert!(matches!(
+        src.read("../etc/hosts"),
+        Err(SecretFileError::NotPreloaded { .. })
+    ));
+    assert!(matches!(
+        src.read("/etc/hosts"),
+        Err(SecretFileError::NotPreloaded { .. })
+    ));
+    assert!(matches!(
+        src.read("creds/huge.pem"),
+        Err(SecretFileError::TooLarge { .. })
+    ));
+
+    let dbg = format!("{src:?}");
+    assert!(dbg.contains("capability"), "{dbg}");
+    assert!(!dbg.contains("cap-secret-1"), "{dbg}");
+
+    #[cfg(unix)]
+    {
+        let outside =
+            std::env::temp_dir().join(format!("lb-secret-cap-out-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let escaped = outside.join("real.pem");
+        std::fs::write(&escaped, b"outside").unwrap();
+        std::os::unix::fs::symlink(&escaped, root.join("creds/esc.pem")).unwrap();
+        let esc_src = SecretFileSource::capability(
+            CapDir::open(&root).unwrap(),
+            BTreeSet::from(["creds/esc.pem".to_string()]),
+        );
+        assert!(matches!(
+            esc_src.read("creds/esc.pem"),
+            Err(SecretFileError::Io { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

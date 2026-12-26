@@ -82,8 +82,8 @@ fn h3_torn_write_does_not_advance_last_seen_and_retries_cleanly() {
     // all writes land inside the same coarse filesystem mtime tick.
     let (cert_b, key_b) = pair("rotated-b.example.test");
     assert_ne!(cert_a.len(), cert_b.len());
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("lb-cert-h3-{}-{nanos}", std::process::id()));
@@ -129,8 +129,8 @@ fn h3_torn_write_does_not_advance_last_seen_and_retries_cleanly() {
 fn h3_concurrent_reload_and_reload_from_pem_are_serialized() {
     let (cert_a, key_a) = pair("a.test");
     let (cert_b, key_b) = pair("b.test");
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("lb-cert-conc-{}-{nanos}", std::process::id()));
@@ -179,8 +179,8 @@ fn h3_concurrent_reload_and_reload_from_pem_are_serialized() {
 fn l5_preloaded_source_never_touches_filesystem_metadata() {
     let (cert_a, key_a) = pair("a.test");
     let (cert_b, key_b) = pair("b.test");
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("lb-cert-l5-{}-{nanos}", std::process::id()));
@@ -200,7 +200,7 @@ fn l5_preloaded_source_never_touches_filesystem_metadata() {
             key_a.as_bytes().to_vec(),
         ),
     ]));
-    assert!(stamp(disk_cert.to_str().unwrap(), &files).is_none());
+    assert!(files.content_stamp(disk_cert.to_str().unwrap()).is_none());
 
     let r = RotatingClientCert::from_files(
         disk_cert.to_str().unwrap(),
@@ -216,4 +216,66 @@ fn l5_preloaded_source_never_touches_filesystem_metadata() {
     assert_eq!(r.current_pem().unwrap().0, cert_a.as_bytes());
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "cap-fs")]
+#[test]
+fn capability_source_detects_same_length_rotation_and_retries_torn_pair() {
+    let (cert_a, key_a) = pair("a1.test");
+    let (cert_b, key_b) = pair("b2.test");
+    assert_eq!(cert_a.len(), cert_b.len());
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("lb-cert-cap-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(root.join("creds")).unwrap();
+    let cert_path = root.join("creds/client.pem");
+    let key_path = root.join("creds/client.key");
+    std::fs::write(&cert_path, &cert_a).unwrap();
+    std::fs::write(&key_path, &key_a).unwrap();
+
+    let src = SecretFileSource::capability(
+        crate::safety::cap_fs::CapDir::open(&root).unwrap(),
+        std::collections::BTreeSet::from([
+            "creds/client.pem".to_string(),
+            "creds/client.key".to_string(),
+        ]),
+    );
+    assert!(src.supports_reload());
+    assert!(src.forbids_filesystem());
+
+    let r = RotatingClientCert::from_files("creds/client.pem", "creds/client.key", src).unwrap();
+    let leaf_a = r.current_leaf_der().unwrap();
+    assert!(!r.files_changed());
+
+    // Torn same-length write: cert B + old key A.
+    std::fs::write(&cert_path, &cert_b).unwrap();
+    assert!(r.files_changed());
+    assert!(r.reload().is_err());
+    assert!(r.last_error().is_some());
+    assert_eq!(r.generation(), 0);
+    assert_eq!(r.current_leaf_der().unwrap(), leaf_a);
+    assert!(r.files_changed());
+
+    // Complete rotation with matching key B (same byte length as key A).
+    std::fs::write(&key_path, &key_b).unwrap();
+    assert!(r.files_changed());
+    assert!(r.reload().unwrap());
+    assert!(!r.files_changed());
+    assert_eq!(r.generation(), 1);
+    assert!(r.last_error().is_none());
+    assert_ne!(r.current_leaf_der().unwrap(), leaf_a);
+    assert_eq!(r.current_pem().unwrap().0, cert_b.as_bytes());
+
+    // Removing or making the cert unreadable triggers reload(), records last_error(), and retains cert B.
+    std::fs::remove_file(&cert_path).unwrap();
+    assert!(r.files_changed());
+    assert!(r.reload().is_err());
+    assert!(r.last_error().is_some());
+    assert_eq!(r.generation(), 1);
+    assert_eq!(r.current_pem().unwrap().0, cert_b.as_bytes());
+
+    let _ = std::fs::remove_dir_all(&root);
 }

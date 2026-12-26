@@ -22,7 +22,7 @@ axum.workspace = true
 cap-std.workspace = true
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util.workspace = true
-loadbench-core = { path = "../loadbench-core" }
+loadbench-core = { path = "../loadbench-core", features = ["cap-fs"] }
 loadbench-importers = { path = "../loadbench-importers" }
 loadbench-report = { path = "../loadbench-report" }
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }

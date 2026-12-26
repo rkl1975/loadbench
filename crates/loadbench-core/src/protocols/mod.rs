@@ -29,7 +29,7 @@ pub use grpc::{
     GrpcStreamOutcome, GrpcUnaryResponse, MAX_DESCRIPTOR_BYTES, MAX_REFLECTION_BYTES,
     MAX_REFLECTION_FILES, MAX_REFLECTION_ROUNDS, MAX_RETAINED_STREAM_MESSAGES, ProtoxFile,
     ProtoxFileResolver, dynamic_message_to_json, encode_descriptor_pool, grpc_code_to_status_class,
-    json_to_dynamic_message, load_descriptor_pool_from_bytes,
+    json_to_dynamic_message, load_descriptor_pool_from_bytes, load_descriptor_pool_from_cap_dir,
     load_descriptor_pool_from_cap_handles, load_descriptor_pool_from_proto_files,
     load_descriptor_pool_from_proto_source, load_descriptor_pool_with_resolver,
     merge_descriptor_sets, read_descriptor_set_file, resolve_grpc_descriptor_bytes,

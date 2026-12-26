@@ -10,8 +10,9 @@ repository.workspace = true
 [features]
 default = []
 object-store = []
+cap-fs = ["dep:cap-std"]
 protocols = [
-    "dep:cap-std",
+    "cap-fs",
     "dep:tokio-tungstenite",
     "dep:futures-util",
     "dep:prost",

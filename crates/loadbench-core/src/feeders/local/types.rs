@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -24,6 +25,24 @@ const REMOTE_SCHEMES: &[&str] = &["http://", "https://", "s3://", "gs://", "az:/
 pub fn is_remote_uri(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     REMOTE_SCHEMES.iter().any(|s| lower.starts_with(s))
+}
+
+/// Pre-loaded immutable feeder snapshot distributed to strict cluster workers (ADR-0022).
+#[derive(Clone)]
+pub struct PreloadedFeederBytes {
+    pub format: FeederFormat,
+    pub bytes: Arc<[u8]>,
+    pub diagnostic_label: String,
+}
+
+impl std::fmt::Debug for PreloadedFeederBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreloadedFeederBytes")
+            .field("format", &self.format)
+            .field("byte_len", &self.bytes.len())
+            .field("diagnostic_label", &self.diagnostic_label)
+            .finish()
+    }
 }
 
 /// Supported local feeder file formats.

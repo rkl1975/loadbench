@@ -20,7 +20,7 @@ object-store = ["loadbench-core/object-store"]
 [dependencies]
 arc-swap.workspace = true
 hdrhistogram.workspace = true
-loadbench-core = { path = "../loadbench-core" }
+loadbench-core = { path = "../loadbench-core", features = ["cap-fs"] }
 prost.workspace = true
 rcgen.workspace = true
 ring.workspace = true

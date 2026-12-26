@@ -141,6 +141,11 @@ main:focus {
   list-style: none;
 }
 
+.site-nav li,
+.sub-nav li {
+  margin: 0;
+}
+
 .site-nav a,
 .sub-nav a {
   display: inline-block;
@@ -375,6 +380,10 @@ thead th {
   list-style: none;
 }
 
+.cards-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .cards li {
   margin: 0;
   padding: 1rem;
@@ -382,8 +391,12 @@ thead th {
   border-radius: 0.5rem;
 }
 
+.cards h2,
 .cards h3 {
   margin-top: 0;
+  padding-bottom: 0;
+  border-bottom: none;
+  font-size: 1.1875rem;
 }
 
 .cards p {
@@ -408,6 +421,10 @@ thead th {
   th,
   td {
     padding: 0.375rem 0.5rem;
+  }
+
+  .cards-2 {
+    grid-template-columns: 1fr;
   }
 }
 

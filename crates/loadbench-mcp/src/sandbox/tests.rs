@@ -1,9 +1,12 @@
 //! Unit tests for MCP sandbox framing and telemetry SSRF validation.
 
 use loadbench_core::metrics::ErrorRecord;
-use loadbench_core::safety::{OperatorPolicy, Redactor, ssrf_policy_for_telemetry};
+use loadbench_core::safety::{
+    CidrPermissions, OperatorPolicy, Redactor, ssrf_policy_for_telemetry,
+    ssrf_policy_from_effective,
+};
 
-use super::ssrf::validate_telemetry_endpoint;
+use super::ssrf::{validate_document_remote_feeder, validate_telemetry_endpoint};
 use super::{escape_untrusted_fence, frame_error_records, frame_untrusted_response_body};
 
 /// Count fence closings an LLM/XML reader would honour: `</` + optional whitespace + the
@@ -348,4 +351,103 @@ fn unresolved_telemetry_endpoint_rejects_whatwg_backslash_and_query_differential
             "expected unresolved port placeholder to fail with has_unresolved_env=false: {invalid_port_when_resolved}"
         );
     }
+}
+
+#[test]
+fn document_remote_feeder_fails_closed_on_invalid_object_store_and_unresolved_fields() {
+    let operator = OperatorPolicy {
+        allow_hosts: Some(vec!["127.0.0.1".to_string()]),
+        cidrs: CidrPermissions {
+            allow_loopback: true,
+            allow_loopback_ports: vec![9000],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let policy = ssrf_policy_from_effective(
+        &operator.intersect(&loadbench_core::config::SafetyConfig::default()),
+    );
+
+    // 1. Malformed object_store JSON without placeholders fails closed regardless of flag.
+    let invalid_os = serde_json::json!({ "unknown_key": "bad" });
+    for has_unresolved in [false, true] {
+        let err = validate_document_remote_feeder(
+            "s3://test-bucket/users.csv",
+            Some(&invalid_os),
+            &policy,
+            has_unresolved,
+        )
+        .expect_err("invalid object_store JSON must fail closed");
+        assert!(
+            err.to_string().contains("invalid feeder object_store"),
+            "unexpected error for has_unresolved={has_unresolved}: {err}"
+        );
+    }
+
+    // 2. Unresolved path_style still rejects userinfo on endpoint_url, and passes with a clean
+    //    allowlisted endpoint (proving no silent fallback to s3.amazonaws.com).
+    let unresolved_ps_userinfo = serde_json::json!({
+        "endpoint_url": "http://user:pass@127.0.0.1:9000",
+        "path_style": "${PATH_STYLE}"
+    });
+    let err = validate_document_remote_feeder(
+        "s3://test-bucket/users.csv",
+        Some(&unresolved_ps_userinfo),
+        &policy,
+        true,
+    )
+    .expect_err("userinfo in endpoint_url must be rejected");
+    assert!(
+        err.to_string().contains("userinfo"),
+        "expected userinfo rejection, got: {err}"
+    );
+    let unresolved_ps_ok = serde_json::json!({
+        "endpoint_url": "http://127.0.0.1:9000",
+        "path_style": "${PATH_STYLE}"
+    });
+    assert!(
+        validate_document_remote_feeder(
+            "s3://test-bucket/users.csv",
+            Some(&unresolved_ps_ok),
+            &policy,
+            true,
+        )
+        .is_ok(),
+        "clean allowlisted endpoint with unresolved path_style must not fall back to s3.amazonaws.com"
+    );
+
+    // 3. Unresolved credentials.source with path_style: false checks virtual-hosted URL against allow_hosts.
+    let unresolved_src_vhost = serde_json::json!({
+        "endpoint_url": "http://127.0.0.1:9000",
+        "path_style": false,
+        "credentials": { "source": "${SRC}" }
+    });
+    let err = validate_document_remote_feeder(
+        "s3://test-bucket/users.csv",
+        Some(&unresolved_src_vhost),
+        &policy,
+        true,
+    )
+    .expect_err("virtual-hosted host must be checked against allow_hosts");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("test-bucket.127.0.0.1")
+            || msg.contains("allow_hosts")
+            || msg.contains("SSRF"),
+        "unexpected error: {msg}"
+    );
+
+    // 4. Unresolved endpoint_url still rejects literal dot-segment traversal in path.
+    let unresolved_ep = serde_json::json!({ "endpoint_url": "https://${HOST}" });
+    let err = validate_document_remote_feeder(
+        "s3://my-bucket/a/../b",
+        Some(&unresolved_ep),
+        &policy,
+        true,
+    )
+    .expect_err("literal dot-segment key must fail preflight even with unresolved endpoint_url");
+    assert!(
+        err.to_string().contains("dot path segments"),
+        "expected dot path segments rejection, got: {err}"
+    );
 }

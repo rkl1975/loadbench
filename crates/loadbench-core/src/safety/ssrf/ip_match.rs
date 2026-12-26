@@ -120,13 +120,42 @@ fn classify_v6(policy: &SsrfPolicy, ip: Ipv6Addr, port: u16) -> Option<SsrfBlock
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
         return classify_v4(policy, embedded_ipv4_from_last_32(segs), port);
     }
-    // Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215).
+    // Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215). Check the /96 embedded IPv4
+    // unconditionally, plus RFC 6052 section 2.2 /48, /56, and /64 embeddings when the `u`
+    // octet (`segs[4] >> 8`) is 0 and the candidate's leading octet is non-zero (so legitimate
+    // /96 private addresses like 64:ff9b:1::10.0.0.1 do not decode as 0.0.0.0).
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
-        if segs[3..6] == [0, 0, 0]
-            && segs[6] != 0
-            && let Some(reason) = classify_v4(policy, embedded_ipv4_from_last_32(segs), port)
-        {
+        if let Some(reason) = classify_v4(policy, embedded_ipv4_from_last_32(segs), port) {
             return Some(reason);
+        }
+        if (segs[4] >> 8) == 0 {
+            let candidates = [
+                Ipv4Addr::new(
+                    (segs[3] >> 8) as u8,
+                    segs[3] as u8,
+                    segs[4] as u8,
+                    (segs[5] >> 8) as u8,
+                ),
+                Ipv4Addr::new(
+                    segs[3] as u8,
+                    segs[4] as u8,
+                    (segs[5] >> 8) as u8,
+                    segs[5] as u8,
+                ),
+                Ipv4Addr::new(
+                    segs[4] as u8,
+                    (segs[5] >> 8) as u8,
+                    segs[5] as u8,
+                    (segs[6] >> 8) as u8,
+                ),
+            ];
+            for candidate in candidates {
+                if candidate.octets()[0] != 0
+                    && let Some(reason) = classify_v4(policy, candidate, port)
+                {
+                    return Some(reason);
+                }
+            }
         }
         return (!policy.allow_private_cidrs).then_some(SsrfBlockReason::PrivateCidr);
     }

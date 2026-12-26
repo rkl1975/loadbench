@@ -1,14 +1,129 @@
 //! Coordinator gRPC service struct, authorization gates, and server spawner.
 
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use loadbench_core::safety::Role;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio_stream::Stream;
+use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Status};
+
+const MAX_GRPC_CONNECTIONS: usize = 256;
+const GRPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
+const GRPC_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const GRPC_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+
+struct PermitTcpStream {
+    inner: TcpStream,
+    _permit: OwnedSemaphorePermit,
+    handshake_done: AtomicBool,
+    handshake_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl PermitTcpStream {
+    fn check_handshake_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if !self.handshake_done.load(Ordering::Relaxed)
+            && let Some(deadline) = self.handshake_deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS handshake timed out",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for PermitTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Err(err) = self.check_handshake_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PermitTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Err(err) = self.check_handshake_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(err) = self.check_handshake_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Connected for PermitTcpStream {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.handshake_done.store(true, Ordering::Relaxed);
+        self.inner.connect_info()
+    }
+}
+
+struct BoundedTcpIncoming {
+    listener: TcpListener,
+    conn_limit: Arc<Semaphore>,
+    tls_handshake_timeout: Option<Duration>,
+}
+
+impl Stream for BoundedTcpIncoming {
+    type Item = io::Result<PermitTcpStream>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.listener.poll_accept(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(Ok((stream, _peer))) => {
+                let Ok(permit) = Arc::clone(&self.conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                };
+                let handshake_deadline = self
+                    .tls_handshake_timeout
+                    .map(|dur| Box::pin(tokio::time::sleep(dur)));
+                Poll::Ready(Some(Ok(PermitTcpStream {
+                    inner: stream,
+                    _permit: permit,
+                    handshake_done: AtomicBool::new(self.tls_handshake_timeout.is_none()),
+                    handshake_deadline,
+                })))
+            }
+        }
+    }
+}
 
 use crate::ClusterError;
 use crate::authz::{
@@ -148,7 +263,32 @@ pub async fn spawn_coordinator_server(
     listen_addr: SocketAddr,
     state: Arc<CoordinatorState>,
     tls: Option<CoordinatorTlsConfig>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<
+    (
+        SocketAddr,
+        tokio::task::JoinHandle<Result<(), ClusterError>>,
+    ),
+    ClusterError,
+> {
+    spawn_coordinator_server_with_limits(
+        listen_addr,
+        state,
+        tls,
+        shutdown,
+        MAX_GRPC_CONNECTIONS,
+        GRPC_TLS_HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn spawn_coordinator_server_with_limits(
+    listen_addr: SocketAddr,
+    state: Arc<CoordinatorState>,
+    tls: Option<CoordinatorTlsConfig>,
     mut shutdown: watch::Receiver<bool>,
+    max_connections: usize,
+    tls_handshake_timeout: Duration,
 ) -> Result<
     (
         SocketAddr,
@@ -158,14 +298,22 @@ pub async fn spawn_coordinator_server(
 > {
     let listener = TcpListener::bind(listen_addr).await?;
     let local_addr = listener.local_addr()?;
-    let incoming = TcpListenerStream::new(listener);
 
     let mtls_required = tls.is_some();
+    let incoming = BoundedTcpIncoming {
+        listener,
+        conn_limit: Arc::new(Semaphore::new(max_connections.max(1))),
+        tls_handshake_timeout: mtls_required.then_some(tls_handshake_timeout),
+    };
     // With OIDC, control-plane clients may authenticate by bearer token alone, so the TLS
     // layer makes client certificates optional; worker RPCs still demand a verified
     // `OU=loadbench-worker` certificate in `peer_auth_from_request` (M9 #148).
     let client_cert_optional = state.oidc_verifier().is_some();
-    let mut builder = Server::builder();
+    let mut builder = Server::builder()
+        .concurrency_limit_per_connection(GRPC_CONCURRENCY_LIMIT_PER_CONNECTION)
+        .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+        .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE));
     if let Some(tls_cfg) = tls {
         // Copies are handed to tonic; `tls_cfg` zeroizes its own buffers on drop.
         let identity = Identity::from_pem(&tls_cfg.server_cert_pem, &tls_cfg.server_key_pem);
@@ -194,3 +342,7 @@ pub async fn spawn_coordinator_server(
 
     Ok((local_addr, handle))
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

@@ -591,6 +591,7 @@ feeders:
   users:
     path: "gs://bucket/users.csv"
     object_store:
+      endpoint_url: "http://{addr}"
       credentials_file: "../outside/sa.json"
 phases:
   - name: "p1"

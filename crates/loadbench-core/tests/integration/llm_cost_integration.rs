@@ -991,3 +991,105 @@ scenarios:
     );
     assert!(hits.load(Ordering::SeqCst) >= 1);
 }
+
+#[tokio::test]
+async fn sec006_loopback_cost_rule_refuses_non_loopback_dns_resolution_before_dial() {
+    use loadbench_core::config::LlmProfile;
+    use loadbench_core::engine::llm_exec::{LlmOutcomeSink, run_llm_call};
+    use loadbench_core::protocols::llm::{LlmCallOutcome, LlmStreamSpec};
+    use loadbench_core::protocols::{ProtocolConnector, ProtocolError, SseConfig};
+    use loadbench_core::safety::{LlmCostRule, ModelPricing};
+    use loadbench_core::transport::TlsOptions;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::sync::Mutex;
+
+    struct CaptureSink(Mutex<Vec<LlmCallOutcome>>);
+    impl LlmOutcomeSink for CaptureSink {
+        fn record(&self, outcome: &LlmCallOutcome) {
+            self.0.lock().unwrap().push(outcome.clone());
+        }
+    }
+
+    let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+    let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let srv_addr = spawn_llm_server().await;
+
+    let mut bad_records = HashMap::new();
+    bad_records.insert("localhost".to_string(), vec![public_ip]);
+    bad_records.insert("evil.localhost".to_string(), vec![public_ip]);
+    bad_records.insert("localhost.".to_string(), vec![public_ip]);
+    let bad_dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        bad_records,
+    ));
+    let connector = ProtocolConnector::with_ssrf_policy(
+        bad_dns,
+        SsrfPolicy::default(),
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+    let rule = LlmCostRule {
+        model: Some("test-model".to_string()),
+        pricing: ModelPricing::FREE,
+        loopback: true,
+        fallback_max_tokens: 16,
+    };
+    let mut spec = LlmStreamSpec::new(LlmProfile::OpenaiChat, None).unwrap();
+    spec.set_cost_rule(rule);
+
+    for url in [
+        "http://localhost:8000/v1/chat/completions",
+        "http://evil.localhost:8000/v1/chat/completions",
+        "http://localhost.:8000/v1/chat/completions",
+    ] {
+        let sink = CaptureSink(Mutex::new(Vec::new()));
+        let mut cfg = SseConfig::new(url.parse().unwrap());
+        cfg.method = http::Method::POST;
+        cfg.body = Some(Bytes::from_static(
+            br#"{"model":"test-model","max_tokens":10,"stream":true}"#,
+        ));
+        let call = run_llm_call(&connector, &cfg, 0, &spec, &sink).await;
+        assert!(
+            call.outcome.policy_refused,
+            "{url} must set policy_refused=true"
+        );
+        assert!(
+            matches!(
+                call.stream,
+                Err(ProtocolError::LoopbackRequired { .. } | ProtocolError::Http(_))
+            ),
+            "{url}: unexpected stream result {:?}",
+            call.stream
+        );
+    }
+
+    // Valid loopback resolution succeeds.
+    let mut ok_records = HashMap::new();
+    ok_records.insert("localhost".to_string(), vec![loopback_ip]);
+    let ok_dns = Arc::new(DnsResolver::with_static_records(DnsMode::Cache, ok_records));
+    let ok_connector = ProtocolConnector::with_ssrf_policy(
+        ok_dns,
+        SsrfPolicy {
+            allow_loopback: Some(vec![srv_addr.port()]),
+            ..SsrfPolicy::default()
+        },
+        TransportTimeouts::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+    let sink = CaptureSink(Mutex::new(Vec::new()));
+    let mut cfg = SseConfig::new(
+        format!("http://localhost:{}/v1/chat/completions", srv_addr.port())
+            .parse()
+            .unwrap(),
+    );
+    cfg.method = http::Method::POST;
+    cfg.body = Some(Bytes::from_static(
+        br#"{"model":"test-model","max_tokens":10,"stream":true}"#,
+    ));
+    let ok_call = run_llm_call(&ok_connector, &cfg, 0, &spec, &sink).await;
+    assert!(!ok_call.outcome.policy_refused);
+    assert!(ok_call.stream.is_ok(), "{:?}", ok_call.stream);
+}

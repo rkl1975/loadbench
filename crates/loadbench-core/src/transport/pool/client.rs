@@ -13,6 +13,8 @@ pub use self::client::TransportPool;
 pub(crate) use self::hyper_io::TokioExecutor;
 #[cfg(any(feature = "protocols", feature = "telemetry"))]
 pub(crate) use self::hyper_io::TokioIo;
+#[cfg(feature = "telemetry")]
+pub(crate) use self::hyper_io::TokioTimer;
 #[cfg(any(feature = "protocols", feature = "http3"))]
 pub(crate) use self::tls::build_client_config;
 pub use self::tls::validate_tls_options;

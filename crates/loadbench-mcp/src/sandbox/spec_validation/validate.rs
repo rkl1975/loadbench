@@ -9,7 +9,8 @@ use super::config::{McpSandbox, ValidatedMcpSpec};
 use super::llm_targets::document_llm_dial_targets;
 use crate::sandbox::hooks::HookScanCtx;
 use crate::sandbox::ssrf::{
-    has_http_scheme, validate_remote_feeder_url, validate_telemetry_endpoint,
+    validate_document_remote_feeder, validate_remote_feeder_url, validate_spec_remote_feeder,
+    validate_telemetry_endpoint,
 };
 use crate::sandbox::{MAX_JAILED_READ_BYTES, SandboxError};
 
@@ -104,16 +105,12 @@ impl McpSandbox {
                 if !self.config.allow_object_store {
                     return Err(SandboxError::ObjectStoreDisabled(cfg.path.clone()));
                 }
-                if has_http_scheme(&cfg.path) {
-                    validate_remote_feeder_url(&cfg.path, &feeder_ssrf, has_unresolved_env)?;
-                }
-                if let Some(endpoint) = cfg
-                    .object_store
-                    .as_ref()
-                    .and_then(|o| o.endpoint_url.as_deref())
-                {
-                    validate_remote_feeder_url(endpoint, &feeder_ssrf, has_unresolved_env)?;
-                }
+                validate_spec_remote_feeder(
+                    &cfg.path,
+                    cfg.object_store.as_ref(),
+                    &feeder_ssrf,
+                    has_unresolved_env,
+                )?;
             } else {
                 self.jail.validate_readable(&cfg.path, false)?;
             }
@@ -226,14 +223,19 @@ impl McpSandbox {
             let doc_ssrf =
                 ssrf_policy_from_effective(&self.config.operator_policy.intersect(&doc_safety));
             for cfg in feeders.values() {
+                let mut validated_remote_endpoint = false;
                 if let Some(path) = cfg.get("path").and_then(serde_json::Value::as_str) {
                     if is_remote_uri(path) {
                         if !self.config.allow_object_store {
                             return Err(SandboxError::ObjectStoreDisabled(path.to_string()));
                         }
-                        if has_http_scheme(path) {
-                            validate_remote_feeder_url(path, &doc_ssrf, has_unresolved_env)?;
-                        }
+                        validate_document_remote_feeder(
+                            path,
+                            cfg.get("object_store"),
+                            &doc_ssrf,
+                            has_unresolved_env,
+                        )?;
+                        validated_remote_endpoint = true;
                     } else {
                         self.jail.validate_readable(path, false)?;
                     }
@@ -243,6 +245,7 @@ impl McpSandbox {
                     .and_then(serde_json::Value::as_object)
                 {
                     if self.config.allow_object_store
+                        && !validated_remote_endpoint
                         && let Some(endpoint) =
                             os.get("endpoint_url").and_then(serde_json::Value::as_str)
                     {

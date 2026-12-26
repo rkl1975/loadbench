@@ -343,7 +343,7 @@ async fn verify_asset_refs_exist_checks_data_and_binary_or_string_data() {
         }
     });
 
-    verify_asset_refs_exist(&client, "ns1", &[])
+    verify_asset_refs_exist(&client, "ns1", &[], "loadbench-operator-policy")
         .await
         .expect("empty refs ok");
     assert!(seen.lock().unwrap().is_empty());
@@ -361,14 +361,14 @@ async fn verify_asset_refs_exist_checks_data_and_binary_or_string_data() {
         ),
     ])
     .unwrap();
-    verify_asset_refs_exist(&client, "ns1", &ok_refs)
+    verify_asset_refs_exist(&client, "ns1", &ok_refs, "loadbench-operator-policy")
         .await
         .expect("existing keys pass");
     // Grouped by object: one GET for cm1, one GET for sec1.
     assert_eq!(seen.lock().unwrap().len(), 2);
 
     let missing_cm = validate_asset_refs(&[cm_ref("data", "missing-cm", &[("a", "a")])]).unwrap();
-    let err = verify_asset_refs_exist(&client, "ns1", &missing_cm)
+    let err = verify_asset_refs_exist(&client, "ns1", &missing_cm, "loadbench-operator-policy")
         .await
         .unwrap_err();
     assert!(matches!(err, OperatorError::InvalidSpec(_)), "{err:?}");
@@ -376,9 +376,14 @@ async fn verify_asset_refs_exist_checks_data_and_binary_or_string_data() {
 
     let missing_sec_key =
         validate_asset_refs(&[secret_ref("creds", "sec1", &[("absent", "absent")])]).unwrap();
-    let err = verify_asset_refs_exist(&client, "ns1", &missing_sec_key)
-        .await
-        .unwrap_err();
+    let err = verify_asset_refs_exist(
+        &client,
+        "ns1",
+        &missing_sec_key,
+        "loadbench-operator-policy",
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, OperatorError::InvalidSpec(_)), "{err:?}");
     let msg = err.to_string();
     assert!(msg.contains("missing key 'absent'"));
@@ -402,8 +407,104 @@ async fn verify_asset_refs_exist_propagates_non_404_kube_errors() {
         )
     });
     let refs = validate_asset_refs(&[cm_ref("data", "cm1", &[("a", "a")])]).unwrap();
-    let err = verify_asset_refs_exist(&client, "ns1", &refs)
+    let err = verify_asset_refs_exist(&client, "ns1", &refs, "loadbench-operator-policy")
         .await
         .unwrap_err();
     assert!(matches!(err, OperatorError::Kube(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn verify_asset_refs_exist_rejects_operator_managed_objects_but_allows_user_mtls_name() {
+    let (client, _seen) = mock_kube(|_method, path| match path.as_str() {
+        "/api/v1/namespaces/ns1/secrets/managed-sec" => (
+            200,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": "managed-sec",
+                    "namespace": "ns1",
+                    "labels": { "app.kubernetes.io/managed-by": "loadbench-operator" }
+                },
+                "data": { "join-token": "c3ludGhldGlj" }
+            }),
+        ),
+        "/api/v1/namespaces/ns1/secrets/owned-sec" => (
+            200,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": "owned-sec",
+                    "namespace": "ns1",
+                    "ownerReferences": [{
+                        "apiVersion": "loadbench.dev/v1alpha1",
+                        "kind": "LoadTestCluster",
+                        "name": "pool1",
+                        "uid": "uid-pool"
+                    }]
+                },
+                "data": { "operator.key": "c3ludGhldGlj" }
+            }),
+        ),
+        "/api/v1/namespaces/ns1/configmaps/loadbench-operator-policy" => (
+            200,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": "loadbench-operator-policy", "namespace": "ns1" },
+                "data": { "policy.yaml": "{}" }
+            }),
+        ),
+        "/api/v1/namespaces/ns1/configmaps/labeled-cm" => (
+            200,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "labeled-cm",
+                    "namespace": "ns1",
+                    "labels": { "loadbench.dev/loadtest": "lt1" }
+                },
+                "data": { "policy.yaml": "{}" }
+            }),
+        ),
+        "/api/v1/namespaces/ns1/secrets/payments-mtls" => (
+            200,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": "payments-mtls", "namespace": "ns1" },
+                "data": { "client.crt": "c3ludGhldGlj" }
+            }),
+        ),
+        _ => (404, not_found_status()),
+    });
+
+    for refs in [
+        validate_asset_refs(&[secret_ref("s", "managed-sec", &[("join-token", "tok")])]).unwrap(),
+        validate_asset_refs(&[secret_ref("s", "owned-sec", &[("operator.key", "k")])]).unwrap(),
+        validate_asset_refs(&[cm_ref(
+            "p",
+            "loadbench-operator-policy",
+            &[("policy.yaml", "p.yaml")],
+        )])
+        .unwrap(),
+        validate_asset_refs(&[cm_ref("p", "labeled-cm", &[("policy.yaml", "p.yaml")])]).unwrap(),
+    ] {
+        let err = verify_asset_refs_exist(&client, "ns1", &refs, "loadbench-operator-policy")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OperatorError::InvalidSpec(_)), "{err:?}");
+    }
+
+    let user_mtls = validate_asset_refs(&[secret_ref(
+        "mtls",
+        "payments-mtls",
+        &[("client.crt", "c.crt")],
+    )])
+    .unwrap();
+    verify_asset_refs_exist(&client, "ns1", &user_mtls, "loadbench-operator-policy")
+        .await
+        .expect("user secret named *-mtls must remain allowed");
 }

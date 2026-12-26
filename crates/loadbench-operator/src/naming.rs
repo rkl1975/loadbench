@@ -1,5 +1,7 @@
 //! Stable names, labels, ports, and Secret keys shared by every reconciler.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+
 /// Server-side apply field manager.
 pub const FIELD_MANAGER: &str = "loadbench-operator";
 
@@ -16,6 +18,8 @@ pub const ROLE_WORKER: &str = "worker";
 
 /// Coordinator gRPC port.
 pub const COORDINATOR_PORT: i32 = 50051;
+
+const MAX_K8S_LABEL_LEN: usize = 63;
 
 /// mTLS Secret key: CA certificate PEM.
 pub const SECRET_KEY_CA_CRT: &str = "ca.crt";
@@ -36,46 +40,85 @@ pub const SECRET_KEY_OPERATOR_KEY: &str = "operator.key";
 /// mTLS Secret key: cluster join token.
 pub const SECRET_KEY_JOIN_TOKEN: &str = "join-token";
 
+fn scoped_name(prefix: &str, base: &str, suffix: &str) -> String {
+    let candidate = format!("{prefix}-{base}-{suffix}");
+    if candidate.len() <= MAX_K8S_LABEL_LEN {
+        return candidate;
+    }
+    let hash = &loadbench_core::util::crypto::sha256_hex(base.as_bytes())[..8];
+    let overhead = prefix.len() + 1 + 1 + hash.len() + 1 + suffix.len();
+    let max_base = MAX_K8S_LABEL_LEN.saturating_sub(overhead);
+    let truncated = base
+        .get(..max_base)
+        .unwrap_or("")
+        .trim_end_matches(['-', '.']);
+    if truncated.is_empty() {
+        format!("{prefix}-{hash}-{suffix}")
+    } else {
+        format!("{prefix}-{truncated}-{hash}-{suffix}")
+    }
+}
+
+/// Return `true` when `meta` carries an exact controller `OwnerReference` matching `expected`.
+pub(crate) fn has_controller_owner(meta: &ObjectMeta, expected: &OwnerReference) -> bool {
+    meta.owner_references.as_deref().is_some_and(|refs| {
+        refs.iter().any(|r| {
+            r.controller == Some(true)
+                && r.api_version == expected.api_version
+                && r.kind == expected.kind
+                && r.name == expected.name
+                && r.uid == expected.uid
+        })
+    })
+}
+
 /// Coordinator Job name for a `LoadTest`.
 #[must_use]
 pub fn loadtest_coordinator_job(lt: &str) -> String {
-    format!("{lt}-coordinator")
+    scoped_name("lt", lt, "coordinator")
 }
 
 /// Coordinator Service name for a `LoadTest`.
 #[must_use]
 pub fn loadtest_coordinator_service(lt: &str) -> String {
-    format!("{lt}-coordinator")
+    scoped_name("lt", lt, "coordinator")
 }
 
 /// Worker Job name for a `LoadTest`.
 #[must_use]
 pub fn loadtest_workers_job(lt: &str) -> String {
-    format!("{lt}-workers")
+    scoped_name("lt", lt, "workers")
 }
 
 /// mTLS Secret name for a `LoadTest`.
 #[must_use]
 pub fn loadtest_mtls_secret(lt: &str) -> String {
-    format!("{lt}-mtls")
+    scoped_name("lt", lt, "mtls")
+}
+
+/// Name of the per-run policy ConfigMap generated when `policyConfigMapRef` narrows the
+/// operator policy.
+#[must_use]
+pub fn loadtest_policy_configmap(lt: &str) -> String {
+    scoped_name("lt", lt, "policy")
 }
 
 /// Warm worker-pool Deployment name for a `LoadTestCluster`.
 #[must_use]
 pub fn cluster_pool_deployment(ltc: &str) -> String {
-    format!("{ltc}-pool")
+    scoped_name("ltc", ltc, "pool")
 }
 
 /// Coordinator Service name for a `LoadTestCluster`.
 #[must_use]
 pub fn cluster_coordinator_service(ltc: &str) -> String {
-    format!("{ltc}-coordinator")
+    scoped_name("ltc", ltc, "coordinator")
 }
 
 /// mTLS Secret name for a `LoadTestCluster`.
 #[must_use]
 pub fn cluster_mtls_secret(ltc: &str) -> String {
-    format!("{ltc}-mtls")
+    scoped_name("ltc", ltc, "mtls")
 }
 
 /// In-cluster DNS name of a Service (`<svc>.<ns>.svc`).

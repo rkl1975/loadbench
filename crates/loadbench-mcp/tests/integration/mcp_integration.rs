@@ -719,6 +719,7 @@ async fn serve_http_mtls_http2_validates_authority_and_rejects_desync() {
             allowed_origins: vec![],
         },
         mtls: Some(pki.mtls.clone()),
+        allow_insecure_http: false,
     };
 
     let srv_handle = tokio::spawn(async move {
@@ -803,6 +804,7 @@ async fn serve_http_mtls_http2_ipv6_loopback_authority_succeeds() {
             allowed_origins: vec![],
         },
         mtls: Some(pki.mtls.clone()),
+        allow_insecure_http: false,
     };
 
     let srv_handle = tokio::spawn(async move {

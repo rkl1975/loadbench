@@ -24,6 +24,8 @@ pub enum ProtocolError {
     UnsupportedScheme(String),
     #[error("SSRF policy violation: {0}")]
     Ssrf(#[from] SsrfError),
+    #[error("loopback required for '{host}' but resolved to non-loopback IP {ip}")]
+    LoopbackRequired { host: String, ip: std::net::IpAddr },
     #[error("DNS error: {0}")]
     Dns(#[from] DnsError),
     #[error("transport error: {0}")]

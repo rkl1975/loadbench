@@ -14,7 +14,7 @@ use crate::error::{OperatorError, Result};
 use crate::naming::{
     FIELD_MANAGER, SECRET_KEY_CA_CRT, SECRET_KEY_CA_PIN, SECRET_KEY_COORDINATOR_CRT,
     SECRET_KEY_COORDINATOR_KEY, SECRET_KEY_JOIN_TOKEN, SECRET_KEY_OPERATOR_CRT,
-    SECRET_KEY_OPERATOR_KEY, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY,
+    SECRET_KEY_OPERATOR_KEY, SECRET_KEY_WORKER_CRT, SECRET_KEY_WORKER_KEY, has_controller_owner,
 };
 
 /// Build the mTLS Secret (CA cert + pin, coordinator / worker-pool / operator certs and keys,
@@ -72,7 +72,23 @@ fn generate_join_token() -> Result<String> {
     Ok(out)
 }
 
-/// Create the mTLS Secret if it does not already exist (never rotates a live run's PKI).
+fn verify_secret_owner(existing: &Secret, owner: &OwnerReference, name: &str) -> Result<()> {
+    if existing.metadata.deletion_timestamp.is_some() {
+        return Err(OperatorError::Policy(format!(
+            "mTLS Secret '{name}' is terminating; retrying"
+        )));
+    }
+    if !has_controller_owner(&existing.metadata, owner) {
+        return Err(OperatorError::InvalidSpec(format!(
+            "mTLS Secret '{name}' already exists and is not owned by {}/{}",
+            owner.kind, owner.name
+        )));
+    }
+    Ok(())
+}
+
+/// Create the mTLS Secret if it does not already exist (never rotates a live run's PKI),
+/// failing closed when an existing Secret is not owned by `owner`.
 pub async fn ensure_mtls_secret(
     client: &Client,
     ns: &str,
@@ -81,13 +97,18 @@ pub async fn ensure_mtls_secret(
     sans: &[String],
 ) -> Result<()> {
     let api: Api<Secret> = Api::namespaced(client.clone(), ns);
-    if api.get_opt(name).await?.is_some() {
-        return Ok(());
+    if let Some(existing) = api.get_opt(name).await? {
+        return verify_secret_owner(&existing, &owner, name);
     }
-    let secret = build_mtls_secret(name, ns, owner, sans)?;
+    let secret = build_mtls_secret(name, ns, owner.clone(), sans)?;
     match api.create(&PostParams::default(), &secret).await {
         Ok(_) => Ok(()),
-        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
+        Err(kube::Error::Api(e)) if e.code == 409 => match api.get_opt(name).await? {
+            Some(existing) => verify_secret_owner(&existing, &owner, name),
+            None => Err(OperatorError::Policy(format!(
+                "mTLS Secret '{name}' vanished during 409 conflict; retrying"
+            ))),
+        },
         Err(e) => Err(e.into()),
     }
 }

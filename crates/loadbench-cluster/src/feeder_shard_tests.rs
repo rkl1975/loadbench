@@ -277,3 +277,56 @@ fn base_seed_is_deterministic_per_run() {
     assert_eq!(feeder_base_seed("run-1"), feeder_base_seed("run-1"));
     assert_ne!(feeder_base_seed("run-1"), feeder_base_seed("run-2"));
 }
+
+#[test]
+fn credentials_file_taints_trimmed_value_in_both_helpers() {
+    use loadbench_core::config::FeederObjectStoreConfig;
+    use loadbench_core::engine::secret_files::SecretFileSource;
+
+    const TRIMMED: &str = "synthetic-trimmed-cred-val";
+    const PADDED: &str = "  synthetic-trimmed-cred-val\n";
+    let mut spec: Spec = serde_json::from_value(serde_json::json!({
+        "version": "1",
+        "kind": "http",
+        "target": "http://127.0.0.1:1",
+        "phases": [{"name": "p", "executor": "constant-vus", "vus": 1, "duration": "1s"}],
+        "scenarios": [{"name": "s", "steps": [{"name": "a", "get": "/"}]}],
+    }))
+    .unwrap();
+    let mut os = FeederObjectStoreConfig::default();
+    os.credentials_file = Some("sa.json".into());
+    spec.feeders.insert(
+        "users".into(),
+        FeederConfig {
+            path: "gs://bucket/users.csv".into(),
+            mode: FeederMode::Shared,
+            on_exhausted: loadbench_core::config::OnExhausted::Stop,
+            sensitive_columns: Vec::new(),
+            object_store: Some(os),
+        },
+    );
+
+    let coord_redactor = Redactor::new();
+    let files = SecretFileSource::preloaded(BTreeMap::from([(
+        "sa.json".to_string(),
+        PADDED.as_bytes().to_vec(),
+    )]));
+    taint_all_feeder_credentials(&spec, &files, &coord_redactor);
+    let scrubbed_coord = coord_redactor.scrub_str(&format!("err={TRIMMED} keep=visible"));
+    assert!(!scrubbed_coord.contains(TRIMMED), "{scrubbed_coord}");
+    assert!(scrubbed_coord.contains("keep=visible"), "{scrubbed_coord}");
+
+    let worker_redactor = Redactor::new();
+    let entries = vec![pb::SecretEntry {
+        name: "feeders/users/object_store/credentials_file".to_string(),
+        value: PADDED.to_string(),
+        is_secret: true,
+    }];
+    inject_feeder_object_store_secrets(&mut spec, &entries, &worker_redactor).unwrap();
+    let scrubbed_worker = worker_redactor.scrub_str(&format!("err={TRIMMED} keep=visible"));
+    assert!(!scrubbed_worker.contains(TRIMMED), "{scrubbed_worker}");
+    assert!(
+        scrubbed_worker.contains("keep=visible"),
+        "{scrubbed_worker}"
+    );
+}

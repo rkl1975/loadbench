@@ -822,3 +822,37 @@ fn cleartext_non_loopback_auth_warning_predicate() {
         assert!(!warn.contains("synthetic-metrics-tok"), "{warn}");
     }
 }
+
+#[test]
+fn exporter_configs_redact_sensitive_debug_fields() {
+    let secret_hdr = "synthetic-exp-hdr-val";
+    let secret_q = "synthetic-exp-query-val";
+    let otlp = OtlpConfig {
+        endpoint: format!("https://otel.example.com/v1/metrics?api_key={secret_q}"),
+        headers: vec![
+            ("Authorization".to_string(), format!("Bearer {secret_hdr}")),
+            ("X-Env".to_string(), "staging".to_string()),
+        ],
+        timeout: Duration::from_secs(7),
+    };
+    let rw = RemoteWriteConfig {
+        endpoint: format!("https://prom.example.com/api/v1/write?api_key={secret_q}"),
+        headers: vec![
+            ("X-Api-Key".to_string(), secret_hdr.to_string()),
+            ("X-Scope".to_string(), "tenant-a".to_string()),
+        ],
+        timeout: Duration::from_secs(9),
+    };
+    for out in [
+        format!("{otlp:?}"),
+        format!("{otlp:#?}"),
+        format!("{rw:?}"),
+        format!("{rw:#?}"),
+    ] {
+        assert!(!out.contains(secret_hdr), "{out}");
+        assert!(!out.contains(secret_q), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+    }
+    assert!(format!("{otlp:?}").contains("staging"));
+    assert!(format!("{rw:?}").contains("tenant-a"));
+}

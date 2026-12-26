@@ -48,10 +48,9 @@ pub async fn prepare_redirect_hop(
         return Ok(RedirectHop::CrossOrigin);
     }
     if let Some(signer) = signer {
-        let to_uri: Uri = to
-            .as_str()
-            .parse()
-            .map_err(|_| TransportError::InvalidUri(to.to_string()))?;
+        let to_uri: Uri = to.as_str().parse().map_err(|_| {
+            TransportError::InvalidUri(crate::safety::Redactor::new().scrub_url(to.as_str()))
+        })?;
         strip_sigv4_headers(headers);
         signer.sign(method, &to_uri, headers, body).await?;
     }
@@ -83,8 +82,11 @@ pub async fn execute_with_redirects(
     policy: &SsrfPolicy,
 ) -> Result<TransportResponse, TransportError> {
     let mut current_req = req;
-    let mut current_url = Url::parse(&current_req.uri.to_string())
-        .map_err(|_| TransportError::InvalidUri(current_req.uri.to_string()))?;
+    let mut current_url = Url::parse(&current_req.uri.to_string()).map_err(|_| {
+        TransportError::InvalidUri(
+            crate::safety::Redactor::new().scrub_url(&current_req.uri.to_string()),
+        )
+    })?;
     policy.validate_url_pre_dns(&current_url)?;
 
     let mut hop = 0usize;
@@ -114,10 +116,9 @@ pub async fn execute_with_redirects(
 
         hop += 1;
         let next_url = policy.validate_redirect_url(&current_url, location, hop)?;
-        let next_uri: Uri = next_url
-            .as_str()
-            .parse()
-            .map_err(|_| TransportError::InvalidUri(next_url.to_string()))?;
+        let next_uri: Uri = next_url.as_str().parse().map_err(|_| {
+            TransportError::InvalidUri(crate::safety::Redactor::new().scrub_url(next_url.as_str()))
+        })?;
 
         let (next_method, next_body) = match resp.status {
             StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND

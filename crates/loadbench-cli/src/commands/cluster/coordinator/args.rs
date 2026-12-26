@@ -16,7 +16,7 @@ use loadbench_core::config::{
 use super::super::console::CoordinatorUiArgs;
 
 /// Arguments for `loadbench coordinator`.
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct CoordinatorArgs {
     /// Socket address to listen on
     #[arg(long, default_value = "127.0.0.1:50051")]
@@ -30,7 +30,8 @@ pub struct CoordinatorArgs {
     /// Coordinator server private key PEM path
     #[arg(long)]
     pub key: Option<PathBuf>,
-    /// Optional join token required from registering workers
+    /// Optional join token required from registering workers (falls back to env
+    /// LOADBENCH_JOIN_TOKEN; prefer the env var over passing --token on argv)
     #[arg(long)]
     pub token: Option<String>,
     /// Heartbeat interval (dead-man lease is 3x this interval)
@@ -92,6 +93,40 @@ pub struct CoordinatorArgs {
     /// Live operator consoles (`--ui-bind`, `--tui`; M8 #136 / #143)
     #[command(flatten)]
     pub ui: CoordinatorUiArgs,
+}
+
+impl std::fmt::Debug for CoordinatorArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoordinatorArgs")
+            .field("listen", &self.listen)
+            .field("ca", &self.ca)
+            .field("cert", &self.cert)
+            .field("key", &self.key)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("run_id", &self.run_id)
+            .field("on_worker_drop", &self.on_worker_drop)
+            .field("max_bundle_bytes", &self.max_bundle_bytes)
+            .field("operator_strict_assets", &self.operator_strict_assets)
+            .field("operator_asset_root", &self.operator_asset_root)
+            .field("operator_asset_refs", &self.operator_asset_refs)
+            .field("spec", &self.spec)
+            .field("policy", &self.policy)
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_loopback", &self.allow_loopback)
+            .field("allow_private_cidrs", &self.allow_private_cidrs)
+            .field(
+                "allow_non_loopback_metrics",
+                &self.allow_non_loopback_metrics,
+            )
+            .field("min_workers", &self.min_workers)
+            .field("connections", &self.connections)
+            .field("tls_ca", &self.tls_ca)
+            .field("max_cost_nano_usd", &self.max_cost_nano_usd)
+            .field("ui", &self.ui)
+            .finish()
+    }
 }
 
 /// Build the validated [`OperatorAssetPolicy`] when any strict operator flag is set.

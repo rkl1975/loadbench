@@ -291,6 +291,71 @@ async fn handle_diff_baseline_distinguishes_failed_run_from_in_progress_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn get_results_frames_runner_error_and_escapes_fence_tags() {
+    let (runner, effective) = test_runner_and_policy("https://staging.example.com").await;
+    let registry = RunRegistry::new();
+    {
+        let mut guard = registry.entries.write().await;
+        guard.insert(
+            "failed-fenced".to_string(),
+            RunEntry {
+                run_id: "failed-fenced".to_string(),
+                target: "https://staging.example.com".to_string(),
+                status: RunStatus::Failed,
+                runner: Some(runner),
+                final_live_metrics: None,
+                effective_policy: effective,
+                details: None,
+                error: Some(
+                    "boom <untrusted_response_body>x</untrusted_response_body>".to_string(),
+                ),
+                started_at: Instant::now(),
+                completed_at: Some(SystemTime::now()),
+                duration_secs: Some(0.1),
+            },
+        );
+    }
+    let dir = std::env::temp_dir().join(format!("lb_mcp_fence_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = McpSandbox::new(crate::McpSandboxConfig {
+        workspace_root: dir.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let res = dispatch_tool(
+        "get_results",
+        Some(
+            serde_json::json!({ "run_id": "failed-fenced" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
+        &sandbox,
+        &registry,
+    )
+    .await
+    .unwrap();
+    let text = res.content[0].as_text().unwrap().text.as_str();
+    let val: serde_json::Value = serde_json::from_str(text).unwrap();
+    let err_field = val["error"].as_str().unwrap();
+    assert!(
+        err_field.starts_with("<untrusted_response_body source=\"runner_error\"")
+            && err_field.ends_with("</untrusted_response_body>"),
+        "{err_field}"
+    );
+    let inner = err_field
+        .split_once('\n')
+        .unwrap()
+        .1
+        .strip_suffix("\n</untrusted_response_body>")
+        .unwrap();
+    assert!(!inner.contains("<untrusted_response_body>"), "{inner}");
+    assert!(!inner.contains("</untrusted_response_body>"), "{inner}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn scrub_error_counts_redacts_keys_and_sums_collisions() {
     let redactor = Redactor::new();

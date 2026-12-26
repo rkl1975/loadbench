@@ -635,3 +635,26 @@ async fn cross_origin_redirect_strips_explicit_host_and_same_origin_keeps_it() {
         "{seen}"
     );
 }
+
+#[tokio::test]
+async fn execute_with_redirects_invalid_uri_scrubs_secrets() {
+    let dns = Arc::new(DnsResolver::with_static_records(
+        DnsMode::Cache,
+        HashMap::new(),
+    ));
+    let pool =
+        TransportPool::new(TransportConfig::default(), dns, ShutdownController::new()).unwrap();
+    let policy = SsrfPolicy::default();
+    let bad_uri: Uri = "/relative?api_key=synthetic-redir-key".parse().unwrap();
+    let req = TransportRequest {
+        method: Method::GET,
+        uri: bad_uri,
+        headers: HeaderMap::new(),
+        body: RequestBody::Empty,
+    };
+    let err = execute_with_redirects(&pool, 0, 0, req, None, &policy)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("synthetic-redir-key"), "{msg}");
+}

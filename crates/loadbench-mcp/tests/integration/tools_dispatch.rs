@@ -623,3 +623,34 @@ async fn replay_scrubs_secrets_in_error_counts() {
         "expected replay error_counts key to be framed: {key}"
     );
 }
+
+#[tokio::test]
+async fn replay_frames_read_error_on_truncated_har_log() {
+    let ws = TempDir::new("replay_read_err");
+    std::fs::write(
+        ws.join("truncated.har"),
+        r#"{"log":{"entries":[{"startedDateTime":"2026-01-01T00:00:00Z","request":{"method":"GET","url":"https://example.com/ok"}}, {broken"#,
+    )
+    .unwrap();
+    let (addr, _seen) = spawn_recording_server().await;
+    let sb = sandbox(&ws, loopback_policy(addr, Some(10), None));
+    let out = call(
+        &sb,
+        "replay",
+        json!({
+            "log_path": "truncated.har",
+            "target": format!("http://{addr}"),
+            "speed": 100.0
+        }),
+    )
+    .await
+    .unwrap();
+    let read_err = out["read_error"]
+        .as_str()
+        .expect("expected read_error for truncated HAR replay log");
+    assert!(
+        read_err.starts_with("<untrusted_response_body source=\"replay_read_error\"")
+            && read_err.ends_with("</untrusted_response_body>"),
+        "{read_err}"
+    );
+}

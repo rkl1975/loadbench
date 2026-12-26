@@ -1154,3 +1154,27 @@ async fn s3_sidecar_probe_surfaces_403_and_falls_back_on_404() {
     .expect("404 on s3 .idx probe should fall back");
     assert_eq!(feeder.row_count(), Some(3));
 }
+
+#[tokio::test]
+async fn azure_sas_redacts_case_insensitive_and_percent_decoded_sig() {
+    let responder: Responder = Arc::new(range_reply);
+    let (port, _seen, _h) = spawn_mock(responder).await;
+    let redactor = Redactor::new();
+    let options = opts(&redactor);
+    let mut creds = ObjectStoreCredentials::default();
+    creds.sas_token = Some("sv=2021-08-06&SIG=abc%2Bdef%2Fghi%3D".to_string());
+    let mut cfg = FeederObjectStoreConfig::default();
+    cfg.endpoint_url = Some(format!("http://127.0.0.1:{port}"));
+    cfg.credentials = Some(creds);
+    let _ = HttpRangeStore::with_object_store(
+        "az://acct/container/data.csv",
+        policy(&[port], &[]),
+        Some(&cfg),
+        &options,
+    )
+    .expect("azure sas store");
+    let scrubbed = redactor.scrub_str("err enc=abc%2Bdef%2Fghi%3D dec=abc+def/ghi= keep=ok");
+    assert!(!scrubbed.contains("abc%2Bdef%2Fghi%3D"), "{scrubbed}");
+    assert!(!scrubbed.contains("abc+def/ghi="), "{scrubbed}");
+    assert!(scrubbed.contains("keep=ok"), "{scrubbed}");
+}

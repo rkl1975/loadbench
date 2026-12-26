@@ -330,3 +330,33 @@ async fn host_and_http2_authority_validation() {
         StatusCode::OK
     );
 }
+
+#[test]
+fn ui_args_and_dashboard_config_redact_bearer_token_in_debug() {
+    let secret = "synthetic-ui-debug-tok";
+    let args = UiArgs {
+        bearer_token: Some(secret.to_string()),
+        ..UiArgs::default()
+    };
+    let cfg = DashboardConfig {
+        bind: "127.0.0.1:9090".parse().unwrap(),
+        runs_dir: PathBuf::from("/tmp/nonexistent-runs-dir"),
+        bearer_token: Some(secret.to_string()),
+        allowed_hosts: vec!["dash.internal".to_string()],
+        allowed_origins: Vec::new(),
+        policy: OperatorPolicy::default(),
+        tls: None,
+        allow_insecure_http: false,
+        oidc: None,
+    };
+    for out in [
+        format!("{args:?}"),
+        format!("{args:#?}"),
+        format!("{cfg:?}"),
+        format!("{cfg:#?}"),
+    ] {
+        assert!(!out.contains(secret), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+        assert!(out.contains("127.0.0.1:9090"), "{out}");
+    }
+}

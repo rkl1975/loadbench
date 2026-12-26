@@ -71,7 +71,7 @@ bash install.sh --allow-unsigned # opt out to HTTPS + SHA256SUMS.txt only</code>
 <li>Every download is HTTPS-only, ignores <code>~/.curlrc</code> and is time-bounded (20 s to connect, 600 s in total); a timeout stops the install.</li>
 </ol>
 <div class="note">
-<p>Release signing and build attestations are switched on once the repository is public; see <a href="verify.html#availability">availability</a>. Until then releases carry checksums and SBOMs only, so pass <code>--allow-unsigned</code> only if you intentionally trust them via HTTPS + <code>SHA256SUMS.txt</code>.</p>
+<p>Public <code>v1.0.0+</code> releases carry Sigstore Cosign bundles and SLSA build-provenance attestations; see <a href="verify.html#availability">availability</a>. Use <code>--allow-unsigned</code> only if you intentionally need checksum-only HTTPS verification without <code>cosign</code>.</p>
 </div>
 
 <h2 id="homebrew">Homebrew</h2>

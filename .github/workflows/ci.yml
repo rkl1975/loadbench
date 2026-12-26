@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       mode:
@@ -224,10 +228,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      # workflow_dispatch only: gitleaks scans the checked-out history and needs no PR API access.
-      # Add `pull-requests: read` here if a `pull_request` trigger is enabled after the repository
-      # goes public (gitleaks-action then lists the PR's commits through the API).
+      # pull-requests: read lets gitleaks-action list PR commits through the API on pull_request runs.
       contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

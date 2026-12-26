@@ -2,7 +2,7 @@
 
 Welcome to the official documentation for **`loadbench`** (`https://loadbench.dev`) — a zero-compile, single-binary Rust load testing engine for **local AI-driven testing**, **CI/CD SLO & regression gates**, and **distributed mTLS clusters**.
 
-These docs describe **`v1.0.0` (GA)**. The v1 spec schema, `RunReport` `schema_version: "1.0"`, and exit codes (`0`, `1`, `2`, `3`, `4`, `130`) are frozen for the `1.x` line under an additive-only policy — see the [v1 Compatibility Guarantee](./compatibility-v1.md). Release artifacts can be verified with `SHA256SUMS.txt`, Cosign keyless signatures, and build provenance attestations — see [`SECURITY.md`](../SECURITY.md). Signatures and attestations are produced only once the repository is public; releases cut while it is private carry `SHA256SUMS.txt` and SBOMs only.
+These docs describe **`v1.0.0` (GA)**. The v1 spec schema, `RunReport` `schema_version: "1.0"`, and exit codes (`0`, `1`, `2`, `3`, `4`, `130`) are frozen for the `1.x` line under an additive-only policy; see the [v1 Compatibility Guarantee](./compatibility-v1.md). Public `v1.0.0+` releases carry `SHA256SUMS.txt`, SBOMs, Cosign keyless signatures, and build provenance attestations; see [`SECURITY.md`](../SECURITY.md). (Private forks skip signing and attestation so metadata is not published to the public Rekor log.)
 
 ---
 

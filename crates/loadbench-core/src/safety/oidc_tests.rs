@@ -352,32 +352,449 @@ async fn jwks_at_cap_accepted_and_fetch_errors_surface() {
 }
 
 #[tokio::test]
-async fn token_without_kid_requires_exactly_one_compatible_key() {
+async fn token_without_kid_handles_overlapping_rotation_and_caps_candidates() {
     let a = ed_key();
     let b = ed_key();
+    let c = ed_key();
     let rsa = rsa_key();
-    let token = sign_jwt(None, &claims_with(json!({})), &a).unwrap();
+    let tok_a = sign_jwt(None, &claims_with(json!({})), &a).unwrap();
+    let tok_b = sign_jwt(None, &claims_with(json!({})), &b).unwrap();
+    let tok_c = sign_jwt(None, &claims_with(json!({})), &c).unwrap();
     let fetches = Arc::new(AtomicUsize::new(0));
 
-    // One EdDSA key + one RSA key: exactly one compatible → accepted.
+    // One EdDSA key + one RSA key: exactly one compatible -> accepted.
     let cache = JwksCache::default();
     let body = jwks_body(vec![a.public_jwk(Some("a")), rsa.public_jwk(Some("r"))]);
     assert!(
         cache
-            .verify(&token, counting_fetch(&fetches, body))
+            .verify(&tok_a, counting_fetch(&fetches, body))
             .await
             .is_ok()
     );
 
-    // Two EdDSA keys: ambiguous → rejected.
+    // Two overlapping EdDSA keys during rotation: tokens from either key verify, unknown fails.
     let cache = JwksCache::default();
     let body = jwks_body(vec![a.public_jwk(Some("a")), b.public_jwk(Some("b"))]);
     assert!(
         cache
-            .verify(&token, counting_fetch(&fetches, body))
+            .verify(&tok_a, counting_fetch(&fetches, body.clone()))
+            .await
+            .is_ok()
+    );
+    assert!(
+        cache
+            .verify(&tok_b, counting_fetch(&fetches, body.clone()))
+            .await
+            .is_ok()
+    );
+    assert!(
+        cache
+            .verify(&tok_c, counting_fetch(&fetches, body))
             .await
             .is_err()
     );
+
+    // Exceeding MAX_KIDLESS_CANDIDATE_KEYS fails deterministically without looping refreshes.
+    let cache = JwksCache::default();
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let mut keys: Vec<Jwk> = (0..MAX_KIDLESS_CANDIDATE_KEYS)
+        .map(|i| ed_key().public_jwk(Some(&format!("k{i}"))))
+        .collect();
+    keys.push(a.public_jwk(Some("overflow")));
+    let err = cache
+        .verify(&tok_a, counting_fetch(&fetches, jwks_body(keys)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 401);
+    assert!(err.to_string().contains("exceeds"), "{err}");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_kid_in_place_replacement_refreshes_after_cooldown_and_bounds_forgeries() {
+    let old = ed_key();
+    let rotated = ed_key();
+    let attacker = ed_key();
+    let cache = JwksCache::with_timing_for_tests(
+        Duration::from_secs(60),
+        Duration::from_secs(900),
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+    );
+    let fetches = Arc::new(AtomicUsize::new(0));
+
+    let t_old = sign_jwt(Some("k1"), &claims_with(json!({})), &old).unwrap();
+    let t_new = sign_jwt(Some("k1"), &claims_with(json!({})), &rotated).unwrap();
+    let t_forged = sign_jwt(Some("k1"), &claims_with(json!({})), &attacker).unwrap();
+    let old_jwks = jwks_body(vec![old.public_jwk(Some("k1"))]);
+    let new_jwks = jwks_body(vec![rotated.public_jwk(Some("k1"))]);
+
+    cache
+        .verify(&t_old, counting_fetch(&fetches, old_jwks))
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Same-kid replacement within cooldown: rejected without upstream refresh.
+    assert!(
+        cache
+            .verify(&t_new, counting_fetch(&fetches, new_jwks.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // After cooldown: refreshes once on signature failure and accepts the rotated k1 token.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    cache
+        .verify(&t_new, counting_fetch(&fetches, new_jwks.clone()))
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+    // Forged k1 tokens right after refresh cannot amplify upstream requests.
+    for _ in 0..5 {
+        assert!(
+            cache
+                .verify(&t_forged, counting_fetch(&fetches, new_jwks.clone()))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cache_max_age_expires_and_removes_retired_keys_fail_closed() {
+    let k1 = ed_key();
+    let k2 = ed_key();
+    let cache = JwksCache::with_timing_for_tests(
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    );
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let t1 = sign_jwt(Some("k1"), &claims_with(json!({})), &k1).unwrap();
+    let t2 = sign_jwt(Some("k2"), &claims_with(json!({})), &k2).unwrap();
+    let t_unknown = sign_jwt(Some("unknown"), &claims_with(json!({})), &ed_key()).unwrap();
+
+    // Load k1 initially.
+    cache
+        .verify(
+            &t1,
+            counting_fetch(&fetches, jwks_body(vec![k1.public_jwk(Some("k1"))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Fresh cache + transient on-demand refresh failure keeps valid k1 usable.
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(
+        cache
+            .verify(&t_unknown, || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("temporary outage".to_string()))
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    cache
+        .verify(
+            &t1,
+            counting_fetch(&fetches, jwks_body(vec![k1.public_jwk(Some("k1"))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+    // Past max_age: refreshes automatically and removes retired k1.
+    tokio::time::advance(Duration::from_secs(20)).await;
+    cache
+        .verify(
+            &t2,
+            counting_fetch(&fetches, jwks_body(vec![k2.public_jwk(Some("k2"))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 3);
+    assert!(
+        cache
+            .verify(
+                &t1,
+                counting_fetch(&fetches, jwks_body(vec![k2.public_jwk(Some("k2"))])),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 3);
+
+    // Past max_age again with failing refresh: clears expired cache and fails closed.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(
+        cache
+            .verify(&t2, || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("idp down".to_string()))
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 4);
+    assert_eq!(cache.key_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_fetch_uses_short_exponential_backoff_not_full_cooldown() {
+    let key = ed_key();
+    let token = sign_jwt(Some("k1"), &claims_with(json!({})), &key).unwrap();
+    let jwks = jwks_body(vec![key.public_jwk(Some("k1"))]);
+    let cache = JwksCache::with_timing_for_tests(
+        Duration::from_secs(60),
+        Duration::from_secs(900),
+        Duration::from_secs(1),
+        Duration::from_secs(4),
+    );
+    let fetches = Arc::new(AtomicUsize::new(0));
+
+    // Attempt 1 fails -> backoff is 1s (not 60s).
+    assert!(
+        cache
+            .verify(&token, || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("err-1".to_string()))
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Blocked at 500ms.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(
+        cache
+            .verify(&token, counting_fetch(&fetches, jwks.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Attempt 2 runs after 1s and fails -> backoff doubles to 2s.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert!(
+        cache
+            .verify(&token, || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("err-2".to_string()))
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+    // Still blocked at 1.5s.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert!(
+        cache
+            .verify(&token, counting_fetch(&fetches, jwks.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+    // Attempt 3 succeeds after 2s total (far sooner than the 60s success cooldown).
+    tokio::time::advance(Duration::from_millis(600)).await;
+    cache
+        .verify(&token, counting_fetch(&fetches, jwks))
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn concurrent_refresh_coalesces_into_single_idp_fetch() {
+    let key1 = ed_key();
+    let key2 = ed_key();
+    let t1 = sign_jwt(Some("k1"), &claims_with(json!({})), &key1).unwrap();
+    let t2 = sign_jwt(Some("k2"), &claims_with(json!({})), &key2).unwrap();
+    let jwks1 = jwks_body(vec![key1.public_jwk(Some("k1"))]);
+    let jwks2 = jwks_body(vec![key2.public_jwk(Some("k2"))]);
+
+    // 1. Cold cache success coalesces 16 callers into 1 fetch.
+    let cache = Arc::new(JwksCache::with_timing_for_tests(
+        Duration::from_secs(0),
+        Duration::from_secs(900),
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+    ));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let cache = Arc::clone(&cache);
+        let fetches = Arc::clone(&fetches);
+        let tok = t1.clone();
+        let body = jwks1.clone();
+        handles.push(tokio::spawn(async move {
+            cache
+                .verify(&tok, move || {
+                    let fetches = Arc::clone(&fetches);
+                    async move {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(body)
+                    }
+                })
+                .await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap().is_ok());
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // 2. Rotation refresh coalesces 16 callers into 1 fetch.
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let cache = Arc::clone(&cache);
+        let fetches = Arc::clone(&fetches);
+        let tok = t2.clone();
+        let body = jwks2.clone();
+        handles.push(tokio::spawn(async move {
+            cache
+                .verify(&tok, move || {
+                    let fetches = Arc::clone(&fetches);
+                    async move {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(body)
+                    }
+                })
+                .await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap().is_ok());
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+    // 3. Cold cache failure coalesces 16 callers into 1 fetch.
+    let cold_fail = Arc::new(JwksCache::with_timing_for_tests(
+        Duration::from_secs(60),
+        Duration::from_secs(900),
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    ));
+    let fail_fetches = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let cache = Arc::clone(&cold_fail);
+        let fetches = Arc::clone(&fail_fetches);
+        let tok = t1.clone();
+        handles.push(tokio::spawn(async move {
+            cache
+                .verify(&tok, move || {
+                    let fetches = Arc::clone(&fetches);
+                    async move {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err("upstream 503".to_string())
+                    }
+                })
+                .await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap().is_err());
+    }
+    assert_eq!(fail_fetches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pq_hybrid_jwks_with_overlapping_rotation_fits_budget_and_enforces_cap() {
+    let active = ed_key();
+    let token = sign_jwt(Some("classical-active"), &claims_with(json!({})), &active).unwrap();
+    let mut keys: Vec<Value> =
+        vec![serde_json::to_value(active.public_jwk(Some("classical-active"))).unwrap()];
+    // 16 overlapping PQ/hybrid-sized JWK entries (~4.8 KiB base64url each, unknown fields ignored).
+    let pq_pub_b64 = "A".repeat(4800);
+    for i in 0..16 {
+        keys.push(json!({
+            "kty": "AKP",
+            "alg": "ML-DSA-87",
+            "kid": format!("pq-rot-{i}"),
+            "pub": pq_pub_b64,
+        }));
+    }
+    let body = serde_json::to_vec(&json!({ "keys": keys })).unwrap();
+    assert!(
+        body.len() < MAX_JWKS_BYTES,
+        "16 PQ/hybrid JWKs ({} B) should fit 256 KiB",
+        body.len()
+    );
+    let fetches = Arc::new(AtomicUsize::new(0));
+    JwksCache::default()
+        .verify(&token, counting_fetch(&fetches, body.clone()))
+        .await
+        .expect("PQ overlapping rotation JWKS accepted");
+
+    let mut over = body;
+    over.pop();
+    over.resize(MAX_JWKS_BYTES, b' ');
+    over.push(b'}');
+    assert_eq!(over.len(), MAX_JWKS_BYTES + 1);
+    let err = JwksCache::default()
+        .verify(&token, counting_fetch(&fetches, over))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_fetch_still_enforces_failure_backoff() {
+    let key = ed_key();
+    let token = sign_jwt(Some("k1"), &claims_with(json!({})), &key).unwrap();
+    let jwks = jwks_body(vec![key.public_jwk(Some("k1"))]);
+    let cache = JwksCache::with_timing_for_tests(
+        Duration::from_secs(60),
+        Duration::from_secs(900),
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+    );
+    let fetches = Arc::new(AtomicUsize::new(0));
+
+    // Abort mid-fetch via timeout.
+    let res = tokio::time::timeout(
+        Duration::from_millis(10),
+        cache.verify(&token, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(jwks.clone())
+            }
+        }),
+    )
+    .await;
+    assert!(res.is_err(), "expected timeout cancellation");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Immediate retry is blocked by failure backoff (no IdP amplification on disconnect floods).
+    assert!(
+        cache
+            .verify(&token, counting_fetch(&fetches, jwks.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // After backoff expires, recovery succeeds.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    cache
+        .verify(&token, counting_fetch(&fetches, jwks))
+        .await
+        .unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

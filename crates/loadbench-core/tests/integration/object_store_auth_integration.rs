@@ -682,6 +682,82 @@ async fn gs_service_account_not_preloaded_fails_without_fs_read() {
     assert!(err.to_string().contains("not pre-loaded"), "{err}");
 }
 
+#[tokio::test]
+async fn gcs_token_response_accepts_pq_sized_jwt_and_rejects_over_64kib() {
+    let pq_token = format!(
+        "eyJhbGciOiJNTC1EU0EtODcifQ.{}.{}",
+        "c".repeat(4096),
+        "d".repeat(8192)
+    );
+    let oversized_tok = format!("gcs-over-{}", "z".repeat(64 * 1024));
+    let pq_body = format!(r#"{{"access_token":"{pq_token}","expires_in":3600}}"#);
+    let oversized_body = format!(r#"{{"access_token":"{oversized_tok}","expires_in":3600}}"#);
+    let pq_srv = pq_body.clone();
+    let over_srv = oversized_body.clone();
+    let responder: Responder = Arc::new(move |req: &Captured| {
+        if req.path() == "/token-pq" {
+            (200, Vec::new(), pq_srv.as_bytes().to_vec())
+        } else if req.path() == "/token-over" {
+            (200, Vec::new(), over_srv.as_bytes().to_vec())
+        } else {
+            range_reply(req)
+        }
+    });
+    let (ca_pem, acceptor) = test_tls();
+    let (port, seen, _h) = spawn_mock_with_tls(responder, Some(acceptor)).await;
+
+    let open = |token_path: &str| {
+        let sa = serde_json::json!({
+            "type": "service_account",
+            "client_email": "svc@demo.iam.gserviceaccount.com",
+            "private_key_id": "kid-1",
+            "private_key": rsa_pem(),
+            "token_uri": format!("https://127.0.0.1:{port}{token_path}"),
+        });
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/jail/sa.json".to_string(),
+            serde_json::to_vec(&sa).unwrap(),
+        );
+        let redactor = Redactor::new();
+        let options = ObjectStoreAuthOptions {
+            secret_files: SecretFileSource::preloaded(files),
+            redactor: Some(redactor.clone()),
+            custom_ca_pem: Some(ca_pem.clone()),
+            ..Default::default()
+        };
+        let cfg = store_cfg(|o| {
+            o.endpoint_url = Some(format!("https://127.0.0.1:{port}"));
+            o.credentials_file = Some("/jail/sa.json".into());
+        });
+        (
+            HttpRangeStore::with_object_store(
+                "gs://bkt/obj.csv",
+                policy(&[port], &[]),
+                Some(&cfg),
+                &options,
+            )
+            .unwrap(),
+            redactor,
+        )
+    };
+
+    let (store_ok, redactor) = open("/token-pq");
+    assert_eq!(&store_ok.get_range(0, 2).await.unwrap()[..], b"id");
+    assert!(!redactor.scrub_str(&pq_token).contains(&pq_token));
+    let reqs = seen.lock().unwrap().clone();
+    let data_req = reqs.iter().find(|r| r.path() == "/bkt/obj.csv").unwrap();
+    assert_eq!(
+        data_req.header("authorization"),
+        Some(format!("Bearer {pq_token}").as_str())
+    );
+
+    let (store_over, _redactor) = open("/token-over");
+    let err = store_over.get_range(0, 2).await.unwrap_err().to_string();
+    assert!(err.contains("exceeds maximum allowed size"), "{err}");
+    assert!(!err.contains("gcs-over-"), "token leaked: {err}");
+}
+
 // ---------------------------------------------------------------------------
 // Azure
 // ---------------------------------------------------------------------------

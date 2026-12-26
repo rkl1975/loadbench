@@ -67,6 +67,8 @@ fn loopback_detection() {
     assert!(is_loopback_url("http://[::ffff:127.0.0.1]:8000"));
     assert!(!is_loopback_url("https://llm.example.com"));
     assert!(!is_loopback_url("http://10.0.0.1"));
+    assert!(!is_loopback_url("http://evil.localhost:8000"));
+    assert!(!is_loopback_url("http://localhost.:8000"));
     assert!(!is_loopback_url("not a url"));
     // `{`/`}` are legal WHATWG domain code points: templated hosts must fail closed.
     assert!(!is_loopback_url("http://{{h}}.localhost:8000"));

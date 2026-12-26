@@ -11,6 +11,8 @@ mod types;
 pub(crate) use client::TokioExecutor;
 #[cfg(any(feature = "protocols", feature = "telemetry"))]
 pub(crate) use client::TokioIo;
+#[cfg(feature = "telemetry")]
+pub(crate) use client::TokioTimer;
 #[cfg(any(feature = "protocols", feature = "http3"))]
 pub(crate) use client::build_client_config;
 pub use client::{TransportPool, validate_tls_options};

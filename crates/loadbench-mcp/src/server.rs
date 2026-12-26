@@ -3,11 +3,12 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
 use rmcp::ErrorData as McpError;
@@ -22,8 +23,13 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt as _;
+
+const MAX_HTTP_CONNECTIONS: usize = 256;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 use crate::http_auth::{
     HttpAuthConfig, HttpAuthError, HttpAuthLayer, MtlsConfig, MtlsPeerVerified,
@@ -50,6 +56,25 @@ pub struct HttpServerConfig {
     pub bind_addr: SocketAddr,
     pub auth: HttpAuthConfig,
     pub mtls: Option<MtlsConfig>,
+    /// Allow unencrypted HTTP on non-loopback bind addresses (default `false`).
+    pub allow_insecure_http: bool,
+}
+
+impl HttpServerConfig {
+    /// Validate authentication settings and reject cleartext non-loopback binds unless
+    /// `mtls` or `allow_insecure_http` is enabled.
+    pub fn validate_transport(&self) -> Result<(), HttpAuthError> {
+        self.auth.validate()?;
+        if self.mtls.is_none()
+            && !self.allow_insecure_http
+            && !loadbench_core::safety::canonicalize_ip(self.bind_addr.ip()).is_loopback()
+        {
+            return Err(HttpAuthError::InsecureNonLoopbackBind {
+                bind_addr: self.bind_addr,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Sandboxed MCP server handler for `loadbench`.
@@ -204,31 +229,84 @@ pub fn build_http_router(
 /// Run the MCP server over Streamable HTTP (plain HTTP with bearer token, or HTTPS with mTLS).
 pub async fn serve_http(
     server: LoadbenchMcpServer,
-    mut config: HttpServerConfig,
+    config: HttpServerConfig,
 ) -> Result<(), McpServerError> {
-    config.auth.validate()?;
+    serve_http_with_limits(
+        server,
+        config,
+        MAX_HTTP_CONNECTIONS,
+        TLS_HANDSHAKE_TIMEOUT,
+        HTTP_HEADER_READ_TIMEOUT,
+    )
+    .await
+}
+
+/// Internal runner accepting explicit connection and timeout bounds for deterministic tests.
+pub(crate) async fn serve_http_with_limits(
+    server: LoadbenchMcpServer,
+    mut config: HttpServerConfig,
+    max_connections: usize,
+    tls_handshake_timeout: Duration,
+    header_read_timeout: Duration,
+) -> Result<(), McpServerError> {
+    config.validate_transport()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
     if config.bind_addr.port() == 0 {
         config.auth.resolve_ephemeral_port(local_addr.port());
     }
     let router = build_http_router(server, config.auth)?;
+    let conn_limit = Arc::new(Semaphore::new(max_connections.max(1)));
 
-    if let Some(mtls) = config.mtls {
-        let rustls_config = mtls.build_rustls_server_config()?;
-        let acceptor = TlsAcceptor::from(rustls_config);
-        eprintln!("loadbench mcp: listening on https://{local_addr}/mcp (mTLS enabled)");
+    let acceptor = match config.mtls {
+        Some(mtls) => {
+            let rustls_config = mtls.build_rustls_server_config()?;
+            eprintln!("loadbench mcp: listening on https://{local_addr}/mcp (mTLS enabled)");
+            Some(TlsAcceptor::from(rustls_config))
+        }
+        None => {
+            eprintln!("loadbench mcp: listening on http://{local_addr}/mcp");
+            None
+        }
+    };
 
-        loop {
-            let (stream, peer_addr) = listener.accept().await?;
-            let acceptor = acceptor.clone();
-            let router = router.clone();
+    loop {
+        let (stream, peer_addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let acceptor = acceptor.clone();
+        let router = router.clone();
 
-            tokio::spawn(async move {
-                let tls_stream = match acceptor.accept(stream).await {
-                    Ok(s) => s,
-                    Err(err) => {
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut builder = HyperAutoBuilder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
+
+            if let Some(acceptor) = acceptor {
+                let tls_stream = match tokio::time::timeout(
+                    tls_handshake_timeout,
+                    acceptor.accept(stream),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
                         eprintln!("loadbench mcp: TLS handshake failed from {peer_addr}: {err}");
+                        return;
+                    }
+                    Err(_) => {
+                        eprintln!("loadbench mcp: TLS handshake timed out from {peer_addr}");
                         return;
                     }
                 };
@@ -241,17 +319,26 @@ pub async fn serve_http(
                         async move { Ok::<_, Infallible>(router.oneshot(mapped).await.unwrap()) }
                     },
                 ));
-                if let Err(err) = HyperAutoBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await
-                {
+                if let Err(err) = builder.serve_connection(io, svc).await {
                     eprintln!("loadbench mcp: HTTP connection error from {peer_addr}: {err}");
                 }
-            });
-        }
-    } else {
-        eprintln!("loadbench mcp: listening on http://{local_addr}/mcp");
-        axum::serve(listener, router).await?;
-        Ok(())
+            } else {
+                let io = TokioIo::new(stream);
+                let svc = TowerToHyperService::new(tower::service_fn(
+                    move |req: Request<hyper::body::Incoming>| {
+                        let mapped = req.map(Body::new);
+                        let router = router.clone();
+                        async move { Ok::<_, Infallible>(router.oneshot(mapped).await.unwrap()) }
+                    },
+                ));
+                if let Err(err) = builder.serve_connection(io, svc).await {
+                    eprintln!("loadbench mcp: HTTP connection error from {peer_addr}: {err}");
+                }
+            }
+        });
     }
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

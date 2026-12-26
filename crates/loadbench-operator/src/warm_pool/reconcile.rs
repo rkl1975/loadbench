@@ -86,15 +86,34 @@ pub async fn reconcile(ltc: Arc<LoadTestCluster>, ctx: Arc<Context>) -> Result<A
         format!("{svc}.{ns}"),
         coordinator_dns(&svc, &ns),
     ];
-    if let Some(owner) = ltc.controller_owner_ref(&()) {
-        crate::secrets::ensure_mtls_secret(
+    if let Some(owner) = ltc.controller_owner_ref(&())
+        && let Err(err) = crate::secrets::ensure_mtls_secret(
             &ctx.client,
             &ns,
             &pool_secret_name(&name),
             owner,
             &sans,
         )
-        .await?;
+        .await
+    {
+        if matches!(err, OperatorError::InvalidSpec(_)) {
+            let msg = err.to_string();
+            let ready = ltc.status.as_ref().map_or(0, |s| s.ready_replicas);
+            let patch = serde_json::json!({ "status": {
+                "phase": ClusterPhase::Degraded,
+                "observedGeneration": ltc.metadata.generation,
+                "readyReplicas": ready,
+                "message": msg,
+            }});
+            ltc_api
+                .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await?;
+            return Err(err);
+        }
+        if matches!(err, OperatorError::Policy(_)) {
+            return Ok(Action::requeue(ctx.config.requeue_interval));
+        }
+        return Err(err);
     }
     let dep_api: Api<Deployment> = Api::namespaced(ctx.client.clone(), &ns);
     let applied = dep_api

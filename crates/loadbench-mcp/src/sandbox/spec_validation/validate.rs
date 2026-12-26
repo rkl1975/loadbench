@@ -1,5 +1,5 @@
 use loadbench_core::config::{self, ConfigError, EnvOptions, MAX_YAML_BYTES, Spec};
-use loadbench_core::feeders::is_remote_uri;
+use loadbench_core::feeders::{is_remote_uri, resolve_object_store_uri, resolve_object_uri};
 use loadbench_core::safety::{
     llm_dial_targets, ssrf_policy_for_telemetry, ssrf_policy_from_effective,
 };
@@ -106,6 +106,25 @@ impl McpSandbox {
                 }
                 if has_http_scheme(&cfg.path) {
                     validate_remote_feeder_url(&cfg.path, &feeder_ssrf, has_unresolved_env)?;
+                } else if !(has_unresolved_env && cfg.path.contains("${")) {
+                    let endpoint_unresolved = has_unresolved_env
+                        && cfg
+                            .object_store
+                            .as_ref()
+                            .and_then(|o| o.endpoint_url.as_deref())
+                            .is_some_and(|e| e.contains("${"));
+                    if !endpoint_unresolved {
+                        let resolved = match &cfg.object_store {
+                            Some(os_cfg) => resolve_object_store_uri(&cfg.path, os_cfg),
+                            None => resolve_object_uri(&cfg.path),
+                        }
+                        .map_err(SandboxError::Feeder)?;
+                        validate_remote_feeder_url(
+                            &resolved.to_string(),
+                            &feeder_ssrf,
+                            has_unresolved_env,
+                        )?;
+                    }
                 }
                 if let Some(endpoint) = cfg
                     .object_store
@@ -233,6 +252,34 @@ impl McpSandbox {
                         }
                         if has_http_scheme(path) {
                             validate_remote_feeder_url(path, &doc_ssrf, has_unresolved_env)?;
+                        } else if !(has_unresolved_env && path.contains("${")) {
+                            let parsed_os = cfg
+                                .get("object_store")
+                                .filter(|v| !v.is_null())
+                                .and_then(|v| {
+                                    serde_json::from_value::<
+                                        loadbench_core::config::types::FeederObjectStoreConfig,
+                                    >(v.clone())
+                                    .ok()
+                                });
+                            let endpoint_unresolved = has_unresolved_env
+                                && cfg
+                                    .get("object_store")
+                                    .and_then(|o| o.get("endpoint_url"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|e| e.contains("${"));
+                            if !endpoint_unresolved {
+                                let resolved = match parsed_os.as_ref() {
+                                    Some(os_cfg) => resolve_object_store_uri(path, os_cfg),
+                                    None => resolve_object_uri(path),
+                                }
+                                .map_err(SandboxError::Feeder)?;
+                                validate_remote_feeder_url(
+                                    &resolved.to_string(),
+                                    &doc_ssrf,
+                                    has_unresolved_env,
+                                )?;
+                            }
                         }
                     } else {
                         self.jail.validate_readable(path, false)?;

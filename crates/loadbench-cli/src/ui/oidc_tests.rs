@@ -93,3 +93,59 @@ fn tls_flags_and_debug_redaction() {
     let dbg = format!("{tls:?}");
     assert!(dbg.contains("[REDACTED]") && !dbg.contains("PRIVATE"));
 }
+
+#[tokio::test]
+async fn serve_bounded_enforces_header_timeout_and_connection_cap() {
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/health", get(|| async { "ok" }));
+    let (tx, rx) = watch::channel(false);
+    let srv = tokio::spawn(async move {
+        let _ = serve_bounded(
+            listener,
+            app,
+            None,
+            rx,
+            1,
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+        )
+        .await;
+    });
+
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"GET /health HTTP/1.1\r\n")
+        .await
+        .unwrap();
+
+    let mut excess = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_millis(250), excess.read(&mut buf))
+        .await
+        .expect("excess socket must close immediately")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+
+    let n = tokio::time::timeout(Duration::from_millis(400), stalled.read(&mut buf))
+        .await
+        .expect("stalled header client must time out")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut ok = TcpStream::connect(addr).await.unwrap();
+    ok.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    ok.read_to_end(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+
+    let _ = tx.send(true);
+    let _ = srv.await;
+}

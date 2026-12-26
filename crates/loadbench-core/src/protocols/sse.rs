@@ -8,6 +8,8 @@ mod stream;
 pub use framer::{
     MAX_RETAINED_SSE_BYTES, MAX_RETAINED_SSE_EVENTS, MAX_SSE_EVENT_BYTES, SseEvent, SseFramer,
 };
+#[cfg(feature = "llm")]
+pub(crate) use stream::run_sse_stream_observed_with_loopback;
 pub use stream::{
     SseConfig, SseObserver, SseStreamSummary, run_sse_stream, run_sse_stream_observed,
 };

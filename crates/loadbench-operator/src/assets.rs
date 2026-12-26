@@ -7,11 +7,13 @@ use k8s_openapi::api::core::v1::{
     ConfigMap, ConfigMapProjection, KeyToPath, ProjectedVolumeSource, Secret, SecretProjection,
     Volume, VolumeProjection,
 };
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Api;
 use loadbench_cluster::operator_assets::{AssetRefKind, is_valid_asset_ref_name};
 
 use crate::crd::AssetRef;
 use crate::error::{OperatorError, Result};
+use crate::naming::{FIELD_MANAGER, LABEL_CLUSTER, LABEL_LOADTEST};
 
 /// Canonical read-only coordinator mount root for projected scenario assets (ADR-0022).
 pub const ASSETS_MOUNT: &str = "/etc/loadbench/assets";
@@ -238,13 +240,50 @@ pub fn validate_asset_refs(asset_refs: &[AssetRef]) -> Result<Vec<ValidatedAsset
     Ok(out)
 }
 
-/// Verify that every referenced ConfigMap/Secret and explicit key exists in `ns`.
+fn reject_operator_managed_object(
+    kind: AssetRefKind,
+    ref_name: &str,
+    obj_name: &str,
+    meta: &ObjectMeta,
+    operator_policy_cm: &str,
+) -> Result<()> {
+    if kind == AssetRefKind::ConfigMap && obj_name == operator_policy_cm {
+        return Err(OperatorError::InvalidSpec(format!(
+            "assetRef '{ref_name}' cannot reference operator policy ConfigMap '{obj_name}'"
+        )));
+    }
+    if let Some(labels) = meta.labels.as_ref() {
+        let managed = labels
+            .get("app.kubernetes.io/managed-by")
+            .is_some_and(|v| v == FIELD_MANAGER);
+        if managed || labels.contains_key(LABEL_LOADTEST) || labels.contains_key(LABEL_CLUSTER) {
+            return Err(OperatorError::InvalidSpec(format!(
+                "assetRef '{ref_name}' cannot reference operator-managed {} '{obj_name}'",
+                kind.as_str()
+            )));
+        }
+    }
+    if meta.owner_references.as_deref().is_some_and(|refs| {
+        refs.iter()
+            .any(|owner| owner.api_version.starts_with("loadbench.dev/"))
+    }) {
+        return Err(OperatorError::InvalidSpec(format!(
+            "assetRef '{ref_name}' cannot reference loadbench-owned {} '{obj_name}'",
+            kind.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Verify that every referenced ConfigMap/Secret and explicit key exists in `ns` and is not
+/// owned or managed by `loadbench-operator`.
 ///
-/// Inspects key presence only; Secret values are never read, logged, or returned in errors.
+/// Inspects metadata and key presence only; Secret values are never read, logged, or returned.
 pub async fn verify_asset_refs_exist(
     client: &kube::Client,
     ns: &str,
     refs: &[ValidatedAssetRef],
+    operator_policy_cm: &str,
 ) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
@@ -270,6 +309,13 @@ pub async fn verify_asset_refs_exist(
                     "assetRef '{first_ref}' references missing ConfigMap '{obj_name}' in namespace '{ns}'"
                 ))
             })?;
+            reject_operator_managed_object(
+                AssetRefKind::ConfigMap,
+                entries[0].0,
+                obj_name,
+                &cm.metadata,
+                operator_policy_cm,
+            )?;
             for (ref_name, key) in entries {
                 let present = cm.data.as_ref().is_some_and(|m| m.contains_key(key))
                     || cm.binary_data.as_ref().is_some_and(|m| m.contains_key(key));
@@ -291,6 +337,13 @@ pub async fn verify_asset_refs_exist(
                     "assetRef '{first_ref}' references missing Secret '{obj_name}' in namespace '{ns}'"
                 ))
             })?;
+            reject_operator_managed_object(
+                AssetRefKind::Secret,
+                entries[0].0,
+                obj_name,
+                &secret.metadata,
+                operator_policy_cm,
+            )?;
             for (ref_name, key) in entries {
                 // Key presence only: never inspect, log, or echo Secret values.
                 let present = secret.data.as_ref().is_some_and(|m| m.contains_key(key))

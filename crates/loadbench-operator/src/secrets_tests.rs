@@ -33,9 +33,9 @@ fn creds_debug_is_redacted() {
 
 #[test]
 fn mtls_secret_has_owner_and_no_ca_key() {
-    let sans = vec!["lt1-coordinator.ns.svc".to_string()];
-    let s = build_mtls_secret("lt1-mtls", "ns", owner(), &sans).unwrap();
-    assert_eq!(s.metadata.name.as_deref(), Some("lt1-mtls"));
+    let sans = vec!["lt-lt1-coordinator.ns.svc".to_string()];
+    let s = build_mtls_secret("lt-lt1-mtls", "ns", owner(), &sans).unwrap();
+    assert_eq!(s.metadata.name.as_deref(), Some("lt-lt1-mtls"));
     assert_eq!(s.metadata.namespace.as_deref(), Some("ns"));
     let refs = s.metadata.owner_references.unwrap();
     assert_eq!(refs.len(), 1);
@@ -66,6 +66,30 @@ fn mtls_secret_has_owner_and_no_ca_key() {
     assert_eq!(private_keys, 3);
     assert_eq!(data["ca.pin"].0.len(), 64);
     assert_eq!(data["join-token"].0.len(), 64);
+}
+
+#[test]
+fn verify_secret_owner_rejects_unowned_foreign_and_terminating() {
+    let expected = owner();
+    let mut s = build_mtls_secret("lt-lt1-mtls", "ns", expected.clone(), &[]).unwrap();
+    verify_secret_owner(&s, &expected, "lt-lt1-mtls").expect("exact owner accepted");
+
+    let mut foreign_owner = expected.clone();
+    foreign_owner.kind = "LoadTestCluster".to_string();
+    foreign_owner.uid = "uid-other".to_string();
+    let err = verify_secret_owner(&s, &foreign_owner, "lt-lt1-mtls").unwrap_err();
+    assert!(matches!(err, OperatorError::InvalidSpec(_)), "{err:?}");
+
+    s.metadata.owner_references = None;
+    let err = verify_secret_owner(&s, &expected, "lt-lt1-mtls").unwrap_err();
+    assert!(matches!(err, OperatorError::InvalidSpec(_)), "{err:?}");
+
+    s.metadata.owner_references = Some(vec![expected.clone()]);
+    s.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+        "2026-01-01T00:00:00Z".parse().unwrap(),
+    ));
+    let err = verify_secret_owner(&s, &expected, "lt-lt1-mtls").unwrap_err();
+    assert!(matches!(err, OperatorError::Policy(_)), "{err:?}");
 }
 
 #[test]

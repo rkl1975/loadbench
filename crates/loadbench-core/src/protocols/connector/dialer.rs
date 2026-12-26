@@ -420,6 +420,30 @@ impl ProtocolConnector {
         vu_id: u64,
         enforce_rps: bool,
     ) -> Result<PinnedDial, ProtocolError> {
+        self.dial_pinned_inner(uri, allowed_schemes, vu_id, enforce_rps, false)
+            .await
+    }
+
+    #[cfg(feature = "llm")]
+    pub(crate) async fn dial_pinned_loopback(
+        &self,
+        uri: &Uri,
+        allowed_schemes: (&str, &str),
+        vu_id: u64,
+        enforce_rps: bool,
+    ) -> Result<PinnedDial, ProtocolError> {
+        self.dial_pinned_inner(uri, allowed_schemes, vu_id, enforce_rps, true)
+            .await
+    }
+
+    async fn dial_pinned_inner(
+        &self,
+        uri: &Uri,
+        allowed_schemes: (&str, &str),
+        vu_id: u64,
+        enforce_rps: bool,
+        require_loopback: bool,
+    ) -> Result<PinnedDial, ProtocolError> {
         if enforce_rps {
             self.limiter.check()?;
         }
@@ -462,6 +486,12 @@ impl ProtocolConnector {
         // Resolve DNS and pin the canonicalized IP before dialing.
         let resolved = self.dns.resolve(stripped, vu_id).await?;
         let pinned_addr = self.ssrf.validate_target(host, port, resolved.ip)?;
+        if require_loopback && !crate::safety::canonicalize_ip(pinned_addr.ip()).is_loopback() {
+            return Err(ProtocolError::LoopbackRequired {
+                host: host.to_owned(),
+                ip: pinned_addr.ip(),
+            });
+        }
 
         let tcp_start = Instant::now();
         let tcp_stream =

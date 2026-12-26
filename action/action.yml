@@ -116,12 +116,62 @@ runs:
         INPUT_MIN_SAMPLES: ${{ inputs.min-samples }}
         INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
       run: |
+        reject_newlines() {
+          local name="$1"
+          local val="$2"
+          if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* ]]; then
+            echo "::error::${name} must not contain newline or carriage-return characters"
+            exit 3
+          fi
+        }
+        reject_leading_dash() {
+          local name="$1"
+          local val="$2"
+          if [[ "${val}" == -* ]]; then
+            echo "::error::${name} must not start with '-' (prefix literal filenames with './')"
+            exit 3
+          fi
+        }
+        write_output() {
+          local key="$1"
+          local val="$2"
+          local delim
+          delim="ghadelimiter_$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+          {
+            printf '%s<<%s\n' "${key}" "${delim}"
+            printf '%s\n' "${val}"
+            printf '%s\n' "${delim}"
+          } >> "${GITHUB_OUTPUT}"
+        }
+
+        reject_newlines "spec" "${INPUT_SPEC}"
+        reject_newlines "policy" "${INPUT_POLICY}"
+        reject_newlines "baseline" "${INPUT_BASELINE}"
+        reject_newlines "junit-output" "${INPUT_JUNIT_OUTPUT}"
+        reject_newlines "markdown-output" "${INPUT_MARKDOWN_OUTPUT}"
+        reject_newlines "min-samples" "${INPUT_MIN_SAMPLES}"
+        reject_newlines "extra-args" "${INPUT_EXTRA_ARGS}"
+
+        reject_leading_dash "spec" "${INPUT_SPEC}"
+        reject_leading_dash "policy" "${INPUT_POLICY}"
+        reject_leading_dash "baseline" "${INPUT_BASELINE}"
+        reject_leading_dash "junit-output" "${INPUT_JUNIT_OUTPUT}"
+        reject_leading_dash "markdown-output" "${INPUT_MARKDOWN_OUTPUT}"
+
+        EFFECTIVE_MIN_SAMPLES="${INPUT_MIN_SAMPLES:-100}"
+        if [[ ! "${EFFECTIVE_MIN_SAMPLES}" =~ ^[0-9]+$ ]]; then
+          echo "::error::min-samples must be a non-negative integer (got '${EFFECTIVE_MIN_SAMPLES}')"
+          exit 3
+        fi
+
         RUN_JSON="${RUNNER_TEMP}/loadbench-run.json"
-        RUN_ARGS=("run" "${INPUT_SPEC}" "--output-json" "${RUN_JSON}")
+        RUN_ARGS=("run" "--output-json=${RUN_JSON}")
 
         if [ -n "${INPUT_POLICY}" ]; then
-          RUN_ARGS+=("--policy" "${INPUT_POLICY}")
+          RUN_ARGS+=("--policy=${INPUT_POLICY}")
         fi
+
+        RUN_ARGS+=("${INPUT_SPEC}")
 
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
           set -f
@@ -148,12 +198,13 @@ runs:
         fi
 
         if [ -n "${INPUT_BASELINE}" ] && [ -f "${RUN_JSON}" ]; then
-          DIFF_ARGS=("diff" "--baseline" "${INPUT_BASELINE}" "${RUN_JSON}" "--min-samples" "${INPUT_MIN_SAMPLES:-100}")
+          DIFF_ARGS=("diff" "--baseline=${INPUT_BASELINE}" "--min-samples=${EFFECTIVE_MIN_SAMPLES}")
 
           if [ -n "${INPUT_THRESHOLDS}" ]; then
             while IFS= read -r expr; do
+              expr="${expr%$'\r'}"
               if [ -n "${expr}" ]; then
-                DIFF_ARGS+=("--threshold" "${expr}")
+                DIFF_ARGS+=("--threshold=${expr}")
               fi
             done <<< "${INPUT_THRESHOLDS}"
           fi
@@ -162,7 +213,7 @@ runs:
           mkdir -p "$(dirname "${MD_PATH}")"
 
           set +e
-          loadbench "${DIFF_ARGS[@]}" --format markdown > "${MD_PATH}"
+          loadbench "${DIFF_ARGS[@]}" --format=markdown -- "${RUN_JSON}" > "${MD_PATH}"
           DIFF_EXIT=$?
           set -e
 
@@ -178,7 +229,7 @@ runs:
           if [ -n "${INPUT_JUNIT_OUTPUT}" ]; then
             mkdir -p "$(dirname "${INPUT_JUNIT_OUTPUT}")"
             set +e
-            loadbench "${DIFF_ARGS[@]}" --format junit > "${INPUT_JUNIT_OUTPUT}"
+            loadbench "${DIFF_ARGS[@]}" --format=junit -- "${RUN_JSON}" > "${INPUT_JUNIT_OUTPUT}"
             JUNIT_EXIT=$?
             set -e
             if [ -s "${INPUT_JUNIT_OUTPUT}" ]; then
@@ -196,10 +247,10 @@ runs:
           fi
         fi
 
-        echo "markdown_output=${MD_OUT}" >> "${GITHUB_OUTPUT}"
-        echo "json_output=${JSON_OUT}" >> "${GITHUB_OUTPUT}"
-        echo "junit_output=${JUNIT_OUT}" >> "${GITHUB_OUTPUT}"
-        echo "exit_code=${FINAL_EXIT}" >> "${GITHUB_OUTPUT}"
+        write_output "markdown_output" "${MD_OUT}"
+        write_output "json_output" "${JSON_OUT}"
+        write_output "junit_output" "${JUNIT_OUT}"
+        write_output "exit_code" "${FINAL_EXIT}"
 
     - name: Upload JUnit report
       if: always() && inputs.junit-output != ''

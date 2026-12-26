@@ -1,5 +1,5 @@
 # LoadTestCluster custom resource (loadbench.dev/v1alpha1): a warm pool of long-lived workers
-# (Deployment `<name>-pool`) that LoadTests attach to via spec.clusterRef, avoiding per-run
+# (Deployment `ltc-<name>-pool`) that LoadTests attach to via spec.clusterRef, avoiding per-run
 # worker pod start-up. Pool workers authenticate with the shared pool client certificate
 # (CN=loadbench-worker-pool, OU=loadbench-worker) plus a per-session token, and reset all
 # per-run state (runner, secrets, cookies, cost ledger) between runs. One LoadTest owns the

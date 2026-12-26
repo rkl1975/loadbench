@@ -183,19 +183,27 @@ impl UiTlsConfig {
     }
 }
 
-/// Serve `app` over TLS on `listener` until `shutdown` flips to `true` (or its sender drops);
-/// open connections are aborted on shutdown.
-pub(crate) async fn serve_tls(
+pub(crate) const MAX_DASHBOARD_CONNECTIONS: usize = 256;
+pub(crate) const DASHBOARD_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DASHBOARD_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Serve `app` over TLS or plain HTTP on `listener` with bounded concurrency, TLS handshake
+/// timeout, and HTTP/1 header-read timeout until `shutdown` flips to `true`.
+pub(crate) async fn serve_bounded(
     listener: TcpListener,
     app: Router,
-    tls: &UiTlsConfig,
+    tls: Option<&UiTlsConfig>,
     mut shutdown: watch::Receiver<bool>,
+    max_connections: usize,
+    tls_handshake_timeout: Duration,
+    header_read_timeout: Duration,
 ) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
     use hyper_util::service::TowerToHyperService;
 
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls.server_config());
+    let acceptor = tls.map(|cfg| tokio_rustls::TlsAcceptor::from(cfg.server_config()));
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
     let mut conns = tokio::task::JoinSet::new();
     if *shutdown.borrow_and_update() {
         return Ok(());
@@ -217,26 +225,65 @@ pub(crate) async fn serve_tls(
                         continue;
                     }
                 };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let app = app.clone();
                 conns.spawn(async move {
-                    let Ok(Ok(stream)) =
-                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
-                    else {
-                        return;
-                    };
-                    let _ = Builder::new(TokioExecutor::new())
-                        .serve_connection_with_upgrades(
-                            TokioIo::new(stream),
-                            TowerToHyperService::new(app),
-                        )
-                        .await;
+                    let _permit = permit;
+                    let mut builder = Builder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(header_read_timeout);
+                    if let Some(acceptor) = acceptor {
+                        let Ok(Ok(stream)) =
+                            tokio::time::timeout(tls_handshake_timeout, acceptor.accept(tcp)).await
+                        else {
+                            return;
+                        };
+                        let _ = builder
+                            .serve_connection_with_upgrades(
+                                TokioIo::new(stream),
+                                TowerToHyperService::new(app),
+                            )
+                            .await;
+                    } else {
+                        let _ = builder
+                            .serve_connection_with_upgrades(
+                                TokioIo::new(tcp),
+                                TowerToHyperService::new(app),
+                            )
+                            .await;
+                    }
                 });
             }
         }
     }
     conns.abort_all();
     Ok(())
+}
+
+/// Serve `app` over TLS on `listener` until `shutdown` flips to `true` (or its sender drops);
+/// open connections are aborted on shutdown.
+pub(crate) async fn serve_tls(
+    listener: TcpListener,
+    app: Router,
+    tls: &UiTlsConfig,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_bounded(
+        listener,
+        app,
+        Some(tls),
+        shutdown,
+        MAX_DASHBOARD_CONNECTIONS,
+        DASHBOARD_TLS_HANDSHAKE_TIMEOUT,
+        DASHBOARD_HEADER_READ_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(test)]

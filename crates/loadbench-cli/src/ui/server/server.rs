@@ -14,7 +14,7 @@ use super::types::{DashboardConfig, UiArgs};
 pub async fn spawn_dashboard_server(
     state: DashboardState,
     bind: SocketAddr,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>)> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr().unwrap_or(bind);
@@ -47,15 +47,16 @@ pub async fn spawn_dashboard_server(
         return Ok((addr, handle));
     }
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while !*shutdown.borrow_and_update() {
-                    if shutdown.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await
+        oidc::serve_bounded(
+            listener,
+            app,
+            None,
+            shutdown,
+            oidc::MAX_DASHBOARD_CONNECTIONS,
+            oidc::DASHBOARD_TLS_HANDSHAKE_TIMEOUT,
+            oidc::DASHBOARD_HEADER_READ_TIMEOUT,
+        )
+        .await
     });
     Ok((addr, handle))
 }

@@ -98,7 +98,7 @@ async fn deployment_builder_is_hardened_and_sized() {
     let (ctx, _h, _tx) = ctx();
     let ltc: LoadTestCluster = serde_json::from_value(ltc_json(None, "1")).unwrap();
     let dep = build_worker_deployment(&ltc, &ctx).unwrap();
-    assert_eq!(dep.metadata.name.as_deref(), Some("c1-pool"));
+    assert_eq!(dep.metadata.name.as_deref(), Some("ltc-c1-pool"));
     assert_eq!(dep.metadata.namespace.as_deref(), Some("ns1"));
     assert_eq!(
         dep.metadata.owner_references.as_ref().unwrap()[0].name,
@@ -117,7 +117,7 @@ async fn deployment_builder_is_hardened_and_sized() {
     let sc = c.security_context.as_ref().unwrap();
     assert_eq!(sc.allow_privilege_escalation, Some(false));
     let args = c.args.as_ref().unwrap();
-    assert!(args.contains(&"https://c1-coordinator.ns1.svc:50051".to_string()));
+    assert!(args.contains(&"https://ltc-c1-coordinator.ns1.svc:50051".to_string()));
     // The join token travels only via the env Secret reference, never argv.
     assert!(
         !args
@@ -138,7 +138,7 @@ async fn deployment_builder_is_hardened_and_sized() {
         .secret_key_ref
         .as_ref()
         .unwrap();
-    assert_eq!(sel.name, "c1-mtls");
+    assert_eq!(sel.name, "ltc-c1-mtls");
     assert_eq!(sel.key, "join-token");
     assert_eq!(
         pod.volumes.unwrap()[0]
@@ -147,7 +147,7 @@ async fn deployment_builder_is_hardened_and_sized() {
             .unwrap()
             .secret_name
             .as_deref(),
-        Some("c1-mtls")
+        Some("ltc-c1-mtls")
     );
 }
 
@@ -472,7 +472,7 @@ async fn deployment_builder_sets_ca_pin_and_policy_parity() {
         .secret_key_ref
         .as_ref()
         .unwrap();
-    assert_eq!(sel.name, "c1-mtls");
+    assert_eq!(sel.name, "ltc-c1-mtls");
     assert_eq!(sel.key, "ca.pin");
     assert_eq!(sel.optional, Some(false));
 

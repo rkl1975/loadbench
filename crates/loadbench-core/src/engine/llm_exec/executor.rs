@@ -5,9 +5,8 @@ use crate::protocols::llm::{
     estimate_tokens_from_chars,
 };
 use crate::protocols::llm_request::LlmRequestEstimate;
-use crate::protocols::{
-    ProtocolConnector, ProtocolError, SseConfig, SseStreamSummary, run_sse_stream_observed,
-};
+use crate::protocols::sse::run_sse_stream_observed_with_loopback;
+use crate::protocols::{ProtocolConnector, ProtocolError, SseConfig, SseStreamSummary};
 use crate::safety::is_loopback_url;
 
 use super::budget::{HeldBudget, ReserveError, reserve_waiting_for_in_flight, settle_cost_nano};
@@ -33,9 +32,10 @@ pub(super) struct CancelGuard<'a> {
 }
 
 impl CancelGuard<'_> {
-    fn finish(&mut self, end: StreamEnd) -> LlmCallOutcome {
+    fn finish(&mut self, end: StreamEnd, policy_refused: bool) -> LlmCallOutcome {
         self.armed = false;
         let mut outcome = self.observer.outcome(self.profile, end);
+        outcome.policy_refused = policy_refused;
         outcome.request = self.request.clone();
         if let Some(b) = self.budget.take() {
             outcome.cost_nano_usd = settle_cost_nano(b.rule, &outcome, b.prompt_est, b.max_tokens);
@@ -51,7 +51,7 @@ impl CancelGuard<'_> {
 impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.finish(StreamEnd::Cancelled);
+            let _ = self.finish(StreamEnd::Cancelled, false);
         }
     }
 }
@@ -184,12 +184,21 @@ pub async fn run_llm_call(
     if let Some(body) = &sse_cfg.body {
         guard.observer.set_request_body(body);
     }
-    let stream = run_sse_stream_observed(connector, sse_cfg, vu_id, &mut guard.observer).await;
+    let require_loopback = spec.cost_rule().is_some_and(|r| r.loopback);
+    let stream = run_sse_stream_observed_with_loopback(
+        connector,
+        sse_cfg,
+        vu_id,
+        &mut guard.observer,
+        require_loopback,
+    )
+    .await;
+    let policy_refused = matches!(stream, Err(ProtocolError::LoopbackRequired { .. }));
     let end = match &stream {
         Ok(_) => StreamEnd::Completed,
         Err(ProtocolError::Timeout { .. }) => StreamEnd::TimedOut,
         Err(_) => StreamEnd::Failed,
     };
-    let outcome = guard.finish(end);
+    let outcome = guard.finish(end, policy_refused);
     LlmCall { outcome, stream }
 }

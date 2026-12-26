@@ -14,6 +14,7 @@ pub mod local;
 pub mod object_store;
 #[cfg(feature = "object-store")]
 pub use object_store::auth as object_store_auth;
+pub mod remote_uri;
 pub mod shard;
 pub mod template;
 #[cfg(test)]
@@ -23,6 +24,7 @@ pub use local::{
     Feeder, FeederError, FeederFormat, FeederOptions, FeederOutcome, FeederRow,
     ObjectStoreAuthOptions, PreloadedFeederBytes, is_remote_uri,
 };
+pub use remote_uri::{DEFAULT_S3_REGION, resolve_object_store_uri, resolve_object_uri};
 pub use shard::{FeederShard, FeederShardPlan};
 pub use template::{CompiledTemplate, Generator, TemplateContext, TemplateError, TemplateSegment};
 

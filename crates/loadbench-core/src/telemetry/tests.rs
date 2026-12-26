@@ -700,3 +700,54 @@ async fn collector_http_status_body_is_bounded_and_scrubbed() {
     let _ = tx.send(true);
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn metrics_server_enforces_header_timeout_and_connection_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let snap = Arc::new(RwLock::new(sample_snapshot()));
+    let server = MetricsServer::bind_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        snap,
+        None,
+        1,
+        Duration::from_millis(120),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"GET /metrics HTTP/1.1\r\n")
+        .await
+        .unwrap();
+
+    // While the single permit is occupied, a second socket is shed immediately.
+    let mut excess = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_millis(250), excess.read(&mut buf))
+        .await
+        .expect("excess socket must close immediately")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+
+    // Stalled partial header times out and releases the permit.
+    let n = tokio::time::timeout(Duration::from_millis(400), stalled.read(&mut buf))
+        .await
+        .expect("stalled header client must time out")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut ok = TcpStream::connect(addr).await.unwrap();
+    ok.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    ok.read_to_end(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+
+    server.shutdown().await;
+}

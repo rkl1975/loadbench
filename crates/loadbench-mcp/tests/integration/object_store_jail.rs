@@ -428,5 +428,25 @@ scenarios:
         "metadata feeder URI must be rejected by SSRF preflight"
     );
 
+    // 4. Malformed s3:// authority confusion and disallowed default s3:// bucket host fail upfront.
+    let bad_s3_yaml = http_yaml.replace(
+        &format!("http://127.0.0.1:{}/users.csv", addr.port()),
+        "s3://attacker.example?x/users.csv",
+    );
+    assert!(
+        sandbox.validate_spec_yaml(&bad_s3_yaml, false).is_err(),
+        "authority-confused s3:// URI must be rejected"
+    );
+    let disallowed_s3_yaml = http_yaml.replace(
+        &format!("http://127.0.0.1:{}/users.csv", addr.port()),
+        "s3://my-bucket/users.csv",
+    );
+    assert!(
+        sandbox
+            .validate_spec_yaml(&disallowed_s3_yaml, false)
+            .is_err(),
+        "disallowed s3:// host must be rejected by allow_hosts preflight"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }

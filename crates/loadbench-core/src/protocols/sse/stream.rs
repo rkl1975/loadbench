@@ -124,9 +124,44 @@ pub async fn run_sse_stream_observed(
     vu_id: u64,
     observer: &mut (dyn SseObserver + Send),
 ) -> Result<SseStreamSummary, ProtocolError> {
-    let dial = connector
-        .dial_pinned(&config.uri, ("http", "https"), vu_id, true)
-        .await?;
+    run_sse_stream_observed_inner(connector, config, vu_id, observer, false).await
+}
+
+#[cfg(feature = "llm")]
+pub(crate) async fn run_sse_stream_observed_with_loopback(
+    connector: &ProtocolConnector,
+    config: &SseConfig,
+    vu_id: u64,
+    observer: &mut (dyn SseObserver + Send),
+    require_loopback: bool,
+) -> Result<SseStreamSummary, ProtocolError> {
+    run_sse_stream_observed_inner(connector, config, vu_id, observer, require_loopback).await
+}
+
+async fn run_sse_stream_observed_inner(
+    connector: &ProtocolConnector,
+    config: &SseConfig,
+    vu_id: u64,
+    observer: &mut (dyn SseObserver + Send),
+    require_loopback: bool,
+) -> Result<SseStreamSummary, ProtocolError> {
+    #[cfg(feature = "llm")]
+    let dial = if require_loopback {
+        connector
+            .dial_pinned_loopback(&config.uri, ("http", "https"), vu_id, true)
+            .await?
+    } else {
+        connector
+            .dial_pinned(&config.uri, ("http", "https"), vu_id, true)
+            .await?
+    };
+    #[cfg(not(feature = "llm"))]
+    let dial = {
+        let _ = require_loopback;
+        connector
+            .dial_pinned(&config.uri, ("http", "https"), vu_id, true)
+            .await?
+    };
     let _permit = dial._in_flight_permit;
     let handshake = dial.handshake;
 

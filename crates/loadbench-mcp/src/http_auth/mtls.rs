@@ -19,6 +19,11 @@ pub struct MtlsPeerVerified;
 pub enum HttpAuthError {
     #[error("Streamable HTTP requires either a non-empty bearer token or mTLS client CA")]
     NoAuthConfigured,
+    #[error(
+        "refusing to bind unencrypted HTTP MCP server on non-loopback address {bind_addr}; \
+         configure --tls-cert/--tls-key/--tls-client-ca or pass --allow-insecure-http"
+    )]
+    InsecureNonLoopbackBind { bind_addr: std::net::SocketAddr },
     #[error("failed to read TLS file '{path}': {source}")]
     Io {
         path: String,

@@ -28,7 +28,9 @@ use crate::context::{
 };
 use crate::crd::{LoadTest, LoadTestPhase};
 use crate::error::{OperatorError, Result};
-use crate::naming::{coordinator_dns, loadtest_mtls_secret, loadtest_workers_job};
+use crate::naming::{
+    coordinator_dns, has_controller_owner, loadtest_mtls_secret, loadtest_workers_job,
+};
 use crate::policy::{effective_policy_for, load_operator_policy, validate_loadtest};
 use crate::secrets::ensure_mtls_secret;
 use crate::status::{
@@ -146,7 +148,14 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         Err(e) => return fail_loadtest(lt, ctx, api, "InvalidAssetRefs", e.to_string()).await,
     };
     if current_phase.unwrap_or_default() == LoadTestPhase::Pending && !validated_assets.is_empty() {
-        match verify_asset_refs_exist(&ctx.client, &ns, &validated_assets).await {
+        match verify_asset_refs_exist(
+            &ctx.client,
+            &ns,
+            &validated_assets,
+            &ctx.config.policy_configmap,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(OperatorError::InvalidSpec(msg)) => {
                 return fail_loadtest(lt, ctx, api, "MissingAssetRef", msg).await;
@@ -155,10 +164,11 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
         }
     }
 
+    let owner = owner_ref(lt)?;
+
     // With `clusterRef` the pool owns the CA / Secret (created by the pool reconciler), so no
     // per-run Secret is made: the coordinator must present a cert the pool workers trust.
     if lt.spec.cluster_ref.is_none() {
-        let owner = owner_ref(lt)?;
         let svc_name = coordinator_service_name(lt);
         let sans = vec![
             svc_name.clone(),
@@ -166,7 +176,23 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
             coordinator_dns(&svc_name, &ns),
             format!("{}.cluster.local", coordinator_dns(&svc_name, &ns)),
         ];
-        ensure_mtls_secret(&ctx.client, &ns, &loadtest_mtls_secret(&name), owner, &sans).await?;
+        if let Err(err) = ensure_mtls_secret(
+            &ctx.client,
+            &ns,
+            &loadtest_mtls_secret(&name),
+            owner.clone(),
+            &sans,
+        )
+        .await
+        {
+            return match err {
+                OperatorError::InvalidSpec(msg) => {
+                    fail_loadtest(lt, ctx, api, "MtlsSecretConflict", msg).await
+                }
+                OperatorError::Policy(_) => Ok(requeue),
+                other => Err(other),
+            };
+        }
     }
 
     if let Some(cluster) = &lt.spec.cluster_ref
@@ -190,11 +216,99 @@ async fn apply(lt: &LoadTest, ctx: &Arc<Context>, api: &Api<LoadTest>) -> Result
 
     if lt.spec.policy_config_map_ref.is_some() {
         let cms: Api<ConfigMap> = Api::namespaced(ctx.client.clone(), &ns);
-        let _ = create_if_missing(&cms, &build_policy_configmap(lt, ctx, &policy)?).await?;
+        let expected_cm = build_policy_configmap(lt, ctx, &policy)?;
+        if !create_if_missing(&cms, &expected_cm).await? {
+            let cm_name = expected_cm.name_any();
+            let Some(existing) = cms.get_opt(&cm_name).await? else {
+                return Ok(requeue);
+            };
+            if existing.metadata.deletion_timestamp.is_some() {
+                return Ok(requeue);
+            }
+            let expected_yaml = expected_cm
+                .data
+                .as_ref()
+                .and_then(|d| d.get(crate::policy::POLICY_CONFIGMAP_KEY));
+            let actual_yaml = existing
+                .data
+                .as_ref()
+                .and_then(|d| d.get(crate::policy::POLICY_CONFIGMAP_KEY));
+            if !has_controller_owner(&existing.metadata, &owner)
+                || existing.immutable != Some(true)
+                || actual_yaml != expected_yaml
+            {
+                return fail_loadtest(
+                    lt,
+                    ctx,
+                    api,
+                    "PolicyConfigMapConflict",
+                    format!(
+                        "policy ConfigMap '{cm_name}' already exists and does not match the \
+                         expected immutable ConfigMap owned by LoadTest '{name}'"
+                    ),
+                )
+                .await;
+            }
+        }
     }
     let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), &ns);
     let jobs: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
-    let _ = create_if_missing(&svcs, &build_coordinator_service(lt, ctx, &policy)?).await?;
+    let expected_svc = build_coordinator_service(lt, ctx, &policy)?;
+    if !create_if_missing(&svcs, &expected_svc).await? {
+        let svc_name = expected_svc.name_any();
+        let Some(existing) = svcs.get_opt(&svc_name).await? else {
+            return Ok(requeue);
+        };
+        if existing.metadata.deletion_timestamp.is_some() {
+            return Ok(requeue);
+        }
+        if !has_controller_owner(&existing.metadata, &owner) {
+            let owned_by_other_lt =
+                existing
+                    .metadata
+                    .owner_references
+                    .as_deref()
+                    .is_some_and(|refs| {
+                        refs.iter().any(|r| {
+                            r.controller == Some(true)
+                                && r.api_version == "loadbench.dev/v1alpha1"
+                                && r.kind == "LoadTest"
+                        })
+                    });
+            if lt.spec.cluster_ref.is_some() && owned_by_other_lt {
+                return Ok(requeue);
+            }
+            return fail_loadtest(
+                lt,
+                ctx,
+                api,
+                "CoordinatorServiceConflict",
+                format!(
+                    "coordinator Service '{svc_name}' already exists and is not owned by \
+                     LoadTest '{name}'"
+                ),
+            )
+            .await;
+        }
+        let expected_spec = expected_svc.spec.as_ref();
+        let actual_spec = existing.spec.as_ref();
+        if actual_spec.and_then(|s| s.cluster_ip.as_deref()) != Some("None")
+            || actual_spec.and_then(|s| s.selector.as_ref())
+                != expected_spec.and_then(|s| s.selector.as_ref())
+        {
+            return fail_loadtest(
+                lt,
+                ctx,
+                api,
+                "CoordinatorServiceConflict",
+                format!(
+                    "coordinator Service '{svc_name}' spec does not match expected headless \
+                     Service selector for LoadTest '{name}'"
+                ),
+            )
+            .await;
+        }
+    }
     let coord_job = build_coordinator_job(lt, ctx, &policy)?;
     let mut existing_coord_job: Option<Job> = None;
     let resolved_run_id = if create_if_missing(&jobs, &coord_job).await? {

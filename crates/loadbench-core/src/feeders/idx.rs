@@ -1,13 +1,14 @@
-//! Byte-offset indexed `pread` feeder, startup CSV/JSONL offset indexing, range sharding,
-//! and Zipf rank sampling.
+//! Byte-offset indexed `pread`/in-memory feeder, startup CSV/JSONL offset indexing,
+//! range sharding, and Zipf rank sampling.
 
 use std::fs::File;
 #[cfg(not(unix))]
 use std::io::Read;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rand::{Rng, RngExt};
 
@@ -21,6 +22,14 @@ use super::shard::{self, FeederShard};
 
 pub(crate) const MAX_EXACT_ZIPF_CDF: usize = 100_000;
 
+enum IndexedBacking {
+    #[cfg(unix)]
+    File(File),
+    #[cfg(not(unix))]
+    File(std::sync::Mutex<File>),
+    Bytes(Arc<[u8]>),
+}
+
 pub(super) struct IndexedFeeder {
     path: PathBuf,
     format: FeederFormat,
@@ -30,10 +39,7 @@ pub(super) struct IndexedFeeder {
     sensitive_columns: Vec<String>,
     pub(super) offsets: Vec<u64>,
     file_len: u64,
-    #[cfg(unix)]
-    file: File,
-    #[cfg(not(unix))]
-    file: std::sync::Mutex<File>,
+    backing: IndexedBacking,
     zipf_cdf: Option<Vec<f64>>,
     zipf_exponent: f64,
     /// Global row index of `offsets[0]` (non-zero only for shards).
@@ -51,14 +57,7 @@ impl IndexedFeeder {
         self.offsets = self.offsets[start..end].to_vec();
         self.file_len = shard.byte_end;
         self.row_base = shard.row_start;
-        self.zipf_cdf = if self.mode == FeederMode::Zipf
-            && self.offsets.len() > 1
-            && self.offsets.len() <= MAX_EXACT_ZIPF_CDF
-        {
-            Some(build_zipf_cdf(self.offsets.len(), self.zipf_exponent))
-        } else {
-            None
-        };
+        self.zipf_cdf = build_optional_zipf_cdf(self.mode, self.offsets.len(), self.zipf_exponent);
         self.shard = Some(shard::ShardRuntime::new(shard));
         Ok(())
     }
@@ -149,48 +148,161 @@ impl IndexedFeeder {
         ))
     }
 
-    #[cfg(unix)]
     fn pread_exact(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<(), FeederError> {
-        while !buf.is_empty() {
-            match self.file.read_at(buf, offset) {
-                Ok(0) => {
-                    return Err(FeederError::Io {
+        match &self.backing {
+            IndexedBacking::Bytes(bytes) => {
+                let start = usize::try_from(offset).map_err(|_| FeederError::Io {
+                    path: self.path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "offset exceeds byte slice bounds",
+                    ),
+                })?;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or_else(|| FeederError::Io {
                         path: self.path.clone(),
                         source: std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF during pread",
+                            "row range overflow",
                         ),
-                    });
+                    })?;
+                let slice = bytes.get(start..end).ok_or_else(|| FeederError::Io {
+                    path: self.path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading in-memory feeder",
+                    ),
+                })?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+            #[cfg(unix)]
+            IndexedBacking::File(file) => {
+                while !buf.is_empty() {
+                    match file.read_at(buf, offset) {
+                        Ok(0) => {
+                            return Err(FeederError::Io {
+                                path: self.path.clone(),
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "unexpected EOF during pread",
+                                ),
+                            });
+                        }
+                        Ok(n) => {
+                            offset += n as u64;
+                            buf = &mut buf[n..];
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(source) => {
+                            return Err(FeederError::Io {
+                                path: self.path.clone(),
+                                source,
+                            });
+                        }
+                    }
                 }
-                Ok(n) => {
-                    offset += n as u64;
-                    buf = &mut buf[n..];
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(source) => {
-                    return Err(FeederError::Io {
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            IndexedBacking::File(file) => {
+                let mut file = file.lock().expect("feeder file mutex poisoned");
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|source| FeederError::Io {
                         path: self.path.clone(),
                         source,
-                    });
-                }
+                    })?;
+                file.read_exact(buf).map_err(|source| FeederError::Io {
+                    path: self.path.clone(),
+                    source,
+                })
             }
         }
-        Ok(())
     }
+}
 
-    #[cfg(not(unix))]
-    fn pread_exact(&self, offset: u64, buf: &mut [u8]) -> Result<(), FeederError> {
-        let mut file = self.file.lock().expect("feeder file mutex poisoned");
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|source| FeederError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        file.read_exact(buf).map_err(|source| FeederError::Io {
-            path: self.path.clone(),
-            source,
-        })
+fn build_optional_zipf_cdf(mode: FeederMode, len: usize, exponent: f64) -> Option<Vec<f64>> {
+    if matches!(mode, FeederMode::Zipf) && len > 1 && len <= MAX_EXACT_ZIPF_CDF {
+        Some(build_zipf_cdf(len, exponent))
+    } else {
+        None
     }
+}
+
+/// Index CSV or JSONL row byte offsets from an in-memory snapshot using the same parser rules
+/// as file-backed feeders.
+pub fn index_feeder_bytes(
+    label: &Path,
+    format: FeederFormat,
+    bytes: &[u8],
+) -> Result<(Vec<String>, Vec<u64>), FeederError> {
+    let cursor = Cursor::new(bytes);
+    match format {
+        FeederFormat::Csv => index_csv_offsets(label, cursor),
+        FeederFormat::Jsonl => Ok((Vec::new(), index_jsonl_offsets(label, cursor)?)),
+    }
+}
+
+/// Validate every row and build byte offsets from an in-memory feeder snapshot so malformed rows
+/// fail during coordinator preflight (ADR-0022).
+// allow-public-api: consumed by loadbench-cluster strict operator asset boundary (#403)
+pub fn validate_and_index_feeder_bytes(
+    label: &Path,
+    format: FeederFormat,
+    bytes: &[u8],
+) -> Result<(Vec<String>, Vec<u64>), FeederError> {
+    let (headers, offsets) = match format {
+        FeederFormat::Csv => {
+            let (headers, offsets) = index_csv_offsets(label, Cursor::new(bytes))?;
+            for (idx, &start) in offsets.iter().enumerate() {
+                let end = offsets.get(idx + 1).copied().unwrap_or(bytes.len() as u64);
+                let slice = &bytes[start as usize..end as usize];
+                let _ = parse_csv_row_bytes(label, &headers, slice)?;
+            }
+            (headers, offsets)
+        }
+        FeederFormat::Jsonl => {
+            let offsets = index_jsonl_offsets(label, Cursor::new(bytes))?;
+            for (idx, &start) in offsets.iter().enumerate() {
+                let end = offsets.get(idx + 1).copied().unwrap_or(bytes.len() as u64);
+                let raw = &bytes[start as usize..end as usize];
+                let line = raw.split(|&b| b == b'\n').next().unwrap_or(raw);
+                let _ = parse_jsonl_line_bytes(label, idx + 1, line)?;
+            }
+            (Vec::new(), offsets)
+        }
+    };
+    Ok((headers, offsets))
+}
+
+pub(super) fn build_indexed_feeder_from_bytes(
+    label: PathBuf,
+    format: FeederFormat,
+    mode: FeederMode,
+    on_exhausted: OnExhausted,
+    sensitive_columns: Vec<String>,
+    zipf_exponent: f64,
+    bytes: Arc<[u8]>,
+) -> Result<IndexedFeeder, FeederError> {
+    let file_len = bytes.len() as u64;
+    let (headers, offsets) = index_feeder_bytes(&label, format, &bytes)?;
+    let zipf_cdf = build_optional_zipf_cdf(mode, offsets.len(), zipf_exponent);
+    Ok(IndexedFeeder {
+        path: label,
+        format,
+        mode,
+        on_exhausted,
+        headers,
+        sensitive_columns,
+        offsets,
+        file_len,
+        backing: IndexedBacking::Bytes(bytes),
+        zipf_cdf,
+        zipf_exponent,
+        row_base: 0,
+        shard: None,
+    })
 }
 
 pub(super) fn build_indexed_feeder(
@@ -231,14 +343,7 @@ pub(super) fn build_indexed_feeder(
         FeederFormat::Jsonl => (Vec::new(), index_jsonl_offsets(&path, index_file)?),
     };
 
-    let zipf_cdf = if matches!(mode, FeederMode::Zipf)
-        && offsets.len() > 1
-        && offsets.len() <= MAX_EXACT_ZIPF_CDF
-    {
-        Some(build_zipf_cdf(offsets.len(), zipf_exponent))
-    } else {
-        None
-    };
+    let zipf_cdf = build_optional_zipf_cdf(mode, offsets.len(), zipf_exponent);
 
     let read_file = match preopened {
         Some(f) => f,
@@ -258,9 +363,9 @@ pub(super) fn build_indexed_feeder(
         offsets,
         file_len,
         #[cfg(unix)]
-        file: read_file,
+        backing: IndexedBacking::File(read_file),
         #[cfg(not(unix))]
-        file: std::sync::Mutex::new(read_file),
+        backing: IndexedBacking::File(std::sync::Mutex::new(read_file)),
         zipf_cdf,
         zipf_exponent,
         row_base: 0,
@@ -268,8 +373,11 @@ pub(super) fn build_indexed_feeder(
     })
 }
 
-fn index_csv_offsets(path: &Path, file: File) -> Result<(Vec<String>, Vec<u64>), FeederError> {
-    let mut rdr = csv::Reader::from_reader(BufReader::new(file));
+fn index_csv_offsets<R: std::io::Read>(
+    path: &Path,
+    reader: R,
+) -> Result<(Vec<String>, Vec<u64>), FeederError> {
+    let mut rdr = csv::Reader::from_reader(BufReader::new(reader));
     let headers: Vec<String> = rdr
         .headers()
         .map_err(|source| FeederError::Csv {
@@ -304,8 +412,8 @@ fn index_csv_offsets(path: &Path, file: File) -> Result<(Vec<String>, Vec<u64>),
     Ok((headers, offsets))
 }
 
-fn index_jsonl_offsets(path: &Path, file: File) -> Result<Vec<u64>, FeederError> {
-    let mut reader = BufReader::new(file);
+fn index_jsonl_offsets<R: std::io::Read>(path: &Path, reader: R) -> Result<Vec<u64>, FeederError> {
+    let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut offsets = Vec::new();
     let mut cursor: u64 = 0;

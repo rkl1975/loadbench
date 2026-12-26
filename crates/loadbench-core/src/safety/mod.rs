@@ -1,5 +1,7 @@
 //! Safety policy, canonical SSRF filtering, redirect IP pinning, and secret-value taint redaction.
 
+#[cfg(feature = "cap-fs")]
+pub mod cap_fs;
 pub mod cost;
 pub mod jwt;
 pub mod oidc;
@@ -8,6 +10,8 @@ pub mod preflight;
 pub mod ssrf;
 pub mod taint;
 
+#[cfg(feature = "cap-fs")]
+pub use cap_fs::{CapDir, CapFsError, PathPolicy, validate_relative_path};
 pub use cost::{
     BudgetExhausted, CostLedger, CostReservation, DEFAULT_RESERVATION_MAX_TOKENS, LlmCostRule,
     LlmCostSummary, LlmDialTarget, ModelPricing, NANO_USD_PER_USD, PricingTable, is_loopback_url,

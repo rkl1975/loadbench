@@ -1,5 +1,6 @@
 //! Local CSV/JSONL feeder types, streaming reader thread, and `Feeder` dispatcher.
 
+mod bytes;
 mod feeder;
 mod parse;
 mod stream;
@@ -14,5 +15,8 @@ pub(super) use stream::{STREAM_OPEN, StreamFeeder};
 pub(crate) use types::exhausted_outcome;
 pub use types::{
     FeederError, FeederFormat, FeederOptions, FeederOutcome, FeederRow, ObjectStoreAuthOptions,
-    is_remote_uri,
+    PreloadedFeederBytes, is_remote_uri,
 };
+
+#[cfg(test)]
+mod bytes_tests;

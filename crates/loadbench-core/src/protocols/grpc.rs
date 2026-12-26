@@ -3,6 +3,7 @@
 //! streaming RPCs, routed through `loadbench-core`'s SSRF-pinned `ProtocolConnector`
 //! and `EffectivePolicy`.
 
+mod cap_descriptors;
 mod client;
 mod codec;
 mod connector;
@@ -14,6 +15,7 @@ pub use protox::file::{
     ChainFileResolver, File as ProtoxFile, FileResolver as ProtoxFileResolver, GoogleFileResolver,
 };
 
+pub use cap_descriptors::load_descriptor_pool_from_cap_dir;
 pub use client::{
     DynamicGrpcClient, DynamicGrpcStream, GrpcJsonCallOutcome, GrpcStreamOptions,
     GrpcStreamOutcome, GrpcUnaryResponse, MAX_INTERVAL_SAMPLES, MAX_RETAINED_STREAM_BYTES,

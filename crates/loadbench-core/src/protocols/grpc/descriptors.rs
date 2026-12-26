@@ -79,6 +79,7 @@ where
 pub struct CapStdFileResolver {
     preloaded: HashMap<String, String>,
     include_dirs: Vec<cap_std::fs::Dir>,
+    max_file_bytes: usize,
     fallback: GoogleFileResolver,
 }
 
@@ -92,7 +93,7 @@ impl CapStdFileResolver {
         let mut preloaded = HashMap::with_capacity(files.len());
         for (raw_name, file) in files {
             let norm = normalize_cap_proto_name(raw_name)?;
-            let contents = read_cap_file_bounded(&norm, file)?;
+            let contents = read_cap_file_bounded(&norm, file, MAX_CAP_PROTO_BYTES)?;
             preloaded.insert(norm, contents);
         }
 
@@ -101,11 +102,24 @@ impl CapStdFileResolver {
             dirs.push(dir.try_clone().map_err(ProtocolError::Io)?);
         }
 
-        Ok(Self {
+        Ok(Self::from_preloaded_sources(
             preloaded,
-            include_dirs: dirs,
+            dirs,
+            MAX_CAP_PROTO_BYTES,
+        ))
+    }
+
+    pub(super) fn from_preloaded_sources(
+        preloaded: HashMap<String, String>,
+        include_dirs: Vec<cap_std::fs::Dir>,
+        max_file_bytes: usize,
+    ) -> Self {
+        Self {
+            preloaded,
+            include_dirs,
+            max_file_bytes,
             fallback: GoogleFileResolver::new(),
-        })
+        }
     }
 }
 
@@ -130,12 +144,28 @@ impl FileResolver for CapStdFileResolver {
                 return File::from_source(name, source);
             }
             for dir in &self.include_dirs {
-                if let Ok(file) = dir.open(&rel_name) {
-                    let contents = read_cap_file_bounded(&rel_name, &file).map_err(|e| {
+                let meta = match dir.metadata(&rel_name) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(protox::Error::new(format!(
+                            "failed to inspect '{name}' via cap_std: {e}"
+                        )));
+                    }
+                };
+                if !meta.is_file() {
+                    return Err(protox::Error::new(format!(
+                        "proto path '{name}' is not a regular file"
+                    )));
+                }
+                let file = dir.open(&rel_name).map_err(|e| {
+                    protox::Error::new(format!("failed to read '{name}' via cap_std: {e}"))
+                })?;
+                let contents = read_cap_file_bounded(&rel_name, &file, self.max_file_bytes)
+                    .map_err(|e| {
                         protox::Error::new(format!("failed to read '{name}' via cap_std: {e}"))
                     })?;
-                    return File::from_source(name, &contents);
-                }
+                return File::from_source(name, &contents);
             }
         }
 
@@ -187,28 +217,32 @@ fn normalize_cap_proto_name(raw: &str) -> Result<String, ProtocolError> {
     Ok(parts.join("/"))
 }
 
-fn read_cap_file_bounded(name: &str, file: &cap_std::fs::File) -> Result<String, ProtocolError> {
+fn read_cap_file_bounded(
+    name: &str,
+    file: &cap_std::fs::File,
+    max_bytes: usize,
+) -> Result<String, ProtocolError> {
     let meta = file.metadata().map_err(ProtocolError::Io)?;
     if !meta.is_file() {
         return Err(ProtocolError::Proto(format!(
             "proto path '{name}' is not a regular file"
         )));
     }
-    if meta.len() > MAX_CAP_PROTO_BYTES as u64 {
+    if meta.len() > max_bytes as u64 {
         return Err(ProtocolError::Proto(format!(
-            "proto file '{name}' exceeds maximum allowed size ({MAX_CAP_PROTO_BYTES} bytes)"
+            "proto file '{name}' exceeds maximum allowed size ({max_bytes} bytes)"
         )));
     }
     let mut buf = Vec::new();
     let mut handle = file.try_clone().map_err(ProtocolError::Io)?;
     handle
         .by_ref()
-        .take((MAX_CAP_PROTO_BYTES as u64) + 1)
+        .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(ProtocolError::Io)?;
-    if buf.len() > MAX_CAP_PROTO_BYTES {
+    if buf.len() > max_bytes {
         return Err(ProtocolError::Proto(format!(
-            "proto file '{name}' exceeds maximum allowed size ({MAX_CAP_PROTO_BYTES} bytes)"
+            "proto file '{name}' exceeds maximum allowed size ({max_bytes} bytes)"
         )));
     }
     String::from_utf8(buf)

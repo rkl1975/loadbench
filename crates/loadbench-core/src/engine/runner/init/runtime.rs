@@ -54,6 +54,19 @@ pub(in crate::engine::runner) async fn open_spec_feeders(
         ))
         .into());
     }
+    if let Some(preloaded_map) = &options.preloaded_feeder_bytes
+        && let Some(invalid_key) = preloaded_map
+            .keys()
+            .find(|name| match spec.feeders.get(*name) {
+                None => true,
+                Some(cfg) => crate::feeders::is_remote_uri(&cfg.path),
+            })
+    {
+        return Err(FeederError::InvalidConfig(format!(
+            "preloaded feeder bytes entry '{invalid_key}' does not match a local feeder in spec"
+        ))
+        .into());
+    }
     let mut feeders = Vec::with_capacity(spec.feeders.len());
     for (name, cfg) in &spec.feeders {
         let opts = crate::feeders::FeederOptions {
@@ -76,9 +89,29 @@ pub(in crate::engine::runner) async fn open_spec_feeders(
             },
             ..crate::feeders::FeederOptions::default()
         };
-        let feeder = match options.feeder_shards.get(name) {
-            Some(shard) => Feeder::open_shard(name.clone(), cfg.clone(), *shard, opts).await?,
-            None => Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?,
+        let feeder = if !crate::feeders::is_remote_uri(&cfg.path)
+            && let Some(preloaded_map) = &options.preloaded_feeder_bytes
+        {
+            let preloaded = preloaded_map.get(name).cloned().ok_or_else(|| {
+                FeederError::InvalidConfig(format!(
+                    "missing preloaded feeder bytes for local feeder '{name}'"
+                ))
+            })?;
+            match options.feeder_shards.get(name) {
+                Some(shard) => {
+                    Feeder::open_shard_bytes(name.clone(), cfg.clone(), preloaded, *shard, opts)
+                        .await?
+                }
+                None => {
+                    Feeder::open_bytes_with_options(name.clone(), cfg.clone(), preloaded, opts)
+                        .await?
+                }
+            }
+        } else {
+            match options.feeder_shards.get(name) {
+                Some(shard) => Feeder::open_shard(name.clone(), cfg.clone(), *shard, opts).await?,
+                None => Feeder::open_with_options(name.clone(), cfg.clone(), opts).await?,
+            }
         };
         feeders.push((name.clone(), Arc::new(feeder)));
     }

@@ -297,6 +297,25 @@ nor the signer identity.
 
 ---
 
+## Post-Quantum Readiness
+
+### Release Signing & Attestation Trust Chain
+
+The release trust chain flows in three stages:
+
+1. **Stage build & attestation (`.github/workflows/stage.yml`):** builds binaries, archives, CycloneDX/SPDX SBOMs, and multi-arch GHCR images, and records GitHub artifact attestations (`actions/attest-build-provenance`, SLSA Build provenance L2; L3 planned via an isolated reusable workflow) for CLI binaries, tarballs, SBOMs, and both container image digests (note: the raw `loadbench-operator` binary is not separately attested; its container image digest and SPDX SBOM are).
+2. **Verify before sign (`.github/workflows/release.yml`):** checks every Stage tarball, SBOM, and image digest with `gh attestation verify`, pinned to `--source-digest` (the exact Stage commit), `--source-ref refs/heads/main`, and `--deny-self-hosted-runners`.
+3. **Keyless signing (`.github/workflows/release.yml`):** signs release tarballs, `SHA256SUMS.txt`, `install.sh`, and SBOMs (`*.cdx.json`, `*.spdx.json`) as `*.bundle` assets, and signs GHCR image digests as OCI signatures stored in GHCR via keyless Sigstore Cosign. (`stage-manifest.json`, `v1.json`, `loadbench-spec.v1.json`, `loadbench.rb`, and `*.sha256` do not receive separate `.bundle` files.)
+
+- **Private-repository posture:** attestation, verify-before-sign, and Cosign signing steps are gated on `!github.event.repository.private` because GitHub artifact attestations are unavailable on private personal-account repositories and Cosign writes to the public Rekor log. Public dry runs sign blobs; private releases skip attestations and signing while still publishing `SHA256SUMS.txt`, SBOMs, and promoted GHCR images.
+- **Current PQ posture:** GitHub OIDC, Sigstore Fulcio/Rekor, and Cosign currently use classical signatures (ECDSA / Ed25519 / RSA). **SHA-256 checksums (`SHA256SUMS.txt`) and `@sha256:` image digest pins provide content integrity (128-bit PQ preimage/second-preimage resistance against Grover's algorithm; ~85-bit asymptotic quantum collision resistance under BHT), not a post-quantum signing or provenance guarantee.**
+- **`install.sh` forward compatibility:** [`install.sh`](install.sh) pins only the OIDC issuer (`https://token.actions.githubusercontent.com`) and the full repository-qualified workflow identity regexp (`^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$`), and invokes `cosign verify-blob --bundle` (Sigstore protobuf bundle format) without hardcoding classical signature algorithms. When Sigstore and Cosign adopt PQ or hybrid Fulcio/Rekor bundles, installer compatibility requires updating `COSIGN_MIN_VERSION` and `release.yml`'s `cosign-release` pin (plus `sigstore/cosign-installer`, CLI flags, or `GitVersion:` parsing if a future Cosign major version changes them) while keeping the issuer and identity pins intact.
+- **Migration trigger & upstream tracking:** track Sigstore ([`sigstore/cosign`](https://github.com/sigstore/cosign), [`sigstore/architecture-docs`](https://github.com/sigstore/architecture-docs)) and GitHub Artifact Attestations ([`actions/attest-build-provenance`](https://github.com/actions/attest-build-provenance)) together. Migrate once Fulcio, Rekor, GitHub attestations, and `cosign` reach GA for end-to-end PQ or hybrid signing and verification (and update this policy and `install.sh` in the same PR).
+
+For runtime cluster mTLS PKI and OIDC/JWT identity and assertion readiness, see [Security & Safety §6: Post-Quantum Readiness & Migration Triggers](docs/security-and-safety.md#6-post-quantum-readiness--migration-triggers).
+
+---
+
 ## Maintainer Setup
 
 These repository settings are required for the controls above and are not managed by the

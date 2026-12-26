@@ -123,7 +123,7 @@ pub fn pem_cert_sha256_hex(cert_pem: &[u8]) -> Result<String, ClusterError> {
     Ok(sha256_hex(der.as_ref()))
 }
 
-/// Generate a self-signed ECDSA P-256 Certificate Authority.
+/// Generate a self-signed ECDSA Certificate Authority (`rcgen` default P-384 / SHA-384).
 pub fn generate_ca(
     common_name: &str,
 ) -> Result<(CaBundle, CertificateParams, KeyPair), ClusterError> {

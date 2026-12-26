@@ -805,6 +805,7 @@ scenarios:
                 object_store: false,
                 ceiling_presence: true,
                 per_phase_sharding: true,
+                strict_feeder_bundles: true,
             }),
         })
         .await;

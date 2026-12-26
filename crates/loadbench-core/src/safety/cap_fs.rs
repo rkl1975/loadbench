@@ -347,13 +347,6 @@ impl CapDir {
         })
     }
 
-    /// Return the byte length of a regular file opened through the capability root.
-    // allow-public-api: consumed by loadbench-cluster strict operator asset boundary (#403)
-    pub fn metadata_len(&self, raw_path: &str, policy: PathPolicy) -> Result<u64, CapFsError> {
-        let (_, meta) = self.open_file_with_meta(raw_path, policy)?;
-        Ok(meta.len())
-    }
-
     fn read_into_vec_capped(
         &self,
         raw_path: &str,

@@ -97,4 +97,46 @@ impl CoordinatorState {
     pub async fn register_unique_leaser(&self, leaser: UniqueBatchLeaser, name: impl Into<String>) {
         self.unique_leasers.lock().await.insert(name.into(), leaser);
     }
+
+    /// Enable or disable strict operator asset enforcement (`strict_feeder_bundles` parity).
+    #[must_use]
+    pub fn with_strict_operator_assets(self, enabled: bool) -> Self {
+        self.strict_operator_assets
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Store precomputed shard sources captured before socket bind so dispatch never rereads files.
+    pub async fn set_precomputed_feeder_shards(
+        &self,
+        sources: Vec<crate::feeder_shard::FeederShardSource>,
+    ) {
+        *self.precomputed_feeder_shards.write().await = Some(sources);
+    }
+
+    /// Register all bundles, precomputed shard sources, and tainted feeder secrets from a
+    /// strict [`PreparedAssetSet`](crate::operator_assets::PreparedAssetSet).
+    pub async fn register_prepared_assets(
+        &self,
+        prepared: &crate::operator_assets::PreparedAssetSet,
+    ) {
+        self.strict_operator_assets
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for entry in &prepared.feeder_secrets {
+            if entry.is_secret && !entry.value.is_empty() {
+                self.redactor.add_global_secret(&entry.value);
+            }
+        }
+        self.register_wasm_bundle(prepared.wasm_bundle.clone())
+            .await;
+        #[cfg(feature = "protocols")]
+        if let Some(proto) = &prepared.proto_bundle {
+            self.register_proto_bundle(proto.clone()).await;
+        }
+        for bundle in &prepared.feeder_bundles {
+            self.register_feeder_bundle(bundle.clone()).await;
+        }
+        self.set_precomputed_feeder_shards(prepared.local_feeder_shard_sources.clone())
+            .await;
+    }
 }

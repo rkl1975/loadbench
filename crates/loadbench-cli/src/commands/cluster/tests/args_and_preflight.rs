@@ -49,6 +49,8 @@ fn cli_coordinator_and_worker_invalid_tls_ca_exit_3() {
         allow_loopback: false,
         allow_private_cidrs: false,
         tls_ca: Some(PathBuf::from("/nonexistent_loadbench_ca_12345.pem")),
+        operator_strict_assets: false,
+        max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
     };
     assert_eq!(execute_worker(&w_args), ExitCode::from(3));
 }
@@ -416,6 +418,81 @@ scenarios:
         execute_coordinator(&base_coordinator_args(occupied_addr, Some(mtls_spec))),
         ExitCode::from(3)
     );
+
+    drop(occupied);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_operator_cli_flags_validate_before_binding() {
+    let dir = std::env::temp_dir().join(format!("lb_cli_strict_{}", loadbench_cluster::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    // --operator-asset-ref without --operator-asset-root fails with exit 3 before binding.
+    let mut no_root = base_coordinator_args(occupied_addr, None);
+    no_root.operator_asset_refs = vec!["data=configmap".to_string()];
+    assert_eq!(execute_coordinator(&no_root), ExitCode::from(3));
+
+    // Duplicate --operator-asset-ref fails with exit 3 before binding.
+    let mut dup_ref = base_coordinator_args(occupied_addr, None);
+    dup_ref.operator_asset_root = Some(dir.clone());
+    dup_ref.operator_asset_refs = vec!["data=configmap".to_string(), "data=secret".to_string()];
+    assert_eq!(execute_coordinator(&dup_ref), ExitCode::from(3));
+
+    // Invalid ref name / kind fails with exit 3 before binding.
+    let mut bad_ref = base_coordinator_args(occupied_addr, None);
+    bad_ref.operator_asset_root = Some(dir.clone());
+    bad_ref.operator_asset_refs = vec!["..data=configmap".to_string()];
+    assert_eq!(execute_coordinator(&bad_ref), ExitCode::from(3));
+
+    // Spec referencing an undeclared assetRef fails with exit 3 before binding.
+    let spec_path = dir.join("strict.yaml");
+    std::fs::write(
+        &spec_path,
+        r#"
+version: "1"
+kind: "http"
+target: "http://127.0.0.1:8080"
+feeders:
+  users:
+    path: "data/users.csv"
+phases:
+  - name: "p1"
+    executor: "constant-vus"
+    vus: 1
+    duration: "1s"
+scenarios:
+  - name: "s1"
+    steps:
+      - get: "/"
+"#,
+    )
+    .unwrap();
+    let mut strict_args = base_coordinator_args(occupied_addr, Some(spec_path));
+    strict_args.operator_strict_assets = true;
+    strict_args.operator_asset_root = Some(dir.join("nonexistent-root"));
+    assert_eq!(execute_coordinator(&strict_args), ExitCode::from(3));
+
+    // Verify WorkerArgs accepts --operator-strict-assets and --max-bundle-bytes.
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: crate::commands::cluster::WorkerArgs,
+    }
+    let parsed = Wrapper::try_parse_from([
+        "worker",
+        "--connect",
+        "https://127.0.0.1:50051",
+        "--operator-strict-assets",
+        "--max-bundle-bytes",
+        "65536",
+    ])
+    .expect("worker flags parse");
+    assert!(parsed.args.operator_strict_assets);
+    assert_eq!(parsed.args.max_bundle_bytes, 65536);
 
     drop(occupied);
     let _ = std::fs::remove_dir_all(&dir);

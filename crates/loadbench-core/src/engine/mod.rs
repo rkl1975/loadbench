@@ -26,8 +26,6 @@ pub use pacer::{
 };
 #[cfg(feature = "scripting")]
 pub use runner::validate_spec_rhai_hooks;
-#[cfg(feature = "wasm-hooks")]
-pub use runner::validate_spec_wasm_hooks;
 pub use runner::{
     BreakerMargin, DetailedRunSummary, DryRunSummary, ErrorTailEntry, LatencyStatsMs,
     LiveMetricsSnapshot, MAX_STEP_JUMPS_PER_ITERATION, RateOverrideOutcome, RunSummary,
@@ -35,3 +33,5 @@ pub use runner::{
     SmokeStepTrace, SmokeTrace, StepLatencySnapshot, TeardownSummary, ThinkTime,
     evaluate_run_thresholds, evaluate_run_thresholds_detailed, evaluate_thresholds_with_stats,
 };
+#[cfg(feature = "wasm-hooks")]
+pub use runner::{validate_spec_wasm_hooks, validate_spec_wasm_hooks_with_preloaded};

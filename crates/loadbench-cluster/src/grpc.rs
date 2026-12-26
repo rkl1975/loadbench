@@ -28,7 +28,8 @@ pub use worker::{
     ClientCertReloadState, WorkerRuntimeState, WorkerSessionOptions,
     apply_phase_allocations_to_worker_spec, apply_slice_to_worker_spec, fetch_feeder_bundle,
     fetch_feeder_bundle_with_session, fetch_proto_bundle, fetch_proto_bundle_with_session,
-    fetch_verified_proto_bundle, fetch_verified_proto_bundle_with_session,
+    fetch_verified_feeder_bundle_with_session, fetch_verified_proto_bundle,
+    fetch_verified_proto_bundle_with_limit, fetch_verified_proto_bundle_with_session,
     fetch_wasm_module_with_session, run_worker_session, run_worker_session_with_options,
     run_worker_session_with_retry,
 };

@@ -108,7 +108,7 @@ mod stub;
 #[cfg(feature = "scripting")]
 pub use active::validate_spec_rhai_hooks;
 #[cfg(feature = "wasm-hooks")]
-pub use active::validate_spec_wasm_hooks;
+pub use active::{validate_spec_wasm_hooks, validate_spec_wasm_hooks_with_preloaded};
 
 #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 pub(super) use active::{

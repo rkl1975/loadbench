@@ -9,6 +9,7 @@ pub mod feeder_shard;
 pub mod grpc;
 pub mod merge;
 pub mod observe;
+pub mod operator_assets;
 pub mod worker_reset;
 
 /// Generated protobuf/gRPC types for `loadbench.cluster.v1`.

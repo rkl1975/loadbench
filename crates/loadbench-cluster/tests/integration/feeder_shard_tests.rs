@@ -361,6 +361,7 @@ async fn three_workers_consume_every_unique_s3_row_exactly_once_within_their_sha
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
         phase_allocations: Vec::new(),
+        feeder_bundles: Vec::new(),
         ..StartRunCommand::default()
     };
 
@@ -632,6 +633,7 @@ async fn unique_feeder_with_missing_idx_fails_run_start_closed() {
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
         phase_allocations: Vec::new(),
+        feeder_bundles: Vec::new(),
         ..StartRunCommand::default()
     };
     let err = coord_state
@@ -824,6 +826,7 @@ async fn run_three_worker_s3_cluster(
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
         phase_allocations: Vec::new(),
+        feeder_bundles: Vec::new(),
         ..StartRunCommand::default()
     };
     let delivered = coord_state.try_broadcast_start_run(template).await.unwrap();

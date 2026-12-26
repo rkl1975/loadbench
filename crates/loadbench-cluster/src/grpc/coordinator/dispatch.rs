@@ -159,6 +159,23 @@ impl CoordinatorState {
             }
         }
 
+        if self.strict_operator_assets.load(Ordering::SeqCst) || !template.feeder_bundles.is_empty()
+        {
+            let mut lacking: Vec<&String> = workers
+                .iter()
+                .filter(|(_, w)| !w.strict_feeder_bundles)
+                .map(|(id, _)| id)
+                .collect();
+            lacking.sort();
+            if let Some(worker_id) = lacking.first() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id: (*worker_id).clone(),
+                    feature: "strict-feeder-bundles".to_string(),
+                    capability: "strict operator asset boundary / feeder_bundles".to_string(),
+                });
+            }
+        }
+
         if let Some(spec) = parsed_spec.as_ref()
             && spec.phases.len() > 1
         {
@@ -246,6 +263,9 @@ impl CoordinatorState {
         &self,
         cmd: &mut StartRunCommand,
     ) -> Result<Vec<crate::feeder_shard::FeederShardSource>, ClusterError> {
+        if let Some(precomputed) = self.precomputed_feeder_shards.read().await.as_ref() {
+            return Ok(precomputed.clone());
+        }
         if cmd.spec_yaml.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -461,6 +481,7 @@ impl CoordinatorState {
                         .get(&slice.worker_id)
                         .cloned()
                         .unwrap_or_default(),
+                    feeder_bundles: template.feeder_bundles.clone(),
                 })),
             };
             if tx.send(Ok(cmd)).await.is_ok() {

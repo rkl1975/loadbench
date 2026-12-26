@@ -54,6 +54,8 @@ pub struct CoordinatorLifecycleOrchestrator {
     secret_keys: Arc<Mutex<BTreeSet<String>>>,
     internal_secrets: Arc<Mutex<BTreeMap<String, String>>>,
     version: Arc<AtomicU64>,
+    secret_files: loadbench_core::engine::secret_files::SecretFileSource,
+    mtls_secret_files: Option<loadbench_core::engine::secret_files::SecretFileSource>,
 }
 
 impl CoordinatorLifecycleOrchestrator {
@@ -74,7 +76,22 @@ impl CoordinatorLifecycleOrchestrator {
             secret_keys: Arc::new(Mutex::new(BTreeSet::new())),
             internal_secrets: Arc::new(Mutex::new(BTreeMap::new())),
             version: Arc::new(AtomicU64::new(0)),
+            secret_files: loadbench_core::engine::secret_files::SecretFileSource::filesystem(),
+            mtls_secret_files: None,
         }
+    }
+
+    /// Override secret file sources for strict operator mode: `one_shot` holds captured JWT/AWS
+    /// snapshots and `mtls` holds the capability-backed rotating source for target mTLS PEMs.
+    #[must_use]
+    pub fn with_strict_secret_sources(
+        mut self,
+        one_shot: loadbench_core::engine::secret_files::SecretFileSource,
+        mtls: Option<loadbench_core::engine::secret_files::SecretFileSource>,
+    ) -> Self {
+        self.secret_files = one_shot;
+        self.mtls_secret_files = mtls;
+        self
     }
 
     /// Execute `setup` steps once on the coordinator and return the resulting [`SecretSet`].
@@ -120,11 +137,16 @@ impl CoordinatorLifecycleOrchestrator {
             }
         }
 
-        let fs_sources = loadbench_core::engine::secret_files::SecretFileSource::filesystem();
+        let one_shot_sources = self.secret_files.clone();
+        let mtls_sources = self
+            .mtls_secret_files
+            .clone()
+            .unwrap_or_else(|| one_shot_sources.clone());
 
         // H4: preload aws_sigv4 static credentials and web_identity_token_file bytes on the
         // coordinator so workers receive them via SecretSet instead of spec_yaml or host files.
-        let aws_entries = collect_aws_sigv4_secret_entries(auth, &fs_sources, &self.redactor)?;
+        let aws_entries =
+            collect_aws_sigv4_secret_entries(auth, &one_shot_sources, &self.redactor)?;
         if !aws_entries.is_empty() {
             let mut internal = self.internal_secrets.lock().await;
             for entry in aws_entries {
@@ -140,7 +162,7 @@ impl CoordinatorLifecycleOrchestrator {
                 loadbench_core::transport::RotatingClientCert::from_files(
                     &mtls_cfg.client_cert,
                     &mtls_cfg.client_key,
-                    fs_sources.clone(),
+                    mtls_sources,
                 )
                 .map_err(|e| {
                     DataSyncError::InvalidConfig(self.redactor.scrub_str(&e.to_string()))
@@ -162,6 +184,10 @@ impl CoordinatorLifecycleOrchestrator {
                 )
             })?;
             self.redactor.add_global_secret(key_str);
+            let trimmed = key_str.trim();
+            if trimmed != key_str && !trimmed.is_empty() {
+                self.redactor.add_global_secret(trimmed);
+            }
             {
                 let mut internal = self.internal_secrets.lock().await;
                 internal.insert(
@@ -185,7 +211,7 @@ impl CoordinatorLifecycleOrchestrator {
             self.ssrf_policy.clone(),
             Arc::clone(&self.shared_vars),
             self.redactor.clone(),
-            &fs_sources,
+            &one_shot_sources,
         )
         .await?;
 
@@ -248,6 +274,10 @@ impl CoordinatorLifecycleOrchestrator {
                                     (std::str::from_utf8(&cert_pem), std::str::from_utf8(&key_pem))
                                 {
                                     redactor.add_global_secret(key_str);
+                                    let trimmed = key_str.trim();
+                                    if trimmed != key_str && !trimmed.is_empty() {
+                                        redactor.add_global_secret(trimmed);
+                                    }
                                     let mut internal = internal_secrets.lock().await;
                                     internal.insert(
                                         SECRET_KEY_MTLS_CLIENT_CERT_PEM.to_string(),

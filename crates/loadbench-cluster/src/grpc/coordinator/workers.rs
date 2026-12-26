@@ -74,6 +74,24 @@ impl CoordinatorState {
                 "/safety".to_string(),
             ));
         }
+        if self.strict_operator_assets.load(Ordering::SeqCst) {
+            let mut lacking: Vec<String> = {
+                let guard = self.workers.read().await;
+                guard
+                    .iter()
+                    .filter(|(_, w)| !w.strict_feeder_bundles)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            };
+            lacking.sort();
+            if let Some(worker_id) = lacking.into_iter().next() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id,
+                    feature: "strict-feeder-bundles".to_string(),
+                    capability: "strict operator asset boundary / feeder_bundles".to_string(),
+                });
+            }
+        }
         if required.is_empty() {
             return Ok(());
         }
@@ -176,6 +194,22 @@ impl CoordinatorState {
 
         let mut bound_guard = self.bound_spec_features.write().await;
         let workers_guard = self.workers.read().await;
+
+        if self.strict_operator_assets.load(Ordering::SeqCst) {
+            let mut lacking: Vec<String> = workers_guard
+                .iter()
+                .filter(|(_, w)| !w.strict_feeder_bundles)
+                .map(|(id, _)| id.clone())
+                .collect();
+            lacking.sort();
+            if let Some(worker_id) = lacking.into_iter().next() {
+                return Err(ClusterError::FeatureParityMismatch {
+                    worker_id,
+                    feature: "strict-feeder-bundles".to_string(),
+                    capability: "strict operator asset boundary / feeder_bundles".to_string(),
+                });
+            }
+        }
 
         if !required.is_empty() {
             let mut registered: Vec<(String, CompiledFeatures)> = workers_guard

@@ -102,6 +102,7 @@ fn start_cmd(run_id: &str) -> StartRunCommand {
         feeder_shards: Vec::new(),
         feeder_secrets: Vec::new(),
         phase_allocations: Vec::new(),
+        feeder_bundles: Vec::new(),
     }
 }
 

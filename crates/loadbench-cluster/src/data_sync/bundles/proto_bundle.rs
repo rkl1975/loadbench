@@ -98,6 +98,14 @@ impl ProtoBundleData {
 
 /// Verify an inline [`pb::ProtoBundle`] length, bounds, and non-empty SHA-256 checksum and return its bytes.
 pub fn verify_inline_proto_bundle(bundle: &pb::ProtoBundle) -> Result<Vec<u8>, DataSyncError> {
+    verify_inline_proto_bundle_with_limit(bundle, DEFAULT_MAX_BUNDLE_BYTES)
+}
+
+/// Like [`verify_inline_proto_bundle`], enforcing an explicit `max_bundle_bytes` ceiling.
+pub fn verify_inline_proto_bundle_with_limit(
+    bundle: &pb::ProtoBundle,
+    max_bundle_bytes: u64,
+) -> Result<Vec<u8>, DataSyncError> {
     if bundle.streamed {
         return Err(DataSyncError::InvalidConfig(
             "inline ProtoBundle cannot have streamed=true".to_string(),
@@ -108,19 +116,19 @@ pub fn verify_inline_proto_bundle(bundle: &pb::ProtoBundle) -> Result<Vec<u8>, D
             "ProtoBundle must include a non-empty bundle_sha256".to_string(),
         ));
     }
-    if bundle.total_bytes > DEFAULT_MAX_BUNDLE_BYTES {
+    if bundle.total_bytes > max_bundle_bytes {
         return Err(DataSyncError::BundleTooLarge {
             path: format!("proto-bundle:{}", bundle.bundle_id),
             size_bytes: bundle.total_bytes,
-            max_bytes: DEFAULT_MAX_BUNDLE_BYTES,
+            max_bytes: max_bundle_bytes,
         });
     }
     let received = u64::try_from(bundle.descriptor_set_bytes.len()).unwrap_or(u64::MAX);
-    if received > DEFAULT_MAX_BUNDLE_BYTES {
+    if received > max_bundle_bytes {
         return Err(DataSyncError::BundleTooLarge {
             path: format!("proto-bundle:{}", bundle.bundle_id),
             size_bytes: received,
-            max_bytes: DEFAULT_MAX_BUNDLE_BYTES,
+            max_bytes: max_bundle_bytes,
         });
     }
     if received != bundle.total_bytes {

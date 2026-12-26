@@ -44,6 +44,7 @@ impl std::fmt::Debug for StartRunCommand {
             .field("feeder_shards", &self.feeder_shards)
             .field("feeder_secrets", &self.feeder_secrets)
             .field("phase_allocations", &self.phase_allocations)
+            .field("feeder_bundles", &self.feeder_bundles)
             .finish()
     }
 }
@@ -108,6 +109,7 @@ impl From<loadbench_core::config::CompiledFeatures> for CompiledFeatures {
             object_store: features.object_store,
             ceiling_presence: features.ceiling_presence,
             per_phase_sharding: true,
+            strict_feeder_bundles: true,
         }
     }
 }

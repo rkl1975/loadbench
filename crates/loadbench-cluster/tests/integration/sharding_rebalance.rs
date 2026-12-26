@@ -130,6 +130,7 @@ async fn multi_worker_sharding_rtt_start_scale_and_rebalance() {
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -597,6 +598,7 @@ scenarios:
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;
@@ -735,6 +737,7 @@ async fn on_worker_drop_rebalance_with_connections_sharding_redistributes_zero_c
             feeder_shards: Vec::new(),
             feeder_secrets: Vec::new(),
             phase_allocations: Vec::new(),
+            feeder_bundles: Vec::new(),
             ..StartRunCommand::default()
         })
         .await;

@@ -25,7 +25,7 @@ use crate::pb::{
 use crate::{ClusterError, DeadManLease, EndpointSecurityConfig, WorkerPolicyCeiling};
 
 /// Optional worker execution settings passed to [`run_worker_session_with_options`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkerSessionOptions {
     /// Custom target CA PEM bundle (`--tls-ca`) for HTTP/gRPC/WS/SSE/HTTP3 target connections.
     pub tls_ca_pem: Option<Vec<u8>>,
@@ -34,6 +34,22 @@ pub struct WorkerSessionOptions {
     /// Bounded deadline to wait for the coordinator's final `MetricsAck` after closing the
     /// metrics stream (defaults to `10s`).
     pub metrics_ack_timeout: Option<Duration>,
+    /// Enforce ADR-0022 strict operator asset boundary (zero scenario filesystem reads).
+    pub strict_operator_assets: bool,
+    /// Per-bundle and aggregate local feeder byte ceiling (`--max-bundle-bytes`).
+    pub max_bundle_bytes: u64,
+}
+
+impl Default for WorkerSessionOptions {
+    fn default() -> Self {
+        Self {
+            tls_ca_pem: None,
+            metrics_flush_interval: None,
+            metrics_ack_timeout: None,
+            strict_operator_assets: false,
+            max_bundle_bytes: crate::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
+        }
+    }
 }
 
 /// Run the worker control + heartbeat + `3x` dead-man lease loop until stopped or lease expiry.

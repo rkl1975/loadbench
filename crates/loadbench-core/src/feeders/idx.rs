@@ -246,7 +246,6 @@ pub fn index_feeder_bytes(
 
 /// Validate every row and build byte offsets from an in-memory feeder snapshot so malformed rows
 /// fail during coordinator preflight (ADR-0022).
-// allow-public-api: consumed by loadbench-cluster strict operator asset boundary (#403)
 pub fn validate_and_index_feeder_bytes(
     label: &Path,
     format: FeederFormat,

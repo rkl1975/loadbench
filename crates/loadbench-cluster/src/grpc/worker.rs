@@ -12,7 +12,8 @@ pub(super) use exec::execute_worker_spec_run;
 pub use fetch_bundles::resolve_spec_proto_bundle;
 pub use fetch_bundles::{
     fetch_feeder_bundle, fetch_feeder_bundle_with_session, fetch_proto_bundle,
-    fetch_proto_bundle_with_session, fetch_verified_proto_bundle,
+    fetch_proto_bundle_with_session, fetch_verified_feeder_bundle_with_session,
+    fetch_verified_proto_bundle, fetch_verified_proto_bundle_with_limit,
     fetch_verified_proto_bundle_with_session, fetch_wasm_module_with_session,
 };
 pub use runtime_state::{ClientCertReloadState, WorkerRuntimeState};

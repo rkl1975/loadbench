@@ -69,6 +69,15 @@ pub struct WorkerArgs {
     /// Optional PEM-encoded CA certificate bundle to trust for HTTP/gRPC/WS/SSE/HTTP3 targets
     #[arg(long, value_name = "PATH")]
     pub tls_ca: Option<PathBuf>,
+    /// Enforce ADR-0022 strict operator asset boundary (zero scenario filesystem reads)
+    #[arg(long)]
+    pub operator_strict_assets: bool,
+    /// Per-bundle and aggregate local feeder byte ceiling (default 50 MB)
+    #[arg(
+        long,
+        default_value_t = loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES
+    )]
+    pub max_bundle_bytes: u64,
 }
 
 /// Execute `loadbench worker`.
@@ -156,6 +165,8 @@ pub fn execute_worker(args: &WorkerArgs) -> ExitCode {
         let session_opts = WorkerSessionOptions {
             tls_ca_pem,
             metrics_flush_interval: None,
+            strict_operator_assets: args.operator_strict_assets,
+            max_bundle_bytes: args.max_bundle_bytes,
             ..WorkerSessionOptions::default()
         };
 

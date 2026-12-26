@@ -75,12 +75,20 @@ pub(super) async fn execute_coordinator_with_spec(
     custom_ca_pem: Option<Vec<u8>>,
     ui_config: CoordinatorUiConfig,
     oidc_verifier: Option<Arc<loadbench_cluster::OidcVerifier>>,
+    strict_policy: Option<loadbench_cluster::operator_assets::OperatorAssetPolicy>,
 ) -> ExitCode {
-    let mut plan =
-        match prepare_spec_run(args, &spec, resolved_secrets, custom_ca_pem.as_deref()).await {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
+    let mut plan = match prepare_spec_run(
+        args,
+        &spec,
+        resolved_secrets,
+        custom_ca_pem.as_deref(),
+        strict_policy,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
     let (state, proto_bundle_proto) = init_coordinator_state(
         &mut plan,
         &spec,
@@ -190,12 +198,16 @@ pub(super) async fn execute_coordinator_with_spec(
             teardown_and_return!(ExitCode::from(4), Some(&msg), None, None);
         }
     };
-    let orchestrator = CoordinatorLifecycleOrchestrator::new(
+    let mut orchestrator = CoordinatorLifecycleOrchestrator::new(
         spec.target.clone(),
         pool,
         Some(plan.ssrf_policy.clone()),
         plan.redactor.clone(),
     );
+    if let Some(one_shot) = plan.strict_one_shot_secret_files.take() {
+        orchestrator =
+            orchestrator.with_strict_secret_sources(one_shot, plan.strict_mtls_secret_files.take());
+    }
 
     if !spec.setup.is_empty() {
         match orchestrator.run_setup_once(&spec.setup).await {
@@ -323,8 +335,9 @@ pub(super) async fn execute_coordinator_with_spec(
         llm_operator_managed: plan.llm_operator_managed,
         llm_operator_pricing: plan.llm_operator_pricing,
         feeder_shards: Vec::new(),
-        feeder_secrets: Vec::new(),
+        feeder_secrets: plan.feeder_secrets,
         phase_allocations: Vec::new(),
+        feeder_bundles: plan.feeder_bundle_metas,
     };
     if let Err(err) = state.try_broadcast_start_run_scheduled(start_cmd).await {
         let msg = err.to_string();

@@ -42,6 +42,10 @@ impl CoordinatorService {
         let lease_ms = hb_ms.saturating_mul(3);
         let feeder_sharding = req.features.as_ref().is_some_and(|f| f.feeder_sharding);
         let per_phase_sharding = req.features.as_ref().is_some_and(|f| f.per_phase_sharding);
+        let strict_feeder_bundles = req
+            .features
+            .as_ref()
+            .is_some_and(|f| f.strict_feeder_bundles);
         let features = req
             .features
             .as_ref()
@@ -88,6 +92,20 @@ impl CoordinatorService {
                 worker_session_token: String::new(),
             }));
         }
+        if self.state.strict_operator_assets.load(Ordering::SeqCst) && !strict_feeder_bundles {
+            return Ok(Response::new(RegisterWorkerResponse {
+                accepted: false,
+                reason: format!(
+                    "worker '{}' does not advertise 'strict_feeder_bundles' required for strict operator asset mode; deploy matched coordinator/worker images",
+                    req.worker_id
+                ),
+                run_id: self.state.run_id.clone(),
+                heartbeat_interval_ms: hb_ms,
+                lease_timeout_ms: lease_ms,
+                server_time_unix_ms: unix_ms_now(),
+                worker_session_token: String::new(),
+            }));
+        }
         if let Some(required) = bound.as_ref() {
             for &(feature, capability) in required {
                 if !features.supports(feature) {
@@ -117,6 +135,7 @@ impl CoordinatorService {
                 w.features = features;
                 w.feeder_sharding = feeder_sharding;
                 w.per_phase_sharding = per_phase_sharding;
+                w.strict_feeder_bundles = strict_feeder_bundles;
             })
             .or_insert(RegisteredWorker {
                 control_tx: None,
@@ -126,6 +145,7 @@ impl CoordinatorService {
                 features,
                 feeder_sharding,
                 per_phase_sharding,
+                strict_feeder_bundles,
             });
         drop(workers);
         drop(bound);
@@ -212,6 +232,13 @@ impl CoordinatorService {
                 req.worker_id
             )));
         };
+        if self.state.strict_operator_assets.load(Ordering::SeqCst) && !entry.strict_feeder_bundles
+        {
+            return Err(Status::failed_precondition(format!(
+                "worker '{}' does not advertise 'strict_feeder_bundles' required for strict operator asset mode",
+                req.worker_id
+            )));
+        }
         if let Some(required) = bound.as_ref() {
             for &(feature, capability) in required {
                 if !entry.features.supports(feature) {

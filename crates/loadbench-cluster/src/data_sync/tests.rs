@@ -38,9 +38,10 @@ fn chunking_and_reassembly_respects_1mb_limit() {
     )
     .expect("bundle within 50 MB limit");
 
-    assert_eq!(bundle.chunks.len(), 3);
-    for chunk in &bundle.chunks {
-        assert!(chunk.len() <= MAX_FEEDER_CHUNK_BYTES);
+    assert_eq!(bundle.chunk_count(), 3);
+    for idx in 0..bundle.chunk_count() {
+        let chunk = bundle.chunk_at("run-1", idx).expect("chunk in bounds");
+        assert!(chunk.data.len() <= MAX_FEEDER_CHUNK_BYTES);
     }
 
     let proto_chunks = bundle.to_proto_chunks("run-1");
@@ -433,4 +434,138 @@ fn worker_secret_store_redacts_secrets_in_debug_output() {
     assert!(dbg.contains("shared_vars: \"<redacted>\""), "{dbg}");
     assert!(dbg.contains("[REDACTED]"), "{dbg}");
     assert!(dbg.contains("us-west-2"), "{dbg}");
+}
+
+#[test]
+fn feeder_bundle_assembler_rejects_metadata_inconsistencies_and_trailing_chunks() {
+    let payload = vec![b'x'; MAX_FEEDER_CHUNK_BYTES + 17];
+    let bundle = FeederBundle::from_bytes(
+        "users",
+        "users.csv",
+        &payload,
+        DEFAULT_MAX_BUNDLE_BYTES,
+        false,
+    )
+    .unwrap();
+    assert_eq!(bundle.chunk_count(), 2);
+    let c0 = bundle.chunk_at("run-a", 0).unwrap();
+    let c1 = bundle.chunk_at("run-a", 1).unwrap();
+    assert!(!c0.is_last);
+    assert!(c1.is_last);
+
+    let mut ok_asm = FeederBundleAssembler::with_expected(
+        DEFAULT_MAX_BUNDLE_BYTES,
+        "run-a",
+        "users",
+        bundle.total_bytes,
+        &bundle.sha256_hex,
+    )
+    .unwrap();
+    assert!(ok_asm.push_chunk(c0.clone()).unwrap().is_none());
+    assert_eq!(ok_asm.push_chunk(c1.clone()).unwrap().unwrap(), payload);
+    assert!(ok_asm.push_chunk(c1.clone()).is_err());
+
+    let mut bad_run = c1.clone();
+    bad_run.run_id = "run-b".into();
+    let mut asm = FeederBundleAssembler::new();
+    assert!(asm.push_chunk(c0.clone()).unwrap().is_none());
+    assert!(asm.push_chunk(bad_run).is_err());
+
+    let mut bad_feeder = c1.clone();
+    bad_feeder.feeder_name = "other".into();
+    let mut asm = FeederBundleAssembler::new();
+    assert!(asm.push_chunk(c0.clone()).unwrap().is_none());
+    assert!(asm.push_chunk(bad_feeder).is_err());
+
+    let mut bad_file = c1.clone();
+    bad_file.file_name = "other.csv".into();
+    let mut asm = FeederBundleAssembler::new();
+    assert!(asm.push_chunk(c0.clone()).unwrap().is_none());
+    assert!(asm.push_chunk(bad_file).is_err());
+
+    let mut bad_total_chunks = c1.clone();
+    bad_total_chunks.total_chunks = 3;
+    let mut asm = FeederBundleAssembler::new();
+    assert!(asm.push_chunk(c0.clone()).unwrap().is_none());
+    assert!(asm.push_chunk(bad_total_chunks).is_err());
+
+    let mut bad_is_last = c0.clone();
+    bad_is_last.is_last = true;
+    assert!(
+        FeederBundleAssembler::new()
+            .push_chunk(bad_is_last)
+            .is_err()
+    );
+
+    let mut bad_sha = c0.clone();
+    bad_sha.bundle_sha256 = bundle.sha256_hex.to_ascii_uppercase();
+    assert!(FeederBundleAssembler::new().push_chunk(bad_sha).is_err());
+
+    let mut empty_sha = c0.clone();
+    empty_sha.bundle_sha256.clear();
+    assert!(FeederBundleAssembler::new().push_chunk(empty_sha).is_err());
+
+    assert!(matches!(
+        FeederBundleAssembler::with_expected(
+            10,
+            "run-a",
+            "users",
+            bundle.total_bytes,
+            &bundle.sha256_hex,
+        ),
+        Err(DataSyncError::BundleTooLarge { .. })
+    ));
+    let mut over_cap = c0.clone();
+    over_cap.total_bytes = 200;
+    let mut capped_asm =
+        FeederBundleAssembler::with_expected(100, "run-a", "users", 100, &bundle.sha256_hex)
+            .unwrap();
+    assert!(matches!(
+        capped_asm.push_chunk(over_cap),
+        Err(DataSyncError::BundleTooLarge { .. })
+    ));
+
+    let mut bad_order = c1.clone();
+    bad_order.chunk_index = 1;
+    assert!(matches!(
+        FeederBundleAssembler::new().push_chunk(bad_order),
+        Err(DataSyncError::UnexpectedChunkIndex {
+            expected: 0,
+            actual: 1
+        })
+    ));
+
+    let mut short_last = c1;
+    short_last.data.pop();
+    let mut asm = FeederBundleAssembler::new();
+    assert!(asm.push_chunk(c0.clone()).unwrap().is_none());
+    assert!(matches!(
+        asm.push_chunk(short_last),
+        Err(DataSyncError::IncompleteBundle { .. })
+    ));
+
+    // Reject zero-byte non-final chunks and total_chunks > total_bytes flood attempts.
+    let mut empty_non_last = c0.clone();
+    empty_non_last.data.clear();
+    assert!(
+        FeederBundleAssembler::new()
+            .push_chunk(empty_non_last)
+            .is_err()
+    );
+
+    let mut inflated_chunks = c0;
+    inflated_chunks.total_bytes = 1;
+    inflated_chunks.total_chunks = u64::MAX;
+    assert!(
+        FeederBundleAssembler::new()
+            .push_chunk(inflated_chunks)
+            .is_err()
+    );
+
+    // Empty payload requires total_chunks == 1.
+    let empty_bundle = FeederBundle::from_bytes("e", "e.csv", b"", 1024, false).unwrap();
+    let mut bad_empty = empty_bundle.chunk_at("run-e", 0).unwrap();
+    bad_empty.total_chunks = 2;
+    bad_empty.is_last = false;
+    assert!(FeederBundleAssembler::new().push_chunk(bad_empty).is_err());
 }

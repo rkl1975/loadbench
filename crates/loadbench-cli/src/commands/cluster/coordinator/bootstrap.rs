@@ -7,13 +7,14 @@ use std::time::Duration;
 use loadbench_cluster::ParsedJoinToken;
 use loadbench_cluster::coordinator::OnWorkerDrop;
 use loadbench_cluster::grpc::{CoordinatorState, CoordinatorTlsConfig, spawn_coordinator_server};
+use loadbench_cluster::operator_assets::OperatorAssetResolver;
 use loadbench_core::config::{self, ConfigError, EnvOptions, ProcessEnv, Spec, parse_duration};
 use loadbench_core::safety::OperatorPolicy;
 #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
 use loadbench_core::safety::Redactor;
 use tokio::sync::watch;
 
-use super::args::CoordinatorArgs;
+use super::args::{CoordinatorArgs, build_operator_asset_policy};
 use super::spec_run::execute_coordinator_with_spec;
 use super::wait_loop::{shutdown_coordinator_server, shutdown_coordinator_server_checked};
 use crate::commands::cluster::console::{
@@ -47,7 +48,10 @@ fn load_coordinator_tls(args: &CoordinatorArgs) -> Result<Option<CoordinatorTlsC
     }))
 }
 
-fn load_coordinator_spec(args: &CoordinatorArgs) -> Result<Option<(Spec, Vec<String>)>, ExitCode> {
+fn load_coordinator_spec(
+    args: &CoordinatorArgs,
+    strict_assets: bool,
+) -> Result<Option<(Spec, Vec<String>)>, ExitCode> {
     let Some(spec_path) = &args.spec else {
         return Ok(None);
     };
@@ -87,7 +91,11 @@ fn load_coordinator_spec(args: &CoordinatorArgs) -> Result<Option<(Spec, Vec<Str
         return Err(ExitCode::from(3));
     }
     #[cfg(any(feature = "scripting", feature = "wasm-hooks"))]
-    validate_hook_compilation(spec_path, &spec, &validated.resolved_secrets)?;
+    if !strict_assets {
+        validate_hook_compilation(spec_path, &spec, &validated.resolved_secrets)?;
+    }
+    #[cfg(not(any(feature = "scripting", feature = "wasm-hooks")))]
+    let _ = strict_assets;
     Ok(Some((spec, validated.resolved_secrets)))
 }
 
@@ -130,6 +138,13 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         eprintln!("error: --connections must be at least 1");
         return ExitCode::from(3);
     }
+    let strict_policy = match build_operator_asset_policy(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(3);
+        }
+    };
     // Policy used only to pin the IdP fetch allow-list (`allow_idp_hosts`).
     let idp_policy = match &args.policy {
         Some(path) => match OperatorPolicy::from_file(path) {
@@ -195,7 +210,7 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         },
         None => None,
     };
-    let spec_and_secrets = match load_coordinator_spec(args) {
+    let spec_and_secrets = match load_coordinator_spec(args, strict_policy.is_some()) {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -223,7 +238,16 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
             custom_ca_pem,
             ui_config,
             oidc_verifier,
+            strict_policy,
         ));
+    }
+
+    let strict_standalone = strict_policy.is_some();
+    if let Some(policy) = strict_policy
+        && let Err(err) = OperatorAssetResolver::open(policy)
+    {
+        eprintln!("error: {err}");
+        return ExitCode::from(3);
     }
 
     // M8 #135: live `ScaleRate` is clamped to the operator policy even without a spec.
@@ -247,6 +271,7 @@ pub fn execute_coordinator(args: &CoordinatorArgs) -> ExitCode {
         ui_config,
         oidc_verifier,
         standalone_policy,
+        strict_standalone,
     ))
 }
 
@@ -260,6 +285,7 @@ async fn run_standalone_coordinator(
     ui_config: CoordinatorUiConfig,
     oidc_verifier: Option<Arc<loadbench_cluster::OidcVerifier>>,
     standalone_policy: OperatorPolicy,
+    strict_operator_assets: bool,
 ) -> ExitCode {
     let run_id = args
         .run_id
@@ -267,7 +293,8 @@ async fn run_standalone_coordinator(
         .unwrap_or_else(loadbench_cluster::new_id);
     let mut standalone_state =
         CoordinatorState::with_options(run_id, hb_interval, token_secret, on_worker_drop, None)
-            .with_operator_policy(standalone_policy);
+            .with_operator_policy(standalone_policy)
+            .with_strict_operator_assets(strict_operator_assets);
     if let Some(v) = oidc_verifier {
         standalone_state = standalone_state.with_oidc_verifier(v);
     }

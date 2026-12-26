@@ -1413,11 +1413,10 @@ def check_release_workflow_hardening(errors: list[str], root: Path = ROOT) -> No
             errors.append(
                 f".github/workflows/release.yml: must reject '..' in {var_name}"
             )
-    for lineno, line in enumerate(rel_text.splitlines(), start=1):
-        stripped = line.strip()
-        if stripped.startswith("#") or "gh release download" not in stripped:
+    for lineno, joined in _join_shell_continuations(rel_text):
+        if "gh release download" not in joined:
             continue
-        if not re.search(r'gh release download\b.*--\s+"\$\{STAGE_TAG\}"', stripped):
+        if not re.search(r'gh release download\b.*--\s+"\$\{STAGE_TAG\}"', joined):
             errors.append(
                 f".github/workflows/release.yml:{lineno}: gh release download must place flags before '-- \"${{STAGE_TAG}}\"'"
             )

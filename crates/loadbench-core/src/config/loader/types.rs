@@ -54,7 +54,7 @@ impl std::fmt::Debug for ValidatedSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ValidatedSpec")
             .field("document", &"<redacted>")
-            .field("spec", &self.spec)
+            .field("spec", &self.spec.as_ref().map(|_| "<redacted>"))
             .field("has_unresolved_env", &self.has_unresolved_env)
             .field("resolved_secrets", &"<redacted>")
             .finish()

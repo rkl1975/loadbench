@@ -441,8 +441,8 @@ jobs:
           platforms: linux/arm64
           outputs: type=docker,dest=${{ runner.temp }}/loadbench-arm64.tar
           tags: loadbench:stage-scan-arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=loadbench-arm64
+          cache-to: type=gha,mode=max,scope=loadbench-arm64
 
       - name: Scan stage arm64 image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -579,8 +579,8 @@ jobs:
           platforms: linux/arm64
           outputs: type=docker,dest=${{ runner.temp }}/loadbench-operator-arm64.tar
           tags: loadbench-operator:stage-scan-arm64
-          cache-from: type=gha,scope=operator
-          cache-to: type=gha,mode=max,scope=operator
+          cache-from: type=gha,scope=operator-arm64
+          cache-to: type=gha,mode=max,scope=operator-arm64
 
       - name: Scan operator arm64 image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

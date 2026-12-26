@@ -319,12 +319,17 @@ fn secret_bearing_config_debug_impls_redact_values() {
         has_unresolved: false,
         resolved_secrets: vec![secret_tok.to_string()],
     };
+    let mut leaked_spec = minimal_http_spec();
+    leaked_spec.target = format!("https://user:{secret_tok}@api.example.com/?api_key={secret_q}");
+    leaked_spec.scenarios[0].steps[0]
+        .headers
+        .insert("Authorization".to_string(), format!("Bearer {secret_hdr}"));
     let validated = ValidatedSpec {
         document: ValidatedDocument {
             value: serde_json::json!({ "secret": secret_tok }),
             spans: HashMap::new(),
         },
-        spec: None,
+        spec: Some(leaked_spec),
         has_unresolved_env: true,
         resolved_secrets: vec![secret_tok.to_string()],
     };

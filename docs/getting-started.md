@@ -44,7 +44,7 @@ Every download uses HTTPS only (redirects included), ignores `~/.curlrc`, and is
 
 To verify a download by hand (or check build provenance with `gh attestation verify`), follow [`SECURITY.md`](../SECURITY.md). Releases cut while the repository was private carry no Cosign bundles or attestations, so pass `--allow-unsigned` only if you intentionally trust those releases via HTTPS + `SHA256SUMS.txt`.
 
-### Homebrew (Private Tap)
+### Homebrew
 
 ```bash
 brew tap rkl1975/tap https://github.com/rkl1975/homebrew-tap.git
@@ -99,7 +99,7 @@ Generate a schema-valid `loadbench.yaml` from a cURL command, HAR capture, OpenA
 ```bash
 # From cURL
 loadbench init --from-curl \
-  "curl -H 'Authorization: Bearer secret123' https://staging.example.com/api/v1/items" \
+  "curl -H 'Authorization: Bearer \$API_TOKEN' https://staging.example.com/api/v1/items" \
   -o loadbench.yaml
 
 # Or from OpenAPI 3.x / Postman / HAR

@@ -2,7 +2,7 @@
 
 Zero-compile, single-binary Rust load testing engine for **Local AI-driven testing**, **CI/CD regression gates**, and **Distributed Clusters**.
 
-**`v1.0.0` (GA)** freezes the public contracts — the `loadbench.yaml` v1 JSON Schema ([`https://loadbench.dev/schemas/v1.json`](schemas/loadbench-spec.v1.json)), the `RunReport` JSON `schema_version: "1.0"`, and the CLI exit codes (`0`, `1`, `2`, `3`, `4`, `130`) — under an additive-only `1.x` policy (see the [**v1 Compatibility Guarantee**](docs/compatibility-v1.md)). Release archives ship with a `SHA256SUMS.txt` manifest and SBOMs; Sigstore Cosign keyless signatures and SLSA Build provenance attestations are produced once the repository is public (releases cut while it is private have neither; see [**`SECURITY.md`**](SECURITY.md)). [`docs/site/`](docs/site/) is the source for [`https://loadbench.dev`](https://loadbench.dev) (guides, the schema registry, and the installer); this repository checks it but does not deploy it.
+**`v1.0.0` (GA)** freezes the public contracts - the `loadbench.yaml` v1 JSON Schema ([`schemas/loadbench-spec.v1.json`](schemas/loadbench-spec.v1.json), published at `https://loadbench.dev/schemas/v1.json`), the `RunReport` JSON `schema_version: "1.0"`, and the CLI exit codes (`0`, `1`, `2`, `3`, `4`, `130`) - under an additive-only `1.x` policy (see the [**v1 Compatibility Guarantee**](docs/compatibility-v1.md)). Release archives ship with `SHA256SUMS.txt` and CycloneDX/SPDX SBOMs, with Sigstore Cosign keyless signatures and SLSA Build provenance attestations (L2; L3 planned; see [**`SECURITY.md`**](SECURITY.md)). [`docs/site/`](docs/site/) holds the static source for [`https://loadbench.dev`](https://loadbench.dev).
 
 ## Documentation
 
@@ -50,7 +50,7 @@ curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install
 
 `install.sh` verifies the archive against the release `SHA256SUMS.txt` manifest and, by default (or with `--require-cosign`), verifies that manifest's keyless Sigstore signature in `SHA256SUMS.txt.bundle` (requiring `cosign` v3.0.0+ and pinned to this repository's `release.yml` workflow identity). Pass `--allow-unsigned` to fall back with a warning to checksum-only HTTPS verification when `cosign` or the bundle is unavailable; invalid signatures and non-404 bundle download errors always abort. Setting `LOADBENCH_REPO` is an error unless `--allow-custom-repo` is also passed; that flag is for mirrors of the official releases (the signer identity stays pinned, so fork-signed releases fail Cosign verification). See [Getting Started](docs/getting-started.md#shell-installer-linux-musl--macos) for every flag and [`SECURITY.md`](SECURITY.md) for manual `cosign verify-blob` / `gh attestation verify` steps.
 
-### Homebrew (Private Tap)
+### Homebrew
 ```bash
 brew tap rkl1975/tap https://github.com/rkl1975/homebrew-tap.git
 brew install loadbench
@@ -116,4 +116,4 @@ See [`examples/README.md`](examples/README.md) for the full index of validated s
 See the authoritative contract, precedence rules, and server-mode behavior in [v1 Compatibility Guarantee §3](docs/compatibility-v1.md#3-cli-exit-codes) and per-subcommand notes in the [CLI Reference](docs/cli-reference.md#exit-codes).
 
 ## License
-Available for private and internal corporate use; not for resale or competing hosted SaaS. See [`LICENSE`](LICENSE).
+Licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) (plus `THIRD_PARTY_LICENSES.txt` for bundled dependency notices, including MPL-2.0 Section 3.2 source availability for `smartstring`).

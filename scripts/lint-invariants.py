@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FORBIDDEN_TEXT_PATTERNS = [
     (re.compile("file://" + "/Users/"), "machine-local Users file:// path is forbidden"),
     (
-        re.compile(r"\.gemini/" + r"antigravity(?:-cli)?/brain/"),
+        re.compile(r"(?:^|/)\.[a-z0-9_-]+/[a-z0-9_-]+/brain/[0-9a-f]{8}-"),
         "local artifact path is forbidden in tracked files",
     ),
 ]
@@ -585,6 +585,9 @@ def check_added_lines_for_em_dash(
 ) -> None:
     """Enforce no new em dashes (U+2014) in diffs without breaking legacy docs."""
     for rel, lineno, line_text in added_lines:
+        if rel == "THIRD_PARTY_LICENSES.txt":
+            # Verbatim generated upstream license texts (e.g. Unicode-3.0).
+            continue
         if "\u2014" in line_text:
             errors.append(f"{rel}:{lineno}: added line contains forbidden em dash (U+2014)")
 

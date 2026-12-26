@@ -524,14 +524,14 @@ async fn ensure_and_stop_status_sync_use_ctx_namespace_fallback() {
 #[test]
 fn format_bounded_observe_error_scrubs_secrets_and_bounds_length() {
     let raw = format!(
-        "rpc failed:\nAuthorization: Bearer synthetic-tok-9999999999999999\nhttps://coord.ns.svc?token=synthetic-q-12345 {}",
+        "rpc failed:\nAuthorization: Bearer synthetic-tok-9999999999999999\nhttps://coord.ns.svc?token=demo-q-12345 {}",
         "é".repeat(300)
     );
     let err = OperatorError::Rpc(raw);
     let formatted = format_bounded_observe_error("ns", "lt1", &err);
     assert!(formatted.starts_with("loadtest ns/lt1 observe error: "));
     assert!(!formatted.contains("synthetic-tok-9999999999999999"));
-    assert!(!formatted.contains("synthetic-q-12345"));
+    assert!(!formatted.contains("demo-q-12345"));
     assert!(formatted.contains("[REDACTED]"));
     assert!(formatted.ends_with("..."));
     // Prefix ("loadtest ns/lt1 observe error: ") + 256 bytes + "..."

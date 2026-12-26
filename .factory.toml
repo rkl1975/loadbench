@@ -13,7 +13,7 @@ KEEP_CACHE = "1"
 CARGO_PROFILE_DEV_DEBUG = "0"
 
 [commands.worker_env]
-# Sized for 24-core VPS (6 x 4 = 24); sfa clamps automatically on smaller hosts without throttling serial verify_full.
+# Sized per worker; sfa clamps automatically on smaller hosts without throttling serial verify_full.
 CARGO_BUILD_JOBS = "4"
 NEXTEST_TEST_THREADS = "4"
 
@@ -36,8 +36,6 @@ extra_protected_paths = [".gitleaks.toml", "SECURITY.md", "rust-toolchain.toml",
 [holdouts]
 enabled = false
 
-# Model, provider, reasoning effort, and backup selections inherit from
-# ~/.config/software-factory/models.toml (or $SFA_MODELS_CONFIG).
 # Add [models] or [stages.<name>] overrides here only when this repo needs them.
 
 [review]

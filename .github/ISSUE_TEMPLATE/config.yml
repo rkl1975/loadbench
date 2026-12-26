@@ -1,5 +1,5 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-- name: Security Advisory (Sensitive Vulnerability)
-  url: https://github.com/rkl1975/loadbench/security/advisories/new
-  about: Report sensitive credentials or unpatched vulnerabilities privately.
+  - name: Report a Security Vulnerability
+    url: https://github.com/rkl1975/loadbench/security/advisories/new
+    about: Do not open public issues for suspected vulnerabilities; report them privately via GitHub Security Advisories.

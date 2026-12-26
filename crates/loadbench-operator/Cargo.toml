@@ -3,9 +3,11 @@ name = "loadbench-operator"
 version.workspace = true
 edition.workspace = true
 publish = false
-license-file.workspace = true
+description = "Kubernetes CRD controller (LoadTest, LoadTestCluster) for distributed loadbench runs."
+license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+documentation.workspace = true
 
 [lib]
 path = "src/lib.rs"

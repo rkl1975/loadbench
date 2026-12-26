@@ -3,9 +3,11 @@ name = "loadbench-importers"
 version.workspace = true
 edition.workspace = true
 publish = false
-license-file.workspace = true
+description = "OpenAPI, Postman, HAR, cURL, GraphQL, Insomnia, Bruno, and proto importers plus streaming replay for loadbench."
+license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+documentation.workspace = true
 
 [features]
 default = []

@@ -3,9 +3,11 @@ name = "loadbench-scripting"
 version.workspace = true
 edition.workspace = true
 publish = false
-license-file.workspace = true
+description = "Sandboxed Rhai and fuel-metered wasmi WASM hook runtimes for loadbench."
+license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+documentation.workspace = true
 
 [features]
 default = []

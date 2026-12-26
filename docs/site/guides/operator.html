@@ -62,7 +62,7 @@ loadbench worker --connect https://coordinator.example.internal:50051 \
 <li><strong>Synchronised start.</strong> RTT probes let every worker start on the same wall-clock boundary.</li>
 <li><strong>Lossless metrics.</strong> Workers stream HDR histogram deltas that the coordinator de-duplicates and merges, so cluster percentiles are exact.</li>
 <li><strong>Safe failure.</strong> Workers stop if coordinator heartbeats lapse. <code>--on-worker-drop</code> chooses <code>abort</code> (the default, exit <code>2</code>), <code>continue</code> or <code>rebalance</code>.</li>
-<li><strong>Shared data.</strong> Local feeder files up to 50 MB are streamed to workers in SHA-256-verified chunks; indexed feeders are sharded so each worker reads only its own rows.</li>
+<li><strong>Shared data.</strong> Indexed object-store feeders are sharded so each worker reads only its own rows. In operator strict-asset mode (<code>--operator-strict-assets</code>), local feeder files (capped at 1 MiB ConfigMaps) are streamed to workers in SHA-256-verified chunks.</li>
 </ul>
 
 <h2 id="control">Controlling a live run</h2>
@@ -131,7 +131,7 @@ spec:
 </main>
 <footer class="site-footer">
 <div class="wrap">
-<p>loadbench v1.0.0. Source-available; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<p>loadbench v1.0.0. Apache-2.0; see the <a href="https://github.com/rkl1975/loadbench/blob/main/LICENSE">license</a>. Report vulnerabilities as described in <a href="https://github.com/rkl1975/loadbench/blob/main/SECURITY.md">SECURITY.md</a>.</p>
 <p>This site is static HTML and CSS: no JavaScript, cookies or analytics.</p>
 </div>
 </footer>

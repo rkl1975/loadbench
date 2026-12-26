@@ -24,7 +24,7 @@ auth:
 
 feeders:
   users:
-    path: "s3://loadbench-data/users.csv"
+    path: "s3://example-loadbench-bucket/users.csv"
     mode: "unique"
     on_exhausted: "stop"
     object_store:

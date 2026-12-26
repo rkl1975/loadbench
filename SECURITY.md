@@ -345,6 +345,10 @@ workflows themselves:
    reporting** so the **Report a vulnerability** button is available once the repository is
    public.
 6. **Making the repository public** activates attestations and Cosign signing automatically.
+   Making the repository public does **not** automatically change the visibility of pre-existing
+   GHCR packages (`ghcr.io/rkl1975/loadbench`, `ghcr.io/rkl1975/loadbench-operator`) or
+   `rkl1975/homebrew-tap`; switch those to public in their respective settings before announcing a
+   release.
    Stage builds made while the repository was private have **no attestations**, so the
    verify-before-sign step cannot pass for them: after going public, run a new `stage.yml` build
    from `main` before promoting, then a `release.yml` dry run (`dry_run: true`) to confirm the

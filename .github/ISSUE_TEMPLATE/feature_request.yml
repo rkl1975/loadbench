@@ -2,55 +2,37 @@ name: Feature Request
 description: Propose a new capability, integration, or enhancement
 title: '[Feature]: '
 labels:
-- type:feature
-- triage
+  - type:feature
+  - triage
 body:
-- type: input
-  id: component
-  attributes:
-    label: Subsystem / Component
-  validations:
-    required: true
-- type: dropdown
-  id: priority
-  attributes:
-    label: Priority
-    options:
-    - P0 - Blocker / Critical
-    - P1 - High
-    - P2 - Medium
-    - P3 - Low
-  validations:
-    required: true
-- type: textarea
-  id: problem
-  attributes:
-    label: Problem / Motivation
-  validations:
-    required: true
-- type: textarea
-  id: solution
-  attributes:
-    label: Proposed Solution & Design
-  validations:
-    required: true
-- type: textarea
-  id: acceptance_criteria
-  attributes:
-    label: Acceptance Criteria
-    value: '- [ ] Unit tests added
-
-      - [ ] Emulator / integration tests added
-
-      - [ ] Docs / ADRs / runbooks updated (if applicable)'
-  validations:
-    required: true
-- type: checkboxes
-  id: guardrails
-  attributes:
-    label: FinOps & Security Guardrails
-    options:
-    - label: Verified within project FinOps / free-tier guardrails
+  - type: input
+    id: component
+    attributes:
+      label: Subsystem / Component
+      placeholder: e.g. core engine, CLI, importers, MCP, cluster, operator, docs
+    validations:
       required: true
-    - label: Preserves tenant isolation and authorization boundaries
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: Describe the problem or limitation you are running into.
+    validations:
       required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, YAML/CLI surface, or enhancement you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Links, examples, or references that help evaluate this request.

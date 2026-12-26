@@ -28,9 +28,16 @@ RUN --mount=type=cache,id=loadbench-cargo-registry-${TARGETARCH:-default},target
     && mkdir -p /data /certs && chown 65532:65532 /data /certs
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+LABEL org.opencontainers.image.title="loadbench" \
+      org.opencontainers.image.description="Single-binary Rust load testing engine for CI gates, AI/LLM, and distributed clusters" \
+      org.opencontainers.image.url="https://loadbench.dev" \
+      org.opencontainers.image.source="https://github.com/rkl1975/loadbench" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=builder /usr/local/bin/loadbench /usr/local/bin/loadbench
+COPY --from=builder /src/LICENSE /src/NOTICE /src/THIRD_PARTY_LICENSES.txt /licenses/
 COPY --from=builder --chown=65532:65532 /data /data
 COPY --from=builder --chown=65532:65532 /certs /certs
 VOLUME ["/data"]
 WORKDIR /data
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/loadbench"]

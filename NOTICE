@@ -1,0 +1,53 @@
+loadbench
+Copyright 2026 Robert Lawrence
+
+This product includes software developed for loadbench
+(https://github.com/rkl1975/loadbench), licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+==============================================================================
+Third-Party Notices
+==============================================================================
+
+1. moka (0.12.16) - https://github.com/moka-rs/moka
+   Licensed under (MIT OR Apache-2.0) AND Apache-2.0.
+   Verbatim upstream NOTICE:
+
+   Additional Notices for Moka
+
+   The majority of the Moka library is dual-licensed under the MIT and Apache 2.0
+   licenses.
+
+   However, the following files are an exception and are licensed solely under
+   the Apache License 2.0:
+
+   - src/common/frequency_sketch.rs
+   - src/common/timer_wheel.rs
+
+   These files were ported from the Java Caffeine library and are not dual-licensed.
+
+   Please refer to the LICENSE-APACHE file for more details on the Apache License 2.0.
+
+2. ring (0.17.14) - https://github.com/briansmith/ring
+   Copyright 2015-2025 Brian Smith.
+   Licensed under Apache-2.0 AND ISC (see THIRD_PARTY_LICENSES.txt for ring's
+   LICENSE, LICENSE-BoringSSL, and LICENSE-other-bits).
+
+3. smartstring (1.0.1) - MPL-2.0+ (MPL-2.0 Section 3.2 Notice)
+   Source code for smartstring 1.0.1 is available under the Mozilla Public
+   License, Version 2.0 at:
+   - https://github.com/bodil/smartstring
+   - https://crates.io/crates/smartstring/1.0.1
+   Recipients' rights to smartstring under MPL-2.0 are preserved and are not
+   restricted by loadbench's license. The full MPL-2.0 text is included in
+   THIRD_PARTY_LICENSES.txt.
+
+4. AWS Signature Version 4 Test Vectors (vendored test fixtures only)
+   Source: https://github.com/awslabs/aws-c-auth
+   Commit: fb4ec3c199bacbb7872853eb4c574dd2de9267a2
+   Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+   Licensed under the Apache License, Version 2.0.
+   See crates/loadbench-core/tests/fixtures/sigv4/README.md and LICENSE.
+
+5. Additional third-party notices (including cfg_aliases and prefix-trie) and
+   deduplicated dependency license texts are compiled in THIRD_PARTY_LICENSES.txt.

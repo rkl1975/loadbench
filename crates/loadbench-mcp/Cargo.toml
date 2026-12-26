@@ -3,9 +3,11 @@ name = "loadbench-mcp"
 version.workspace = true
 edition.workspace = true
 publish = false
-license-file.workspace = true
+description = "Sandboxed Model Context Protocol (MCP) server for AI-driven loadbench testing."
+license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+documentation.workspace = true
 
 [features]
 default = []

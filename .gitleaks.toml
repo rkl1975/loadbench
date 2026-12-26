@@ -23,7 +23,9 @@ condition = "AND"
 paths = [
     '''crates/loadbench-core/src/safety/jwt_tests\.rs$''',
     '''crates/loadbench-cli/tests/integration/ui_oidc_rbac\.rs$''',
+    '''crates/loadbench-cli/tests/ui_oidc_rbac\.rs$''',
     '''crates/loadbench-core/tests/integration/object_store_auth_integration\.rs$''',
+    '''crates/loadbench-core/tests/object_store_auth_integration\.rs$''',
 ]
 regexTarget = "line"
 regexes = [
@@ -53,4 +55,73 @@ regexes = [
     '''nN8HaQu6uMahky1cgJjnN5LSq8jC03gEhHwyPlFSmjKVXD0En2YyQC5dEZAtFde7''',
     '''6EJMAqtU3ZbEDADY/0H1ajcguEPUXBtey/xQ2y5tWgsXtaF0PeIfamGlgC2pAnH7''',
     '''2m5MbRKuM5IiUql/qXNlOreq''',
+]
+
+[[allowlists]]
+description = "Historical PEM header string builders and SEC1 detection marker in test/helper code"
+condition = "AND"
+paths = [
+    '''crates/loadbench-cli/tests/ui_oidc_rbac\.rs$''',
+    '''crates/loadbench-core/tests/object_store_auth_integration\.rs$''',
+    '''crates/loadbench-core/src/transport/client_cert\.rs$''',
+]
+regexes = [
+    '''-----BEGIN PRIVATE KEY-----\\n"\);\n    for chunk in (?:RING_TEST_RSA_PKCS8_B64|b64)''',
+    '''-----BEGIN EC PRIVATE KEY-----";\n    let key_pem = Zeroizing''',
+]
+
+[[allowlists]]
+description = "Historical Azure SharedKey known-answer test vectors (testaccount)"
+condition = "AND"
+paths = [
+    '''crates/loadbench-core/src/transport/azure\.rs$''',
+]
+regexes = [
+    '''rWo\+OtrRGOdTJp6gC83CJyOmdpFc6U/vMOzgcPxEYeQ=''',
+    '''NrkcoNrd5lN10ZnRyHfIpDa2BvpFpb0MM9yN82kq0gY=''',
+]
+
+[[allowlists]]
+description = "Historical synthetic test fixtures on pre-refactor paths"
+condition = "AND"
+regexTarget = "line"
+paths = [
+    '''crates/loadbench-operator/tests/status_tests\.rs$''',
+    '''crates/loadbench-core/src/engine/agentic\.rs$''',
+    '''crates/loadbench-core/src/protocols/mcp_client\.rs$''',
+    '''crates/loadbench-core/src/engine/tool_dispatch\.rs$''',
+    '''crates/loadbench-mcp/tests/sandbox_integration\.rs$''',
+    '''crates/loadbench-cluster/tests/cluster_tests\.rs$''',
+    '''crates/loadbench-core/src/safety/taint\.rs$''',
+    '''crates/loadbench-core/src/scripting/rhai_hook\.rs$''',
+    '''crates/loadbench-core/src/telemetry/mod\.rs$''',
+    '''docs/getting-started\.md$''',
+    '''crates/loadbench-cli/tests/v04_e2e/tier3_pairwise\.rs$''',
+    '''crates/loadbench-cli/tests/v04_e2e/tier2_negative\.rs$''',
+    '''crates/loadbench-core/tests/h3_runner_integration\.rs$''',
+    '''crates/loadbench-core/tests/ws_sse_runner_integration\.rs$''',
+    '''crates/loadbench-core/src/metrics/error_ring\.rs$''',
+    '''crates/loadbench-core/tests/scripting_runner_integration\.rs$''',
+    '''crates/loadbench-core/src/importers/curl\.rs$''',
+]
+regexes = [
+    '''synthetic-q-12345''',
+    '''sk_boundary_secret_1234567890''',
+    '''sk_mcp_boundary_secret_12345678''',
+    '''sk_boundary_leak_secret_123456''',
+    '''AKIDTESTISOLATION001/''',
+    '''eyJhbGciOiJSUzI1NiJ9''',
+    '''tok_val_987654''',
+    '''initial_secret_123''',
+    '''otlp_secret_456''',
+    '''Bearer secret123''',
+    '''mcp_api_key_secret_310''',
+    '''sec_h3_tok_12345''',
+    '''partial_h3_secret_777''',
+    '''ws_secret_tok_12345''',
+    '''ephemeral_jwt_xyz_123456''',
+    '''tok_secret_leak_123''',
+    '''alice:secretpass''',
+    '''super_secret_key''',
+    '''secret_val_12345''',
 ]

@@ -58,7 +58,7 @@ brew install loadbench
 The [`Dockerfile`](../Dockerfile) compiles a static `musl` binary with `--all-features` using the digest-pinned `rust:*-alpine` builder and ships it in Debian distroless static `nonroot` (UID `65532`) with `/data` mounted as the working directory:
 
 ```bash
-docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:latest --help
+docker run --rm -v "$PWD:/data" ghcr.io/rkl1975/loadbench:v1.0.0 --help
 ```
 
 ### Build from Source (Cargo Feature Flags)

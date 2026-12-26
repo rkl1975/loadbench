@@ -893,3 +893,61 @@ async fn cli_arg_parity_for_operator_builders_and_k8s_manifests() {
         "worker without required --connect must be rejected"
     );
 }
+
+#[test]
+fn shipped_k8s_manifests_pin_explicit_release_tag_not_latest() {
+    let version = env!("CARGO_PKG_VERSION");
+    let expected_cli = format!("ghcr.io/rkl1975/loadbench:v{version}");
+    let expected_op = format!("ghcr.io/rkl1975/loadbench-operator:v{version}");
+    let is_digest_for = |image: &str, repo: &str| -> bool {
+        let prefix = format!("{repo}@sha256:");
+        image.strip_prefix(&prefix).is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    };
+
+    for (rel, repo, expected_tag) in [
+        (
+            "k8s/coordinator-job.yaml",
+            "ghcr.io/rkl1975/loadbench",
+            expected_cli.as_str(),
+        ),
+        (
+            "k8s/worker-job.yaml",
+            "ghcr.io/rkl1975/loadbench",
+            expected_cli.as_str(),
+        ),
+        (
+            "operator/deployment.yaml",
+            "ghcr.io/rkl1975/loadbench-operator",
+            expected_op.as_str(),
+        ),
+    ] {
+        let docs = deploy_yaml(rel);
+        assert_eq!(docs.len(), 1, "{rel} should contain a single document");
+        let containers = mapping_get(&docs[0], "spec")
+            .and_then(|s| mapping_get(s, "template"))
+            .and_then(|t| mapping_get(t, "spec"))
+            .and_then(|ps| mapping_seq(ps, "containers"))
+            .unwrap_or_else(|| panic!("{rel}: missing containers"));
+        assert!(
+            !containers.is_empty(),
+            "{rel}: expected at least one container"
+        );
+        for container in containers {
+            let image = mapping_str(container, "image")
+                .unwrap_or_else(|| panic!("{rel}: container missing image"));
+            assert!(
+                !image.ends_with(":latest"),
+                "{rel}: mutable ':latest' image tag is forbidden (got {image})"
+            );
+            assert!(
+                image == expected_tag || is_digest_for(image, repo),
+                "{rel}: expected {expected_tag} or {repo}@sha256:<64 hex>, got {image}"
+            );
+        }
+    }
+}

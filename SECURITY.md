@@ -115,8 +115,9 @@ all planned:
 > keyless signing (which writes to the public Sigstore Rekor transparency log) are gated on the
 > repository being public (`if: ${{ !github.event.repository.private }}`). They activate
 > automatically once the repository is public. Releases published while the repository was private
-> carry `SHA256SUMS.txt` and SBOMs but no `*.bundle` files or attestations; `install.sh` warns about
-> the missing bundle, and `install.sh --require-cosign` refuses to install such releases.
+> carry `SHA256SUMS.txt` and SBOMs but no `*.bundle` files or attestations; `install.sh` refuses to
+> install such releases by default (pass `install.sh --allow-unsigned` to fall back to HTTPS +
+> `SHA256SUMS.txt` intentionally).
 
 ### Signer identity
 
@@ -264,21 +265,30 @@ or archive them with your deployment records.
   (`--connect-timeout 20 --max-time 600`; a timeout aborts the install);
 - accepts only release tags matching `^v?[0-9A-Za-z._+-]+$` (no `/`, no `..`);
 - requires `SHA256SUMS.txt` and checks the archive against its exact line (by file name);
-- verifies `SHA256SUMS.txt` with `cosign verify-blob` and the signer identity above when cosign
-  **v3.0.0 or later** is installed and `SHA256SUMS.txt.bundle` is published. A failed verification
-  always aborts (the error suggests upgrading cosign). An installed cosign older than v3.0.0, or
-  one whose `cosign version` cannot be read, is treated exactly like a missing cosign;
+- requires `cosign` **v3.0.0 or later** and `SHA256SUMS.txt.bundle` **by default** (and with
+  explicit `--require-cosign`): it verifies `SHA256SUMS.txt` with `cosign verify-blob` and the
+  signer identity above. A missing `cosign` binary, an installed `cosign` older than v3.0.0 (or
+  whose `cosign version` cannot be read), or a missing (404) bundle aborts the install before the
+  archive is trusted. A failed signature verification always aborts (even with `--allow-unsigned`)
+  and suggests upgrading cosign;
 - treats only HTTP 404 as "bundle not published"; any other download error (DNS, TLS, timeout,
-  HTTP 403/5xx) aborts instead of silently skipping the signature check;
+  HTTP 403/5xx) aborts even with `--allow-unsigned`, instead of silently skipping the signature
+  check;
 - refuses an archive whose `loadbench` binary (or its directory) is a symbolic link.
 
-Without `--require-cosign`, a missing (or older than v3.0.0) `cosign` binary or a missing (404)
-bundle prints a warning and the install continues on the HTTPS-only trust path. With
-`--require-cosign`, any of these conditions aborts:
+Pass `--allow-unsigned` to explicitly opt out of the Cosign requirement (for offline installs,
+older `cosign`, or unsigned releases cut while the repository was private): a missing/outdated
+`cosign` binary or a missing (404) bundle prints a warning and continues on the HTTPS +
+`SHA256SUMS.txt` trust path. `--allow-unsigned` and `--require-cosign` cannot be combined, and
+invalid signatures or non-404 bundle download errors still abort:
 
 ```bash
+# Default (fail-closed: requires cosign v3.0.0+ and SHA256SUMS.txt.bundle)
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
+
+# Explicit opt-out for checksum-only HTTPS verification (warns instead of aborting)
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh \
-  | bash -s -- --require-cosign
+  | bash -s -- --allow-unsigned
 ```
 
 `install.sh` honours a test-only `LOADBENCH_INSTALL_TEST_BASE_URL` that accepts only local

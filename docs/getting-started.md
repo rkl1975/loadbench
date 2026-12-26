@@ -8,40 +8,41 @@ This guide covers installing `loadbench`, choosing between slim and full builds,
 
 ### Shell Installer (Linux `musl` & macOS)
 
-Installs the latest release archive, verifies it against the release's `SHA256SUMS.txt` manifest (and the manifest's Cosign signature when `cosign` is installed), and places the binary on your `PATH`:
+Installs the latest release archive, verifies it against the release's `SHA256SUMS.txt` manifest and its Cosign signature (`SHA256SUMS.txt.bundle`, required by default with `cosign` v3.0.0+), and places the binary on your `PATH`:
 
 ```bash
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
 ```
 
-Install a specific version or custom directory, or require a verified Cosign signature:
+Install a specific version or custom directory, or explicitly opt into checksum-only HTTPS verification when `cosign` or a `.bundle` is unavailable:
 
 ```bash
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | \
   bash -s -- --version v1.0.0 --install-dir "$HOME/.local/bin"
 
-# Fail closed: refuse to install unless SHA256SUMS.txt.bundle verifies with cosign
+# Explicit opt-out: warn and continue with SHA256SUMS.txt only when cosign or .bundle is unavailable
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | \
-  bash -s -- --require-cosign
+  bash -s -- --allow-unsigned
 ```
 
 | Flag / variable | Default | Effect |
 | :--- | :--- | :--- |
 | `-v`, `--version <TAG>` / `LOADBENCH_VERSION` | `latest` | Release tag to install (`v1.0.0` or `1.0.0`) |
 | `-d`, `--install-dir <DIR>` / `LOADBENCH_INSTALL_DIR` | `/usr/local/bin` as root (if writable), else `~/.local/bin` | Destination directory |
-| `--require-cosign` | off | Fail closed unless `cosign` v3.0.0 or later is installed, the release has `SHA256SUMS.txt.bundle`, and the signature verifies. Without it, the signature check is skipped with a warning when `cosign` is not installed (or is older than v3.0.0) or the release has no `.bundle`; the `SHA256SUMS.txt` check always applies |
+| `--require-cosign` | on | Explicitly require `cosign` v3.0.0 or later and a valid `SHA256SUMS.txt.bundle` (default behavior; cannot be combined with `--allow-unsigned`) |
+| `--allow-unsigned` | off | Opt out of the default Cosign requirement: warn and continue on HTTPS + `SHA256SUMS.txt` when `cosign` is missing (or older than v3.0.0) or `SHA256SUMS.txt.bundle` is HTTP 404. Invalid signatures and non-404 bundle download errors still abort |
 | `--allow-custom-repo` | off | Required to honor `LOADBENCH_REPO=<owner/repo>`, for mirrors of the official `rkl1975/loadbench` releases. The Cosign signer identity stays pinned to the official release workflow, so releases signed by a fork fail verification. Setting `LOADBENCH_REPO` without the flag is an error, so an inherited environment variable cannot silently redirect the download |
 | `-h`, `--help` | | Print usage |
 
 **How verification works:**
 
-1. The installer downloads the archive (`loadbench-<tag>-<target>.tar.gz`) and the release's `SHA256SUMS.txt`.
-2. If `cosign` v3.0.0 or later is on `PATH` and the release has `SHA256SUMS.txt.bundle`, it runs `cosign verify-blob` on `SHA256SUMS.txt` with the identity pinned to this repository's release workflow (`--certificate-oidc-issuer https://token.actions.githubusercontent.com`, `--certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'`). A bundle that fails verification always aborts the install, with or without `--require-cosign`. An installed cosign older than v3.0.0 (or one whose `cosign version` reports no version) is treated as not installed.
+1. By default (or with `--require-cosign`), the installer checks before downloading that `cosign` v3.0.0 or later is on `PATH` (an older or unidentifiable `cosign` fails closed).
+2. It downloads the archive (`loadbench-<tag>-<target>.tar.gz`), `SHA256SUMS.txt`, and `SHA256SUMS.txt.bundle`, then runs `cosign verify-blob` on `SHA256SUMS.txt` pinned to this repository's release workflow (`--certificate-oidc-issuer https://token.actions.githubusercontent.com`, `--certificate-identity-regexp '^https://github\.com/rkl1975/loadbench/\.github/workflows/release\.yml@refs/heads/main$'`). A missing bundle aborts unless `--allow-unsigned` is passed; a bundle that fails verification always aborts, even with `--allow-unsigned`.
 3. The archive's SHA-256 must match its entry in `SHA256SUMS.txt`; any mismatch aborts the install.
 
 Every download uses HTTPS only (redirects included), ignores `~/.curlrc`, and is time-bounded (`--connect-timeout 20`, `--max-time 600`); a timeout or any download error other than a missing (HTTP 404) `.bundle` aborts the install.
 
-To verify a download by hand (or check build provenance with `gh attestation verify`), follow [`SECURITY.md`](../SECURITY.md). Releases cut while the repository was private carry no Cosign bundles or attestations, so use `--require-cosign` only for releases that publish `SHA256SUMS.txt.bundle`.
+To verify a download by hand (or check build provenance with `gh attestation verify`), follow [`SECURITY.md`](../SECURITY.md). Releases cut while the repository was private carry no Cosign bundles or attestations, so pass `--allow-unsigned` only if you intentionally trust those releases via HTTPS + `SHA256SUMS.txt`.
 
 ### Homebrew (Private Tap)
 

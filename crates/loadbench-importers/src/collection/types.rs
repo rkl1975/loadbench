@@ -73,14 +73,13 @@ pub(crate) struct Request {
 
 /// Read a collection file with a size cap.
 pub(crate) fn read_capped(path: &std::path::Path) -> Result<String, CollectionImportError> {
-    let io = |source| CollectionImportError::Io {
-        path: path.display().to_string(),
-        source,
-    };
-    if std::fs::metadata(path).map_err(io)?.len() > MAX_COLLECTION_BYTES {
-        return Err(CollectionImportError::TooLarge {
+    crate::common::read_bounded_utf8_file(path, MAX_COLLECTION_BYTES).map_err(|err| match err {
+        crate::common::BoundedReadError::TooLarge { .. } => CollectionImportError::TooLarge {
             path: path.display().to_string(),
-        });
-    }
-    std::fs::read_to_string(path).map_err(io)
+        },
+        other => CollectionImportError::Io {
+            path: path.display().to_string(),
+            source: other.into_io(path),
+        },
+    })
 }

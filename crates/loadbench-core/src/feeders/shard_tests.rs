@@ -292,6 +292,24 @@ fn shard_validation_rejects_mismatched_index() {
     let mut bad = s;
     bad.worker_index = 2;
     assert!(bad.validate_against(&o, len).is_err());
+
+    // SEC-016: validate_against rejects unsorted, duplicate, and out-of-bounds interior offsets.
+    let plan4 =
+        FeederShardPlan::plan_offsets(&[0, 20, 50, 80], 100, FeederMode::Unique, 1, 0, &[], 0)
+            .unwrap();
+    let shard4 = plan4.shards[0];
+    assert!(shard4.validate_against(&[0, 20, 50, 80], 100).is_ok());
+    for bad_offsets in [
+        [0, 50, 20, 80],
+        [0, 50, 80, 20],
+        [0, 10, 10, 80],
+        [0, 20, 50, 100],
+    ] {
+        assert!(
+            shard4.validate_against(&bad_offsets, 100).is_err(),
+            "accepted bad offsets {bad_offsets:?}"
+        );
+    }
 }
 
 #[test]

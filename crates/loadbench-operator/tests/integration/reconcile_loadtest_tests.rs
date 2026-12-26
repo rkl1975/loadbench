@@ -33,6 +33,7 @@ fn config_with_allowed(allowed: &[String]) -> OperatorConfig {
         requeue_interval: Duration::from_secs(30),
         job_ttl_seconds: 3600,
         observe_interval: Duration::from_millis(500),
+        max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
     }
 }
 
@@ -298,6 +299,339 @@ fn worker_job_parallelism_endpoint_and_policy_flags() {
         job.metadata.labels.as_ref().unwrap()["loadbench.dev/role"],
         "worker"
     );
+}
+
+#[test]
+fn coordinator_and_ephemeral_worker_enforce_strict_assets_boundary() {
+    let mut cfg = config();
+    cfg.max_bundle_bytes = 262_144;
+    let (ctx, _h) = tokio_ctx_with_config(cfg);
+
+    // Without assetRefs: strict mode still enabled, zero projected asset volume.
+    let lt_plain = make_lt(serde_json::json!({}));
+    let coord_plain = build_coordinator_job(&lt_plain, &ctx, &OperatorPolicy::default()).unwrap();
+    let coord_plain_pod = coord_plain.spec.unwrap().template.spec.unwrap();
+    let coord_plain_args = coord_plain_pod.containers[0].args.as_ref().unwrap();
+    assert!(
+        coord_plain_args
+            .iter()
+            .any(|a| a == "--operator-strict-assets")
+    );
+    assert!(
+        coord_plain_args
+            .windows(2)
+            .any(|w| w == ["--operator-asset-root", "/etc/loadbench/assets"])
+    );
+    assert!(
+        coord_plain_args
+            .windows(2)
+            .any(|w| w == ["--max-bundle-bytes", "262144"])
+    );
+    assert!(!coord_plain_args.iter().any(|a| a == "--operator-asset-ref"));
+    assert!(
+        coord_plain_pod
+            .volumes
+            .unwrap()
+            .iter()
+            .all(|v| v.name != "assets")
+    );
+
+    // With assetRefs: coordinator mounts read-only 0440 projected volume, worker mounts none.
+    let lt_assets = make_lt(serde_json::json!({
+        "spec": {
+            "assetRefs": [
+                {
+                    "name": "data",
+                    "configMap": {
+                        "name": "checkout-assets",
+                        "items": [
+                            { "key": "users.csv", "path": "users.csv" },
+                            { "key": "echo.proto", "path": "protos/echo.proto" }
+                        ]
+                    }
+                },
+                {
+                    "name": "creds",
+                    "secret": {
+                        "name": "checkout-creds",
+                        "items": [{ "key": "token", "path": "aws/token" }]
+                    }
+                }
+            ]
+        }
+    }));
+    let coord = build_coordinator_job(&lt_assets, &ctx, &OperatorPolicy::default()).unwrap();
+    let coord_pod = coord.spec.unwrap().template.spec.unwrap();
+    let coord_c = &coord_pod.containers[0];
+    let coord_args = coord_c.args.as_ref().unwrap();
+    assert!(coord_args.iter().any(|a| a == "--operator-strict-assets"));
+    assert!(
+        coord_args
+            .windows(2)
+            .any(|w| w == ["--max-bundle-bytes", "262144"])
+    );
+    let ref_flags: Vec<&str> = coord_args
+        .windows(2)
+        .filter(|w| w[0] == "--operator-asset-ref")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(ref_flags, vec!["creds=secret", "data=configmap"]);
+    let assets_mount = coord_c
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|m| m.name == "assets")
+        .expect("coordinator assets volumeMount");
+    assert_eq!(assets_mount.mount_path, "/etc/loadbench/assets");
+    assert_eq!(assets_mount.read_only, Some(true));
+    let assets_vol = coord_pod
+        .volumes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|v| v.name == "assets")
+        .expect("coordinator assets volume");
+    let proj = assets_vol.projected.as_ref().expect("projected volume");
+    assert_eq!(proj.default_mode, Some(0o440));
+    let sources = proj.sources.as_ref().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(
+        sources[0].secret.as_ref().unwrap().items.as_ref().unwrap()[0].path,
+        "creds/aws/token"
+    );
+    assert_eq!(
+        sources[1]
+            .config_map
+            .as_ref()
+            .unwrap()
+            .items
+            .as_ref()
+            .unwrap()[1]
+            .path,
+        "data/protos/echo.proto"
+    );
+
+    // Ephemeral worker Job: strict mode + matching bundle cap, ZERO scenario asset volumes.
+    let worker = build_worker_job(&lt_assets, &ctx, &OperatorPolicy::default()).unwrap();
+    let worker_pod = worker.spec.unwrap().template.spec.unwrap();
+    let worker_c = &worker_pod.containers[0];
+    let worker_args = worker_c.args.as_ref().unwrap();
+    assert!(worker_args.iter().any(|a| a == "--operator-strict-assets"));
+    assert!(
+        worker_args
+            .windows(2)
+            .any(|w| w == ["--max-bundle-bytes", "262144"])
+    );
+    assert!(!worker_args.iter().any(|a| a == "--operator-asset-ref"));
+    assert!(!worker_args.iter().any(|a| a == "--operator-asset-root"));
+    let vol_names: Vec<&str> = worker_pod
+        .volumes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
+    assert_eq!(vol_names, vec!["tls-certs", "policy", "data"]);
+    let mount_names: Vec<&str> = worker_c
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(mount_names, vec!["tls-certs", "policy", "data"]);
+}
+
+fn spawn_asset_preflight_api(
+    mut handle: Handle,
+    lt: &LoadTest,
+    cm_body: Option<serde_json::Value>,
+    secret_body: Option<serde_json::Value>,
+) -> Recorded {
+    let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&recorded);
+    let lt_json = serde_json::to_vec(lt).unwrap();
+    let not_found = br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"nf"}"#.to_vec();
+    tokio::spawn(async move {
+        while let Some((req, send)) = handle.next_request().await {
+            let method = req.method().to_string();
+            let path = req.uri().path().to_string();
+            let body = req.into_body().collect_bytes().await.unwrap().to_vec();
+            rec.lock().unwrap().push((
+                method.clone(),
+                path.clone(),
+                String::from_utf8_lossy(&body).into(),
+            ));
+            let (code, out) = match method.as_str() {
+                "GET" if path == "/api/v1/namespaces/ns/configmaps/checkout-assets" => {
+                    match &cm_body {
+                        Some(v) => (200, serde_json::to_vec(v).unwrap()),
+                        None => (404, not_found.clone()),
+                    }
+                }
+                "GET" if path == "/api/v1/namespaces/ns/secrets/checkout-creds" => {
+                    match &secret_body {
+                        Some(v) => (200, serde_json::to_vec(v).unwrap()),
+                        None => (404, not_found.clone()),
+                    }
+                }
+                "GET" => (404, not_found.clone()),
+                "POST" => (201, body),
+                _ => (200, lt_json.clone()),
+            };
+            send.send_response(
+                Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(Body::from(out))
+                    .unwrap(),
+            );
+        }
+    });
+    recorded
+}
+
+#[tokio::test]
+async fn reconcile_valid_asset_refs_preflights_and_creates_coordinator_volume_only() {
+    let lt = make_lt(serde_json::json!({
+        "spec": {
+            "assetRefs": [
+                {
+                    "name": "data",
+                    "configMap": {
+                        "name": "checkout-assets",
+                        "items": [{ "key": "users.csv", "path": "users.csv" }]
+                    }
+                },
+                {
+                    "name": "creds",
+                    "secret": {
+                        "name": "checkout-creds",
+                        "items": [{ "key": "token", "path": "aws/token" }]
+                    }
+                }
+            ]
+        }
+    }));
+    let (ctx, handle) = make_ctx(true);
+    let rec = spawn_asset_preflight_api(
+        handle,
+        &lt,
+        Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "checkout-assets", "namespace": "ns" },
+            "data": { "users.csv": "id\n1\n" }
+        })),
+        Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "checkout-creds", "namespace": "ns" },
+            "data": { "token": "c3ludGhldGlj" }
+        })),
+    );
+    let _ = reconcile(Arc::new(lt), ctx).await.unwrap();
+    assert!(has(
+        &rec,
+        "GET",
+        "/api/v1/namespaces/ns/configmaps/checkout-assets"
+    ));
+    assert!(has(
+        &rec,
+        "GET",
+        "/api/v1/namespaces/ns/secrets/checkout-creds"
+    ));
+    assert!(has(&rec, "POST", "/apis/batch/v1/namespaces/ns/jobs"));
+    let reqs = rec.lock().unwrap();
+    let coord_post = reqs
+        .iter()
+        .find(|(m, p, b)| {
+            m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs" && b.contains("lt1-coordinator")
+        })
+        .expect("coordinator job POST");
+    assert!(coord_post.2.contains("/etc/loadbench/assets"));
+    assert!(coord_post.2.contains("creds=secret"));
+    assert!(coord_post.2.contains("data=configmap"));
+    let worker_post = reqs
+        .iter()
+        .find(|(m, p, b)| {
+            m == "POST" && p == "/apis/batch/v1/namespaces/ns/jobs" && b.contains("lt1-workers")
+        })
+        .expect("worker job POST");
+    assert!(worker_post.2.contains("--operator-strict-assets"));
+    assert!(!worker_post.2.contains("/etc/loadbench/assets"));
+}
+
+#[tokio::test]
+async fn reconcile_invalid_asset_refs_fails_before_creating_resources() {
+    let lt = make_lt(serde_json::json!({
+        "spec": {
+            "assetRefs": [
+                {
+                    "name": "data",
+                    "configMap": {
+                        "name": "checkout-assets",
+                        "items": [
+                            { "key": "a", "path": "foo" },
+                            { "key": "b", "path": "foo/bar" }
+                        ]
+                    }
+                }
+            ]
+        }
+    }));
+    let (ctx, handle) = make_ctx(true);
+    let rec = spawn_asset_preflight_api(handle, &lt, None, None);
+    let _ = reconcile(Arc::new(lt), ctx).await.unwrap();
+    let reqs = rec.lock().unwrap();
+    assert!(!reqs.iter().any(|(m, _, _)| m == "POST"));
+    let status_patch = reqs
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p.ends_with("/status"))
+        .expect("status patch");
+    assert!(status_patch.2.contains("Failed"));
+    assert!(status_patch.2.contains("InvalidAssetRefs"));
+}
+
+#[tokio::test]
+async fn reconcile_missing_asset_key_fails_without_leaking_secret_values() {
+    let secret_marker = ["synthetic", "tok", "do-not-leak"].join("-");
+    let lt = make_lt(serde_json::json!({
+        "spec": {
+            "assetRefs": [
+                {
+                    "name": "creds",
+                    "secret": {
+                        "name": "checkout-creds",
+                        "items": [{ "key": "absent-key", "path": "aws/token" }]
+                    }
+                }
+            ]
+        }
+    }));
+    let (ctx, handle) = make_ctx(true);
+    let rec = spawn_asset_preflight_api(
+        handle,
+        &lt,
+        None,
+        Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "checkout-creds", "namespace": "ns" },
+            "stringData": { "other-key": secret_marker }
+        })),
+    );
+    let _ = reconcile(Arc::new(lt), ctx).await.unwrap();
+    let reqs = rec.lock().unwrap();
+    assert!(!reqs.iter().any(|(m, _, _)| m == "POST"));
+    let status_patch = reqs
+        .iter()
+        .find(|(m, p, _)| m == "PATCH" && p.ends_with("/status"))
+        .expect("status patch");
+    assert!(status_patch.2.contains("Failed"));
+    assert!(status_patch.2.contains("MissingAssetRef"));
+    assert!(!status_patch.2.contains(&secret_marker));
 }
 
 #[test]

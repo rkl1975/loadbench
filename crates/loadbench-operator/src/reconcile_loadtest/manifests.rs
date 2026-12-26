@@ -14,9 +14,10 @@ use kube::{Resource, ResourceExt};
 use loadbench_core::safety::OperatorPolicy;
 
 use super::{
-    DEFAULT_HEARTBEAT_SECONDS, DEFAULT_SPEC_KEY, JOIN_TOKEN_ENV, POLICY_MOUNT, SPEC_MOUNT,
-    TLS_MOUNT,
+    ASSETS_MOUNT, DEFAULT_HEARTBEAT_SECONDS, DEFAULT_SPEC_KEY, JOIN_TOKEN_ENV, POLICY_MOUNT,
+    SPEC_MOUNT, TLS_MOUNT,
 };
+use crate::assets::{build_assets_volume, coordinator_asset_cli_args, validate_asset_refs};
 use crate::context::Context;
 use crate::crd::LoadTest;
 use crate::error::{OperatorError, Result};
@@ -247,6 +248,7 @@ pub fn loadtest_run_id(lt: &LoadTest) -> String {
 /// ([`build_policy_configmap`]) mounted at [`POLICY_MOUNT`].
 pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -> Result<Job> {
     check_spec(lt)?;
+    let validated_assets = validate_asset_refs(&lt.spec.asset_refs)?;
     let run_id = loadtest_run_id(lt);
     let secret = mtls_secret_name(lt);
     let spec_ref = &lt.spec.spec_config_map_ref;
@@ -255,7 +257,7 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
         .spec
         .heartbeat_interval_seconds
         .unwrap_or(DEFAULT_HEARTBEAT_SECONDS);
-    let args: Vec<String> = [
+    let mut args: Vec<String> = [
         "coordinator",
         "--listen",
         &format!("0.0.0.0:{COORDINATOR_PORT}"),
@@ -279,7 +281,43 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
     .iter()
     .map(|s| (*s).to_string())
     .collect();
+    args.extend(coordinator_asset_cli_args(
+        &validated_assets,
+        ctx.config.max_bundle_bytes,
+    ));
     let _ = policy;
+    let mut volume_mounts = vec![
+        mount("tls-certs", TLS_MOUNT, true),
+        mount("spec", SPEC_MOUNT, true),
+        mount("policy", POLICY_MOUNT, true),
+        mount("data", "/data", false),
+    ];
+    let mut volumes = vec![
+        tls_volume(
+            &secret,
+            &[
+                SECRET_KEY_CA_CRT,
+                SECRET_KEY_COORDINATOR_CRT,
+                SECRET_KEY_COORDINATOR_KEY,
+            ],
+        ),
+        Volume {
+            name: "spec".to_string(),
+            config_map: Some(ConfigMapVolumeSource {
+                name: spec_ref.name.clone(),
+                items: Some(vec![item(spec_key)]),
+                optional: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        policy_volume(lt, ctx),
+        data_volume(),
+    ];
+    if let Some(assets_vol) = build_assets_volume(&validated_assets) {
+        volume_mounts.push(mount("assets", ASSETS_MOUNT, true));
+        volumes.push(assets_vol);
+    }
     let container = Container {
         name: "coordinator".to_string(),
         image: Some(image(lt, ctx)?),
@@ -308,36 +346,9 @@ pub fn build_coordinator_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPoli
             ..Default::default()
         }),
         resources: lt.spec.resources.clone(),
-        volume_mounts: Some(vec![
-            mount("tls-certs", TLS_MOUNT, true),
-            mount("spec", SPEC_MOUNT, true),
-            mount("policy", POLICY_MOUNT, true),
-            mount("data", "/data", false),
-        ]),
+        volume_mounts: Some(volume_mounts),
         ..Default::default()
     };
-    let volumes = vec![
-        tls_volume(
-            &secret,
-            &[
-                SECRET_KEY_CA_CRT,
-                SECRET_KEY_COORDINATOR_CRT,
-                SECRET_KEY_COORDINATOR_KEY,
-            ],
-        ),
-        Volume {
-            name: "spec".to_string(),
-            config_map: Some(ConfigMapVolumeSource {
-                name: spec_ref.name.clone(),
-                items: Some(vec![item(spec_key)]),
-                optional: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        policy_volume(lt, ctx),
-        data_volume(),
-    ];
     job_meta_and_spec(
         lt,
         ctx,
@@ -373,6 +384,9 @@ pub fn build_worker_job(lt: &LoadTest, ctx: &Context, policy: &OperatorPolicy) -
         "$(CA_PIN_SHA256)",
         "--policy",
         &format!("{POLICY_MOUNT}/{}", crate::policy::POLICY_CONFIGMAP_KEY),
+        "--operator-strict-assets",
+        "--max-bundle-bytes",
+        &ctx.config.max_bundle_bytes.to_string(),
     ]
     .iter()
     .map(|s| (*s).to_string())

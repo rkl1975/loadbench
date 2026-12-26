@@ -8,6 +8,18 @@ fn default_image_tag_has_v_prefix() {
         concat!("ghcr.io/rkl1975/loadbench:v", env!("CARGO_PKG_VERSION"))
     );
     assert!(args.allowed_image_digests.is_empty());
+    assert_eq!(
+        args.max_bundle_bytes,
+        loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES
+    );
+}
+
+#[test]
+fn max_bundle_bytes_accepts_positive_override_and_rejects_zero() {
+    let args = Args::try_parse_from(["loadbench-operator", "--max-bundle-bytes", "1048576"])
+        .expect("parse custom max-bundle-bytes");
+    assert_eq!(args.max_bundle_bytes, 1_048_576);
+    assert!(Args::try_parse_from(["loadbench-operator", "--max-bundle-bytes", "0"]).is_err());
 }
 
 #[test]

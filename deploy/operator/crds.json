@@ -28,6 +28,187 @@
                   "spec": {
                     "description": "Desired state of a single distributed load test run.",
                     "properties": {
+                      "assetRefs": {
+                        "description": "Explicit namespace-local ConfigMap and Secret keys projected read-only under\n`/etc/loadbench/assets/<name>/` on the coordinator (ADR-0022).",
+                        "items": {
+                          "description": "Explicit namespace-local ConfigMap or Secret asset projection (ADR-0022).",
+                          "properties": {
+                            "configMap": {
+                              "description": "Non-secret ConfigMap keys (used for hooks, WASM, gRPC schemas, and local feeders).",
+                              "nullable": true,
+                              "properties": {
+                                "items": {
+                                  "description": "Explicit keys to project (whole-object wildcard projection is disallowed).",
+                                  "items": {
+                                    "description": "One ConfigMap or Secret key projected at a relative path under its asset reference.",
+                                    "properties": {
+                                      "key": {
+                                        "description": "Key inside the referenced ConfigMap or Secret.",
+                                        "maxLength": 253,
+                                        "minLength": 1,
+                                        "pattern": "^[-._a-zA-Z0-9]+$",
+                                        "type": "string",
+                                        "x-kubernetes-validations": [
+                                          {
+                                            "message": "assetRef item key must not be '.' or '..'",
+                                            "rule": "self != '.' && self != '..'"
+                                          }
+                                        ]
+                                      },
+                                      "path": {
+                                        "description": "Relative destination path under `<assetRef.name>/`.",
+                                        "maxLength": 256,
+                                        "minLength": 1,
+                                        "pattern": "^[^/\\\\]+(/[^/\\\\]+)*$",
+                                        "type": "string",
+                                        "x-kubernetes-validations": [
+                                          {
+                                            "message": "assetRef item path must not contain '.' or '..' segments",
+                                            "rule": "self.split('/').all(seg, seg != '.' && seg != '..')"
+                                          },
+                                          {
+                                            "message": "assetRef item path must not contain control characters or leading/trailing whitespace",
+                                            "rule": "!self.matches('[\\\\x00-\\\\x1f\\\\x7f]') && !self.matches('^\\\\s|\\\\s$')"
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "key",
+                                      "path"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "maxItems": 64,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "x-kubernetes-validations": [
+                                    {
+                                      "message": "assetRef item paths must be unique within a reference",
+                                      "rule": "self.all(a, self.filter(b, b.path == a.path).size() == 1)"
+                                    },
+                                    {
+                                      "message": "assetRef item paths must not collide as file and directory prefixes",
+                                      "rule": "self.all(a, self.all(b, a.path == b.path || !b.path.startsWith(a.path + '/')))"
+                                    }
+                                  ]
+                                },
+                                "name": {
+                                  "description": "DNS-subdomain object name in the same namespace as the `LoadTest`.",
+                                  "maxLength": 253,
+                                  "minLength": 1,
+                                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "items",
+                                "name"
+                              ],
+                              "type": "object"
+                            },
+                            "name": {
+                              "description": "Logical first path segment visible to the scenario under `/etc/loadbench/assets/<name>/`.",
+                              "maxLength": 63,
+                              "minLength": 1,
+                              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+                              "type": "string"
+                            },
+                            "secret": {
+                              "description": "Secret keys (used for JWT keys, target mTLS PEMs, and credential/token files).",
+                              "nullable": true,
+                              "properties": {
+                                "items": {
+                                  "description": "Explicit keys to project (whole-object wildcard projection is disallowed).",
+                                  "items": {
+                                    "description": "One ConfigMap or Secret key projected at a relative path under its asset reference.",
+                                    "properties": {
+                                      "key": {
+                                        "description": "Key inside the referenced ConfigMap or Secret.",
+                                        "maxLength": 253,
+                                        "minLength": 1,
+                                        "pattern": "^[-._a-zA-Z0-9]+$",
+                                        "type": "string",
+                                        "x-kubernetes-validations": [
+                                          {
+                                            "message": "assetRef item key must not be '.' or '..'",
+                                            "rule": "self != '.' && self != '..'"
+                                          }
+                                        ]
+                                      },
+                                      "path": {
+                                        "description": "Relative destination path under `<assetRef.name>/`.",
+                                        "maxLength": 256,
+                                        "minLength": 1,
+                                        "pattern": "^[^/\\\\]+(/[^/\\\\]+)*$",
+                                        "type": "string",
+                                        "x-kubernetes-validations": [
+                                          {
+                                            "message": "assetRef item path must not contain '.' or '..' segments",
+                                            "rule": "self.split('/').all(seg, seg != '.' && seg != '..')"
+                                          },
+                                          {
+                                            "message": "assetRef item path must not contain control characters or leading/trailing whitespace",
+                                            "rule": "!self.matches('[\\\\x00-\\\\x1f\\\\x7f]') && !self.matches('^\\\\s|\\\\s$')"
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "key",
+                                      "path"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "maxItems": 64,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "x-kubernetes-validations": [
+                                    {
+                                      "message": "assetRef item paths must be unique within a reference",
+                                      "rule": "self.all(a, self.filter(b, b.path == a.path).size() == 1)"
+                                    },
+                                    {
+                                      "message": "assetRef item paths must not collide as file and directory prefixes",
+                                      "rule": "self.all(a, self.all(b, a.path == b.path || !b.path.startsWith(a.path + '/')))"
+                                    }
+                                  ]
+                                },
+                                "name": {
+                                  "description": "DNS-subdomain object name in the same namespace as the `LoadTest`.",
+                                  "maxLength": 253,
+                                  "minLength": 1,
+                                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "items",
+                                "name"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "name"
+                          ],
+                          "type": "object",
+                          "x-kubernetes-validations": [
+                            {
+                              "message": "assetRef must set exactly one of configMap or secret",
+                              "rule": "has(self.configMap) != has(self.secret)"
+                            }
+                          ]
+                        },
+                        "maxItems": 32,
+                        "type": "array",
+                        "x-kubernetes-validations": [
+                          {
+                            "message": "assetRefs[].name values must be unique",
+                            "rule": "self.all(a, self.filter(b, b.name == a.name).size() == 1)"
+                          }
+                        ]
+                      },
                       "clusterRef": {
                         "description": "Optional `LoadTestCluster` warm pool to run on.",
                         "nullable": true,

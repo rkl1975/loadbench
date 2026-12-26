@@ -39,6 +39,72 @@ DEFAULT_MAX_PROD_RS_LINES = 600
 # non-#[cfg(test)] external `mod <name>;` submodule (excludes main.rs and leaf files).
 DEFAULT_MAX_THIN_INDEX_LINES = 150
 
+# ADR-0022: narrow whole-tree allowlist for direct ambient filesystem reads/opens and
+# path-based protox compilation inside loadbench-core and loadbench-cluster production code.
+DIRECT_FS_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "crates/loadbench-core/src/config/loader/yaml_json.rs",
+        "crates/loadbench-core/src/safety/policy/types.rs",
+        "crates/loadbench-core/src/engine/secret_files.rs",
+        "crates/loadbench-core/src/engine/runner/hooks/active.rs",
+        "crates/loadbench-core/src/feeders/idx.rs",
+        "crates/loadbench-core/src/feeders/local/stream.rs",
+        "crates/loadbench-core/src/feeders/object_store/sidecar.rs",
+        "crates/loadbench-core/src/protocols/grpc/descriptors.rs",
+        "crates/loadbench-core/src/metrics/bench/rss.rs",
+        "crates/loadbench-core/src/metrics/bench/size_budget.rs",
+        "crates/loadbench-cluster/src/certs.rs",
+        "crates/loadbench-cluster/src/data_sync/bundles/feeder_bundle.rs",
+        "crates/loadbench-cluster/src/data_sync/bundles/rhai_inline.rs",
+        "crates/loadbench-cluster/src/data_sync/wasm.rs",
+        "crates/loadbench-cluster/src/feeder_shard/probe.rs",
+    }
+)
+AMBIENT_CAP_ALLOWLIST: frozenset[str] = frozenset(
+    {"crates/loadbench-core/src/safety/cap_fs.rs"}
+)
+_DIRECT_FS_SCOPED_PREFIXES = ("crates/loadbench-core/src/", "crates/loadbench-cluster/src/")
+_DIRECT_FS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\buse\s+(?:std|tokio)::fs(?:\s+as\b|::\{|::(?:read|read_to_string|write|"
+            r"metadata|symlink_metadata|canonicalize|read_dir|read_link|copy|rename|"
+            r"remove_file|remove_dir|remove_dir_all|create_dir|create_dir_all|exists|"
+            r"try_exists|set_permissions|hard_link|symlink|DirBuilder)\b)"
+        ),
+        "direct or aliased std/tokio fs import",
+    ),
+    (re.compile(r"\buse\s+std::fs::File\s+as\b"), "aliased std::fs::File import"),
+    (re.compile(r"\bstd::fs::(?!File\b)\w+"), "direct std::fs access"),
+    (
+        re.compile(r"\bstd::fs::File::(?:open|create|create_new|options)\b"),
+        "direct std::fs::File access",
+    ),
+    (re.compile(r"\btokio::fs::\w+"), "direct tokio::fs access"),
+    (
+        re.compile(r"\b(?:fs::)?File::(?:open|create|create_new|options)\b"),
+        "direct File open/create access",
+    ),
+    (re.compile(r"\b(?:fs::)?OpenOptions\b"), "direct OpenOptions access"),
+    (
+        re.compile(
+            r"\bfs::(?:read|read_to_string|write|metadata|symlink_metadata|canonicalize|"
+            r"read_dir|read_link|copy|rename|remove_file|remove_dir|remove_dir_all|"
+            r"create_dir|create_dir_all|exists|try_exists|set_permissions|hard_link|"
+            r"symlink|DirBuilder)\b"
+        ),
+        "direct fs:: helper access",
+    ),
+    (
+        re.compile(r"\bprotox::(?:compile|Compiler::new)\b"),
+        "path-based protox compilation (use CapStdFileResolver)",
+    ),
+)
+_AMBIENT_CAP_RE = re.compile(
+    r"\b(?:ambient_authority|open_ambient_dir)\b|"
+    r"\buse\s+cap_std::[^;\n]*\b(?:ambient_authority|open_ambient_dir)\s+as\b"
+)
+
 # Map high-churn crates/modules to canonical non-ADR docs for pre-review doc sync.
 CODE_TO_DOCS_MAP: dict[str, tuple[str, ...]] = {
     "crates/loadbench-cli/": (
@@ -1002,6 +1068,34 @@ def _is_thin_index_rust_file(rel: str, text: str) -> bool:
     return False
 
 
+def check_cluster_core_direct_fs(rel: str, text: str, errors: list[str]) -> None:
+    """Reject unallowlisted ambient filesystem calls and path-based protox compilation."""
+    if not rel.startswith(_DIRECT_FS_SCOPED_PREFIXES):
+        return
+    clean = _strip_rust_comments_and_literals(text)
+    in_fs_allowlist = rel in DIRECT_FS_ALLOWLIST
+    in_cap_allowlist = rel in AMBIENT_CAP_ALLOWLIST
+    route_hint = (
+        "CapDir / OperatorAssetResolver"
+        if rel.startswith("crates/loadbench-cluster/src/")
+        else "CapDir"
+    )
+    for lineno, line in enumerate(clean.splitlines(), start=1):
+        if not in_fs_allowlist:
+            for regex, msg in _DIRECT_FS_PATTERNS:
+                if regex.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: forbidden {msg} outside ADR-0022 allowlist "
+                        f"(route through {route_hint})"
+                    )
+                    break
+        if not in_cap_allowlist and _AMBIENT_CAP_RE.search(line):
+            errors.append(
+                f"{rel}:{lineno}: forbidden ambient capability acquisition outside "
+                "crates/loadbench-core/src/safety/cap_fs.rs"
+            )
+
+
 def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
@@ -1049,6 +1143,7 @@ def check_tracked_files(files: list[pathlib.Path], errors: list[str]) -> None:
                     "(keep lib.rs, mod.rs, and parent index files thin re-export routers)"
                 )
             check_rust_zero_inline_tests(rel, text, errors)
+            check_cluster_core_direct_fs(rel, text, errors)
 
         if (
             (rel == "README.md" or (rel.startswith("docs/") and path.suffix == ".md"))

@@ -34,6 +34,7 @@ fn ctx() -> (Context, MockHandle, watch::Sender<bool>) {
             requeue_interval: Duration::from_secs(30),
             job_ttl_seconds: 3600,
             observe_interval: Duration::from_millis(500),
+            max_bundle_bytes: loadbench_cluster::data_sync::DEFAULT_MAX_BUNDLE_BYTES,
         },
         is_leader: rx,
         status_tasks: tokio::sync::Mutex::new(HashMap::new()),
@@ -506,4 +507,38 @@ async fn deployment_builder_sets_ca_pin_and_policy_parity() {
     let cm = policy_vol.config_map.as_ref().expect("configMap volume");
     assert_eq!(cm.name, "pol");
     assert_eq!(cm.optional, Some(false));
+}
+
+#[tokio::test]
+async fn deployment_builder_enforces_strict_assets_without_asset_volumes() {
+    let (mut ctx, _h, _tx) = ctx();
+    ctx.config.max_bundle_bytes = 524_288;
+    let ltc: LoadTestCluster = serde_json::from_value(ltc_json(None, "1")).unwrap();
+    let dep = build_worker_deployment(&ltc, &ctx).unwrap();
+    let pod = dep.spec.unwrap().template.spec.unwrap();
+    let c = &pod.containers[0];
+    let args = c.args.as_ref().unwrap();
+    assert!(args.iter().any(|a| a == "--operator-strict-assets"));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--max-bundle-bytes", "524288"])
+    );
+    assert!(!args.iter().any(|a| a == "--operator-asset-ref"));
+    assert!(!args.iter().any(|a| a == "--operator-asset-root"));
+    let vol_names: Vec<&str> = pod
+        .volumes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
+    assert_eq!(vol_names, vec!["mtls", "policy"]);
+    let mount_names: Vec<&str> = c
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(mount_names, vec!["mtls", "policy"]);
 }

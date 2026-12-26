@@ -244,6 +244,8 @@ next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" -- --help
 check "--help exits 0" "$(rc_is 0)"
 check "--help documents --require-cosign" "$(out_has "--require-cosign")"
+check "--help documents --allow-unsigned" "$(out_has "--allow-unsigned")"
+check "--help documents default Cosign requirement" "$(out_has "By default (or with --require-cosign)")"
 check "--help documents --allow-custom-repo" "$(out_has "--allow-custom-repo")"
 check "--help scopes --allow-custom-repo to mirrors of the official releases" "$(out_has "for mirrors of the official rkl1975/loadbench")"
 check "--help states the minimum cosign version" "$(out_has "cosign v3.0.0 or later")"
@@ -252,6 +254,16 @@ check "--help states the curl time bounds" "$(out_has "--connect-timeout 20, --m
 next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" -- --bogus
 check "unknown argument is rejected" "$(rc_is 1)"
+
+next_case
+run_install "${CASE}" "${NOCOSIGN_PATH}" -- --require-cosign --allow-unsigned --version "${TAG}"
+check "--require-cosign + --allow-unsigned conflict fails" "$(rc_is 1)"
+check "--require-cosign + --allow-unsigned conflict explained" "$(out_has "cannot be used together")"
+
+next_case
+run_install "${CASE}" "${NOCOSIGN_PATH}" -- --allow-unsigned --require-cosign --version "${TAG}"
+check "--allow-unsigned + --require-cosign conflict fails" "$(rc_is 1)"
+check "--allow-unsigned + --require-cosign conflict explained" "$(out_has "cannot be used together")"
 
 next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_REPO=evil/loadbench -- --version "${TAG}"
@@ -267,9 +279,16 @@ run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_REPO='a/b/c' -- --allow-custo
 check "malformed LOADBENCH_REPO is rejected even with --allow-custom-repo" "$(rc_is 1)"
 
 next_case
+run_install "${CASE}" "${NOCOSIGN_PATH}" -- --version "${TAG}"
+check "default mode without cosign installed fails" "$(rc_is 1)"
+check "default mode failure names cosign" "$(out_has "cosign is not installed")"
+check "default mode failure suggests --allow-unsigned" "$(out_has "--allow-unsigned")"
+
+next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" -- --require-cosign --version "${TAG}"
 check "--require-cosign without cosign installed fails" "$(rc_is 1)"
 check "--require-cosign failure names cosign" "$(out_has "cosign is not installed")"
+check "--require-cosign failure suggests --allow-unsigned" "$(out_has "--allow-unsigned")"
 
 next_case
 run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL=https://example.invalid/x -- --version "${TAG}"
@@ -278,67 +297,69 @@ check "test base URL must be file://" "$(rc_is 1)"
 # Release tag validation happens before any download.
 for bad_tag in "../../etc" "v1/2" "v1..2" "v1 2" "v1;id" "$(printf 'v1\nv2')"; do
   next_case
-  run_install "${CASE}" "${NOCOSIGN_PATH}" -- --version "${bad_tag}" --install-dir "${CASE}/bin"
+  run_install "${CASE}" "${NOCOSIGN_PATH}" -- --allow-unsigned --version "${bad_tag}" --install-dir "${CASE}/bin"
   check "invalid --version $(printf '%q' "${bad_tag}") is rejected" "$(rc_is 1)"
   check "invalid --version $(printf '%q' "${bad_tag}") is reported" "$(out_has "invalid release tag")"
 done
 
 next_case
 BASE="$(make_release happy new)"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --allow-unsigned --install-dir "${CASE}/bin"
 check "test base URL requires an explicit --version" "$(rc_is 1)"
 
 # ---------------------------------------------------------------------------------------------
+# Checksum & archive hardening tests (explicit --allow-unsigned for unsigned fixtures).
 next_case
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "happy path (no cosign, no bundle) installs" "$(rc_is 0)"
-check "happy path binary is executable" "$(installed "${CASE}")"
-check "happy path warns about the missing bundle" "$(out_has "no cosign signature bundle")"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "--allow-unsigned (no cosign, no bundle) installs" "$(rc_is 0)"
+check "--allow-unsigned binary is executable" "$(installed "${CASE}")"
+check "--allow-unsigned warns about the missing bundle" "$(out_has "no cosign signature bundle")"
+check "--allow-unsigned warning names the opt-out flag" "$(out_has "--allow-unsigned")"
 check "checksum matched the exact SHA256SUMS.txt line (decoys first)" "$(out_has "Checksum verified against SHA256SUMS.txt")"
 if [ -x "${CASE}/bin/loadbench" ]; then
   check "installed binary is the archive payload" "$( [ "$("${CASE}/bin/loadbench")" = "fake loadbench happy" ] && echo true || echo false)"
 fi
 
 next_case
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --version "${TAG#v}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --allow-unsigned --version "${TAG#v}" --install-dir "${CASE}/bin"
 check "--version without the leading v is normalized and installs" "$(rc_is 0)"
 
 next_case
 mkdir -p "${CASE}/home"
-printf 'max-filesize = 1\n' > "${CASE}/home/.curlrc"
+printf 'range = 999999-1000000\n' > "${CASE}/home/.curlrc"
 control_rc=0
 HOME="${CASE}/home" curl -fsSL "${BASE}/${TAG}/SHA256SUMS.txt" -o /dev/null 2>/dev/null || control_rc=$?
-check "control: a ~/.curlrc max-filesize breaks plain curl" "$( [ "${control_rc}" -ne 0 ] && echo true || echo false)"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "control: a ~/.curlrc range breaks plain curl" "$( [ "${control_rc}" -ne 0 ] && echo true || echo false)"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "a HOME .curlrc is ignored (curl -q)" "$(rc_is 0)"
 
 next_case
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" LOADBENCH_REPO=rkl1975/loadbench -- --allow-custom-repo --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" LOADBENCH_REPO=rkl1975/loadbench -- --allow-unsigned --allow-custom-repo --version "${TAG}" --install-dir "${CASE}/bin"
 check "LOADBENCH_REPO with --allow-custom-repo is accepted" "$(rc_is 0)"
 
 next_case
 BASE_LEGACY="$(make_release legacy legacy)"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_LEGACY}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_LEGACY}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "legacy loadbench-<tag>-<target>/ archive layout still installs" "$(rc_is 0)"
 check "legacy layout binary installed" "$(installed "${CASE}")"
 
 next_case
 BASE_SYMBIN="$(make_release symbin symlink-bin)"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SYMBIN}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SYMBIN}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "symlinked binary in the archive is rejected" "$(rc_is 1)"
 check "symlinked binary rejection is reported" "$(out_has "is a symbolic link")"
 check "symlinked binary installs nothing" "$(not_installed "${CASE}")"
 
 next_case
 BASE_SYMDIR="$(make_release symdir symlink-dir)"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SYMDIR}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SYMDIR}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "symlinked binary directory in the archive is rejected" "$(rc_is 1)"
 check "symlinked directory installs nothing" "$(not_installed "${CASE}")"
 
 next_case
 BASE_BAD="$(make_release mismatch new)"
 printf 'tamper' >> "${BASE_BAD#file://}/${TAG}/${ARCHIVE}"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_BAD}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_BAD}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "checksum mismatch fails" "$(rc_is 1)"
 check "checksum mismatch reported" "$(out_has "SHA256 checksum mismatch")"
 check "checksum mismatch installs nothing" "$(not_installed "${CASE}")"
@@ -346,7 +367,7 @@ check "checksum mismatch installs nothing" "$(not_installed "${CASE}")"
 next_case
 BASE_NOSUMS="$(make_release nosums new)"
 rm "${BASE_NOSUMS#file://}/${TAG}/SHA256SUMS.txt"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_NOSUMS}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_NOSUMS}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "missing SHA256SUMS.txt fails" "$(rc_is 1)"
 check "missing SHA256SUMS.txt installs nothing" "$(not_installed "${CASE}")"
 
@@ -354,14 +375,14 @@ next_case
 BASE_NOLINE="$(make_release noline new)"
 grep -v " ${ARCHIVE}\$" "${BASE_NOLINE#file://}/${TAG}/SHA256SUMS.txt" > "${WORK}/sums.tmp"
 mv "${WORK}/sums.tmp" "${BASE_NOLINE#file://}/${TAG}/SHA256SUMS.txt"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_NOLINE}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_NOLINE}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "SHA256SUMS.txt without an entry for the archive fails" "$(rc_is 1)"
 check "missing entry reported" "$(out_has "has no entry for ${ARCHIVE}")"
 
 next_case
 BASE_DUP="$(make_release dup new)"
 printf '%064d  %s\n' 7 "${ARCHIVE}" >> "${BASE_DUP#file://}/${TAG}/SHA256SUMS.txt"
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_DUP}" -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_DUP}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "conflicting SHA256SUMS.txt entries fail" "$(rc_is 1)"
 
 # ---------------------------------------------------------------------------------------------
@@ -369,24 +390,46 @@ BASE_SIGNED="$(make_release signed new)"
 printf 'fake-bundle\n' > "${BASE_SIGNED#file://}/${TAG}/SHA256SUMS.txt.bundle"
 
 next_case
+run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "default mode + cosign + bundle installs when verification passes" "$(rc_is 0)"
+check "default mode invokes cosign verify-blob" "$(log_has_line "${CASE}" "verify-blob")"
+check "default mode pins OIDC issuer" "$(log_has_line "${CASE}" "${EXPECTED_ISSUER}")"
+check "default mode pins certificate identity regexp" "$(log_has_line "${CASE}" "${EXPECTED_IDENTITY}")"
+check "default mode passes --certificate-identity-regexp" "$(log_has_line "${CASE}" "--certificate-identity-regexp")"
+check "default mode passes --bundle" "$(log_has_line "${CASE}" "--bundle")"
+
+next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
 check "cosign + bundle + --require-cosign installs when verification passes" "$(rc_is 0)"
 check "cosign invoked as verify-blob" "$(log_has_line "${CASE}" "verify-blob")"
-check "cosign pinned OIDC issuer" "$(log_has_line "${CASE}" "${EXPECTED_ISSUER}")"
-check "cosign pinned certificate identity regexp" "$(log_has_line "${CASE}" "${EXPECTED_IDENTITY}")"
-check "cosign given --certificate-identity-regexp" "$(log_has_line "${CASE}" "--certificate-identity-regexp")"
-check "cosign given --bundle" "$(log_has_line "${CASE}" "--bundle")"
+
+next_case
+run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=0 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "--allow-unsigned still verifies when cosign and bundle are present" "$(rc_is 0)"
+check "--allow-unsigned invokes cosign verify-blob when available" "$(log_has_line "${CASE}" "verify-blob")"
 
 next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=1 -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "failed cosign verification always fails (no --require-cosign)" "$(rc_is 1)"
+check "failed cosign verification aborts in default mode" "$(rc_is 1)"
 check "failed cosign verification installs nothing" "$(not_installed "${CASE}")"
 check "failed cosign verification suggests upgrading cosign (>= v3.0.0)" "$(out_has "v3.0.0 or later is required")"
 check "failed cosign verification is flagged as a possible tampering signal" "$(out_has "possible tampering signal")"
 
 next_case
+run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_RC=1 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "failed cosign verification STILL aborts with --allow-unsigned" "$(rc_is 1)"
+check "failed cosign verification with --allow-unsigned installs nothing" "$(not_installed "${CASE}")"
+check "failed cosign verification with --allow-unsigned flags tampering" "$(out_has "possible tampering signal")"
+
+next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" LOADBENCH_REPO=someone/mirror FAKE_COSIGN_RC=0 -- --allow-custom-repo --version "${TAG}" --install-dir "${CASE}/bin"
 check "custom repo keeps the pinned cosign identity" "$(log_has_line "${CASE}" "${EXPECTED_IDENTITY}")"
+
+next_case
+run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "default mode with a missing bundle fails" "$(rc_is 1)"
+check "default mode missing bundle suggests --allow-unsigned" "$(out_has "--allow-unsigned")"
+check "default mode missing bundle installs nothing" "$(not_installed "${CASE}")"
 
 next_case
 run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
@@ -394,20 +437,29 @@ check "--require-cosign with a missing bundle fails" "$(rc_is 1)"
 check "--require-cosign missing bundle installs nothing" "$(not_installed "${CASE}")"
 
 next_case
-run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "cosign installed + missing bundle warns and installs" "$(rc_is 0)"
+run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE}" FAKE_COSIGN_RC=0 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "cosign installed + missing bundle + --allow-unsigned warns and installs" "$(rc_is 0)"
 check "missing bundle warning printed" "$(out_has "no cosign signature bundle")"
 
 next_case
-run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "bundle present but cosign missing warns and installs" "$(rc_is 0)"
+run_install "${CASE}" "${NOCOSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "bundle present but cosign missing + --allow-unsigned warns and installs" "$(rc_is 0)"
 check "cosign-missing warning printed" "$(out_has "cosign is not installed")"
 
-# Minimum cosign version (v3.0.0): an older or unidentifiable cosign is treated as not installed.
+# Minimum cosign version (v3.0.0): older or unidentifiable cosign fails by default and warns
+# only with --allow-unsigned.
 for old_ver in v2.4.1 v2.99.99 v1.13.6; do
   next_case
   run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${old_ver}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
-  check "cosign ${old_ver} (< v3.0.0) without --require-cosign warns and installs" "$(rc_is 0)"
+  check "cosign ${old_ver} (< v3.0.0) in default mode fails" "$(rc_is 1)"
+  check "cosign ${old_ver} default failure names the minimum" "$(out_has "is older than v3.0.0")"
+  check "cosign ${old_ver} default failure suggests --allow-unsigned" "$(out_has "--allow-unsigned")"
+  check "cosign ${old_ver} default failure installs nothing" "$(not_installed "${CASE}")"
+  check "cosign ${old_ver} default failure never runs verify-blob" "$(cosign_not_run "${CASE}")"
+
+  next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${old_ver}" FAKE_COSIGN_RC=0 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+  check "cosign ${old_ver} (< v3.0.0) with --allow-unsigned warns and installs" "$(rc_is 0)"
   check "cosign ${old_ver} is reported as too old" "$(out_has "cosign ${old_ver#v} is older than v3.0.0")"
   check "cosign ${old_ver} is not used for verification" "$(cosign_not_run "${CASE}")"
 
@@ -421,20 +473,26 @@ done
 
 for bad_ver in devel "(devel)" ""; do
   next_case
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${bad_ver}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+  check "unidentifiable cosign version '${bad_ver}' in default mode fails" "$(rc_is 1)"
+  check "unidentifiable cosign version '${bad_ver}' default mode is reported as unknown" "$(out_has "(version unknown)")"
+  check "unidentifiable cosign version '${bad_ver}' default mode suggests --allow-unsigned" "$(out_has "--allow-unsigned")"
+
+  next_case
   run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${bad_ver}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
   check "unidentifiable cosign version '${bad_ver}' + --require-cosign fails" "$(rc_is 1)"
   check "unidentifiable cosign version '${bad_ver}' is reported as unknown" "$(out_has "(version unknown)")"
 
   next_case
-  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${bad_ver}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
-  check "unidentifiable cosign version '${bad_ver}' without --require-cosign warns and installs" "$(rc_is 0)"
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${bad_ver}" FAKE_COSIGN_RC=0 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+  check "unidentifiable cosign version '${bad_ver}' with --allow-unsigned warns and installs" "$(rc_is 0)"
   check "unidentifiable cosign version '${bad_ver}' is not used for verification" "$(cosign_not_run "${CASE}")"
 done
 
 for ok_ver in v3.0.0 3.0.1 v3.1.5 v10.0.0 v3.0.0-rc.1; do
   next_case
-  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${ok_ver}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
-  check "cosign ${ok_ver} (>= v3.0.0) + --require-cosign verifies and installs" "$(rc_is 0)"
+  run_install "${CASE}" "${COSIGN_PATH}" LOADBENCH_INSTALL_TEST_BASE_URL="${BASE_SIGNED}" FAKE_COSIGN_VERSION="${ok_ver}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+  check "cosign ${ok_ver} (>= v3.0.0) in default mode verifies and installs" "$(rc_is 0)"
   check "cosign ${ok_ver} is used as verify-blob" "$(log_has_line "${CASE}" "verify-blob")"
 done
 
@@ -445,47 +503,63 @@ ROOT_SIGNED="${BASE_SIGNED#file://}"
 
 next_case
 run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "https: happy path (bundle 404) installs" "$(rc_is 0)"
+check "https: default mode without cosign fails before any download" "$(rc_is 1)"
+check "https: default mode without cosign makes no curl call" "$( [ ! -e "${CASE}/curl.log" ] && echo true || echo false)"
+
+next_case
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: default mode with bundle 404 fails" "$(rc_is 1)"
+check "https: default mode with bundle 404 installs nothing" "$(not_installed "${CASE}")"
+check "https: default mode with bundle 404 suggests --allow-unsigned" "$(out_has "--allow-unsigned")"
+
+next_case
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: --allow-unsigned (bundle 404) installs" "$(rc_is 0)"
 check "https: HTTP 404 bundle means 'not published' (warning)" "$(out_has "no cosign signature bundle")"
 check "https: no TEST MODE banner on the production path" "$( [ "$(out_has "TEST MODE")" = false ] && echo true || echo false)"
 check "https: every curl call uses -q --proto =https --proto-redir =https + time bounds" "$(curl_hardened "${CASE}")"
 
 for code in 500 403 401; do
   next_case
-  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_CODE_FOR=SHA256SUMS.txt.bundle FAKE_CURL_CODE="${code}" -- --version "${TAG}" --install-dir "${CASE}/bin"
-  check "https: bundle HTTP ${code} aborts (not treated as unpublished)" "$(rc_is 1)"
+  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_CODE_FOR=SHA256SUMS.txt.bundle FAKE_CURL_CODE="${code}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+  check "https: bundle HTTP ${code} aborts even with --allow-unsigned" "$(rc_is 1)"
   check "https: bundle HTTP ${code} is reported" "$(out_has "(HTTP ${code})")"
   check "https: bundle HTTP ${code} installs nothing" "$(not_installed "${CASE}")"
 done
 
 for rc in 6 7 28 35; do
   next_case
-  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_RC_FOR=SHA256SUMS.txt.bundle FAKE_CURL_RC="${rc}" -- --version "${TAG}" --install-dir "${CASE}/bin"
-  check "https: bundle curl exit ${rc} (network/TLS) aborts" "$(rc_is 1)"
+  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_RC_FOR=SHA256SUMS.txt.bundle FAKE_CURL_RC="${rc}" -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+  check "https: bundle curl exit ${rc} (network/TLS) aborts even with --allow-unsigned" "$(rc_is 1)"
   check "https: bundle curl exit ${rc} is reported" "$(out_has "curl exit ${rc}")"
   check "https: bundle curl exit ${rc} installs nothing" "$(not_installed "${CASE}")"
 done
 
 next_case
-run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_CODE_FOR=SHA256SUMS.txt FAKE_CURL_CODE=404 -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_CODE_FOR=SHA256SUMS.txt FAKE_CURL_CODE=404 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "https: missing SHA256SUMS.txt (404) fails" "$(rc_is 1)"
 check "https: missing SHA256SUMS.txt installs nothing" "$(not_installed "${CASE}")"
 
 next_case
-run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
-check "https: signed release + --require-cosign installs" "$(rc_is 0)"
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: signed release installs in default mode" "$(rc_is 0)"
 check "https: cosign invoked as verify-blob" "$(log_has_line "${CASE}" "verify-blob")"
 check "https: signed path also uses hardened curl" "$(curl_hardened "${CASE}")"
 
 next_case
-run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=1 -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "https: failed cosign verification aborts" "$(rc_is 1)"
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_RC=1 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: failed cosign verification aborts even with --allow-unsigned" "$(rc_is 1)"
 check "https: failed cosign verification installs nothing" "$(not_installed "${CASE}")"
 
 next_case
-run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_VERSION=v2.4.1 FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
-check "https: cosign v2.4.1 is treated as not installed (warns, installs)" "$(rc_is 0)"
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_VERSION=v2.4.1 FAKE_COSIGN_RC=0 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: cosign v2.4.1 with --allow-unsigned warns and installs" "$(rc_is 0)"
 check "https: cosign v2.4.1 is not used for verification" "$(cosign_not_run "${CASE}")"
+
+next_case
+run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_VERSION=v2.4.1 FAKE_COSIGN_RC=0 -- --version "${TAG}" --install-dir "${CASE}/bin"
+check "https: cosign v2.4.1 in default mode fails" "$(rc_is 1)"
+check "https: cosign v2.4.1 in default mode fails before any download" "$( [ ! -e "${CASE}/curl.log" ] && echo true || echo false)"
 
 next_case
 run_install "${CASE}" "${HTTPS_COSIGN_PATH}" FAKE_CURL_ROOT="${ROOT_SIGNED}" FAKE_COSIGN_VERSION=v2.4.1 FAKE_COSIGN_RC=0 -- --require-cosign --version "${TAG}" --install-dir "${CASE}/bin"
@@ -493,7 +567,7 @@ check "https: cosign v2.4.1 + --require-cosign fails" "$(rc_is 1)"
 check "https: cosign v2.4.1 + --require-cosign fails before any download" "$( [ ! -e "${CASE}/curl.log" ] && echo true || echo false)"
 
 next_case
-run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_RC_FOR="${ARCHIVE}" FAKE_CURL_RC=28 -- --version "${TAG}" --install-dir "${CASE}/bin"
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_HAPPY}" FAKE_CURL_RC_FOR="${ARCHIVE}" FAKE_CURL_RC=28 -- --allow-unsigned --version "${TAG}" --install-dir "${CASE}/bin"
 check "https: archive download timeout (curl exit 28) aborts" "$(rc_is 1)"
 check "https: archive download timeout installs nothing" "$(not_installed "${CASE}")"
 
@@ -503,7 +577,7 @@ cp -R "${ROOT_HAPPY}" "${ROOT_LATEST}"
 printf '{\n  "url": "x",\n  "tag_name": "%s",\n  "name": "x"\n}\n' "${TAG}" > "${ROOT_LATEST}/latest.json"
 
 next_case
-run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_LATEST}" -- --install-dir "${CASE}/bin"
+run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_LATEST}" -- --allow-unsigned --install-dir "${CASE}/bin"
 check "https: latest resolves through the API and installs" "$(rc_is 0)"
 check "https: latest install is the archive payload" "$(installed "${CASE}")"
 check "https: API call uses hardened curl" "$(curl_hardened "${CASE}")"
@@ -513,7 +587,7 @@ for bad_tag in "../../evil" "v1/2" "v1..2"; do
   mkdir -p "${ROOT_BADLATEST}"
   printf '{"tag_name": "%s"}\n' "${bad_tag}" > "${ROOT_BADLATEST}/latest.json"
   next_case
-  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_BADLATEST}" -- --install-dir "${CASE}/bin"
+  run_install "${CASE}" "${HTTPS_PATH}" FAKE_CURL_ROOT="${ROOT_BADLATEST}" -- --allow-unsigned --install-dir "${CASE}/bin"
   check "https: latest tag_name '${bad_tag}' from the API is rejected" "$(rc_is 1)"
   check "https: latest tag_name '${bad_tag}' is reported" "$(out_has "invalid release tag")"
 done

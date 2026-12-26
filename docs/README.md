@@ -40,7 +40,7 @@ flowchart LR
 
 | Document | Contents |
 | :--- | :--- |
-| [**Getting Started**](./getting-started.md) | Shell installer (`SHA256SUMS.txt` + Cosign verification, `--require-cosign`, `--allow-custom-repo`), Homebrew tap, Docker/GHCR, Cargo feature matrix, 5-minute quickstart, and first CI regression gate |
+| [**Getting Started**](./getting-started.md) | Shell installer (`SHA256SUMS.txt` + default-required Cosign verification, `--allow-unsigned`, `--allow-custom-repo`), Homebrew tap, Docker/GHCR, Cargo feature matrix, 5-minute quickstart, and first CI regression gate |
 | [**YAML v1 Reference**](./yaml-reference.md) | Complete YAML 1.2 & embedded JSON Schema v1 reference: `kind` (`http\|grpc\|ws\|sse\|http3\|mixed\|replay\|llm`), `sse.profile` / `sse.llm` / `sse.agentic_loop`, `pricing`, `grpc`, `telemetry`, `hooks`, `phases`, `scenarios`, `replay`, `steps`, `extract`, `checks`, `feeders`, `${ENV}`, thresholds, `abort_on` |
 | [**CLI Reference**](./cli-reference.md) | All 15 subcommands (`run`, `schedule`, `validate`, `diff`, `compare`, `find-limit`, `replay`, `init`, `report`, `index`, `mcp`, `certs`, `coordinator`, `worker`, `ui`), `validate --strict`, and exit codes `0`–`4` and `130` |
 | [**v1 Compatibility Guarantee**](./compatibility-v1.md) | What `v1.0.0` freezes (spec schema `$id` `https://loadbench.dev/schemas/v1.json`, `RunReport` `schema_version: "1.0"`, exit codes), the `1.x` additive-only change policy, and the `validate --strict` lint rules |

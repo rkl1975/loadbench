@@ -46,10 +46,11 @@
 <h2 id="install">Quick install</h2>
 <p>Linux (static <code>musl</code>) and macOS, on <code>x86_64</code> and <code>aarch64</code>:</p>
 <pre><code>curl -fsSL https://loadbench.dev/install.sh | bash</code></pre>
-<p>To read the script first, and to refuse any release that lacks a valid Sigstore signature:</p>
+<p>To read the script first, or to explicitly fall back to HTTPS + checksum verification when <code>cosign</code> or a bundle is unavailable:</p>
 <pre><code>curl -fsSLO https://loadbench.dev/install.sh
 less install.sh
-bash install.sh --require-cosign</code></pre>
+bash install.sh                  # requires cosign v3.0.0+ and SHA256SUMS.txt.bundle
+bash install.sh --allow-unsigned # checksum-only fallback with a warning</code></pre>
 <p>Homebrew, Docker images and source builds are covered on the <a href="install.html">install page</a>. To check signatures and build provenance by hand, see <a href="verify.html">verifying releases</a>.</p>
 
 <h2 id="quickstart">Five-minute quickstart</h2>

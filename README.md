@@ -33,7 +33,7 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 - **Capacity Discovery, Replay & CI Gates:** `loadbench find-limit` (AIMD + binary-search max sustainable RPS & latency knee), `loadbench replay` (timestamp-paced HAR/NDJSON/OTLP replay with default auth stripping and mutation gates), `loadbench run --repeat` + `loadbench compare` statistical regression gates (MAD trimming, Welch's t-test, Mann-Whitney U, Holm-Bonferroni), `--baseline` / `diff`, `loadbench schedule` cron alerts, and `loadbench-action`.
 - **Security, Enterprise Auth & Feeders:** Immutable `--policy`, canonical SSRF IP pinning, `Redactor` secret-taint scrubbing, declarative `auth` (`oauth2_client_credentials`, RFC 7523 `jwt_assertion`, AWS SigV4, `mtls_client_rotation`), OIDC/JWKS `viewer`/`operator`/`admin` RBAC, and authenticated `s3://` / `gs://` / `az://` object-store feeders (`--features object-store`) with cluster `.idx` range sharding.
 - **Distributed Cluster, K8s Operator & Observability:** mTLS `tonic` gRPC coordinator/workers (`--features cluster`) with OU-stamped certs (`loadbench certs --operators`), live `Pause`/`Resume`/`ObserveCluster` control plane, standalone `loadbench-operator` (`LoadTest` / `LoadTestCluster` CRDs), Prometheus/OTLP telemetry (`--features telemetry`), offline HTML reports, embedded Web UI (`--features dashboard`), interactive `ratatui` TUI (`--features tui`), and sandboxed MCP server (`--features mcp`).
-- **Verification & Supply Chain:** Isolated `cargo-fuzz` workspace (`fuzz/`, 9 libFuzzer targets) + deterministic `proptest` invariants, `SHA256SUMS.txt` + CycloneDX/SPDX SBOMs, Cosign keyless signatures & SLSA Build provenance (L2; L3 planned), and hardened `install.sh --require-cosign` ([`SECURITY.md`](SECURITY.md)).
+- **Verification & Supply Chain:** Isolated `cargo-fuzz` workspace (`fuzz/`, 9 libFuzzer targets) + deterministic `proptest` invariants, `SHA256SUMS.txt` + CycloneDX/SPDX SBOMs, Cosign keyless signatures & SLSA Build provenance (L2; L3 planned), and hardened `install.sh` requiring Cosign by default ([`SECURITY.md`](SECURITY.md)).
 
 ---
 
@@ -41,13 +41,14 @@ Read the full documentation in [**`docs/`**](docs/README.md):
 
 ### Shell Installer (Linux `musl` & macOS)
 ```bash
+# Default: fails closed unless SHA256SUMS.txt.bundle verifies with cosign v3.0.0+
 curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash
 
-# Fail closed unless the Cosign signature on SHA256SUMS.txt verifies (requires `cosign` on PATH)
-curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash -s -- --require-cosign
+# Explicit opt-out: HTTPS + SHA256SUMS.txt only (for missing/old cosign or unsigned private releases)
+curl -fsSL https://github.com/rkl1975/loadbench/releases/latest/download/install.sh | bash -s -- --allow-unsigned
 ```
 
-`install.sh` verifies the archive against the release `SHA256SUMS.txt` manifest and, when `cosign` is installed and the release carries `SHA256SUMS.txt.bundle`, verifies that manifest's keyless Sigstore signature (pinned to this repository's `release.yml` workflow identity). Setting `LOADBENCH_REPO` is an error unless `--allow-custom-repo` is also passed; that flag is for mirrors of the official releases (the signer identity stays pinned, so fork-signed releases fail Cosign verification). See [Getting Started](docs/getting-started.md#shell-installer-linux-musl--macos) for every flag and [`SECURITY.md`](SECURITY.md) for manual `cosign verify-blob` / `gh attestation verify` steps.
+`install.sh` verifies the archive against the release `SHA256SUMS.txt` manifest and, by default (or with `--require-cosign`), verifies that manifest's keyless Sigstore signature in `SHA256SUMS.txt.bundle` (requiring `cosign` v3.0.0+ and pinned to this repository's `release.yml` workflow identity). Pass `--allow-unsigned` to fall back with a warning to checksum-only HTTPS verification when `cosign` or the bundle is unavailable; invalid signatures and non-404 bundle download errors always abort. Setting `LOADBENCH_REPO` is an error unless `--allow-custom-repo` is also passed; that flag is for mirrors of the official releases (the signer identity stays pinned, so fork-signed releases fail Cosign verification). See [Getting Started](docs/getting-started.md#shell-installer-linux-musl--macos) for every flag and [`SECURITY.md`](SECURITY.md) for manual `cosign verify-blob` / `gh attestation verify` steps.
 
 ### Homebrew (Private Tap)
 ```bash
